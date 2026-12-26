@@ -159,15 +159,6 @@ impl KernelDb {
         Ok(deleted > 0)
     }
 
-    /// Delete all environment variables for a context. Returns count deleted.
-    pub fn clear_context_env(&self, context_id: ContextId) -> KernelDbResult<u64> {
-        let deleted = self.conn.execute(
-            "DELETE FROM context_env WHERE context_id = ?1",
-            params![blob_param(context_id.as_bytes())],
-        )?;
-        Ok(deleted as u64)
-    }
-
     /// Copy all env vars from source to target. Returns count copied.
     pub fn copy_context_env(&self, source: ContextId, target: ContextId) -> KernelDbResult<u64> {
         let vars = self.get_context_env(source)?;

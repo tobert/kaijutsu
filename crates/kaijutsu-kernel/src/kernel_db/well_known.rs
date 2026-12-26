@@ -71,16 +71,6 @@ impl KernelDb {
         )?;
         Ok(())
     }
-
-    /// Vacate `role`. Not currently called by slice 1 (rotation reassigns
-    /// rather than clears), but a role the registry can hand out must also be
-    /// one it can take back — e.g. if a holder is deliberately retired with
-    /// no successor yet chosen.
-    pub fn clear_well_known_context(&self, role: WellKnownRole) -> KernelDbResult<()> {
-        self.conn
-            .execute("DELETE FROM well_known_contexts WHERE role = ?1", params![role.as_str()])?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

@@ -657,25 +657,6 @@ impl KernelDb {
         })
     }
 
-    /// Every live character's `(name, rc_dir)` from the database at `path`,
-    /// read without writing it. An empty database has no characters; one
-    /// below the schema floor is refused. Waits up to five seconds on a
-    /// writer.
-    pub fn character_rc_dirs<P: AsRef<Path>>(path: P) -> KernelDbResult<Vec<(String, Option<String>)>> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        if Self::check_schema_floor(&conn)? {
-            return Ok(Vec::new());
-        }
-        let mut stmt = conn.prepare(
-            "SELECT name, rc_dir FROM characters
-             WHERE retired_at IS NULL AND principal_id NOT IN (SELECT principal_id FROM internal_actors)
-             ORDER BY name",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
     /// Create a real, file-backed database under a fresh throwaway directory,
     /// owned by the returned handle: the directory (and the `.db` file inside
     /// it) is removed when this `KernelDb` drops.
@@ -786,7 +767,6 @@ impl KernelDb {
         self.conn.execute_batch(pragma)?;
         Ok(())
     }
-
 }
 
 // ============================================================================

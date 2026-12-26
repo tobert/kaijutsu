@@ -211,17 +211,6 @@ fn a_new_database_is_at_the_floor() {
     assert_eq!(markers.len(), 1);
 }
 
-/// The rc reseed check reads the database without opening it for writing, and
-/// holds it to the same floor.
-#[test]
-fn reading_rc_directories_refuses_a_database_below_the_floor() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    load(&path, &format!("{FLOOR}\n{}", BELOW[0].0));
-    let error = KernelDb::character_rc_dirs(&path).unwrap_err().to_string();
-    assert!(error.contains("schema-floor-v1"), "{error}");
-}
-
 /// The operator check applies the rules this module applies.
 #[test]
 fn the_operator_script_states_the_same_floor() {
@@ -231,16 +220,3 @@ fn the_operator_script_states_the_same_floor() {
     assert!(script.contains(&format!("legacy_tables='{}'", super::LEGACY_TABLES.join(" "))));
 }
 
-#[test]
-fn rc_directories_list_live_characters_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    {
-        let db = KernelDb::open(&path).unwrap();
-        let [_, gone] = seed_characters(&db, &["kept", "gone"])[..] else { unreachable!() };
-        db.retire_character(gone, 1).unwrap();
-    }
-    let rows = KernelDb::character_rc_dirs(&path).unwrap();
-    assert!(rows.contains(&("kept".to_string(), Some("coder".to_string()))), "{rows:?}");
-    assert!(!rows.iter().any(|(name, _)| name == "gone"), "{rows:?}");
-}

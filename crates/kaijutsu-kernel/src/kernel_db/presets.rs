@@ -172,17 +172,6 @@ impl KernelDb {
         })?;
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
     }
-
-    /// Count contexts using a specific preset.
-    pub fn contexts_using_preset(&self, preset_id: PresetId) -> KernelDbResult<usize> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM contexts
-             WHERE preset_id = ?1 AND archived_at IS NULL",
-            params![blob_param(preset_id.as_bytes())],
-            |row| row.get(0),
-        )?;
-        Ok(count as usize)
-    }
 }
 
 #[cfg(test)]

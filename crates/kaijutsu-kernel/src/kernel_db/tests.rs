@@ -273,8 +273,6 @@ fn label_validation_colon() {
 
 // ── 19. Context edge cascade ───────────────────────────────────────
 
-// ── 20. Context row to_context conversion ──────────────────────────
-
 // ── 21. Roundtrip: create context, read back, verify all 15 fields ──
 
 // ── 22. FK violation produces Validation, not LabelConflict ──────────

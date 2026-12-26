@@ -80,17 +80,6 @@ impl ContextRow {
     pub fn is_archived(&self) -> bool {
         self.archived_at.is_some() || self.context_state == ContextState::Archived
     }
-
-    /// Convert to the lightweight `kaijutsu_types::Context`.
-    pub fn to_context(&self) -> kaijutsu_types::Context {
-        kaijutsu_types::Context {
-            id: self.context_id,
-            label: self.label.clone(),
-            forked_from: self.forked_from,
-            created_by: self.created_by,
-            created_at: self.created_at as u64,
-        }
-    }
 }
 
 impl KernelDb {

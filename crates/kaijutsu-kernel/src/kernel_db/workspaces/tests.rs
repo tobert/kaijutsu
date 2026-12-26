@@ -37,14 +37,6 @@ fn workspace_lifecycle() {
     let paths = db.list_workspace_paths(ws.workspace_id).unwrap();
     assert_eq!(paths.len(), 2);
 
-    // Delete one path
-    assert!(
-        db.delete_workspace_path(ws.workspace_id, "/home/user/src/kaish")
-            .unwrap()
-    );
-    let paths = db.list_workspace_paths(ws.workspace_id).unwrap();
-    assert_eq!(paths.len(), 1);
-
     // Archive workspace
     assert!(db.archive_workspace(ws.workspace_id).unwrap());
     let active = db.list_workspaces().unwrap();

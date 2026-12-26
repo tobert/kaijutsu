@@ -247,10 +247,6 @@ impl World {
         };
         self.db.conn.query_row(&sql, [], |r| r.get(0)).unwrap()
     }
-
-    fn notes(&self, kind: &str) -> Vec<ContextCharacterMigrationNote> {
-        self.db.context_character_migration_report().unwrap().into_iter().filter(|n| n.kind == kind).collect()
-    }
 }
 
 /// A slot's content without its context, for comparing two contexts' copies.
