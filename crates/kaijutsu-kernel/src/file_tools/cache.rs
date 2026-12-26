@@ -3245,6 +3245,25 @@ mod tests {
         assert!(matches!(result, Err(FlushError::Backend(_))), "{result:?}");
         assert_eq!(vfs.read_all(Path::new(path)).await.unwrap(), b"first\n");
     }
+
+    /// Eviction takes only clean entries: a dirty one holds the only route to
+    /// writing its unsaved text.
+    #[tokio::test]
+    async fn eviction_passes_over_a_buffer_with_unsaved_text() {
+        let (vfs, mut cache) = tmp_cache().await;
+        cache.max_cached = 1;
+        let path = "/tmp/unsaved.txt";
+        vfs.write_all(Path::new(path), b"v1").await.unwrap();
+        cache.try_read_content(path).await.unwrap();
+        cache.create_or_replace(path, "unsaved", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+
+        vfs.write_all(Path::new("/tmp/other.txt"), b"o").await.unwrap();
+        cache.try_read_content("/tmp/other.txt").await.unwrap();
+
+        cache.flush_one(path).await.unwrap();
+        assert_eq!(vfs.read_all(Path::new(path)).await.unwrap(), b"unsaved");
+    }
 }
 
 #[cfg(test)]
