@@ -75,7 +75,6 @@ mod rc_plan_parity_wire;
 mod rc_reader_example_wire;
 mod rc_reseed_diff;
 mod reconnect_fsm;
-mod repair_order;
 mod roster_refresh_boot;
 mod rpc_integration;
 mod server_start_lock_order;

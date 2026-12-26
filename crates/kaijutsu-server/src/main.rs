@@ -262,11 +262,6 @@ enum Command {
         #[arg(long)]
         uri_only: bool,
     },
-    /// Block maintenance on kernel.db. Service stopped for any change.
-    Blocks {
-        #[command(subcommand)]
-        command: BlocksCommand,
-    },
     /// rc scripts. No running kernel needed.
     Rc {
         #[command(subcommand)]
@@ -341,22 +336,6 @@ enum SkillsCommand {
         /// flags would otherwise resolve.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand)]
-enum BlocksCommand {
-    /// Find tool results stored before their calls in every conversation
-    /// (archived ones included) and move damaged turns back into tick order.
-    /// Reports only unless --apply; --apply refuses while the service holds
-    /// the kernel lock. Exits nonzero while any result stays before its call.
-    RepairOrder {
-        /// Only contexts whose hex id starts with this prefix.
-        #[arg(long, value_name = "HEX")]
-        context: Option<String>,
-        /// Re-key the damaged runs. Back up kernel.db first.
-        #[arg(long)]
-        apply: bool,
     },
 }
 
@@ -483,13 +462,6 @@ async fn async_main() -> ExitCode {
             invert,
             uri_only,
         }) => cmd_pair_qr(host, port, as_name, name, host_key, invert, uri_only),
-        Some(Command::Blocks { command: BlocksCommand::RepairOrder { context, apply } }) => {
-            match kaijutsu_server::offline::repair_order(&kernel_data_dir(), context.as_deref(), apply) {
-                Ok(0) => ExitCode::SUCCESS,
-                Ok(_) => ExitCode::FAILURE,
-                Err(e) => { eprintln!("blocks repair-order: {e}"); ExitCode::FAILURE }
-            }
-        }
         Some(Command::Rc { command: RcCommand::Reseed { force, diff, dir } }) => {
             if diff {
                 return cmd_rc_diff(dir, config_root, &mount);
