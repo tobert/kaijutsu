@@ -3737,12 +3737,14 @@ uncovered = "allow"
         );
     }
 
-    /// The shipped reviewer configuration grants no static keys: a gate key
-    /// reads only the first argument, so every reviewer command stays
-    /// uncovered for the guardian (or a person) to judge the whole line.
-    /// The guardian profile and threshold are still wired for the reviewer rc.
+    /// The shipped reviewer configuration adds no static tier keys: gate keys
+    /// read only the first argument, so git, cargo, and other uncovered
+    /// commands go to the reviewer guardian (or a person) instead of a static
+    /// allow. Inherited [global] read-only allows still apply; these cases
+    /// are all uncovered. The guardian profile and threshold are wired for
+    /// the reviewer rc.
     #[test]
-    fn the_shipped_reviewer_routes_every_command_to_the_guardian() {
+    fn reviewer_git_cargo_and_unrelated_drift_stay_uncovered() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
         let reviewer = dir("reviewer");
         for source in [
@@ -3782,7 +3784,7 @@ uncovered = "allow"
 
     /// A guardian-only `[rc.<dir>.guardian]` section parses as that
     /// directory's table with no static tier keys: the profile and threshold
-    /// apply and every command stays uncovered for the guardian.
+    /// apply and these commands stay uncovered for the guardian.
     #[test]
     fn a_guardian_block_without_a_tier_section_enables_the_guardian_and_static_nothing() {
         let cfg = config("[rc.reviewer.guardian]\nprofile = \"reviewer\"\nallow_at = 0.75\n");

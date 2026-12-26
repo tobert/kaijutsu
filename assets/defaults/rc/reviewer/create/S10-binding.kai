@@ -5,8 +5,9 @@ set -e
 # tools and opens the person's shell box (`Broker::check_shell_facade`).
 kj binding allow "facade:shell"
 # Reads only: `builtin.file:read` grants the read tool without the instance's
-# edit and write tools. Protected-path restrictions are enforced by guardian
-# review of shell and delegated access, not by a separate file-tool path filter.
+# edit and write tools. `reviewer` is a cooperative read-only role: direct
+# `read` uses `WorkspaceGuard` (no reviewer-specific secret path filter),
+# while escalated shell commands and delegations are judged by the guardian.
 kj binding allow "builtin.file:read"
 kj binding allow "builtin.tasks"
 kj binding allow "builtin.tool_search"

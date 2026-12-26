@@ -210,13 +210,13 @@ allow = [
   "git branch",
 ]
 
-# A reviewer verifies without editing repository files. No static keys are
-# granted here: a gate key reads only the first argument, so `git diff`
-# would cover `--output` and `--ext-diff`, `cargo test` could run side
-# effects, and `cargo clippy` would cover `--fix`. Shell commands stay
-# uncovered for the reviewer guardian (or a person) to judge on the full
-# command line; `kj drift push` along the supervisor edge is allowed by that
-# rule, not by a config key here.
+# A reviewer is a cooperative read-only role. [rc.reviewer] adds no extra
+# static allows: a gate key reads only the first argument, so `git diff`
+# would cover `--output`/`--ext-diff`, `cargo test` could run side effects,
+# and `cargo clippy` would cover `--fix`. Git, cargo, and other uncovered
+# commands go to the reviewer guardian below (or a person); inherited
+# [global] read-only allows and the supervisor-edge `kj drift push` rule
+# still apply.
 [rc.reviewer.guardian]
 profile = "reviewer"
 allow_at = 0.75
