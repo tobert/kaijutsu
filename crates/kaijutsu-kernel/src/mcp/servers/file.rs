@@ -1071,7 +1071,7 @@ fn extract_context(content: &str, pos: usize, match_len: usize) -> String {
 /// to search a tree that resolves to the root — this one fires when the
 /// model asked for nothing of the sort and the system had no cwd to give it
 /// in the first place.
-fn refuse_missing_cwd(tool: &str) -> ExecResult {
+pub(super) fn refuse_missing_cwd(tool: &str) -> ExecResult {
     ExecResult::failure(
         1,
         format!(
@@ -1194,6 +1194,112 @@ mod tests {
         let names: Vec<String> = server.list_tools(&CallContext::test()).await.unwrap()
             .into_iter().map(|t| t.name).collect();
         assert_eq!(names, ["read", "view_image", "edit", "write", "glob"]);
+    }
+
+    /// Every file tool checks the caller's workspace: none reaches a path
+    /// outside it, and none changes a read-only path.
+    #[tokio::test]
+    async fn every_file_tool_honors_the_workspace_guard() {
+        let db = test_kernel_db();
+        let ctx = default_ctx();
+        let context = ctx.inv.context_id.unwrap();
+        {
+            let g = db.lock();
+            let owner = PrincipalId::system();
+            let workspace_id = g.get_or_create_default_workspace(owner).unwrap();
+            g.insert_document(&crate::kernel_db::DocumentRow {
+                document_id: context,
+                workspace_id,
+                doc_kind: DocumentKind::Conversation,
+                language: None,
+                path: None,
+                created_at: 0,
+                created_by: owner,
+            })
+            .unwrap();
+            g.insert_context(&crate::kernel_db::ContextRow {
+                context_id: context,
+                label: None,
+                system_prompt: None,
+                context_state: kaijutsu_types::ContextState::Live,
+                created_at: 0,
+                created_by: owner,
+                forked_from: None,
+                fork_kind: None,
+                archived_at: None,
+                workspace_id: Some(workspace_id),
+                preset_id: None,
+                concluded_at: None,
+                last_activity_at: None,
+                promoted_at: None,
+                demoted_at: None,
+                paused_at: None,
+                origin_host: None,
+                performer: None,
+                supervisor_ctx: None,
+                persona: None,
+                board_id: None,
+            })
+            .unwrap();
+            for (path, read_only) in [("/tmp/rw", false), ("/tmp/ro", true)] {
+                g.insert_workspace_path(&crate::kernel_db::WorkspacePathRow {
+                    workspace_id,
+                    path: path.into(),
+                    read_only,
+                    created_at: 0,
+                })
+                .unwrap();
+            }
+        }
+
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        for dir in ["/tmp/ro", "/tmp/out"] {
+            vfs.mkdir(std::path::Path::new(dir), 0o755).await.unwrap();
+            vfs.write_all(&std::path::Path::new(dir).join("a.txt"), b"before\n").await.unwrap();
+            vfs.write_all(&std::path::Path::new(dir).join("a.png"), b"\x89PNG\r\n\x1a\n").await.unwrap();
+        }
+        let cache = Arc::new(FileDocumentCache::new(blocks.clone(), vfs.clone(), db.clone()));
+        let server = FileToolsServer::new(
+            cache,
+            vfs.clone(),
+            Some(crate::file_tools::WorkspaceGuard::new(db.clone())),
+            db.clone(),
+            super::super::block::ImageStore {
+                documents: blocks,
+                cas: Arc::new(FileStore::at_path(tempfile::tempdir().unwrap().keep())),
+                turns: Default::default(),
+            },
+        );
+        let broker = Arc::new(Broker::new());
+        broker.register(Arc::new(server), InstancePolicy::default()).await.unwrap();
+
+        let outside = "outside workspace scope";
+        let read_only = "is read-only";
+        let edit = |path: &str| serde_json::json!({ "path": path, "old_string": "before", "new_string": "after" });
+        let write = |path: &str| serde_json::json!({ "path": path, "content": "after\n" });
+        for (tool, args, refusal) in [
+            ("read", serde_json::json!({ "path": "/tmp/out/a.txt" }), outside),
+            ("view_image", serde_json::json!({ "path": "/tmp/out/a.png" }), outside),
+            ("glob", serde_json::json!({ "pattern": "*.txt", "path": "/tmp/out" }), outside),
+            ("edit", edit("/tmp/out/a.txt"), outside),
+            ("write", write("/tmp/out/a.txt"), outside),
+            ("edit", edit("/tmp/ro/a.txt"), read_only),
+            ("write", write("/tmp/ro/a.txt"), read_only),
+            ("write", write("/tmp/ro/new.txt"), read_only),
+        ] {
+            let result = call_with_ctx(&broker, tool, args.clone(), &ctx).await;
+            let text = format!("{:?}", result.content);
+            assert!(result.is_error && text.contains(refusal), "{tool} {args}: {text}");
+        }
+
+        for path in ["/tmp/ro/a.txt", "/tmp/out/a.txt"] {
+            assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"before\n", "{path}");
+        }
+        assert!(!vfs.exists(std::path::Path::new("/tmp/ro/new.txt")).await);
+        let allowed = call_with_ctx(&broker, "read", serde_json::json!({ "path": "/tmp/ro/a.txt" }), &ctx).await;
+        assert!(!allowed.is_error, "a read-only path is still readable: {:?}", allowed.content);
     }
 
     async fn broker_with_file(path: &str, content: &str) -> (Arc<Broker>, Arc<FileDocumentCache>) {

@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use kaijutsu_cas::ContentStore;
 use kaijutsu_types::{BlockKind, ContentType, Role, Status, KIND_NAMES, ROLE_NAMES, STATUS_NAMES};
 
-use crate::block_tools::translate::{line_range_to_char_range, line_to_char_offset};
+use crate::block_tools::{CommitEditError, EditError, EditOp as LineEdit, commit_block_edit};
 use super::effect::{Classify, Effect};
 use super::refs::resolve_context_arg;
 use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
@@ -1476,15 +1476,8 @@ impl KjDispatcher {
         )
     }
 
-    /// Edit a block via a single line-based operation. Mirrors a single
-    /// `EditOp` from MCP `block_edit`. CAS-validated when `--expected` is
-    /// provided on Replace; line indices are 0-indexed and half-open.
-    ///
-    /// Offsets are CHAR units throughout (`line_to_char_offset` /
-    /// `line_range_to_char_range`): `edit_text_as` feeds the block text layer,
-    /// which bounds-checks against `chars().count()` and splices at char
-    /// positions — byte offsets from multibyte content splice at the wrong
-    /// place or trip that check spuriously (the June file-tools bug class).
+    /// Edit a block with one line op, committed the way the `block_edit` tool
+    /// commits.
     fn block_edit(&self, id_str: &str, op: EditOp, caller: &KjCaller) -> KjResult {
         let block_id = match self.resolve_block_id(id_str, None, caller) {
             Ok(id) => id,
@@ -1492,99 +1485,41 @@ impl KjDispatcher {
         };
         let ctx_id = block_id.context_id;
 
-        // Fetch current content for offset translation + CAS checks. The op
-        // is small; reading the snapshot once is cheap relative to the edit.
-        let snap = match self
-            .blocks
-            .non_draft_snapshots(ctx_id)
-            .ok()
-            .and_then(|v| v.into_iter().find(|b| b.id == block_id))
-        {
-            Some(s) => s,
-            None => {
+        let (op, op_label) = match op {
+            EditOp::Insert { line, content } => (LineEdit::Insert { line, content }, "insert"),
+            EditOp::Delete { start_line, end_line } => (LineEdit::Delete { start_line, end_line }, "delete"),
+            EditOp::Replace { start_line, end_line, content, expected } => (
+                LineEdit::Replace { start_line, end_line, content, expected_text: expected },
+                "replace",
+            ),
+        };
+
+        // The performer authors the edit, not the requester — same rule as
+        // block_append (docs/approval-identity.md, "Three identities").
+        let splice = match commit_block_edit(&self.blocks, ctx_id, &block_id, &[op], caller.inv.actor_id) {
+            Ok(mut splices) => splices.remove(0),
+            Err(CommitEditError::NotFound(_)) => {
                 return KjResult::Err(format!(
                     "kj block edit: block '{id_str}' not found in {}",
                     ctx_id.to_hex()
                 ));
             }
+            Err(CommitEditError::Op { source: source @ EditError::ContentMismatch { .. }, .. }) => {
+                return KjResult::Err(format!("kj block edit {op_label}: CAS mismatch — {source}"));
+            }
+            Err(CommitEditError::Op { source, .. }) => {
+                return KjResult::Err(format!("kj block edit {op_label}: {source}"));
+            }
+            Err(CommitEditError::Store(e)) => return KjResult::Err(format!("kj block edit: {e}")),
         };
-        let content = snap.content.clone();
-
-        // Translate the op into (pos, insert_text, delete_len) — CHAR units.
-        let (pos, insert_text, delete_len, op_label) = match op {
-            EditOp::Insert { line, content: text } => {
-                let pos = match line_to_char_offset(&content, line) {
-                    Ok(p) => p,
-                    Err(e) => return KjResult::Err(format!("kj block edit insert: {e}")),
-                };
-                let text_with_nl = if text.ends_with('\n') || content.is_empty() {
-                    text
-                } else {
-                    format!("{text}\n")
-                };
-                (pos, text_with_nl, 0usize, "insert")
-            }
-            EditOp::Delete {
-                start_line,
-                end_line,
-            } => {
-                let (start, end) = match line_range_to_char_range(&content, start_line, end_line) {
-                    Ok(pair) => pair,
-                    Err(e) => return KjResult::Err(format!("kj block edit delete: {e}")),
-                };
-                if start >= end {
-                    // Empty range — treat as a no-op success rather than an
-                    // error. Matches MCP block_edit which silently no-ops here.
-                    let record = serde_json::json!({
-                        "block_id": id_str,
-                        "context_id": ctx_id.to_hex(),
-                        "op": "delete",
-                        "no_op": true,
-                    });
-                    return KjResult::ok_with_data("(no-op: empty range)\n".to_string(), record);
-                }
-                (start, String::new(), end - start, "delete")
-            }
-            EditOp::Replace {
-                start_line,
-                end_line,
-                content: text,
-                expected,
-            } => {
-                if let Some(ref want) = expected
-                    && let Err(e) = crate::block_tools::translate::validate_expected_text(
-                        &content,
-                        start_line,
-                        end_line,
-                        want,
-                    )
-                {
-                    return KjResult::Err(format!("kj block edit replace: CAS mismatch — {e}"));
-                }
-                let (start, end) = match line_range_to_char_range(&content, start_line, end_line) {
-                    Ok(pair) => pair,
-                    Err(e) => return KjResult::Err(format!("kj block edit replace: {e}")),
-                };
-                let text_with_nl = if text.ends_with('\n') || text.is_empty() {
-                    text
-                } else {
-                    format!("{text}\n")
-                };
-                (start, text_with_nl, end - start, "replace")
-            }
-        };
-
-        // The performer authors the edit, not the requester — same rule as
-        // block_append (docs/approval-identity.md, "Three identities").
-        if let Err(e) = self.blocks.edit_text_as(
-            ctx_id,
-            &block_id,
-            pos,
-            &insert_text,
-            delete_len,
-            Some(caller.inv.actor_id),
-        ) {
-            return KjResult::Err(format!("kj block edit: {e}"));
+        if splice.insert.is_empty() && splice.delete == 0 && op_label == "delete" {
+            let record = serde_json::json!({
+                "block_id": id_str,
+                "context_id": ctx_id.to_hex(),
+                "op": "delete",
+                "no_op": true,
+            });
+            return KjResult::ok_with_data("(no-op: empty range)\n".to_string(), record);
         }
 
         let new_len = self
@@ -1595,20 +1530,19 @@ impl KjDispatcher {
             .map(|s| s.content.len())
             .unwrap_or(0);
 
-        // Units are CHARS, matching what the splice actually did — the old
-        // `inserted_bytes`/`deleted_bytes` labels were byte counts fed to a
-        // char-indexed layer (the bug this rename rode in with).
-        let inserted_chars = insert_text.chars().count();
+        // Units are chars, the units of the splice.
+        let inserted_chars = splice.insert.chars().count();
+        let deleted_chars = splice.delete;
         let record = serde_json::json!({
             "block_id": id_str,
             "context_id": ctx_id.to_hex(),
             "op": op_label,
             "inserted_chars": inserted_chars,
-            "deleted_chars": delete_len,
+            "deleted_chars": deleted_chars,
             "content_length": new_len,
         });
         KjResult::ok_with_data(
-            format!("{op_label}: +{inserted_chars}/-{delete_len} chars (total {new_len})\n"),
+            format!("{op_label}: +{inserted_chars}/-{deleted_chars} chars (total {new_len})\n"),
             record,
         )
     }
@@ -4517,6 +4451,62 @@ mod tests {
             .find(|b| b.id == bid)
             .unwrap();
         assert_eq!(snap.content, "first\nsecond\nthird", "got: {:?}", snap.content);
+    }
+
+    /// An edit is authored by the performer, not by whoever asked for it.
+    #[tokio::test]
+    async fn block_edit_is_attributed_to_the_performer() {
+        let d = test_dispatcher().await;
+        let requester = PrincipalId::new();
+        let ctx = register_context_with_doc(&d, Some("c"), requester);
+        let mut c = performer_caller(&d, ctx);
+        c.inv.principal_id = requester;
+        assert_ne!(c.inv.actor_id, requester);
+        let bid = insert_text_block(&d, ctx, "first");
+
+        let result = d
+            .dispatch(
+                &[s("block"), s("edit"), bid.to_key(), s("replace"), s("--start"), s("1"), s("--end"), s("1"), s("--content"), s("new")],
+                &c,
+            )
+            .await;
+
+        assert!(result.is_ok(), "{}", result.message());
+        assert_eq!(d.block_store().get(ctx).unwrap().doc.principal_id(), c.inv.actor_id);
+    }
+
+    /// The line numbers are read from the text before the edit. A write that
+    /// lands in between moves that text, so the edit is refused.
+    #[tokio::test]
+    async fn block_edit_refuses_when_the_text_moved_underneath() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context_with_doc(&d, Some("c"), principal);
+        let mut c = performer_caller(&d, ctx);
+        c.inv.principal_id = principal;
+        let bid = insert_text_block(&d, ctx, "first\nsecond\nthird");
+
+        let store = d.block_store().clone();
+        let other = store.clone();
+        store.before_next_text_edit(move || {
+            other.edit_text(ctx, &bid, 0, "zeroth\n", 0).unwrap();
+        });
+        let result = d
+            .dispatch(
+                &[
+                    s("block"), s("edit"), bid.to_key(), s("replace"),
+                    s("--start"), s("2"), s("--end"), s("2"), s("--content"), s("SECOND"),
+                ],
+                &c,
+            )
+            .await;
+
+        assert!(
+            matches!(&result, KjResult::Err(message) if message.contains("changed while the edit was prepared")),
+            "{result:?}"
+        );
+        let snap = d.block_store().get_block_snapshot(ctx, &bid).unwrap().unwrap();
+        assert_eq!(snap.content, "zeroth\nfirst\nsecond\nthird", "only the other write lands");
     }
 
     #[tokio::test]

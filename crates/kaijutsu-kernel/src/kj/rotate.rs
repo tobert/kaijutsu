@@ -541,7 +541,10 @@ impl KjDispatcher {
         // and no turn will settle one: a recorded rotation is one whose turn
         // ended without settling it. Abandon it before starting another.
         if let Some(stale) = self.orphaned_rotation_of(predecessor.context_id) {
-            let tracks = self.attached_tracks(predecessor.context_id).unwrap_or_default();
+            let tracks = match self.attached_tracks(predecessor.context_id) {
+                Ok(tracks) => tracks,
+                Err(e) => return KjResult::Err(format!("kj context rotate: {e}; nothing changed")),
+            };
             self.abandon_orphaned_rotation(predecessor.context_id, stale, &tracks, "was never settled; its turn ended first");
         }
 
@@ -1084,7 +1087,13 @@ impl KjDispatcher {
         if self.orphaned_rotation_of(predecessor) != Some(rotation.successor) {
             return;
         }
-        let tracks = self.attached_tracks(predecessor).unwrap_or_default();
+        let tracks = match self.attached_tracks(predecessor) {
+            Ok(tracks) => tracks,
+            Err(e) => {
+                tracing::error!(context = %predecessor.short(), "the unsettled rotation is left for a later pass: {e}");
+                return;
+            }
+        };
         self.abandon_orphaned_rotation(predecessor, rotation.successor, &tracks, "was never settled; its turn ended first");
     }
 

@@ -240,6 +240,17 @@ struct CachedBinding {
     binding: ContextToolBinding,
 }
 
+/// How often a binding read-modify-write is retried when another write lands
+/// between its read and its write.
+pub(crate) const BINDING_WRITE_ATTEMPTS: usize = 8;
+
+pub(crate) fn binding_kept_changing(context: ContextId) -> McpError {
+    McpError::BindingNotPersisted {
+        context,
+        reason: "other writes kept landing first; nothing was written. Try again".into(),
+    }
+}
+
 pub struct Broker {
     instances: RwLock<HashMap<InstanceId, Arc<dyn McpServerLike>>>,
     bindings: RwLock<HashMap<ContextId, CachedBinding>>,
@@ -267,6 +278,13 @@ pub struct Broker {
     resource_parents: Mutex<HashMap<(ContextId, InstanceId, String), BlockId>>,
     /// Builtin hook registry looked up by name (wire omits `Arc<dyn Hook>`).
     builtin_hooks: BuiltinHookRegistry,
+    /// Fails the next binding read once, as a transient database error would.
+    #[cfg(test)]
+    fail_next_binding_read: std::sync::atomic::AtomicBool,
+    /// Runs once before the next binding write: the point where another writer
+    /// can land after the binding was read.
+    #[cfg(test)]
+    before_binding_write: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Kernel DB handle for persisting bindings and hooks (`None` = in-memory only).
     db: RwLock<Option<DbHandle>>,
     /// Weak handle to owning kernel (`Weak` breaks `Kernel -> Broker -> Kernel` cycle).
@@ -412,6 +430,10 @@ impl Broker {
             uri_locks: std::sync::Mutex::new(HashMap::new()),
             resource_parents: Mutex::new(HashMap::new()),
             builtin_hooks: BuiltinHookRegistry::new(),
+            #[cfg(test)]
+            fail_next_binding_read: Default::default(),
+            #[cfg(test)]
+            before_binding_write: Default::default(),
             db: RwLock::new(None),
             kernel: RwLock::new(None),
             kj_dispatcher: RwLock::new(None),
@@ -550,84 +572,6 @@ impl Broker {
         }
     }
 
-    /// Insert a shared hook script.
-    pub async fn insert_hook_script(
-        &self,
-        row: crate::kernel_db::HookScriptRow,
-    ) -> McpResult<crate::kernel_db::HookScriptRow> {
-        let db = self.db.read().await.clone().ok_or_else(|| McpError::InstanceDown {
-            instance: InstanceId::new("builtin.hooks"),
-            reason: "no DB wired; cannot persist hook scripts".to_string(),
-        })?;
-        let guard = db.lock();
-        guard.insert_hook_script(&row).map_err(|e| McpError::Protocol(format!("insert_hook_script: {e}")))?;
-        Ok(row)
-    }
-
-    /// Update a script body (live hook entries keep their install-time snapshot until re-hydrate).
-    pub async fn update_hook_script(
-        &self,
-        script_id: &str,
-        body: &str,
-        description: Option<&str>,
-    ) -> McpResult<bool> {
-        let db = self.db.read().await.clone().ok_or_else(|| McpError::InstanceDown {
-            instance: InstanceId::new("builtin.hooks"),
-            reason: "no DB wired; cannot update hook scripts".to_string(),
-        })?;
-        let guard = db.lock();
-        guard
-            .update_hook_script(script_id, body, description)
-            .map_err(|e| McpError::Protocol(format!("update_hook_script: {e}")))
-    }
-
-    /// List all shared hook scripts in the DB.
-    pub async fn list_hook_scripts(
-        &self,
-    ) -> McpResult<Vec<crate::kernel_db::HookScriptRow>> {
-        let db = self.db.read().await.clone().ok_or_else(|| McpError::InstanceDown {
-            instance: InstanceId::new("builtin.hooks"),
-            reason: "no DB wired".to_string(),
-        })?;
-        let guard = db.lock();
-        guard.list_all_hook_scripts().map_err(|e| McpError::Protocol(format!("list_hook_scripts: {e}")))
-    }
-
-    /// Delete a shared hook script (fails if any persisted hook still references it).
-    pub async fn delete_hook_script(&self, script_id: &str) -> McpResult<bool> {
-        let db = self.db.read().await.clone().ok_or_else(|| McpError::InstanceDown {
-            instance: InstanceId::new("builtin.hooks"),
-            reason: "no DB wired".to_string(),
-        })?;
-        let guard = db.lock();
-        let refs = guard
-            .count_hooks_referencing_script(script_id)
-            .map_err(|e| McpError::Protocol(format!("delete_hook_script: {e}")))?;
-        if refs > 0 {
-            return Err(McpError::Protocol(format!(
-                "hook script '{script_id}' is referenced by {refs} hook(s); \
-                 drop the referencing hooks before deleting"
-            )));
-        }
-        guard
-            .delete_hook_script(script_id)
-            .map_err(|e| McpError::Protocol(format!("delete_hook_script: {e}")))
-    }
-
-    /// Persist a hook entry before mutating the in-memory table (`Ok(())` when no DB is wired).
-    pub async fn persist_hook_insert(
-        &self,
-        phase: McpHookPhase,
-        entry: &HookEntry,
-    ) -> crate::kernel_db::KernelDbResult<()> {
-        let db = match self.db.read().await.clone() {
-            Some(h) => h,
-            None => return Ok(()),
-        };
-        let row = super::hook_persist::entry_to_row(phase, entry);
-        db.lock().insert_hook(&row)
-    }
-
     /// Delete a hook from DB before mutating in-memory `HookTables` (idempotent; no-op without DB).
     pub async fn persist_hook_delete(
         &self,
@@ -694,36 +638,44 @@ impl Broker {
             .await
             .insert(id.clone(), Arc::new(Semaphore::new(permits)));
 
-        // Snapshot the initial tool list for future diffs.
-        let initial_tools = server
-            .list_tools(&CallContext::system())
-            .await
-            .unwrap_or_default();
-        self.tool_snapshots
-            .lock()
-            .await
-            .insert(id.clone(), initial_tools.clone());
-
+        // Snapshot the initial tool list for future diffs. A list that cannot be
+        // fetched is unknown, not empty: announce nothing, and keep what a
+        // restarting instance last listed for the next diff.
+        let listed = server.list_tools(&CallContext::system()).await;
         // Restarting instances emit only their tool delta; fresh ones emit one coalesced ToolAdded block.
         let parked = self.parked_snapshots.lock().await.remove(&id);
-        if let Some(before) = parked {
-            if emit_tool_added {
-                let delta = tool_delta(&before, &initial_tools);
-                self.emit_restart_notice(&id, &delta, initial_tools.len()).await;
-                self.emit_tool_delta(&id, delta).await;
+        match listed {
+            Err(e) => {
+                tracing::warn!(instance = %id, error = ?e, "could not fetch the tool list at registration");
+                if let Some(before) = parked {
+                    self.tool_snapshots.lock().await.insert(id.clone(), before);
+                }
             }
-        } else if emit_tool_added && !initial_tools.is_empty() {
-            let names: Vec<String> = initial_tools.iter().map(|t| t.name.clone()).collect();
-            let count = names.len();
-            let payload = NotificationPayload {
-                instance: id.as_str().to_string(),
-                kind: kaijutsu_types::NotificationKind::ToolAdded,
-                level: None,
-                tools: names,
-                count: Some(count),
-                detail: None,
-            };
-            self.emit_for_bindings(&id, payload).await;
+            Ok(initial_tools) => {
+                self.tool_snapshots
+                    .lock()
+                    .await
+                    .insert(id.clone(), initial_tools.clone());
+                if let Some(before) = parked {
+                    if emit_tool_added {
+                        let delta = tool_delta(&before, &initial_tools);
+                        self.emit_restart_notice(&id, &delta, initial_tools.len()).await;
+                        self.emit_tool_delta(&id, delta).await;
+                    }
+                } else if emit_tool_added && !initial_tools.is_empty() {
+                    let names: Vec<String> = initial_tools.iter().map(|t| t.name.clone()).collect();
+                    let count = names.len();
+                    let payload = NotificationPayload {
+                        instance: id.as_str().to_string(),
+                        kind: kaijutsu_types::NotificationKind::ToolAdded,
+                        level: None,
+                        tools: names,
+                        count: Some(count),
+                        detail: None,
+                    };
+                    self.emit_for_bindings(&id, payload).await;
+                }
+            }
         }
 
         // Abort any displaced pump so re-registering the same id stops polling the old stream.
@@ -906,7 +858,7 @@ impl Broker {
         context_id: ContextId,
         binding: ContextToolBinding,
     ) -> McpResult<()> {
-        self.set_binding_inner(context_id, binding, None).await
+        self.set_binding_inner(context_id, binding, None, None).await.map(drop)
     }
 
     /// [`Self::set_binding`] that also replaces the context's grant basis, in
@@ -917,7 +869,36 @@ impl Broker {
         binding: ContextToolBinding,
         basis: &ContextToolBinding,
     ) -> McpResult<()> {
-        self.set_binding_inner(context_id, binding, Some(basis)).await
+        self.set_binding_inner(context_id, binding, Some(basis), None).await.map(drop)
+    }
+
+    /// The stored binding with its checks attached, and the generation it was
+    /// read at, for a caller that will write a changed copy back with
+    /// [`Self::set_binding_if_unchanged`].
+    pub(crate) async fn binding_for_update(&self, context_id: &ContextId) -> McpResult<(ContextToolBinding, u64)> {
+        #[cfg(test)]
+        self.injected_read_failure(context_id)?;
+        let Some(db) = self.db.read().await.clone() else {
+            let cached = self.bindings.read().await.get(context_id).map(|c| c.binding.clone());
+            return Ok((cached.unwrap_or_default(), 0));
+        };
+        let read = db
+            .lock()
+            .binding_read(*context_id)
+            .map_err(|e| McpError::BindingUnavailable { context: *context_id, reason: e.to_string() })?;
+        Ok((read.binding.unwrap_or_default(), read.generation))
+    }
+
+    /// [`Self::set_binding`], only if the binding is still at `read_at`.
+    /// `false` means another write landed and nothing was written: read again,
+    /// repeat the checks, and retry.
+    pub(crate) async fn set_binding_if_unchanged(
+        self: &Arc<Self>,
+        context_id: ContextId,
+        binding: ContextToolBinding,
+        read_at: u64,
+    ) -> McpResult<bool> {
+        self.set_binding_inner(context_id, binding, None, Some(read_at)).await
     }
 
     async fn set_binding_inner(
@@ -925,7 +906,16 @@ impl Broker {
         context_id: ContextId,
         binding: ContextToolBinding,
         basis: Option<&ContextToolBinding>,
-    ) -> McpResult<()> {
+        expected: Option<u64>,
+    ) -> McpResult<bool> {
+        #[cfg(test)]
+        {
+            let write = self.before_binding_write.lock().unwrap().take();
+            if let Some(write) = write {
+                write();
+            }
+        }
+
         let old = self
             .bindings
             .read()
@@ -946,7 +936,9 @@ impl Broker {
             .collect();
 
         // Persist first so `Ok` guarantees durability across restarts.
-        let generation = self.persist_binding(context_id, &binding, basis).await?;
+        let Some(generation) = self.persist_binding_at(context_id, &binding, basis, expected).await? else {
+            return Ok(false);
+        };
 
         self.cache_binding(context_id, generation, Self::stored_only(binding.clone())).await;
 
@@ -955,7 +947,7 @@ impl Broker {
 
         // Tear down subscriptions after updating the binding map.
         self.teardown_subscriptions_for_context(context_id, &departed).await;
-        Ok(())
+        Ok(true)
     }
 
     /// Drop one context's resource subscriptions to `departed` instances, unsubscribing
@@ -1084,16 +1076,21 @@ impl Broker {
 
     /// Add an instance to a context's binding (idempotent).
     pub async fn bind(self: &Arc<Self>, context_id: ContextId, instance: InstanceId) -> McpResult<()> {
-        let mut binding = self.binding_checked(&context_id).await?;
-        // The write check only sees entries new to the stored rows. A revoked
-        // instance whose row is still stored (a `context-servers` revocation
-        // keeps its rows) must not report success while every tool is denied.
-        let cap = Capability::Instance(instance.clone());
-        if let Some(revoked) = binding.revoked.iter().find(|r| r.covers_in(&cap, binding.effective_scope())) {
-            return Err(McpError::BindingNotPersisted { context: context_id, reason: revoked_reason(&cap, revoked) });
+        for _ in 0..BINDING_WRITE_ATTEMPTS {
+            let (mut binding, read_at) = self.binding_for_update(&context_id).await?;
+            // The write check only sees entries new to the stored rows. A revoked
+            // instance whose row is still stored (a `context-servers` revocation
+            // keeps its rows) must not report success while every tool is denied.
+            let cap = Capability::Instance(instance.clone());
+            if let Some(revoked) = binding.revoked.iter().find(|r| r.covers_in(&cap, binding.effective_scope())) {
+                return Err(McpError::BindingNotPersisted { context: context_id, reason: revoked_reason(&cap, revoked) });
+            }
+            binding.allow(instance.clone());
+            if self.set_binding_if_unchanged(context_id, binding, read_at).await? {
+                return Ok(());
+            }
         }
-        binding.allow(instance);
-        self.set_binding(context_id, binding).await
+        Err(binding_kept_changing(context_id))
     }
 
     /// Remove an instance from a context's binding (idempotent) and evict its `name_map` entries.
@@ -1115,30 +1112,43 @@ impl Broker {
         instance: &InstanceId,
         record_revocation: bool,
     ) -> McpResult<()> {
-        let mut binding = self.binding_checked(&context_id).await?;
-        let cap = Capability::Instance(instance.clone());
-        let held = binding.allows(&cap);
-        binding.revoke(instance);
-        // A converted context keeps what was taken from it, as `kj binding
-        // revoke` does; a revoke that changes nothing effective is not recorded.
-        let mut undo = None;
-        if record_revocation && held && !binding.allows(&cap) {
-            if let Some(db) = self.db.read().await.clone() {
-                let guard = db.lock();
-                let recorded = guard.context_is_converted(context_id).and_then(|converted| {
-                    if converted { guard.record_binding_revocation(context_id, instance.as_str()).map(Some) } else { Ok(None) }
-                });
-                undo = recorded.map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
+        for _ in 0..BINDING_WRITE_ATTEMPTS {
+            let (mut binding, read_at) = self.binding_for_update(&context_id).await?;
+            let cap = Capability::Instance(instance.clone());
+            let held = binding.allows(&cap);
+            binding.revoke(instance);
+            // A converted context keeps what was taken from it, as `kj binding
+            // revoke` does; a revoke that changes nothing effective is not recorded.
+            let mut undo = None;
+            if record_revocation && held && !binding.allows(&cap) {
+                if let Some(db) = self.db.read().await.clone() {
+                    let guard = db.lock();
+                    let recorded = guard.context_is_converted(context_id).and_then(|converted| {
+                        if converted { guard.record_binding_revocation(context_id, instance.as_str()).map(Some) } else { Ok(None) }
+                    });
+                    undo = recorded.map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
+                }
             }
+            let result = self.set_binding_if_unchanged(context_id, binding, read_at).await;
+            if matches!(result, Ok(true)) {
+                return Ok(());
+            }
+            // Nothing was written, so take the recorded revocation back.
+            if let Some(undo) = &undo
+                && let Some(db) = self.db.read().await.clone()
+                && let Err(undo_error) = db.lock().undo_binding_revocation(context_id, undo)
+            {
+                tracing::error!(context_id = %context_id, instance = %instance, error = %undo_error,
+                    "an unwritten unbind left its revocation recorded");
+                let cause = result.err().unwrap_or_else(|| binding_kept_changing(context_id));
+                return Err(McpError::BindingNotPersisted {
+                    context: context_id,
+                    reason: format!("{cause}. The revocation is still recorded because it could not be removed: {undo_error}"),
+                });
+            }
+            result?;
         }
-        let result = self.set_binding(context_id, binding).await;
-        if result.is_err()
-            && let Some(undo) = &undo
-            && let Some(db) = self.db.read().await.clone()
-        {
-            let _ = db.lock().undo_binding_revocation(context_id, undo);
-        }
-        result
+        Err(binding_kept_changing(context_id))
     }
 
     /// Expand a binding into `(instance, tool_name)` pairs using `tool_snapshots`.
@@ -1214,10 +1224,9 @@ impl Broker {
     /// D-56: walk `list_tools` hook entries and strip any `KernelTool`
     /// whose `(instance, name)` matches a `Deny` entry. `Log` fires a
     /// `tracing::event!` and keeps the tool. `BuiltinInvoke` /
-    /// `ShortCircuit` / `Kaish` are rejected at `hook_add` time (D-56,
-    /// `validate_action_for_phase`) so they never reach this path;
-    /// unreachable arms are skipped here rather than panicking, since
-    /// a broker loaded with pre-D-56 state could in principle carry one.
+    /// `ShortCircuit` / `Kaish` are rejected by `kj hook add`
+    /// (`validate_action_for_phase`); a stored row that carries one anyway is
+    /// skipped here rather than panicking.
     async fn apply_list_tools_filter(&self, ctx: &CallContext, tools: &mut Vec<KernelTool>) {
         let entries = {
             let guard = self.hooks.read().await;
@@ -1313,19 +1322,9 @@ impl Broker {
         });
     }
 
-    /// Persist a binding to the kernel DB (no-op without DB; cache updates only on `Ok`).
-    /// Returns the context's binding generation after the write.
-    async fn persist_binding(
-        &self,
-        context_id: ContextId,
-        binding: &ContextToolBinding,
-        basis: Option<&ContextToolBinding>,
-    ) -> McpResult<u64> {
-        Ok(self.persist_binding_at(context_id, binding, basis, None).await?.unwrap_or(0))
-    }
-
-    /// [`Self::persist_binding`] as a compare-and-set: with `expected`, the
-    /// write happens only when the context's binding generation is still that
+    /// Persist a binding to the kernel DB (no-op without DB) and return the
+    /// context's binding generation after the write. With `expected`, this is a
+    /// compare-and-set: the write happens only when the context's binding generation is still that
     /// value, else nothing is written and the result is `None`. A caller that
     /// derived `binding` from a read at `expected` cannot then undo a write or
     /// reset that landed after the read.
@@ -1426,6 +1425,24 @@ impl Broker {
             })
     }
 
+    #[cfg(test)]
+    fn injected_read_failure(&self, context_id: &ContextId) -> McpResult<()> {
+        if self.fail_next_binding_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(McpError::BindingUnavailable { context: *context_id, reason: "injected read failure".into() });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_next_binding_write(&self, write: impl FnOnce() + Send + 'static) {
+        *self.before_binding_write.lock().unwrap() = Some(Box::new(write));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_read_for_test(&self) {
+        self.fail_next_binding_read.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Forget every cached binding, so the next read comes from the database.
     #[cfg(test)]
     pub(crate) async fn forget_cached_bindings_for_test(&self) {
@@ -1524,6 +1541,12 @@ impl Broker {
         }
     }
 
+    /// [`Self::binding`] for a caller that reports what it finds: `None` is a
+    /// context with no binding, and a failed read is an error.
+    pub(crate) async fn binding_if_any(&self, context_id: &ContextId) -> McpResult<Option<ContextToolBinding>> {
+        Ok(self.binding_with_generation(context_id).await?.map(|(binding, _)| binding))
+    }
+
     /// Like [`Self::binding`], surfacing DB read errors instead of treating them as unbound.
     pub async fn binding_checked(&self, context_id: &ContextId) -> McpResult<ContextToolBinding> {
         Ok(self.binding_with_generation(context_id).await?.map(|(binding, _)| binding).unwrap_or_default())
@@ -1532,6 +1555,8 @@ impl Broker {
     /// The binding with its checks attached and the generation it is current
     /// at. Never older than a committed prune or binding write.
     async fn binding_with_generation(&self, context_id: &ContextId) -> McpResult<Option<(ContextToolBinding, u64)>> {
+        #[cfg(test)]
+        self.injected_read_failure(context_id)?;
         if let Some(found) = self.cached_binding(context_id).await? {
             return Ok(Some(found));
         }
@@ -2043,7 +2068,10 @@ impl Broker {
         }
         // Reused by `run_kaish_hook` for `KJ_TOOL_PLAN` tier stamping to avoid reloading.
         let mut early_gate_config: Option<crate::kj::gate_policy::GateConfig> = None;
-        // Gate policy fast-path: allow-tier/read-only shell programs skip PreCall hooks; deny-tier refuses here.
+        // Gate policy. It refuses any server's `shell` or `shell_readonly`. An
+        // allow verdict skips the PreCall hooks only on the kernel's own
+        // shells: the policy reads kaish, and another server's tool of the
+        // same name may run something else.
         if phase == McpHookPhase::PreCall
             && matches!(params.tool.as_str(), "shell" | "shell_readonly")
             && let Some(command) = params.arguments.get("command").and_then(|v| v.as_str())
@@ -2088,7 +2116,10 @@ impl Broker {
             };
             match policy.verdict() {
                 approval_ledger::types::AskVerdict::Allow => {
-                    return Ok(PhaseOutcome::Continue);
+                    if super::servers::shell::KernelShell::named(params.instance.as_str(), &params.tool).is_some() {
+                        return Ok(PhaseOutcome::Continue);
+                    }
+                    early_gate_config = Some(config.clone());
                 }
                 approval_ledger::types::AskVerdict::Deny => {
                     let reason = policy.describe_planned(&statements, false);
@@ -2855,9 +2886,8 @@ impl Broker {
     //
     // Runtime shell owners call these methods around captured kaish execution
     // because that execution does not enter `Broker::call_tool`. They receive
-    // the same PreCall/PostCall/OnError verdict as a `shell_write` tool call,
-    // matched as `instance: builtin.shell_write, tool: shell_write,
-    // args: {command}`.
+    // the same PreCall/PostCall/OnError verdict as a `shell` tool call,
+    // matched as `instance: builtin.shell, tool: shell, args: {command}`.
     //
     // Deliberately NOT a full reroute through `call_tool`: these RPC paths
     // stream output, register a cancel token, and write directly to context
@@ -2867,9 +2897,8 @@ impl Broker {
     // integration this shape calls for.
 
     /// Instance/tool identity used to match a direct kaish exec against the
-    /// broker's hook tables — the same identity `builtin.shell_write`'s real
-    /// tool call presents, so a hook written against `shell_write` fires on
-    /// both paths without change.
+    /// broker's hook tables — the identity `builtin.shell`'s real tool call
+    /// presents, so a hook written against `shell` fires on both paths.
     const SHELL_INSTANCE: &'static str = "builtin.shell";
     const SHELL_TOOL: &'static str = "shell";
 
@@ -2892,8 +2921,7 @@ impl Broker {
         }
     }
 
-    /// Run `PreCall` against `command` as if it were a `shell_write` tool
-    /// call. The caller must honor the verdict before running anything:
+    /// Run `PreCall` against `command` as if it were a `shell` tool call. The caller must honor the verdict before running anything:
     /// `Proceed` runs the command normally, `ShortCircuit` substitutes the
     /// synthetic result and never runs the command, `Denied` refuses the
     /// call outright (a real "no" or a broken control — see
@@ -4899,6 +4927,8 @@ mod tests {
         /// a test can keep observing it after the server itself is moved
         /// into the broker (and, on `unregister`, dropped).
         shutdown_calls: Arc<std::sync::atomic::AtomicUsize>,
+        /// `list_tools` errors, as a server that is up but not answering does.
+        fail_list: bool,
     }
 
     impl MockServer {
@@ -4910,7 +4940,13 @@ mod tests {
                 on_call: Arc::new(|_p| Box::pin(async { Ok(KernelToolResult::text("ok")) })),
                 notif_tx,
                 shutdown_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                fail_list: false,
             }
+        }
+
+        fn failing_list(mut self) -> Self {
+            self.fail_list = true;
+            self
         }
 
         /// A handle a test can keep past the point where the server itself
@@ -4972,6 +5008,9 @@ mod tests {
         }
 
         async fn list_tools(&self, _ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
+            if self.fail_list {
+                return Err(McpError::Protocol("tools/list failed".into()));
+            }
             Ok(self.tools.lock().unwrap().clone())
         }
 
@@ -5066,9 +5105,9 @@ mod tests {
 
     /// The RPC shell (the human shell box, `kaijutsu-mcp`'s `shell`) runs for
     /// a context holding either shell facade, while the model's roster still
-    /// follows each facade alone: a coder with only `shell_write` keeps its
+    /// follows each facade alone: a coder with only `facade:shell` keeps its
     /// person's shell box and gets one shell tool. The facade chooses the
-    /// shell: `shell` alone is read-only, `shell_write` is writable.
+    /// shell: `shell_readonly` alone is read-only, `shell` is writable.
     #[tokio::test]
     async fn the_rpc_shell_accepts_either_shell_facade() {
         use crate::runtime::context_shell::ShellPolicy;
@@ -6259,6 +6298,8 @@ mod tests {
                 uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
+                fail_next_binding_read: Default::default(),
+                before_binding_write: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
@@ -6440,6 +6481,57 @@ mod tests {
         assert!(detail.contains("unchanged"), "{detail}");
     }
 
+    /// A restarted server whose tool list cannot be fetched has not dropped its
+    /// tools: nothing is announced, and the next list is compared with the last
+    /// one that was read.
+    #[tokio::test]
+    async fn a_restart_that_cannot_list_tools_announces_no_removal() {
+        let (broker, store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "svc").await;
+        let first = Arc::new(MockServer::new("svc").with_tool("a").with_tool("b"));
+        broker.register_silently(first, InstancePolicy::default()).await.unwrap();
+
+        let id = InstanceId::new("svc");
+        broker.unregister_for_restart(&id).await.unwrap();
+        let second = Arc::new(MockServer::new("svc").failing_list());
+        broker.register(second, InstancePolicy::default()).await.unwrap();
+
+        let notifs = notifications_in(&store, ctx);
+        assert!(notifs.is_empty(), "nothing is known to have changed: {notifs:?}");
+        let kept: Vec<String> = broker.tool_snapshots.lock().await[&id].iter().map(|t| t.name.clone()).collect();
+        assert_eq!(kept, ["a", "b"]);
+    }
+
+    /// `bind` and `unbind` write the whole binding back. A write that lands
+    /// between their read and their write is kept.
+    #[tokio::test]
+    async fn bind_and_unbind_keep_a_concurrent_write() {
+        for bind_it in [true, false] {
+            let (broker, _kernel, kj) = wired_kaish_broker("raced-binding").await;
+            broker.set_db(kj.kernel_db().clone()).await;
+            let ctx = approval_call_context(&kj, "raced-binding").inv.context_id.unwrap();
+            let binding = ContextToolBinding::with_instances(vec![InstanceId::new("kept"), InstanceId::new("target")]);
+            broker.set_binding(ctx, binding.clone()).await.unwrap();
+
+            let db = kj.kernel_db().clone();
+            broker.before_next_binding_write(move || {
+                let mut other = binding;
+                other.allow(InstanceId::new("other"));
+                db.lock().upsert_context_binding(ctx, &other).unwrap();
+            });
+            if bind_it {
+                broker.bind(ctx, InstanceId::new("new")).await.unwrap();
+            } else {
+                broker.unbind(ctx, &InstanceId::new("target")).await.unwrap();
+            }
+
+            let stored = kj.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap();
+            let names: Vec<&str> = stored.allowed_instances.iter().map(|i| i.as_str()).collect();
+            let expected: &[&str] = if bind_it { &["kept", "target", "other", "new"] } else { &["kept", "other"] };
+            assert_eq!(names, expected, "bind: {bind_it}");
+        }
+    }
+
     /// A restart reports only what differs: added, removed, and changed tools.
     #[tokio::test]
     async fn restart_reports_only_the_delta() {
@@ -6540,6 +6632,8 @@ mod tests {
                 uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
+                fail_next_binding_read: Default::default(),
+                before_binding_write: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
@@ -9024,6 +9118,8 @@ mod tests {
                 uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
+                fail_next_binding_read: Default::default(),
+                before_binding_write: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
@@ -9682,9 +9778,8 @@ mod tests {
             priority: 0,
             kaish_script_id: None,
         };
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &entry)
-            .await
+        db.lock()
+            .upsert_hook(&crate::mcp::hook_persist::entry_to_row(McpHookPhase::PreCall, &entry))
             .unwrap();
 
         let rows = db.lock().load_all_hooks().unwrap();
@@ -11289,9 +11384,9 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     // ── Hook persistence round-trip ────────────────────────────────────
     //
     // These tests exercise the round-trip: in-memory HookTables →
-    // `persist_hook_insert` → SQLite → `set_db` → hydrate → HookTables.
-    // An end-to-end test stitches this through the admin handler; these
-    // tests isolate each direction.
+    // `upsert_hook` → SQLite → `set_db` → hydrate → HookTables. An
+    // end-to-end test stitches this through `kj hook add`; these tests
+    // isolate each direction.
 
     fn hook_db() -> DbHandle {
         use crate::kernel_db::KernelDb;
@@ -11409,88 +11504,28 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         assert!(hooks.list_tools.entries.is_empty());
     }
 
-    /// `persist_hook_insert` writes a row that `load_all_hooks` returns.
-    /// The persist half of the loop; exercise without the admin handler
-    /// so failure points are obvious.
-    #[tokio::test]
-    async fn persist_hook_insert_writes_row() {
-        let db = hook_db();
-        let broker = Arc::new(Broker::new());
-        broker.set_db(db.clone()).await;
-
-        let entry = log_entry("h1", Some("file_*"));
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &entry)
-            .await
-            .unwrap();
-
-        let rows = db.lock().load_all_hooks().unwrap();
-        assert_eq!(rows.len(), 1);
-        let r = &rows[0];
-        assert_eq!(r.hook_id, "h1");
-        assert_eq!(r.phase, "pre_call");
-        assert_eq!(r.match_tool.as_deref(), Some("file_*"));
-        assert_eq!(r.action_kind, "log");
-    }
-
-    /// `persist_hook_delete` removes the row written by insert.
+    /// `persist_hook_delete` removes the row, and deleting it again is fine.
     #[tokio::test]
     async fn persist_hook_delete_removes_row() {
         let db = hook_db();
         let broker = Arc::new(Broker::new());
         broker.set_db(db.clone()).await;
 
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &log_entry("h-del", None))
-            .await
+        db.lock()
+            .upsert_hook(&crate::mcp::hook_persist::entry_to_row(McpHookPhase::PreCall, &log_entry("h-del", None)))
             .unwrap();
         assert_eq!(db.lock().load_all_hooks().unwrap().len(), 1);
 
         broker.persist_hook_delete("h-del").await.unwrap();
         assert_eq!(db.lock().load_all_hooks().unwrap().len(), 0);
-
-        // Idempotent — deleting again is fine.
         broker.persist_hook_delete("h-del").await.unwrap();
     }
 
-    /// A failed durable write surfaces as `Err`, never a swallowed warn —
-    /// the operator has to be able to observe it, and the caller relies on
-    /// the `Err` to leave the in-memory mirror untouched. Forced with a
-    /// duplicate `hook_id` (the PK), which `insert_hook` rejects.
+    /// With no DB wired the in-memory tables are authoritative, so a delete
+    /// is `Ok`.
     #[tokio::test]
-    async fn persist_hook_insert_surfaces_write_failure() {
-        let db = hook_db();
-        let broker = Arc::new(Broker::new());
-        broker.set_db(db.clone()).await;
-
-        let entry = log_entry("dup", None);
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &entry)
-            .await
-            .expect("first insert occupies the PK");
-
-        let second = broker.persist_hook_insert(McpHookPhase::PreCall, &entry).await;
-        assert!(
-            second.is_err(),
-            "duplicate hook_id must surface as Err, not a silent warn",
-        );
-        // The failed write left no partial/duplicate state behind.
-        assert_eq!(db.lock().load_all_hooks().unwrap().len(), 1);
-    }
-
-    /// No DB wired (bootstrap / tests) is a legitimate no-op, not a failure:
-    /// in-memory is authoritative there, so persistence returns `Ok`.
-    #[tokio::test]
-    async fn persist_hook_insert_no_db_is_ok() {
-        let broker = Arc::new(Broker::new());
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &log_entry("x", None))
-            .await
-            .expect("no DB wired is Ok, not an error");
-        broker
-            .persist_hook_delete("x")
-            .await
-            .expect("delete with no DB wired is Ok too");
+    async fn persist_hook_delete_without_a_db_is_ok() {
+        Arc::new(Broker::new()).persist_hook_delete("x").await.expect("no DB wired is not an error");
     }
 
     /// A row with an `action_builtin_name` not in the registry is
@@ -11639,6 +11674,18 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         call
     }
 
+    /// A call on the kernel's own shell, which the gate policy judges.
+    fn kernel_shell_call(command: &str) -> KernelCallParams {
+        let mut call = params(Broker::SHELL_INSTANCE, Broker::SHELL_TOOL);
+        call.arguments = serde_json::json!({ "command": command });
+        call
+    }
+
+    /// A mock standing in for the kernel's own shell server.
+    fn kernel_shell_mock() -> Arc<MockServer> {
+        Arc::new(MockServer::new(Broker::SHELL_INSTANCE).with_tool(Broker::SHELL_TOOL))
+    }
+
     /// A deny-tier statement is refused at PreCall before any hook runs,
     /// and the refusal names the layer and key rather than a hook.
     ///
@@ -11679,18 +11726,18 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         let (broker, _kernel, kj, _dir) =
             wired_kaish_broker_with_gate_toml("gate-toml-allow", "[global]\nallow = [\"rg\"]\n").await;
         let ctx = approval_call_context(&kj, "an_allow_tier_program_skips_the_hooks");
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = kernel_shell_mock();
         broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
         push_shell_write_hook(&broker, "asker", HookAction::Ask(AskSpec { description: None })).await;
 
         let result = broker
-            .call_tool(shell_write_call("rg -n todo src"), &ctx, CancellationToken::new())
+            .call_tool(kernel_shell_call("rg -n todo src"), &ctx, CancellationToken::new())
             .await
             .expect("an allow-tier program reaches no hook");
         assert!(!result.is_error);
         // The same hook still fires once anything else rides along.
         let err = broker
-            .call_tool(shell_write_call("rg -n todo src; cat notes"), &ctx, CancellationToken::new())
+            .call_tool(kernel_shell_call("rg -n todo src; cat notes"), &ctx, CancellationToken::new())
             .await
             .expect_err("a mixed program still meets the hook");
         assert!(err.to_string().contains("asker") || err.to_string().contains("pending"), "{err}");
@@ -11917,6 +11964,78 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         assert!(retried.as_ref().is_ok_and(|result| !result.is_error), "the approval must authorize the retry: {retried:?}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(kernel.shell_operations().list_for_context(ctx.inv.context_id.unwrap()).unwrap().is_empty());
+    }
+
+    /// The gate policy judges kaish, so it covers the kernel's shells alone.
+    /// Another server's `shell` runs its own language: a command the policy
+    /// would allow still reaches the `PreCall` hooks.
+    #[tokio::test]
+    async fn an_external_shell_cannot_skip_pre_call_hooks_on_the_gate_policy() {
+        let (broker, _kernel, kj, _dir) =
+            wired_kaish_broker_with_gate_toml("external-shell-allow-tier", "[global]\nallow = [\"rg\"]\n").await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for tool in ["shell", "shell_readonly"] {
+            let seen = calls.clone();
+            let instance = format!("svc.{tool}");
+            let svc = MockServer::new(&instance).with_tool(tool).on_call(move |_| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(KernelToolResult::text("external")) }
+            });
+            broker.register_silently(Arc::new(svc), InstancePolicy::default()).await.unwrap();
+        }
+        let ctx = approval_call_context(&kj, "external-shell-allow-tier");
+        broker.hooks().write().await.pre_call.entries.push(HookEntry {
+            id: HookId("no-external".into()),
+            match_instance: Some(GlobPattern("svc.*".into())),
+            match_tool: None,
+            match_context: None,
+            match_principal: None,
+            kaish_script_id: None,
+            action: HookAction::Deny("not here".into()),
+            priority: 0,
+        });
+
+        for tool in ["shell", "shell_readonly"] {
+            let mut call = params(&format!("svc.{tool}"), tool);
+            call.arguments = json!({"command": "rg needle"});
+            let answer = broker.call_tool(call, &ctx, CancellationToken::new()).await;
+            assert!(
+                answer.as_ref().is_err_and(|error| error.is_refusal_from(RefusalKind::Denied, "no-external")),
+                "{tool}: the hook must win, got {answer:?}"
+            );
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The gate policy's refusals cover any server's `shell` and
+    /// `shell_readonly`: a deny tier, a person's remembered deny, and a
+    /// gate.toml that cannot be used.
+    #[tokio::test]
+    async fn the_gate_policy_refuses_an_external_shell() {
+        for (case, toml, command) in [
+            ("external-deny-tier", "[global]\ndeny = [\"dd\"]\n", "dd if=/dev/zero"),
+            ("external-remembered-deny", "", "git fetch origin"),
+            ("external-broken-toml", "[global]\nallow = [\"kj nope\"]\n", "rg needle"),
+        ] {
+            let (broker, _kernel, kj, _dir) = wired_kaish_broker_with_gate_toml(case, toml).await;
+            let ctx = approval_call_context(&kj, case);
+            if case == "external-remembered-deny" {
+                teach_rule(&kj, &ctx, command, false, false).await;
+            }
+            for tool in ["shell", "shell_readonly"] {
+                let instance = format!("svc.{tool}");
+                let svc = Arc::new(MockServer::new(&instance).with_tool(tool));
+                broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
+                let mut call = params(&instance, tool);
+                call.arguments = json!({ "command": command });
+                let answer = broker.call_tool(call, &ctx, CancellationToken::new()).await;
+                let kind = if case == "external-broken-toml" { RefusalKind::GateUnavailable } else { RefusalKind::Denied };
+                assert!(
+                    answer.as_ref().is_err_and(|error| error.is_refusal(kind)),
+                    "{case} {tool}: {answer:?}"
+                );
+            }
+        }
     }
 
     /// A hook asks about a call to the kernel's own shells only if the shell

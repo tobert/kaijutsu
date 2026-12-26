@@ -290,6 +290,8 @@ pub struct BlockStore {
     #[cfg(test)]
     fail_accept_countdown: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    before_text_edit: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     before_journal: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_publish: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -339,6 +341,8 @@ impl BlockStore {
             #[cfg(test)]
             fail_accept_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            before_text_edit: parking_lot::Mutex::new(None),
+            #[cfg(test)]
             before_journal: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_publish: parking_lot::Mutex::new(None),
@@ -363,6 +367,8 @@ impl BlockStore {
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_accept_countdown: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_text_edit: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_journal: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -393,6 +399,8 @@ impl BlockStore {
             #[cfg(test)]
             fail_accept_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            before_text_edit: parking_lot::Mutex::new(None),
+            #[cfg(test)]
             before_journal: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_publish: parking_lot::Mutex::new(None),
@@ -422,6 +430,8 @@ impl BlockStore {
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_accept_countdown: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_text_edit: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_journal: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -456,6 +466,21 @@ impl BlockStore {
     #[cfg(test)]
     pub(crate) fn arm_accept_fault(&self, n: usize) {
         self.fail_accept_countdown.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Run `write` once, just before the next text edit is accepted: the point
+    /// where another writer can move the text an edit was computed from.
+    #[cfg(test)]
+    pub(crate) fn before_next_text_edit(&self, write: impl FnOnce() + Send + 'static) {
+        *self.before_text_edit.lock() = Some(Box::new(write));
+    }
+
+    #[cfg(test)]
+    fn run_before_text_edit(&self) {
+        let write = self.before_text_edit.lock().take();
+        if let Some(write) = write {
+            write();
+        }
     }
 
     /// Get a reference to the database handle, if one is configured.
@@ -2187,7 +2212,10 @@ impl BlockStore {
                 content_type,
                 Some(ContentType::Abc) | Some(ContentType::Svg) | Some(ContentType::Diff)
             ) {
-                let _ = self.validate_content_and_attach_errors(context_id, block_id);
+                // The status change has committed; only the report on the content is lost.
+                if let Err(e) = self.validate_content_and_attach_errors(context_id, block_id) {
+                    tracing::error!(%context_id, %block_id, error = %e, "content validation did not record its result");
+                }
             }
         }
 
@@ -2289,6 +2317,8 @@ impl BlockStore {
         principal_id: Option<PrincipalId>, board_writer: Option<&crate::invocation::Invocation>,
     ) -> BlockStoreResult<()> {
         let principal_id = board_writer.map(|inv| inv.actor_id).or(principal_id);
+        #[cfg(test)]
+        self.run_before_text_edit();
         self.accept_post_change(context_id, block_id, board_writer, |entry| {
             let current = entry.doc.get_block_snapshot(block_id)
                 .ok_or_else(|| BlockStoreError::Validation(format!("block not found: {block_id}")))?
@@ -2319,6 +2349,8 @@ impl BlockStore {
         delete: usize,
         principal_id: Option<PrincipalId>,
     ) -> BlockStoreResult<()> {
+        #[cfg(test)]
+        self.run_before_text_edit();
         self.accept(context_id, |entry| {
             self.prepare_text_edit(entry, context_id, block_id, pos, insert, delete, principal_id)
         })
@@ -3183,7 +3215,10 @@ impl BlockStore {
             Ok((ops, events, (draft_id, text, content_type)))
         })?;
         if matches!(content_type, ContentType::Abc | ContentType::Svg | ContentType::Diff) {
-            let _ = self.validate_content_and_attach_errors(context_id, &id);
+            // The submit has committed; only the report on the content is lost.
+            if let Err(e) = self.validate_content_and_attach_errors(context_id, &id) {
+                tracing::error!(%context_id, block_id = %id, error = %e, "content validation did not record its result");
+            }
         }
         Ok((id, text))
     }
@@ -4259,7 +4294,7 @@ impl BlockStore {
                 let line = e.span.as_ref().map(|s| s.line).unwrap_or(0);
                 let key = (e.code.as_deref(), line, existing.content.as_str());
                 if !new_keys.contains(&key) {
-                    let _ = self.delete_block(context_id, &existing.id);
+                    self.delete_block(context_id, &existing.id)?;
                 }
             }
         }
@@ -4269,13 +4304,13 @@ impl BlockStore {
             let line = payload.span.as_ref().map(|s| s.line).unwrap_or(0);
             let key = (payload.code.as_deref(), line, summary.as_str());
             if !existing_keys.contains(&key) {
-                let _ = self.insert_error_block_as(
+                self.insert_error_block_as(
                     context_id,
                     block_id,
                     payload,
                     summary.clone(),
                     Some(PrincipalId::system()),
-                );
+                )?;
             }
         }
 
@@ -7791,6 +7826,22 @@ mod tests {
             errors[0].error.as_ref().unwrap().code.as_deref(),
             Some("diff.BinaryPatch"),
         );
+    }
+
+    /// A validation whose Error block cannot be written says so.
+    #[test]
+    fn a_refused_error_block_fails_validation() {
+        let store = BlockStore::new(test_agent());
+        let ctx = ContextId::new();
+        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let block = store
+            .insert_block(ctx, None, None, Role::Tool, BlockKind::Text, "not a diff\n", Status::Done, ContentType::Diff)
+            .unwrap();
+
+        store.arm_accept_fault(1);
+        let result = store.validate_content_and_attach_errors(ctx, &block);
+
+        assert!(result.is_err(), "the Error block was not written: {result:?}");
     }
 
     /// Re-running the validator over an unchanged bad block must not stack a

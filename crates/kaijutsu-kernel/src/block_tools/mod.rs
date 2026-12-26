@@ -43,8 +43,11 @@
 //! └─────────────────────────────────────────┘
 //! ```
 
+pub mod edit;
 pub mod error;
 pub mod translate;
+
+pub use edit::{CommitEditError, EditOp, Splice, commit_block_edit};
 
 // Re-export error types
 pub use error::{EditError, Result};

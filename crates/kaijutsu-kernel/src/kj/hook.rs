@@ -3,20 +3,17 @@
 //! recovery, matching `kj mcp` and `kj policy`).
 //!
 //! `add`/`remove` require `Capability::ConfigWrite`; `list`/`show` are ungated.
-//! `<match-json>` mirrors `HookAddParams` match/priority/hook_id fields and
+//! `<match-json>` holds the match filters, priority and hook id;
 //! `<action-json>` uses the `HookActionWire` tagged enum.
-
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
-use crate::mcp::broker::Broker;
 use crate::mcp::hook_persist::{entry_to_row, parse_phase, phase_to_str};
-use crate::mcp::servers::hooks_builtin::HookActionWire;
+use crate::mcp::hook_wire::{HookActionWire, build_hook_action, entry_json, validate_action_for_phase};
 use crate::mcp::{
-    AskSpec, Capability, GlobPattern, HookAction, HookBody, HookEntry, HookId, HookTable,
-    HookTables, LogSpec, McpHookPhase, ToolContent,
+    Capability, GlobPattern, HookAction, HookBody, HookEntry, HookId, HookTable, HookTables,
+    McpHookPhase, ToolContent,
 };
 use kaijutsu_types::{ContextId, PrincipalId};
 
@@ -60,14 +57,20 @@ enum HookCommand {
         phase: String,
         /// JSON object with optional match filters.
         match_json: String,
-        /// JSON object with action shape: `{"type":"kaish","body":"..."}`, `{"type":"deny","reason":"..."}`, `{"type":"ask"}`, etc.
+        /// JSON action, one of `{"type":"deny","reason":"..."}`, `{"type":"ask","description":"..."}`,
+        /// `{"type":"log","level":"info","target":"..."}`, `{"type":"kaish","body":"..."}`,
+        /// `{"type":"kaish_path","path":"..."}`, `{"type":"kaish_script","script_id":"..."}`,
+        /// `{"type":"short_circuit","result_text":"...","is_error":false}`, or
+        /// `{"type":"builtin_invoke","name":"tracing_audit"}`. A `kaish` body continues on
+        /// exit 0, asks for approval on 3, 124 or a runtime fault, and denies on other exits.
+        /// `kaish_path` is read at each fire. `kaish_script` copies a script already stored in the
+        /// kernel; no command creates one.
+        /// `list_tools` accepts only `deny` and `log`.
         action_json: String,
     },
 }
 
-/// The `<match-json>` payload for `kj hook add` — every field `HookAddParams`
-/// carries besides `phase`/`action`, which are separate positionals on this
-/// verb. All-optional, `deny_unknown_fields` so a typo'd key fails loud
+/// The `<match-json>` payload for `kj hook add`. All-optional, `deny_unknown_fields` so a typo'd key fails loud
 /// rather than silently matching nothing.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -192,8 +195,7 @@ impl KjDispatcher {
 
     async fn hook_remove(&self, hook_id: &str) -> KjResult {
         let broker = self.kernel().broker();
-        // Durable delete FIRST — same contract as the MCP `hook_remove` tool:
-        // surface a failed write as an error rather than diverging the
+        // Durable delete FIRST: surface a failed write as an error rather than diverging the
         // in-memory mirror from what a restart would rehydrate.
         if let Err(e) = broker.persist_hook_delete(hook_id).await {
             return KjResult::Err(format!(
@@ -302,9 +304,8 @@ impl KjDispatcher {
         }
         let replaced = existing.is_some();
 
-        // Durable store is a single atomic upsert — not
-        // `Broker::persist_hook_insert` (a bare INSERT that errors on a
-        // PRIMARY KEY collision), and not a delete followed by an insert
+        // Durable store is a single atomic upsert — not a bare INSERT (which
+        // errors on a PRIMARY KEY collision), and not a delete followed by an insert
         // (a write that fails midway would lose a row that was already
         // there). Either the whole write lands or nothing changes.
         let row = entry_to_row(phase, &entry);
@@ -416,167 +417,6 @@ fn phase_table_mut(hooks: &mut HookTables, phase: McpHookPhase) -> &mut HookTabl
     }
 }
 
-/// Mirrors `mcp/servers/hooks_builtin.rs::validate_action_for_phase` (D-56):
-/// `ListTools` is a list-filter phase, so `ShortCircuit`/`Invoke`/`Ask` have
-/// no coherent semantics there and are rejected at add time. Duplicated
-/// rather than imported — `hooks_builtin.rs`'s copy is module-private and
-/// outside this slice's file territory; the rule itself is small and is
-/// pinned by the module doc in `mcp/hook_table.rs`, not by this function.
-fn validate_action_for_phase(phase: McpHookPhase, action: &HookActionWire) -> Result<(), String> {
-    if phase == McpHookPhase::ListTools {
-        match action {
-            HookActionWire::BuiltinInvoke { .. }
-            | HookActionWire::ShortCircuit { .. }
-            | HookActionWire::Kaish { .. }
-            | HookActionWire::KaishScript { .. }
-            | HookActionWire::KaishPath { .. }
-            | HookActionWire::Ask { .. } => {
-                return Err(
-                    "list_tools is a list-filter phase; only 'deny' and 'log' actions have \
-                     coherent semantics there"
-                        .to_string(),
-                );
-            }
-            HookActionWire::Deny { .. } | HookActionWire::Log { .. } => {}
-        }
-    }
-    Ok(())
-}
-
-/// Resolve a wire `HookActionWire` into a live `(HookAction,
-/// kaish_script_id)` pair. Mirrors
-/// `mcp/servers/hooks_builtin.rs::build_hook_action` against the same
-/// `Broker` primitives (`builtin_hooks()`, `get_hook_script_body()`) —
-/// duplicated rather than imported for the same file-territory reason as
-/// `validate_action_for_phase` above.
-async fn build_hook_action(
-    broker: &Arc<Broker>,
-    action: HookActionWire,
-) -> Result<(HookAction, Option<String>), String> {
-    Ok(match action {
-        HookActionWire::BuiltinInvoke { name } => {
-            let hook = broker
-                .builtin_hooks()
-                .build(&name)
-                .ok_or_else(|| format!("unknown builtin hook '{name}'"))?;
-            (HookAction::Invoke(HookBody::Builtin { name, hook }), None)
-        }
-        HookActionWire::Kaish { body } => (HookAction::Invoke(HookBody::Kaish(body)), None),
-        HookActionWire::KaishScript { script_id } => {
-            let body = broker.get_hook_script_body(&script_id).await.ok_or_else(|| {
-                format!(
-                    "hook script '{script_id}' not found; create it with hook_script_add first"
-                )
-            })?;
-            (HookAction::Invoke(HookBody::Kaish(body)), Some(script_id))
-        }
-        HookActionWire::KaishPath { path } => {
-            (HookAction::Invoke(HookBody::KaishPath(path)), None)
-        }
-        HookActionWire::ShortCircuit { result_text, is_error } => (
-            HookAction::ShortCircuit(crate::mcp::KernelToolResult {
-                is_error: is_error.unwrap_or(false),
-                content: vec![ToolContent::Text(result_text)],
-                structured: None,
-            }),
-            None,
-        ),
-        HookActionWire::Deny { reason } => (HookAction::Deny(reason), None),
-        HookActionWire::Log { target, level } => {
-            let level = parse_tracing_level(&level)?;
-            (
-                HookAction::Log(LogSpec {
-                    target: target.unwrap_or_else(|| "kaijutsu::hooks".to_string()),
-                    level,
-                }),
-                None,
-            )
-        }
-        HookActionWire::Ask { description } => (HookAction::Ask(AskSpec { description }), None),
-    })
-}
-
-fn parse_tracing_level(s: &str) -> Result<tracing::Level, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "trace" => Ok(tracing::Level::TRACE),
-        "debug" => Ok(tracing::Level::DEBUG),
-        "info" => Ok(tracing::Level::INFO),
-        "warn" | "warning" => Ok(tracing::Level::WARN),
-        "error" => Ok(tracing::Level::ERROR),
-        other => Err(format!("unknown tracing level: {other:?}")),
-    }
-}
-
-fn level_to_str(level: tracing::Level) -> &'static str {
-    match level {
-        tracing::Level::TRACE => "trace",
-        tracing::Level::DEBUG => "debug",
-        tracing::Level::INFO => "info",
-        tracing::Level::WARN => "warn",
-        tracing::Level::ERROR => "error",
-    }
-}
-
-/// JSON summary of one entry. `full=false` (list rows) redacts large
-/// bodies/reasons; `full=true` (`kj hook show`) returns everything.
-/// Mirrors `mcp/servers/hooks_builtin.rs::entry_summary_json` — see the
-/// file-territory note on `validate_action_for_phase`.
-fn entry_json(phase: McpHookPhase, entry: &HookEntry, full: bool) -> serde_json::Value {
-    let action_json = match &entry.action {
-        HookAction::Invoke(HookBody::Builtin { name, .. }) => {
-            serde_json::json!({ "type": "builtin_invoke", "name": name })
-        }
-        HookAction::Invoke(HookBody::Kaish(body)) => {
-            let preview: String = if full {
-                body.clone()
-            } else {
-                body.chars().take(64).collect()
-            };
-            serde_json::json!({ "type": "kaish", "body": preview })
-        }
-        HookAction::Invoke(HookBody::KaishPath(path)) => {
-            serde_json::json!({ "type": "kaish_path", "path": path })
-        }
-        HookAction::ShortCircuit(r) if full => serde_json::json!({
-            "type": "short_circuit",
-            "is_error": r.is_error,
-            "result_text": r.content.iter().find_map(|c| match c {
-                ToolContent::Text(s) => Some(s.clone()),
-                _ => None,
-            }),
-        }),
-        HookAction::ShortCircuit(r) => serde_json::json!({
-            "type": "short_circuit",
-            "is_error": r.is_error,
-        }),
-        HookAction::Deny(reason) if full => serde_json::json!({
-            "type": "deny",
-            "reason": reason,
-        }),
-        HookAction::Deny(_) => serde_json::json!({ "type": "deny" }),
-        HookAction::Log(spec) => serde_json::json!({
-            "type": "log",
-            "target": spec.target,
-            "level": level_to_str(spec.level),
-        }),
-        HookAction::Ask(spec) => serde_json::json!({
-            "type": "ask",
-            "description": spec.description,
-        }),
-    };
-    serde_json::json!({
-        "hook_id": entry.id.0,
-        "phase": phase_to_str(phase),
-        "priority": entry.priority,
-        "match_instance": entry.match_instance.as_ref().map(|g| g.0.clone()),
-        "match_tool": entry.match_tool.as_ref().map(|g| g.0.clone()),
-        "match_context": entry.match_context.map(|c| c.to_string()),
-        "match_principal": entry.match_principal.map(|p| p.to_string()),
-        "kaish_script_id": entry.kaish_script_id,
-        "action": action_json,
-    })
-}
-
 // Verb class: kj/effect.rs
 impl Classify for HookArgs {
     fn effect(&self) -> Effect {
@@ -599,6 +439,7 @@ impl Classify for HookCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use crate::kj::test_helpers;
     use crate::mcp::context::CallContext;
     use crate::mcp::types::KernelCallParams;
@@ -610,13 +451,7 @@ mod tests {
         x.to_string()
     }
 
-    /// Wire a dispatcher whose broker carries the real `builtin.hooks`
-    /// admin server (block/file/hooks/…) so a direct `broker.call_tool`
-    /// against `hook_list`/`hook_remove` actually runs hook evaluation —
-    /// the shape `hooks_admin_is_subject_to_hooks` exercises against a bare
-    /// `Broker`, wired here on top of `KjDispatcher` so `kj hook` and the
-    /// MCP path share the same broker/hook-table state.
-    async fn dispatcher_with_hooks_server() -> Arc<crate::kj::KjDispatcher> {
+    async fn dispatcher_with_builtin_servers() -> Arc<crate::kj::KjDispatcher> {
         let d = Arc::new(test_helpers::test_dispatcher().await);
         let store = d.block_store().clone();
         let file_cache = d.kernel().file_cache().clone();
@@ -627,11 +462,11 @@ mod tests {
         d
     }
 
-    fn call_params(tool: &str, args: serde_json::Value) -> KernelCallParams {
+    fn list_call() -> KernelCallParams {
         KernelCallParams {
-            instance: InstanceId::new("builtin.hooks"),
-            tool: tool.to_string(),
-            arguments: args,
+            instance: InstanceId::new("builtin.block"),
+            tool: "block_list".into(),
+            arguments: serde_json::json!({}),
         }
     }
 
@@ -639,17 +474,13 @@ mod tests {
     /// entering `Broker::call_tool`/`evaluate_phase`.
     #[tokio::test]
     async fn hook_remove_recovers_from_self_lockout() {
-        let d = dispatcher_with_hooks_server().await;
+        let d = dispatcher_with_builtin_servers().await;
         let caller = test_helpers::test_caller(); // privileged: bypasses require_cap,
         // mirroring the rc lifecycle's trusted control plane — the same
         // bypass `require_cap`'s doc says a recovery path may rely on.
 
-        // A real kernel (`Kernel::new`) engages `enforce_unbound_deny`, so
-        // `broker.call_tool` refuses an unbound `CallContext` with
-        // `CapabilityDenied` before it ever reaches hook evaluation — that's
-        // a different gate than the one this test is about. Bind a context
-        // to `builtin.hooks` so the call clears the capability check and the
-        // Deny("*") hook is what actually stops it.
+        // A real kernel refuses an unbound `CallContext` before hook
+        // evaluation, so bind the instance the call targets.
         let mcp_ctx = test_helpers::register_context(
             &d,
             None,
@@ -661,7 +492,7 @@ mod tests {
             .set_binding(
                 mcp_ctx,
                 crate::mcp::ContextToolBinding::with_instances(vec![InstanceId::new(
-                    "builtin.hooks",
+                    "builtin.block",
                 )]),
             )
             .await.unwrap();
@@ -672,55 +503,221 @@ mod tests {
             d.kernel_id(),
         );
 
-        {
-            let mut hooks = d.kernel().broker().hooks().write().await;
-            hooks.pre_call.entries.push(HookEntry {
-                id: HookId("lockout".into()),
-                match_instance: Some(GlobPattern("*".into())),
-                match_tool: None,
-                match_context: None,
-                match_principal: None,
-                kaish_script_id: None,
-                action: HookAction::Deny("locked out".into()),
-                priority: 0,
-            });
-        }
+        let added = d
+            .dispatch_hook(
+                &[
+                    s("add"),
+                    s("pre_call"),
+                    s(r#"{"match_instance":"*","hook_id":"lockout"}"#),
+                    s(r#"{"type":"deny","reason":"locked out"}"#),
+                ],
+                &caller,
+            )
+            .await;
+        assert!(added.is_ok(), "{added:?}");
 
-        // Confirm the MCP path is locked out, mirroring
-        // `hooks_admin_is_subject_to_hooks`.
         let err = d
             .kernel()
             .broker()
-            .call_tool(
-                call_params("hook_list", serde_json::json!({})),
-                &call_ctx,
-                CancellationToken::new(),
-            )
+            .call_tool(list_call(), &call_ctx, CancellationToken::new())
             .await
             .unwrap_err();
         assert!(
             err.is_refusal_from(RefusalKind::Denied, "lockout"),
-            "expected the MCP path to be locked out before recovery, got {err:?}",
+            "expected the broker path to be locked out before recovery, got {err:?}",
         );
 
-        // `kj hook remove` never goes through `evaluate_phase` — it should
-        // succeed despite the very Deny("*") that just blocked the MCP path.
         let result = d
             .dispatch_hook(&[s("remove"), s("lockout")], &caller)
             .await;
         assert!(result.is_ok(), "kj hook remove failed: {result:?}");
 
-        // The MCP path is no longer locked out.
         let ok = d
             .kernel()
             .broker()
-            .call_tool(
-                call_params("hook_list", serde_json::json!({})),
-                &call_ctx,
-                CancellationToken::new(),
+            .call_tool(list_call(), &call_ctx, CancellationToken::new())
+            .await;
+        assert!(ok.is_ok(), "the broker path should be recovered, got {ok:?}");
+    }
+
+    /// `*` does not imply `config-write`, so a context holding only `*` cannot
+    /// add or remove hooks.
+    #[tokio::test]
+    async fn star_binding_without_config_write_cannot_add_or_remove() {
+        let d = dispatcher_with_builtin_servers().await;
+        let ctx = test_helpers::register_context(&d, None, None, kaijutsu_types::PrincipalId::system());
+        d.kernel()
+            .broker()
+            .set_binding(
+                ctx,
+                crate::mcp::ContextToolBinding {
+                    all_instances: true,
+                    all_facades: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let caller = test_helpers::performer_caller(&d, ctx);
+        let seeded = d
+            .dispatch_hook(
+                &[s("add"), s("pre_call"), s(r#"{"hook_id":"guard"}"#), s(r#"{"type":"deny","reason":"no"}"#)],
+                &test_helpers::test_caller(),
             )
             .await;
-        assert!(ok.is_ok(), "MCP path should be recovered, got {ok:?}");
+        assert!(seeded.is_ok(), "{seeded:?}");
+
+        for argv in [
+            vec![s("add"), s("pre_call"), s("{}"), s(r#"{"type":"log","level":"info"}"#)],
+            vec![s("remove"), s("guard")],
+        ] {
+            let result = d.dispatch_hook(&argv, &caller).await;
+            assert!(
+                matches!(&result, KjResult::Err(m) if m.contains("config-write")),
+                "{argv:?}: {result:?}"
+            );
+        }
+        let hooks = d.kernel().broker().hooks().read().await;
+        assert_eq!(hooks.pre_call.entries.len(), 1);
+        assert_eq!(hooks.pre_call.entries[0].id.0, "guard");
+    }
+
+    async fn add(d: &crate::kj::KjDispatcher, phase: &str, id: &str, action: &str) -> KjResult {
+        d.dispatch_hook(
+            &[s("add"), s(phase), format!(r#"{{"hook_id":"{id}"}}"#), s(action)],
+            &test_helpers::test_caller(),
+        )
+        .await
+    }
+
+    async fn show(d: &crate::kj::KjDispatcher, id: &str) -> serde_json::Value {
+        match d.dispatch_hook(&[s("show"), s(id)], &test_helpers::test_caller()).await {
+            KjResult::Ok { data: Some(data), .. } => data,
+            other => panic!("show {id}: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn add_rejects_an_unknown_builtin() {
+        let d = test_helpers::test_dispatcher().await;
+        let result = add(&d, "pre_call", "bad", r#"{"type":"builtin_invoke","name":"nope"}"#).await;
+        assert!(matches!(&result, KjResult::Err(m) if m.contains("unknown builtin hook 'nope'")), "{result:?}");
+        assert!(d.kernel().broker().hooks().read().await.pre_call.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_tools_accepts_only_deny_and_log() {
+        let d = test_helpers::test_dispatcher().await;
+        for action in [
+            r#"{"type":"builtin_invoke","name":"tracing_audit"}"#,
+            r#"{"type":"short_circuit","result_text":"nope"}"#,
+            r#"{"type":"kaish","body":"true"}"#,
+            r#"{"type":"kaish_path","path":"/config/x.kai"}"#,
+            r#"{"type":"kaish_script","script_id":"x"}"#,
+            r#"{"type":"ask"}"#,
+        ] {
+            let result = add(&d, "list_tools", "refused", action).await;
+            assert!(matches!(&result, KjResult::Err(m) if m.contains("list-filter")), "{action}: {result:?}");
+        }
+        for (id, action) in [
+            ("deny", r#"{"type":"deny","reason":"hidden"}"#),
+            ("log", r#"{"type":"log","level":"warn"}"#),
+        ] {
+            let result = add(&d, "list_tools", id, action).await;
+            assert!(result.is_ok(), "{action}: {result:?}");
+        }
+        assert_eq!(d.kernel().broker().hooks().read().await.list_tools.entries.len(), 2);
+    }
+
+    /// `show` returns the detail `list` leaves out, and `list --phase` filters.
+    #[tokio::test]
+    async fn show_returns_body_detail_and_list_filters_by_phase() {
+        let d = test_helpers::test_dispatcher().await;
+        let body = format!("echo {}", "x".repeat(100));
+        let kaish = serde_json::json!({ "type": "kaish", "body": body }).to_string();
+        assert!(add(&d, "pre_call", "body", &kaish).await.is_ok());
+        assert!(add(&d, "post_call", "ask", r#"{"type":"ask","description":"check"}"#).await.is_ok());
+
+        assert_eq!(show(&d, "body").await["action"]["body"], body.as_str());
+        assert_eq!(show(&d, "ask").await["action"]["description"], "check");
+
+        let list = d
+            .dispatch_hook(&[s("list"), s("--phase"), s("post_call")], &test_helpers::test_caller())
+            .await;
+        let KjResult::Ok { data, .. } = &list else {
+            panic!("expected Ok, got {list:?}");
+        };
+        assert_eq!(data.as_ref().unwrap(), &serde_json::json!(["ask"]));
+    }
+
+    #[tokio::test]
+    async fn add_writes_the_row() {
+        let d = test_helpers::test_dispatcher().await;
+        let result = d
+            .dispatch_hook(
+                &[s("add"), s("pre_call"), s(r#"{"hook_id":"h1","match_tool":"file_*"}"#), s(r#"{"type":"log","level":"info"}"#)],
+                &test_helpers::test_caller(),
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        let rows = d.kernel_db().lock().load_all_hooks().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].hook_id.as_str(), rows[0].phase.as_str()), ("h1", "pre_call"));
+        assert_eq!((rows[0].match_tool.as_deref(), rows[0].action_kind.as_str()), (Some("file_*"), "log"));
+    }
+
+    /// A durable write that fails leaves the live table as it was, both for a
+    /// new hook and for a replacement.
+    #[tokio::test]
+    async fn a_failed_add_leaves_the_live_table_alone() {
+        let d = test_helpers::test_dispatcher().await;
+        assert!(add(&d, "pre_call", "guard", r#"{"type":"deny","reason":"v1"}"#).await.is_ok());
+        d.kernel_db()
+            .lock()
+            .conn_for_ledger()
+            .execute_batch(
+                "CREATE TRIGGER no_hook_insert BEFORE INSERT ON hooks BEGIN SELECT RAISE(ABORT, 'simulated'); END; \
+                 CREATE TRIGGER no_hook_update BEFORE UPDATE ON hooks BEGIN SELECT RAISE(ABORT, 'simulated'); END",
+            )
+            .unwrap();
+
+        for (id, action) in [("new", r#"{"type":"deny","reason":"new"}"#), ("guard", r#"{"type":"deny","reason":"v2"}"#)] {
+            let result = add(&d, "pre_call", id, action).await;
+            assert!(matches!(&result, KjResult::Err(m) if m.contains("failed to persist")), "{id}: {result:?}");
+        }
+
+        let hooks = d.kernel().broker().hooks().read().await;
+        assert_eq!(hooks.pre_call.entries.len(), 1);
+        assert!(matches!(&hooks.pre_call.entries[0].action, HookAction::Deny(r) if r == "v1"));
+    }
+
+    /// A `kaish_script` hook keeps the body it was added with.
+    #[tokio::test]
+    async fn kaish_script_is_snapshotted_at_add_time() {
+        let d = test_helpers::test_dispatcher().await;
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
+        d.kernel_db()
+            .lock()
+            .insert_hook_script(&crate::kernel_db::HookScriptRow {
+                script_id: "snap".into(),
+                body: "echo one".into(),
+                description: None,
+                created_at: 0,
+                created_by: kaijutsu_types::PrincipalId::system(),
+                updated_at: 0,
+            })
+            .unwrap();
+
+        let added = add(&d, "pre_call", "from-script", r#"{"type":"kaish_script","script_id":"snap"}"#).await;
+        assert!(added.is_ok(), "{added:?}");
+        d.kernel_db().lock().update_hook_script("snap", "echo two", None).unwrap();
+
+        let entry = show(&d, "from-script").await;
+        assert_eq!(entry["action"]["body"], "echo one");
+        assert_eq!(entry["kaish_script_id"], "snap");
+
+        let missing = add(&d, "pre_call", "nope", r#"{"type":"kaish_script","script_id":"absent"}"#).await;
+        assert!(matches!(&missing, KjResult::Err(m) if m.contains("absent")), "{missing:?}");
     }
 
     #[tokio::test]
@@ -926,25 +923,6 @@ mod tests {
             db_matches, 1,
             "concurrent adds of the same id must not duplicate the durable row"
         );
-    }
-
-    #[tokio::test]
-    async fn add_rejects_shortcircuit_for_list_tools() {
-        let d = test_helpers::test_dispatcher().await;
-        let caller = test_helpers::test_caller();
-
-        let result = d
-            .dispatch_hook(
-                &[
-                    s("add"),
-                    s("list_tools"),
-                    s("{}"),
-                    s(r#"{"type":"short_circuit","result_text":"nope"}"#),
-                ],
-                &caller,
-            )
-            .await;
-        assert!(matches!(result, KjResult::Err(_)), "{result:?}");
     }
 
     #[tokio::test]

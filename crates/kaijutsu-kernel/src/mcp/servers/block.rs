@@ -1,5 +1,7 @@
 //! MCP block and content-creation tools over the kernel block store, VFS, and CAS.
 
+use crate::block_tools::{EditOp, commit_block_edit};
+use crate::file_tools::{WorkspaceGuard, path::resolve_str};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -13,8 +15,7 @@ use crate::block_store::SharedBlockStore;
 // Block edits use character offsets; byte offsets would split multibyte text.
 use crate::block_tools::translate::{
     byte_to_char_offset, content_with_line_numbers, extract_lines_with_numbers, line_count,
-    line_range_to_char_range, line_to_byte_offset, line_to_char_offset, splice_chars,
-    validate_expected_text,
+    line_to_byte_offset,
 };
 use kaijutsu_types::{BlockId, BlockKind, ContentType, Role, Status, KIND_NAMES, ROLE_NAMES, STATUS_NAMES};
 use kaijutsu_types::ContextId;
@@ -58,25 +59,6 @@ pub struct BlockEditParams {
     pub block_id: String,
     /// List of edit operations to apply atomically.
     pub operations: Vec<EditOp>,
-}
-
-/// Edit operation on a block (1-indexed line numbers, inclusive ranges).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum EditOp {
-    /// Insert text before 1-indexed line `line` (`1` inserts at start; `line_count + 1` appends at end).
-    Insert { line: u32, content: String },
-    /// Delete 1-indexed lines `start_line..=end_line` (inclusive).
-    Delete { start_line: u32, end_line: u32 },
-    /// Replace 1-indexed lines `start_line..=end_line` (inclusive) with `content`.
-    Replace {
-        start_line: u32,
-        end_line: u32,
-        content: String,
-        /// Optional: expected text for compare-and-set validation.
-        #[serde(default)]
-        expected_text: Option<String>,
-    },
 }
 
 // `offset` and `delete_count` are char-indexed (`String::chars()`), not
@@ -244,6 +226,8 @@ pub struct BlockToolsServer {
     documents: SharedBlockStore,
     cas: Arc<FileStore>,
     vfs: Arc<MountTable>,
+    /// Workspace scope for the tools that read a path.
+    guard: Option<WorkspaceGuard>,
     notif_tx: broadcast::Sender<ServerNotification>,
 }
 
@@ -252,7 +236,9 @@ impl BlockToolsServer {
 
     pub fn new(documents: SharedBlockStore, cas: Arc<FileStore>, vfs: Arc<MountTable>) -> Self {
         let (notif_tx, _) = broadcast::channel(16);
+        let guard = documents.db().cloned().map(WorkspaceGuard::new);
         Self {
+            guard,
             instance_id: InstanceId::new(Self::INSTANCE),
             documents,
             cas,
@@ -409,7 +395,7 @@ impl McpServerLike for BlockToolsServer {
             tool_def::<AbcBlockParams>(&self.instance_id, "abc_block", "Append an ABC music notation block. Validates parse; renders as sheet music inline.")?,
             tool_def::<DiffBlockParams>(&self.instance_id, "diff_block", "Append a unified-diff block to the current context. Validates the diff parses strictly; renders as a diff view inline.")?,
             tool_def::<ImgBlockParams>(&self.instance_id, "img_block", "Append an image block referencing content already in the CAS by hash. Refuses a hash that is missing from the CAS or whose recorded type is not a raster image.")?,
-            tool_def::<ImgBlockFromPathParams>(&self.instance_id, "img_block_from_path", "Read an image from the mounted filesystem, store it in the CAS, and append an image block.")?,
+            tool_def::<ImgBlockFromPathParams>(&self.instance_id, "img_block_from_path", "Read an image from the mounted filesystem, store it in the CAS, and append an image block. A relative path resolves against the working directory.")?,
         ])
     }
 
@@ -492,35 +478,8 @@ impl McpServerLike for BlockToolsServer {
                 let p: BlockEditParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
                 let (context_id, block_id) = self.find_block(&p.block_id)?;
 
-                let original = self.documents
-                    .get(context_id)
-                    .and_then(|entry| {
-                        entry
-                            .doc
-                            .get_block_snapshot(&block_id)
-                            .map(|s| s.content.clone())
-                    })
-                    .ok_or_else(|| McpError::Protocol(format!("block not found: {}", p.block_id)))?;
-
-                // Validate and fold the whole batch against progressively
-                // updated text, in memory, before touching the store: op N's
-                // line numbers and CAS check apply to the text as ops
-                // 0..N-1 would leave it, and a failure here must not have
-                // mutated anything, since nothing has been written yet.
-                let mut working = original.clone();
-                for (idx, op) in p.operations.iter().enumerate() {
-                    working = Self::simulate_edit_op(&working, op)
-                        .map_err(|e| McpError::Protocol(format!("edit error at op {}: {}", idx, e)))?;
-                }
-
-                // Commit the whole batch as one mutation and one event. The
-                // store compares against `original` inside that mutation, so
-                // text written since the snapshot is never overwritten.
-                if working != original {
-                    self.documents
-                        .replace_text_if_unchanged_as(context_id, &block_id, &original, &working, Some(tool_ctx.inv.actor_id))
-                        .map_err(|e| McpError::Protocol(e.to_string()))?;
-                }
+                commit_block_edit(&self.documents, context_id, &block_id, &p.operations, tool_ctx.inv.actor_id)
+                    .map_err(|e| McpError::Protocol(e.to_string()))?;
 
                 let version = self.documents.get(context_id).map(|c| c.version()).unwrap_or(0);
                 let res_json = serde_json::json!({
@@ -970,19 +929,29 @@ impl McpServerLike for BlockToolsServer {
             "img_block_from_path" => {
                 let p: ImgBlockFromPathParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
 
-                let data = match self.vfs.read_all(std::path::Path::new(&p.path)).await {
+                let Some(cwd) = tool_ctx.cwd.as_deref() else {
+                    return Ok(from_exec_result(super::file::refuse_missing_cwd(&params.tool)));
+                };
+                let path = resolve_str(cwd, &p.path).map_err(|e| McpError::Protocol(e.to_string()))?;
+                if let Some(ref guard) = self.guard
+                    && let Err(denied) = guard.check_read(&tool_ctx, &path)
+                {
+                    return Ok(from_exec_result(denied));
+                }
+
+                let data = match self.vfs.read_all(std::path::Path::new(&path)).await {
                     Ok(d) => d,
                     Err(e) => {
                         return Ok(from_exec_result(ExecResult::failure(
                             1,
-                            format!("read error {}: {}", p.path, e),
+                            format!("read error {}: {}", path, e),
                         )));
                     }
                 };
 
-                let mime = crate::kj::cas::mime_from_extension(&p.path);
+                let mime = crate::kj::cas::mime_from_extension(&path);
                 if let Err(e) = crate::kj::cas::validate_image_bytes(mime, &data) {
-                    return Ok(from_exec_result(ExecResult::failure(1, format!("{}: {}", p.path, e))));
+                    return Ok(from_exec_result(ExecResult::failure(1, format!("{}: {}", path, e))));
                 }
                 let hash = self.cas.store(&data, mime).map_err(|e| McpError::Protocol(format!("CAS error: {e}")))?;
                 let hash_str = hash.to_string();
@@ -1065,58 +1034,6 @@ impl BlockToolsServer {
     ) -> McpResult<String> {
         append_to_context(&self.documents, ctx, role, content, content_type)
     }
-
-    /// Applies one line-based edit operation to `content` in memory,
-    /// returning the resulting text. `block_edit` folds a whole batch
-    /// through this, op by op, before any operation touches the store: each
-    /// op's line numbers and CAS check (`expected_text`) are checked against
-    /// the text as the PRECEDING ops in the same batch would leave it, never
-    /// against a stale snapshot from before the batch started.
-    fn simulate_edit_op(content: &str, op: &EditOp) -> crate::block_tools::Result<String> {
-        match op {
-            EditOp::Insert {
-                line,
-                content: text,
-            } => {
-                let pos = line_to_char_offset(content, *line)?;
-                let text_with_newline = if text.ends_with('\n') || content.is_empty() {
-                    text.clone()
-                } else {
-                    format!("{}\n", text)
-                };
-                Ok(splice_chars(content, pos, &text_with_newline, 0))
-            }
-            EditOp::Delete {
-                start_line,
-                end_line,
-            } => {
-                let (start, end) = line_range_to_char_range(content, *start_line, *end_line)?;
-                if start < end {
-                    Ok(splice_chars(content, start, "", end - start))
-                } else {
-                    Ok(content.to_string())
-                }
-            }
-            EditOp::Replace {
-                start_line,
-                end_line,
-                content: text,
-                expected_text,
-            } => {
-                if let Some(expected) = expected_text {
-                    validate_expected_text(content, *start_line, *end_line, expected)?;
-                }
-
-                let (start, end) = line_range_to_char_range(content, *start_line, *end_line)?;
-                let text_with_newline = if text.ends_with('\n') || text.is_empty() {
-                    text.clone()
-                } else {
-                    format!("{}\n", text)
-                };
-                Ok(splice_chars(content, start, &text_with_newline, end - start))
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1139,7 +1056,7 @@ mod tests {
         };
         let store = shared_block_store_with_db(db.clone(), ws_id, creator);
 
-        let mut ctx = CallContext::test();
+        let mut ctx = CallContext::test().with_cwd("/");
         ctx.inv.principal_id = creator;
         {
             let g = db.lock();
@@ -1414,6 +1331,81 @@ mod tests {
             kaijutsu_cas::ContentHash::from_data(MOUNTED_PNG).to_string(),
             "the asset must hold the mounted bytes' CAS hash"
         );
+    }
+
+    /// The image import reads a path, so the workspace guard covers it and a
+    /// relative path resolves against the working directory.
+    #[tokio::test]
+    async fn img_block_from_path_resolves_cwd_and_honors_the_workspace() {
+        let (broker, ctx, db, store) = setup().await;
+        let context = ctx.inv.context_id.unwrap();
+        let in_images = ctx.clone().with_cwd("/images");
+
+        let relative = call(&broker, &in_images, "img_block_from_path", serde_json::json!({ "path": "pixel.png" })).await;
+        assert!(!relative.is_error, "{}", text_of(&relative));
+        let before = store.block_snapshots(context).unwrap().len();
+
+        {
+            let g = db.lock();
+            let workspace_id = g.get_or_create_default_workspace(PrincipalId::system()).unwrap();
+            g.insert_context(&crate::kernel_db::ContextRow {
+                context_id: context,
+                label: None,
+                system_prompt: None,
+                context_state: kaijutsu_types::ContextState::Live,
+                created_at: 0,
+                created_by: PrincipalId::system(),
+                forked_from: None,
+                fork_kind: None,
+                archived_at: None,
+                workspace_id: Some(workspace_id),
+                preset_id: None,
+                concluded_at: None,
+                last_activity_at: None,
+                promoted_at: None,
+                demoted_at: None,
+                paused_at: None,
+                origin_host: None,
+                performer: None,
+                supervisor_ctx: None,
+                persona: None,
+                board_id: None,
+            })
+            .unwrap();
+            g.insert_workspace_path(&crate::kernel_db::WorkspacePathRow {
+                workspace_id,
+                path: "/elsewhere".into(),
+                read_only: false,
+                created_at: 0,
+            })
+            .unwrap();
+        }
+        let outside = call(&broker, &in_images, "img_block_from_path", serde_json::json!({ "path": "/images/pixel.png" })).await;
+        assert!(outside.is_error, "{}", text_of(&outside));
+        assert!(text_of(&outside).contains("outside workspace scope"), "{}", text_of(&outside));
+        assert_eq!(store.block_snapshots(context).unwrap().len(), before, "a refused import appends no block");
+    }
+
+    /// An edit is authored by the performer, not by whoever asked for it.
+    #[tokio::test]
+    async fn block_edit_is_attributed_to_the_performer() {
+        let (broker, ctx, _db, store) = setup().await;
+        let context = ctx.inv.context_id.unwrap();
+        let block = store
+            .insert_block(context, None, None, Role::User, BlockKind::Text, "first", Status::Done, ContentType::Plain)
+            .unwrap();
+        let performer = PrincipalId::new();
+        let performing = ctx.clone().with_actor(performer, ctx.inv.reviewer_id);
+        assert_ne!(performing.inv.principal_id, performer);
+
+        let result = call(&broker, &performing, "block_edit", serde_json::json!({
+            "block_id": block.to_key(),
+            "operations": [{ "op": "replace", "start_line": 1, "end_line": 1, "content": "new" }],
+        }))
+        .await;
+
+        assert!(!result.is_error, "{}", text_of(&result));
+        assert_eq!(store.get(context).unwrap().doc.principal_id(), performer);
     }
 
     #[tokio::test]

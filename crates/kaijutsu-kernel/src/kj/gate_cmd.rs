@@ -317,25 +317,32 @@ impl KjDispatcher {
 
             // Collect guardian characters (rc_dir == "guardian" or referenced by any character/context).
             let mut guardians = Vec::new();
-            if let Ok(chars) = db.list_characters(false) {
-                for ch in chars {
-                    let chars_using = db.list_characters_using_guardian(ch.principal_id).unwrap_or_default();
-                    let ctxs_using = db.list_contexts_using_guardian(ch.principal_id).unwrap_or_default();
-                    let is_guardian_rc = ch.rc_dir.as_deref() == Some("guardian");
-                    if is_guardian_rc || !chars_using.is_empty() || !ctxs_using.is_empty() {
-                        let model_str = match model_resolution::resolve_guardian_character(
-                            &db,
-                            ch.principal_id,
-                            GuardianSource::Context,
-                        ) {
-                            Ok(GuardianLookup::Resolved(g)) => {
-                                format!("{}/{} ({})", g.backend, g.model, g.backend_kind.as_str())
-                            }
-                            Ok(GuardianLookup::Misconfigured { reason, .. }) => format!("misconfigured: {reason}"),
-                            _ => "(no model)".to_string(),
-                        };
-                        guardians.push((ch.name, model_str, chars_using, ctxs_using));
-                    }
+            let chars = match db.list_characters(false) {
+                Ok(chars) => chars,
+                Err(e) => return KjResult::Err(format!("kj gate status: characters: {e}")),
+            };
+            for ch in chars {
+                let (chars_using, ctxs_using) = match db
+                    .list_characters_using_guardian(ch.principal_id)
+                    .and_then(|chars| Ok((chars, db.list_contexts_using_guardian(ch.principal_id)?)))
+                {
+                    Ok(using) => using,
+                    Err(e) => return KjResult::Err(format!("kj gate status: guardian use: {e}")),
+                };
+                let is_guardian_rc = ch.rc_dir.as_deref() == Some("guardian");
+                if is_guardian_rc || !chars_using.is_empty() || !ctxs_using.is_empty() {
+                    let model_str = match model_resolution::resolve_guardian_character(
+                        &db,
+                        ch.principal_id,
+                        GuardianSource::Context,
+                    ) {
+                        Ok(GuardianLookup::Resolved(g)) => {
+                            format!("{}/{} ({})", g.backend, g.model, g.backend_kind.as_str())
+                        }
+                        Ok(GuardianLookup::Misconfigured { reason, .. }) => format!("misconfigured: {reason}"),
+                        _ => "(no model)".to_string(),
+                    };
+                    guardians.push((ch.name, model_str, chars_using, ctxs_using));
                 }
             }
             (ctx_data, guardians)
@@ -421,15 +428,15 @@ impl KjDispatcher {
             Ok(c) => c,
             Err(e) => return KjResult::Err(format!("kj gate check: {e}")),
         };
-        let known_rc = super::rc::known_rc_dirs(self.kernel().vfs()).await.unwrap_or_default();
-        let known_chars: Vec<String> = self
-            .kernel_db()
-            .lock()
-            .list_characters(true)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
+        let known_rc = match super::rc::known_rc_dirs(self.kernel().vfs()).await {
+            Ok(dirs) => dirs,
+            Err(e) => return KjResult::Err(format!("kj gate check: rc directories: {e}")),
+        };
+        let characters = self.kernel_db().lock().list_characters(true);
+        let known_chars: Vec<String> = match characters {
+            Ok(rows) => rows.into_iter().map(|c| c.name).collect(),
+            Err(e) => return KjResult::Err(format!("kj gate check: characters: {e}")),
+        };
         let mut cfg = cfg;
         cfg.check_nobody(&known_rc, &known_chars);
         let nobody: Vec<String> = cfg.applies_to_nobody().iter().map(|s| s.header()).collect();
@@ -624,9 +631,10 @@ impl KjDispatcher {
             }
         };
 
-        let gate_cfg = gate_policy::load_config(self.kernel().vfs().as_ref(), self.kernel_db())
-            .await
-            .unwrap_or_default();
+        let gate_cfg = match gate_policy::load_config(self.kernel().vfs().as_ref(), self.kernel_db()).await {
+            Ok(cfg) => cfg,
+            Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
+        };
         let guardian_cfg = gate_cfg.guardian_config();
         let effective_allow_at = allow_at_override.unwrap_or(guardian_cfg.allow_at);
 
@@ -909,6 +917,7 @@ fn parse_duration_ms(s: &str) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::VfsOps as _;
     use crate::kj::test_helpers::{register_context, test_dispatcher_rc, test_reviewer_principal};
 
     fn argv(words: &[&str]) -> Vec<String> {
@@ -1267,6 +1276,54 @@ mod tests {
         let second_qs = second["questions"].as_array().unwrap();
         let q_names: Vec<&str> = second_qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
         assert_eq!(q_names, ["verdict", "vibe"], "with --with-vibe both verdict and vibe are sent");
+    }
+
+    /// A root caller over a dispatcher with one gate.toml written and one
+    /// character row that no longer reads back.
+    async fn with_gate_toml(toml: &[u8]) -> (crate::kj::KjDispatcher, KjCaller) {
+        let d = test_dispatcher_rc().await;
+        let amy = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let caller = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+        };
+        let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);
+        d.kernel().vfs().write_all(std::path::Path::new(&gate_path), toml).await.unwrap();
+        (d, caller)
+    }
+
+    fn damage_a_character_name(d: &crate::kj::KjDispatcher) {
+        let changed = d.kernel_db()
+            .lock()
+            .conn_for_ledger()
+            .execute("UPDATE characters SET name = x'ff' WHERE name = ?1", [crate::kj::test_helpers::TEST_PERFORMER])
+            .unwrap();
+        assert_eq!(changed, 1, "the damaged row exists");
+    }
+
+    /// A character list that cannot be read is an error, not a kernel with no
+    /// characters and no guardians.
+    #[tokio::test]
+    async fn gate_status_and_check_refuse_a_character_list_they_cannot_read() {
+        for verb in ["status", "check"] {
+            let (d, caller) = with_gate_toml(b"[global]\n").await;
+            damage_a_character_name(&d);
+            let result = d.dispatch(&argv(&["gate", verb]), &caller).await;
+            assert!(!result.is_ok(), "{verb}: {}", result.message());
+        }
+    }
+
+    /// Replay judges with the configured `allow_at`, so a gate.toml that does
+    /// not load stops it.
+    #[tokio::test]
+    async fn gate_replay_refuses_a_gate_toml_that_does_not_load() {
+        let (d, caller) = with_gate_toml(b"[global]\nallow = [\"kj nope\"]\n").await;
+        let backend = ["backend", "set", "oa", "--kind", "decisions", "--base-url", "http://127.0.0.1:9/v1/decisions", "--key-optional"];
+        let set = d.dispatch(&argv(&backend), &caller).await;
+        assert!(set.is_ok(), "{}", set.message());
+        let result = d.dispatch(&argv(&["gate", "replay", "--model", "oa/judge"]), &caller).await;
+        assert!(!result.is_ok() && result.message().contains("gate.toml"), "{}", result.message());
     }
 }
 

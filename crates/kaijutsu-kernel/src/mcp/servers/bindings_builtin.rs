@@ -19,15 +19,12 @@
 //!   through the Phase 3 pump and emits a child Resource block under the
 //!   original read.
 //!
-//! No hook-evaluation carve-out (D-53): an overbroad `PreCall Deny(*)` can
-//! lock a user out of `bind`/`unbind` — and out of `builtin.hooks` itself,
-//! so even `hook_list`/`hook_remove` return `Denied`.
+//! Hooks evaluate this server like any other: an overbroad `PreCall Deny(*)`
+//! locks a context out of `bind`/`unbind`.
 //!
 //! **Restarting the kernel does NOT recover this.** Hooks are persisted and
-//! rehydrated from SQLite at `Broker::set_db` (`mcp/broker.rs:318`), so a
-//! self-lockout survives the restart that undoes it for every other admin
-//! instance. `hooks_admin_is_subject_to_hooks`
-//! pins the behaviour. Recovery: `kj hook remove <id>` (`kj/hook.rs`)
+//! rehydrated from SQLite at `Broker::set_db`, so a
+//! self-lockout survives the restart. Recovery: `kj hook remove <id>` (`kj/hook.rs`)
 //! talks to `Broker::persist_hook_delete`
 //! and the in-memory `HookTables` directly, never through `Broker::call_tool`/
 //! `evaluate_phase` — so it is unaffected by the very lockout it exists to
@@ -245,7 +242,7 @@ impl McpServerLike for BuiltinBindingsServer {
                 // instance under it changes nothing. Say so instead of
                 // reporting a removal and sending tool_removed events that
                 // will never come.
-                let current = broker.binding(&context).await.unwrap_or_default();
+                let current = broker.binding_checked(&context).await?;
                 if let Some(cover) = current.revoke_cover(&Capability::Instance(instance.clone())) {
                     return Ok(KernelToolResult {
                         is_error: true,
@@ -268,7 +265,7 @@ impl McpServerLike for BuiltinBindingsServer {
             }
             "show" => {
                 let _: ShowParams = serde_json::from_value(params.arguments.clone()).map_err(McpError::InvalidParams)?;
-                let binding = broker.binding(&context).await.unwrap_or_default();
+                let binding = broker.binding_checked(&context).await?;
                 let allowed: Vec<&str> = binding
                     .allowed_instances
                     .iter()
@@ -440,6 +437,21 @@ mod tests {
         let mut c = CallContext::test();
         c.inv.context_id = Some(ctx_id);
         c
+    }
+
+    /// A binding that cannot be read is an error from `unbind` and `show`, not
+    /// an empty loadout in their answer.
+    #[tokio::test]
+    async fn unbind_and_show_report_an_unreadable_binding() {
+        let broker = Arc::new(Broker::new());
+        let server = BuiltinBindingsServer::new(Arc::downgrade(&broker));
+        for (tool, args) in [("unbind", serde_json::json!({ "instance": "target" })), ("show", serde_json::json!({}))] {
+            broker.fail_next_binding_read_for_test();
+            let result = server
+                .call_tool(call_params(tool, args), &call_ctx_for(ContextId::new()), CancellationToken::new())
+                .await;
+            assert!(matches!(result, Err(McpError::BindingUnavailable { .. })), "{tool}: {result:?}");
+        }
     }
 
     fn call_params(tool: &str, args: serde_json::Value) -> KernelCallParams {
@@ -843,10 +855,8 @@ mod tests {
         assert!(bound_after, "after bind, context should see bound=true");
     }
 
-    /// D-53: `builtin.bindings` is subject to hook evaluation — no
-    /// carve-out like `builtin.hooks` (D-51). A `PreCall Deny` on the
-    /// bindings server blocks the call. The escape hatch is kernel
-    /// restart, not an immunity policy.
+    /// `builtin.bindings` is subject to hook evaluation: a `PreCall Deny` on
+    /// the bindings server blocks the call.
     #[tokio::test]
     async fn bindings_server_subject_to_hooks() {
         let broker = Arc::new(Broker::new());

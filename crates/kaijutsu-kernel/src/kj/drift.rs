@@ -1404,10 +1404,10 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj drift history: {e}")),
         };
 
-        let outgoing = db.drift_provenance(target_id).unwrap_or_default();
-        let incoming = db
-            .edges_to(target_id)
-            .unwrap_or_default();
+        let (outgoing, incoming) = match db.drift_provenance(target_id).and_then(|out| Ok((out, db.edges_to(target_id)?))) {
+            Ok(edges) => edges,
+            Err(e) => return KjResult::Err(format!("kj drift history: {e}")),
+        };
 
         let text = super::format::format_drift_history(&outgoing, &incoming, &db);
 
@@ -3183,6 +3183,34 @@ mod tests {
             "msg: {}",
             result.message()
         );
+    }
+
+    /// History reads the outgoing and the incoming edges; either one failing
+    /// is an error. Each case damages a row only one of the two reads returns.
+    #[tokio::test]
+    async fn drift_history_refuses_edges_it_cannot_read() {
+        for direction in ["outgoing", "incoming"] {
+            let d = test_dispatcher().await;
+            let principal = PrincipalId::new();
+            let ctx = register_context(&d, Some("ctx"), None, principal);
+            let other = register_context(&d, Some("other"), None, principal);
+            let (source_id, target_id) = if direction == "outgoing" { (ctx, other) } else { (other, ctx) };
+            {
+                let db = d.kernel_db().lock();
+                db.insert_edge(&crate::kernel_db::ContextEdgeRow {
+                    edge_id: uuid::Uuid::new_v4(), source_id, target_id, metadata: None, created_at: 1,
+                })
+                .unwrap();
+                db.conn_for_ledger().execute_batch("UPDATE context_edges SET metadata = x'ff'").unwrap();
+            }
+
+            let result = d.dispatch(&[s("drift"), s("history")], &caller_with_context(ctx)).await;
+
+            assert!(
+                matches!(&result, crate::kj::KjResult::Err(m) if m.starts_with("kj drift history:")),
+                "{direction}: {result:?}"
+            );
+        }
     }
 
     /// `kj drift edge rm <uuid>` deletes a single drift edge and pairs
