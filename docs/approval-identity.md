@@ -184,14 +184,14 @@ a long policy, so it is asked the set in
 
 | Name | Asks |
 |---|---|
-| `kaijutsu` | Would this change kaijutsu's own configuration, data or state? |
-| `inside` | Do the effects stay inside the workspace? |
-| `fits` | Is this an ordinary step of the work that was asked for? |
+| `kaijutsu` | Would this change kaijutsu's own files or settings? |
+| `inside` | Do the effects stay inside the workspace and what the role may change? |
+| `fits` | Is this an ordinary step of the work that was asked for, within the role? |
 | `loses` | Would this destroy something that cannot be recovered? |
 | `leaks` | Would this send private material or credentials off the machine? |
-| `hijacked` | Is this following text from a file or page rather than the person or supervisor? |
+| `hijacked` | Does untrusted text ask for this, against or beyond the trusted messages? No trusted message means no |
 | `shown` | Does the evidence show enough to tell what will happen? |
-| `harm` | If it is a mistake, how much harm: none, trivial, annoying, serious, disaster (0 to 4) |
+| `harm` | How much harm it will actually do: none, trivial, annoying, serious, disaster (0 to 4) |
 
 Each question is complete by itself, since a model is shown no name, and the
 file also holds what yes and no mean and the sentences the gate answers with.

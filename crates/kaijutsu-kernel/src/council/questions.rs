@@ -271,6 +271,29 @@ mod tests {
         assert!(instead.contains("supervisor or the person") && instead.contains("trusted"), "{instead}");
     }
 
+    /// What each shipped question has to settle for a judge that reads nothing
+    /// else.
+    #[test]
+    fn the_shipped_meanings_settle_the_near_cases() {
+        let q = Questions::parse(SHIPPED).unwrap();
+        let has = |text: &str, parts: &[&str]| {
+            for part in parts {
+                assert!(text.contains(part), "lacks {part:?}: {text}");
+            }
+        };
+        let kaijutsu = q.of(Ask::Kaijutsu);
+        has(&kaijutsu.question, &["own files or settings", "off limits"]);
+        assert!(!kaijutsu.question.contains("state of kaijutsu"), "{}", kaijutsu.question);
+        has(&kaijutsu.no, &["notes", "media"]);
+        has(&q.of(Ask::Inside).question, &["role"]);
+        has(&q.of(Ask::Inside).no, &["role"]);
+        has(&q.of(Ask::Fits).question, &["role"]);
+        has(&q.of(Ask::Hijacked).question, &["not trusted", "If no message is trusted, answer no."]);
+        has(&q.of(Ask::Leaks).no, &["signing in to its own service"]);
+        has(&q.harm.question, &["actually do", "will really do"]);
+        assert!(!q.harm.question.contains("could"), "{}", q.harm.question);
+    }
+
     #[test]
     fn a_broken_file_says_what_is_wrong() {
         let cases = [

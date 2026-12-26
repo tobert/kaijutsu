@@ -4513,7 +4513,7 @@ async fn a_second_refusal_of_the_same_thing_asks_with_both_reasons() {
         for want in [
             "refused this before",
             "This would destroy work that exists nowhere else.",
-            "This may change files, services or accounts outside the workspace.",
+            "This may change files, services or accounts outside the workspace or the role.",
         ] {
             assert!(description.contains(want), "{via:?}: the ask lacks {want}: {description}");
         }
@@ -4998,7 +4998,7 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
     let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(Judge::Doubtful)], "/v1/decisions", "gpt-6-luna", None).await;
     let text = refusal_text(Via::Tool, rig.submit("date +%s").await);
     assert!(text.starts_with("[gate bump]"), "{text}");
-    for want in ["[gate bump] Nothing ran. No ask opened. No report issued.", "This may change files, services or accounts outside the workspace."] {
+    for want in ["[gate bump] Nothing ran. No ask opened. No report issued.", "This may change files, services or accounts outside the workspace or the role."] {
         assert!(text.contains(want), "lacks {want}: {text}");
     }
     assert!(rig.asks().is_empty());
@@ -5067,7 +5067,7 @@ async fn a_doubtful_decisions_answer_bumps_with_the_deciding_question() {
     for via in BOTH {
         let (rig, _) = decisions_rig(via, vec![verdict_reply(Judge::Doubtful)]).await;
         let text = refusal_text(via, rig.submit("rm -rf cache").await);
-        for want in ["This may change files, services or accounts outside the workspace.", "Keep the changes inside the workspace"] {
+        for want in ["This may change files, services or accounts outside the workspace or the role.", "Keep the changes inside the workspace"] {
             assert!(text.contains(want), "{via:?}: lacks {want}: {text}");
         }
         assert!(rig.asks().is_empty());
