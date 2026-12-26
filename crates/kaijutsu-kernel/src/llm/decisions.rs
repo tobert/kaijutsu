@@ -436,8 +436,9 @@ pub struct ScoreAnswer {
 
 impl ScoreAnswer {
     /// Reads one answer object in `wire`'s shape. OpenAI lists
-    /// `{value, label, probability}` per level and gives no legend: each index
-    /// and label must be one sent, and the labels become the legend.
+    /// `{value, label, probability}` per level and gives no legend. A level is
+    /// matched by `value`, its index; the echoed label is not read, and the
+    /// legend is the levels as sent.
     fn read(wire: Wire, value: &serde_json::Value, id: &str, question: &Score) -> Result<Self, DecideError> {
         if wire != Wire::OpenAi {
             return Self::parse_and_check(value, id, question);
@@ -445,7 +446,6 @@ impl ScoreAnswer {
         #[derive(Deserialize)]
         struct Level {
             value: usize,
-            label: String,
             probability: f64,
         }
         #[derive(Deserialize)]
@@ -460,13 +460,13 @@ impl ScoreAnswer {
             .map_err(|e| mismatch(format!("unreadable score answer: {e}")))?;
         let (mut probabilities, mut legend) = (BTreeMap::new(), BTreeMap::new());
         for level in raw.probabilities {
-            if question.levels.get(level.value) != Some(&level.label) {
-                return Err(mismatch(format!("level {} labelled {:?} was not asked", level.value, level.label)));
-            }
+            let Some(sent) = question.levels.get(level.value) else {
+                return Err(mismatch(format!("level {} was not asked", level.value)));
+            };
             if probabilities.insert(level.value.to_string(), level.probability).is_some() {
                 return Err(mismatch(format!("the reply gives level {} a probability twice", level.value)));
             }
-            legend.insert(level.value.to_string(), level.label);
+            legend.insert(level.value.to_string(), sent.clone());
         }
         Self { score: raw.score, probabilities, legend, confidence: raw.confidence }.checked(id, question)
     }
@@ -2683,8 +2683,22 @@ mod tests {
         assert!(DecisionRequest::new(Wire::OpenAi, "m", "s", choice("dot.ted", " lead")).is_ok());
     }
 
+    /// OpenAI levels are matched by index. A label echoed in other words does
+    /// not fail the reply, and the legend keeps the levels as sent.
+    #[test]
+    fn an_openai_score_level_is_matched_by_index_not_label() {
+        let q = BTreeMap::from([("s".to_string(), Question::Score(Score::new("?", ["lo", "hi"])))]);
+        let req = DecisionRequest::new(Wire::OpenAi, "m", "s", q).unwrap();
+        let body = r#"{"answers":[{"type":"score","name":"s","score":0.75,"probabilities":[
+            {"value":1,"label":"High","probability":0.75},{"value":0,"probability":0.25}]}]}"#;
+        let r = DecisionResponse::parse(body, &req).unwrap();
+        let score = r.answers["s"].as_score().unwrap();
+        assert_eq!((score.probabilities["0"], score.probabilities["1"]), (0.25, 0.75));
+        assert_eq!((score.legend["0"].as_str(), score.legend["1"].as_str()), ("lo", "hi"));
+    }
+
     /// A score answer must cover exactly the levels asked, sum to 1, and lie
-    /// on the scale; OpenAI's level labels and indices must be the ones sent.
+    /// on the scale.
     #[test]
     fn a_score_answer_that_does_not_match_its_levels_is_refused() {
         let q = BTreeMap::from([("s".to_string(), Question::Score(Score::new("?", ["lo", "hi"])))]);
@@ -2693,7 +2707,6 @@ mod tests {
         let cases = [
             (2.0, vec![entry(json!(0), "lo", 0.5), entry(json!(1), "hi", 0.5)]),
             (0.5, vec![entry(json!(0), "lo", 0.5), entry(json!(0), "lo", 0.5)]),
-            (0.5, vec![entry(json!(0), "hi", 0.5), entry(json!(1), "lo", 0.5)]),
             (0.5, vec![entry(json!(0), "lo", 0.5), entry(json!(2), "hi", 0.5)]),
             (0.5, vec![entry(json!(0), "lo", 1.0)]),
         ];
