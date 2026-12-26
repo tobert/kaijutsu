@@ -103,9 +103,10 @@ impl Default for MidiParams {
 }
 
 /// `abc` with a `Q:` header that plays a quarter note every `quarter`, when its
-/// first tune names no tempo of its own. A `Q:` with a number is left alone;
-/// words alone (`Q:"Freely"`) name no tempo. A source without a `K:` line is
-/// returned unchanged.
+/// first tune's header names no tempo. A header `Q:` with a number is left
+/// alone; words alone (`Q:"Freely"`) name no tempo. A `Q:` after `K:` is not
+/// read, here or by the MIDI writer, so such a tune gets the given tempo. A
+/// source without a `K:` line is returned unchanged.
 pub fn with_default_tempo(abc: &str, quarter: std::time::Duration) -> Cow<'_, str> {
     let named = parse(abc)
         .value

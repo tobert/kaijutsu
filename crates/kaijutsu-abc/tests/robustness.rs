@@ -30,6 +30,11 @@ const ADVERSARIAL: &[&str] = &[
     "X:1\nT:日本語\nK:C\nCDEF|",      // non-ASCII title
     "X:1\nT:t\nK:C\nC\0D\x01E\x02|",  // embedded control chars
     "X:1\nT:t\nV:1\nV:2\nV:3\nK:C\n[V:1]C[V:2]E[V:3]G|", // many voices
+    "X:1\nT:t\nL:1/4\nK:C\n{g}C/500|",     // grace run longer than a zero-tick note
+    "X:1\nT:t\nL:1/4\nK:C\n{ga}C/300|",    // two graces on a one-tick note
+    "X:1\nT:t\nL:1/4\nK:C\n{g}[CE]/500|",  // the same before a chord
+    "X:1\nT:t\nL:1/4\nK:C\n{ga}[CE]/300|",
+    "X:1\nT:t\nL:1/4\nK:C\n(3{ga}C/300DE|", // and inside a tuplet
 ];
 
 fn all_modes() -> [ParseMode; 3] {
@@ -100,6 +105,8 @@ fn no_hung_notes_across_constructs() {
         ("simple repeat", "|:CD:|"),
         ("variant endings", "|:CD|1E:|2F|"),
         ("inline key", "C|[K:G]F|"),
+        ("grace on a tiny note", "{g}C/500 {ga}D/300|"),
+        ("grace on a tiny chord", "{g}[CE]/500 {ga}[DF]/300|"),
     ];
     for (label, body) in cases {
         let abc = format!("X:1\nT:t\nM:4/4\nL:1/4\nK:C\n{body}\n");

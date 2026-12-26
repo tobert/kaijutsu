@@ -237,13 +237,19 @@ impl KernelDb {
     }
 
     /// Give every track its beat period in nanoseconds. A row without one gets
-    /// its whole-millisecond period.
+    /// its whole-millisecond period. So does a row whose `period_ms` is not its
+    /// `period_ns` rounded, as `write_track` rounds it: an older kernel changed
+    /// the tempo and knows only `period_ms`.
     fn migrate_track_period_ns(conn: &Connection) -> KernelDbResult<()> {
         let tx = conn.unchecked_transaction()?;
         if !Self::has_column(&tx, "tracks", "period_ns")? {
             tx.execute("ALTER TABLE tracks ADD COLUMN period_ns INTEGER", [])?;
         }
-        tx.execute("UPDATE tracks SET period_ns = period_ms * 1000000 WHERE period_ns IS NULL", [])?;
+        tx.execute(
+            "UPDATE tracks SET period_ns = period_ms * 1000000
+             WHERE period_ns IS NULL OR period_ms != MAX(1, (period_ns + 500000) / 1000000)",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
     }
