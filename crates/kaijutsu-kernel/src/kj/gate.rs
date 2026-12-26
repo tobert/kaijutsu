@@ -652,9 +652,19 @@ async fn refuse_bump(
                 )));
             }
         };
+        // What the judge said before, for the person this goes to. A read
+        // that fails leaves the ask without it; the ask is still made.
+        let said = |digest: Option<&str>, limit: u64| {
+            approval_ledger::council::list_bump_reasons(db.conn_for_ledger(), context.as_bytes(), digest, limit as u32)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the earlier refusals could not be read");
+                    Vec::new()
+                })
+        };
         if limit.is_some_and(|limit| history.len() as u64 >= limit) {
             tracing::info!(bumps = history.len(), limit = ?limit, "the submission reached its bump limit; it asks");
-            judge.at_bump_limit(history);
+            let reasons = said(Some(judge.submission_digest()), history.len() as u64);
+            judge.at_bump_limit(history, reasons);
             return None;
         }
         if let Some(escalate) = judge.escalate() {
@@ -676,7 +686,8 @@ async fn refuse_bump(
                             flavors: Vec::new(),
                         });
                         tracing::info!(bumps = count, minutes = escalate.minutes, "the seat's bump streak escalates; it asks");
-                        judge.escalated(&streak, escalate.minutes);
+                        let reasons = said(None, count);
+                        judge.escalated(&streak, escalate.minutes, reasons);
                         return None;
                     }
                 }

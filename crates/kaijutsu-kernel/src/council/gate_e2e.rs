@@ -4482,6 +4482,44 @@ async fn decisions_rig_on(
     (rig, seen)
 }
 
+/// The same thing refused a second time asks a person, who reads what the
+/// judge said both times.
+#[tokio::test]
+async fn a_second_refusal_of_the_same_thing_asks_with_both_reasons() {
+    for via in BOTH {
+        let (rig, _) = decisions_rig(via, vec![verdict_reply(Judge::Destroys), verdict_reply(Judge::Doubtful)]).await;
+        let first = refusal_text(via, rig.submit("echo again").await);
+        for want in ["This would destroy work that exists nowhere else.", "Keep a copy first", "You may try another way."] {
+            assert!(first.contains(want), "{via:?}: the refusal lacks {want}: {first}");
+        }
+        assert_pending(via, rig.submit("echo again").await);
+        let description = rig.only_ask().description;
+        for want in [
+            "refused this before",
+            "This would destroy work that exists nowhere else.",
+            "This may change files, services or accounts outside the workspace.",
+        ] {
+            assert!(description.contains(want), "{via:?}: the ask lacks {want}: {description}");
+        }
+        rig.finish().await;
+    }
+}
+
+/// A second refusal in a row, of another command, asks too and carries the
+/// first one's reason.
+#[tokio::test]
+async fn a_second_refusal_in_a_row_asks_with_the_earlier_reason() {
+    let (rig, _) = decisions_rig(Via::Tool, vec![verdict_reply(Judge::Destroys), verdict_reply(Judge::Doubtful)]).await;
+    refusal_text(Via::Tool, rig.submit("echo first").await);
+    assert_pending(Via::Tool, rig.submit("echo second").await);
+    let description = rig.only_ask().description;
+    assert!(
+        description.contains("refused this seat before") && description.contains("This would destroy work"),
+        "{description}"
+    );
+    rig.finish().await;
+}
+
 // ── Several judges ───────────────────────────────────────────────────────
 
 /// Create the guardian character `name` running `model` on `backend`.

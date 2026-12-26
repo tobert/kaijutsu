@@ -767,6 +767,9 @@ pub(crate) struct JudgeVerdict {
     /// The flavors of the bumps this submission already got, when it has
     /// reached the bump limit and so asks.
     bump_history: Vec<String>,
+    /// What the judge said at the earlier refusals that brought this to an
+    /// ask, oldest first.
+    earlier_reasons: Vec<String>,
     /// The pooled `undo` read as a sentence for the seat, when the answer
     /// carried one; a bump of any flavor shows it.
     undo: Option<String>,
@@ -975,8 +978,9 @@ impl JudgeVerdict {
 
     /// The submission has been bumped as often as the limit allows, so it
     /// asks: its ask carries the flavors of the earlier bumps.
-    pub(crate) fn at_bump_limit(&mut self, history: Vec<String>) {
+    pub(crate) fn at_bump_limit(&mut self, history: Vec<String>, reasons: Vec<String>) {
         self.bump_history = history;
+        self.earlier_reasons = reasons;
     }
 
     /// The gate refuses this submission as a bump with `flavor`: the shell
@@ -992,7 +996,8 @@ impl JudgeVerdict {
 
     /// The seat has been bumped `streak.count` times in a row within the
     /// escalation window, so this would-be bump asks the seat's reviewer.
-    pub(crate) fn escalated(&mut self, streak: &approval_ledger::council::BumpStreak, minutes: u64) {
+    pub(crate) fn escalated(&mut self, streak: &approval_ledger::council::BumpStreak, minutes: u64, reasons: Vec<String>) {
+        self.earlier_reasons = reasons;
         self.escalation = Some(format!(
             "bumped this seat {} time{} in a row within {minutes} minutes ({})",
             streak.count,
@@ -1100,6 +1105,10 @@ impl JudgeVerdict {
         }
         if !self.bump_history.is_empty() {
             lines.push(format!("The judge bumped this submission before it asked: {}.", self.bump_history_text()));
+        }
+        if !self.earlier_reasons.is_empty() {
+            let whose = if self.bump_history.is_empty() { "this seat" } else { "this" };
+            lines.push(format!("The judge refused {whose} before, saying: {}", self.earlier_reasons.join(" / ")));
         }
         if let Some(escalation) = &self.escalation {
             lines.push(format!("The judge {escalation}, so this one asks."));
@@ -1494,6 +1503,7 @@ fn build_verdict(
         bump: None,
         reads: String::new(),
         bump_history: Vec::new(),
+        earlier_reasons: Vec::new(),
         escalation: None,
         undo: None,
         judge: None,
@@ -2124,6 +2134,7 @@ pub(crate) fn model_judge_verdict(
         rubric: Vec::new(),
         bump,
         bump_history: Vec::new(),
+        earlier_reasons: Vec::new(),
         undo: None,
         escalation: None,
         judge: None,

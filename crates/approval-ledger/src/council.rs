@@ -375,6 +375,30 @@ pub fn list_bump_flavors(conn: &Connection, context_id: &[u8], submission_digest
     Ok(flavors)
 }
 
+/// What a judge said when it refused this context's submissions as bumps, the
+/// latest `limit` of them, oldest first: the rationale of each decision that
+/// has an assessment. `submission_digest` narrows to one submission.
+pub fn list_bump_reasons(
+    conn: &Connection,
+    context_id: &[u8],
+    submission_digest: Option<&str>,
+    limit: u32,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.rationale FROM council_decisions d
+           JOIN council_assessments a ON a.decision_id = d.decision_id
+          WHERE d.context_id = ?1 AND (?2 IS NULL OR d.submission_digest = ?2)
+            AND d.seat_bump IS NOT NULL AND d.request_id IS NULL
+          ORDER BY d.created_at DESC, d.decision_id DESC
+          LIMIT ?3",
+    )?;
+    let mut reasons = stmt
+        .query_map(params![context_id, submission_digest, limit], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    reasons.reverse();
+    Ok(reasons)
+}
+
 /// One submission the council judged for a seat, read from its shell
 /// decision: when, whether the seat got it back as a bump, why, and the
 /// pooled `undo` read when the spec asked it.
