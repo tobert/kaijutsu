@@ -1404,10 +1404,10 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj drift history: {e}")),
         };
 
-        let outgoing = db.drift_provenance(target_id).unwrap_or_default();
-        let incoming = db
-            .edges_to(target_id)
-            .unwrap_or_default();
+        let (outgoing, incoming) = match db.drift_provenance(target_id).and_then(|out| Ok((out, db.edges_to(target_id)?))) {
+            Ok(edges) => edges,
+            Err(e) => return KjResult::Err(format!("kj drift history: {e}")),
+        };
 
         let text = super::format::format_drift_history(&outgoing, &incoming, &db);
 
@@ -3183,6 +3183,17 @@ mod tests {
             "msg: {}",
             result.message()
         );
+    }
+
+    #[tokio::test]
+    async fn drift_history_refuses_edges_it_cannot_read() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("ctx"), None, PrincipalId::new());
+        d.kernel_db().lock().conn_for_ledger().execute_batch("ALTER TABLE context_edges RENAME TO gone").unwrap();
+
+        let result = d.dispatch(&[s("drift"), s("history")], &caller_with_context(ctx)).await;
+
+        assert!(!result.is_ok(), "{}", result.message());
     }
 
     /// `kj drift edge rm <uuid>` deletes a single drift edge and pairs

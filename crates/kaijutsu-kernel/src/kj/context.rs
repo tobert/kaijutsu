@@ -6690,6 +6690,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// An environment section that cannot be read is an error, not an empty one.
+    #[tokio::test]
+    async fn context_info_refuses_an_environment_it_cannot_read() {
+        for damage in [
+            "ALTER TABLE context_env RENAME TO gone",
+            "ALTER TABLE context_shell RENAME TO gone",
+            "ALTER TABLE workspace_paths RENAME TO gone",
+            "UPDATE workspaces SET label = x'ff'",
+        ] {
+            let d = test_dispatcher().await;
+            let ctx = register_context(&d, Some("damaged"), None, PrincipalId::new());
+            {
+                let db = d.kernel_db().lock();
+                let workspace = db.get_or_create_default_workspace(PrincipalId::system()).unwrap();
+                db.update_workspace(ctx, Some(workspace)).unwrap();
+                db.conn_for_ledger().execute_batch(damage).unwrap();
+            }
+            let result = d.dispatch(&[s("context"), s("info")], &caller_with_context(ctx)).await;
+            assert!(!result.is_ok(), "{damage}: {}", result.message());
+        }
+    }
+
     #[tokio::test]
     async fn context_info_shows_shell_config() {
         let d = test_dispatcher().await;
