@@ -586,3 +586,82 @@ async fn house_alone_writes_no_rc_outside_its_grant() {
     ];
     assert!(!rig.installed(outside).await, "{outputs:?}");
 }
+
+/// One flag never excuses another: every covered flag, alone or with any other
+/// flag its verb takes, is refused or asked.
+#[tokio::test]
+async fn no_combination_of_flags_lets_a_covered_flag_through() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let root = register_root_context(&rig.d);
+    let target = PrincipalId::new();
+    rig.d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+        rc_dir: Some("actor".into()), ..character_row(target, "target")
+    }).unwrap();
+    let guard = rig.d.kernel_db().lock().get_character_by_name("guard").unwrap().unwrap().principal_id;
+    rig.d.kernel_db().lock().set_character_guardian(target, Some(guard)).unwrap();
+    let console = register_context(&rig.d, Some("spare"), Some(root), target);
+    rig.d.kernel_db().lock().assign_test_review(console, Some(target), Some(test_reviewer_principal())).unwrap();
+    let ask = {
+        let output = rig.shell(HOOK).await;
+        rig.person_ask("hook", &output).request_id
+    };
+    let value = |flag: &str| match flag {
+        "rc" => "mcp", "model" => "mock/mock-model", "guardian" => "guard", "console" => "spare",
+        "egress-allow" => "example.org", "egress-deny" => "example.net", "supervisor" => "spare",
+        "cwd" => "/work", "env" => "K=V", "max-tokens" => "100", "name" => "made", "parent" => ".",
+        "execution" => "none", "workspace" => "none", "remember" => "always", other => panic!("no sample for --{other}"),
+    };
+    let sheet = || rig.d.kernel_db().lock().get_character_by_name("target").unwrap().unwrap();
+    let before = (format!("{:?}", sheet()), rig.d.kernel_db().lock().get_character_guardian(target).unwrap());
+
+    let mut tried = 0;
+    for (path, covered) in crate::kj::person::flag_decided_verbs() {
+        let positional: Vec<String> = match path {
+            "context create" => vec!["target".into()],
+            "context set" => vec![".".into()],
+            "character create" => vec!["fresh".into()],
+            "character set" => vec!["target".into()],
+            "ledger allow" => vec![ask.clone()],
+            other => panic!("no sample call for `kj {other}`"),
+        };
+        let mut command = crate::kj::effect::cached_kj_args_command();
+        for word in path.split(' ') {
+            command = command.find_subcommand(word).unwrap().clone();
+        }
+        let flags: Vec<(String, bool, Vec<String>)> = command.get_arguments()
+            .filter_map(|arg| arg.get_long().map(|long| {
+                let mut words = vec![format!("--{long}")];
+                if arg.get_action().takes_values() {
+                    words.push(value(long).to_string());
+                }
+                (arg.get_id().to_string(), covered.contains(&arg.get_id().as_str()), words)
+            }))
+            .filter(|(id, ..)| id != "help")
+            .collect();
+        for (first, is_covered, words) in &flags {
+            if !is_covered {
+                continue;
+            }
+            let others = flags.iter().filter(|(id, ..)| id != first).map(|(_, _, words)| words.clone());
+            for other in std::iter::once(Vec::new()).chain(others) {
+                let mut argv: Vec<String> = path.split(' ').map(String::from).collect();
+                argv.extend(positional.clone());
+                argv.extend(words.clone());
+                argv.extend(other);
+                let parses = crate::kj::effect::classify(&argv).is_ok();
+                if !parses {
+                    continue;
+                }
+                tried += 1;
+                let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+                let done = rig.d.dispatch(&argv, &caller).await;
+                assert!(!done.is_ok(), "`kj {}` ran without a person: {done:?}", argv.join(" "));
+                assert_eq!(
+                    (format!("{:?}", sheet()), rig.d.kernel_db().lock().get_character_guardian(target).unwrap()), before,
+                    "`kj {}` changed the character: {done:?}", argv.join(" "),
+                );
+            }
+        }
+    }
+    assert!(tried > 40, "only {tried} combinations parsed");
+}

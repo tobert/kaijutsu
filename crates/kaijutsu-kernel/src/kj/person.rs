@@ -252,6 +252,15 @@ const VERBS: &[(&str, Rule)] = &[
     ("kaish primer", Rule::Open),
 ];
 
+/// Each verb decided by its arguments, with the ones that are covered.
+#[cfg(test)]
+pub(super) fn flag_decided_verbs() -> Vec<(&'static str, &'static [&'static str])> {
+    VERBS.iter().filter_map(|(path, rule)| match rule {
+        Rule::Flags { person, .. } => Some((*path, *person)),
+        _ => None,
+    }).collect()
+}
+
 /// A parsed invocation of a verb this rule covers.
 struct Gated {
     leaf: String,
@@ -488,9 +497,22 @@ impl KjDispatcher {
             )?,
             "character set" => {
                 cap(Capability::ConfigWrite, "character")?;
-                // The handler keeps these for a person.
-                if (gated.given("no_root") || gated.given("cas") || gated.given("no_cas")) && !live_person()? {
-                    return Ok(Before::Run);
+                // The handler refuses these whole calls to a non-person. They
+                // are refused here, so no flag beside them is excused.
+                if !live_person()? {
+                    if gated.given("cas") || gated.given("no_cas") {
+                        return Err(KjResult::Err(
+                            "kj character set: only a person turns a character's CAS reads on or off; nothing changed".to_string(),
+                        ));
+                    }
+                    let name = gated.value("name").unwrap_or_default();
+                    let sheet = self.kernel_db().lock().get_character_by_name(name)
+                        .map_err(|e| KjResult::Err(format!("kj character set: {e}")))?;
+                    if gated.given("no_root") && sheet.is_some_and(|sheet| sheet.root) {
+                        return Err(KjResult::Err(format!(
+                            "kj character set: only a person takes the root flag from {name}; nothing changed"
+                        )));
+                    }
                 }
             }
             leaf if leaf.starts_with("character ") => cap(Capability::ConfigWrite, "character")?,
