@@ -4489,7 +4489,10 @@ mod tests {
 
     #[tokio::test]
     async fn attach_fails_loud_on_corrupt_track_row_never_seeds_zero() {
-        let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        let (kernel, documents, db, ctx) =
+            db_backed_kernel_and_docs_in(kaijutsu_kernel::kernel_db::KernelDb::open(&path).unwrap()).await;
 
         // Poison the track row: a zero period is corrupt (it would spin the beat
         // scheduler), and `get_track` rejects it on read. Stands in for bit-rot /
@@ -4497,13 +4500,18 @@ mod tests {
         db.lock()
             .upsert_track(&PersistedTrack {
                 track_id: "bass".to_string(),
-                period_ms: 0,
+                period_ms: 500,
                 beats_per_phrase: 16,
                 playhead_tick: Some(0),
                 playing: false,
                 score_context_id: None,
                 clock_kind: "system".to_string(),
             })
+            .unwrap();
+        // The store refuses to write a zero period, so write it past the store.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE tracks SET period_ms = 0, period_ns = 0", [])
             .unwrap();
         assert!(kernel.timeline(ctx).is_none(), "no timeline before attach");
 

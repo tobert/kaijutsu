@@ -366,6 +366,18 @@ fn a_period_written_in_milliseconds_by_an_older_kernel_wins_on_the_next_open() {
     assert_eq!(db.track_period("tick").unwrap(), Some(tiny));
 }
 
+#[test]
+fn a_zero_period_is_refused_and_nothing_is_written() {
+    let db = KernelDb::temporary().unwrap();
+    for result in [
+        db.upsert_track(&make_track("bass", 0)),
+        db.upsert_track_with_period(&make_track("bass", 500), std::time::Duration::ZERO),
+    ] {
+        assert!(matches!(result, Err(KernelDbError::Validation(_))), "{result:?}");
+    }
+    assert!(db.get_track("bass").unwrap().is_none());
+}
+
 
 // ── Attachments CRUD ──────────────────────────────────────────────
 

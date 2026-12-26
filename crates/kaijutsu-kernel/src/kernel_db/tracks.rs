@@ -150,6 +150,12 @@ impl KernelDb {
         let period_ns = i64::try_from(period.as_nanos()).map_err(|_| {
             KernelDbError::Validation(format!("track {}: a period of {period:?} is too long", t.track_id))
         })?;
+        if period_ns == 0 {
+            return Err(KernelDbError::Validation(format!(
+                "track {}: a zero period is a beat that never advances; nothing was written",
+                t.track_id
+            )));
+        }
         // A sub-millisecond period still reads as one that advances.
         let period_ms = (period_ns.saturating_add(500_000) / 1_000_000).max(1);
         // `score_context_id` is set-once: written on INSERT, omitted from the
