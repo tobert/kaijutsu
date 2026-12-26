@@ -473,3 +473,24 @@ async fn with_no_workspace_the_repository_and_its_worktrees_are_stated() {
     assert!(bounds.contains("  its worktree: /work/trees/lane"), "{bounds}");
     rig.finish().await;
 }
+
+/// A program found by name that the kernel cannot see is named, wherever it
+/// is on the `PATH`.
+#[tokio::test]
+async fn a_program_the_kernel_cannot_read_is_named() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let dir = host_seat(&rig, &PROGRAMS).await;
+    // Neither a temporary directory nor under the working directory.
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let outside = HostDir(tempfile::tempdir_in(scratch.canonicalize().unwrap()).unwrap());
+    outside.write("deploy", "#!/bin/sh\necho unread\n");
+    // The kernel sees another file system at that path, without the file.
+    rig.d.kernel().mount(outside.0.path().to_string_lossy().into_owned(), crate::vfs::MemoryBackend::new()).await;
+    rig.set_env("PATH", &format!("{}:{}", outside.0.path().display(), dir.0.path().display()));
+    rig.set_cwd("/work");
+    let (_, prompt) = judged(&rig, &sent, "deploy").await;
+    let want = format!("{} is not there to read now, so what it will run is not shown", outside.path("deploy"));
+    assert!(not_shown(&prompt).contains(&want), "{prompt}");
+    rig.finish().await;
+}

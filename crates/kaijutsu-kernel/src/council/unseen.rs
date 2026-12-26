@@ -117,26 +117,25 @@ pub(crate) fn found_by_name(planned: &[PlannedStatement], facts: &Facts) -> Vec<
 }
 
 /// The line for a program file that turned out not to be a script, or that
-/// could not be found, when that is unusual.
+/// could not be read, when that is unusual.
 pub(crate) async fn not_a_script(kernel: &crate::Kernel, run: &ProgramRun, facts: &Facts) -> Option<String> {
     use crate::vfs::VfsOps;
     let ProgramSource::File { path, shebang: true } = &run.source else { return None };
     let by_path = run.command.split_whitespace().next().is_some_and(|name| name.contains('/'));
-    let unusual = match by_path {
-        true => !installed(path),
-        false => {
-            let name = base(path);
-            let ordinary = TAKES_DATA.contains(&name) || SHELLS.contains(&name) || name.starts_with("python");
-            among_the_work(path, &facts.cwd) && !ordinary
-        }
-    };
-    if !unusual {
+    let name = base(path);
+    let ordinary = TAKES_DATA.contains(&name) || SHELLS.contains(&name) || name.starts_with("python");
+    if installed(path) || (!by_path && ordinary) {
         return None;
     }
-    Some(match kernel.vfs().getattr(Path::new(path)).await {
-        Ok(_) => format!("{} is not a script, so what it does is not shown", word(path)),
-        Err(_) => format!("{} is not there to read now, so what it will run is not shown", word(path)),
-    })
+    // One that cannot be read may be a script wherever it is; a binary found
+    // by name is unusual only beside the work.
+    match kernel.vfs().getattr(Path::new(path)).await {
+        Err(_) => Some(format!("{} is not there to read now, so what it will run is not shown", word(path))),
+        Ok(_) if by_path || among_the_work(path, &facts.cwd) => {
+            Some(format!("{} is not a script, so what it does is not shown", word(path)))
+        }
+        Ok(_) => None,
+    }
 }
 
 /// The literal words of `command` that may name a file it is given.
