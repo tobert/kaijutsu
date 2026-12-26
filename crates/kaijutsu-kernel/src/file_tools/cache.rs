@@ -1213,7 +1213,15 @@ impl FileDocumentCache {
         };
 
         let vfs_path = std::path::Path::new(path);
-        let disk_attr = self.vfs.getattr(vfs_path).await.ok();
+        let disk_attr = match self.vfs.getattr(vfs_path).await {
+            Ok(attr) => Some(attr),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => {
+                return Err(FlushError::Backend(format!("cannot check {path} on disk before writing it: {e}")));
+            }
+        };
+        // A file this buffer was read from and that is now gone has changed.
+        let vanished = disk_attr.is_none() && loaded_generation.is_some();
         let disk_generation = disk_attr.as_ref().map(|a| a.generation);
         // `getattr` stamps a link, not its target, so a link's target is
         // judged by content. A target that cannot be read, or a buffer with no
@@ -1229,6 +1237,7 @@ impl FileDocumentCache {
         // has since returned.
         let disk_moved = already_flagged
             || target_moved
+            || vanished
             || matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d != l);
 
         if disk_moved {
@@ -3259,6 +3268,44 @@ mod tests {
         let result = cache.flush_one_guarded("/work/f", false).await;
         assert!(matches!(result, Err(FlushError::DiskChanged { .. })), "{result:?}");
         assert_eq!(std::fs::read_to_string(root.path().join("f")).unwrap(), "older\n");
+    }
+
+    #[tokio::test]
+    async fn the_guarded_write_does_not_recreate_a_deleted_file() {
+        let (vfs, cache) = tmp_cache().await;
+        let path = "/tmp/gone.txt";
+        vfs.write_all(Path::new(path), b"first\n").await.unwrap();
+        cache.try_read_content(path).await.unwrap();
+        cache.create_or_replace(path, "edited\n", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+        vfs.unlink(Path::new(path)).await.unwrap();
+
+        let result = cache.flush_one_guarded(path, false).await;
+        assert!(matches!(result, Err(FlushError::DiskChanged { .. })), "{result:?}");
+        assert!(!vfs.exists(Path::new(path)).await, "the deleted file came back");
+        cache.flush_one_guarded(path, true).await.unwrap();
+        assert_eq!(vfs.read_all(Path::new(path)).await.unwrap(), b"edited\n");
+    }
+
+    #[tokio::test]
+    async fn the_guarded_write_fails_when_the_file_cannot_be_checked() {
+        let (vfs, backend, cache) = paused_cache().await;
+        let path = "/tmp/unchecked.txt";
+        vfs.write_all(Path::new(path), b"first\n").await.unwrap();
+        cache.try_read_content(path).await.unwrap();
+        cache.create_or_replace(path, "edited\n", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+
+        backend.pause_next(Pause::GetattrFails);
+        let flush = tokio::spawn({
+            let cache = cache.clone();
+            async move { cache.flush_one_guarded(path, false).await }
+        });
+        backend.holding().await;
+        backend.release();
+        let result = flush.await.unwrap();
+        assert!(matches!(result, Err(FlushError::Backend(_))), "{result:?}");
+        assert_eq!(vfs.read_all(Path::new(path)).await.unwrap(), b"first\n");
     }
 }
 
