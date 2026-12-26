@@ -869,47 +869,55 @@ fn cost_json(c: &crate::pricing::ContextCost) -> serde_json::Value {
     })
 }
 
-/// The cold-cache picture of a context's latest call: how long it has been
-/// idle, how full it is, what share of the last prompt was a cache hit, and
-/// what continuing cold or compacting on the `distill` slot would cost at
-/// list prices. A dollar estimate stays `None` when its model has no price
-/// row — unpriced is unknown, never free.
+/// The cold-cache picture of a context's last chat call: how long it has
+/// been idle, how full it is, what share of the last prompt was a cache hit,
+/// and what continuing cold or sending the same prompt to the `distill` slot
+/// would cost at list input rates. Without the normalized chat usage gauge
+/// there is no last-call token count (turn rows sum calls in provider-raw
+/// units), so the token and dollar fields stay `None`; a dollar estimate also
+/// stays `None` when its model has no price row — unpriced is unknown, never
+/// free.
 fn cold_cache(
     view: &InfoView<'_>,
     usage: Option<&crate::kernel_db::ContextUsageRow>,
 ) -> Result<serde_json::Value, String> {
     use crate::model_resolution::{ContextModelLookup, DISTILL};
     let (db, id) = (view.db, view.row.context_id);
-    let last_turn = db.last_conversation_turn(id).map_err(|e| format!("turns: {e}"))?;
-
-    // The last call's clock is the latest of the normalized usage snapshot's
-    // write time and the newest conversation turn's end (its start if still
-    // open). A never-called context has no clock: null, never zero.
-    let last_turn_at = last_turn.as_ref().map(|t| t.ended_at.unwrap_or(t.start.started_at));
-    let last_call_at = usage.map(|u| u.updated_at).into_iter().chain(last_turn_at).max();
     let now = kaijutsu_types::now_millis() as i64;
-    let idle_secs = last_call_at.map(|at| (now - at).max(0) / 1000);
 
-    // Total prompt input of the last call: the normalized usage snapshot when
-    // present (it already folds cache reads and writes in for Claude), else
-    // the newest turn's raw input plus its cache lines.
-    let (input_tokens, cache_read_tokens) = match (usage, last_turn.as_ref()) {
-        (Some(u), _) => (u.input_tokens.max(0), u.cache_read_tokens.max(0)),
-        (None, Some(t)) => (
-            t.input_tokens.saturating_add(t.cache_read_tokens).saturating_add(t.cache_write_tokens).max(0),
-            t.cache_read_tokens.max(0),
-        ),
-        (None, None) => (0, 0),
+    // The cold-cache clock belongs to the chat model's last call: the
+    // normalized usage gauge written by each chat call, else a strictly
+    // chat-only turn row. One-shot calls on other slots record turns too but
+    // never rewarm the chat prompt cache, so they do not reset this clock.
+    let chat_turn = if usage.is_none() {
+        db.last_chat_turn(id).map_err(|e| format!("turns: {e}"))?
+    } else {
+        None
     };
-    let last_cache_hit_pct = (input_tokens > 0)
-        .then(|| ((cache_read_tokens as f64 / input_tokens as f64) * 1000.0).round() / 10.0);
+    let last_call_at = match (usage, chat_turn.as_ref()) {
+        (Some(u), _) => Some(u.updated_at),
+        (None, Some(t)) => Some(t.ended_at.unwrap_or(t.start.started_at)),
+        (None, None) => None,
+    };
+    let idle_secs = last_call_at.map(|at| now.saturating_sub(at).max(0) / 1000);
+
+    // The gauge normalizes the last call's total prompt input across
+    // providers; only it holds apples-to-apples last-call counts. Without it
+    // there is nothing honest to divide a cache read by or price.
+    let input_tokens = usage.map(|u| u.input_tokens.max(0));
+    let last_cache_hit_pct = match (usage, input_tokens) {
+        (Some(u), Some(input)) if input > 0 => {
+            Some(((u.cache_read_tokens.max(0) as f64 / input as f64) * 1000.0).round() / 10.0)
+        }
+        _ => None,
+    };
 
     // An uncached call sends the whole prompt at the input rate. No recorded
     // tokens or no price row means there is no estimate, not a zero.
     let input_estimate = |provider: &str, model: &str| -> Result<Option<u64>, String> {
-        if input_tokens <= 0 {
+        let Some(input) = input_tokens.filter(|n| *n > 0) else {
             return Ok(None);
-        }
+        };
         let Some(price) = db
             .effective_model_price(provider, model, now)
             .map_err(|e| format!("price lookup: {e}"))?
@@ -919,7 +927,7 @@ fn cold_cache(
         Ok(crate::pricing::cost_micros(
             &price,
             crate::pricing::InputStyle::ExcludesCache,
-            &crate::pricing::Tokens { input: input_tokens as u64, ..Default::default() },
+            &crate::pricing::Tokens { input: input as u64, ..Default::default() },
         ))
     };
 
@@ -1089,6 +1097,38 @@ mod tests {
         let result = d.dispatch(&[s("context"), s("info"), context.to_hex()], &caller_with_context(context)).await;
         let KjResult::Ok { data: Some(data), .. } = &result else { panic!("info carries a record: {result:?}") };
         (result.message().to_string(), data.clone())
+    }
+
+    /// Record one finished `turns` row of `role` with provider-raw usage.
+    fn record_turn_row(
+        db: &crate::kernel_db::KernelDb,
+        ctx: ContextId,
+        role: &str,
+        started_at: i64,
+        input: u64,
+        cache_read: u64,
+    ) {
+        let turn_id = kaijutsu_types::TurnId::new();
+        db.begin_turn(&crate::kernel_db::TurnStart {
+            turn_id,
+            context_id: ctx,
+            performer: PrincipalId::new(),
+            role: role.into(),
+            provider: "mock".into(),
+            model: "mock-model".into(),
+            started_at,
+        })
+        .unwrap();
+        db.add_turn_usage(turn_id, crate::kernel_db::RawUsage {
+            input,
+            output: 0,
+            cache_read,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning: 0,
+        })
+        .unwrap();
+        db.finish_turn(turn_id, started_at + 100, "end_turn").unwrap();
     }
 
     fn fake_section(_: &InfoView<'_>) -> Result<Option<Section>, String> {
@@ -1475,8 +1515,8 @@ mod tests {
         assert!(cold["est_distill_compact_micros"].is_null(), "{cold}");
     }
 
-    /// A context that never made a call reports no idle age, zero input, and
-    /// no cache hit or cost estimate; nothing is fabricated.
+    /// A context that never made a call reports no idle age, no token count,
+    /// and no cache hit or cost estimate; nothing is fabricated.
     #[tokio::test]
     async fn cold_cache_is_empty_for_a_context_with_no_calls() {
         let d = test_dispatcher().await;
@@ -1484,10 +1524,116 @@ mod tests {
         let (_, json) = info(&d, ctx).await;
         let cold = &json["cold_cache"];
         assert!(cold["idle_secs"].is_null(), "{cold}");
-        assert_eq!(cold["input_tokens"], 0);
+        assert!(cold["input_tokens"].is_null(), "{cold}");
         assert!(cold["last_cache_hit_pct"].is_null(), "{cold}");
         assert!(cold["est_cold_continue_micros"].is_null(), "{cold}");
         assert!(cold["est_distill_compact_micros"].is_null(), "{cold}");
+    }
+
+    /// Without the normalized usage gauge there is no apples-to-apples
+    /// last-call token count: turn rows sum calls in provider-raw units, so
+    /// `input_tokens`, the cache-hit share, and both estimates stay null
+    /// even with prices configured. The idle clock still reads the latest
+    /// chat-model turn and ignores a fresher distill one-shot.
+    #[tokio::test]
+    async fn cold_cache_without_a_usage_gauge_leaves_token_counts_null() {
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_models(
+            &d,
+            Some("cold-no-gauge"),
+            None,
+            PrincipalId::new(),
+            &[("model", "mock", "mock-model"), ("distill", "mock", "mock-small")],
+        );
+        let now = kaijutsu_types::now_millis() as i64;
+        {
+            let db = d.kernel_db().lock();
+            // Prices exist, so a null estimate proves the missing token
+            // count kept it unknown rather than the absent price row.
+            for model in ["mock-model", "mock-small"] {
+                db.insert_model_price(&crate::kernel_db::NewModelPrice {
+                    provider: "mock".into(),
+                    model: model.into(),
+                    effective_from: 0,
+                    input: 3_000_000,
+                    output: 0,
+                    cache_read: None,
+                    cache_write_5m: None,
+                    cache_write_1h: None,
+                    source: "test".into(),
+                    set_by: None,
+                })
+                .unwrap();
+            }
+            record_turn_row(&db, ctx, "model", now - 8_000_000, 1000, 900);
+            record_turn_row(&db, ctx, "distill", now - 1_000, 50, 0);
+        }
+        let (_, json) = info(&d, ctx).await;
+        let cold = &json["cold_cache"];
+        let idle = cold["idle_secs"].as_i64().expect("the chat turn anchors idle");
+        assert!(
+            (7990..=8000).contains(&idle),
+            "idle is from the chat turn, not the fresh distill one-shot: {cold}"
+        );
+        assert!(cold["input_tokens"].is_null(), "{cold}");
+        assert!(cold["last_cache_hit_pct"].is_null(), "{cold}");
+        assert!(cold["est_cold_continue_micros"].is_null(), "{cold}");
+        assert!(cold["est_distill_compact_micros"].is_null(), "{cold}");
+    }
+
+    /// One-shot calls on other slots write `turns` rows but never rewarm the
+    /// chat prompt cache; the cold clock stays anchored on the chat gauge.
+    /// Subtraction from a far-future or far-past timestamp must not overflow.
+    #[tokio::test]
+    async fn cold_cache_clock_ignores_one_shot_turns_on_other_slots() {
+        let d = test_dispatcher().await;
+        let ctx = register_context_with_model(&d, Some("cold-oneshot"), None, PrincipalId::new(), &["model"]);
+        let now = kaijutsu_types::now_millis() as i64;
+        {
+            let db = d.kernel_db().lock();
+            db.set_context_usage(&crate::kernel_db::ContextUsageRow {
+                context_id: ctx,
+                provider: "mock".into(),
+                model: "mock-model".into(),
+                input_tokens: 200_000,
+                output_tokens: 500,
+                cache_read_tokens: 150_000,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                cache_ttl_secs: 0,
+                updated_at: now - 8_000_000,
+            })
+            .unwrap();
+            for role in ["distill", "rotation", "continuation", "board_promote", "summarizer", "image"] {
+                record_turn_row(&db, ctx, role, now - 1_000, 10, 0);
+            }
+        }
+        let (_, json) = info(&d, ctx).await;
+        let cold = &json["cold_cache"];
+        let idle = cold["idle_secs"].as_i64().expect("gauge anchors idle");
+        assert!(
+            (7990..=8000).contains(&idle),
+            "one-shot turns on other slots must not reset the chat cache clock: {cold}"
+        );
+        assert_eq!(cold["input_tokens"], 200_000);
+        assert_eq!(cold["last_cache_hit_pct"], serde_json::json!(75.0));
+
+        // A gauge timestamp at i64::MIN saturates instead of overflowing.
+        let extreme = register_context_with_model(&d, Some("cold-extreme"), None, PrincipalId::new(), &["model"]);
+        d.kernel_db().lock().set_context_usage(&crate::kernel_db::ContextUsageRow {
+            context_id: extreme,
+            provider: "mock".into(),
+            model: "mock-model".into(),
+            input_tokens: 10,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            cache_ttl_secs: 0,
+            updated_at: i64::MIN,
+        }).unwrap();
+        let (_, json) = info(&d, extreme).await;
+        assert_eq!(json["cold_cache"]["idle_secs"], i64::MAX / 1000, "{json}");
     }
 
     #[tokio::test]

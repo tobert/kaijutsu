@@ -45,18 +45,24 @@ if $idle == null then ""
 else
   (if ($ia | test("^[0-9]+$")) then ($ia | tonumber) else 7200 end) as $it |
   (if ($ha | test("^[0-9]+$")) then ($ha | tonumber) else 150000 end) as $ht |
-  ($c.input_tokens // 0) as $tok |
-  if ($idle >= $it) or ($idle >= 300 and $tok >= $ht) then
+  ($c.input_tokens) as $tok |
+  (if $tok == null then 0 else $tok end) as $tok_n |
+  if ($idle >= $it) or ($idle >= 300 and $tok_n >= $ht) then
     ($c.est_cold_continue_micros) as $cold |
     ($c.est_distill_compact_micros) as $distill |
     ($c.last_cache_hit_pct) as $hit |
-    (["Cold cache · \($tok) tokens · idle \($idle | age)",
-      (if $cold != null then
-         "Continue cold: ~$\($cold | usd)" +
-         (if $distill != null then " · Compact (distill): ~$\($distill | usd)" else "" end) +
-         " · Migrate: $0.00"
+    ([(if $tok == null then "Cold cache · tokens unknown · idle \($idle | age)" else "Cold cache · \($tok) tokens · idle \($idle | age)" end),
+      (if $tok == null then
+         "Cost estimate unavailable: no token count from the last call"
        else
-         "Last cache hit: " + (if $hit == null then "n/a" else "\($hit | round)%" end) + " (no price configured)"
+         ([
+            (if $cold != null then "Continue cold: ~$\($cold | usd)" else empty end),
+            (if $distill != null then "Distill rate (same tokens, input-only): ~$\($distill | usd)" else empty end),
+            "Migrate: $0.00"
+          ] | join(" · ")) as $costs |
+         if $cold == null and $distill == null then
+           "Last cache hit: " + (if $hit == null then "n/a" else "\($hit | round)%" end) + " (no price configured)"
+         else $costs end
        end),
       "Options:",
       "  :kj context rotate  (clean slate + handoff)",
@@ -72,6 +78,9 @@ if test -z "$card"; then
   exit 0
 fi
 
-kj block create --role system --kind notification --ephemeral --content "$card" || true
-echo "cold-cache: tooltip written"
+if kj block create --role system --kind notification --ephemeral --content "$card"; then
+  echo "cold-cache: tooltip written"
+else
+  echo "cold-cache: block create refused"
+fi
 exit 0

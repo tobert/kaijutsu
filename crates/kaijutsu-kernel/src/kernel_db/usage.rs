@@ -447,6 +447,28 @@ impl KernelDb {
         }
     }
 
+    /// A context's most recent chat-model turn, if any. One-shot calls on
+    /// other slots (`distill`, `rotation`, `continuation`, `board_promote`,
+    /// `summarizer`, media describers) record their own `turns` rows but
+    /// never rewarm the chat prompt cache, so a cold-cache clock reads only
+    /// the chat slot's role.
+    pub fn last_chat_turn(&self, context_id: ContextId) -> KernelDbResult<Option<TurnRow>> {
+        let sql = format!(
+            "SELECT {} FROM turns WHERE context_id = ?1 AND role = ?2
+             ORDER BY started_at DESC, turn_id DESC LIMIT 1",
+            Self::TURN_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query_map(
+            params![blob_param(context_id.as_bytes()), crate::model_resolution::MODEL],
+            Self::read_turn_row,
+        )?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
     /// A context's most recent turns, newest first.
     pub fn list_turns(&self, context_id: ContextId, limit: usize) -> KernelDbResult<Vec<TurnRow>> {
         let sql = format!(
