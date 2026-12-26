@@ -441,4 +441,19 @@ mod tests {
         let result = d.dispatch(&[s("preset"), s("show"), s("doomed")], &c).await;
         assert!(!result.is_ok());
     }
+
+    /// A caller who may not remove is told so, and is not asked to confirm.
+    #[tokio::test]
+    async fn preset_remove_checks_the_capability_before_the_latch() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("house"), None, PrincipalId::new());
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::House);
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
+        let c = performer_caller(&d, ctx);
+
+        let result = d.dispatch(&[s("preset"), s("remove"), s("any")], &c).await;
+        assert!(!result.is_latch(), "asked to confirm: {result:?}");
+        assert!(result.message().contains("'operator' capability"), "{result:?}");
+    }
 }

@@ -323,7 +323,7 @@ pub(crate) fn parse_tempo(value: &str, collector: &mut FeedbackCollector) -> Tem
 /// straight into `engrave::layout::absolute_ratio`'s denominator
 /// (`duration.denominator as f64 * unit.denominator as f64`), where zero
 /// silently becomes `f64::INFINITY` rather than a parse error, and that
-/// infinity reaches engraved coordinates and `kaijutsu-app`'s flat-geometry
+/// infinity reaches engraved coordinates and a client's flat-geometry
 /// triangle math from there. Same non-finite-input-at-the-boundary lesson
 /// `sparkline.rs` learned for literal "NaN"/"inf" text.
 fn parse_fraction(s: &str) -> Option<(u8, u8)> {

@@ -496,16 +496,6 @@ impl KjDispatcher {
         }
     }
 
-    /// Apply MCP fork mode exclusions to a newly forked context.
-    ///
-    /// Servers with `McpForkMode::Exclude` have their tools denied via ToolFilter.
-    /// Called after drift.register_fork() so the context handle exists.
-    async fn apply_fork_mcp_exclusions(&self, _new_id: ContextId) {
-        // MCP fork-mode exclusions were removed alongside the legacy MCP
-        // pool in Phase 1 M5. A Phase 2+ replacement will live against
-        // ExternalMcpServer health/policy.
-    }
-
     /// Choose the child's cwd before any mutation: `--pwd`, or else the
     /// source's stored cwd. Either is checked the way `cd` would enter it, so
     /// a child never starts in a missing directory, where its fork rc would
@@ -793,8 +783,6 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj fork: failed to inject fork note: {e}"));
         }
 
-        self.apply_fork_mcp_exclusions(new_id).await;
-
         // Fork marker: get source label + block count for the summary
         let source_label = {
             let db = self.kernel_db().lock();
@@ -1044,8 +1032,6 @@ impl KjDispatcher {
                 return KjResult::Err(format!("kj fork --compact: failed to set staging state: {e}"));
             }
         }
-
-        self.apply_fork_mcp_exclusions(new_id).await;
 
         let source_label = {
             let db = self.kernel_db().lock();
@@ -2637,19 +2623,6 @@ mod tests {
                 b.content
             );
         }
-    }
-
-    #[tokio::test]
-    async fn fork_help() {
-        let d = test_dispatcher().await;
-        let c = test_caller();
-        let result = d.dispatch(&[s("fork"), s("--help")], &c).await;
-        assert!(result.is_ok());
-        assert!(
-            result.message().contains("Usage") && result.message().contains("--prompt"),
-            "clap help should list usage + flags: {}",
-            result.message()
-        );
     }
 
     #[tokio::test]

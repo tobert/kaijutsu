@@ -2,7 +2,7 @@
 //!
 //! A board is a container of topics owned by either a character (durable named
 //! boards) or a context (a lazily created working board reached via `.` or
-//! `.senpai`). Each topic is a `DocKind::Topic` document in `BlockStore` paired
+//! `.supervisor`). Each topic is a `DocKind::Topic` document in `BlockStore` paired
 //! with a `board_topics` row in `KernelDb`.
 
 use std::collections::{HashMap, HashSet};

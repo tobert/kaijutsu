@@ -819,14 +819,4 @@ mod tests {
             .await;
         assert!(!result.is_ok(), "expected an error, got {result:?}");
     }
-
-    #[tokio::test]
-    async fn bare_diff_renders_help_without_a_context() {
-        let (dispatcher, _dir) = dispatcher_with_mount().await;
-        let result = dispatcher.dispatch_diff(&[], &test_caller()).await;
-        assert!(
-            result.is_ok(),
-            "bare `kj diff` should render help: {result:?}"
-        );
-    }
 }

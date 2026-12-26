@@ -110,14 +110,6 @@ mod tests {
     }
 
     #[test]
-    fn detect_returns_none_without_env() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        // In test environment, CLAUDECODE is not typically set by the test harness.
-        // If it is set (running inside CC), we'll get Some — either way is valid.
-        let _result = detect();
-    }
-
-    #[test]
     fn codex_thread_id_takes_precedence_over_claude_marker() {
         let _lock = ENV_LOCK.lock().unwrap();
         let _environment = EnvGuard::set(&[
@@ -130,11 +122,5 @@ mod tests {
         let session = detect().expect("Codex thread ID should be detected");
         assert_eq!(session.agent_name(), "codex");
         assert_eq!(session.session_id(), Some("thread-123"));
-    }
-
-    #[test]
-    fn agent_session_trait_is_object_safe() {
-        // Verify the trait can be used as a trait object
-        fn _accept(_s: &dyn AgentSession) {}
     }
 }

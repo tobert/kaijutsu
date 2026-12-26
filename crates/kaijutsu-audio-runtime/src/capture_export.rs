@@ -322,9 +322,9 @@ mod tests {
             .rand_bytes(0).tempdir_in("/tmp").unwrap();
         let path = directory.path().join("capture.json");
         let config = SshConfig {
-            host: "localhost".into(), port: 2222, username: "audio/zorak".into(),
+            host: "localhost".into(), port: 2222, username: "audio/studio".into(),
             key_source: kaijutsu_client::KeySource::from_file(
-                dirs::home_dir().unwrap().join(".ssh/kaijutsu-audio-zorak")),
+                dirs::home_dir().unwrap().join(".ssh/kaijutsu-audio-studio")),
             host_key_policy: kaijutsu_client::HostKeyPolicy::DefaultKnownHosts,
         };
         let payload: Arc<[u8]> = Arc::from(&b"{\"kind\":\"capture-upload-smoke\"}"[..]);

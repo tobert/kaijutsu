@@ -2180,7 +2180,7 @@ fn held_drifts_stay_out_of_a_migration_and_a_compact_fork() {
 
 async fn rotate_continue_drives_successor_immediately_and_after_deferred_signoff_body() {
     let f = rotation_fixture().await;
-    // Revoke `drive` on the seat: an unprivileged caller holding `senpai` but
+    // Revoke `drive` on the seat: an unprivileged caller holding `supervise` but
     // lacking `drive` must be refused before creating any successor.
     let revoked = f.d.dispatch(
         &[s("binding"), s("revoke"), s("drive")],

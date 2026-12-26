@@ -162,7 +162,7 @@ take, so "keep what I played a minute ago" is one command:
 ```
 kj audio snapshot --all                # the last 2 min from every node and source
 kj audio snapshot --all --last 90s --ago 30s # 90 s ending 30 s ago
-kj audio snapshot --node audio/spaceghost --source pcm:bluebox:0 --last 5m
+kj audio snapshot --node audio/studio --source pcm:bluebox:0 --last 5m
 ```
 
 The kernel picks one window on its own clock and sends that absolute window to

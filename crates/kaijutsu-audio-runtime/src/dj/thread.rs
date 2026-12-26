@@ -16,7 +16,7 @@ use super::core::{ClockFallback, ClockTransition, CuePlacement, DjCore, Metronom
 use super::midi::{AUTOCONNECT_POLL, MidiDispatch, MidiRoutes, MidiSink, dispatch_midi_cue};
 use super::prefetch::{CasPrefetch, PrefetchOutcome};
 
-/// How far ahead the click timer pre-schedules: comfortably above the app's frame interval and comfortably under one beat.
+/// How far ahead the click timer pre-schedules: comfortably above a client's frame interval and comfortably under one beat.
 const SCHEDULE_HORIZON: Duration = Duration::from_millis(250);
 
 /// The click timer's sleep target while [`DjCore::next_wake`] returns `None`
@@ -789,7 +789,7 @@ mod tests {
     // ── Clock skew: future stamps are counted, never silently floored ──
 
     /// A stamped `BeatSync` from a kernel whose clock runs ahead of this
-    /// node's (the 100.9 s moltar↔zorak case) must be reported once per
+    /// node's (say 100.9 s apart) must be reported once per
     /// episode and counted every time — and an in-tolerance stamp must clear
     /// the episode so the next one warns again.
     #[test]

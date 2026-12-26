@@ -148,12 +148,6 @@ Named constructors: `text()`, `thinking()`, `tool_call()`, `tool_result()`,
 - [ ] Replace `Identity` struct with `Principal`
 - [ ] Store `PrincipalId` from server handshake
 
-### kaijutsu-app — pending
-
-- [ ] Use `PrincipalId` for author display
-- [ ] Replace `BlockKind::ShellCommand`/`ShellOutput` match arms with `is_shell()`
-- [ ] Constellation uses typed `ContextId` throughout
-
 ### kaijutsu-mcp — pending
 
 - [ ] Update tool implementations to pass `PrincipalId` for authorship

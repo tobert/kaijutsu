@@ -554,24 +554,6 @@ impl Broker {
         );
     }
 
-    /// Look up a `hook_script` body by id.
-    pub async fn get_hook_script_body(&self, script_id: &str) -> Option<String> {
-        let db = self.db.read().await.clone()?;
-        let guard = db.lock();
-        match guard.get_hook_script(script_id) {
-            Ok(Some(row)) => Some(row.body),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(
-                    script_id = %script_id,
-                    error = ?e,
-                    "failed to load hook_script",
-                );
-                None
-            }
-        }
-    }
-
     /// Delete a hook from DB before mutating in-memory `HookTables` (idempotent; no-op without DB).
     pub async fn persist_hook_delete(
         &self,
@@ -4096,7 +4078,6 @@ fn error_to_hook_json(e: &McpError) -> String {
             "HookRecursionLimit",
             serde_json::json!({"depth": depth}),
         ),
-        McpError::Coalescer { .. } => ("Coalescer", serde_json::Value::Null),
         McpError::Policy(p) => match p {
             PolicyError::Timeout { instance, timeout_ms } => (
                 "Timeout",
@@ -4105,14 +4086,6 @@ fn error_to_hook_json(e: &McpError) -> String {
             PolicyError::ConcurrencyCap { instance, max } => (
                 "ConcurrencyCap",
                 serde_json::json!({"instance": instance.as_str(), "max": max}),
-            ),
-            PolicyError::ResultTooLarge { instance, size, max } => (
-                "ResultTooLarge",
-                serde_json::json!({
-                    "instance": instance.as_str(),
-                    "size": size,
-                    "max": max,
-                }),
             ),
         },
     };
@@ -5039,68 +5012,6 @@ mod tests {
             tool: tool.to_string(),
             arguments: json!({}),
         }
-    }
-
-    // ── McpServerLike trait defaults for resource methods ───────────────
-
-    /// A minimal `McpServerLike` that does NOT override the resource
-    /// methods. Used to prove the trait default returns `Unsupported`.
-    struct BareServer {
-        id: InstanceId,
-        notif_tx: broadcast::Sender<ServerNotification>,
-    }
-
-    impl BareServer {
-        fn new(id: &str) -> Self {
-            let (notif_tx, _) = broadcast::channel(8);
-            Self {
-                id: InstanceId::new(id),
-                notif_tx,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl McpServerLike for BareServer {
-        fn instance_id(&self) -> &InstanceId {
-            &self.id
-        }
-        async fn list_tools(&self, _ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
-            Ok(vec![])
-        }
-        async fn call_tool(
-            &self,
-            _params: KernelCallParams,
-            _ctx: &CallContext,
-            _cancel: CancellationToken,
-        ) -> McpResult<KernelToolResult> {
-            Ok(KernelToolResult::default())
-        }
-        fn notifications(&self) -> broadcast::Receiver<ServerNotification> {
-            self.notif_tx.subscribe()
-        }
-    }
-
-    #[tokio::test]
-    async fn default_resource_methods_return_unsupported() {
-        let s = BareServer::new("bare");
-        let ctx = CallContext::test();
-        assert!(matches!(
-            s.list_resources(&ctx).await,
-            Err(McpError::Unsupported)
-        ));
-        assert!(matches!(
-            s.read_resource("file:///x", &ctx).await,
-            Err(McpError::Unsupported)
-        ));
-        assert!(matches!(
-            s.subscribe("file:///x", &ctx).await,
-            Err(McpError::Unsupported)
-        ));
-        assert!(matches!(
-            s.unsubscribe("file:///x", &ctx).await,
-            Err(McpError::Unsupported)
-        ));
     }
 
     /// The RPC shell (the human shell box, `kaijutsu-mcp`'s `shell`) runs for

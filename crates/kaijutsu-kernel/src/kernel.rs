@@ -198,8 +198,6 @@ pub struct Kernel {
     audio_inventory: Arc<crate::audio_inventory::AudioInventoryStore>,
     /// Ephemeral connection-bound MIDI SysEx exchange channels.
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeRegistry>,
-    /// Image generation backend registry.
-    image_backends: RwLock<crate::image::ImageBackendRegistry>,
     /// MCP tool broker.
     broker: Arc<Broker>,
     /// Ephemeral client-declared per-context MCP servers.
@@ -503,7 +501,6 @@ impl Kernel {
             midi_presence: Arc::new(crate::midi_presence::MidiPresenceStore::new()),
             audio_inventory: Arc::new(crate::audio_inventory::AudioInventoryStore::new()),
             midi_exchange: Arc::new(crate::midi_exchange::MidiExchangeRegistry::new()),
-            image_backends: RwLock::new(crate::image::ImageBackendRegistry::new()),
             broker: Arc::new({
                 let b = Broker::new();
                 b.engage_unbound_deny();
@@ -1396,10 +1393,6 @@ impl Kernel {
 
     pub fn context_job_manager(&self, context_id: ContextId) -> Arc<kaish_kernel::scheduler::JobManager> {
         self.shell_operations.context_job_manager(context_id)
-    }
-
-    pub fn image_backends(&self) -> &RwLock<crate::image::ImageBackendRegistry> {
-        &self.image_backends
     }
 
     // Hyoushigi timelines

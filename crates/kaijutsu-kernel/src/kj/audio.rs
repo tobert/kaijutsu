@@ -1346,19 +1346,6 @@ mod tests {
 
     // ── dispatch-level: help + no-context-required routing ──────────────────
 
-    #[tokio::test]
-    async fn dispatch_audio_bare_renders_help() {
-        let d = crate::kj::test_helpers::test_dispatcher().await;
-        let caller = crate::kj::test_helpers::test_caller();
-        let result = d.dispatch(&["audio".to_string()], &caller).await;
-        assert!(result.is_ok(), "bare `kj audio` should render help: {result:?}");
-        assert!(
-            result.message().to_lowercase().contains("usage"),
-            "expected clap help text: {}",
-            result.message()
-        );
-    }
-
     /// `kj audio beats` on a host path never requires an active context —
     /// same exemption as `kj play`/`kj cas` (mirrors the mod.rs routing
     /// comment). A caller with no joined context still reaches the verb

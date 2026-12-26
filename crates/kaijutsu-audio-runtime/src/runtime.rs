@@ -29,7 +29,7 @@ pub struct Options {
     pub rt_priority: u8,
     /// Optional client config layer before the shared metronome default.
     pub config_client: Option<String>,
-    /// Peer nick (e.g. `"audio/moltar"`) sent in `reportAudioInventory`; empty disables reporting.
+    /// Peer nick (e.g. `"audio/studio"`) sent in `reportAudioInventory`; empty disables reporting.
     pub node: String,
     /// Capture the PCM inputs the device policy selects.
     pub pcm_inputs: bool,

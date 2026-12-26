@@ -50,11 +50,6 @@ impl Context {
         self.forked_from.is_none()
     }
 
-    /// Whether this context is a fork/thread of another.
-    pub fn is_child(&self) -> bool {
-        self.forked_from.is_some()
-    }
-
     /// Display string: label if present, otherwise short hex ID.
     pub fn display_name(&self) -> String {
         self.id.display_or(self.label.as_deref())
@@ -96,7 +91,6 @@ mod tests {
         assert!(info.forked_from.is_none());
         assert_eq!(info.created_by, creator);
         assert!(info.is_root());
-        assert!(!info.is_child());
     }
 
     #[test]
@@ -105,7 +99,6 @@ mod tests {
         let parent = ContextId::new();
         let info = Context::new(Some("debug".into()), Some(parent), creator);
 
-        assert!(info.is_child());
         assert!(!info.is_root());
         assert_eq!(info.forked_from, Some(parent));
     }

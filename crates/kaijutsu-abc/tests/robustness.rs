@@ -1,9 +1,9 @@
-//! Reliability tests: the parser/MIDI/round-trip pipeline must not panic,
+//! Reliability tests: the parser/MIDI pipeline must not panic,
 //! must emit structurally valid SMF, and must not leave hung notes on malformed
 //! or adversarial input.
 
 use kaijutsu_abc::midi::events;
-use kaijutsu_abc::{parse, parse_with_mode, to_abc, to_midi, MidiParams, ParseMode};
+use kaijutsu_abc::{parse, parse_with_mode, to_midi, MidiParams, ParseMode};
 
 /// Inputs chosen to probe the ugly corners: empty/partial headers, bad fields,
 /// huge counts, unbalanced brackets, zero denominators (division traps), control
@@ -47,15 +47,12 @@ fn pipeline_never_panics_on_adversarial_input() {
     for input in ADVERSARIAL {
         for mode in all_modes() {
             let result = parse_with_mode(input, mode);
-            // Round-trip every parsed tune through MIDI and back to ABC. The
-            // point is that none of these calls panic or hang.
+            // Run every parsed tune through MIDI. The point is that none of
+            // these calls panic or hang.
             for tune in &result.value {
                 let midi = to_midi(tune, &params);
                 assert!(midi.len() >= 14, "MIDI shorter than a header for {input:?}");
                 let _ = events(tune, &params);
-                let abc = to_abc(tune);
-                // The rendered ABC must itself be parseable without panicking.
-                let _ = parse(&abc);
             }
         }
     }
@@ -157,40 +154,6 @@ fn smf_framing_valid_including_multivoice() {
     for (label, abc) in cases {
         let tune = &parse(abc).value[0];
         assert_smf_well_framed(&to_midi(tune, &params), label);
-    }
-}
-
-/// Pitch sequence produced by a tune's MIDI, for round-trip comparison.
-fn pitch_sequence(tune: &kaijutsu_abc::Tune) -> Vec<u8> {
-    events(tune, &MidiParams::default())
-        .iter()
-        .filter(|e| e.data[0] & 0xF0 == 0x90 && e.data.get(2).copied().unwrap_or(0) > 0)
-        .map(|e| e.data[1])
-        .collect()
-}
-
-#[test]
-fn round_trip_preserves_pitch_sequence() {
-    // parse → to_abc → parse must preserve the sounding pitches. This is where
-    // an asymmetry between the writer and the parser (e.g. accidental spelling,
-    // octave marks, chord/duration syntax) would show up.
-    let tunes = [
-        "X:1\nT:t\nM:4/4\nL:1/8\nK:G\nGABc dedB|cBAG D2D2|\n",
-        "X:1\nT:t\nM:4/4\nL:1/4\nK:C\n^C _D =E ^^F __G|\n",
-        "X:1\nT:t\nM:4/4\nL:1/4\nK:D\nDEFG ABcd|\n",
-        "X:1\nT:t\nM:4/4\nL:1/4\nK:C\nC,D,E,F, CDEF cdef c'd'e'f'|\n",
-        "X:1\nT:t\nM:4/4\nL:1/4\nK:Bb\nBcde|\n",
-    ];
-    for abc in tunes {
-        let tune = &parse(abc).value[0];
-        let before = pitch_sequence(tune);
-        let rendered = to_abc(tune);
-        let reparsed = &parse(&rendered).value[0];
-        let after = pitch_sequence(reparsed);
-        assert_eq!(
-            before, after,
-            "round-trip changed pitches\n  src: {abc:?}\n  rendered: {rendered:?}"
-        );
     }
 }
 

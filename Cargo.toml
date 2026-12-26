@@ -78,27 +78,14 @@ nagaya-api = { git = "https://github.com/tobert/nagaya", rev = "525f388d59d9f0c5
 nagaya-client = { git = "https://github.com/tobert/nagaya", rev = "525f388d59d9f0c5b85a0ee22eb3f76fecc54a48" }
 nagaya-api-fake = { git = "https://github.com/tobert/nagaya", rev = "525f388d59d9f0c5b85a0ee22eb3f76fecc54a48" }
 
-# Kaish (execution engine + client), from crates.io.
+# Kaish (execution engine + client).
 # `subprocess` compiles in host external-command execution; whether a given
 # shell may actually use it is decided per-context at materialization
-# (ExternalExec, gated on the `exec` loadout authority — deny by default).
+# (ExternalExec, gated on the `exec` loadout authority; deny by default).
 #
-# Back on crates.io as of 0.15.0. The `path` deps on the kaish lead's
-# integration worktree existed because the confirmation gate needs
-# `plan_program` plus the heredoc surface (`expand_fragment` /
-# `PlannedHeredoc`) to render an honest prompt, and 0.14.1 could not render a
-# heredoc body. 0.15.0 ships all of it.
-#
-# What the path deps cost, recorded so nobody re-adds one casually: a git rev
-# resolves for anyone who clones, a path resolves only on a machine holding
-# that worktree, so the workspace was unbuildable on moltar and the MacBook for
-# the duration. A path dep also pins nothing — it follows whatever the working
-# tree holds, and ours moved under us once with nothing in the build to signal
-# it.
-#
-# Re-linking to a worktree is legitimate when we need to consume kaish work
-# before it releases. If you do it, treat it as temporary, record the rev, and
-# put the crates.io line back the moment the release lands.
+# `[patch.crates-io]` at the end of this file pins kaish to a git revision.
+# A path dependency on a kaish worktree builds only on the machine that has it
+# and follows whatever that tree holds, so pin a revision instead.
 kaish-kernel = { version = "0.19", features = ["subprocess"] }
 kaish-glob = { version = "0.19" }
 kaish-types = { version = "0.19" }

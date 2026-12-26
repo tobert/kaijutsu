@@ -9,7 +9,7 @@ a context at boundary events (create, fork, cold start, or attach).
 
 - **Single sequencer.** The kernel sequences every accepted mutation and
   commits the semantic operation and materialized block state atomically before
-  publishing on the `ChangeFeed` (`op_seq`). Block text is a plain `String`;
+  publishing to subscribers (`subscribeContext`). Block text is a plain `String`;
   streaming appends with `push_str`.
 - **Hydration (`llm/hydrate.rs`).** At a boundary event, the kernel walks the
   context's block log, skips blocks marked `excluded` or `ephemeral`, applies
@@ -34,7 +34,7 @@ Three distinct edges connect contexts:
 |---|---|---|---|
 | **Fork** | `contexts.forked_from` | Forest (acyclic) | Provenance: which parent context a child was copied from (`kj fork`). |
 | **Supervisor** | `contexts.senpai_ctx` | Tree rooted at `root_ctx` | Accountability: who reviews asks, receives `.supervisor` drifts, and holds authority (`docs/character.md`). |
-| **Drift** | `drift_edges` | Directed graph (cyclic) | Content transfer between contexts (`kj drift push\|pull\|merge`). |
+| **Drift** | `context_edges` | Directed graph (cyclic) | Content transfer between contexts (`kj drift push\|pull\|merge`). |
 
 ### Forking (`kj fork`)
 - `kj fork` copies selected blocks from the current context into a new child
@@ -80,7 +80,7 @@ separate batch before using relative paths in that directory.
 - **Rotation (`kj context rotate [<ctx>]`).** Creates a successor context
   played by the same character under the same supervisor, with fresh `context_slots`
   copied from the character, copied environment, working directory, file
-  watches, and `context_control_vectors`, and `ROTATED_FROM` set to the
+  watches, and `context_controls` with their `context_control_layers`, and `ROTATED_FROM` set to the
   predecessor's ID. Runs `create` rc (`S16-handoff.kai` injects recent notes
   from `kj handoff tail`; `S17-predecessor.kai` injects the predecessor tail
   unless `--migrate` is passed). Moves `root_ctx`, `console_ctx`, or
@@ -141,7 +141,7 @@ blocks:
   `kj shadow describe '<block_id>'` and performed by the source context's own
   character using its `image` (or `audio` / `video`) media slot copied as the
   shadow's `model` slot. Each generated description block is linked in
-  `rendition_links` and cached in `rendition_index` by `(cas_hash, kind,
+  `shadow_renditions` and cached in `rendition_index` by `(cas_hash, kind,
   backend_id, model, preset)` so repeated describes of the same media asset
   reuse the existing rendition.
 

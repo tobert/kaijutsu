@@ -16,7 +16,7 @@ pub(crate) use kaijutsu_audio::{CUE_GRACE as GRACE, backdated_lead, effective_de
 use crate::devices::OutputTarget;
 use crate::log_gate::{ErrorTally, TallyReporter};
 
-/// One command the scheduler thread understands. Bevy systems never
+/// One command the scheduler thread understands. Callers never
 /// construct these directly (see [`AudioSchedulerHandle`]'s convenience
 /// methods) except in this crate's own tests, where asserting on a received
 /// `SchedulerCmd` is how the dispatch logic in `audio.rs` gets checked
@@ -40,7 +40,7 @@ pub(crate) enum SchedulerCmd {
     Flush,
 }
 
-/// The Bevy-side handle: a cheap `Sender` clone. Systems call
+/// The caller's handle: a cheap `Sender` clone. Callers use
 /// [`Self::play_now`]/[`Self::play_at`]/[`Self::flush`] rather than building
 /// a [`SchedulerCmd`] themselves, so the wire shape stays an implementation
 /// detail this module can change freely.
@@ -1133,7 +1133,7 @@ mod tests {
     /// then flushes — the only assertion CI can't make is "it sounded," so
     /// this just proves the whole path runs without panicking end to end.
     #[test]
-    #[ignore = "needs a real audio output device; run manually (e.g. on the zorak runner)"]
+    #[ignore = "needs a real audio output device; run manually on a host with one"]
     fn live_scheduler_thread_plays_and_flushes_without_panicking() {
         let bytes = test_wav_bytes();
         let control = OutputControl::new();

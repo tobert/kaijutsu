@@ -310,18 +310,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-broadcast"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "435a87a52755b8f27fcf321ac4f04b2802e337c8c4872923137471ec39c37532"
-dependencies = [
- "event-listener",
- "event-listener-strategy",
- "futures-core",
- "pin-project-lite",
-]
-
-[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1566,12 +1554,6 @@ checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
 dependencies = [
  "cipher",
 ]
-
-[[package]]
-name = "diff"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
 
 [[package]]
 name = "digest"
@@ -3916,7 +3898,6 @@ name = "kaijutsu-abc"
 version = "0.1.0"
 dependencies = [
  "kurbo",
- "pretty_assertions",
  "serde",
  "skrifa",
  "winnow 0.6.26",
@@ -3978,11 +3959,10 @@ dependencies = [
  "serde_json",
  "symphonia 0.5.5",
  "tempfile",
- "thiserror 2.0.21",
  "tiny-skia",
  "tokio",
  "tracing",
- "usvg 0.47.0",
+ "usvg",
  "uuid",
 ]
 
@@ -4000,7 +3980,6 @@ dependencies = [
 name = "kaijutsu-audio"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "kaijutsu-cas",
  "serde",
  "serde_json",
@@ -4136,9 +4115,7 @@ dependencies = [
 name = "kaijutsu-diff"
 version = "0.1.0"
 dependencies = [
- "editor-types",
  "imara-diff",
- "modalkit",
  "proptest",
  "thiserror 2.0.21",
 ]
@@ -4229,7 +4206,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "approval-ledger",
- "async-broadcast",
  "async-stream",
  "async-trait",
  "base64 0.22.1",
@@ -4289,7 +4265,6 @@ dependencies = [
  "sha2 0.10.9",
  "shellexpand",
  "sse-stream",
- "strum",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4299,7 +4274,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "usvg 0.46.0",
+ "usvg",
  "uuid",
 ]
 
@@ -4312,11 +4287,9 @@ name = "kaijutsu-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "clap",
  "claude-code-peer",
  "dirs",
- "futures",
  "hostname",
  "kaijutsu-agent-tools",
  "kaijutsu-client",
@@ -4369,7 +4342,6 @@ version = "0.1.0"
 dependencies = [
  "kaijutsu-audio",
  "kaijutsu-diff",
- "kaijutsu-hyoushigi",
  "kaijutsu-types",
  "kaish-kernel",
  "kaish-types",
@@ -4444,7 +4416,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-core",
  "tracing-opentelemetry 0.34.0",
  "tracing-subscriber",
 ]
@@ -4479,7 +4450,6 @@ dependencies = [
  "resvg",
  "rusqlite",
  "russh",
- "serde",
  "serde_json",
  "tempfile",
  "tiny-skia",
@@ -4488,7 +4458,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width",
- "usvg 0.47.0",
+ "usvg",
  "uuid",
  "vt100",
  "whoami",
@@ -4504,7 +4474,6 @@ dependencies = [
  "serde_json",
  "strum",
  "thiserror 2.0.21",
- "toml",
  "tracing",
  "trybuild",
  "uuid",
@@ -4515,7 +4484,6 @@ name = "kaijutsu-viz"
 version = "0.1.0"
 dependencies = [
  "proptest",
- "voronator",
 ]
 
 [[package]]
@@ -5000,12 +4968,6 @@ dependencies = [
  "autocfg",
  "rawpointer",
 ]
-
-[[package]]
-name = "maybe_parallel_iterator"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5069b219d51d2ba2d9388623bd7eead5d4e7974bc8ff3ec9edbe36b09c0ef477"
 
 [[package]]
 name = "md-5"
@@ -6365,16 +6327,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pretty_assertions"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
-dependencies = [
- "diff",
- "yansi",
-]
-
-[[package]]
 name = "primal-check"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7023,7 +6975,7 @@ dependencies = [
  "rgb",
  "svgtypes",
  "tiny-skia",
- "usvg 0.47.0",
+ "usvg",
  "zune-jpeg",
 ]
 
@@ -8962,18 +8914,7 @@ dependencies = [
  "cfg-if",
  "log",
  "png",
- "tiny-skia-path 0.12.0",
-]
-
-[[package]]
-name = "tiny-skia-path"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c9e7fc0c2e86a30b117d0462aa261b72b7a99b7ebd7deb3a14ceda95c5bdc93"
-dependencies = [
- "arrayref",
- "bytemuck",
- "strict-num",
+ "tiny-skia-path",
 ]
 
 [[package]]
@@ -9596,33 +9537,6 @@ checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "usvg"
-version = "0.46.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e419dff010bb12512b0ae9e3d2f318dfbdf0167fde7eb05465134d4e8756076f"
-dependencies = [
- "base64 0.22.1",
- "data-url",
- "flate2",
- "fontdb",
- "imagesize",
- "kurbo",
- "log",
- "pico-args",
- "roxmltree 0.21.2",
- "rustybuzz",
- "simplecss",
- "siphasher",
- "strict-num",
- "svgtypes",
- "tiny-skia-path 0.11.4",
- "unicode-bidi",
- "unicode-script",
- "unicode-vo",
- "xmlwriter",
-]
-
-[[package]]
-name = "usvg"
 version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d46cf96c5f498d36b7a9693bc6a7075c0bb9303189d61b2249b0dc3d309c07de"
@@ -9641,7 +9555,7 @@ dependencies = [
  "siphasher",
  "strict-num",
  "svgtypes",
- "tiny-skia-path 0.12.0",
+ "tiny-skia-path",
  "ttf-parser",
  "unicode-bidi",
  "unicode-script",
@@ -9728,15 +9642,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "voronator"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07d8e6fe4b9b3b443f2e4ada327cf4b08ab5cdd27a42cd5c9f38dd29092c10ee"
-dependencies = [
- "maybe_parallel_iterator",
 ]
 
 [[package]]

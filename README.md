@@ -72,12 +72,12 @@ The kaijutsu kernel maintains a DAG (directed acyclic graph) of contexts. Contex
 with different models, content redacted/repaired, and other changes that usually mean breaking
 KV caches. Content can be sent across contexts with 'drifting'. Drifts are blocks of content
 that a user or agent can send from one context to another, with the relationship tracked by
-kaijutsu. This can be inspected and visualized in the app or over MCP.
+kaijutsu. This can be inspected from the terminal client or over MCP.
 
 ## Status
 
-**Kaijutsu is not released yet**. The kernel feels solid and reliable, and the UI
-is coming along.
+**Kaijutsu is not released yet**. The kernel feels solid and reliable, and the
+clients are coming along.
 
 You may need my branch of kaish for this to build. Kaish will go back to
 cargo versions soon.
@@ -99,7 +99,7 @@ cargo run -p kaijutsu-server -- list-keys
 cargo run -p kaijutsu-server -- list-characters
 
 # Terminal 2: Client
-cargo run -p kaijutsu-app
+cargo run -p kaijutsu-tui
 ```
 
 A new kernel has no model backends, so a model turn fails until you configure
@@ -157,126 +157,9 @@ conflict** — then format per-crate with a `.git-blame-ignore-revs`.
 
 ## Crates
 
-### kaijutsu-types
-
-The relational foundation: typed IDs, principals, credentials, blocks, kernels,
-and context metadata. Pure leaf crate with no internal kaijutsu dependencies —
-read this first when learning the codebase.
-
-### kaijutsu-kernel
-
-The kernel holds your filesystem, models, MCPs, and contexts behind a remote SSH
-server — the shared body everyone plays. It offers its own VFS, an MCP broker for
-tool dispatch, an LLM registry, a drift router, and a pub/sub FlowBus. Contexts can
-be forked any time, at which point the context can be edited and even switch models
-and tools.
-
-`kaijutsu_kernel::blocks` holds the block document model and `BlockStore`.
-Documents are DAGs of blocks — each block carries metadata (role, kind, status,
-parent) and a plain `String` of text.
-
-### kaijutsu-server
-
-SSH + Cap'n Proto RPC host. It authenticates connections through SQLite-backed
-public keys, admits requests to the kernel, and translates results and event
-subscriptions for clients. The kernel owns sequencing and accepted shell/model
-execution; the server owns transport and connection state. The beat scheduler
-is still hosted here.
-
-### kaijutsu-client
-
-RPC client library. `ActorHandle` provides a Send+Sync interface, broadcast
-subscriptions for server events and connection status, and automatic
-reconnection that re-registers subscriptions.
-
-### kaijutsu-cas
-
-Content-addressed blob store. Hash, stage, and seal binary content (images,
-audio, attachments) by content hash, with metadata and references that point
-into blocks.
-
-### kaijutsu-agent-tools
-
-Detects which AI coding tool (Claude Code, Gemini CLI, etc.) is hosting the
-current process, by walking parent processes and reading session metadata.
-Used to correlate kaijutsu sessions with their host agent.
-
-### kaijutsu-abc
-
-Parser, engraver and MIDI generator for ABC music notation. Produces a structured
-AST, staff notation that reflows to a page width, and SMF MIDI bytes. Used by `abc_block` so models can compose music
-that renders as both standard staff notation and audio.
-
-### kaijutsu-audio
-
-FFI-free audio/render types: the mime-keyed `RenderCue` wire cue, the clip
-record (`docs/audio-io.md`), and the beat phasor/timebase used by the metronome.
-Sinks in `kaijutsu-audio-runtime` own the actual hardware. The timing
-doctrine — emission-stamped wire artifacts, receiver back-dating, staleness
-ladder, the deadband-locked phasor ("the local clock is the truth between
-references") — lives in `docs/time.md`.
-
-### kaijutsu-audio-runtime
-
-Bevy-free MIDI and PCM runtime, hosted by the `kaijutsu-audiod` SSH client —
-the sole hardware owner; the app has no hardware I/O. The kernel drives
-playback; the runtime owns local hardware. See [Audio I/O](docs/audio-io.md)
-for device selection, capture, and systemd setup.
-
-### kaijutsu-hyoushigi
-
-拍子木 — the beat/timing substrate: tracks, timelines, cells, speculation and
-commit. The shared score that musicians (model contexts) play onto.
-
-### kaijutsu-editor
-
-Kernel-owned vi editing sessions (`EditorCore`, pure modalkit vim). The app is
-one renderer among many possible drivers; see `docs/input.md`.
-
-### kaijutsu-viz
-
-Pure layout/geometry helpers for the time well context browser.
-
-### kaijutsu-index
-
-Semantic vector indexing through an HTTP embedding service, with local
-HNSW nearest-neighbor search, density-based clustering, and persistent
-keyword/gist synthesis. Kaijutsu owns content selection and caching; the
-service owns model loading and inference. Query/document purpose, model
-identity, and normalization are explicit in the embedding interface.
-Automatic synthesis is disabled; `kj synth <context>` runs it on demand and
-reuses unchanged results. Add `--force` to recompute synthesis.
-
-### kaijutsu-mcp
-
-[MCP server][mcp] exposing the kernel to Claude Code, Gemini CLI, opencode,
-and other MCP clients. Can run standalone (in-memory) or connected to
-kaijutsu-server.
-
-```bash
-cargo run -p kaijutsu-mcp
-```
-
-See [crates/kaijutsu-mcp/README.md](crates/kaijutsu-mcp/README.md) for tool
-documentation and configuration.
-
-[mcp]: https://modelcontextprotocol.io/
-
-### kaijutsu-telemetry
-
-OpenTelemetry integration behind a `telemetry` feature flag. W3C TraceContext
-propagation through Cap'n Proto RPC, differentiated sampling rates via
-`KaijutsuSampler`, standard OTel envvars (`OTEL_EXPORTER_OTLP_ENDPOINT`).
-
-### kaijutsu-app
-
-Bevy 0.18 GUI client with custom MSDF text rendering, vim-style focus-based
-input, a tiling window manager, and the time well — a 3D ring-carousel context
-browser where contexts seat on rings by idle age. See
-[crates/kaijutsu-app/README.md](crates/kaijutsu-app/README.md) for details on
-text rendering, theming, and the UI architecture.
-
-<!-- TODO: screenshot -->
+The crates live under `crates/`. The map in [AGENTS.md](AGENTS.md#find-the-existing-mechanism)
+says where each mechanism starts. For the MCP server's tools and configuration,
+see [crates/kaijutsu-mcp/README.md](crates/kaijutsu-mcp/README.md).
 
 ## Documentation
 

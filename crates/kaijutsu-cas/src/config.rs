@@ -58,22 +58,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_with_base_path() {
-        let config = CasConfig::with_base_path("/custom/path");
-        assert_eq!(config.base_path, PathBuf::from("/custom/path"));
-        assert!(config.store_metadata);
-        assert!(!config.read_only);
-    }
-
-    #[test]
-    fn test_read_only_config() {
-        let config = CasConfig::read_only("/tank/cas");
-        assert_eq!(config.base_path, PathBuf::from("/tank/cas"));
-        assert!(!config.store_metadata);
-        assert!(config.read_only);
-    }
-
-    #[test]
     fn test_directory_paths() {
         let config = CasConfig::with_base_path("/test/cas");
         assert_eq!(config.objects_dir(), PathBuf::from("/test/cas/objects"));

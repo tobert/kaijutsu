@@ -109,27 +109,14 @@ pub fn midi_device_path(name: &str) -> String {
     format!("{MIDI_ROOT}/devices/{name}")
 }
 
-/// One device's presence record path: `/run/midi/<device>`. The leaf name is
-/// the same `<device>` key as [`midi_device_path`] — presence is keyed by
-/// profile name, so `/config/midi/devices/<name>` and `/run/midi/<name>` are the
-/// durable and ephemeral halves of one device.
-pub fn midi_presence_path(device: &str) -> String {
-    format!("{MIDI_RUN_ROOT}/{device}")
-}
-
 /// `/run/audio`'s node-directory encoding: a peer nick such as
-/// `"audio/moltar"` with every `/` replaced by `-`, giving `"audio-moltar"`.
+/// `"audio/studio"` with every `/` replaced by `-`, giving `"audio-studio"`.
 /// The nick's own `audio/` prefix already makes the directory name
 /// self-describing; this is the one place the encoding is defined, so a
 /// daemon's own node-directory name and a reader's lookup can never drift
 /// apart.
 pub fn audio_node_dir(nick: &str) -> String {
     nick.replace('/', "-")
-}
-
-/// A live client's root under `/r`: `/r/<client_id>`.
-pub fn r_client_path(client_id: &str) -> String {
-    format!("{R_ROOT}/{client_id}")
 }
 
 /// One share's canonical path: `/r/<client_id>/<share>`.
@@ -178,11 +165,6 @@ pub fn is_skills_path(path: &str) -> bool {
 /// (which carry a `FileDocumentCache` shadow that writers must invalidate).
 pub fn is_config_doc_root(path: &str) -> bool {
     is_rc_path(path) || is_config_path(path) || is_client_path(path) || is_midi_path(path) || is_skills_path(path)
-}
-
-/// True if `path` is under `/run/midi` (ephemeral; disjoint from [`is_midi_path`]).
-pub fn is_midi_run_path(path: &str) -> bool {
-    is_or_under(path, MIDI_RUN_ROOT)
 }
 
 #[cfg(test)]
@@ -238,7 +220,6 @@ mod tests {
 
     #[test]
     fn r_builders_join_components() {
-        assert_eq!(r_client_path("c-123"), "/r/c-123");
         assert_eq!(r_share_path("c-123", "downloads"), "/r/c-123/downloads");
     }
 
@@ -247,19 +228,6 @@ mod tests {
         assert_eq!(
             midi_device_path("minibrute"),
             "/config/midi/devices/minibrute"
-        );
-    }
-
-    #[test]
-    fn midi_presence_builder_joins_the_run_namespace() {
-        assert_eq!(midi_presence_path("keystep-pro"), "/run/midi/keystep-pro");
-        // The durable and ephemeral halves share the device key, not the tree.
-        assert_eq!(
-            midi_presence_path("minibrute")
-                .rsplit('/')
-                .next()
-                .unwrap(),
-            midi_device_path("minibrute").rsplit('/').next().unwrap()
         );
     }
 
@@ -299,11 +267,6 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(others.is_empty(), "{path} must not sit under {others:?}");
         }
-
-        assert!(is_midi_run_path("/run/midi"));
-        assert!(is_midi_run_path("/run/midi/keystep-pro"));
-        assert!(!is_midi_run_path("/run/midifoo"));
-        assert!(!is_midi_run_path("/run"));
     }
 
     /// The durable profile tree and the ephemeral presence store never claim
@@ -311,7 +274,6 @@ mod tests {
     #[test]
     fn presence_store_and_profile_tree_are_disjoint() {
         assert!(!is_midi_path(MIDI_RUN_ROOT));
-        assert!(!is_midi_run_path(MIDI_ROOT));
         assert!(!is_config_path(MIDI_RUN_ROOT));
         assert!(!is_rc_path(MIDI_RUN_ROOT));
     }
@@ -356,6 +318,6 @@ mod tests {
         assert!(!is_config_doc_root("/etc"));
         assert!(!is_config_doc_root("/etc/passwd"));
         assert!(!is_config_doc_root(MIDI_RUN_ROOT), "the ephemeral presence tree is not a doc root");
-        assert!(!is_config_doc_root("/home/atobey/src/kaijutsu/notes.md"));
+        assert!(!is_config_doc_root("/home/user/src/kaijutsu/notes.md"));
     }
 }

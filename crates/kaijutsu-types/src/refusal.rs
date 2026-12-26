@@ -41,13 +41,6 @@ impl RefusalKind {
         matches!(self, RefusalKind::Pending)
     }
 
-    /// Whether a decision was actually reached. False for
-    /// [`Self::GateUnavailable`] (nothing decided; the control broke) and
-    /// for [`Self::Pending`] (nothing decided yet).
-    pub fn is_decided(self) -> bool {
-        !matches!(self, RefusalKind::Pending | RefusalKind::GateUnavailable)
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             RefusalKind::Denied => "denied",
@@ -184,13 +177,10 @@ mod tests {
     #[test]
     fn gate_unavailable_is_neither_pending_nor_decided() {
         assert!(!RefusalKind::GateUnavailable.is_pending());
-        assert!(!RefusalKind::GateUnavailable.is_decided());
 
         assert!(RefusalKind::Pending.is_pending());
-        assert!(!RefusalKind::Pending.is_decided());
 
         assert!(!RefusalKind::Denied.is_pending());
-        assert!(RefusalKind::Denied.is_decided());
     }
 
     /// A capability refusal reached a real decision with nobody to ask.
@@ -201,7 +191,6 @@ mod tests {
             RefusalKind::FacadeDenied,
             RefusalKind::LoadoutDenied,
         ] {
-            assert!(kind.is_decided(), "{kind} decided nothing");
             assert!(!kind.is_pending(), "{kind} claims an answer is coming");
         }
     }

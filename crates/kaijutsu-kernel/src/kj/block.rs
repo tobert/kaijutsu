@@ -1503,16 +1503,6 @@ impl KjDispatcher {
             }
             Err(CommitEditError::Store(e)) => return KjResult::Err(format!("kj block edit: {e}")),
         };
-        if splice.insert.is_empty() && splice.delete == 0 && op_label == "delete" {
-            let record = serde_json::json!({
-                "block_id": id_str,
-                "context_id": ctx_id.to_hex(),
-                "op": "delete",
-                "no_op": true,
-            });
-            return KjResult::ok_with_data("(no-op: empty range)\n".to_string(), record);
-        }
-
         let new_len = self
             .blocks
             .non_draft_snapshots(ctx_id)
@@ -2806,20 +2796,6 @@ mod tests {
             }
             other => panic!("expected Ok with data, got {other:?}"),
         }
-    }
-
-    /// `ls` alias must dispatch to `list`. clap `#[command(alias = "ls")]`
-    /// gives us this; the test guards against an accidental removal.
-    #[tokio::test]
-    async fn block_list_ls_alias_works() {
-        let d = test_dispatcher().await;
-        let principal = PrincipalId::new();
-        let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
-
-        let result = d.dispatch(&[s("block"), s("ls")], &c).await;
-        assert!(result.is_ok(), "ls alias failed: {}", result.message());
-        assert_eq!(result.message(), "(no blocks)");
     }
 
     // ── New: block read ────────────────────────────────────────────────

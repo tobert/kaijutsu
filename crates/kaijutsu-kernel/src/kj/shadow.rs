@@ -319,7 +319,7 @@ impl KjDispatcher {
             .ok_or_else(|| format!("context {} has no row", source.short()))?;
         if source_row.is_archived() {
             return Err(format!(
-                "{} is archived, and a shadow of it would be a live context under an archived senpai. \
+                "{} is archived, and a shadow of it would be a live context under an archived supervisor. \
                  Bring it back first with `kj context promote '{}'`",
                 db.context_name(source),
                 source.to_hex()
@@ -428,7 +428,7 @@ impl KjDispatcher {
                 .ok_or_else(|| format!("context {} has no row", source.short()))?;
             if source_row.is_archived() {
                 return Err(format!(
-                    "{} is archived, and a shadow of it would be a live context under an archived senpai. \
+                    "{} is archived, and a shadow of it would be a live context under an archived supervisor. \
                      Bring it back first with `kj context promote '{}'`",
                     db.context_name(source),
                     source.to_hex()

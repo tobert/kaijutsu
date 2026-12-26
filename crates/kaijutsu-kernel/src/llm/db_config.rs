@@ -467,17 +467,17 @@ mod tests {
     #[test]
     fn a_council_model_embeds_with_the_plain_profile_only() {
         let db = seeded_db();
-        crate::test_backends::backend(&db, "spaceghost", "council", Some("http://100.65.47.5:8091"), None, None, true);
-        db.set_embedding_config(&embedding_row(&db, "spaceghost", "embed-1", "plain")).unwrap();
+        crate::test_backends::backend(&db, "gpu-box", "council", Some("http://gpu-box.example:8091"), None, None, true);
+        db.set_embedding_config(&embedding_row(&db, "gpu-box", "embed-1", "plain")).unwrap();
         let emb = load_embedding_config(&db).unwrap().expect("configured and enabled");
         assert_eq!(emb.backend.kind, BackendKind::Council);
         assert_eq!(emb.profile, kaijutsu_index::EmbeddingProfile::Plain);
 
-        let row = embedding_row(&db, "spaceghost", "embed-2", "qwen3");
+        let row = embedding_row(&db, "gpu-box", "embed-2", "qwen3");
         let error = db.set_embedding_config(&row).unwrap_err().to_string();
-        assert!(error.contains("spaceghost/embed-2") && error.contains("--embedding-profile plain"), "{error}");
+        assert!(error.contains("gpu-box/embed-2") && error.contains("--embedding-profile plain"), "{error}");
         let error = resolve_embedding(&db, &row).unwrap_err().to_string();
-        assert!(error.contains("spaceghost/embed-2") && error.contains("--embedding-profile plain"),
+        assert!(error.contains("gpu-box/embed-2") && error.contains("--embedding-profile plain"),
             "the startup check says the same: {error}");
     }
 

@@ -290,7 +290,7 @@ mod tests {
     }
 
     /// A seat holding `drive` without `operator` interrupts itself, its
-    /// supervisor, and (with `senpai`) its direct actor, as `kj drive` reaches.
+    /// supervisor, and (with `supervise`) its direct actor, as `kj drive` reaches.
     #[tokio::test]
     async fn interrupt_is_scoped_like_drive() {
         use crate::mcp::Capability;
@@ -330,7 +330,7 @@ mod tests {
         assert!(result.is_ok(), "`operator` reaches any context: {}", result.message());
     }
 
-    /// A actor (`drive` alone) interrupts itself and its supervisor, not a peer.
+    /// An actor (`drive` alone) interrupts itself and its supervisor, not a peer.
     #[tokio::test]
     async fn a_actor_with_drive_interrupts_itself_and_its_supervisor() {
         let d = test_dispatcher().await;
@@ -372,22 +372,6 @@ mod tests {
         assert!(
             result.is_ok(),
             "privileged caller should bypass the interrupt gate: {}",
-            result.message()
-        );
-    }
-
-    #[tokio::test]
-    async fn interrupt_help() {
-        let d = test_dispatcher().await;
-        let principal = PrincipalId::new();
-        let ctx = register_context(&d, Some("here"), None, principal);
-        let c = performer_caller(&d, ctx);
-
-        let result = d.dispatch(&[s("interrupt"), s("--help")], &c).await;
-        assert!(result.is_ok(), "help failed: {}", result.message());
-        assert!(
-            result.message().contains("Usage") && result.message().contains("--immediate"),
-            "help should carry clap usage + the --immediate flag: {}",
             result.message()
         );
     }

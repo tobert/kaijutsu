@@ -57,12 +57,6 @@ impl TickDelta {
     pub const fn get(self) -> i64 {
         self.0
     }
-
-    /// True for a strictly-forward offset.
-    #[inline]
-    pub const fn is_forward(self) -> bool {
-        self.0 > 0
-    }
 }
 
 // --- The affine algebra ---------------------------------------------------
@@ -193,11 +187,6 @@ impl Span {
     pub fn end(self) -> Tick {
         self.start + self.len
     }
-
-    #[inline]
-    pub const fn is_instant(self) -> bool {
-        self.len.0 == 0
-    }
 }
 
 #[cfg(test)]
@@ -258,8 +247,6 @@ mod tests {
     fn span_geometry() {
         let s = Span::new(Tick::new(8), TickDelta::new(4));
         assert_eq!(s.end(), Tick::new(12));
-        assert!(!s.is_instant());
-        assert!(Span::instant(Tick::new(8)).is_instant());
     }
 
     #[test]

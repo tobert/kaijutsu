@@ -70,7 +70,6 @@ enum BindingCommand {
     /// character's context takes grants from its authority file: the rc lifecycle
     /// may only re-allow one the file gave this context, and a live root may switch
     /// on an optional entry.
-    #[command(alias = "grant")]
     Allow {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
         /// facade:* | admin | drive | fork | drift | transport | cc | listen |
@@ -81,7 +80,6 @@ enum BindingCommand {
         ctx: Option<String>,
     },
     /// Revoke a capability (narrow the loadout).
-    #[command(alias = "deny")]
     Revoke {
         /// Capability to revoke (same forms as `allow`)
         cap: String,
@@ -95,7 +93,6 @@ enum BindingCommand {
         ctx: Option<String>,
     },
     /// Clear the binding → deny-all (deny-by-default).
-    #[command(alias = "clear")]
     Reset {
         /// Target context: . (default) | .parent | <label> | <hex prefix>
         ctx: Option<String>,

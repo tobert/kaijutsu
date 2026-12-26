@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::config::CasConfig;
 use crate::hash::ContentHash;
 use crate::metadata::{CasMetadata, CasReference};
-use crate::staging::{CasAddress, SealResult, StagingChunk, StagingError, StagingId};
+use crate::staging::{SealResult, StagingChunk, StagingError, StagingId};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -229,18 +229,6 @@ impl FileStore {
         Ok(StagingChunk::create(id, path)?)
     }
 
-    pub fn create_staging_with_id(&self, id: StagingId) -> Result<StagingChunk, StoreError> {
-        if self.config.read_only {
-            return Err(StoreError::ReadOnly);
-        }
-        let path = self.staging_path(&id);
-        Ok(StagingChunk::create(id, path)?)
-    }
-
-    pub fn staging_path_for(&self, id: &StagingId) -> PathBuf {
-        self.staging_path(id)
-    }
-
     pub fn seal(&self, chunk: &StagingChunk, mime_type: &str) -> Result<SealResult, StoreError> {
         self.seal_path(&chunk.path, mime_type)
     }
@@ -271,31 +259,6 @@ impl FileStore {
             content_path: obj_path,
             size_bytes,
         })
-    }
-
-    pub fn staging_exists(&self, id: &StagingId) -> bool {
-        self.staging_path(id).exists()
-    }
-
-    pub fn address_path(&self, address: &CasAddress) -> Option<PathBuf> {
-        match address {
-            CasAddress::Content(hash) => self.path(hash),
-            CasAddress::Staging(id) => {
-                let path = self.staging_path(id);
-                path.exists().then_some(path)
-            }
-        }
-    }
-
-    pub fn remove_staging(&self, id: &StagingId) -> Result<(), StoreError> {
-        let path = self.staging_path(id);
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| StoreError::Remove {
-                path,
-                source: e,
-            })?;
-        }
-        Ok(())
     }
 
     /// Open a streaming writer with incremental BLAKE3 hashing into `staging/`
@@ -672,22 +635,6 @@ mod tests {
 
         assert_eq!(result.content_hash, hash1);
         assert!(!chunk.path().exists());
-    }
-
-    #[test]
-    fn test_staging_remove() {
-        let temp_dir = TempDir::new().unwrap();
-        let store = FileStore::at_path(temp_dir.path());
-
-        let mut chunk = store.create_staging().unwrap();
-        chunk.write(b"to be removed").unwrap();
-        chunk.flush().unwrap();
-
-        let id = chunk.id().clone();
-        assert!(store.staging_exists(&id));
-
-        store.remove_staging(&id).unwrap();
-        assert!(!store.staging_exists(&id));
     }
 
     #[test]
