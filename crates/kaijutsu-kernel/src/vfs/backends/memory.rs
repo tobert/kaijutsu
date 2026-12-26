@@ -450,8 +450,18 @@ impl VfsOps for MemoryBackend {
             .get_mut(&normalized)
             .ok_or_else(|| VfsError::not_found(Self::path_str(&normalized)))?;
 
+        // Owner and group cannot be changed. Refuse before anything else is
+        // applied, so no part of a refused request takes effect.
+        let held = entry.attr();
+        if set.changes_owner(held.uid, held.gid) {
+            return Err(VfsError::permission_denied(format!(
+                "{}: changing the owner or group is not supported",
+                path.display()
+            )));
+        }
+
         // A size change is a content mutation — bump the coherence stamp. A
-        // pure mtime/perm/uid/gid setattr (e.g. `cp -p`, `touch -d`) is
+        // pure mtime/perm setattr (e.g. `cp -p`, `touch -d`) is
         // display-only and deliberately does NOT advance generation, so it
         // never triggers a needless cache reload. `size_changed` is set only
         // when the resize *actually applied* (a File): `setattr(size=…)` on a
@@ -477,12 +487,6 @@ impl VfsOps for MemoryBackend {
         }
         if let Some(perm) = set.perm {
             attr.perm = perm;
-        }
-        if let Some(uid) = set.uid {
-            attr.uid = Some(uid);
-        }
-        if let Some(gid) = set.gid {
-            attr.gid = Some(gid);
         }
         if size_changed {
             attr.generation = self.next_gen();
@@ -759,5 +763,22 @@ mod tests {
             attr.generation, g,
             "a pure mtime setattr must not advance generation"
         );
+    }
+
+    #[tokio::test]
+    async fn setattr_refuses_a_change_of_owner_and_applies_nothing() {
+        let fs = MemoryBackend::new();
+        fs.write_all(Path::new("f"), b"four").await.unwrap();
+        for (uid, gid) in [(Some(1000), None), (None, Some(1000))] {
+            let mut attr = SetAttr::new().with_size(0);
+            (attr.uid, attr.gid) = (uid, gid);
+            let result = fs.setattr(Path::new("f"), attr).await;
+            assert!(result.is_err(), "uid {uid:?} gid {gid:?} reported success");
+            assert_eq!(fs.read_all(Path::new("f")).await.unwrap(), b"four");
+        }
+        let mut attr = SetAttr::new();
+        (attr.uid, attr.gid) = (Some(u32::MAX), Some(u32::MAX));
+        fs.setattr(Path::new("f"), attr).await.unwrap();
+        assert_eq!(fs.getattr(Path::new("f")).await.unwrap().uid, None);
     }
 }

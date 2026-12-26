@@ -848,10 +848,10 @@ impl VfsOps for LocalBackend {
         let _inode = self.lock_inode(&full_path).await;
 
         // Owner and group cannot be changed here. Refuse before anything else
-        // is applied; naming the current ones asks for no change.
+        // is applied, so no part of a refused request takes effect.
         if attr.uid.is_some() || attr.gid.is_some() {
             let held = fs::metadata(&full_path).await.map_err(VfsError::from)?;
-            if attr.uid.is_some_and(|uid| uid != held.uid()) || attr.gid.is_some_and(|gid| gid != held.gid()) {
+            if attr.changes_owner(Some(held.uid()), Some(held.gid())) {
                 return Err(VfsError::permission_denied(format!(
                     "{}: changing the owner or group is not supported",
                     path.display()
@@ -1840,6 +1840,21 @@ mod tests {
         let mut attr = SetAttr::new();
         (attr.uid, attr.gid) = (Some(uid), Some(gid));
         backend.setattr(Path::new("f"), attr).await.unwrap();
+    }
+
+    /// `chown` over a mounted SFTP filesystem sends `u32::MAX` for the side
+    /// it leaves alone, which `chown(2)` reads as "no change".
+    #[tokio::test]
+    async fn setattr_reads_the_largest_id_as_leave_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), "four").unwrap();
+        let backend = LocalBackend::new(dir.path());
+        let held = backend.getattr(Path::new("f")).await.unwrap();
+        for (uid, gid) in [(Some(u32::MAX), held.gid), (held.uid, Some(u32::MAX))] {
+            let mut attr = SetAttr::new();
+            (attr.uid, attr.gid) = (uid, gid);
+            backend.setattr(Path::new("f"), attr).await.unwrap_or_else(|e| panic!("uid {uid:?} gid {gid:?}: {e}"));
+        }
     }
 }
 
