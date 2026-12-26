@@ -1,7 +1,9 @@
 //! `kj context rotate`: replace a context with a fresh successor, and settle
 //! or abandon the rotation (`docs/character.md`).
 
-use kaijutsu_types::{BlockId, ContextId, ContextState, PrincipalId};
+use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContextId, ContextState, PrincipalId, Role};
+
+mod estimate;
 
 use crate::kernel_db::{ContextRow, ContextShellRow};
 
@@ -129,6 +131,14 @@ fn select_compact_tail(blocks: &[kaijutsu_types::BlockSnapshot], keep: usize) ->
     CompactSelection { earlier, carried, turns, left_out }
 }
 
+fn migration_filter(blocks: &[BlockSnapshot], drop: Option<crate::blocks::DropSpec>) -> crate::blocks::ForkBlockFilter {
+    let exclude_block_ids = blocks.iter()
+        .filter(|b| (b.role == Role::System && b.kind == BlockKind::Text) || b.kind == BlockKind::Trace)
+        .map(|b| b.id.to_key())
+        .collect();
+    crate::blocks::ForkBlockFilter { exclude_block_ids, drop, ..Default::default() }
+}
+
 fn count_phrase(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
@@ -218,19 +228,9 @@ impl KjDispatcher {
         drop: Option<crate::blocks::DropSpec>,
     ) -> Result<crate::blocks::DropReport, String> {
         let store = self.block_store();
-        let instructions = store
-            .block_snapshots(predecessor)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|b| {
-                (b.role == kaijutsu_types::Role::System && b.kind == kaijutsu_types::BlockKind::Text)
-                    || b.kind == kaijutsu_types::BlockKind::Trace
-            })
-            .map(|b| b.id.to_key())
-            .collect();
-        let filter = crate::blocks::ForkBlockFilter { exclude_block_ids: instructions, drop, ..Default::default() };
+        let filter = migration_filter(&store.block_snapshots(predecessor).map_err(|e| e.to_string())?, drop);
         let report = store
-            .fork_document_filtered(predecessor, successor, kaijutsu_types::now_millis(), &filter)
+            .fork_document_slimmed(predecessor, successor, kaijutsu_types::now_millis(), &filter, self.kernel().cas())
             .map_err(|e| e.to_string())?;
         store
             .abandon_open_blocks(successor, "left open in the predecessor when this context was rotated; nothing is being retried here")
@@ -408,13 +408,19 @@ impl KjDispatcher {
         compact: Option<usize>,
         handoff: Option<&str>,
         continue_work: bool,
+        dry_run: bool,
         caller: &KjCaller,
     ) -> KjResult {
         let (predecessor, character, handoff_owner) = {
             let db = self.kernel_db().lock();
-            // Control verb: it reads no content, and an assist context refuses it
-            // itself, so the name resolves without the private-context read gate.
-            let id = match super::refs::resolve_context_arg_from(ctx_ref, caller.inv.context_id, &db) {
+            // The estimate discloses block sizes, so it takes the read gate.
+            // Rotation itself refuses assist contexts as a control verb.
+            let resolved = if dry_run {
+                super::refs::resolve_context_arg(ctx_ref, caller, &db)
+            } else {
+                super::refs::resolve_context_arg_from(ctx_ref, caller.inv.context_id, &db)
+            };
+            let id = match resolved {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
             };
@@ -515,6 +521,26 @@ impl KjDispatcher {
                 return refusal;
             }
         }
+        let defaults;
+        let migration = match migrate {
+            None => None,
+            Some(entries) => {
+                let entries = if entries.is_empty() {
+                    defaults = super::fork::MIGRATE_DROP.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+                    defaults.as_slice()
+                } else {
+                    entries
+                };
+                match self.resolve_drop(predecessor.context_id, entries) {
+                    Ok(drop) => Some((entries, drop)),
+                    Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
+                }
+            }
+        };
+        if dry_run {
+            return self.estimate_rotation(&predecessor, migration, compact)
+                .unwrap_or_else(|e| KjResult::Err(format!("kj context rotate: could not estimate the conversation: {e}")));
+        }
         // Claim the context after the authority above and before anything
         // moves. The check and the claim are one atomic act, so a second
         // rotation is refused with no successor created and nothing detached,
@@ -548,27 +574,13 @@ impl KjDispatcher {
             self.abandon_orphaned_rotation(predecessor.context_id, stale, &tracks, "was never settled; its turn ended first");
         }
 
-        // Resolve the drop before anything is created, so a bad entry
-        // refuses cleanly.
-        let migration = match migrate {
-            None => None,
-            Some(entries) => {
-                let default: Vec<String> = super::fork::MIGRATE_DROP.iter().map(|e| e.to_string()).collect();
-                let entries = if entries.is_empty() { &default[..] } else { entries };
-                match self.resolve_drop(predecessor.context_id, entries) {
-                    Ok(drop) => Some(drop),
-                    Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
-                }
-            }
-        };
-
         let successor_id = ContextId::new();
         // The carried conversation is copied before the successor's rows,
         // which accept an existing document. Until the rows exist, a failure
         // deletes the copy, which no context would own.
         let migrated = match migration {
             None => None,
-            Some(drop) => match self.migrate_conversation(predecessor.context_id, successor_id, drop) {
+            Some((_, drop)) => match self.migrate_conversation(predecessor.context_id, successor_id, drop) {
                 Ok(report) => Some(report),
                 Err(e) => {
                     let copy = self.discard_unowned_document(successor_id);
@@ -689,12 +701,11 @@ impl KjDispatcher {
             ));
         }
 
-        let lifecycle = crate::rc::run(
-            self,
-            crate::rc::RcInvocation { parent, ..crate::rc::RcInvocation::new("create", &admission, &caller.cancel) },
-            caller,
-        )
-        .await;
+        let rotate_mode = if migrated.is_some() { "migrate" } else if compacted.is_some() { "compact" } else { "fresh" };
+        let mut create = crate::rc::RcInvocation::new("create", &admission, &caller.cancel);
+        create.parent = parent;
+        create.vars.insert("KJ_ROTATE_MODE".into(), rotate_mode.into());
+        let lifecycle = crate::rc::run(self, create, caller).await;
         if caller.cancel.is_cancelled() {
             let fate = attempt.abandon();
             return KjResult::Err(format!(

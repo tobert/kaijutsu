@@ -46,6 +46,14 @@ fn remember_failure_message(request_id: &str, verb: &str, reason: &str) -> Strin
 
 /// Why an answer that asked for a standing rule learned none. `None` when
 /// a rule was learned or none was asked for.
+/// An "always" answer the ledger would not learn from leaves the ask open.
+fn rule_refused_message(request_id: &str, reason: &str) -> String {
+    format!(
+        "Approval for {request_id} was not recorded: {reason}. The ask is offered again; \
+         choose to allow it once."
+    )
+}
+
 fn rule_not_learned(remembered: Option<&RememberResult>) -> Option<&str> {
     remembered.filter(|result| !result.learned).map(|result| result.note.as_str())
 }
@@ -378,6 +386,11 @@ async fn answer_ask<K: AskKernel>(
                 notify_decision_failure(cx, &session_id, remember_failure_message(&request_id, verb, reason));
             }
             RoundTrip::Settled
+        }
+        Ok(Err(failure)) if remember.is_some() && failure.kind == AskAnswerFailureKind::Refused => {
+            tracing::info!(request = %request_id, verb, %failure, ask_answer = "refused", "no rule may be learned; offering the ask again");
+            notify_decision_failure(cx, &session_id, rule_refused_message(&request_id, &failure.message));
+            RoundTrip::Unanswered
         }
         Ok(Err(failure)) => {
             // Another surface answering first is normal; every other
@@ -970,7 +983,15 @@ mod tests {
             }))
         }
 
-        async fn decide_ask(&self, _request_id: String, verdict: AskVerdict, _remember: Option<Remember>) -> Result<AskAnswer, String> {
+        /// Refuses to learn a rule, as the kernel does of a reviewer who is
+        /// not a person, leaving the ask open.
+        async fn decide_ask(&self, _request_id: String, verdict: AskVerdict, remember: Option<Remember>) -> Result<AskAnswer, String> {
+            if remember.is_some() {
+                return Ok(Err(kaijutsu_types::AskAnswerFailure {
+                    kind: AskAnswerFailureKind::Refused,
+                    message: "only a person makes a standing allow rule".into(),
+                }));
+            }
             self.decided.lock().unwrap().push(verdict);
             Ok(Ok(kaijutsu_types::AskAnswered { summary: self.ask.clone(), remembered: None }))
         }
@@ -1113,5 +1134,21 @@ mod tests {
             assert_eq!(decided.lock().unwrap().as_slice(), [AskVerdict::Allow]);
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_always_allow_is_offered_again() {
+        let answer = |n: usize| Ok(selected(if n == 0 { OPT_ALLOW_ALWAYS } else { OPT_ALLOW }));
+        pump_against_client(0, answer, async |seen, decided| {
+            until_decided(&decided, &[AskVerdict::Allow]).await;
+            assert_eq!(seen.lock().unwrap().requests, ["req-1", "req-1"]);
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_refused_always_allow_says_how_to_answer() {
+        let told = rule_refused_message("req-1", "only a person makes a standing allow rule");
+        assert!(told.contains("only a person") && told.contains("offered again") && told.contains("once"), "{told}");
     }
 }

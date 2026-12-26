@@ -180,6 +180,8 @@ pub struct Kernel {
     llm: RwLock<LlmRegistry>,
     /// Peer registry. Sync lock: never await while held (connection Drop detaches through it).
     peers: parking_lot::RwLock<PeerRegistry>,
+    /// Sidecar driver registry for client-placed contexts (`driver/<ctx>`).
+    sidecars: Arc<crate::runtime::sidecar::SidecarRegistry>,
     /// Audio daemons `kj audio` reaches. Sync lock: never await while held.
     audio_nodes: parking_lot::RwLock<AudioNodeRegistry>,
     /// FlowBus for block events.
@@ -243,6 +245,9 @@ pub struct Kernel {
     /// connection and asked at decision time, so a demotion takes effect on
     /// the next answer. A session nobody registered holds no user key.
     session_user_keys: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Sessions that run for another: a REPL's own session, and the
+    /// connection whose statement it last ran.
+    session_callers: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, kaijutsu_types::SessionId>>,
     /// Whether some key bound to an agent character is enrolled to work for a
     /// person right now: `(agent, owner)`. Registered once by the server and
     /// asked at each use, so a revocation, rebind or role change shows on the
@@ -496,6 +501,7 @@ impl Kernel {
             name: RwLock::new(name),
             llm: RwLock::new(LlmRegistry::new()),
             peers: parking_lot::RwLock::new(PeerRegistry::new()),
+            sidecars: Arc::new(crate::runtime::sidecar::SidecarRegistry::new()),
             audio_nodes: parking_lot::RwLock::new(AudioNodeRegistry::new()),
             block_flows,
             turn_flows: shared_turn_flow_bus(default_flow_capacity()),
@@ -533,6 +539,7 @@ impl Kernel {
             editor_flows: shared_editor_flow_bus(default_flow_capacity()),
             ledger_flows: shared_ledger_flow_bus(default_flow_capacity()),
             session_user_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            session_callers: Default::default(),
             agent_enrollment: parking_lot::RwLock::new(None),
             host_admin_sessions: parking_lot::Mutex::new(std::collections::HashSet::new()),
             shell_operations: {
@@ -1722,6 +1729,21 @@ impl Kernel {
         self.session_user_keys.lock().insert(session, check);
     }
 
+    /// `session` runs statements for the connection `caller` from here on:
+    /// what a key allows is asked of `caller`.
+    pub fn run_session_for(&self, session: kaijutsu_types::SessionId, caller: kaijutsu_types::SessionId) {
+        self.session_callers.lock().insert(session, caller);
+    }
+
+    /// Forget a session [`Self::run_session_for`] named.
+    pub fn end_session(&self, session: kaijutsu_types::SessionId) {
+        self.session_callers.lock().remove(&session);
+    }
+
+    fn caller_of(&self, session: kaijutsu_types::SessionId) -> kaijutsu_types::SessionId {
+        self.session_callers.lock().get(&session).copied().unwrap_or(session)
+    }
+
     /// Forget a closed connection's session.
     pub fn forget_session_user_key(&self, session: kaijutsu_types::SessionId) {
         self.session_user_keys.lock().remove(&session);
@@ -1745,8 +1767,18 @@ impl Kernel {
     /// `user` key at this moment. A session that is not registered, such as
     /// a model's turn or an rc script, holds none.
     pub fn session_holds_user_key(&self, session: kaijutsu_types::SessionId) -> bool {
+        let session = self.caller_of(session);
         let check = self.session_user_keys.lock().get(&session).cloned();
         check.is_some_and(|check| check())
+    }
+
+    /// Whether `session` is a connection whose key is not its principal's
+    /// `user` key now: a bridge or tool acting under that name. `false` for a
+    /// session no connection registered.
+    pub fn session_holds_other_key(&self, session: kaijutsu_types::SessionId) -> bool {
+        let session = self.caller_of(session);
+        let check = self.session_user_keys.lock().get(&session).cloned();
+        check.is_some_and(|check| !check())
     }
 
     /// Record `session` as the host's own offline `kj`: whoever can run it can
@@ -2812,7 +2844,67 @@ impl Kernel {
 
     // Peers (roster presence)
 
+    /// Registry of attached `driver/<ctx>` sidecars.
+    pub fn sidecars(&self) -> &Arc<crate::runtime::sidecar::SidecarRegistry> {
+        &self.sidecars
+    }
+
     pub async fn attach_peer(&self, config: PeerConfig) -> Result<PeerInfo, PeerError> {
+        if let Some(rest) = config.nick.strip_prefix(crate::peers::DRIVER_NICK_PREFIX) {
+            let invalid = |reason: String| PeerError::InvalidDriverTarget {
+                nick: config.nick.clone(),
+                reason,
+            };
+            if rest.len() != 32 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid(
+                    "expected driver/<full-32-hex-context-id>".to_string(),
+                ));
+            }
+            let context_id = ContextId::parse(rest)
+                .map_err(|e| invalid(format!("invalid context id: {e}")))?;
+            let Some(principal) = config.principal else {
+                return Err(invalid("an authenticated principal is required".to_string()));
+            };
+            {
+                let db = self.kernel_db().lock();
+                let row = db
+                    .get_context(context_id)
+                    .map_err(|e| invalid(format!("could not read context: {e}")))?
+                    .ok_or_else(|| invalid("context not found".to_string()))?;
+                if row.is_archived()
+                    || row.context_state != kaijutsu_types::ContextState::Live
+                    || row.concluded_at.is_some()
+                {
+                    return Err(invalid("context must be live and not archived".to_string()));
+                }
+                match db.context_placement(context_id) {
+                    Ok(crate::kernel_db::ContextPlacement::Client) => {}
+                    Ok(crate::kernel_db::ContextPlacement::Kernel) => {
+                        return Err(invalid("context placement must be client".to_string()));
+                    }
+                    Err(e) => {
+                        return Err(invalid(format!("could not read context placement: {e}")));
+                    }
+                }
+                let authorized = crate::runtime::console_assist::own_seat(&db, context_id, principal).is_ok()
+                    || (matches!(db.live_lineage_root(context_id), Ok(Some(root)) if root == principal)
+                        && matches!(
+                            db.get_character(principal),
+                            Ok(Some(sheet)) if sheet.root && sheet.retired_at.is_none()
+                        ));
+                if !authorized {
+                    return Err(invalid(
+                        "principal must perform this context or be its live lineage root".to_string(),
+                    ));
+                }
+            }
+            let key = peer_key(&config.nick, &config.instance);
+            let mut peers = self.peers.write();
+            self.sidecars.check_can_attach(context_id, &key)?;
+            let info = peers.attach(config)?;
+            self.sidecars.register(context_id, key, info.attach_id, principal)?;
+            return Ok(info);
+        }
         self.peers.write().attach(config)
     }
 
@@ -2889,12 +2981,40 @@ impl Kernel {
         nick: &str,
         principal: kaijutsu_types::PrincipalId,
     ) -> Result<Vec<PeerInfo>, PeerError> {
-        self.peers.write().detach_owned(nick, principal)
+        let (removed, orphaned) = {
+            let mut peers = self.peers.write();
+            let removed = peers.detach_owned(nick, principal)?;
+            let orphaned: Vec<_> = removed
+                .iter()
+                .filter_map(|info| {
+                    let key = peer_key(&info.nick, &info.instance);
+                    self.sidecars.on_peer_detached(&key, info.attach_id)
+                })
+                .collect();
+            (removed, orphaned)
+        };
+        for turn in orphaned {
+            turn.report_disconnect();
+        }
+        Ok(removed)
     }
 
     /// Detach a peer synchronously if it still carries `attach_id` (safe in `Drop`).
     pub fn detach_peer_attachment(&self, key: &str, attach_id: u64) -> bool {
-        self.peers.write().detach_attachment(key, attach_id)
+        let (removed, orphaned) = {
+            let mut peers = self.peers.write();
+            let removed = peers.detach_attachment(key, attach_id);
+            let orphaned = if removed {
+                self.sidecars.on_peer_detached(key, attach_id)
+            } else {
+                None
+            };
+            (removed, orphaned)
+        };
+        if let Some(turn) = orphaned {
+            turn.report_disconnect();
+        }
+        removed
     }
 
     pub async fn list_peers(&self) -> Vec<PeerInfo> {

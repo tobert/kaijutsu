@@ -296,18 +296,24 @@ pub(crate) fn gate_seat_bootstrap(
 }
 
 /// Gate an `authorBlock` that names a session identity as the author, which a
-/// hook mirror does for the agent session it mirrors: allowed only where the
-/// connection holds the target context's own seat, and only for an id of the
-/// session shape, so the mirror never speaks as a person, a character or the
-/// kernel. The block's author stays that session principal, which no
-/// character sheet names, so mirrored text reads as a session's, not a person's.
+/// hook mirror or sidecar does for the agent session it mirrors: allowed for
+/// the context's own seat, or for the owning person's verified `user` key
+/// while that connection actively drives `ctx` through a `driver/<ctx>` peer,
+/// and only for an id of the session shape, so the mirror never speaks as a
+/// person, a character or the kernel.
 pub(crate) fn gate_session_mirror(
     conn: &ConnectionState, kernel: &Kernel, ctx: ContextId, author: PrincipalId,
 ) -> Result<(), InputRefusal> {
     if !author.is_agent_session_shaped() {
         return Err(InputRefusal);
     }
-    kernel.own_seat(ctx, conn.principal).map(|_| ())
+    kernel.own_seat(ctx, conn.principal).map(|_| ()).or_else(|_| {
+        if kernel.sidecars().is_attached_driver_principal(ctx, conn.principal) {
+            gate_input(conn, kernel, ctx)
+        } else {
+            Err(InputRefusal)
+        }
+    })
 }
 
 /// [`gate_input`]'s refusal as the structured refusal a result carries.

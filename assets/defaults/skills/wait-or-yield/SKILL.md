@@ -13,7 +13,7 @@ Complete this sentence: "I still own ___; when ___ changes, I will ___." If you 
 
 | Situation | Choice |
 |---|---|
-| A short result settles the decision, and this caller can stay occupied | Use one bounded `kj wait` on the narrowest relevant source. See `kj wait --help` for syntax. |
+| A short result settles the decision, and this caller can stay occupied | Use one bounded `kj wait` on the narrowest relevant source. Local foreground `kj wait` clamps cleanly to the outer `shell` `timeout_ms` minus safety margin and exits 0 with `Timeout reached.` instead of being killed. See `kj wait --help` for syntax. |
 | Several workers can proceed independently and one of them will need you | Agree on the return path before ending the turn. A direct worker's `done` can wake its idle supervisor. An ordinary drift alone may sit unread. |
 | An explicit decision is needed and nothing should run automatically | Record the reason and who can resume the work. End the turn without reporting success or setting a timer. Check whether any earlier wake is still armed. |
 | The deadline matters even if nothing changes | Agree on who will check and when. A completion notice or a request to a periodic monitor cannot guarantee a turn at the deadline. Without confirmation, say who must start the next check, not that it will happen. |

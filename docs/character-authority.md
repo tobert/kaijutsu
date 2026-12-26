@@ -255,7 +255,9 @@ Three callers keep writing:
 - **The rc lifecycle.** Scripts run as the kernel's work on files a person
   installed (`ShellPolicy::Rc`).
 - **The kernel.** Seeding writes every tree. `kj rc add` and `kj rc rm` write
-  for a caller who holds `house`, past the character's reach, but only at a
+  for a caller who holds `house`, past the character's reach, after a person
+  allows the call (`docs/approval-identity.md`, Changes to kaijutsu itself) or
+  at a path the character's `config-writes.toml` lists, but only at a
   canonical script path (`/config/rc/<dir>/<verb>/[S]XX-name.{kai,md}`, optional `S`): never
   another tree, a stray file or a grant file. These are the sanctioned route
   for rc scripts. `kj config reset` meets the caller's reach like a file
@@ -301,12 +303,10 @@ A refusal names the tree, the character and the file:
 actor writes under /config in rc/actor/config-writes.toml on the host.`
 
 What this does not close: a context holding `exec` runs host programs as the
-kernel's Unix user, which can write any of these files; `kj rc add` lets a
-`house` holder install scripts the rc lifecycle then runs with these writes,
-and a grant covering `/config/rc` does the same. A grant covering
-`/config/kernel` or `mcp.toml` gives host execution to a character that also
-holds `house` and `config-write`, because `kj mcp reload` starts the stdio
-servers `mcp.toml` names. The checks judge a path and
+kernel's Unix user, which can write any of these files; a grant covering
+`/config/rc` lets a character install scripts the rc lifecycle then runs with
+these writes. A grant covering `/config/kernel` or `mcp.toml` changes what the
+next `kj mcp reload` starts, and a person allows that reload. The checks judge a path and
 then write it, so a link or directory changed in between is not seen
 (`docs/issues.md`).
 

@@ -33,8 +33,11 @@ pub enum ShellPolicy {
     /// statement its plan contained runs as confirmed: an approval is a
     /// stronger confirmation than `--confirm` (`docs/character.md`, "Gate").
     Approved(crate::runtime::kj_builtin::ApprovedKj),
-    /// Hook and editor output uses the internal limit, without rc authority.
+    /// Editor and kernel probe output uses the internal limit, without rc authority.
     Internal,
+    /// [`Self::Internal`] for a hook body. A hook guards the call it runs
+    /// in, so the context's stored variables choose none of its programs.
+    Hook,
     /// Shared file/state writes, host execution, MCP calls, and network tools
     /// are refused. Only classified `kj` reads and local shell operations run.
     ReadOnly,
@@ -145,7 +148,7 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
     ) -> Result<Self> {
-        Self::for_context_with_origin(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None).await
+        Self::for_context_with_origin(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None, None).await
     }
 
     /// [`Self::for_context`] carrying the model shell's bound request origin.
@@ -162,6 +165,7 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
         origin: Option<crate::invocation::ShellOrigin>,
+        shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
     ) -> Result<Self> {
         let ShellIdentity {
             requester: principal, context: context_id, session: session_id, ..
@@ -177,10 +181,12 @@ impl EmbeddedKaish {
             _ => None,
         };
         let carries_model_origin = matches!(&policy, ShellPolicy::Agent);
+        // Work a person installed: what the context stores is data to it.
+        let installed_script = matches!(&policy, ShellPolicy::Rc(_) | ShellPolicy::Hook);
         // A model-facing shell cuts output at the context's preview limit.
         let (privileged, read_only, model_facing) = match policy {
             ShellPolicy::Agent | ShellPolicy::Approved(_) => (false, false, true),
-            ShellPolicy::Internal => (false, false, false),
+            ShellPolicy::Internal | ShellPolicy::Hook => (false, false, false),
             ShellPolicy::ReadOnly => (false, true, true),
             ShellPolicy::Rc(_) => (true, false, false),
         };
@@ -239,7 +245,7 @@ impl EmbeddedKaish {
                     block_source,
                     privileged, read_only, approved,
                 );
-                let kj = kj.with_origin(origin);
+                let kj = kj.with_origin(origin).with_shell_deadline(shell_deadline);
                 tools.register(kj);
                 // The read-only interpreter replaces curl with an explicit
                 // refusal after tool registration.
@@ -278,7 +284,11 @@ impl EmbeddedKaish {
         if bound_rc {
             kaish.set_var("HOME", kaish_kernel::ast::Value::String(kaijutsu_types::paths::RC_ROOT.into())).await;
         }
-        kaish.export_env_vars(&inputs.exports).await?;
+        if installed_script {
+            kaish.set_stored_vars(&inputs.exports).await?;
+        } else {
+            kaish.export_env_vars(&inputs.exports).await?;
+        }
         // Validate the initial directory without changing its scope after seeding.
         if let Some(path) = &inputs.cwd
             && !kaish.try_set_cwd(path.clone()).await

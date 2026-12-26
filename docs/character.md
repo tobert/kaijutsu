@@ -69,6 +69,20 @@ A context has no type; what it does comes from its character: the rc directory s
 - **rc directory**: `/config/rc/<rc_dir>/`. Defaults to character name, or `person` for roots.
 - **The judge**: character `judge` whose model is a council server. Judge shadows are recorded in `context_shadows` (kind `judge`).
 
+### Create a character from a template
+
+`kj character create --from 'reader' 'second-reader'` copies a live, non-root
+character's rc directory, model and its settings, secondary slots, and default
+guardian. Give the template's name or a unique prefix of its name or short id.
+`--rc` and `--guardian` override the copied defaults. `--model` replaces the
+primary model and all its settings. With `--model`, use `--max-tokens` to set a
+response limit or omit it to use the backend model's default.
+
+The new character gets its own principal and starts without contexts or handoff
+history. The template's `[character.<name>]` gate rules and host-only
+`authority.toml` stay with the template. Characters sharing an rc directory
+still use the same `[rc.<dir>]` rules. An existing name returns its sheet unchanged.
+
 ## Chomosuke
 
 Chomosuke keeps a rolling summary on its own `memory` board. Each revision

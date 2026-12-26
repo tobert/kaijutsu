@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod permission;
 pub mod rank;
 pub mod session;
+pub mod sidecar;
 pub mod update;
 
 use std::path::PathBuf;

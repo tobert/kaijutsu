@@ -10,6 +10,7 @@ use super::format::{
 };
 use super::refs::{parse_context_ref, resolve_context_ref};
 use super::context_status::parse_status_timeout;
+use super::person::Before;
 use super::{boxed, KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
@@ -294,12 +295,15 @@ enum ContextCommand {
         /// lifecycle writes fresh ones. Sets `ROTATED_MIGRATED=1`.
         #[arg(long)]
         migrate: bool,
-        /// With --migrate, drop bulk from the carried conversation, as
-        /// `kj fork --drop` does: `images`, `thinking`, `tool_results`, or
-        /// `mcp:<server>`, comma-separated or repeated. Defaults to
-        /// `images,tool_results,thinking`; `none` carries everything
-        #[arg(long, value_delimiter = ',', requires = "migrate")]
+        /// Migrate and drop bulk: `media` (image, audio, video; alias `images`),
+        /// `thinking`, `tool_results`, or `mcp:<server>`, comma-separated or
+        /// repeated. Bare --migrate defaults to `media,tool_results,thinking`;
+        /// `none` keeps all conversation bulk.
+        #[arg(long, value_delimiter = ',')]
         drop: Vec<String>,
+        /// Estimate carried history and savings without rotating or calling a model.
+        #[arg(long, visible_alias = "estimate")]
+        dry_run: bool,
         /// Carry a summary and the recent conversation into the successor,
         /// not the whole conversation, without the predecessor's system
         /// instructions: the successor's create lifecycle writes fresh ones.
@@ -835,17 +839,18 @@ impl KjDispatcher {
                 ))
                 .await
             }
-            ContextCommand::Rotate { context, migrate, drop, compact, keep, handoff, continue_work } => {
+            ContextCommand::Rotate { context, migrate, drop, dry_run, compact, keep, handoff, continue_work } => {
                 let compact = compact.then(|| keep.map_or(DEFAULT_ROTATE_KEEP, |keep| keep as usize));
                 // Boxed, as create and archive are: the rotation carries the
                 // successor's create lifecycle and its own archive lifecycle,
                 // and every `kj context` dispatch future would hold them.
                 boxed(|| self.context_rotate(
                     context.as_deref(),
-                    migrate.then_some(drop.as_slice()),
+                    (migrate || !drop.is_empty()).then_some(drop.as_slice()),
                     compact,
                     handoff.as_deref(),
                     continue_work,
+                    dry_run,
                     caller,
                 ))
                 .await
@@ -868,6 +873,94 @@ impl KjDispatcher {
                 clear,
             } => self.context_hydrate(context.as_deref(), window, mark.as_deref(), clear, caller),
             ContextCommand::Control(command) => self.context_control(command, caller),
+        }
+    }
+
+    /// A seat without `operator` creates only spawnable workers.
+    async fn require_spawnable(&self, character: &str, rc_dir: &str) -> Result<(), KjResult> {
+        match crate::rc::rc_toml::supervise_spawnable(self, rc_dir).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(KjResult::Err(format!(
+                "kj context create: a seat without `operator` creates only spawnable workers \
+                 (an rc directory whose rc.toml declares `[supervise] spawnable = true`, or \
+                 `actor` by default); '{character}' runs `{rc_dir}`, which is not spawnable"
+            ))),
+            Err(e) => Err(KjResult::Err(format!("kj context create: {e}"))),
+        }
+    }
+
+    /// What `kj context create` or `set` refuses `caller` before it changes
+    /// anything, or whether it needs a person, for [`Self::hold_for_person`].
+    pub(super) async fn context_refusal(&self, argv: &[String], caller: &KjCaller) -> Result<Before, KjResult> {
+        let Ok(parsed) = super::try_parse_cached::<ContextArgs, _, _>(&argv[1..]) else { return Ok(Before::Run) };
+        self.require_context_mutation(&parsed.command, caller)?;
+        match parsed.command {
+            ContextCommand::Set { context, supervisor: Some(supervisor), .. } => {
+                if !self.move_changes_judge_or_person(context.as_deref(), &supervisor, caller)? {
+                    return Ok(Before::Run);
+                }
+            }
+            ContextCommand::Set { context, egress_allow, .. } if !egress_allow.is_empty() => {
+                let target = {
+                    let db = self.kernel_db().lock();
+                    super::refs::resolve_context_arg(context.as_deref(), caller, &db)
+                        .map_err(|e| KjResult::Err(format!("kj context set: {e}")))?
+                };
+                self.require_authority(target, caller, GovernedAct::Egress)
+                    .map_err(|refusal| KjResult::Err(format!("kj context set: {refusal}")))?;
+            }
+            ContextCommand::Create { character, .. }
+                if self.require_cap(caller, crate::mcp::Capability::Operator, "context").is_err() =>
+            {
+                let sheet = self.kernel_db().lock().get_character_by_name(&character)
+                    .map_err(|e| KjResult::Err(format!("kj context create: {e}")))?;
+                if let Some(rc_dir) = sheet.and_then(|sheet| crate::rc::performer_rc_dir(&sheet).ok()) {
+                    self.require_spawnable(&character, &rc_dir).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(Before::Ask)
+    }
+
+    /// Whether `kj context set --supervisor` would change which guardian is
+    /// bound over the moved context or one below it, or which person is at the
+    /// top of its chain. The move is made and rolled back to see. The inner
+    /// `Err` is the refusal the move itself would give.
+    fn move_changes_judge_or_person(&self, context: Option<&str>, supervisor: &str, caller: &KjCaller) -> Result<bool, KjResult> {
+        let refused = |e: String| KjResult::Err(format!("kj context set --supervisor: {e}"));
+        let db = self.kernel_db().lock();
+        let (target, _) = resolve_character_arg(context, caller, &db).map_err(refused)?;
+        let supervisor = resolve_supervisor_arg(supervisor, caller, &db, false).map_err(refused)?;
+        let mut seen = None;
+        let rolled_back: KernelDbResult<()> = db.in_transaction(|db| {
+            // The moved context and every live one whose chain runs through it.
+            let mut moved = vec![target];
+            for row in db.list_active_contexts()? {
+                let mut above = row.supervisor_ctx;
+                let mut visited = std::collections::HashSet::from([row.context_id]);
+                while let Some(id) = above.filter(|id| visited.insert(*id)) {
+                    if id == target {
+                        moved.push(row.context_id);
+                        break;
+                    }
+                    above = db.get_context(id)?.and_then(|row| row.supervisor_ctx);
+                }
+            }
+            let standing = |db: &KernelDb| -> KernelDbResult<Vec<_>> {
+                moved.iter().map(|id| Ok((judge_of(db, *id)?, db.live_lineage_root(*id)?))).collect()
+            };
+            let before = standing(db)?;
+            seen = Some(match set_supervisor(db, target, supervisor, caller) {
+                Ok(_) => Ok(standing(db)? != before),
+                Err(refusal) => Err(refusal),
+            });
+            Err(KernelDbError::Validation("a move tried and rolled back".into()))
+        });
+        match (seen, rolled_back) {
+            (Some(outcome), _) => outcome.map_err(refused),
+            (None, Err(e)) => Err(refused(e.to_string())),
+            (None, Ok(())) => Err(refused("the move could not be tried".into())),
         }
     }
 
@@ -1371,16 +1464,8 @@ impl KjDispatcher {
                 Ok(false) => {
                     own_seat_only = self.enrolled_bootstrap(caller);
                     if own_seat_only.is_none() {
-                        let spawnable = match crate::rc::rc_toml::supervise_spawnable(self, &rc_dir).await {
-                            Ok(spawnable) => spawnable,
-                            Err(e) => return KjResult::Err(format!("kj context create: {e}")),
-                        };
-                        if !spawnable {
-                            return KjResult::Err(format!(
-                                "kj context create: a seat without `operator` creates only spawnable workers \
-                                 (an rc directory whose rc.toml declares `[supervise] spawnable = true`, or \
-                                 `actor` by default); '{character}' runs `{rc_dir}`, which is not spawnable"
-                            ));
+                        if let Err(refused) = self.require_spawnable(&character, &rc_dir).await {
+                            return refused;
                         }
                     }
                 }
@@ -3090,6 +3175,18 @@ impl KjDispatcher {
 
 }
 
+/// The guardian bound over `context`, by its bindings and its supervisor
+/// chain: its name, and whether it can judge. `gate.toml`'s fallback is left
+/// out, since a move does not change it.
+fn judge_of(db: &KernelDb, context: ContextId) -> KernelDbResult<Option<(bool, String)>> {
+    use crate::model_resolution::GuardianLookup;
+    Ok(match crate::model_resolution::resolve_guardian(db, context)? {
+        GuardianLookup::None => None,
+        GuardianLookup::Resolved(resolved) => Some((true, resolved.guardian_name)),
+        GuardianLookup::Misconfigured { guardian_name, .. } => Some((false, guardian_name)),
+    })
+}
+
 /// The checks and the write behind `kj context set --supervisor`, inside the caller's
 /// transaction. The inner `Err` is the refusal.
 fn set_supervisor(
@@ -3183,7 +3280,8 @@ impl Classify for ContextCommand {
             | Self::Turns { .. }
             | Self::Prompt { .. }
             | Self::Current
-            | Self::Log { .. } => Effect::Read,
+            | Self::Log { .. }
+            | Self::Rotate { dry_run: true, .. } => Effect::Read,
             Self::Create { .. }
             | Self::Switch { .. }
             | Self::Scratch
@@ -7472,7 +7570,8 @@ pub(crate) mod tests {
                 s("--max-tokens"), s("4096"),
             ]
         };
-        let r = d.dispatch(&set("claude-opus-5"), &c).await;
+        // Each change of a character's model is one a person allowed.
+        let r = d.dispatch_allowed(&set("claude-opus-5"), &c, true).await;
         assert!(r.is_ok(), "{}", r.message());
 
         let create = d
@@ -7488,7 +7587,7 @@ pub(crate) mod tests {
         assert_eq!(model_of(modeled), "claude-opus-5");
         assert!(d.kernel_db().lock().context_slot(modeled, "distill").unwrap().is_some(), "distill takes the model too");
 
-        let r = d.dispatch(&set("claude-haiku-4-5"), &c).await;
+        let r = d.dispatch_allowed(&set("claude-haiku-4-5"), &c, true).await;
         assert!(r.is_ok(), "{}", r.message());
         assert_eq!(model_of(modeled), "claude-opus-5", "a model edit moves no running context");
 

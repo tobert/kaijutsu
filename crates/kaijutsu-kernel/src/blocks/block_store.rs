@@ -1310,14 +1310,9 @@ impl BlockDocument {
         }
     }
 
-    /// True when `block` is a player's unsent draft, which a fork leaves with
-    /// its parent. An incomplete prompt must never reach a context a model
-    /// reads. Logs one line per draft left behind: ids, principal, length and
-    /// a short content hash, never the text.
-    fn leave_draft_behind(&self, new_context_id: ContextId, block: &BlockContent) -> bool {
-        if block.header().status != Status::Draft {
-            return false;
-        }
+    /// Log the unsent draft a fork leaves with its parent: ids, principal,
+    /// length and a short content hash, never the text.
+    fn log_draft_left_behind(&self, new_context_id: ContextId, block: &BlockContent) {
         use sha2::{Digest, Sha256};
         let text = block.text();
         let digest = Sha256::digest(text.as_bytes());
@@ -1332,7 +1327,6 @@ impl BlockDocument {
             content_hash = %hash,
             "fork left an unsent draft with its parent"
         );
-        true
     }
 
     /// Fork the store, creating a copy with a new context ID.
@@ -1359,16 +1353,16 @@ impl BlockDocument {
         self.fork_filtered_reporting(new_context_id, new_principal_id, before_timestamp, filter).0
     }
 
-    /// [`Self::fork_filtered`], also reporting what `filter.drop` dropped.
-    pub fn fork_filtered_reporting(
+    /// Select and slim snapshots before remapping their identities. An estimate
+    /// uses the same selection without constructing a successor or logging drafts.
+    fn select_fork_blocks(
         &self,
-        new_context_id: ContextId,
-        new_principal_id: PrincipalId,
+        new_context_id: Option<ContextId>,
         before_timestamp: u64,
         filter: &ForkBlockFilter,
-    ) -> (Self, super::DropReport) {
+        cas: Option<&kaijutsu_cas::FileStore>,
+    ) -> (Vec<(&BlockContent, BlockSnapshot)>, super::DropReport) {
         let mut report = super::DropReport::default();
-        let mut forked = Self::new(new_context_id, new_principal_id);
 
         // Sort in document order (order_key, BlockId tiebreak) before positional indexing.
         let mut universe: Vec<(&BlockId, &BlockContent)> = self
@@ -1383,7 +1377,10 @@ impl BlockDocument {
         // thinking back.
         let last_turn_start = universe
             .iter()
-            .rposition(|(_, b)| b.header().role == Role::User && b.header().kind == BlockKind::Text);
+            .rposition(|(_, b)| {
+                let h = b.header();
+                h.role == Role::User && h.kind == BlockKind::Text && h.status != Status::Draft
+            });
 
         // Survivors, kept in document order: drop positions outside the resolved
         // selection (if any), then drop blocks the predicate excludes
@@ -1394,7 +1391,10 @@ impl BlockDocument {
             // universe logs once, whatever else would have dropped it. `pos`
             // is the universe index either way, so interval positions still
             // address the same log the caller resolved them against.
-            if self.leave_draft_behind(new_context_id, block) {
+            if block.header().status == Status::Draft {
+                if let Some(id) = new_context_id {
+                    self.log_draft_left_behind(id, block);
+                }
                 continue;
             }
             if let Some(sel) = &filter.selection
@@ -1402,24 +1402,69 @@ impl BlockDocument {
             {
                 continue;
             }
-            let snap = block.snapshot();
+            let mut snap = block.snapshot();
             if !filter.matches(&snap) {
                 continue;
             }
-            let in_last_turn = last_turn_start.is_none_or(|start| pos > start);
-            if let Some(drop) = &filter.drop
-                && drop.drops_block(&snap)
-                && !(snap.kind == BlockKind::Thinking && in_last_turn)
-            {
-                match snap.kind {
-                    BlockKind::Thinking => report.thinking += 1,
-                    _ => report.images += 1,
+            if let Some(drop) = &filter.drop {
+                let in_last_turn = last_turn_start.is_none_or(|start| pos > start);
+                if drop.drops_block(&snap) {
+                    if super::slim::is_media(&snap) {
+                        report.images += 1;
+                        if !super::slim::stub_media(&mut snap, cas) {
+                            continue;
+                        }
+                    } else if !in_last_turn {
+                        report.thinking += 1;
+                        continue;
+                    }
+                } else if snap.kind == BlockKind::ToolResult {
+                    let call_name = snap.tool_call_id.and_then(|id| self.blocks.get(&id)).and_then(BlockContent::tool_name);
+                    if drop.slims_result_of(call_name) {
+                        let source_key = snap.id.to_key();
+                        if let Some(saved) = super::slim::slim_tool_result(&mut snap, drop.limit, &source_key) {
+                            report.tool_results += 1;
+                            report.bytes += saved;
+                        }
+                    }
                 }
-                continue;
             }
             passing.push((*block, snap));
         }
+        (passing, report)
+    }
 
+    pub(crate) fn preview_fork_blocks(
+        &self,
+        before_timestamp: u64,
+        filter: &ForkBlockFilter,
+        cas: &kaijutsu_cas::FileStore,
+    ) -> Vec<BlockSnapshot> {
+        self.select_fork_blocks(None, before_timestamp, filter, Some(cas)).0
+            .into_iter().map(|(_, snap)| snap).collect()
+    }
+
+    /// [`Self::fork_filtered`], also reporting what `filter.drop` dropped.
+    pub fn fork_filtered_reporting(
+        &self,
+        new_context_id: ContextId,
+        new_principal_id: PrincipalId,
+        before_timestamp: u64,
+        filter: &ForkBlockFilter,
+    ) -> (Self, super::DropReport) {
+        self.fork_filtered_with_media(new_context_id, new_principal_id, before_timestamp, filter, None)
+    }
+
+    pub(crate) fn fork_filtered_with_media(
+        &self,
+        new_context_id: ContextId,
+        new_principal_id: PrincipalId,
+        before_timestamp: u64,
+        filter: &ForkBlockFilter,
+        cas: Option<&kaijutsu_cas::FileStore>,
+    ) -> (Self, super::DropReport) {
+        let (passing, report) = self.select_fork_blocks(Some(new_context_id), before_timestamp, filter, cas);
+        let mut forked = Self::new(new_context_id, new_principal_id);
         let passing_ids: HashSet<BlockId> = passing.iter().map(|(_, snap)| snap.id).collect();
 
         for (block, snap) in passing {
@@ -1443,21 +1488,6 @@ impl BlockDocument {
             }
 
             let mut remapped = snap;
-            if let Some(drop) = &filter.drop
-                && remapped.kind == BlockKind::ToolResult
-            {
-                let call_name = remapped
-                    .tool_call_id
-                    .and_then(|call| self.blocks.get(&call))
-                    .and_then(|call| call.tool_name().map(str::to_owned));
-                let source_key = remapped.id.to_key();
-                if drop.slims_result_of(call_name.as_deref())
-                    && let Some(saved) = super::slim::slim_tool_result(&mut remapped, drop.limit, &source_key)
-                {
-                    report.tool_results += 1;
-                    report.bytes += saved;
-                }
-            }
             remapped.id = new_id;
             remapped.parent_id = new_parent_id;
             remapped.tool_call_id = new_tool_call_id;

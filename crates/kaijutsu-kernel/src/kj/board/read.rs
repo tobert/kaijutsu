@@ -253,11 +253,10 @@ impl KjDispatcher {
         KjResult::ok_with_data(lines.join("\n"), serde_json::Value::Array(rows))
     }
 
-    pub(crate) fn board_read(
+    pub(in crate::kj) fn board_read(
         &self,
         topic_ref: &str,
-        tail: usize,
-        after: Option<usize>,
+        mut posts: ReadPosts,
         include_hidden: bool,
         caller: &KjCaller,
     ) -> KjResult {
@@ -295,16 +294,18 @@ impl KjDispatcher {
         let by_id: HashMap<BlockId, &IndexedPost<'_>> =
             indexed.iter().map(|p| (p.snap.id, p)).collect();
 
-        let visible: Vec<&IndexedPost<'_>> = indexed
-            .iter()
-            .filter(|p| include_hidden || !p.snap.excluded)
-            .collect();
-
-        let selected: Vec<&IndexedPost<'_>> = match after {
-            Some(n) => visible.into_iter().filter(|p| p.number > n).collect(),
-            None => {
-                let start = visible.len().saturating_sub(tail);
-                visible[start..].to_vec()
+        let visible = |p: &&IndexedPost<'_>| include_hidden || !p.snap.excluded;
+        let selected: Vec<_> = match &mut posts {
+            ReadPosts::After(n) | ReadPosts::Since(n) => indexed.iter().skip(*n).filter(visible).collect(),
+            ReadPosts::Seqs(numbers) => {
+                numbers.sort_unstable();
+                numbers.dedup();
+                numbers.iter().filter_map(|n| indexed.get(n.get() - 1)).filter(visible).collect()
+            }
+            ReadPosts::Tail(tail) => {
+                let mut last: Vec<_> = indexed.iter().rev().filter(visible).take(*tail).collect();
+                last.reverse();
+                last
             }
         };
 
@@ -324,9 +325,17 @@ impl KjDispatcher {
             topic.document_id.short(),
         ));
 
+        if matches!(posts, ReadPosts::Since(_) | ReadPosts::Seqs(_)) {
+            let plural = if topic.post_count == 1 { "" } else { "s" };
+            out.push_str(&format!("{} visible post{plural} in topic\n", topic.post_count));
+        }
         let mut posts_json = Vec::with_capacity(selected.len());
         if selected.is_empty() {
-            out.push_str("(no matching posts)");
+            if let ReadPosts::Since(n) = posts {
+                out.push_str(&format!("(no posts after #{n})"));
+            } else {
+                out.push_str("(no matching posts)");
+            }
         } else {
             for post in &selected {
                 out.push('\n');

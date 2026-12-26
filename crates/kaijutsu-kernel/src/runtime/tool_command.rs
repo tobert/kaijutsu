@@ -89,6 +89,10 @@ pub(crate) struct ToolCommand {
     /// How long a waiting command may run before it is killed. A background
     /// command is not bound by it.
     pub timeout: std::time::Duration,
+    /// Filled once at execution start with the same absolute deadline the
+    /// timeout watchdog sleeps until, so `kj wait` clamps against that exact
+    /// anchor. Background calls leave it empty.
+    pub shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
     /// Program files the council judged; see `CommandRunOptions::judged`.
     pub judged: Vec<crate::council::programs::JudgedFile>,
 }
@@ -124,14 +128,20 @@ impl ToolCommand {
         let task_cancel = if background { CancellationToken::new() } else { cancel.child_token() };
         let cancel_guard = task_cancel.clone().drop_guard();
         // A waiting command is killed at its limit, and the model reads what
-        // it printed until then with a line saying so.
+        // it printed until then with a line saying so. The deadline is anchored
+        // here, when execution starts, and shared with `kj wait` so both the
+        // watchdog and the wait measure the same budget.
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let limit = self.timeout;
         let max_limit = self.kernel.timeouts().shell_command_max;
-        let timer = (!background).then(|| {
+        let execution_deadline = (!background).then(|| tokio::time::Instant::now() + limit);
+        if let (Some(deadline), Some(cell)) = (execution_deadline, &self.shell_deadline) {
+            let _ = cell.set(deadline);
+        }
+        let timer = execution_deadline.map(|deadline| {
             let (timed_out, stop) = (timed_out.clone(), task_cancel.clone());
             tokio::spawn(async move {
-                tokio::time::sleep(limit).await;
+                tokio::time::sleep_until(deadline).await;
                 timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
                 stop.cancel();
             })

@@ -50,6 +50,11 @@ pub struct KjBuiltin {
     /// by `EmbeddedKaish::for_context_with_origin` for the real writable
     /// foreground model shell; absent everywhere else.
     shell_origin: Option<crate::invocation::ShellOrigin>,
+    /// Execution-start deadline cell of the enclosing shell tool call, when
+    /// the shell was built for a foreground call with a finite timeout. `kj
+    /// wait` clamps its own deadline below it so it returns its status instead
+    /// of being killed.
+    shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
 }
 
 /// The `kj` statements an approval confirms: each planned `kj` command of the
@@ -62,7 +67,11 @@ pub struct KjBuiltin {
 /// unless the invocation spells `--confirm` itself. See `docs/character.md`,
 /// "Gate".
 #[derive(Clone, Debug, Default)]
-pub struct ApprovedKj(Arc<Vec<Vec<String>>>);
+pub struct ApprovedKj {
+    statements: Arc<Vec<Vec<String>>>,
+    /// A person allowed the ask, so its statements count as a person's too.
+    by_person: bool,
+}
 
 impl ApprovedKj {
     /// The literal `kj` statements kaish plans in `source`. Source that does
@@ -86,13 +95,19 @@ impl ApprovedKj {
             })
             .map(Self::comparable)
             .collect();
-        Self(Arc::new(planned))
+        Self { statements: Arc::new(planned), by_person: false }
+    }
+
+    /// Record whether a person, not a model reviewer or a policy, allowed it.
+    pub fn allowed_by_person(mut self, by_person: bool) -> Self {
+        self.by_person = by_person;
+        self
     }
 
     /// Whether the approval confirms a `kj` invocation with this argv.
     pub fn confirms(&self, argv: &[String]) -> bool {
         let argv = Self::comparable(argv.to_vec());
-        self.0.contains(&argv)
+        self.statements.contains(&argv)
     }
 
     /// `argv` without the flags kaish or the builtin lifts before dispatch.
@@ -113,6 +128,7 @@ impl KjBuiltin {
         Self {
             dispatcher, session_contexts, identity, semantic_index, block_source, privileged, read_only, approved,
             shell_origin: None,
+            shell_deadline: None,
         }
     }
 
@@ -120,6 +136,16 @@ impl KjBuiltin {
     /// Only that builder calls this, and only for a foreground `Agent` shell.
     pub(crate) fn with_origin(mut self, origin: Option<crate::invocation::ShellOrigin>) -> Self {
         self.shell_origin = origin;
+        self
+    }
+
+    /// Attach the enclosing shell call's deadline cell. Only that builder
+    /// calls this.
+    pub(crate) fn with_shell_deadline(
+        mut self,
+        deadline: Option<crate::invocation::ShellDeadlineCell>,
+    ) -> Self {
+        self.shell_deadline = deadline;
         self
     }
 
@@ -520,7 +546,9 @@ impl Tool for KjBuiltin {
             Ok(inv) => inv,
             Err(e) => return ExecResult::failure(1, format!("kj: {e}")),
         };
-        let inv = inv.with_shell_origin(self.shell_origin.clone());
+        let shell_deadline = self.shell_deadline.as_ref().and_then(|cell| cell.get().copied());
+        let inv = inv.with_shell_origin(self.shell_origin.clone())
+            .with_shell_deadline(shell_deadline);
         let caller = KjCaller { inv, confirmed, privileged: self.privileged, cancel: ctx.cancel.child_token() };
 
         // Synthesis uses this invocation's explicit index and block source;
@@ -563,11 +591,14 @@ impl Tool for KjBuiltin {
         } else {
             None
         };
+        // `argv` now holds any piped content, which the command text a person
+        // allowed did not show, so such a call does not count as allowed.
+        let person_allowed = self.approved.as_ref().is_some_and(|approved| approved.by_person && approved.confirms(&argv));
         let result = if let Some(budget) = budget {
             let _patient = ctx.patient(budget);
-            self.dispatcher.dispatch(&argv, &caller).await
+            self.dispatcher.dispatch_allowed(&argv, &caller, person_allowed).await
         } else {
-            self.dispatcher.dispatch(&argv, &caller).await
+            self.dispatcher.dispatch_allowed(&argv, &caller, person_allowed).await
         };
 
         let exec = match result {

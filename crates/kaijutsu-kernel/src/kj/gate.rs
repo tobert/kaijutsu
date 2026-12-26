@@ -769,7 +769,14 @@ async fn run_gate_once(
         }
         policy
     };
-    let verdict = policy.verdict();
+    // Only a person answers a change to kaijutsu itself (kj/person.rs): no
+    // rule or tier allows it, and it goes to the person at the top of the
+    // context's supervisor chain.
+    let for_a_person = spec.origin == Origin::KjVerb && spec.tool == super::person::PERSON_TOOL;
+    let verdict = match policy.verdict() {
+        AskVerdict::Allow if for_a_person => AskVerdict::Escalate,
+        verdict => verdict,
+    };
 
     // The policy may have changed since PreCall read it. Refuse here, before
     // an earlier answer is redeemed or an ask is stored.
@@ -937,9 +944,19 @@ async fn run_gate_once(
         // A self-confirmation names the actor as its own reviewer: the row
         // is raised, and only that actor may answer it
         // (`docs/approval-identity.md`).
-        let reviewer = match db.route_review(crate::kernel_db::ReviewQuery::ask(context, caller.inv.actor_id)) {
-            Ok(resolved) => resolved.reviewer(),
-            Err(error) => return GateOutcome::unavailable_without_row(format!("approval gate could not resolve reviewer: {error}")),
+        let reviewer = if for_a_person {
+            match db.live_lineage_root(context) {
+                Ok(Some(person)) => person,
+                Ok(None) => return GateOutcome::unavailable_without_row(format!(
+                    "context {context} has no person at the top of its supervisor chain, so nobody can allow this"
+                )),
+                Err(error) => return GateOutcome::unavailable_without_row(format!("approval gate could not find a person to ask: {error}")),
+            }
+        } else {
+            match db.route_review(crate::kernel_db::ReviewQuery::ask(context, caller.inv.actor_id)) {
+                Ok(resolved) => resolved.reviewer(),
+                Err(error) => return GateOutcome::unavailable_without_row(format!("approval gate could not resolve reviewer: {error}")),
+            }
         };
         // Another drive can own the context's current epoch before this call
         // reaches the gate. An unpinned ask still settles but cannot resume it.
@@ -2700,6 +2717,20 @@ mod tests {
             run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &config).await;
         assert_eq!(outcome.verdict, GateVerdict::Allowed, "{}", outcome.reason);
         assert!(outcome.reason.contains("user rule allows"), "{}", outcome.reason);
+    }
+
+    #[tokio::test]
+    async fn a_learned_board_family_does_not_authorize_a_ping() {
+        let d = gate_dispatcher().await;
+        let caller = registered_caller(&d);
+        seed_family_allow(&d.kernel_db, &["kj board post", "kj board reply"]);
+        let config = "[global]\ndeny = ['kj ping']\n";
+        for source in ["kj board post . --title Ready", "kj board reply './ready'"] {
+            let plain = verdict_of(&d, &caller, &format!("{source} text"), config).await;
+            assert_eq!(plain.verdict, GateVerdict::Allowed, "{}", plain.reason);
+            let ping = verdict_of(&d, &caller, &format!("{source} --ping desk text"), config).await;
+            assert_eq!(ping.verdict, GateVerdict::Denied, "{}", ping.reason);
+        }
     }
 
     #[tokio::test]

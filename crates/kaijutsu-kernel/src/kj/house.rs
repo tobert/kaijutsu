@@ -38,7 +38,7 @@ pub(crate) const WORKER_VERBS: &[&str] = &[
 pub(crate) const VERB_ALIASES: &[(&str, &str)] = &[("ctx", "context"), ("ws", "workspace")];
 
 /// The verb a typed word names: itself, or the verb its short form stands for.
-fn canonical(word: &str) -> &str {
+pub(super) fn canonical(word: &str) -> &str {
     VERB_ALIASES
         .iter()
         .find(|(alias, _)| *alias == word)

@@ -237,13 +237,16 @@ pub enum ClassifyError {
 /// up to `--` before normalizing trailing `help` and parsing with clap.
 /// Runs no handler and touches no kernel state.
 pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
+    Ok(parse_command(argv)?.effect())
+}
+
+pub(super) fn parse_command(argv: &[String]) -> Result<KjCommand, ClassifyError> {
     let matches = cached_kj_args_command().try_get_matches_from(parser_argv(argv))?;
-    let parsed = KjArgs::from_arg_matches(&matches)?;
-    Ok(parsed.command.effect())
+    Ok(KjArgs::from_arg_matches(&matches)?.command)
 }
 
 // Match dispatch order: lift the root flags before checking for extra help.
-fn parser_argv(argv: &[String]) -> Vec<String> {
+pub(super) fn parser_argv(argv: &[String]) -> Vec<String> {
     let mut argv = argv.to_vec();
     super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
     if argv.last().is_some_and(|word| word == "help") {
@@ -365,7 +368,7 @@ pub fn seat_bootstrap(argv: &[String], own_character: &str) -> Option<SeatBootst
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["session", "attach", rest @ ..] => {
-            let flags = flag_values(rest, &["--agent", "--session", "--cwd", "--host", "--character"], &[])?;
+            let flags = flag_values(rest, &["--agent", "--session", "--cwd", "--host", "--character", "--label"], &[])?;
             let has = |name: &str| flags.iter().any(|(flag, _)| *flag == name);
             let own_only = flags.iter().all(|(flag, value)| *flag != "--character" || *value == Some(own_character));
             (has("--agent") && has("--session") && own_only).then_some(SeatBootstrap::SessionAttach)

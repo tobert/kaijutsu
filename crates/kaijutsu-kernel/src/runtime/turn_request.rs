@@ -96,12 +96,14 @@ impl Kernel {
     }
 
     /// `Err` when an external client drives the context (its stored
-    /// placement is `client`): the kernel runs no turns there, whoever asks.
-    /// A failure to read the placement also refuses.
+    /// placement is `client`) and no sidecar driver is attached to it:
+    /// the kernel runs no turns there, whoever asks. A failure to read the
+    /// placement also refuses.
     pub(crate) fn client_placement_hold(&self, context: ContextId) -> Result<(), String> {
         let db = self.kernel_db().lock();
         match db.context_placement(context) {
             Ok(crate::kernel_db::ContextPlacement::Kernel) => Ok(()),
+            Ok(crate::kernel_db::ContextPlacement::Client) if self.sidecars().is_attached(context) => Ok(()),
             Ok(crate::kernel_db::ContextPlacement::Client) => {
                 let name = db.get_context(context).ok().flatten().and_then(|row| row.label).unwrap_or_else(|| context.short());
                 Err(format!(
@@ -235,6 +237,17 @@ pub(crate) fn queue_startup(
                         "Input joined the running turn");
                     return Ok(());
                 }
+                let is_client = host.kernel_db().lock().context_placement(request.context_id)
+                    .map_err(|e| format!("could not read the placement of context {}: {e}", request.context_id.short()))?
+                    == crate::kernel_db::ContextPlacement::Client;
+                if is_client {
+                    host.sidecars().admit_turn(&host, lease, admission, request.clone(), origin)?;
+                    // Autonomous turns already published Requested before releasing `ready`.
+                    if origin == TurnOrigin::Interactive {
+                        request.publish_start(&host, turn_id);
+                    }
+                    return Ok(());
+                }
                 // An interactive submit can join another turn without starting one.
                 if origin == TurnOrigin::Interactive {
                     request.publish_start(&host, turn_id);
@@ -316,7 +329,7 @@ pub(crate) fn watch_startup(
     });
 }
 
-pub(super) fn report_failure(kernel: &Arc<Kernel>, turn_id: TurnId, request: &TurnRequest, origin: TurnOrigin, error: String) {
+pub(crate) fn report_failure(kernel: &Arc<Kernel>, turn_id: TurnId, request: &TurnRequest, origin: TurnOrigin, error: String) {
     let payload = kaijutsu_types::ErrorPayload {
         category: kaijutsu_types::ErrorCategory::Stream,
         severity: kaijutsu_types::ErrorSeverity::Error,

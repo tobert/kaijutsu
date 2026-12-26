@@ -1577,9 +1577,10 @@ mod tests {
         let key = dir.path().join("key");
         std::fs::write(&key, "sk-or").unwrap();
         let url = format!("{base}/api/alpha/decisions");
+        // A person allowed the set; only the decide is under test.
         let set = d
-            .dispatch(&argv(&["backend", "set", "jev", "--kind", "decisions", "--base-url", &url,
-                "--api-key-file", key.to_str().unwrap()]), &c)
+            .dispatch_allowed(&argv(&["backend", "set", "jev", "--kind", "decisions", "--base-url", &url,
+                "--api-key-file", key.to_str().unwrap()]), &c, true)
             .await;
         assert!(matches!(&set, KjResult::Ok { .. }), "{set:?}");
 

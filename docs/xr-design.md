@@ -217,7 +217,11 @@ stand-depth convergence for reticles/halos (no infinity diplopia), and
    Built today: the `kj xr` verb and the parser
    (`crates/kaijutsu-xr/src/xr_cmd.rs`). Not built: everything that joins them.
    `kj xr` still writes a plain text block to the caller's own context and
-   reports `queued`, and no headset code reads one.
+    reports `queued`, and no headset code reads one. See also
+    `docs/ssh-subsystems.md` for evolving this control surface onto a dedicated
+    `kaijutsu-xr` SSH subsystem (`xr.capnp`) alongside `kaijutsu-ui`, giving
+    `kj xr` hard kernel provenance, live connection presence, and round-trip
+    scene inspection (`SceneState`) without risking replay from a transcript log.
 
 ## 3. Build order
 

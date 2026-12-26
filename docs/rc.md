@@ -216,10 +216,18 @@ run with `kj ledger runs '<run-id>'`.
   `KJ_PLACEMENT=session` in every lifecycle of a client-driven context
   (information only; `kj binding profile` reads the stored placement), context
   environment variables (`kj context env`), `ROTATED_FROM` (on rotation), and
-  verb-specific variables (`KJ_PARENT_BLOCK_COUNT` on `fork`, submit/tick
-  facts, `KJ_DONE_STATUS`, `KJ_DONE_FEEDBACK`, `KJ_TURN_ID`, `KJ_INPUT_BLOCK`,
+  verb-specific variables (`KJ_PARENT_BLOCK_COUNT` on `fork`,
+  `KJ_ROTATE_MODE` on the successor's `create` after rotation: `fresh`,
+  `migrate`, or `compact`; submit/tick facts;
+  `KJ_DONE_STATUS`, `KJ_DONE_FEEDBACK`, `KJ_TURN_ID`, `KJ_INPUT_BLOCK`,
   and `KJ_OUTPUT_BLOCK` on `done`). The input names the block the turn started
   from. An autonomous drive with a prompt anchors its turn at that prompt.
+- A context's environment variables reach a script, and a hook body, as shell
+  variables. None is
+  exported to a program the script starts, and `PATH`, `HOME`, `PWD`, `OLDPWD`
+  and `IFS` keep the host's values: a lifecycle script writes as a person, a
+  hook guards a call, and the context stores what its own seat chose. A script that wants a program to
+  see one exports it itself.
 
 ### The `done` verb
 The kernel fires `done` once for each autonomous turn that ends, with
