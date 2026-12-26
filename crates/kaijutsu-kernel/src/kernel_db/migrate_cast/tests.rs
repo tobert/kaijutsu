@@ -29,35 +29,6 @@ fn legacy_cast(db: &KernelDb, label: &str, slots: &[(&str, &str, Option<&str>)],
     cast_id
 }
 
-/// A database still on casts is copied aside before they move, and the
-/// copy holds the casts. A database already on character slots makes no
-/// copy.
-#[test]
-fn a_database_on_casts_is_copied_aside_before_it_migrates() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    drop(KernelDb::open(&path).unwrap());
-    assert!(!KernelDb::pre_character_slots_backup_path(&path).exists(), "a database on the new shape makes no backup");
-    {
-        let conn = Connection::open(&path).unwrap();
-        KernelDb::ensure_legacy_cast_tables(&conn).unwrap();
-        conn.execute("ALTER TABLE characters ADD COLUMN cast_id BLOB", []).unwrap();
-        conn.execute(
-            "INSERT INTO casts (cast_id, label, created_by) VALUES (?1, 'house', ?2)",
-            params![CastId::new().as_bytes().to_vec(), blob_param(PrincipalId::system().as_bytes())],
-        ).unwrap();
-    }
-
-    let db = KernelDb::open(&path).unwrap();
-
-    assert!(!KernelDb::has_table(&db.conn, "casts").unwrap(), "the casts were dropped");
-    let backup = KernelDb::pre_character_slots_backup_path(&path);
-    let copy = Connection::open(&backup).unwrap();
-    let labels: Vec<String> = copy.prepare("SELECT label FROM casts").unwrap()
-        .query_map([], |r| r.get(0)).unwrap().collect::<SqliteResult<_>>().unwrap();
-    assert_eq!(labels, vec!["house"], "the copy holds what the migration dropped");
-}
-
 /// A copy that cannot be made refuses with the reason, and a database
 /// that has no casts is not copied at all.
 #[test]
@@ -187,4 +158,3 @@ fn preset_cast_narrowing_is_a_no_op_on_a_fresh_db() {
     // directly must still be a clean no-op.
     KernelDb::migrate_preset_cast_narrowing(&db.conn).unwrap();
 }
-

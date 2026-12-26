@@ -242,37 +242,6 @@ fn a_fresh_database_runs_no_fold() {
     assert!(KernelDb::has_column(&db.conn, "contexts", "performer").unwrap());
 }
 
-/// A database with the table is copied aside before the fold; one without
-/// makes no copy; a copy that cannot be made refuses naming the path.
-#[test]
-fn the_database_is_copied_aside_before_the_fold() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    drop(KernelDb::open(&path).unwrap());
-    assert!(!KernelDb::pre_context_fold_backup_path(&path).exists(), "a folded database makes no backup");
-    {
-        let db = KernelDb::open(&path).unwrap();
-        let ws = setup_test_db(&db);
-        let [amy] = seed_characters(&db, &["amy"])[..] else { unreachable!() };
-        db.update_character_root(amy, true).unwrap();
-        supervisor_ctx_row(&db, ws, "console", None, Some(amy));
-        into_pre_fold(&db);
-    }
-    let db = KernelDb::open(&path).unwrap();
-    assert!(!KernelDb::has_table(&db.conn, "context_characters").unwrap(), "the open folded it");
-    let backup = KernelDb::pre_context_fold_backup_path(&path);
-    let copy = Connection::open(&backup).unwrap();
-    assert!(KernelDb::has_table(&copy, "context_characters").unwrap(), "the copy holds the table the fold dropped");
-    assert!(!KernelDb::has_column(&copy, "contexts", "performer").unwrap());
-
-    let pre = KernelDb::temporary().unwrap();
-    KernelDb::ensure_legacy_context_characters(&pre.conn).unwrap();
-    let unwritable = Path::new("/nonexistent-kernel-db-directory/kernel.db");
-    let error = KernelDb::back_up_before_context_fold(&pre.conn, unwritable).unwrap_err().to_string();
-    assert!(error.contains("kernel.db.pre-context-fold") && error.contains("could not be made"), "{error}");
-    KernelDb::back_up_before_context_fold(&db.conn, unwritable).expect("a folded database needs no copy");
-}
-
 /// A database from before context characters, with a performer-less context
 /// that has a supervisor, folds with that supervisor kept.
 #[test]

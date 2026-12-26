@@ -762,42 +762,6 @@ fn columns_of(conn: &Connection, table: &str) -> Vec<String> {
     stmt.query_map([table], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
 }
 
-/// A database from before block rows has no `documents.version` and none of
-/// the block tables. The next open adds them, keeps the document rows and
-/// starts each at version 0; a second open changes nothing.
-#[test]
-fn a_database_before_block_rows_gains_the_version_column_and_the_block_tables() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    let doc = {
-        let db = KernelDb::open(&path).unwrap();
-        let doc = setup_snapshot_document(&db);
-        db.conn
-            .execute_batch(
-                "DROP TABLE block_payloads; DROP TABLE block_chunks; DROP TABLE blocks;
-                 ALTER TABLE documents DROP COLUMN version;
-                 ALTER TABLE documents DROP COLUMN rows_written;",
-            )
-            .unwrap();
-        assert!(!columns_of(&db.conn, "documents").contains(&"version".to_string()));
-        assert!(!columns_of(&db.conn, "documents").contains(&"rows_written".to_string()));
-        doc
-    };
-
-    for _ in 0..2 {
-        let db = KernelDb::open(&path).unwrap();
-        assert!(columns_of(&db.conn, "documents").contains(&"version".to_string()));
-        assert!(columns_of(&db.conn, "documents").contains(&"rows_written".to_string()));
-        let version: i64 = db
-            .conn
-            .query_row("SELECT version FROM documents WHERE document_id = ?1", [blob_param(doc.as_bytes())], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 0, "an existing document starts unconverted");
-        assert!(db.get_document(doc).unwrap().is_some(), "the row survives");
-        assert!(!db.document_has_block_rows(doc).unwrap());
-    }
-}
-
 /// The three block tables hold exactly these columns. Adding a block field is
 /// a schema change, so this list changes with it.
 #[test]
@@ -822,35 +786,4 @@ fn the_block_tables_have_the_columns_the_block_snapshot_needs() {
         "document_id,principal_id,seq,tool_input,stderr,signature,summary,output,error,\
          notification,resource,model_content,shell_envelope,provider_payload,style_spans"
     );
-}
-
-/// A `block_row_divergences` table from before sightings were counted gains
-/// the columns, and its rows keep their data.
-#[test]
-fn an_old_divergence_table_gains_the_sighting_columns() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    {
-        let db = KernelDb::open(&path).unwrap();
-        db.conn
-            .execute_batch(
-                "DROP TABLE block_row_divergences;
-                 CREATE TABLE block_row_divergences (
-                     divergence_id INTEGER PRIMARY KEY, document_id BLOB NOT NULL, detected_at INTEGER NOT NULL,
-                     principal_id BLOB, seq INTEGER, field TEXT NOT NULL, detail TEXT NOT NULL);
-                 INSERT INTO block_row_divergences (document_id, detected_at, field, detail)
-                     VALUES (X'00000000000000000000000000000001', 5, 'version', 'old row');",
-            )
-            .unwrap();
-    }
-    for _ in 0..2 {
-        let db = KernelDb::open(&path).unwrap();
-        let columns = columns_of(&db.conn, "block_row_divergences");
-        assert!(columns.contains(&"last_seen_at".to_string()) && columns.contains(&"seen_count".to_string()), "{columns:?}");
-        let (count, seen): (i64, i64) = db
-            .conn
-            .query_row("SELECT count(*), min(seen_count) FROM block_row_divergences", [], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap();
-        assert_eq!((count, seen), (1, 1), "the row survives with one sighting");
-    }
 }

@@ -1,19 +1,5 @@
 use super::*;
 
-#[test]
-fn publication_handoffs_gain_abandonment_on_existing_databases() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    {
-        let db = KernelDb::open(&path).unwrap();
-        db.conn.execute_batch("ALTER TABLE approval_pair_handoffs DROP COLUMN abandoned_reason").unwrap();
-    }
-    let db = KernelDb::open(&path).unwrap();
-    assert!(db.approval_pair_abandoned_reason("missing").unwrap().is_none());
-    drop(db);
-    assert!(KernelDb::open(&path).unwrap().unpublished_approval_pairs().unwrap().is_empty());
-}
-
 fn pending_ask_for_context(db: &KernelDb, context: ContextId) -> String {
     let principal = PrincipalId::new();
     db.create_approval_ask(&approval_ledger::types::NewAsk {

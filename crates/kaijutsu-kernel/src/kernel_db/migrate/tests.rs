@@ -1,19 +1,5 @@
 use super::*;
 
-/// A DB whose `hooks` table predates `action_kaish_path` still opens:
-/// the retired-hook cleanup runs after the column backfill it names.
-#[test]
-fn retired_classifier_cleanup_opens_a_hooks_table_without_kaish_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    {
-        let db = KernelDb::open(&path).unwrap();
-        db.conn.execute_batch("ALTER TABLE hooks DROP COLUMN action_kaish_path").unwrap();
-    }
-    let db = KernelDb::open(&path).expect("a legacy hooks table must still open");
-    assert!(db.load_all_hooks().unwrap().is_empty());
-}
-
 /// The retired classifier's global pre_call hook row and the per-context
 /// env its rc exported are removed at open. A hook with the same id that
 /// runs a different body, and every other env key, stay.

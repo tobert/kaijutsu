@@ -580,29 +580,3 @@ fn supervisor_migration_leaves_an_unmappable_archived_context_a_top_and_reports_
     assert_eq!((report[0].0, report[0].1), (archived.context_id, None));
     assert!(report[0].2.contains("archived") && report[0].2.contains("nobody"), "{report:?}");
 }
-
-/// A kernel.db opened with no supervisor marker and no report table maps its edges on `open`.
-#[test]
-fn opening_a_pre_supervisor_database_adds_the_column_and_maps_the_edges() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    let (lane, seat, root, amy) = {
-        let db = KernelDb::open(&path).unwrap();
-        let ws_id = setup_test_db(&db);
-        let [coder, banto, amy] = seed_characters(&db, &["coder", "banto", "amy"])[..] else { unreachable!() };
-        db.update_character_root(amy, true).unwrap();
-        let root = old_context(&db, ws_id, "amy", None, Some(amy), 1);
-    set_stored_root_ctx(&db, amy, root.context_id);
-        let seat = old_context(&db, ws_id, "banto", Some(&root), Some(banto), 2);
-        let lane = old_context(&db, ws_id, "lane", Some(&seat), Some(coder), 3);
-        db.conn.execute_batch(
-            "DROP TABLE senpai_migration_report;
-             DELETE FROM kernel_migrations WHERE name IN ('senpai-edges-v1', 'instances-v1');",
-        ).unwrap();
-        (lane, seat, root, amy)
-    };
-    let db = KernelDb::open(&path).unwrap();
-    assert_eq!(db.supervisor_of(lane.context_id).unwrap(), Some(seat.context_id));
-    assert_eq!(db.supervisor_of(seat.context_id).unwrap(), Some(root.context_id));
-    assert_eq!(db.lineage_root(lane.context_id).unwrap(), amy);
-}

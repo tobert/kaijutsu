@@ -393,44 +393,6 @@ fn list_topics_recent_and_topic_ids_filtering() {
 }
 
 #[test]
-fn legacy_db_without_contexts_board_id_migrates_cleanly_on_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    let ctx_id = {
-        let db = KernelDb::open(&path).unwrap();
-        let ws = setup_test_db(&db);
-        let row = make_context_row(Some("legacy-ctx"));
-        let id = row.context_id;
-        db.insert_context_with_document(&row, ws).unwrap();
-        // Simulate a pre-boards kernel.db: no idx_contexts_board and no contexts.board_id column.
-        db.conn
-            .execute_batch(
-                "DROP TRIGGER IF EXISTS actor_board_owner_not_context;
-                 DROP TRIGGER IF EXISTS actor_board_owner_no_context_insert;
-                 DROP TRIGGER IF EXISTS actor_board_owner_no_context_update;
-                 DROP INDEX IF EXISTS idx_contexts_board;
-                 ALTER TABLE contexts DROP COLUMN board_id;",
-            )
-            .unwrap();
-        id
-    };
-
-    // Reopening must run SCHEMA + apply_additive_migrations cleanly without failing on missing board_id.
-    let db = KernelDb::open(&path).expect("pre-boards kernel.db must migrate cleanly on open");
-    let has_idx: bool = db
-        .conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_contexts_board')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(has_idx, "idx_contexts_board must be created after additive migration");
-    let loaded = db.get_context(ctx_id).unwrap().expect("legacy context row must survive");
-    assert_eq!(loaded.board_id, None);
-}
-
-#[test]
 fn archived_boards_excluded_from_recent_and_unfiltered_topic_ids() {
     let (db, ws, char_id) = setup_db_with_character("librarian");
     let live_board = BoardId::new();

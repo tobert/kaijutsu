@@ -219,56 +219,6 @@ fn backed_up(path: &Path) -> bool {
     KernelDb::pre_slot_roles_backup_path(path).exists()
 }
 
-/// A fresh database records the migration and makes no copy; one with a
-/// type-keyed slot and no record is copied aside first, and the copy holds
-/// the slot as it was; one with nothing to change makes no copy.
-#[test]
-fn the_database_is_copied_aside_only_when_the_migration_changes_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
-    drop(KernelDb::open(&path).unwrap());
-    assert!(!backed_up(&path), "a fresh database makes no backup");
-    {
-        let db = KernelDb::open(&path).unwrap();
-        let recorded: bool = db.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)", [KernelDb::SLOT_ROLES_MIGRATION], |r| r.get(0),
-        ).unwrap();
-        assert!(recorded, "a fresh database records the migration");
-        let r = rig_on(db);
-        let kept = r.context("kept", "coder");
-        r.context_slot(&kept, "distill", "the-distill");
-        r.forget();
-    }
-    drop(KernelDb::open(&path).unwrap());
-    assert!(!backed_up(&path), "a distill slot is nothing to change");
-    {
-        let db = KernelDb::open(&path).unwrap();
-        let ws = db.get_or_create_default_workspace(PrincipalId::system()).unwrap();
-        let deepseek = db.get_backend_by_name("deepseek").unwrap().unwrap().backend_id;
-        let r = Rig { db, ws, deepseek, mk: deepseek };
-        let lane = r.context("lane", "coder");
-        r.context_slot(&lane, "coder", "the-coder");
-        r.forget();
-    }
-    let db = KernelDb::open(&path).unwrap();
-    assert!(backed_up(&path), "a type-keyed slot needs the copy");
-    let lane = db.find_context_by_label("lane").unwrap().unwrap();
-    assert!(db.context_slot(lane.context_id, "model").unwrap().is_some(), "the open migrated it");
-    let copy = KernelDb::open_read_only(&KernelDb::pre_slot_roles_backup_path(&path)).unwrap();
-    assert!(copy.context_slot(lane.context_id, "coder").unwrap().is_some(), "the copy is the database before the migration");
-
-    let unwritable = Path::new("/nonexistent-kernel-db-directory/kernel.db");
-    let deepseek = db.get_backend_by_name("deepseek").unwrap().unwrap().backend_id;
-    let r = Rig { db, ws: WorkspaceId::new(), deepseek, mk: deepseek };
-    let stray = r.character("stray", None);
-    r.character_slot(stray, "coder", r.deepseek, "m", Some(10));
-    r.forget();
-    let error = KernelDb::back_up_before_slot_roles(&r.db.conn, unwritable).unwrap_err().to_string();
-    assert!(error.contains("kernel.db.pre-slot-roles") && error.contains("could not be made"), "{error}");
-    KernelDb::migrate_slot_roles(&r.db.conn).unwrap();
-    KernelDb::back_up_before_slot_roles(&r.db.conn, unwritable).expect("a migrated database needs no copy");
-}
-
 /// A database whose `contexts` and `characters` have no `context_type`
 /// opens: the migration drops the roles it can tell are not
 /// `model`, `distill` or `gate`, and records itself.

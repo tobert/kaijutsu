@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Result as SqliteResult, params};
 use tracing::{info, warn};
 
@@ -198,6 +199,11 @@ pub enum KernelDbError {
     /// inferred from message text. See `classify_document_insert_error`.
     #[error("document already exists: {0}")]
     DuplicateDocument(ContextId),
+
+    /// The file is from before the schema floor (`floor.rs`). Nothing was
+    /// written to it.
+    #[error("{0}")]
+    BelowFloor(String),
 }
 
 pub type KernelDbResult<T> = Result<T, KernelDbError>;
@@ -579,6 +585,12 @@ impl KernelDb {
         }
         let path = path.as_ref();
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Closing the last connection folds the write-ahead log into the
+        // file. A refused database keeps both as they are.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        Self::check_schema_floor(&conn)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         Self::init_connection(&conn)?;
         Self::back_up_before_character_slots(&conn, path)?;
         Self::back_up_before_context_fold(&conn, path)?;
@@ -631,30 +643,20 @@ impl KernelDb {
     }
 
     /// Every live character's `(name, rc_dir)` from the database at `path`,
-    /// read without migrating it. No `characters` table means no characters.
-    /// A `characters` table with no `rc_dir` column predates rc directories
-    /// and is an error: the next server start backfills them, so the answer
-    /// is not yet knowable. Waits up to five seconds on a writer.
+    /// read without writing it. An empty database has no characters; one
+    /// below the schema floor is refused. Waits up to five seconds on a
+    /// writer.
     pub fn character_rc_dirs<P: AsRef<Path>>(path: P) -> KernelDbResult<Vec<(String, Option<String>)>> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        if !Self::has_table(&conn, "characters")? {
+        if Self::check_schema_floor(&conn)? {
             return Ok(Vec::new());
         }
-        if !Self::has_column(&conn, "characters", "rc_dir")? {
-            return Err(KernelDbError::Corrupt(
-                "the database predates rc directories: start the server once so it migrates, then reseed".into(),
-            ));
-        }
-        let mut conditions = Vec::new();
-        if Self::has_column(&conn, "characters", "retired_at")? {
-            conditions.push("retired_at IS NULL");
-        }
-        if Self::has_table(&conn, "internal_actors")? {
-            conditions.push("principal_id NOT IN (SELECT principal_id FROM internal_actors)");
-        }
-        let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-        let mut stmt = conn.prepare(&format!("SELECT name, rc_dir FROM characters{filter} ORDER BY name"))?;
+        let mut stmt = conn.prepare(
+            "SELECT name, rc_dir FROM characters
+             WHERE retired_at IS NULL AND principal_id NOT IN (SELECT principal_id FROM internal_actors)
+             ORDER BY name",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
