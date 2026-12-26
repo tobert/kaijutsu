@@ -15,11 +15,6 @@ pub(crate) fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-/// Display column width of one character.
-pub(crate) fn char_width(ch: char) -> usize {
-    UnicodeWidthChar::width(ch).unwrap_or(0)
-}
-
 /// Clip a string to at most `max_cols` display columns, never splitting a
 /// 2-column glyph.
 pub(crate) fn clip_cols(s: &str, max_cols: usize) -> String {

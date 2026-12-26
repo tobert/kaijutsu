@@ -16,8 +16,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::present::Palette;
-use crate::width::{char_width, display_width, ellipsize};
+use crate::width::{display_width, ellipsize};
 
 /// Header hint listing the surface's keys.
 const HINT: &str = "[j/k scroll · g/G top/bottom · / filter · Esc close]";
@@ -43,6 +45,16 @@ struct LineAnchor {
     line: usize,
 }
 
+/// A navigation intent queued until the next draw has fresh extents and
+/// rendered lines to resolve it against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticNav {
+    Top,
+    Bottom,
+    Lines(isize),
+    Pages(isize),
+}
+
 /// Pure state for the full-screen Context Diagnostics aspect.
 #[derive(Debug, Default)]
 pub struct DiagnosticsModel {
@@ -50,7 +62,7 @@ pub struct DiagnosticsModel {
     pub filter: String,
     /// Whether `/` has the filter input open.
     pub filtering: bool,
-    /// Top visible log line (clamped against the last frame's extents).
+    /// Top visible log line resolved on the last draw.
     pub scroll: usize,
     /// Largest legal `scroll` for the last drawn body; updated while drawing.
     pub max_scroll: usize,
@@ -58,9 +70,9 @@ pub struct DiagnosticsModel {
     pub page: usize,
     /// Pinned to the bottom so newly appended diagnostics stay in view (`G`).
     pub follow_bottom: bool,
-    /// What `scroll` was at the last draw; distinguishes a user move from
-    /// content shifting underneath a held reading position.
-    last_scroll: usize,
+    /// Navigation keys pressed since the last draw; resolved against the
+    /// freshly rendered lines and extents before they take effect.
+    pending: Vec<DiagnosticNav>,
     /// The top visible log line at the last draw, so blocks inserted above it
     /// leave the reader on the same text.
     anchor: Option<LineAnchor>,
@@ -74,9 +86,9 @@ impl DiagnosticsModel {
     /// Reset the viewport to the top after a filter change.
     fn reset_view(&mut self) {
         self.scroll = 0;
-        self.last_scroll = 0;
         self.follow_bottom = false;
         self.anchor = None;
+        self.pending.clear();
     }
 
     /// Interpret one key event for the overlay. Keys with Ctrl/Alt are
@@ -102,32 +114,12 @@ impl DiagnosticsModel {
                 self.filtering = true;
                 self.reset_view();
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if !self.follow_bottom {
-                    self.scroll = (self.scroll + 1).min(self.max_scroll);
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.follow_bottom = false;
-                self.scroll = self.scroll.saturating_sub(1);
-            }
-            KeyCode::PageDown => {
-                if !self.follow_bottom {
-                    self.scroll = self.scroll.saturating_add(self.page.max(1)).min(self.max_scroll);
-                }
-            }
-            KeyCode::PageUp => {
-                self.follow_bottom = false;
-                self.scroll = self.scroll.saturating_sub(self.page.max(1));
-            }
-            KeyCode::Char('g') | KeyCode::Home => {
-                self.follow_bottom = false;
-                self.scroll = 0;
-            }
-            KeyCode::Char('G') | KeyCode::End => {
-                self.follow_bottom = true;
-                self.scroll = self.max_scroll;
-            }
+            KeyCode::Char('j') | KeyCode::Down => self.pending.push(DiagnosticNav::Lines(1)),
+            KeyCode::Char('k') | KeyCode::Up => self.pending.push(DiagnosticNav::Lines(-1)),
+            KeyCode::PageDown => self.pending.push(DiagnosticNav::Pages(1)),
+            KeyCode::PageUp => self.pending.push(DiagnosticNav::Pages(-1)),
+            KeyCode::Char('g') | KeyCode::Home => self.pending.push(DiagnosticNav::Top),
+            KeyCode::Char('G') | KeyCode::End => self.pending.push(DiagnosticNav::Bottom),
             _ => {}
         }
         DiagnosticsOutcome::None
@@ -326,49 +318,9 @@ fn health_lines(info: Option<&ContextInfo>, now_millis: u64) -> Vec<String> {
     vec![line1, line2, line3]
 }
 
-fn is_regional_indicator(ch: char) -> bool {
-    ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
-}
-
-/// Split a line into user-perceived grapheme clusters: combining marks,
-/// variation selectors, regional-indicator pairs and ZWJ-joined sequences
-/// stay attached to their base glyph so wrapping never splits a wide glyph or
-/// an emoji across rows.
-fn grapheme_clusters(line: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut first = true;
-    let mut prev_zwj = false;
-    let mut single_regional = false;
-    for (i, ch) in line.char_indices() {
-        let regional = is_regional_indicator(ch);
-        let zwj = ch == '\u{200D}';
-        if first {
-            first = false;
-            single_regional = regional;
-            prev_zwj = zwj;
-            continue;
-        }
-        // Zero-width marks, the char after a ZWJ, and the second half of a
-        // flag pair all attach to the cluster already open.
-        let attach = prev_zwj || char_width(ch) == 0 || (regional && single_regional);
-        if !attach {
-            out.push(&line[start..i]);
-            start = i;
-            single_regional = regional;
-        } else if regional && single_regional {
-            single_regional = false;
-        }
-        prev_zwj = zwj;
-    }
-    if start < line.len() {
-        out.push(&line[start..]);
-    }
-    out
-}
-
-/// Hard-wrap one line at `width` display columns, keeping grapheme clusters
-/// whole and never splitting a wide glyph across the edge.
+/// Hard-wrap one line at `width` display columns, keeping Unicode grapheme
+/// clusters whole so combining marks, skin-tone modifiers, flags and ZWJ
+/// emoji never split across rows.
 fn hard_wrap(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if line.is_empty() {
@@ -380,7 +332,7 @@ fn hard_wrap(line: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut columns = 0usize;
-    for cluster in grapheme_clusters(line) {
+    for cluster in UnicodeSegmentation::graphemes(line, true) {
         let w = display_width(cluster);
         if columns + w > width && !current.is_empty() {
             out.push(std::mem::take(&mut current));
@@ -609,21 +561,45 @@ fn render_scroll_body(
     let max_scroll = lines.len().saturating_sub(view_h);
     model.page = view_h.max(1);
     model.max_scroll = max_scroll;
-    let user_moved = model.scroll != model.last_scroll;
-    let next = if model.follow_bottom {
+
+    // Resolve the held reading position against this frame's lines first:
+    // an anchor that still exists keeps the reader on its text (clamped to
+    // the new extents), then any queued navigation applies in order.
+    let mut next = if model.follow_bottom {
         max_scroll
-    } else if user_moved {
-        model.scroll.min(max_scroll)
     } else if let Some(anchor) = model.anchor {
         anchors
             .iter()
             .position(|candidate| *candidate == Some(anchor))
+            .map(|at| at.min(max_scroll))
             .unwrap_or_else(|| model.scroll.min(max_scroll))
     } else {
         model.scroll.min(max_scroll)
     };
+    let pending = std::mem::take(&mut model.pending);
+    for nav in pending {
+        match nav {
+            DiagnosticNav::Top => {
+                next = 0;
+                model.follow_bottom = false;
+            }
+            DiagnosticNav::Bottom => {
+                next = max_scroll;
+                model.follow_bottom = true;
+            }
+            DiagnosticNav::Lines(delta) => {
+                next = (next as isize + delta).clamp(0, max_scroll as isize) as usize;
+                model.follow_bottom = false;
+            }
+            DiagnosticNav::Pages(delta) => {
+                let step = view_h.max(1) as isize;
+                next = (next as isize + delta * step).clamp(0, max_scroll as isize) as usize;
+                model.follow_bottom = false;
+            }
+        }
+    }
+    next = next.min(max_scroll);
     model.scroll = next;
-    model.last_scroll = next;
     model.anchor = anchors.get(next).copied().flatten();
     let visible: Vec<Line<'static>> = lines.into_iter().skip(next).take(view_h).collect();
     frame.render_widget(Paragraph::new(visible), area);
@@ -669,14 +645,13 @@ pub fn draw_fullscreen(
         .into_iter()
         .flat_map(|line| hard_wrap(&line, width))
         .collect();
-    let has_entries = diagnostic_blocks(blocks).next().is_some();
     let log = log_lines(blocks, &model.filter, width, now_millis, palette);
 
     // When the full health summary cannot fit the fixed band (narrow or tiny
     // terminals), fold the summary and the log into one scrollable body so no
     // field is permanently clipped.
     let band_capacity = height.saturating_sub(header_h + footer_h + 3);
-    let unified = has_entries && (height < 8 || wrapped_health.len() > band_capacity);
+    let unified = height < 8 || wrapped_health.len() > band_capacity;
 
     if unified {
         let body_h = height.saturating_sub(header_h + footer_h);
@@ -761,7 +736,6 @@ pub fn draw_fullscreen(
             model.page = view_h.max(1);
             model.max_scroll = 0;
             model.scroll = 0;
-            model.last_scroll = 0;
             model.anchor = None;
             let mut rows = vec![Line::default(); view_h];
             rows[view_h / 2] = empty_note_line(blocks, width, palette);
@@ -897,6 +871,33 @@ mod tests {
         screen.iter().any(|row| row.contains(needle))
     }
 
+    /// Render the view from the top, paging down until the bottom, and return
+    /// every row that was ever visible.
+    fn collect_scroll(
+        model: &mut DiagnosticsModel,
+        info: Option<&ContextInfo>,
+        current: Option<ContextId>,
+        blocks: &[BlockSnapshot],
+        width: u16,
+        height: u16,
+    ) -> String {
+        model.handle_key(press(crossterm::event::KeyCode::Char('g')));
+        let mut seen = String::new();
+        let mut last = usize::MAX;
+        loop {
+            let screen = render(model, info, current, blocks, 1_000_000, width, height);
+            assert_eq!(screen.len(), usize::from(height));
+            seen.push_str(&screen.join("\n"));
+            seen.push('\n');
+            if model.scroll == last {
+                break;
+            }
+            last = model.scroll;
+            model.handle_key(press(crossterm::event::KeyCode::PageDown));
+        }
+        seen
+    }
+
     #[test]
     fn renders_header_health_and_unfolded_traces_and_errors() {
         let id = ContextId::new();
@@ -966,7 +967,8 @@ mod tests {
         let screen = render(&mut model, Some(&info), Some(id), &[], 1_000_000, 40, 10);
         assert_eq!(screen.len(), 10);
         assert!(screen[0].contains("DIAGNOSTICS"), "{screen:?}");
-        assert!(screen_has(&screen, "No rc traces"), "{screen:?}");
+        let empty_seen = collect_scroll(&mut model, Some(&info), Some(id), &[], 40, 10);
+        assert!(empty_seen.contains("No rc traces"), "{empty_seen}");
 
         // No info and no blocks (an unattached / empty context).
         let empty = render(&mut model, None, None, &[], 1_000_000, 40, 10);
@@ -983,19 +985,7 @@ mod tests {
             "👨‍👩‍👧‍👦".repeat(2),
         );
         let rich = block(id, 1, BlockKind::Trace, 0, &body);
-        model.handle_key(press(crossterm::event::KeyCode::Char('g')));
-        let mut seen = String::new();
-        loop {
-            let tiny = render(&mut model, Some(&info), Some(id), &[rich.clone()], 1_000_000, 20, 6);
-            assert_eq!(tiny.len(), 6);
-            seen.push_str(&tiny.join("\n"));
-            seen.push('\n');
-            let before = model.scroll;
-            model.handle_key(press(crossterm::event::KeyCode::PageDown));
-            if model.scroll == before {
-                break;
-            }
-        }
+        let seen = collect_scroll(&mut model, Some(&info), Some(id), &[rich.clone()], 20, 6);
         assert!(seen.contains("performer:"), "health summary is scrollable, not clipped: {seen}");
         assert!(seen.contains("model:"), "health summary is scrollable, not clipped: {seen}");
         assert!(seen.contains("guardian:"), "health summary is scrollable, not clipped: {seen}");
@@ -1010,6 +1000,19 @@ mod tests {
         assert_eq!(tiny4.len(), 4);
         let short = render(&mut model, None, Some(id), &[], 1_000_000, 8, 2);
         assert_eq!(short.len(), 2);
+    }
+
+    #[test]
+    fn empty_tiny_viewports_scroll_health_and_the_empty_note() {
+        let id = ContextId::new();
+        let info = info(id);
+        let mut model = DiagnosticsModel::new();
+        for (width, height) in [(20, 6), (20, 4)] {
+            let seen = collect_scroll(&mut model, Some(&info), Some(id), &[], width, height);
+            assert!(seen.contains("performer:"), "{width}x{height}: {seen}");
+            assert!(seen.contains("guardian:"), "{width}x{height}: {seen}");
+            assert!(seen.contains("No rc traces"), "{width}x{height}: {seen}");
+        }
     }
 
     #[test]
@@ -1044,10 +1047,24 @@ mod tests {
             );
         }
 
+        // A Fitzpatrick skin-tone modifier is part of the same cluster.
+        let toned = "xx👍🏽x";
+        let pieces = hard_wrap(toned, 4);
+        assert!(pieces.iter().any(|piece| piece.contains("👍🏽")), "{pieces:?}");
+        assert_eq!(pieces.join(""), toned);
+        for piece in &pieces {
+            assert_eq!(
+                piece.matches('👍').count(),
+                piece.matches('🏽').count(),
+                "skin-tone modifier detached from its base: {piece:?}"
+            );
+        }
+
+        let regional = |ch: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch);
         let flags = "🇯🇵🇺🇸";
         for piece in hard_wrap(flags, 2) {
-            let regional = piece.chars().filter(|ch| is_regional_indicator(*ch)).count();
-            assert_eq!(regional % 2, 0, "a flag pair must stay together: {piece:?}");
+            let count = piece.chars().filter(|ch| regional(*ch)).count();
+            assert_eq!(count % 2, 0, "a flag pair must stay together: {piece:?}");
         }
     }
 
@@ -1184,6 +1201,94 @@ mod tests {
             .position(|row| row.contains("line-02"))
             .unwrap_or_else(|| panic!("line-02 is still visible: {after:?}"));
         assert_eq!(after_row, before_row, "the reader stayed on the same text: {after:?}");
+    }
+
+    #[test]
+    fn queued_navigation_resolves_after_anchor_on_insertion_above() {
+        let id = ContextId::new();
+        let lines = (0..20).map(|i| format!("line-{i:02}")).collect::<Vec<_>>().join("\n");
+        let base = vec![block(id, 1, BlockKind::Trace, 0, &lines)];
+        let mut model = DiagnosticsModel::new();
+        render(&mut model, None, Some(id), &base, 10_000, 80, 14);
+        model.handle_key(press(crossterm::event::KeyCode::Char('g')));
+        render(&mut model, None, Some(id), &base, 10_000, 80, 14);
+        model.handle_key(press(crossterm::event::KeyCode::Char('j')));
+        model.handle_key(press(crossterm::event::KeyCode::Char('j')));
+        let held = render(&mut model, None, Some(id), &base, 10_000, 80, 14);
+        assert_eq!(model.scroll, 2);
+        let before_row = held
+            .iter()
+            .position(|row| row.contains("line-02"))
+            .unwrap_or_else(|| panic!("line-02 visible before insertion: {held:?}"));
+
+        let mut inserted = vec![block(id, 9, BlockKind::Trace, 0, "inserted-a\ninserted-b")];
+        inserted.extend(base.clone());
+
+        // Insert above and press j before the next repaint: the anchor resolves
+        // first, then the queued line step applies.
+        model.handle_key(press(crossterm::event::KeyCode::Char('j')));
+        let after_j = render(&mut model, None, Some(id), &inserted, 10_000, 80, 14);
+        assert_eq!(model.scroll, 2 + 3 + 1);
+        let row_j = after_j
+            .iter()
+            .position(|row| row.contains("line-02"))
+            .unwrap_or_else(|| panic!("line-02 visible after queued j: {after_j:?}"));
+        assert_eq!(row_j + 1, before_row, "queued j moved one row from the anchor: {after_j:?}");
+
+        // Insert another trace above and press g before repaint: top wins,
+        // clearing the old anchor.
+        let mut inserted2 = vec![block(id, 8, BlockKind::Trace, 0, "inserted-c")];
+        inserted2.extend(inserted);
+        model.handle_key(press(crossterm::event::KeyCode::Char('g')));
+        let after_g = render(&mut model, None, Some(id), &inserted2, 10_000, 80, 14);
+        assert_eq!(model.scroll, 0);
+        assert!(!model.follow_bottom);
+        assert!(screen_has(&after_g, "inserted-c"), "{after_g:?}");
+    }
+
+    #[test]
+    fn surviving_anchor_clamps_when_viewport_grows_or_tail_shrinks() {
+        let id = ContextId::new();
+        let lines = |prefix: &str, n: usize| {
+            (0..n).map(|i| format!("{prefix}-{i:02}")).collect::<Vec<_>>().join("\n")
+        };
+        let a = block(id, 1, BlockKind::Trace, 0, &lines("a", 10));
+        let b = block(id, 2, BlockKind::Trace, 0, &lines("b", 10));
+        let two = vec![a.clone(), b.clone()];
+        let mut model = DiagnosticsModel::new();
+        render(&mut model, None, Some(id), &two, 10_000, 80, 14);
+        model.handle_key(press(crossterm::event::KeyCode::Char('G')));
+        render(&mut model, None, Some(id), &two, 10_000, 80, 14);
+        let bottom_scroll = model.scroll;
+        assert!(bottom_scroll > 1);
+        // Step off the pin so the next frame resolves through the held anchor.
+        model.handle_key(press(crossterm::event::KeyCode::Char('k')));
+        render(&mut model, None, Some(id), &two, 10_000, 80, 14);
+        assert!(!model.follow_bottom);
+        let held_scroll = model.scroll;
+        assert!(held_scroll > 0);
+
+        // Grow the viewport: the anchor survives at its old index but the new
+        // max_scroll is smaller, so scroll clamps into range.
+        let grown = render(&mut model, None, Some(id), &two, 10_000, 80, 30);
+        assert!(model.max_scroll < held_scroll);
+        assert_eq!(model.scroll, model.max_scroll, "clamped to the new max_scroll: {grown:?}");
+        assert!(model.scroll <= model.max_scroll);
+
+        // Back to the short viewport, scroll to the bottom, step off the pin
+        // again, then shrink the tail while the anchor line still exists.
+        render(&mut model, None, Some(id), &two, 10_000, 80, 14);
+        model.handle_key(press(crossterm::event::KeyCode::Char('G')));
+        render(&mut model, None, Some(id), &two, 10_000, 80, 14);
+        model.handle_key(press(crossterm::event::KeyCode::Char('k')));
+        render(&mut model, None, Some(id), &two, 10_000, 80, 14);
+        assert!(!model.follow_bottom);
+        let before = model.scroll;
+        let shortened = vec![a, block(id, 2, BlockKind::Trace, 0, &lines("b", 7))];
+        let clamped = render(&mut model, None, Some(id), &shortened, 10_000, 80, 14);
+        assert!(model.max_scroll < before);
+        assert_eq!(model.scroll, model.max_scroll, "clamped to the shrunken tail: {clamped:?}");
+        assert!(model.scroll <= model.max_scroll);
     }
 
     #[test]

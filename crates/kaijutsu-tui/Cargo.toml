@@ -40,6 +40,7 @@ ratatui = { workspace = true }
 crossterm = { workspace = true }
 parking_lot = { workspace = true }
 unicode-width = { workspace = true }
+unicode-segmentation = { workspace = true }
 
 # `time` and `signal` on top of the workspace set: the connect wait is
 # bounded by a timeout, the redraw tick is a timer, and `SIGTERM`/`SIGHUP`

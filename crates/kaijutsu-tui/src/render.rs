@@ -2481,7 +2481,7 @@ mod tests {
         draw_diagnostics(&mut small, &mut app, false).expect("draw narrow diagnostics");
         assert_eq!(rows(&small).len(), 10);
         snapshot(&mut app, id, Vec::new());
-        let mut empty = Terminal::new(TestBackend::new(40, 10)).expect("empty test backend");
+        let mut empty = Terminal::new(TestBackend::new(80, 24)).expect("empty test backend");
         draw_diagnostics(&mut empty, &mut app, false).expect("draw empty diagnostics");
         let text = rows(&empty);
         assert!(text[0].contains("DIAGNOSTICS"), "{text:?}");
