@@ -508,10 +508,15 @@ impl KjDispatcher {
                     let name = gated.value("name").unwrap_or_default();
                     let sheet = self.kernel_db().lock().get_character_by_name(name)
                         .map_err(|e| KjResult::Err(format!("kj character set: {e}")))?;
-                    if gated.given("no_root") && sheet.is_some_and(|sheet| sheet.root) {
-                        return Err(KjResult::Err(format!(
-                            "kj character set: only a person takes the root flag from {name}; nothing changed"
-                        )));
+                    if gated.given("no_root")
+                        && let Some(sheet) = sheet.filter(|sheet| sheet.root)
+                    {
+                        let why = self.kernel_db().lock().demote_refusal(&sheet, caller.inv.actor_id)
+                            .map_err(|e| KjResult::Err(format!("kj character set: {e}")))?;
+                        return Err(KjResult::Err(match why {
+                            Some(why) => format!("kj character set: refused — {why}"),
+                            None => format!("kj character set: only a person takes the root flag from {name}; nothing changed"),
+                        }));
                     }
                 }
             }
