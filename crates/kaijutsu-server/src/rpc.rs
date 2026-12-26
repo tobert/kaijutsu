@@ -2027,10 +2027,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "subscribe_context").entered();
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let observer = pry!(p.get_observer());
 
         let block_flows = self.kernel.kernel.block_flows().clone();
@@ -2574,11 +2571,7 @@ impl kernel::Server for KernelImpl {
             None
         }
         .filter(|s: &String| !s.is_empty());
-        let context_id_bytes = pry!(request.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(request.get_context_id())));
         log::info!(
             "Received prompt request: context_id={}, content_len={}",
             context_id,
@@ -2931,12 +2924,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let params = pry!(params.get());
         // Schema: joinContext(contextId :Data, instance :Text) -> (contextId :Data)
-        let context_id_bytes = pry!(params.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes).ok_or_else(|| capnp::Error::failed(
-                "invalid context ID (expected 16 bytes)".into()
-            ))
-        );
+        let context_id = pry!(context_id_param(pry!(params.get_context_id())));
         let instance = pry!(pry!(params.get_instance()).to_str()).to_owned();
 
         let kernel = self.kernel.clone();
@@ -2982,11 +2970,7 @@ impl kernel::Server for KernelImpl {
         let params = pry!(params.get());
         let trace_span = extract_rpc_trace(params.get_trace(), "shell_execute");
         let code = pry!(pry!(params.get_code()).to_str()).to_owned();
-        let context_id_bytes = pry!(params.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(params.get_context_id())));
         let user_initiated = params.get_user_initiated();
         log::debug!(
             "Shell execute: context_id={}, code={}, user_initiated={}",
@@ -3061,10 +3045,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "get_context_cwd").entered();
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         pry!(require_context_exists(&self.kernel, context_id));
         if let Some(cwd) = pry!(context_cwd(&self.kernel.kernel, context_id).map_err(capnp::Error::failed)) {
             results.get().set_path(cwd.to_string_lossy());
@@ -3083,10 +3064,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "set_context_cwd");
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let path = pry!(pry!(p.get_path()).to_str()).to_owned();
         let kernel = self.kernel.clone();
         let connection = self.connection.clone();
@@ -3206,10 +3184,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "repl_attach");
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         pry!(require_context_exists(&self.kernel, context_id));
         // The REPL is a person's terminal, and its snapshot carries the
         // person's scrollback and history: attaching takes what running does.
@@ -3366,10 +3341,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "declare_context_mcp_servers");
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         pry!(require_context_exists(&self.kernel, context_id));
         let mut specs = Vec::new();
         for server in pry!(p.get_servers()).iter() {
@@ -3428,10 +3400,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "execute_kj");
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let argv_reader = pry!(p.get_argv());
         let mut argv = Vec::with_capacity(argv_reader.len() as usize);
         for item in argv_reader.iter() {
@@ -3491,10 +3460,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "get_kj_command_catalog");
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let kernel = self.kernel.clone();
         Promise::from_future(async move {
             require_context_exists(&kernel, context_id)?;
@@ -3843,8 +3809,7 @@ impl kernel::Server for KernelImpl {
         use crate::console_assist_wire as wire;
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "console_assist_status").entered();
-        let console = pry!(ContextId::try_from_slice(pry!(p.get_console_ctx()))
-            .ok_or_else(|| capnp::Error::failed("invalid console context ID".into())));
+        let console = pry!(context_id_param(pry!(p.get_console_ctx())));
         let kernel = &self.kernel.kernel;
         let gated = wire::gate_console(&self.connection.borrow(), kernel, console);
         let out = results.get().init_state();
@@ -3868,8 +3833,7 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let span = extract_rpc_trace(p.get_trace(), "console_assist_submit");
         let _entered = span.clone().entered();
-        let console = pry!(ContextId::try_from_slice(pry!(p.get_console_ctx()))
-            .ok_or_else(|| capnp::Error::failed("invalid console context ID".into())));
+        let console = pry!(context_id_param(pry!(p.get_console_ctx())));
         let text = pry!(pry!(p.get_text()).to_str()).to_owned();
         let kernel = self.kernel.kernel.clone();
         let (owner, origin) = match wire::gate_console(&self.connection.borrow(), &kernel, console) {
@@ -3963,8 +3927,7 @@ impl kernel::Server for KernelImpl {
         use kaijutsu_kernel::runtime::console_assist::{self as assist, AssistState};
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "console_assist_stop").entered();
-        let console = pry!(ContextId::try_from_slice(pry!(p.get_console_ctx()))
-            .ok_or_else(|| capnp::Error::failed("invalid console context ID".into())));
+        let console = pry!(context_id_param(pry!(p.get_console_ctx())));
         let kernel = &self.kernel.kernel;
         let (owner, origin) = match wire::gate_console(&self.connection.borrow(), kernel, console) {
             Ok(gated) => gated,
@@ -4299,11 +4262,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let span = extract_rpc_trace(p.get_trace(), "edit_input");
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let pos = p.get_pos() as usize;
         let insert = pry!(pry!(p.get_insert()).to_str()).to_owned();
         let delete = p.get_delete() as usize;
@@ -4372,11 +4331,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "get_input_state").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
 
         log::debug!("get_input_state: context={}", context_id);
 
@@ -4404,11 +4359,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "submit_input");
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let is_shell = pry!(p.get_mode()) == InputMode::Shell;
 
         let edge = if p.has_edge() {
@@ -4536,11 +4487,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "get_blocks").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
 
         pry!(refuse_private_read(&self.connection, &self.kernel.kernel, context_id));
 
@@ -4599,11 +4546,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "get_context_version").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
 
         pry!(refuse_private_read(&self.connection, &self.kernel.kernel, context_id));
         let documents = &self.kernel.documents;
@@ -4630,11 +4573,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "turn_in_flight").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
 
         results
             .get()
@@ -4772,11 +4711,7 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::InterruptContextResults,
     ) -> Promise<(), capnp::Error> {
         let params_reader = pry!(params.get());
-        let context_id_bytes = pry!(params_reader.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(params_reader.get_context_id())));
         let immediate = params_reader.get_immediate();
         let principal = self.connection.borrow().principal;
         let span = extract_rpc_trace(params_reader.get_trace(), "interrupt_context");
@@ -4820,10 +4755,7 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "author_block").entered();
 
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let principal_id = pry!(
             PrincipalId::try_from_slice(pry!(p.get_principal_id()))
                 .ok_or_else(|| capnp::Error::failed("invalid principal ID".into()))
@@ -4976,10 +4908,7 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "complete_block").entered();
 
-        let context_id = pry!(
-            ContextId::try_from_slice(pry!(p.get_context_id()))
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let block_id = pry!(parse_block_id(&pry!(p.get_block_id())));
         let status = Status::from(pry!(p.get_status()));
 
@@ -5023,11 +4952,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let span = extract_rpc_trace(p.get_trace(), "commit_capture");
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let mime = pry!(pry!(p.get_mime()).to_str()).to_string();
         let cas_hash = pry!(pry!(p.get_cas_hash()).to_str()).to_string();
         let payload = pry!(p.get_payload()).to_vec();
@@ -5091,11 +5016,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "report_clock_estimate").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let beat = p.get_beat();
         let tempo_bps = p.get_tempo_bps();
         let epoch_ns = p.get_epoch_ns();
@@ -5239,11 +5160,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "set_block_excluded").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let block_id_reader = pry!(p.get_block_id());
         let block_id = pry!(parse_block_id(&block_id_reader));
         let excluded = p.get_excluded();
@@ -5276,11 +5193,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "move_block").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let block_id_reader = pry!(p.get_block_id());
         let block_id = pry!(parse_block_id(&block_id_reader));
         let after_id = if p.get_has_after() {
@@ -5840,6 +5753,13 @@ fn origin_ctx_bytes(origin: &kaijutsu_kernel::drift::DriftOrigin) -> Vec<u8> {
             Vec::new()
         }
     }
+}
+
+/// Read a context id parameter.
+fn context_id_param(bytes: &[u8]) -> Result<ContextId, capnp::Error> {
+    ContextId::try_from_slice(bytes).ok_or_else(|| {
+        capnp::Error::failed(format!("invalid context ID: expected 16 bytes, got {}", bytes.len()))
+    })
 }
 
 /// Parse a Cap'n Proto BlockQuery union into a Rust BlockQuery.
@@ -8482,7 +8402,7 @@ mod block_event_filter_tests {
 }
 
 #[cfg(test)]
-mod rpc_trace_tests {
+mod handler_shape_tests {
     use super::*;
     use tracing_subscriber::layer::{Context, SubscriberExt};
 
@@ -8532,54 +8452,90 @@ mod rpc_trace_tests {
         }
     }
 
+    /// An in-process kernel capability over a fresh kernel in `dir`.
+    async fn test_client(dir: &Path) -> kernel::Client {
+        let db = KernelDb::open(dir.join("kernel.db")).unwrap();
+        db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            console_ctx: None,
+            mcp_hub_ctx: None,
+            principal_id: PrincipalId::new(),
+            name: "tester".to_string(),
+            created_at: kaijutsu_types::now_millis() as i64,
+            retired_at: None,
+            handoff_ctx: None,
+            root_ctx: None,
+            root: true,
+        })
+        .unwrap();
+        drop(db);
+        let shared = create_shared_kernel(
+            None,
+            &crate::config_mounts::ConfigMounts::new(dir.join("config")),
+            Some(dir),
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        let connection = Rc::new(RefCell::new(ConnectionState::new(
+            PrincipalId::system(),
+            None,
+            shared.session_contexts.clone(),
+        )));
+        capnp_rpc::new_client(KernelImpl::new(shared, connection))
+    }
+
+    /// Every context id parameter is refused the same way, with the length.
+    #[tokio::test]
+    async fn a_short_context_id_is_refused_with_its_length() {
+        tokio::task::LocalSet::new().run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let client = test_client(dir.path()).await;
+            let expected = "invalid context ID: expected 16 bytes, got 3";
+
+            let mut cwd = client.get_context_cwd_request();
+            cwd.get().set_context_id(&[1, 2, 3]);
+            let error = cwd.send().promise.await.err().expect("refused").to_string();
+            assert!(error.contains(expected), "{error}");
+
+            let mut join = client.join_context_request();
+            join.get().set_context_id(&[1, 2, 3]);
+            let error = join.send().promise.await.err().expect("refused").to_string();
+            assert!(error.contains(expected), "{error}");
+
+            let mut stop = client.console_assist_stop_request();
+            stop.get().set_console_ctx(&[1, 2, 3]);
+            let error = stop.send().promise.await.err().expect("refused").to_string();
+            assert!(error.contains(expected), "{error}");
+        })
+        .await;
+    }
+
     /// These handlers finish their work in a future, which must run inside the
     /// span linked to the caller's trace.
     #[tokio::test]
     async fn a_handlers_future_runs_inside_the_callers_trace() {
-        let spans = RpcSpans::default();
-        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(spans.clone()));
-        tokio::task::LocalSet::new().run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let db = KernelDb::open(dir.path().join("kernel.db")).unwrap();
-            db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
-                rc_dir: Some("person".into()),
-                console_ctx: None,
-                mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(),
-                name: "tester".to_string(),
-                created_at: kaijutsu_types::now_millis() as i64,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                root: true,
-            })
-            .unwrap();
-            drop(db);
-            let shared = create_shared_kernel(
-                None,
-                &crate::config_mounts::ConfigMounts::new(dir.path().join("config")),
-                Some(dir.path()),
-                &[],
-                &[],
-            )
-            .await
-            .unwrap();
-            let connection = Rc::new(RefCell::new(ConnectionState::new(
-                PrincipalId::system(),
-                None,
-                shared.session_contexts.clone(),
-            )));
-            let client: kernel::Client = capnp_rpc::new_client(KernelImpl::new(shared, connection));
+        /// Neither call needs to succeed: the work is in the future either way.
+        async fn both(client: &kernel::Client) {
             let context = ContextId::new();
-
-            // Neither call needs to succeed: the work is in the future either way.
             let mut interrupt = client.interrupt_context_request();
             interrupt.get().set_context_id(context.as_bytes());
             let _ = interrupt.send().promise.await;
-
             let mut capture = client.commit_capture_request();
             capture.get().set_context_id(context.as_bytes());
             let _ = capture.send().promise.await;
+        }
+
+        let spans = RpcSpans::default();
+        tokio::task::LocalSet::new().run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let client = test_client(dir.path()).await;
+            // Other tests share these callsites with no subscriber. Register
+            // them first, so installing one below re-evaluates them all.
+            both(&client).await;
+            let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(spans.clone()));
+            both(&client).await;
         })
         .await;
 
