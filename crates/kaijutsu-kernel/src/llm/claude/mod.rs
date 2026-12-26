@@ -7,6 +7,7 @@ pub mod sse;
 pub mod stream;
 pub mod types;
 
+use crate::llm::http::Secret;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -75,6 +76,8 @@ pub struct Client {
     /// `Provider::from_backend`.
     endpoint: Option<Arc<Endpoint>>,
     dialect: Dialect,
+    /// Removed from every error text.
+    key: Secret,
 }
 
 impl Client {
@@ -113,6 +116,7 @@ impl Client {
             request_timeout: None,
             endpoint: None,
             dialect: Dialect::Anthropic,
+            key: Secret::new(&api_key),
         })
     }
 
@@ -224,12 +228,12 @@ impl Client {
             opts.trace.as_deref(), self.dialect.provider_label(), &opts.model, &self.base_url,
             opts.system.as_deref(), &messages, &opts.tools, &body,
         );
-        let response = request.send().await.map_err(http_error)?;
+        let response = request.send().await.map_err(|e| http_error(e, &self.key))?;
         observe(slot.as_ref(), &response, true);
 
-        let response = error_for_status(response).await?;
+        let response = error_for_status(response, &self.key).await?;
 
-        Ok(Stream::from_response(response, slot))
+        Ok(Stream::from_response(response, slot, self.key.clone()))
     }
 }
 
@@ -250,7 +254,7 @@ fn with_betas(request: reqwest::RequestBuilder, body: &types::MessagesRequest) -
     }
 }
 
-pub(crate) async fn error_for_status(response: reqwest::Response) -> LlmResult<reqwest::Response> {
+pub(crate) async fn error_for_status(response: reqwest::Response, key: &Secret) -> LlmResult<reqwest::Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -266,7 +270,7 @@ pub(crate) async fn error_for_status(response: reqwest::Response) -> LlmResult<r
             None => format!("{}: {}", e.error.kind, e.error.message),
         })
         .unwrap_or(body);
-    Err(map_status(status.as_u16(), detail))
+    Err(map_status(status.as_u16(), key.redact(detail)))
 }
 
 /// Map a failing HTTP status onto [`LlmError`]. 529 is Anthropic's
@@ -296,14 +300,15 @@ fn observe(slot: Option<&Slot>, response: &reqwest::Response, opening: bool) {
     }
 }
 
-pub(crate) fn http_error(e: reqwest::Error) -> LlmError {
-    if e.is_timeout() {
-        LlmError::NetworkError(format!("timeout: {e}"))
+pub(crate) fn http_error(e: reqwest::Error, key: &Secret) -> LlmError {
+    let text = if e.is_timeout() {
+        format!("timeout: {e}")
     } else if e.is_connect() {
-        LlmError::NetworkError(format!("connect: {e}"))
+        format!("connect: {e}")
     } else {
-        LlmError::NetworkError(format!("{e}"))
-    }
+        format!("{e}")
+    };
+    LlmError::NetworkError(key.redact(text))
 }
 
 /// Streaming response from Claude.
@@ -327,10 +332,12 @@ pub struct Stream {
     /// Released once the stream finishes. `message_stop` tells it the reply
     /// completed.
     slot: Option<Slot>,
+    /// Removed from every error this stream emits.
+    key: Secret,
 }
 
 impl Stream {
-    fn from_response(response: reqwest::Response, slot: Option<Slot>) -> Self {
+    fn from_response(response: reqwest::Response, slot: Option<Slot>, key: Secret) -> Self {
         use eventsource_stream::Eventsource;
         let bytes: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>> =
             response.bytes_stream().boxed();
@@ -341,6 +348,7 @@ impl Stream {
             cancel: CancellationToken::new(),
             finished: false,
             slot,
+            key,
         }
     }
 
@@ -364,6 +372,7 @@ impl Stream {
             cancel: CancellationToken::new(),
             finished: false,
             slot: None,
+            key: Secret::default(),
         }
     }
 
@@ -371,6 +380,14 @@ impl Stream {
     /// exhausted (after a `Done` or `Error` event, or a clean close
     /// with no `message_stop`).
     pub async fn next_event(&mut self) -> Option<StreamEvent> {
+        let mut event = self.next_decoded().await?;
+        if let StreamEvent::Error(error) = &mut event {
+            self.key.redact_error(error);
+        }
+        Some(event)
+    }
+
+    async fn next_decoded(&mut self) -> Option<StreamEvent> {
         loop {
             if self.finished {
                 self.slot = None;
@@ -821,4 +838,33 @@ data: {\"type\":\"message_stop\"}
         assert_eq!(client.available_models(), vec!["deepseek-flash", "deepseek-v4-pro"]);
         assert_eq!(Client::new("k").unwrap().dialect(), Dialect::Anthropic);
     }
+
+    /// An API key that a server echoes back stays out of every error: a
+    /// refused request, an error event in the stream, and an event that does
+    /// not decode.
+    ///
+    /// Falsified by the key appearing in any of the three error texts.
+    #[tokio::test]
+    async fn an_echoed_api_key_is_redacted() {
+        use kaijutsu_council::test_server::{reply, serve, sse};
+        const KEY: &str = "sk-ant-echoed-4411";
+        let refused = reply(401, format!(r#"{{"type": "error", "error": {{"type": "authentication_error", "message": "bad key {KEY}"}}}}"#));
+        let plain = reply(403, format!("proxy refused {KEY}"));
+        let event = sse(format!("event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"echo {KEY}\"}}}}\n\n"));
+        let undecodable = sse(format!("event: message_start\ndata: {{\"type\":\"message_start\",\"message\":\"{KEY}\"}}\n\n"));
+        let (base, _) = serve(vec![refused, plain, event, undecodable]).await;
+        let client = Client::new(KEY).unwrap().with_base_url(&base);
+        assert!(!format!("{client:?}").contains(KEY), "Debug shows the key");
+        let open = || client.stream(BuildOpts::new("claude-sonnet-4-6", 1024), vec![Message::user("hi")]);
+        for _ in 0..2 {
+            let text = open().await.err().expect("refused").to_string();
+            assert!(!text.contains(KEY) && text.contains("[redacted]"), "{text}");
+        }
+        for what in ["error event", "decode error"] {
+            let mut stream = open().await.unwrap();
+            let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("{what}") };
+            assert!(!error.to_string().contains(KEY) && error.message.contains("[redacted]"), "{what}: {error}");
+        }
+    }
+
 }

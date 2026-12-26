@@ -15,6 +15,7 @@ pub mod gemini;
 pub mod hosted;
 #[cfg(test)]
 pub(crate) mod live_support;
+pub(crate) mod http;
 pub(crate) mod hydrate;
 pub mod prefix;
 pub(crate) mod media_fit;
