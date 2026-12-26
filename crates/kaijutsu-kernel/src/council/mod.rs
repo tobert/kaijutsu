@@ -27,8 +27,11 @@ pub(crate) mod reviewer_contexts;
 mod seat;
 pub(crate) mod shadow;
 pub(crate) mod evidence;
+mod quote;
 pub(crate) mod secrets;
 mod shell_case;
+mod checkout;
+mod unseen;
 pub(crate) mod sync;
 
 /// The rules the kernel checks a spec against when it reads one: nagaya's

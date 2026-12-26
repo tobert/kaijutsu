@@ -2382,7 +2382,7 @@ async fn consult_model_judge(
     let held = super::programs::RunCheck {
         files: gathered.files,
         scripts: Some(gathered.scripts),
-        values: super::evidence::judged_values(planned, &facts),
+        values: super::evidence::judged_values(planned, &facts, &gathered.variables),
         cwd: Some(facts.cwd.clone()),
         approved: false,
     };
@@ -2618,7 +2618,7 @@ pub(crate) async fn consult(
     verdict.programs = programs;
     verdict.held = super::programs::RunCheck {
         scripts: Some(Vec::new()),
-        values: super::evidence::judged_values(&spec.planned, &facts),
+        values: super::evidence::judged_values(&spec.planned, &facts, &[]),
         cwd: Some(facts.cwd.clone()),
         ..Default::default()
     };

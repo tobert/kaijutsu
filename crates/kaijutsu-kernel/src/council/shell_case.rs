@@ -22,6 +22,7 @@ use kaish_types::plan::{PlannedCommand, PlannedValue};
 use serde::Serialize;
 
 use super::gate::elide;
+use super::quote::{one_line, quoted, word};
 use super::programs::{MOVERS, resolve, unwrap_command};
 
 /// Statement bytes shown in full before later statements are shortened.
@@ -196,12 +197,14 @@ impl Facts {
     }
 }
 
+/// Every name kaish runs itself: its registered tools, and those its kernel
+/// handles without one, such as `source`.
 fn kaish_builtins() -> &'static HashSet<String> {
     static NAMES: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         let mut registry = kaish_kernel::ToolRegistry::new();
         kaish_kernel::tools::register_builtins(&mut registry);
-        registry.names().into_iter().map(str::to_string).collect()
+        registry.names().into_iter().chain(["source", "."]).map(str::to_string).collect()
     })
 }
 
@@ -651,25 +654,15 @@ fn format_head(head: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Gather read-only git context (`head`, `remotes`, bounded staged/unstaged
-/// diff) in-process via `kaish-tools-git` (`gix`). Never spawns host `git`.
-async fn gather_git_context(
+/// A shell that can only read the repository at `repo` with `git`, in
+/// process. `Ok(None)` when `repo` is not on a local disk.
+pub(super) async fn git_reader(
     kernel: &crate::Kernel,
     mounts: &[(String, bool)],
-    action: &GitAction,
-) -> GitContext {
+    repo: &str,
+) -> Result<Option<kaish_kernel::Kernel>, String> {
     use crate::runtime::read_only_fs::ReadOnlyFs;
     use crate::vfs::VfsOps;
-
-    let mut out = GitContext {
-        repo: action.repo.clone(),
-        head: None,
-        remotes: Vec::new(),
-        staged_diff: None,
-        stages_tracked_changes: action.stages_tracked_changes,
-        unstaged_diff: None,
-        note: None,
-    };
 
     // Mount the kernel's longest-prefix local mount read-only so `gix`
     // discovery stays within the same mount boundary as the context shell.
@@ -678,18 +671,15 @@ async fn gather_git_context(
         .map(|(p, _)| p.as_str())
         .filter(|point| {
             *point == "/"
-                || action.repo == *point
-                || action.repo.strip_prefix(*point).is_some_and(|rest| rest.starts_with('/'))
+                || repo == *point
+                || repo.strip_prefix(*point).is_some_and(|rest| rest.starts_with('/'))
         })
         .max_by_key(|p| p.len())
         .unwrap_or("/");
     let real_mount = match kernel.vfs().real_path(Path::new(mount_point)).await {
         Ok(Some(path)) => path,
-        Ok(None) => return out,
-        Err(e) => {
-            out.note = Some(format!("could not resolve repository mount: {e}"));
-            return out;
-        }
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(format!("could not resolve repository mount: {e}")),
     };
 
     let mut router = kaish_kernel::vfs::VfsRouter::new();
@@ -700,19 +690,42 @@ async fn gather_git_context(
     router.mount_arc(mount_point, ro);
     let backend = std::sync::Arc::new(kaish_kernel::LocalBackend::new(std::sync::Arc::new(router)));
     let config = kaish_kernel::KernelConfig::named("shell-case-git")
-        .with_cwd(std::path::PathBuf::from(&action.repo))
+        .with_cwd(std::path::PathBuf::from(repo))
         .with_allow_unwrapped_commands(false);
-    let kaish = match kaish_kernel::Kernel::with_backend(
+    kaish_kernel::Kernel::with_backend(
         backend,
         config,
         |_| {},
         |tools| {
             tools.register(crate::runtime::git_tool::git_tool());
         },
-    ) {
-        Ok(k) => k,
-        Err(e) => {
-            out.note = Some(format!("could not inspect git repository: {e}"));
+    )
+    .map(Some)
+    .map_err(|e| format!("could not inspect git repository: {e}"))
+}
+
+/// Gather read-only git context (`head`, `remotes`, bounded staged/unstaged
+/// diff) in-process via `kaish-tools-git` (`gix`). Never spawns host `git`.
+async fn gather_git_context(
+    kernel: &crate::Kernel,
+    mounts: &[(String, bool)],
+    action: &GitAction,
+) -> GitContext {
+    let mut out = GitContext {
+        repo: action.repo.clone(),
+        head: None,
+        remotes: Vec::new(),
+        staged_diff: None,
+        stages_tracked_changes: action.stages_tracked_changes,
+        unstaged_diff: None,
+        note: None,
+    };
+
+    let kaish = match git_reader(kernel, mounts, &action.repo).await {
+        Ok(Some(kaish)) => kaish,
+        Ok(None) => return out,
+        Err(why) => {
+            out.note = Some(why);
             return out;
         }
     };
@@ -983,12 +996,26 @@ impl StatementView {
 }
 
 impl CommandView {
+    /// A line for each command here or in its substitutions whose later
+    /// arguments are not looked up.
+    fn left_out(&self, out: &mut Vec<String>) {
+        if self.args_not_shown > 0 {
+            out.push(format!("{} arguments of {} are not looked up as paths", self.args_not_shown, self.name));
+        }
+        for command in self.substitutions.iter().flat_map(|s| &s.commands) {
+            command.left_out(out);
+        }
+    }
+
     fn describe(&self, depth: usize, out: &mut String) {
         let pad = "  ".repeat(depth);
-        let line = |text: &str| text.replace('\r', "\\r").replace('\n', "\\n");
+        let line = |text: &str| word(text);
         out.push_str(&format!("{pad}{}: {}", line(&self.name), self.runs));
-        for detail in [&self.program, &self.instance, &self.note].into_iter().flatten() {
+        for detail in [&self.program, &self.instance].into_iter().flatten() {
             out.push_str(&format!(" ({})", line(detail)));
+        }
+        if let Some(note) = &self.note {
+            out.push_str(&format!(" ({})", one_line(note)));
         }
         if self.background {
             out.push_str(", in the background");
@@ -1022,6 +1049,36 @@ impl CommandView {
                 command.describe(depth + 1, out);
             }
         }
+    }
+}
+
+/// Lines naming commands with arguments not looked up, before the rest are
+/// only counted.
+const LEFT_OUT_NAMED: usize = 8;
+
+impl Statements {
+    /// What [`StatementView::describe`] leaves out, each as a line for the
+    /// judge.
+    pub(crate) fn left_out(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.not_shown > 0 {
+            out.push(format!("{} statements of the submission are not resolved", self.not_shown));
+        }
+        for view in &self.shown {
+            if view.commands_not_shown > 0 {
+                out.push(format!("{} commands of statement {} are not listed", view.commands_not_shown, view.index));
+            }
+        }
+        let mut arguments = Vec::new();
+        for command in self.shown.iter().flat_map(|view| &view.commands) {
+            command.left_out(&mut arguments);
+        }
+        let rest = arguments.len().saturating_sub(LEFT_OUT_NAMED);
+        out.extend(arguments.into_iter().take(LEFT_OUT_NAMED));
+        if rest > 0 {
+            out.push(format!("later arguments of {rest} more commands are not looked up as paths"));
+        }
+        out
     }
 }
 
@@ -1193,8 +1250,8 @@ impl Builder<'_> {
                 None,
                 None,
                 Some(match self.facts.aliases.get(&command.name) {
-                    Some(target) => format!("an alias this submission defines for `{target}`: {path}"),
-                    None => path.clone(),
+                    Some(target) => format!("an alias this submission defines for {}: {}", quoted(target), word(path)),
+                    None => word(path),
                 }),
             ),
             _ => (None, None, None),

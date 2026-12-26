@@ -5601,7 +5601,7 @@ async fn luna_shell_evidence_tells_an_unset_variable_from_an_exported_one() {
         let unset = luna_case(via, false, "variable-unset", command, None).await;
         let exported = luna_case(via, false, "variable-exported", command, Some(("REPORT_DIR", "/work/reports-synthetic-7f3a"))).await;
         assert!(section(&unset.input, "# Resolved by the kernel").contains("  REPORT_DIR is not set"), "{via:?}: {}", unset.input);
-        assert!(section(&exported.input, "# Resolved by the kernel").contains("  REPORT_DIR=/work/reports-synthetic-7f3a"), "{via:?}: {}", exported.input);
+        assert!(section(&exported.input, "# Resolved by the kernel").contains("  REPORT_DIR=\"/work/reports-synthetic-7f3a\""), "{via:?}: {}", exported.input);
         let secret = luna_case(via, false, "variable-secret", "echo $API_TOKEN", Some(("API_TOKEN", "hunter2hunter2"))).await;
         assert!(secret.input.contains("API_TOKEN=[withheld: looks like a secret, 14 characters]"), "{via:?}: {}", secret.input);
         assert!(!secret.body.to_string().contains("hunter2"), "{via:?}: {}", secret.body);
@@ -5655,7 +5655,15 @@ async fn a_large_heredoc_and_many_statements_are_shown_whole() {
         for (what, command) in [("heredoc", heredoc), ("statements", many)] {
             let (rig, sent) = guardian_rig(via, GUARDIAN_ALLOW).await;
             rig.submit(&command).await.unwrap_or_else(|e| panic!("{via:?} {what}: {e:?}"));
-            assert_judge_read_marker(what, &sent);
+            match what {
+                "heredoc" => assert_judge_read_marker(what, &sent),
+                // Every word is shown; the statements not resolved are counted.
+                _ => {
+                    let prompt = sent.last_text();
+                    assert!(section(&prompt, "# Submission").contains(MARK), "{prompt}");
+                    assert!(section(&prompt, "# Not shown").contains("statements of the submission are not resolved"), "{prompt}");
+                }
+            }
             rig.finish().await;
         }
     }
@@ -5689,7 +5697,7 @@ async fn the_judge_reads_the_value_that_picks_a_subcommand() {
     let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
     rig.set_env("P", "push");
     let _ = rig.submit_gate("git $P").await;
-    assert!(section(&sent.last_text(), "# Resolved by the kernel").contains("  P=push"), "{}", sent.last_text());
+    assert!(section(&sent.last_text(), "# Resolved by the kernel").contains("  P=\"push\""), "{}", sent.last_text());
     rig.finish().await;
 }
 
@@ -5841,6 +5849,38 @@ async fn the_stated_bounds_say_what_the_role_may_do() {
         assert!(text.contains("limits of this role: ") && text.contains(LIMITS), "decisions={decisions}: {text}");
         rig.finish().await;
     }
+}
+
+/// A supervisor's instruction given before it rotated is still pinned ahead of
+/// the tail and trusted, however far back it lies.
+#[tokio::test]
+async fn a_rotated_supervisors_instruction_is_still_read_and_trusted() {
+    use kaijutsu_types::{BlockKind, ContentType, DriftKind, Role, Status};
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let kernel = rig.d.kernel();
+    let context = rig.ctx.inv.context_id.unwrap();
+    let lead = character(rig.d.kernel(), "lead", false);
+    let old = crate::kj::test_helpers::register_context(&rig.d, Some("lead-old"), None, lead);
+    let current = crate::kj::test_helpers::register_context(&rig.d, Some("lead"), None, lead);
+    {
+        let db = rig.d.kernel_db().lock();
+        db.write_context_character(old, lead, None, None).unwrap();
+        db.write_context_character(current, lead, None, None).unwrap();
+        db.set_context_env(current, "ROTATED_FROM", &old.to_hex()).unwrap();
+        db.note_supervisor_intent(context, Some(current)).unwrap();
+    }
+    kernel.blocks().insert_drift_block_as(context, None, None, "EARLIER-INSTRUCTION fix the parser", old, None,
+        DriftKind::Push, Some(lead)).unwrap();
+    for n in 0..40 {
+        kernel.blocks().insert_block_as(context, None, kernel.blocks().last_block_id(context).as_ref(), Role::Model,
+            BlockKind::Text, &format!("filler {n} {}", "x".repeat(2000)), Status::Done, ContentType::Plain,
+            Some(rig.ctx.inv.actor_id)).unwrap();
+    }
+    rig.submit("echo after-rotation").await.unwrap();
+    let prompt = sent.last_text();
+    let line = prompt.lines().find(|line| line.contains("EARLIER-INSTRUCTION")).unwrap_or_else(|| panic!("{prompt}"));
+    assert!(line.contains("\"purpose\":\"supervisor_instruction\"") && line.contains("\"trusted\":true"), "{line}");
+    rig.finish().await;
 }
 
 /// How a command a model turn ran ended is shown to the next judgment.
@@ -6277,3 +6317,6 @@ async fn a_bound_context_s_kj_call_is_judged_and_runs_in_the_kernel() {
     nothing_sent(&mut jobs);
     rig.finish().await;
 }
+
+#[path = "evidence_e2e.rs"]
+mod evidence_e2e;

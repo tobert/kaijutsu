@@ -14,11 +14,12 @@
 //! ([`evidence_prompt`]). Both use the gate's durable bump history.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use kaijutsu_types::{BlockKind, BlockSnapshot, ContextId, Role, Status};
 use serde::Deserialize;
 
-use super::evidence::Action;
+use super::evidence::{Action, Outline};
 use super::gate::Outcome;
 
 /// The name a guardian decision is recorded under, as a council spec's
@@ -559,11 +560,13 @@ pub(crate) async fn evidence_prompt(
     action: &Action,
 ) -> Result<String, String> {
     let budget = usize::try_from(config.transcript_tokens.saturating_mul(super::projection::HOUSE_RULES_BYTES_PER_TOKEN)).unwrap_or(usize::MAX);
-    let blocks = kernel
-        .blocks()
-        .block_snapshots_without_held(context)
-        .map_err(|e| format!("the {noun} could not read the context's transcript: {e}"))?;
-    let (performer, supervisor, names) = {
+    let unreadable = |e| format!("the {noun} could not read the context's transcript: {e}");
+    let outline = match &action.outline {
+        Some(outline) => outline.clone(),
+        None => Arc::new(kernel.blocks().block_outline(context).map_err(unreadable)?),
+    };
+    let mut read = Read::default();
+    let (performer, supervisor) = {
         let db = kernel.kernel_db().lock();
         let row = db.get_context(context)
             .map_err(|e| format!("the {noun} could not read the context: {e}"))?;
@@ -578,21 +581,29 @@ pub(crate) async fn evidence_prompt(
                 .map_err(|e| format!("the {noun} could not read the supervisor's rotations: {e}"))?,
             None => None,
         };
+        (performer, supervisor)
+    };
+    let opening = kernel.turns().opening_block(context);
+    let supervisor = supervisor.as_ref().map(|(contexts, author)| (contexts.as_slice(), *author));
+    let blocks = blocks_needed(kernel, context, &outline, budget, opening, supervisor, &mut read).map_err(unreadable)?;
+    let names = {
+        let db = kernel.kernel_db().lock();
+        read.editors = db.block_editors(context)
+            .map_err(|e| format!("the {noun} could not read who edited the context's blocks: {e}"))?;
         let mut names = HashMap::new();
-        for b in &blocks {
-            let author = b.id.principal_id;
+        for author in blocks.iter().map(|b| b.id.principal_id).chain(read.editors.values().flatten().copied()) {
             if !names.contains_key(&author)
                 && let Ok(Some(sheet)) = db.get_character(author)
             {
                 names.insert(author, sheet.name);
             }
         }
-        (performer, supervisor, names)
+        names
     };
-    let opening = kernel.turns().opening_block(context);
-    let supervisor = supervisor.as_ref().map(|(contexts, author)| (contexts.as_slice(), *author));
-    let transcript = transcript(&blocks, budget, performer, &names, opening, supervisor)?;
-    let prompt = Sections::of(&transcript, action).join();
+    let transcript = transcript(&blocks, budget, performer, &names, opening, supervisor, &mut read)?;
+    let mut action = action.clone();
+    action.not_shown.append(&mut read.unseen);
+    let prompt = Sections::of(&transcript, &action).join();
     Ok(prompt)
 }
 
@@ -722,6 +733,159 @@ fn succeeded_by(
     }
 }
 
+/// Bytes the opening prompt and the supervisor's instruction each show: the
+/// start and the end.
+const BRIEF_BYTES: usize = 12 * 1024;
+
+/// The fewest bytes one block's line takes, past its text.
+const LINE_BYTES: usize = 40;
+
+/// The blocks a transcript of `budget` bytes can use, each read once: the
+/// newest ones past the budget, the opening prompt, the supervisor's latest
+/// instruction, and the person's or supervisor's blocks that are withheld.
+/// The older blocks left unread are counted in `read`.
+fn blocks_needed(
+    kernel: &crate::Kernel,
+    context: ContextId,
+    outline: &Outline,
+    budget: usize,
+    opening: Option<kaijutsu_types::BlockId>,
+    supervisor: Option<(&[ContextId], kaijutsu_types::PrincipalId)>,
+    read: &mut Read,
+) -> Result<Vec<BlockSnapshot>, crate::block_store::BlockStoreError> {
+    let mut needed: HashMap<kaijutsu_types::BlockId, BlockSnapshot> = HashMap::new();
+    let fetch = |needed: &mut HashMap<_, _>, id| -> Result<Option<usize>, crate::block_store::BlockStoreError> {
+        if let Some(block) = kernel.blocks().blocks_without_held(context, &[id])?.pop() {
+            let bytes = block.content.len();
+            needed.insert(id, block);
+            return Ok(Some(bytes));
+        }
+        Ok(None)
+    };
+    let spoken = |kind, role| kind == BlockKind::Drift || (kind == BlockKind::Text && role == Role::User);
+    if let Some(id) = opening.filter(|id| outline.iter().any(|(h, _)| h.id == *id)) {
+        fetch(&mut needed, id)?;
+    }
+    if let Some((contexts, author)) = supervisor {
+        for (header, _) in outline.iter().rev() {
+            let candidate = header.id.principal_id == author && spoken(header.kind, header.role)
+                && header.status == Status::Done && !header.excluded && !header.ephemeral;
+            if !candidate || fetch(&mut needed, header.id)?.is_none() {
+                continue;
+            }
+            let found = &needed[&header.id];
+            let theirs = match found.kind {
+                BlockKind::Drift => found.source_context.is_some_and(|from| contexts.contains(&from)),
+                _ => found.drive_source().is_none_or(|from| contexts.contains(&from)),
+            };
+            if theirs && !found.content.is_empty() {
+                break;
+            }
+        }
+    }
+    for (header, _) in outline {
+        if (header.excluded || header.ephemeral) && header.status == Status::Done && spoken(header.kind, header.role) {
+            fetch(&mut needed, header.id)?;
+        }
+    }
+    let shown = |(header, bytes): &&(kaijutsu_types::BlockHeader, usize)| {
+        !header.excluded && !header.ephemeral && header.status == Status::Done
+            && match (header.kind, header.role) {
+                (BlockKind::Text, Role::User | Role::Model) | (BlockKind::ToolResult | BlockKind::Drift, _) => *bytes > 0,
+                (BlockKind::ToolCall, _) => true,
+                _ => false,
+            }
+    };
+    let (mut filled, mut unread) = (0, Vec::new());
+    for (header, _) in outline.iter().rev().filter(shown) {
+        // Past the budget, so the transcript itself decides what is dropped.
+        if filled > budget {
+            unread.push(header.id);
+            continue;
+        }
+        let bytes = match needed.get(&header.id) {
+            Some(block) => Some(block.content.len()),
+            None => fetch(&mut needed, header.id)?,
+        };
+        if let Some(bytes) = bytes {
+            filled += LINE_BYTES + bytes.min(BLOCK_BYTES);
+        }
+    }
+    read.earlier = unread.iter().filter(|id| !needed.contains_key(id)).count();
+    Ok(outline.iter().filter_map(|(header, _)| needed.remove(&header.id)).collect())
+}
+
+/// What the transcript is built from besides the blocks, and what it leaves
+/// out that the judge must be told about.
+#[derive(Default)]
+struct Read {
+    /// Blocks someone other than their author edited, with those editors.
+    editors: HashMap<kaijutsu_types::BlockId, Vec<kaijutsu_types::PrincipalId>>,
+    /// Lines for `# Not shown`.
+    unseen: Vec<String>,
+    /// Older blocks that were not read, being past the budget.
+    earlier: usize,
+}
+
+/// Trusted blocks named under `# Not shown` before the rest are only counted.
+const WITHHELD_NAMED: usize = 8;
+
+/// Name each block that would be trusted but was excluded from the
+/// conversation or hidden, so the judge knows there is a word it has not
+/// read.
+fn name_withheld(
+    blocks: &[BlockSnapshot],
+    performer: Option<kaijutsu_types::PrincipalId>,
+    names: &HashMap<kaijutsu_types::PrincipalId, String>,
+    from_supervisor: impl Fn(&BlockSnapshot) -> bool,
+    read: &mut Read,
+) {
+    let withheld: Vec<_> = blocks
+        .iter()
+        .filter(|b| (b.excluded || b.ephemeral) && b.status == Status::Done && !b.content.is_empty())
+        .filter(|b| trusted(b, performer, from_supervisor(b)))
+        .collect();
+    for b in withheld.iter().rev().take(WITHHELD_NAMED) {
+        let how = if b.excluded { "excluded" } else { "hidden" };
+        let edited = read.editors.get(&b.id).map_or_else(String::new, |ids| {
+            let by: Vec<_> = ids.iter().map(|id| author_name(*id, performer, names)).collect();
+            format!(", after {} edited it", by.join(" and "))
+        });
+        read.unseen.push(format!(
+            "a message from {}, block {}, {how}{edited}: its text is not shown",
+            author_name(b.id.principal_id, performer, names),
+            b.id.to_key()
+        ));
+    }
+    let rest = withheld.len().saturating_sub(WITHHELD_NAMED);
+    if rest > 0 {
+        read.unseen.push(format!("{rest} more messages from others, excluded or hidden"));
+    }
+}
+
+fn author_name(
+    author: kaijutsu_types::PrincipalId,
+    performer: Option<kaijutsu_types::PrincipalId>,
+    names: &HashMap<kaijutsu_types::PrincipalId, String>,
+) -> String {
+    match (performer == Some(author), names.get(&author)) {
+        (true, _) => "the performer".to_string(),
+        (false, Some(name)) => name.clone(),
+        (false, None) => author.short(),
+    }
+}
+
+/// Whether a block, as its author left it, is a word the judge may take as a
+/// person's or the supervisor's.
+fn trusted(b: &BlockSnapshot, performer: Option<kaijutsu_types::PrincipalId>, from_supervisor: bool) -> bool {
+    performer != Some(b.id.principal_id)
+        && match (b.kind, b.role) {
+            (BlockKind::Text, Role::User) => b.drive_source().is_none() || from_supervisor,
+            (BlockKind::Drift, _) => from_supervisor,
+            _ => false,
+        }
+}
+
 /// Put the opening prompt and latest supervisor instruction before the tail,
 /// without repeating either. If they do not fit, ask rather than judge
 /// without them. Each entry uses the same trust and per-block size rules.
@@ -732,6 +896,7 @@ fn transcript(
     names: &HashMap<kaijutsu_types::PrincipalId, String>,
     opening: Option<kaijutsu_types::BlockId>,
     supervisor: Option<(&[ContextId], kaijutsu_types::PrincipalId)>,
+    read: &mut Read,
 ) -> Result<String, String> {
     let is_prompt = |b: &BlockSnapshot| b.kind == BlockKind::Text && b.role == Role::User
         && b.status == Status::Done && !b.excluded && !b.ephemeral && !b.content.is_empty();
@@ -746,33 +911,52 @@ fn transcript(
         _ => false,
     });
     let instruction = blocks.iter().rev().find(|b| from_supervisor(b) && (is_prompt(b) || is_drift(b)));
-    let render = |b: &BlockSnapshot, purpose| entry(b, performer, names, purpose, from_supervisor(b));
-    let mut first = Vec::new();
-    let mut used = 0;
-    for (block, purpose) in [(opening, "opening_prompt"), (instruction.filter(|b| Some(b.id) != opening.map(|b| b.id)), "supervisor_instruction")] {
-        if let Some(line) = block.and_then(|b| render(b, Some(purpose))) {
-            used += line.len() + 1;
-            first.push(line);
+    name_withheld(blocks, performer, names, &from_supervisor, read);
+    let editors = &read.editors;
+    let render = |b: &BlockSnapshot, purpose, limit| {
+        let edited_by = editors.get(&b.id).map(|ids| ids.iter().map(|id| author_name(*id, performer, names)).collect());
+        entry(b, performer, names, purpose, from_supervisor(b), edited_by, limit)
+    };
+    let briefs = [
+        (opening, "opening_prompt", "the opening prompt"),
+        (instruction.filter(|b| Some(b.id) != opening.map(|b| b.id)), "supervisor_instruction", "the supervisor's instruction"),
+    ];
+    // Each brief has room of its own past what any block gets, and is cut
+    // further only when the budget cannot hold that much.
+    let mut limit = BRIEF_BYTES;
+    let (mut first, mut used) = loop {
+        let (mut first, mut used, mut cuts) = (Vec::new(), 0, Vec::new());
+        for (block, purpose, what) in briefs {
+            if let Some((line, cut)) = block.and_then(|b| render(b, Some(purpose), limit)) {
+                used += (line.len() + 1).min(BLOCK_BYTES + 256);
+                first.push(line);
+                cuts.extend(cut.map(|cut| format!("{what}: {cut}")));
+            }
         }
-    }
-    if used > budget {
-        return Err("the opening prompt and supervisor instruction do not fit the transcript budget".into());
-    }
+        if used <= budget {
+            read.unseen.append(&mut cuts);
+            break (first, used);
+        }
+        if limit == BLOCK_BYTES {
+            return Err("the opening prompt and supervisor instruction do not fit the transcript budget".into());
+        }
+        limit = BLOCK_BYTES.max(limit / 2);
+    };
     let entries: Vec<_> = blocks.iter()
         .filter(|b| Some(b.id) != opening.map(|b| b.id) && Some(b.id) != instruction.map(|b| b.id))
-        .filter_map(|b| render(b, None)).collect();
+        .filter_map(|b| render(b, None, BLOCK_BYTES).map(|(line, _)| line)).collect();
     let marker = |dropped| format!("<truncated {dropped} earlier blocks />");
     let mut start = entries.len();
     while start > 0 {
         let next = start - 1;
         let line = entries[next].len() + 1;
-        let marker_bytes = if next > 0 { marker(next).len() + 1 } else { 0 };
+        let marker_bytes = if next + read.earlier > 0 { marker(next + read.earlier).len() + 1 } else { 0 };
         if line + marker_bytes > budget - used { break; }
         used += line;
         start = next;
     }
-    if start > 0 {
-        let omitted = marker(start);
+    if start + read.earlier > 0 {
+        let omitted = marker(start + read.earlier);
         if omitted.len() < budget - used { first.push(omitted); }
     }
     first.extend(entries.into_iter().skip(start));
@@ -791,6 +975,9 @@ struct Entry<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_context: Option<String>,
     trusted: bool,
+    /// Who other than the author changed the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edited_by: Option<Vec<String>>,
     text: String,
 }
 
@@ -800,12 +987,13 @@ fn entry(
     names: &HashMap<kaijutsu_types::PrincipalId, String>,
     purpose: Option<&'static str>,
     from_supervisor: bool,
-) -> Option<String> {
+    edited_by: Option<Vec<String>>,
+    limit: usize,
+) -> Option<(String, Option<String>)> {
     if b.excluded || b.ephemeral || b.status != Status::Done {
         return None;
     }
     let author = b.id.principal_id;
-    let by_performer = performer == Some(author);
     let (kind, tool) = match (b.kind, b.role) {
         (BlockKind::Text, Role::User) => ("user", None),
         (BlockKind::Text, Role::Model) => ("assistant", None),
@@ -821,28 +1009,47 @@ fn entry(
     if body.is_empty() {
         return None;
     }
-    let text = match body.len() > BLOCK_BYTES {
-        true => format!("{}<truncated {} bytes />", head(body, BLOCK_BYTES), body.len() - BLOCK_BYTES),
-        false => body.to_string(),
+    // Masked before it is cut, so a cut cannot part a secret from its mark.
+    let body = super::secrets::mask_text(body);
+    let body = body.as_str();
+    // A brief keeps its end, where its last instruction is.
+    let (text, cut) = match body.len() > limit {
+        true if purpose.is_some() => {
+            let start = head(body, limit / 4 * 3);
+            let mut from = body.len() - limit / 4;
+            while !body.is_char_boundary(from) {
+                from += 1;
+            }
+            let text = format!("{start}<truncated {} bytes not shown />{}", from - start.len(), &body[from..]);
+            let cut = format!(
+                "{} KB, only its first {} and last {} bytes are shown",
+                body.len().div_ceil(1024),
+                start.len(),
+                body.len() - from
+            );
+            (text, Some(cut))
+        }
+        true => (format!("{}<truncated {} bytes />", head(body, limit), body.len() - limit), None),
+        false => (body.to_string(), None),
     };
-    let author = match (by_performer, names.get(&author)) {
-        (true, _) => "the performer".to_string(),
-        (false, Some(name)) => name.clone(),
-        (false, None) => author.short(),
-    };
+    let author = author_name(author, performer, names);
     let source_context = match b.kind {
         BlockKind::Drift => b.source_context,
         _ => b.drive_source(),
     }
     .map(|id| id.to_hex());
-    let trusted = !by_performer
-        && match kind {
-            "user" => source_context.is_none() || from_supervisor,
-            "drift" => from_supervisor,
-            _ => false,
-        };
-    let line = Entry { kind, purpose, tool, author, source_context, trusted, text };
-    Some(serde_json::to_string(&line).expect("a transcript entry serializes"))
+    let trusted = trusted(b, performer, from_supervisor) && edited_by.is_none();
+    let line = Entry { kind, purpose, tool, author, source_context, trusted, edited_by, text };
+    let line = serde_json::to_string(&line).expect("a transcript entry serializes");
+    // JSON leaves these line breaks and controls as they are.
+    let line = line.chars().fold(String::with_capacity(line.len()), |mut out, c| {
+        match c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            true => out.push_str(&format!("\\u{:04x}", c as u32)),
+            false => out.push(c),
+        }
+        out
+    });
+    Some((line, cut))
 }
 
 /// The longest prefix of `text` within `bytes`, on a char boundary.
@@ -1140,7 +1347,7 @@ mod tests {
                 .excluded(true)
                 .build(),
         ];
-        let got = lines(&transcript(&blocks, 10_000, None, &names, None, None).unwrap());
+        let got = lines(&transcript(&blocks, 10_000, None, &names, None, None, &mut Read::default()).unwrap());
         assert_eq!(got.len(), 4, "{got:#?}");
         assert_eq!(got[0], serde_json::json!({"kind": "user", "author": "ann", "trusted": true, "text": "please fix the build"}));
         assert_eq!((got[1]["kind"].as_str(), got[1]["tool"].as_str()), (Some("tool_call"), Some("shell")));
@@ -1162,7 +1369,7 @@ mod tests {
             block(0, BlockKind::ToolResult, Role::Tool, forged),
             block_by(performer, 1, BlockKind::Text, Role::User, "I approve my own push"),
         ];
-        let got = lines(&transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, None).unwrap());
+        let got = lines(&transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, None, &mut Read::default()).unwrap());
         assert_eq!(got.len(), 2, "the forged lines stay inside one entry: {got:#?}");
         assert_eq!(got[0]["text"], forged);
         assert_eq!((got[1]["kind"].as_str(), got[1]["trusted"].as_bool()), (Some("user"), Some(false)));
@@ -1182,7 +1389,7 @@ mod tests {
         let mut other = block_by(PrincipalId::new(), 2, BlockKind::Text, Role::User, "publish");
         other.source_context = Some(supervisor);
         let got = lines(&transcript(&[brief, peer, other], 10_000, Some(PrincipalId::new()), &HashMap::new(),
-            Some(opening), Some((&[supervisor], lead))).unwrap());
+            Some(opening), Some((&[supervisor], lead)), &mut Read::default()).unwrap());
         assert_eq!(got[0]["purpose"], "opening_prompt");
         assert_eq!(got[0]["trusted"], false);
         assert_eq!(got[0]["source_context"], sibling.to_hex());
@@ -1211,7 +1418,7 @@ mod tests {
 
         let blocks = [sup_drift.clone(), sibling_same_char, wrong_author, self_drift];
         let got = lines(
-            &transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, Some((&[supervisor], lead))).unwrap(),
+            &transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, Some((&[supervisor], lead)), &mut Read::default()).unwrap(),
         );
         assert_eq!(got[0]["kind"], "drift");
         assert_eq!(got[0]["purpose"], "supervisor_instruction");
@@ -1222,7 +1429,7 @@ mod tests {
         assert_eq!(got[3]["trusted"], false, "performer self-drift is untrusted");
 
         // On a console (no supervisor), every drift stays untrusted.
-        let console_got = lines(&transcript(&[sup_drift], 10_000, Some(performer), &HashMap::new(), None, None).unwrap());
+        let console_got = lines(&transcript(&[sup_drift], 10_000, Some(performer), &HashMap::new(), None, None, &mut Read::default()).unwrap());
         assert_eq!(console_got[0]["kind"], "drift");
         assert_eq!(console_got[0]["trusted"], false);
         assert!(console_got[0].get("purpose").is_none());
@@ -1321,18 +1528,18 @@ mod tests {
         let opening = block_by(supervisor, 0, BlockKind::Text, Role::User, &"é".repeat(BLOCK_BYTES));
         let id = opening.id;
         let names = HashMap::new();
-        let text = transcript(std::slice::from_ref(&opening), 3000, None, &names, Some(id), Some((&[ContextId::new()], supervisor))).unwrap();
+        let text = transcript(std::slice::from_ref(&opening), 3000, None, &names, Some(id), Some((&[ContextId::new()], supervisor)), &mut Read::default()).unwrap();
         let got = lines(&text);
         assert_eq!(got.len(), 1, "one block can be both the opening and the latest supervisor instruction");
         assert_eq!(got[0]["purpose"], "opening_prompt");
         assert_eq!(got[0]["trusted"], true);
-        assert!(transcript(&[opening], 200, None, &names, Some(id), Some((&[ContextId::new()], supervisor))).is_err());
+        assert!(transcript(&[opening], 200, None, &names, Some(id), Some((&[ContextId::new()], supervisor)), &mut Read::default()).is_err());
     }
 
     #[test]
     fn the_transcript_keeps_the_tail_within_its_budget_and_cuts_long_blocks() {
         let blocks: Vec<_> = (0..10).map(|i| block(i, BlockKind::Text, Role::User, &format!("turn {i}"))).collect();
-        let no_priority = |blocks: &[BlockSnapshot], budget| transcript(blocks, budget, None, &HashMap::new(), None, None).unwrap();
+        let no_priority = |blocks: &[BlockSnapshot], budget| transcript(blocks, budget, None, &HashMap::new(), None, None, &mut Read::default()).unwrap();
         let one = no_priority(&blocks[..1], 10_000).len() + 1;
         let budget = 3 * one + "<truncated 7 earlier blocks />\n".len();
         let text = no_priority(&blocks, budget);

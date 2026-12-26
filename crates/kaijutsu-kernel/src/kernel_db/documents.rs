@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Starts the `block_provenance` transform of a row naming who edited a block.
+const EDITED_BY: &str = "edited-by:";
+
 /// A document row — the document content layer.
 #[derive(Debug, Clone)]
 pub struct DocumentRow {
@@ -349,6 +352,59 @@ impl KernelDb {
             )
             .optional()?;
         Ok(row)
+    }
+
+    /// Record that `editor`, not its author, changed `block_id`'s text. The
+    /// row is a transform of the block's bytes, so it is kept with the other
+    /// provenance, named `edited-by:<editor>`.
+    pub(crate) fn record_block_editor(&self, block_id: &BlockId, editor: PrincipalId) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO block_provenance
+                 (context_id, principal_id, block_seq, transform, version, original)
+             VALUES (?1, ?2, ?3, ?4, 1, x'')",
+            params![
+                blob_param(block_id.context_id.as_bytes()),
+                blob_param(block_id.principal_id.as_bytes()),
+                block_id.seq as i64,
+                format!("{EDITED_BY}{}", editor.to_hex()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The blocks of `context_id` someone other than their author edited,
+    /// each with those editors.
+    pub(crate) fn block_editors(&self, context_id: ContextId) -> KernelDbResult<std::collections::HashMap<BlockId, Vec<PrincipalId>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT principal_id, block_seq, transform FROM block_provenance
+             WHERE context_id = ?1 AND substr(transform, 1, length(?2)) = ?2
+             ORDER BY created_at, transform",
+        )?;
+        let rows = stmt.query_map(params![blob_param(context_id.as_bytes()), EDITED_BY], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut out: std::collections::HashMap<BlockId, Vec<PrincipalId>> = Default::default();
+        for row in rows {
+            let (author, seq, transform) = row?;
+            let corrupt = || KernelDbError::Corrupt(format!("unreadable block editor row `{transform}`"));
+            let author = PrincipalId::try_from_slice(&author).ok_or_else(corrupt)?;
+            let editor = PrincipalId::parse(&transform[EDITED_BY.len()..]).map_err(|_| corrupt())?;
+            out.entry(BlockId { context_id, principal_id: author, seq: seq as u64 }).or_default().push(editor);
+        }
+        Ok(out)
+    }
+
+    /// Carry who edited what from `source` to the copy `target`, whose blocks
+    /// keep their authors and sequence numbers.
+    pub(crate) fn copy_block_editors(&self, source: ContextId, target: ContextId) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO block_provenance
+                 (context_id, principal_id, block_seq, transform, version, original)
+             SELECT ?2, principal_id, block_seq, transform, version, original FROM block_provenance
+             WHERE context_id = ?1 AND substr(transform, 1, length(?3)) = ?3",
+            params![blob_param(source.as_bytes()), blob_param(target.as_bytes()), EDITED_BY],
+        )?;
+        Ok(())
     }
 
     /// List the transforms holding an original for this block:

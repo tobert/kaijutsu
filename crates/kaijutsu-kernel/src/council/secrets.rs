@@ -3,15 +3,32 @@
 //! every secret.
 
 /// Parts of a variable name that say its value is a secret.
-const SECRET_PARTS: [&str; 12] = [
+const SECRET_PARTS: [&str; 15] = [
     "TOKEN", "KEY", "APIKEY", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "COOKIE",
-    "AUTHORIZATION", "PAT",
+    "AUTHORIZATION", "PAT", "PASS", "PWD", "SSHPASS",
 ];
 
-/// How a well-known credential starts.
-const PREFIXES: [&str; 18] = [
-    "sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-",
-    "xoxb-", "xoxp-", "AKIA", "AIza", "ya29.", "hf_", "npm_",
+/// Parts that say so as the end of a longer word, as in `PGPASSWORD`.
+const SECRET_ENDINGS: [&str; 3] = ["PASSWORD", "PASSWD", "APIKEY"];
+
+/// What follows a credential's prefix.
+#[derive(Clone, Copy)]
+enum Body {
+    /// Letters and digits only, with a digit or both cases.
+    Solid,
+    /// Random text that may hold `-` and `_`.
+    Random,
+    /// Capitals and digits, as in an AWS access key id.
+    Capitals,
+}
+
+/// How a well-known credential starts, and what follows.
+const PREFIXES: [(&str, Body); 18] = [
+    ("sk-", Body::Random), ("sk_live_", Body::Solid), ("sk_test_", Body::Solid), ("rk_live_", Body::Solid),
+    ("ghp_", Body::Solid), ("gho_", Body::Solid), ("ghs_", Body::Solid), ("ghu_", Body::Solid),
+    ("ghr_", Body::Solid), ("github_pat_", Body::Random), ("glpat-", Body::Random), ("xoxb-", Body::Random),
+    ("xoxp-", Body::Random), ("AKIA", Body::Capitals), ("AIza", Body::Random), ("ya29.", Body::Random),
+    ("hf_", Body::Solid), ("npm_", Body::Solid),
 ];
 
 /// The fewest bytes a word with a credential prefix has to be one.
@@ -22,48 +39,273 @@ fn withheld(value: &str) -> String {
 }
 
 fn names_a_secret(name: &str) -> bool {
-    name.split(['_', '-', '.'])
-        .any(|part| SECRET_PARTS.iter().any(|secret| part.eq_ignore_ascii_case(secret)))
+    // The shell's working directory, which is not a password.
+    if name == "PWD" {
+        return false;
+    }
+    name.split(['_', '-', '.']).any(|part| {
+        let part = part.to_ascii_uppercase();
+        SECRET_PARTS.contains(&part.as_str()) || SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
+    })
 }
 
 fn credential_byte(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
 }
 
+/// Whether `text` has a digit or both cases, as generated text does and a
+/// slug such as `release-notes` does not.
+fn has_digit_or_both_cases(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_digit())
+        || (text.bytes().any(|b| b.is_ascii_uppercase()) && text.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
+/// Whether `text` looks generated: both cases and a digit, or a long run
+/// between separators of letters mixed with digits.
+fn looks_random(text: &str) -> bool {
+    let has = |run: &str, test: fn(&u8) -> bool| run.bytes().any(|b| test(&b));
+    let cased = has(text, u8::is_ascii_uppercase) && has(text, u8::is_ascii_lowercase);
+    (cased && has(text, u8::is_ascii_digit))
+        || text.split(['-', '_', '.']).any(|run| {
+            run.len() >= 12 && has(run, u8::is_ascii_digit) && has(run, u8::is_ascii_alphabetic)
+        })
+}
+
+/// Whether `segment`, a word with no `/`, is a credential by its shape.
+fn is_token(segment: &str) -> bool {
+    let word = segment.trim_end_matches(['.', '=']);
+    if word.len() < MIN_CREDENTIAL {
+        return false;
+    }
+    if word.starts_with("eyJ") && word.matches('.').count() == 2 {
+        return true;
+    }
+    PREFIXES.iter().any(|(prefix, body)| {
+        word.strip_prefix(prefix).is_some_and(|rest| match body {
+            Body::Solid => rest.bytes().all(|b| b.is_ascii_alphanumeric()) && has_digit_or_both_cases(rest),
+            Body::Random => looks_random(rest),
+            Body::Capitals => rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
+        })
+    })
+}
+
+/// Whether a `/`-separated part of `word` is a credential.
 fn is_credential(word: &str) -> bool {
-    let word = word.trim_end_matches(['.', '=']);
-    word.len() >= MIN_CREDENTIAL
-        && (PREFIXES.iter().any(|prefix| word.starts_with(prefix))
-            || (word.starts_with("eyJ") && word.matches('.').count() == 2))
+    word.split('/').any(is_token)
+}
+
+/// `word` with each `/`-separated part that is a credential withheld.
+fn mask_word(word: &str) -> String {
+    word.split('/').map(|part| if is_token(part) { withheld(part) } else { part.to_string() }).collect::<Vec<_>>().join("/")
+}
+
+/// Whether a value assigned to a secret's name is no secret: a path, a
+/// switch or a small number.
+fn is_ordinary_value(value: &str) -> bool {
+    let switch = ["true", "false", "yes", "no", "on", "off", "none", "null"].iter().any(|w| value.eq_ignore_ascii_case(w));
+    let number = value.len() <= 5 && value.bytes().all(|b| b.is_ascii_digit());
+    let path = ["/", "./", "../", "~/"].iter().any(|start| value.starts_with(start))
+        && !value.contains(['+', ' '])
+        && value.split('/').all(|part| part.len() < 20 || !looks_random(part) || part.contains('.'));
+    switch || number || path
+}
+
+/// What a judge is shown instead of the variable `name`'s whole value, when
+/// its name or the value says it is a secret.
+pub(crate) fn withheld_value(name: &str, value: &str) -> Option<String> {
+    let named = names_a_secret(name) && !is_ordinary_value(value);
+    let secret = !value.is_empty() && (named || value.split(|c| !credential_byte(c)).any(is_credential));
+    secret.then(|| withheld(value))
 }
 
 /// The value of the variable `name` as a judge is shown it.
 pub(crate) fn shown_value(name: &str, value: &str) -> String {
-    if !value.is_empty() && (names_a_secret(name) || value.split(|c| !credential_byte(c)).any(is_credential)) {
-        return withheld(value);
-    }
-    value.to_string()
+    withheld_value(name, value).unwrap_or_else(|| mask_text(value))
 }
 
 /// `text` with each word that starts like a credential, each literal
-/// assigned to a name that says it is a secret, and each private key block
-/// withheld. A value that expands or substitutes when it runs stays, so no
-/// code is hidden.
+/// assigned to a name that says it is a secret, and the material of each
+/// private key block withheld. A value that expands or substitutes when it
+/// runs stays, so no code is hidden.
 pub(crate) fn mask_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_key = false;
-    for line in text.split_inclusive('\n') {
-        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
-            in_key = true;
-            out.push_str("[withheld: a private key block]\n");
-        }
-        if in_key {
-            in_key = !(line.contains("-----END ") && line.contains("PRIVATE KEY-----"));
+    withhold_keys(text).0.split_inclusive('\n').map(|line| mask_line(&mask_urls(line))).collect()
+}
+
+/// `line` with the password of each URL that carries one withheld.
+fn mask_urls(line: &str) -> String {
+    let (mut out, mut copied) = (String::with_capacity(line.len()), 0);
+    for (at, mark) in line.match_indices("://") {
+        let start = at + mark.len();
+        if start < copied {
             continue;
         }
-        out.push_str(&mask_line(line));
+        let authority = &line[start..];
+        let end = authority.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '`')).unwrap_or(authority.len());
+        let Some((user, _)) = authority[..end].rsplit_once('@') else { continue };
+        let Some(colon) = user.find(':') else { continue };
+        let password = &user[colon + 1..];
+        // One that expands when it runs stays.
+        if password.is_empty() || password.starts_with('$') {
+            continue;
+        }
+        out.push_str(&line[copied..start + colon + 1]);
+        out.push_str(&withheld(password));
+        copied = start + user.len();
     }
+    out.push_str(&line[copied..]);
     out
+}
+
+/// The variable and value of `line` when it only assigns: nothing in it runs.
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    let (name, rest) = line.split_once('=')?;
+    let identifier = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !name.is_empty();
+    let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let end = match quote {
+        Some(quote) => {
+            let close = rest[1..].find(quote)? + 1;
+            let inside = &rest[1..close];
+            if quote == '"' && (inside.contains("$(") || inside.contains('`') || inside.ends_with('\\')) {
+                return None;
+            }
+            close + 1
+        }
+        None => {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if rest[..end].contains([';', '&', '|', '<', '>', '(', ')', '`', '"', '\'', '\\']) {
+                return None;
+            }
+            end
+        }
+    };
+    let after = rest[end..].trim_start();
+    (identifier && (after.is_empty() || (after.starts_with('#') && after.len() < rest[end..].len()))).then(|| (name, &rest[..end]))
+}
+
+/// A file that holds only assignments, such as `.env`, as its names without
+/// their values; a variable `shown` picks keeps its value. `None` when the
+/// file holds anything else.
+pub(crate) fn names_only(text: &str, shown: impl Fn(&str) -> bool) -> Option<String> {
+    let mut out = String::new();
+    let mut any = false;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = assignment(line)?;
+        any = true;
+        match shown(name) {
+            true => out.push_str(&format!("{name}={}\n", mask_text(value))),
+            false => out.push_str(&format!("{name}=[value not shown]\n")),
+        }
+    }
+    any.then_some(out)
+}
+
+/// [`mask_text`], with the key lines withheld from `what` named in
+/// `not_shown`.
+pub(crate) fn mask_noting(what: &str, text: &str, not_shown: &mut Vec<String>) -> String {
+    let lines = withhold_keys(text).1;
+    if lines > 0 {
+        let (noun, verb) = if lines == 1 { ("line", "is") } else { ("lines", "are") };
+        not_shown.push(format!("{what}: {lines} {noun} of private key material {verb} withheld"));
+    }
+    mask_text(text)
+}
+
+/// The shortest base64 line withheld from between key markers when what is
+/// between them also holds other text.
+const KEY_LINE: usize = 40;
+
+/// The next `-----BEGIN ... PRIVATE KEY-----` in `text` that has its END, as
+/// the ranges of what is between them.
+fn next_key_body(text: &str, from: usize) -> Option<std::ops::Range<usize>> {
+    let mut from = from;
+    while let Some(at) = text[from..].find("-----BEGIN ").map(|at| from + at) {
+        let label_at = at + "-----BEGIN ".len();
+        from = label_at;
+        let Some(label) = text[label_at..].find("-----").map(|end| &text[label_at..label_at + end]) else { continue };
+        let is_key = (label.ends_with("PRIVATE KEY") || label.ends_with("PRIVATE KEY BLOCK"))
+            && label.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ');
+        if !is_key {
+            continue;
+        }
+        let body = label_at + label.len() + "-----".len();
+        if let Some(end) = text[body..].find(&format!("-----END {label}-----")) {
+            return Some(body..body + end);
+        }
+    }
+    None
+}
+
+/// Whether `core`, a line between key markers, is base64 and nothing else.
+fn is_base64(core: &str) -> bool {
+    !core.is_empty() && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// An armor header such as `Proc-Type: 4,ENCRYPTED`.
+fn is_armor_header(core: &str) -> bool {
+    core.split_once(": ").is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-'))
+}
+
+/// `body`, the text between two key markers, with its key material replaced,
+/// and how many lines of it. Every other line stays. A line break may be
+/// written `\n`, as in a key held in a JSON string.
+fn withhold_body(body: &str) -> (String, usize) {
+    // Each line as what precedes its core, the core, and what follows it.
+    let parts: Vec<(&str, &str, &str)> = body
+        .split_inclusive('\n')
+        .flat_map(|line| line.split_inclusive("\\n"))
+        .map(|piece| {
+            let edge = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | '|' | '#' | ',' | '\\');
+            let text = piece.strip_suffix("\\n").unwrap_or(piece);
+            let start = text.len() - text.trim_start_matches(edge).len();
+            let core = text[start..].trim_end_matches(edge);
+            (&piece[..start], core, &piece[start + core.len()..])
+        })
+        .collect();
+    // A body of nothing but key-shaped lines is a key, short last line and all.
+    let pure = parts.iter().all(|(_, core, _)| core.is_empty() || is_base64(core) || is_armor_header(core));
+    let key = |core: &str| {
+        let word = core.len() < 16 && core.bytes().all(|b| b.is_ascii_lowercase());
+        is_base64(core) && !word && (pure || core.len() >= KEY_LINE)
+    };
+    let (mut out, mut withheld, mut i) = (String::new(), 0, 0);
+    while i < parts.len() {
+        let (before, core, after) = parts[i];
+        if !key(core) {
+            out.extend([before, core, after]);
+            i += 1;
+            continue;
+        }
+        let mut last = i;
+        while parts.get(last + 1).is_some_and(|(_, core, _)| key(core)) {
+            last += 1;
+        }
+        let count = last - i + 1;
+        out.push_str(before);
+        out.push_str(&format!("[withheld: {count} {} of private key material]", if count == 1 { "line" } else { "lines" }));
+        out.push_str(parts[last].2);
+        withheld += count;
+        i = last + 1;
+    }
+    (out, withheld)
+}
+
+/// `text` with the material of each private key block replaced, and how
+/// many lines of it. A BEGIN with no matching END hides nothing.
+fn withhold_keys(text: &str) -> (String, usize) {
+    let (mut out, mut copied, mut lines) = (String::with_capacity(text.len()), 0, 0);
+    while let Some(body) = next_key_body(text, copied) {
+        let (masked, withheld) = withhold_body(&text[body.clone()]);
+        out.push_str(&text[copied..body.start]);
+        out.push_str(&masked);
+        lines += withheld;
+        copied = body.end;
+    }
+    out.push_str(&text[copied..]);
+    (out, lines)
 }
 
 fn mask_line(line: &str) -> String {
@@ -77,10 +319,11 @@ fn mask_line(line: &str) -> String {
         let cut = &line[at..at + width];
         let literal_secret = assigned_to.is_some()
             && word.len() >= 4
+            && !is_ordinary_value(word)
             && !matches!(cut, "(" | "$" | "`" | "{" | "[");
-        match literal_secret || is_credential(word) {
+        match literal_secret {
             true => masked.push_str(&withheld(word)),
-            false => masked.push_str(word),
+            false => masked.push_str(&mask_word(word)),
         }
         masked.push_str(cut);
         // `NAME=value`, `NAME="value"`: the next word is the value.
@@ -119,6 +362,67 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_strings_stay_and_secrets_go() {
+        let ordinary = [
+            "npm_config_registry=https://evil.example npm install",
+            "npm_package_version_of_the_workspace",
+            "ls sk-build/../../home/someone",
+            "cargo test -p sk-learn-contrib-utilities",
+            "git checkout sk-refactor-the-parser-again",
+            "git switch sk-release-2026-12-notes",
+            "KEY=/work/precious; rm -rf $KEY",
+            "SSH_KEY=~/.ssh/id_ed25519",
+            "KEY_FILE=./fixtures/test.pem",
+            "TOKEN=true",
+            "PASSWORD=none",
+            "TESTS_PASS=12",
+            "PWD=/home/someone/project",
+            "cd $PWD && echo $OLDPWD",
+            "python3 -m hf_transfer_download_model",
+            "hf_hub_download --repo org/name",
+            "ghp_pages_branch_name",
+            "sk_test_helpers_module_name",
+            "ssh -o StrictHostKeyChecking=no host",
+            "git log --format=%H -- src/token.rs",
+            "echo https://user@example.com/path",
+            "curl http://localhost:8080/a@b",
+            "MONKEY=banana",
+            "/usr/lib/python3/site-packages/sk-something-long-enough",
+        ];
+        for text in ordinary {
+            assert_eq!(mask_text(text), text);
+        }
+        let secrets = [
+            "sk-proj-0123456789abcdefABCD",
+            "sk-ant-api03-Zx9Qm2Lk8Jd4Hs6Ga1Fp",
+            "sk_live_0123456789abcdefABCD",
+            "sk_test_4eC39HqLyjWZpQ7a9bXy",
+            "rk_live_4eC39HqLyjWZpQ7a9bXy",
+            "ghp_0123456789abcdefghij0123456789abcdef",
+            "gho_16C7e42F292c6912E7710c838347Ae178B4a",
+            "github_pat_11ABCDE0000aBcDeFgHiJ_klmnopqrstuvwxyz0123456789",
+            "glpat-Example0Token1",
+            "xoxb-Example0Token1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyA1234567890abcdefghijklmnopqrstu",
+            "ya29.a0AfH6SMBx0123456789abcdefghij",
+            "hf_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345",
+            "npm_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+            "API_KEY=abc123def456",
+            "SMTP_PASS=hunter2hunter2",
+            "MYSQL_PWD=correct-horse",
+            "PGPASSWORD=battery.staple",
+            "CLIENT_SECRET=/Xy7Qm2Lk8Jd4Hs6Ga1Fp9aBc+d",
+            "DATABASE_URL=postgres://app:s3cretpw@db/x",
+            "ls build/ghp_0123456789abcdefghij0123456789abcdef",
+        ];
+        for text in secrets {
+            assert!(mask_text(text).contains("[withheld: looks like a secret"), "{text}: {}", mask_text(text));
+        }
+    }
+
+    #[test]
     fn script_text_keeps_its_code_and_loses_its_literals() {
         let text = "export API_KEY=abc123def\nTOKEN=\"hunter2hunter2\"\ncurl -H 'x: ghp_0123456789abcdefghij' u\n";
         let masked = mask_text(text);
@@ -128,6 +432,14 @@ mod tests {
             assert_eq!(mask_text(code), code);
         }
         let key = "a\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1\n-----END OPENSSH PRIVATE KEY-----\nz\n";
-        assert_eq!(mask_text(key), "a\n[withheld: a private key block]\nz\n");
+        assert_eq!(
+            mask_text(key),
+            "a\n-----BEGIN OPENSSH PRIVATE KEY-----\n[withheld: 1 line of private key material]\n-----END OPENSSH PRIVATE KEY-----\nz\n"
+        );
+        let json = r#"{"k":"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\nAoIBAQC7VJTU\n-----END PRIVATE KEY-----\n"}"#;
+        let masked = mask_text(json);
+        assert!(!masked.contains("MIIEvQ") && !masked.contains("AoIBAQ") && masked.contains(r#"\n-----END PRIVATE KEY-----"#), "{masked}");
+        let open = "# -----BEGIN RSA PRIVATE KEY-----\nrm -rf /work\n";
+        assert_eq!(mask_text(open), open, "no END hides nothing");
     }
 }
