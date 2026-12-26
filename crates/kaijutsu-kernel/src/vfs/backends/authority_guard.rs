@@ -73,8 +73,15 @@ struct Judge {
 }
 
 impl Judge {
-    /// Canonical host path `path` (mount-relative) resolves to.
+    /// Canonical host path `path` (mount-relative) resolves to. A path that
+    /// cannot be resolved is an error, never a path to judge.
     fn resolve(&self, path: &Path, mode: Resolve) -> VfsResult<PathBuf> {
+        let resolved = self.follow(path, mode)?;
+        LocalBackend::refuse_unresolved_parent(&resolved, path)?;
+        Ok(resolved)
+    }
+
+    fn follow(&self, path: &Path, mode: Resolve) -> VfsResult<PathBuf> {
         let rel = path.strip_prefix("/").unwrap_or(path);
         let full = self.root.join(rel);
         match mode {
@@ -688,6 +695,50 @@ mod tests {
         assert_refused(t.rename(&p("audio/harbor"), &p("harbor")).await, "rename audio/harbor");
         assert_eq!(std::fs::read_to_string(dir.join(AUTHORITY_FILE)).unwrap(), "secret\n");
         t.write_all(&p("audio/harbor/rc.toml"), b"r2\n").await.unwrap();
+    }
+
+    /// The guard refuses what it cannot resolve; it does not count on the
+    /// backend under it to do so.
+    #[test]
+    fn the_judge_refuses_a_path_it_cannot_resolve() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let judge = Judge { root: root.clone(), rc: root.join("rc"), state: Vec::new(), served: Vec::new() };
+        for mode in [Resolve::Follow, Resolve::Name] {
+            for path in ["missing/../file", "a/missing/../../file"] {
+                assert!(judge.resolve(Path::new(path), mode).is_err(), "{path}");
+            }
+        }
+    }
+
+    /// A `..` after a name that does not exist cannot be resolved, so no
+    /// operation may act on it: through a link, the host would create the
+    /// missing directory inside the link's target and land beside it, outside
+    /// the mount.
+    #[tokio::test]
+    async fn dotdot_after_a_missing_name_leaves_no_way_out_of_the_mount() {
+        let (t, rc) = rc().await;
+        let work = TempDir::new().unwrap();
+        std::fs::write(work.path().join("mine"), "m\n").unwrap();
+        symlink(rc.path().join("claude"), work.path().join("link")).unwrap();
+        t.mount("/work", AuthorityGuard::new(LocalBackend::new(work.path()), rc.path())).await;
+        let out = Path::new("/work/link/missing/../authority.toml");
+
+        assert!(t.write_all(out, b"x").await.is_err(), "write_all");
+        assert!(t.write_all_with_preimage(out, b"x", None).await.is_err(), "write_all_with_preimage");
+        assert!(t.create(Path::new("/work/link/missing/../made"), 0o644).await.is_err(), "create");
+        assert!(t.mkdir(Path::new("/work/link/missing/../made-dir"), 0o755).await.is_err(), "mkdir");
+        assert!(t.symlink(Path::new("/work/link/missing/../made-link"), Path::new("rc.toml")).await.is_err(), "symlink");
+        assert!(t.rename(Path::new("/work/mine"), Path::new("/work/link/missing/../moved")).await.is_err(), "rename");
+        assert!(t.link(Path::new("/work/mine"), Path::new("/work/link/missing/../hard")).await.is_err(), "link");
+
+        assert_eq!(std::fs::read_to_string(rc.path().join("claude/authority.toml")).unwrap(), "secret = true\n");
+        let mut names: Vec<_> = std::fs::read_dir(rc.path().join("claude"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["authority.toml", "create", "rc.toml"]);
     }
 
     #[tokio::test]

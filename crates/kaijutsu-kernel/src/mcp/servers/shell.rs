@@ -432,7 +432,7 @@ impl McpServerLike for ShellServer {
         };
 
         // Reserve before the admission mint, the gate's ask, and the pending
-        // path's receipt (`docs/resource-admission.md`, rule 1). A pending
+        // path's receipt. A pending
         // call drops the slot unspent: it runs nothing until an answer
         // executes it.
         let slot = dispatcher.kernel().reserve_runtime_slot().map_err(McpError::Protocol)?;
@@ -449,7 +449,7 @@ impl McpServerLike for ShellServer {
             // gate — a human is never asked to approve text that cannot be
             // rendered. `ShellGateBuildError` has exactly one variant and it
             // is `Parse`, so this is always the model's mistake to fix and
-            // never a fault: it takes the same D-28 `is_error` channel a
+            // never a fault: it takes the same `is_error` channel a
             // post-gate rejection takes, not `McpError::Protocol`.
             let mut spec = match crate::kj::shell_gate::build_shell_gate_spec_with_stdin(&parsed.command, parsed.stdin.clone()) {
                 Ok(spec) => spec,
@@ -838,7 +838,7 @@ mod tests {
             b"[global]\nuncovered = \"allow\"\n").await.unwrap();
     }
 
-    /// An approved `shell_write` ask runs in the approval worker, never in
+    /// An approved `shell` ask runs in the approval worker, never in
     /// the caller's retry: the retry is refused and the answer stays for the
     /// worker.
     fn assert_retry_leaves_it_to_the_worker(err: &McpError) {
@@ -846,7 +846,7 @@ mod tests {
         assert!(err.to_string().contains("approval worker"), "{err}");
     }
 
-    /// `shell_write` is gated, and `run_gate` never waits (`docs/gate-resume.md`): a test that calls
+    /// `shell` is gated, and `run_gate` never waits: a test that calls
     /// it synchronously gets `Pending`/`GatePending` back immediately, with
     /// nothing run, and a durable ask already sitting in the ledger. Answer
     /// that ask directly — no poll loop, no spawned task — the way a human
@@ -882,10 +882,9 @@ mod tests {
         row.request_id
     }
 
-    /// End-to-end through `broker.call_tool`: `facade:shell` alone (no `*`, no
-    /// instance grant) must let the model run a command through the SAFE tool.
-    /// Post-2026-08-17-flag-day, `facade:shell` is the unmarked/safe grant —
-    /// this is the tool a caller reaches for by default.
+    /// End-to-end through `broker.call_tool`: `facade:shell_readonly` alone
+    /// (no `*`, no instance grant) lets the model run a command through the
+    /// read-only tool.
     #[tokio::test]
     async fn facade_shell_runs_a_command_through_the_broker() {
         let (broker, d) = wired().await;
@@ -1166,10 +1165,8 @@ mod tests {
         assert!(crate::mcp::InstancePolicy::shell_call_timeout(&policy) > policy.shell_command_max);
     }
 
-    /// The mirror on the hot side: `facade:shell_write` alone must let the
-    /// model run a command through the mutating tool, under its new name.
-    /// Director explicitly holds both facades post-flag-day (the operator's
-    /// console wants the safe tool by default and the hot one available).
+    /// `facade:shell` with the `exec` authority runs a host command through
+    /// the `shell` tool.
     #[tokio::test]
     async fn facade_shell_write_runs_a_command_through_the_broker() {
         let (broker, d) = wired().await;
@@ -1216,15 +1213,12 @@ mod tests {
     }
 
 
-    /// **Slice 1 spec test.** An uncovered `shell_write` submission escalates
+    /// An uncovered `shell` submission escalates
     /// and returns IMMEDIATELY, refusing — proven through the real
     /// `ShellServer` → `build_shell_gate_spec` → `run_gate` wiring, not just
     /// `run_gate` in isolation (`kj::gate`'s own
     /// `an_uncovered_multi_statement_submission_escalates` covers the
-    /// underlying mechanism). Nothing here times out (`docs/gate-resume.md`
-    /// — `run_gate` never waits): a rename of the old
-    /// `shell_write_with_no_answer_escalates_and_times_out_refusing_the_call`,
-    /// which pinned a wait that no longer exists.
+    /// underlying mechanism). Nothing here times out: `run_gate` never waits.
     /// The POST-gate half of the same rule: a program that parses, passes
     /// the gate, and is then refused by kaish's validator.
     ///
@@ -1344,7 +1338,7 @@ mod tests {
         );
     }
 
-    /// **Slice 1 spec test.** A multi-statement `shell_write` submission a
+    /// A multi-statement `shell` submission a
     /// human denies refuses the WHOLE call — the gate runs entirely before
     /// `execute_with_options` is ever called for this submission, so there
     /// is no partial-execution window to prove separately; this asserts the
@@ -1397,8 +1391,8 @@ mod tests {
         assert!(err.to_string().contains("assigned reviewer"), "{err}");
     }
 
-    /// **Slice 1 spec test — required.** `kj ledger` (the SAME verb `kj cc
-    /// send`'s ask is answered through) must see and answer a `shell_write`
+    /// `kj ledger` (the SAME verb `kj cc
+    /// send`'s ask is answered through) must see and answer a `shell`
     /// ask with no special-casing by origin: one answering surface for
     /// every gated producer. No concurrency needed any more: the first call
     /// escalates and returns with the ask already durable, `kj ledger`
@@ -1561,7 +1555,7 @@ mod tests {
         );
     }
 
-    /// `cwd` names the shell's directory after a `shell_write` call that
+    /// `cwd` names the shell's directory after a `shell` call that
     /// changed it, and is null after one that did not. The read-only shell
     /// discards a `cd`, so it never reports one.
     #[tokio::test]
@@ -2005,11 +1999,8 @@ mod tests {
         );
     }
 
-    /// The toolie's post-flag-day loadout: `facade:shell` (and NOT
-    /// `facade:shell_write`). It must see exactly the safe `shell` tool and
-    /// NOT the hot `shell_write` — one shell or the other, never both, for a
-    /// narrow role. `read_only_shell`/`facade:shell_readonly` are retired
-    /// names as of the 2026-08-17 flag day.
+    /// A loadout with `facade:shell_readonly` alone sees the `shell_readonly`
+    /// tool and not `shell`: one shell or the other for a narrow role.
     #[tokio::test]
     async fn safe_role_sees_only_the_shell_tool() {
         let (broker, d) = wired().await;
@@ -2024,16 +2015,16 @@ mod tests {
         let visible = broker.list_visible_tools(ctx_id, &cc).await.unwrap();
         assert!(
             visible.iter().any(|(name, _)| name == "shell_readonly"),
-            "facade:shell must expose the safe shell tool: {visible:?}"
+            "facade:shell_readonly must expose shell_readonly: {visible:?}"
         );
         assert!(
             !visible.iter().any(|(name, _)| name == "shell"),
-            "facade:shell must NOT expose the hot shell_write tool: {visible:?}"
+            "facade:shell_readonly must NOT expose shell: {visible:?}"
         );
     }
 
-    /// The mirror: a `facade:shell_write` (hot) role sees `shell_write` and
-    /// NOT `shell`. Together with the test above, this is the "one shell or
+    /// The mirror: `facade:shell` alone sees `shell` and not
+    /// `shell_readonly`. Together with the test above, this is the "one shell or
     /// the other" invariant for the narrow roles.
     #[tokio::test]
     async fn shell_write_role_does_not_see_the_safe_shell() {
@@ -2049,11 +2040,11 @@ mod tests {
         let visible = broker.list_visible_tools(ctx_id, &cc).await.unwrap();
         assert!(
             visible.iter().any(|(name, _)| name == "shell"),
-            "facade:shell_write must expose the hot shell tool: {visible:?}"
+            "facade:shell must expose shell: {visible:?}"
         );
         assert!(
             !visible.iter().any(|(name, _)| name == "shell_readonly"),
-            "facade:shell_write must NOT expose the safe shell tool: {visible:?}"
+            "facade:shell must NOT expose shell_readonly: {visible:?}"
         );
     }
 
@@ -2085,7 +2076,7 @@ mod tests {
     }
 
     /// The read-only shell's refusals of a host program and of a git write
-    /// name `shell_write`, so a model learns the write path from the refusal
+    /// name `shell`, so a model learns the write path from the refusal
     /// instead of probing for it.
     #[tokio::test]
     async fn read_only_refusals_name_shell_write() {
@@ -2102,7 +2093,7 @@ mod tests {
                 .expect("a refused command is a tool result, not a fault");
             assert!(result.is_error, "{command} must fail on the read-only shell: {result:?}");
             let streams = streams_of(&result);
-            assert!(streams.contains("with `shell`"), "{command}: the refusal must name shell_write: {streams}");
+            assert!(streams.contains("with `shell`"), "{command}: the refusal must name `shell`: {streams}");
         }
 
         let result = broker.call_tool(call("cat /nonexistent-rohint"), &cc, CancellationToken::new()).await.unwrap();
@@ -2134,50 +2125,43 @@ mod tests {
         let result = broker.call_tool(call(&found), &cc, CancellationToken::new()).await.unwrap();
         let streams = streams_of(&result);
         assert!(result.is_error && !streams.contains("uid="), "the read-only shell must not run {found}: {streams}");
-        assert!(streams.contains("with `shell`"), "the refusal must name shell_write: {streams}");
+        assert!(streams.contains("with `shell`"), "the refusal must name `shell`: {streams}");
     }
 
-    /// A context
-    /// bound to the OLD `facade:shell` grant (a stale rc script, a cached
-    /// binding, a model's habit — nobody updated it for the flag day) must
-    /// see the mutating tool disappear and the safe one take over under the
-    /// name `shell` — capability LOSS, never a capability leak. Pins the
-    /// "wrong-but-safe, never wrong-but-dangerous" direction the rename must
-    /// fail in.
+    /// A `facade:shell_readonly` grant gives no way to the writable `shell`
+    /// tool, visible or callable.
     #[tokio::test]
     async fn stale_facade_shell_grant_loses_write_keeps_the_name() {
         let (broker, d) = wired().await;
         let principal = PrincipalId::new();
         let ctx_id = register_context(&d, Some("stale"), None, principal);
 
-        // The stale grant: whatever an old rc script or cached binding still
-        // says, unaware anything changed.
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell_readonly".into()));
         broker.set_binding(ctx_id, binding).await.unwrap();
         let cc = CallContext::new(principal, ctx_id, SessionId::new(), d.kernel_id());
 
-        // The mutating tool is gone: neither visible...
+        // The writable tool is neither visible...
         let visible = broker.list_visible_tools(ctx_id, &cc).await.unwrap();
         assert!(
             !visible.iter().any(|(name, _)| name == "shell"),
-            "a stale facade:shell grant must not expose shell_write: {visible:?}"
+            "facade:shell_readonly must not expose shell: {visible:?}"
         );
         // ...nor callable.
         let err = broker
             .call_tool(call_write("echo should-not-run"), &cc, CancellationToken::new())
             .await
-            .expect_err("a stale facade:shell grant must not reach the mutating tool");
+            .expect_err("facade:shell_readonly must not reach shell");
         assert!(
             matches!(err, McpError::CapabilityDenied { .. }),
             "expected CapabilityDenied, got {err:?}"
         );
 
-        // The name "shell" still works — routed to the safe tool now.
+        // The read-only tool works.
         let result = broker
             .call_tool(call("echo still-works"), &cc, CancellationToken::new())
             .await
-            .expect("the stale grant must still reach the safe tool under the name `shell`");
+            .expect("the grant must reach shell_readonly");
         assert!(!result.is_error);
         match result.content.first().expect("content") {
             _ => {
@@ -2187,20 +2171,16 @@ mod tests {
         }
     }
 
-    /// **Slice 3 spec test 2**: a context newly granted `facade:shell_write`
-    /// (plus the `exec` authority — external spawning is gated on that
-    /// authority independent of which facade is granted, see
-    /// `EmbeddedKaish::for_context`) gets exactly
-    /// what `builtin.shell` provided before the flag day, under the new name
-    /// — proven with a real external binary (`id`), not just a kaish
-    /// builtin, so the assertion actually exercises `ExternalExec::Allow`,
-    /// not merely that a command ran.
+    /// `facade:shell` with the `exec` authority (host spawning is gated on
+    /// that authority, see `EmbeddedKaish::for_context`) runs a real external
+    /// binary (`id`), not just a kaish builtin, so the assertion exercises
+    /// `ExternalExec::Allow`.
     ///
     /// The `exec` grant must land on TWO brokers: `wired()`'s standalone
     /// broker (what `call_tool` gates against) AND `d.kernel().broker()`
     /// (what `EmbeddedKaish::for_context`'s exec-authority check reads,
     /// via `self.kernel().broker()` — a different `Arc<Broker>` than the one
-    /// `ShellServer` was registered on for the *synchronous* path; the
+    /// `ShellServer` was registered on for the *synchronous* path).
     #[tokio::test]
     async fn shell_write_grant_gets_full_external_exec_under_the_new_name() {
         let (broker, d) = wired().await;
@@ -2235,14 +2215,10 @@ mod tests {
         );
     }
 
-    /// **Slice 3 spec test 3 — the fail-safe pin.** A stale `"shell"` request
-    /// must NEVER reach `ExternalExec::Allow`, full stop, regardless of what
-    /// the caller intended. Same real-binary probe as the test above (`id`),
-    /// same real host mount, but through the safe tool under a bare
-    /// `facade:shell` grant — the output must NOT show a real spawn. `exec`
-    /// is granted too (which no real safe-only role would have) to prove the
-    /// refusal is structural on the tool identity, not merely a missing
-    /// authority that a different rc grant could paper over.
+    /// The read-only tool under a `facade:shell_readonly` grant never reaches
+    /// `ExternalExec::Allow`. Same real-binary probe as the test above (`id`)
+    /// on the same real host mount. `exec` is granted too, to prove the
+    /// refusal follows from the tool and not from a missing authority.
     #[tokio::test]
     async fn stale_shell_name_never_reaches_external_exec_allow() {
         let (broker, d) = wired().await;
@@ -2355,9 +2331,8 @@ mod tests {
         assert_eq!(progress.expect("running jobs expose completed statement output"), b"first\n");
     }
 
-    /// A full worker pool refuses a gated `shell_write` before the gate
-    /// writes its ask or the pending path registers a receipt
-    /// (`docs/resource-admission.md`, rule 1). Background calls once
+    /// A full worker pool refuses a gated `shell` before the gate
+    /// writes its ask or the pending path registers a receipt. Background calls once
     /// returned Waiting with no reservation at all; calls that wait were
     /// refused after the ask was already durable and redeemable.
     #[tokio::test]

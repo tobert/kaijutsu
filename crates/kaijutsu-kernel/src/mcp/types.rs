@@ -1,4 +1,4 @@
-//! Kernel newtype wrappers at the broker API boundary (D-10).
+//! Kernel newtype wrappers at the broker API boundary.
 //!
 //! `rmcp` types are used at the wire — external transport and virtual-server
 //! return values. The broker API exposes kaijutsu newtype wrappers so a future
@@ -62,7 +62,7 @@ pub struct KernelCallParams {
 }
 
 /// Uniform tool result. `is_error` is the channel by which all LLM-visible
-/// failures surface (D-28); non-error completions carry `content` entries.
+/// failures surface; non-error completions carry `content` entries.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct KernelToolResult {
     pub is_error: bool,
@@ -96,7 +96,7 @@ pub enum ToolContent {
     Json(serde_json::Value),
 }
 
-/// Broker-level view of a single MCP resource advertised by a server (Phase 3).
+/// Broker-level view of a single MCP resource advertised by a server.
 #[derive(Clone, Debug)]
 pub struct KernelResource {
     pub instance: InstanceId,
@@ -144,7 +144,7 @@ pub enum Health {
     Down { reason: String },
 }
 
-/// Logging severity on notifications (§4.1).
+/// Logging severity on notifications.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LogLevel {
     Trace,
@@ -154,7 +154,7 @@ pub enum LogLevel {
     Error,
 }
 
-/// Coalescer key axis (§5.3).
+/// Coalescer key axis.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum NotifKind {
     ToolsChanged,
@@ -164,9 +164,9 @@ pub enum NotifKind {
     Elicitation,
 }
 
-/// Elicitation request reserved as a notification variant (D-25). Nothing
-/// wires this up in Phase 1; the seat exists so external servers can emit
-/// without a type-shape break when live handling arrives.
+/// Elicitation request reserved as a notification variant. Nothing
+/// answers it yet; the seat exists so external servers can emit without a
+/// type-shape break when live handling arrives.
 #[derive(Clone, Debug)]
 pub struct ElicitationRequest {
     pub message: Cow<'static, str>,
@@ -174,8 +174,6 @@ pub struct ElicitationRequest {
 }
 
 /// Broker-published notification envelope surfaced to downstream consumers.
-/// In Phase 1 nothing subscribes; the channel exists so the broker can be
-/// wired before Phase 2 adds emission.
 #[derive(Clone, Debug)]
 pub enum KernelNotification {
     ToolsChanged { instance: InstanceId },

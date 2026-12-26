@@ -92,7 +92,7 @@ pub trait McpServerLike: Send + Sync + 'static {
 
     /// Subscribe to update notifications for a resource URI.
     /// Idempotent at the caller's layer; the broker tracks per-context
-    /// subscription state and calls `unsubscribe` on binding drop (D-44).
+    /// subscription state and calls `unsubscribe` on binding drop.
     async fn subscribe(&self, _uri: &str, _ctx: &CallContext) -> McpResult<()> {
         Err(McpError::Unsupported)
     }

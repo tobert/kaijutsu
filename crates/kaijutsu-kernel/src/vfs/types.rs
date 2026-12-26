@@ -46,7 +46,7 @@ pub struct FileAttr {
     /// Last modification time. **Display only** — for `ls -l`, SFTP attrs, and
     /// human-facing tools. Coherence decisions use [`generation`], not mtime,
     /// because mtime is wall-clock and can collide within a tick or step
-    /// backward. See the module docs and `docs/sftp.md`.
+    /// backward. See the module docs.
     ///
     /// [`generation`]: FileAttr::generation
     pub mtime: SystemTime,
@@ -182,8 +182,7 @@ impl DirEntry {
 }
 
 /// One node of a [`MountTable::snapshot`](super::mount::MountTable::snapshot)
-/// walk — the FSN world's stage-0/1 kernel plumbing (`docs/scenes/vfs.md`
-/// "Kernel plumbing: enumeration + fsnotify"). Mirrors the capnp
+/// walk — the FSN world's stage-0/1 kernel plumbing. Mirrors the capnp
 /// `SnapshotNode` wire struct field-for-field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotNode {
@@ -200,8 +199,7 @@ pub struct SnapshotNode {
     /// Real child count of a directory, even when [`Self::children`] was cut
     /// short by depth or the entry cap. `0` for files/symlinks.
     pub child_count: u32,
-    /// gitignore CLASSIFICATION — metadata, never a filter (see
-    /// `docs/scenes/vfs.md`: "gitignored wastes get weather"). Real for
+    /// gitignore CLASSIFICATION — metadata, never a filter. Real for
     /// LocalBackend-backed subtrees; always `false` for virtual/document
     /// backends (no gitignore semantics there). See
     /// [`MountTable::snapshot`](super::mount::MountTable::snapshot) doc for
@@ -222,8 +220,7 @@ pub struct SnapshotNode {
     /// `true` when the walk was *refused* here: the node's listing (or, for
     /// a stubbed child, its attributes) came back permission-denied. Distinct
     /// from [`Self::truncated_here`] — a cut is the walker's own budget, a
-    /// denial is the filesystem saying no, and the world renders that seam
-    /// (`docs/scenes/vfs.md` "truth seams") rather than the whole walk
+    /// denial is the filesystem saying no, and the world renders that seam rather than the whole walk
     /// failing over one root-only directory. `child_count` stays 0
     /// (unknowable behind the refusal).
     pub denied: bool,
@@ -453,8 +450,7 @@ mod tests {
     }
 }
 
-/// What serves a mount, as a refused write lists it (`docs/mounts.md`,
-/// "When a write is refused").
+/// What serves a mount, as a refused write lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountKind {
     /// A host directory.

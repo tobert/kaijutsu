@@ -88,8 +88,7 @@ impl LocalBackend {
         self.read_only = read_only;
     }
 
-    /// Mark this mount opaque to ambient sweeps (`opaque_to_sweeps` —
-    /// `docs/scenes/vfs.md`). The mount stays directly readable (`kj ls`,
+    /// Mark this mount opaque to ambient sweeps (`opaque_to_sweeps`). The mount stays directly readable (`kj ls`,
     /// SFTP, an explicit dive); only the FSN backdrop/world walk stops at
     /// this node instead of descending. Intended for host directories whose
     /// listing is a live view of kernel-process state rather than a real
@@ -219,6 +218,17 @@ impl LocalBackend {
         Ok(())
     }
 
+    /// A `..` that follows a missing name survives resolution, and nothing
+    /// can say where it leads: creating the missing parents would create
+    /// them inside a link's target and then climb beside it. The host answers
+    /// such a path `ENOENT`, so refuse it before any I/O.
+    pub(crate) fn refuse_unresolved_parent(resolved: &Path, asked: &Path) -> VfsResult<()> {
+        if resolved.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(VfsError::not_found(asked.display().to_string()));
+        }
+        Ok(())
+    }
+
     /// Resolve a relative path to an absolute path within the root.
     ///
     /// Returns an error if the path escapes the root (via `..`).
@@ -256,6 +266,7 @@ impl LocalBackend {
         .await
         .map_err(|e| VfsError::other(format!("resolve: blocking task join failed: {e}")))?;
 
+        Self::refuse_unresolved_parent(&canonical, path)?;
         // Verify we haven't escaped the root
         if !canonical.starts_with(&canonical_root) {
             return Err(VfsError::path_escapes_root(format!(
@@ -302,6 +313,7 @@ impl LocalBackend {
         .await
         .map_err(|e| VfsError::other(format!("resolve_nofollow: blocking task join failed: {e}")))?;
 
+        Self::refuse_unresolved_parent(&resolved, path)?;
         if !resolved.starts_with(&canonical_root) {
             return Err(VfsError::path_escapes_root(format!(
                 "{} is not under {}",
@@ -1522,9 +1534,9 @@ mod tests {
     //
     // These mirror the rows `kaish_vfs::conformance` pins for the same
     // resolver shape, which both trees shipped from a common ancestor. The
-    // policy each operation follows is stated on the operation itself; see
-    // `docs/config-namespace.md` for why the composed rc tree makes the
-    // follow/no-follow split load-bearing rather than academic.
+    // policy each operation follows is stated on the operation itself. The composed
+    // rc tree, which links shared scripts, makes the follow/no-follow split
+    // load-bearing.
 
     /// `rmdir` on the mount root removes the mount itself when it happens to
     /// be empty. `MemoryBackend` refuses this explicitly, so the two backends

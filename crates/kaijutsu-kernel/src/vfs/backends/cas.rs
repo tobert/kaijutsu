@@ -3,7 +3,7 @@
 //! Mounted at `/v/cas`, this renders the CAS object pool as immutable files so
 //! every surface that reaches the kernel `MountTable` — kaish, the file tools,
 //! the Bevy app, **and** SFTP — can `ls`/`cat`/fetch an object by hash without a new
-//! RPC. It is the substrate for client CAS sync (`docs/slash-v.md` track B): a
+//! RPC. It is the substrate for client CAS sync: a
 //! clip sink resolves media from a local XDG cache and pulls misses from here.
 //!
 //! ```text
@@ -12,8 +12,8 @@
 //!     └── <full-hash>  # the raw bytes, immutable; leaf name is the FULL 32-hex hash
 //! ```
 //!
-//! A greppable `index` TSV (`hash  mime  size  path`) is designed in
-//! `docs/slash-v.md` but **not shipped**: nothing consumes it yet (the client
+//! A greppable `index` TSV (`hash  mime  size  path`) is not
+//! provided: nothing consumes it yet (the client
 //! resolver addresses objects by exact hash, never by browsing), and a naive
 //! walk-the-pool-per-read index is under-designed for scale. It lands with a
 //! real consumer and a cache (keyed on a pool-version stamp, or split per
@@ -22,8 +22,7 @@
 //! ## Read-only by construction, not by flag
 //!
 //! Every mutating op returns [`VfsError::ReadOnly`] from the backend itself.
-//! Ingest stays `kj cas put` (see `docs/slash-v.md` "Ingest"); this tree never
-//! writes.
+//! Ingest stays `kj cas put`; this tree never writes.
 //!
 //! ## Sharding — leading two hex chars (unlike contexts)
 //!
@@ -42,13 +41,13 @@
 //! caching client never needs invalidation), and reads are plain offset/length
 //! passthrough — no snapshot-at-open apparatus, no symlinks.
 
-use async_trait::async_trait;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kaijutsu_cas::{ContentHash, FileStore};
 
-use crate::vfs::{DirEntry, FileAttr, SetAttr, StatFs, VfsError, VfsOps, VfsResult};
+use super::segments;
+use crate::vfs::{DirEntry, FileAttr, VfsError, VfsResult};
 
 /// Coherence stamp for every object leaf. Objects are immutable — a hash names one
 /// byte string forever — so the generation is a nonzero constant: a caching
@@ -76,27 +75,11 @@ impl CasFs {
         Self { store }
     }
 
-    /// Split a mount-relative path into clean `Normal` segments, resolving
-    /// `.`/`..` and never escaping above the mount root.
-    fn segments(path: &Path) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for c in path.components() {
-            match c {
-                Component::Normal(s) => out.push(s.to_string_lossy().to_string()),
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            }
-        }
-        out
-    }
-
     /// Resolve a mount-relative path to a pool node, or `NotFound` for anything
     /// that can't name one (a bad shard, a non-hash leaf, a shard/prefix
     /// mismatch, or depth > 2).
     fn resolve(&self, path: &Path) -> VfsResult<Resolved> {
-        let segs = Self::segments(path);
+        let segs = segments(path);
         match segs.as_slice() {
             [] => Ok(Resolved::Root),
             [shard] => {
@@ -144,14 +127,14 @@ impl CasFs {
 /// reads an object only by the second, so checking one alone would let a
 /// spelling skip the record.
 pub fn object_at(path: &Path) -> Option<ContentHash> {
-    let root = CasFs::segments(Path::new(kaijutsu_types::paths::CAS_ROOT));
-    let lexical = CasFs::segments(path);
+    let root = segments(Path::new(kaijutsu_types::paths::CAS_ROOT));
+    let lexical = segments(path);
     let text = path.to_string_lossy();
     let absolute = if text.starts_with('/') { text.into_owned() } else { format!("/{text}") };
     let mounted = absolute
         .strip_prefix(kaijutsu_types::paths::CAS_ROOT)
         .filter(|rest| rest.starts_with('/'))
-        .map(|rest| CasFs::segments(Path::new(rest)));
+        .map(|rest| segments(Path::new(rest)));
     lexical
         .strip_prefix(root.as_slice())
         .and_then(object_named)
@@ -174,8 +157,7 @@ fn dir_attr() -> FileAttr {
     FileAttr::directory(0o555)
 }
 
-#[async_trait]
-impl VfsOps for CasFs {
+read_only_vfs!(CasFs {
     async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
         match self.resolve(path)? {
             Resolved::Root => Ok(dir_attr()),
@@ -284,72 +266,15 @@ impl VfsOps for CasFs {
     async fn readlink(&self, path: &Path) -> VfsResult<PathBuf> {
         // No symlinks in the pool.
         Err(VfsError::NotASymlink(
-            Self::segments(path).join("/"),
+            segments(path).join("/"),
         ))
     }
-
-    // ── writes: read-only by construction ──────────────────────────────────
-
-    async fn write(&self, _path: &Path, _offset: u64, _data: &[u8]) -> VfsResult<u32> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn create(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn mkdir(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn unlink(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn rmdir(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn rename(&self, _from: &Path, _to: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn truncate(&self, _path: &Path, _size: u64) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn setattr(&self, _path: &Path, _attr: SetAttr) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn symlink(&self, _path: &Path, _target: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn link(&self, _oldpath: &Path, _newpath: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    // ── metadata ────────────────────────────────────────────────────────────
-
-    fn read_only(&self) -> bool {
-        true
-    }
-
-    async fn statfs(&self) -> VfsResult<StatFs> {
-        Ok(StatFs::default())
-    }
-
-    async fn real_path(&self, _path: &Path) -> VfsResult<Option<PathBuf>> {
-        // The backend maps onto real host files, but exposing the host path
-        // would let callers bypass the read-only virtual abstraction.
-        Ok(None)
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::{SetAttr, VfsOps};
     use kaijutsu_cas::ContentStore;
     use tempfile::TempDir;
 

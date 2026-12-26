@@ -1,12 +1,11 @@
-//! `ContextToolBinding` — per-context capability allow-set and sticky naming
-//! (§4.2, D-20).
+//! `ContextToolBinding` — per-context capability allow-set and sticky naming.
 //!
 //! A binding is the **positive** allow-set a context may use. It is
 //! **deny-by-default**: an empty binding grants nothing. Permissiveness is
 //! expressed explicitly — `all_instances` ("*"), `all_facades` ("facade:*") —
 //! so there is no "empty means allow everything" sentinel to forget a guard
 //! around. The binding also preserves the tool names the LLM has already seen
-//! across mutations (sticky `Auto` resolution, D-20).
+//! across mutations (sticky `Auto` resolution).
 //!
 //! One predicate, [`ContextToolBinding::allows`], answers every enforcement
 //! question (broker `call_tool`, `list_visible_tools`, and the facade gate at
@@ -39,16 +38,13 @@ pub type ResolvedName = (InstanceId, String);
 /// the player's alone: no MCP tool, `kj` verb, or editor session reaches it
 /// (`docs/issues.md`, "The compose draft is the player's alone").
 ///
-/// `shell` is the unmarked, SAFE facade
-/// (`ExternalExec::Deny`) — the name a caller reaches for by default has to be
-/// the one that cannot hurt anything. `shell_write` is the hot, mutating
-/// facade (`ExternalExec::Allow`), granted not default. There is no
-/// The `shell`/`shell_readonly` facades additionally **project** the in-kernel
-/// `builtin.shell`/`builtin.shell_readonly` broker tools (see
-/// [`FACADE_PROJECTED_INSTANCES`]) so the native LLM agent — whose tool
-/// roster is built from broker tools, not facades — gets a shell. The facade
-/// bit gates all three reach paths (human box, external MCP, in-kernel tool)
-/// so shell policy stays single-axis per character.
+/// `shell` and `shell_readonly` also **project** the in-kernel `builtin.shell`
+/// and `builtin.shell_readonly` broker tools (see
+/// [`FACADE_PROJECTED_INSTANCES`]) so the native LLM agent, whose tool roster
+/// is built from broker tools, not facades, gets a shell. The facade bit gates
+/// all three reach paths (human box, external MCP, in-kernel tool) so shell
+/// policy stays single-axis per character. Host programs run only in `shell`,
+/// and only with the `exec` authority; `shell_readonly` runs none.
 pub const KNOWN_FACADES: &[&str] =
     &["shell", "shell_readonly", "edit_input", "submit_input", "commit_capture"];
 
@@ -209,7 +205,7 @@ pub enum Capability {
     /// VFS entirely (real syscalls on the real host), so the roles that don't
     /// need it (musician, toolie) never carry the footgun.
     Exec,
-    /// May *write* through the kernel-owned interactive editor (`docs/vi.md`)
+    /// May *write* through the kernel-owned interactive editor
     /// — `kj vi save`, and a `kj vi keys` batch that submits a write
     /// (`:w`, `:w!`, `:wq`, `:x`, `ZZ`). `open`/`keys` otherwise/`state`/
     /// `quit`/`list` stay ungated: opening and reading the buffer is benign,
@@ -246,7 +242,7 @@ pub enum Capability {
     ///
     /// `resume` carries a further rule this capability cannot express on
     /// its own: kaijutsu's own agents must never bring a seppuku'd kernel
-    /// back. See `docs/system-verbs.md`.
+    /// back.
     System,
     /// The kaijutsu administration verbs: `kj ledger`, `rc`, `binding`,
     /// `character`, `backend`, `config`, `transport`, and the rest of the table
@@ -387,7 +383,7 @@ pub struct ContextToolBinding {
     /// implied by `all_instances`.
     #[serde(default)]
     pub binding_admin: bool,
-    /// Instance-wide grants; order is a tiebreaker for name resolution (§4.2).
+    /// Instance-wide grants; order is a tiebreaker for name resolution.
     pub allowed_instances: Vec<InstanceId>,
     /// Tool-granular grants — `(instance, tool)` pairs allowed even when the
     /// whole instance is not. Lets a role allow `builtin.file:read` without
@@ -800,12 +796,9 @@ impl ContextToolBinding {
             }
         }
         // Facade-projected builtins are candidates when their backing facade is
-        // granted, so `list_visible_tools` selects the server for facade-only
-        // loadouts (`director` holds `facade:shell`/`facade:shell_write` but no
-        // instance grant and no `*`; wrong at HEAD before this fix — `musician`
-        // grants NO shell facade at all, see
-        // `assets/defaults/rc/musician/create/S10-binding.kai`). Without this
-        // the projected instance would never reach the per-tool filter.
+        // granted, so `list_visible_tools` selects the server for a facade-only
+        // loadout (no instance grant, no `*`). Without this the projected
+        // instance would never reach the per-tool filter.
         for (inst, facade) in FACADE_PROJECTED_INSTANCES {
             let id = InstanceId::new(*inst);
             if self.facade_granted(facade) && !out.contains(&id) {
@@ -820,7 +813,7 @@ impl ContextToolBinding {
     }
 
     /// Merge a freshly-computed `(instance, tool) → visible_name` map into
-    /// the sticky `name_map`. Existing entries win (D-20).
+    /// the sticky `name_map`. Existing entries win.
     pub fn apply_resolutions(&mut self, resolutions: Vec<(ResolvedName, String)>) {
         let mut already_resolved: std::collections::HashSet<ResolvedName> =
             self.name_map.values().cloned().collect();
@@ -1442,7 +1435,7 @@ mod tests {
         assert_eq!(
             b.resolve("read"),
             Some(&(a, "read".into())),
-            "sticky resolution was overwritten (D-20 violation)"
+            "sticky resolution was overwritten"
         );
         assert!(b.resolve("renamed").is_none());
     }

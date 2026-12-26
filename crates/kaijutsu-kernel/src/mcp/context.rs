@@ -1,7 +1,7 @@
-//! `CallContext` — explicit execution context for every tool call (§4.1).
+//! `CallContext` — explicit execution context for every tool call.
 //!
-//! No thread-locals (D-12). For external MCPs, a documented subset flows via
-//! MCP `_meta` under the `io.kaijutsu.v1.*` namespace (§5.4, D-11).
+//! No thread-locals. For external MCPs, a documented subset flows via
+//! MCP `_meta` under the `io.kaijutsu.v1.*` namespace.
 
 use std::path::PathBuf;
 
@@ -18,7 +18,7 @@ pub struct CallContext {
     pub inv: Invocation,
     pub kernel_id: KernelId,
     /// Working directory for file-touching tools. `None` means filesystem
-    /// tools must reject (§4.1).
+    /// tools must reject.
     pub cwd: Option<PathBuf>,
     /// This invocation publishes a transcript pair before approval delivery.
     pub publishes_pair: bool,

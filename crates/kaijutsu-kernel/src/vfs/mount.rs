@@ -17,7 +17,7 @@ use super::ops::{FilePreimage, VfsOps};
 use super::types::{DirEntry, FileAttr, FileType, SetAttr, SnapshotNode, SnapshotResult, StatFs};
 
 /// Baseline listing-generation for a directory never observed to mutate
-/// since kernel boot (stage-1 groundwork, `docs/scenes/vfs.md`). Nonzero so a
+/// since kernel boot. Nonzero so a
 /// client can tell "kernel reports live generation 1" apart from `0`, which
 /// stays reserved — matching [`FileAttr::generation`]'s convention — for
 /// "unknown / never observed".
@@ -25,8 +25,7 @@ pub const BASELINE_GENERATION: u64 = 1;
 
 /// Hard ceiling on nodes returned by a single [`MountTable::snapshot`] call,
 /// regardless of the caller's requested `max_entries` — walking `/` with no
-/// cap must be structurally impossible (`docs/scenes/vfs.md` stage-0
-/// plumbing). Generous enough for a meaningful LOD chunk, small enough to
+/// cap must be structurally impossible. Generous enough for a meaningful LOD chunk, small enough to
 /// bound one reply's memory/wire size.
 pub const SNAPSHOT_MAX_ENTRIES: u32 = 5_000;
 
@@ -58,8 +57,7 @@ pub struct MountTable {
     mounts: RwLock<BTreeMap<PathBuf, Arc<dyn VfsOps>>>,
     /// When true, mount() is rejected.
     frozen: AtomicBool,
-    /// Per-directory listing-generation stamps (stage-1 groundwork,
-    /// `docs/scenes/vfs.md`), keyed by the directory's normalized full VFS
+    /// Per-directory listing-generation stamps, keyed by the directory's normalized full VFS
     /// path — this table is the chokepoint every mutating op funnels
     /// through, so tracking generations here (rather than per-backend) sees
     /// every VFS-mediated structural change regardless of which backend owns
@@ -165,8 +163,7 @@ impl MountTable {
     /// it, while naming the path still does: `getattr`, `readdir`, and
     /// reads of the path and everything under it are unchanged. Walks reach
     /// a tree only through listings, so this is what keeps an accidental
-    /// `grep -r PATTERN /` out of `/proc` (`docs/mounts.md`, "Unlisted
-    /// paths"). It hides; it does not deny.
+    /// `grep -r PATTERN /` out of `/proc`. It hides; it does not deny.
     ///
     /// Returns `false` if the table is frozen.
     pub async fn unlist(&self, path: impl AsRef<Path>) -> bool {
@@ -197,7 +194,6 @@ impl MountTable {
     /// that contains `path` and where kaijutsu can write. Every mount is
     /// listed when there are at most [`REFUSAL_MOUNT_ROWS`]; otherwise the
     /// writable mounts and the containing one, with a count of the rest.
-    /// `docs/mounts.md`, "When a write is refused".
     pub async fn read_only_refusal(&self, path: &Path) -> VfsError {
         let path = Self::normalize_mount_path(path.to_path_buf());
         let (mount, mount_read_only) = match self.owner_of(&path).await {
@@ -317,7 +313,7 @@ impl MountTable {
                 roots.into_iter().map(|(point, root)| (point, root.canonicalize().unwrap_or(root))).collect();
             let mut found = Vec::new();
             for host in hosts {
-                let resolved = super::config_writes::resolve_host(&host, reach);
+                let resolved = super::config_writes::resolve_host(&host, reach)?;
                 // Removing or moving a directory above a tree takes the tree with it.
                 if let Some((point, _)) = roots.iter().find(|(_, root)| root.starts_with(&resolved) && *root != resolved) {
                     found.push((point.clone(), point.clone()));
@@ -334,11 +330,11 @@ impl MountTable {
                     .map(|(_, point, rel)| (if rel.as_os_str().is_empty() { point.clone() } else { point.join(rel) }, point));
                 found.extend(owner);
             }
-            found
+            VfsResult::Ok(found)
         })
         .await
         // A judgment that did not finish refuses: nothing is written unjudged.
-        .map_err(|e| VfsError::other(format!("judging the host path under /config failed, so nothing was written: {e}")))
+        .map_err(|e| VfsError::other(format!("judging the host path under /config failed, so nothing was written: {e}")))?
     }
 
     /// Record the kernel's own state paths (the data directory, the directory
@@ -410,8 +406,7 @@ impl MountTable {
     /// (`kaijutsu_types::paths::KERNEL_ROOTS`). A walk from `/` passes
     /// through the host root and the workspace mounts (`/tmp`, `$HOME/src`,
     /// `--rw-mount` directories) and does not enter `/v`, `/r`, `/config`,
-    /// `/run`, or `/dev` unless it names one (`docs/mounts.md`, "Where a
-    /// walk stops").
+    /// `/run`, or `/dev` unless it names one.
     pub fn walk_boundaries(&self) -> Vec<PathBuf> {
         kaijutsu_types::paths::KERNEL_ROOTS.into_iter().map(PathBuf::from).collect()
     }
@@ -445,7 +440,7 @@ impl MountTable {
     }
 
     // ========================================================================
-    // Listing-generation stamps (stage-1 groundwork, docs/scenes/vfs.md)
+    // Listing-generation stamps
     // ========================================================================
 
     /// The directory that owns `path`'s listing — `path`'s parent, normalized,
@@ -543,7 +538,7 @@ impl MountTable {
     }
 
     // ========================================================================
-    // Snapshot walk (stage-0 plumbing, docs/scenes/vfs.md)
+    // Snapshot walk
     // ========================================================================
 
     /// If `vfs_dir` is backed by real files (`real_path` resolves) and has a
@@ -631,14 +626,14 @@ impl MountTable {
 
             // Symlinks are never expanded, even when they target a
             // directory: avoids cycles entirely and matches the "ghost
-            // column tethered by a light thread" reading (docs/scenes/vfs.md)
+            // column tethered by a light thread" reading
             // — a symlink is a leaf in this walk.
             if !is_dir {
                 return Ok(node);
             }
 
             // A backend that refuses ambient sweeps by design (crawl-opacity,
-            // `docs/slash-r.md` — `/r` client shares: every readdir there is a
+            // `/r` client shares: every readdir there is a
             // network round trip to somebody's laptop) stops the walk here,
             // same shape as a permission refusal below: the node is visible,
             // its children are not enumerated, and the walk continues past it
@@ -656,8 +651,7 @@ impl MountTable {
             // A refused listing marks the node and stops descending, rather
             // than failing the whole walk: host /etc alone carries a dozen
             // root-only directories, and an unreadable directory is real
-            // information the world renders as a seam (docs/scenes/vfs.md
-            // "truth seams"). Every OTHER error still fails the call — only
+            // information the world renders as a seam. Every OTHER error still fails the call — only
             // "you may not look" is a fact about the tree; an I/O fault is a
             // fault.
             let mut entries = match self.readdir(&vfs_path).await {
@@ -732,7 +726,7 @@ impl MountTable {
                     // pseudo-filesystems (/proc) churn mid-walk — an exiting
                     // PID took the whole root snapshot down before this arm
                     // (live-caught 2026-07-12). The tree changing under the
-                    // walk is normal (docs/scenes/vfs.md claim 4); the
+                    // walk is normal; the
                     // budget unit it reserved is simply spent. Dangling
                     // symlinks do NOT hit this arm — getattr is lstat-like
                     // and answers for the link itself.
@@ -747,8 +741,7 @@ impl MountTable {
     }
 
     /// Recursive snapshot listing with generation stamps — the FSN world's
-    /// stage-0/1 kernel plumbing (`docs/scenes/vfs.md` "Kernel plumbing:
-    /// enumeration + fsnotify"). Walks VFS-mediated (`readdir`/`getattr`),
+    /// stage-0/1 kernel plumbing. Walks VFS-mediated (`readdir`/`getattr`),
     /// never the host filesystem directly, so nested mounts and virtual
     /// backends compose correctly.
     ///
@@ -782,16 +775,14 @@ impl MountTable {
     /// above bump, plus write/truncate/setattr, which bump activity alone.
     /// A directory never observed to mutate since kernel boot reports
     /// [`BASELINE_GENERATION`]. Files always report generation 0.
-    /// In-memory only — a kernel restart resets every counter, which is fine
-    /// (`docs/scenes/vfs.md`: "a kernel restart invalidating all generations
-    /// is fine and self-corrects via the full-sweep-on-reconnect rule").
+    /// In-memory only — a kernel restart resets every counter, which is fine.
     /// KNOWN GAP: generation bumps only observe VFS-mediated mutations — an
     /// external process writing directly into a LocalBackend-backed host
     /// path (e.g. `cargo build` populating `target/`) is invisible to the
     /// counter until inotify lands (stage 2).
     ///
     /// **`ignored`** (gitignore classification — metadata, never a filter,
-    /// see `docs/scenes/vfs.md`) is real for LocalBackend-backed subtrees:
+    /// is real for LocalBackend-backed subtrees:
     /// `.gitignore` files are read through the VFS as the walk descends and
     /// folded closest-directory-wins (see [`Self::ignore_stack_matches`] for
     /// the precision gap vs. git's exact semantics). Only `.gitignore` files
@@ -1192,8 +1183,8 @@ impl VfsOps for MountTable {
     /// `read_all` above: the trait's DEFAULT implementation just loops
     /// `read`, which is correct only for backends where `read` is cheap and
     /// stateless. A backend that overrides `open_read_stream` to hold one
-    /// handle open across the whole transfer (a future wire-backed `ShareFs`,
-    /// `docs/slash-r.md` slice 0) must have that override actually reached —
+    /// handle open across the whole transfer (a future wire-backed `ShareFs`)
+    /// must have that override actually reached —
     /// using the trait default here instead would silently reopen/close a
     /// remote handle per chunk.
     ///
@@ -1379,7 +1370,7 @@ impl VfsOps for MountTable {
 }
 
 /// A `MemoryBackend` that opts out of ambient sweeps — the crawl-opacity test
-/// double standing in for `ShareFs` (`docs/slash-r.md`) without pulling the
+/// double standing in for `ShareFs` without pulling the
 /// share machinery into this module's tests.
 #[cfg(test)]
 struct OpaqueBackend(crate::vfs::backends::MemoryBackend);

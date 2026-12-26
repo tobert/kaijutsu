@@ -12,7 +12,7 @@
 //! Executable hooks inherit their owner's cancellation and finish cleanup
 //! before returning. Hook bodies must not spawn tasks that re-enter the broker
 //! without inheriting its task-local hook depth; doing so bypasses recursion
-//! limits. See `docs/gate-resume.md` for verdicts and approval waits.
+//! limits.
 
 use std::sync::Arc;
 
@@ -57,16 +57,14 @@ pub struct LogSpec {
 /// surface and tracing events can report which builtin is firing without
 /// reflecting on `Arc<dyn Hook>`.
 ///
-/// `Kaish(body)` carries the script source directly. A separate script-
-/// storage table for shared/reusable bodies is a future follow-up; today
-/// each hook owns its own copy.
+/// `Kaish(body)` carries the script source directly; each hook owns its own
+/// copy.
 ///
 /// `KaishPath(path)` carries a VFS path instead of a body — the body is
 /// read fresh at every fire (`Broker::run_kaish_hook` via
 /// `Broker::read_kaish_hook_body`), never snapshotted. An edit to the
-/// file at `path` reaches the running hook with no reinstall
-/// (`docs/rc-on-disk.md`, "slice 5"). A path that cannot be read at fire
-/// time is a `Deny` — see `unreadable_hook_body_outcome` in `broker.rs`.
+/// file at `path` reaches the running hook with no reinstall. A path that cannot be read at fire
+/// time is a `Deny` — see `unreadable_hook_body_reason` in `broker.rs`.
 #[derive(Clone)]
 pub enum HookBody {
     Builtin { name: String, hook: Arc<dyn Hook> },
@@ -102,18 +100,15 @@ pub struct AskSpec {
 }
 
 /// Hook action: continue the chain, terminate with a result, terminate with
-/// an error, block on a permission ask, or observe and continue (§4.3).
+/// an error, block on a permission ask, or observe and continue.
 ///
 /// `Deny` carries a `String` reason rather than `McpError`. The broker
-/// converts denials uniformly to one refusal shape at the LLM boundary
-/// (D-28), carrying the reason with them.
+/// converts denials uniformly to one refusal shape at the LLM boundary, carrying the reason with them.
 ///
-/// `Ask` terminates as `McpError::denied_by_hook` when a subscriber actually
-/// answers "no" — a real verdict, same D-28 channel as `Deny`. When the
-/// fail-closed default fires instead (no subscriber attached, or nobody
-/// answered in time), it terminates as `McpError::gate_unavailable` —
-/// distinct on purpose: both refuse the call, but only one of them is a
-/// decision. See `super::permission` (D-57).
+/// `Ask` records a durable ask and, unless it is already answered, refuses the
+/// call as pending without waiting. A reviewer's "no" is a denial, the same as
+/// `Deny`; a gate that cannot reach a verdict is `GateUnavailable`. All three
+/// refuse the call, and only the denial is a decision against it.
 #[derive(Clone, Debug)]
 pub enum HookAction {
     Invoke(HookBody),
@@ -150,7 +145,7 @@ pub struct HookTables {
     pub post_call: HookTable,
     pub on_error: HookTable,
     pub on_notification: HookTable,
-    /// Phase 5 (D-56): list-time filter on `Broker::list_visible_tools`.
+    /// List-time filter on `Broker::list_visible_tools`.
     pub list_tools: HookTable,
 }
 

@@ -2,7 +2,7 @@
 //!
 //! Rebuilt from the deleted `mcp_config.rs` (see `git show
 //! cc5cb05a^:crates/kaijutsu-kernel/src/mcp_config.rs` — the commit that ripped
-//! out the old pool wholesale) and adapted to the Phase 2 `McpServerConfig`
+//! out the old pool wholesale) and adapted to the `McpServerConfig`
 //! (`mcp/servers/external.rs`):
 //!
 //! - Dropped the `fork` field. mcp.toml's header comment documented a
@@ -14,7 +14,7 @@
 //!   is wanted later, it's a fresh design against the current
 //!   `ContextToolBinding` model, not a resurrection of the old enum.
 //! - Added `call_timeout_ms`, the per-server `InstancePolicy::call_timeout`
-//!   override (component 3 of `docs/external-mcp.md` — a kaibo consultation
+//!   override (a kaibo consultation
 //!   commonly runs 5-15 minutes, well past the kernel-wide 120s default).
 //!
 //! ## Two failure tiers

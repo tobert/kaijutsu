@@ -256,6 +256,9 @@ pub struct Broker {
     bindings: RwLock<HashMap<ContextId, CachedBinding>>,
     policies: RwLock<HashMap<InstanceId, InstancePolicy>>,
     semaphores: RwLock<HashMap<InstanceId, Arc<Semaphore>>>,
+    /// Held while `instances`, `policies` and `semaphores` change together, so
+    /// a register and an unregister of one id cannot leave part of an entry.
+    registration: Mutex<()>,
     hooks: RwLock<HookTables>,
     coalescer: Arc<NotificationCoalescer>,
     notif_tx: broadcast::Sender<KernelNotification>,
@@ -378,7 +381,6 @@ fn unreadable_hook_body_reason(path: &str, err: &str) -> String {
     format!("kaish hook body at {path:?} could not be read: {err}")
 }
 
-/// The phase's result when the walk ended without a terminal outcome.
 /// Add a hook's ask to the chain's one ask: the first asking hook owns it,
 /// and each later one adds its reason.
 fn add_escalation(escalation: &mut Option<(HookId, String)>, hook_id: &HookId, description: String) {
@@ -418,6 +420,7 @@ impl Broker {
             bindings: RwLock::new(HashMap::new()),
             policies: RwLock::new(HashMap::new()),
             semaphores: RwLock::new(HashMap::new()),
+            registration: Mutex::new(()),
             hooks: RwLock::new(HookTables::default()),
             coalescer: Arc::new(NotificationCoalescer::default()),
             notif_tx,
@@ -613,12 +616,15 @@ impl Broker {
         let id = server.instance_id().clone();
         let permits = policy.max_concurrency;
 
-        self.instances.write().await.insert(id.clone(), server.clone());
+        // The limits first: an instance a call can find has them.
+        let entry = self.registration.lock().await;
         self.policies.write().await.insert(id.clone(), policy);
         self.semaphores
             .write()
             .await
             .insert(id.clone(), Arc::new(Semaphore::new(permits)));
+        self.instances.write().await.insert(id.clone(), server.clone());
+        drop(entry);
 
         // Snapshot the initial tool list for future diffs. A list that cannot be
         // fetched is unknown, not empty: announce nothing, and keep what a
@@ -747,9 +753,11 @@ impl Broker {
         }
 
         // Remove from `instances` before tearing down subscriptions so concurrent `subscribe()` fails fast.
+        let entry = self.registration.lock().await;
         let server_arc = self.instances.write().await.remove(id);
         self.policies.write().await.remove(id);
         self.semaphores.write().await.remove(id);
+        drop(entry);
         // A subscribe that outlives this removal fails its row insert and rolls itself back.
         self.teardown_subscriptions_for_instance(id, server_arc.as_ref(), SUBSCRIPTION_TEARDOWN_TIMEOUT)
             .await;
@@ -1160,7 +1168,7 @@ impl Broker {
     /// Fire per-instance `ToolAdded` / `ToolRemoved` into a specific context
     /// for the set-difference between old and new pair sets. Tool names are
     /// grouped by instance so each instance's diff is one notification block
-    /// — not one block per tool (D-35 coalesced). Tool names within a batch
+    /// — not one block per tool (coalesced). Tool names within a batch
     /// are sorted for stable summary lines across runs.
     async fn emit_binding_diff(
         self: &Arc<Self>,
@@ -1203,7 +1211,7 @@ impl Broker {
         }
     }
 
-    /// D-56: walk `list_tools` hook entries and strip any `KernelTool`
+    /// Walk `list_tools` hook entries and strip any `KernelTool`
     /// whose `(instance, name)` matches a `Deny` entry. `Log` fires a
     /// `tracing::event!` and keeps the tool. `BuiltinInvoke` /
     /// `ShortCircuit` / `Kaish` are rejected by `kj hook add`
@@ -1295,7 +1303,7 @@ impl Broker {
                         );
                         return false;
                     }
-                    // Never reached in normal operation (D-56 rejects these
+                    // Never reached in normal operation (registration rejects these
                     // at add time). Defensive no-op if somehow present.
                     HookAction::ShortCircuit(_) | HookAction::Invoke(_) | HookAction::Ask(_) => {}
                 }
@@ -1796,7 +1804,7 @@ impl Broker {
             .await
             .get(&params.instance)
             .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| McpError::InstanceNotFound(params.instance.clone()))?;
 
         let sem = self
             .semaphores
@@ -1839,57 +1847,14 @@ impl Broker {
         };
 
         // PreCall — may short-circuit the call entirely, or deny it outright.
-        match self
+        let pre_call = self
             .evaluate_phase(McpHookPhase::PreCall, &params, ctx, PhasePayload::None, &cancel)
-            .await?
-        {
-            PhaseOutcome::Continue => {}
-            PhaseOutcome::ShortCircuit { hook_id, result } => {
-                emit_short_circuit_attribution(McpHookPhase::PreCall, &hook_id);
-                // PostCall still runs on short-circuit per §4.3 evaluation law
-                // — it observes that a (synthetic) result was produced.
-                // Result can itself short-circuit or deny.
-                return match self
-                    .evaluate_phase(
-                        McpHookPhase::PostCall,
-                        &params,
-                        ctx,
-                        PhasePayload::Result(&result, None),
-                        &cancel,
-                    )
-                    .await?
-                {
-                    PhaseOutcome::Continue => Ok(result),
-                    PhaseOutcome::ShortCircuit { hook_id, result: r2 } => {
-                        emit_short_circuit_attribution(McpHookPhase::PostCall, &hook_id);
-                        Ok(r2)
-                    }
-                    PhaseOutcome::Deny { hook_id, reason, ask } => {
-                        emit_deny_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                        Err(McpError::refused_gate(RefusalKind::Denied, &hook_id.0, ask, &reason))
-                    }
-                    PhaseOutcome::GateUnavailable { hook_id, reason, ask } => {
-                        emit_gate_unavailable_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                        Err(McpError::gate_unavailable(Some(hook_id), ask, reason))
-                    }
-                    PhaseOutcome::GatePending { hook_id, reason, ask } => {
-                        emit_gate_pending_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                        Err(McpError::gate_pending(Some(hook_id), ask, reason))
-                    }
-                };
-            }
-            PhaseOutcome::Deny { hook_id, reason, ask } => {
-                emit_deny_attribution(McpHookPhase::PreCall, &hook_id, &reason);
-                return Err(McpError::refused_gate(RefusalKind::Denied, &hook_id.0, ask, &reason));
-            }
-            PhaseOutcome::GateUnavailable { hook_id, reason, ask } => {
-                emit_gate_unavailable_attribution(McpHookPhase::PreCall, &hook_id, &reason);
-                return Err(McpError::gate_unavailable(Some(hook_id), ask, reason));
-            }
-            PhaseOutcome::GatePending { hook_id, reason, ask } => {
-                emit_gate_pending_attribution(McpHookPhase::PreCall, &hook_id, &reason);
-                return Err(McpError::gate_pending(Some(hook_id), ask, reason));
-            }
+            .await?;
+        // PostCall still runs on a short circuit: it
+        // observes that a (synthetic) result was produced, and can itself
+        // replace or refuse it.
+        if let Some(result) = pre_call.settle(McpHookPhase::PreCall)? {
+            return self.post_call(&params, ctx, result, &cancel).await;
         }
 
         let instance_for_timeout = params.instance.clone();
@@ -1937,34 +1902,7 @@ impl Broker {
                     truncate_result_to_budget(&mut result, policy.max_result_bytes);
                 }
                 if execution_owns_hooks { return Ok(result); }
-                match self
-                    .evaluate_phase(
-                        McpHookPhase::PostCall,
-                        &call_params_for_hooks,
-                        ctx,
-                        PhasePayload::Result(&result, None),
-                        &cancel,
-                    )
-                    .await?
-                {
-                    PhaseOutcome::Continue => Ok(result),
-                    PhaseOutcome::ShortCircuit { hook_id, result: r2 } => {
-                        emit_short_circuit_attribution(McpHookPhase::PostCall, &hook_id);
-                        Ok(r2)
-                    }
-                    PhaseOutcome::Deny { hook_id, reason, ask } => {
-                        emit_deny_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                        Err(McpError::refused_gate(RefusalKind::Denied, &hook_id.0, ask, &reason))
-                    }
-                    PhaseOutcome::GateUnavailable { hook_id, reason, ask } => {
-                        emit_gate_unavailable_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                        Err(McpError::gate_unavailable(Some(hook_id), ask, reason))
-                    }
-                    PhaseOutcome::GatePending { hook_id, reason, ask } => {
-                        emit_gate_pending_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                        Err(McpError::gate_pending(Some(hook_id), ask, reason))
-                    }
-                }
+                self.post_call(&call_params_for_hooks, ctx, result, &cancel).await
             }
             Ok(Err(McpError::Cancelled)) | Err(McpError::Cancelled) => Err(McpError::Cancelled),
             Ok(Err(e)) => {
@@ -1980,6 +1918,20 @@ impl Broker {
         }
     }
 
+    /// Run `PostCall` on `result`; a hook may replace or refuse it.
+    async fn post_call(
+        &self,
+        params: &KernelCallParams,
+        ctx: &CallContext,
+        result: KernelToolResult,
+        cancel: &CancellationToken,
+    ) -> McpResult<KernelToolResult> {
+        let outcome = self
+            .evaluate_phase(McpHookPhase::PostCall, params, ctx, PhasePayload::Result(&result, None), cancel)
+            .await?;
+        Ok(outcome.settle(McpHookPhase::PostCall)?.unwrap_or(result))
+    }
+
     /// Run `OnError`; `ShortCircuit` converts to `Ok`, `Deny`/`GateUnavailable`/`GatePending` override `err`.
     async fn run_on_error_then_err(
         &self,
@@ -1992,23 +1944,10 @@ impl Broker {
             .evaluate_phase(McpHookPhase::OnError, params, ctx, PhasePayload::Error(&err, None), cancel)
             .await
         {
-            Ok(PhaseOutcome::Continue) => Err(err),
-            Ok(PhaseOutcome::ShortCircuit { hook_id, result }) => {
-                emit_short_circuit_attribution(McpHookPhase::OnError, &hook_id);
-                Ok(result)
-            }
-            Ok(PhaseOutcome::Deny { hook_id, reason, ask }) => {
-                emit_deny_attribution(McpHookPhase::OnError, &hook_id, &reason);
-                Err(McpError::refused_gate(RefusalKind::Denied, &hook_id.0, ask, &reason))
-            }
-            Ok(PhaseOutcome::GateUnavailable { hook_id, reason, ask }) => {
-                emit_gate_unavailable_attribution(McpHookPhase::OnError, &hook_id, &reason);
-                Err(McpError::gate_unavailable(Some(hook_id), ask, reason))
-            }
-            Ok(PhaseOutcome::GatePending { hook_id, reason, ask }) => {
-                emit_gate_pending_attribution(McpHookPhase::OnError, &hook_id, &reason);
-                Err(McpError::gate_pending(Some(hook_id), ask, reason))
-            }
+            Ok(outcome) => match outcome.settle(McpHookPhase::OnError)? {
+                Some(result) => Ok(result),
+                None => Err(err),
+            },
             Err(McpError::Cancelled) => Err(McpError::Cancelled),
             Err(eval_err) => {
                 tracing::warn!(
@@ -2172,60 +2111,27 @@ impl Broker {
             }
             match entry.action {
                 HookAction::Log(spec) => {
-                    // LogSpec::level is a tracing::Level; dispatch via
-                    // static match since tracing::event! needs a const
-                    // Level.
+                    // `tracing::event!` needs a const level.
+                    macro_rules! log_hook {
+                        ($level:ident) => {
+                            tracing::event!(
+                                target: "kaijutsu::hooks",
+                                tracing::Level::$level,
+                                hook_id = %entry.id,
+                                phase = ?phase,
+                                instance = %params.instance,
+                                tool = %params.tool,
+                                "{}",
+                                spec.target,
+                            )
+                        };
+                    }
                     match spec.level {
-                        tracing::Level::TRACE => tracing::event!(
-                            target: "kaijutsu::hooks",
-                            tracing::Level::TRACE,
-                            hook_id = %entry.id,
-                            phase = ?phase,
-                            instance = %params.instance,
-                            tool = %params.tool,
-                            "{}",
-                            spec.target,
-                        ),
-                        tracing::Level::DEBUG => tracing::event!(
-                            target: "kaijutsu::hooks",
-                            tracing::Level::DEBUG,
-                            hook_id = %entry.id,
-                            phase = ?phase,
-                            instance = %params.instance,
-                            tool = %params.tool,
-                            "{}",
-                            spec.target,
-                        ),
-                        tracing::Level::INFO => tracing::event!(
-                            target: "kaijutsu::hooks",
-                            tracing::Level::INFO,
-                            hook_id = %entry.id,
-                            phase = ?phase,
-                            instance = %params.instance,
-                            tool = %params.tool,
-                            "{}",
-                            spec.target,
-                        ),
-                        tracing::Level::WARN => tracing::event!(
-                            target: "kaijutsu::hooks",
-                            tracing::Level::WARN,
-                            hook_id = %entry.id,
-                            phase = ?phase,
-                            instance = %params.instance,
-                            tool = %params.tool,
-                            "{}",
-                            spec.target,
-                        ),
-                        tracing::Level::ERROR => tracing::event!(
-                            target: "kaijutsu::hooks",
-                            tracing::Level::ERROR,
-                            hook_id = %entry.id,
-                            phase = ?phase,
-                            instance = %params.instance,
-                            tool = %params.tool,
-                            "{}",
-                            spec.target,
-                        ),
+                        tracing::Level::TRACE => log_hook!(TRACE),
+                        tracing::Level::DEBUG => log_hook!(DEBUG),
+                        tracing::Level::INFO => log_hook!(INFO),
+                        tracing::Level::WARN => log_hook!(WARN),
+                        tracing::Level::ERROR => log_hook!(ERROR),
                     }
                 }
                 HookAction::Deny(reason) => {
@@ -2253,84 +2159,70 @@ impl Broker {
                     });
                     add_escalation(&mut escalation, &entry.id, description);
                 }
-                HookAction::Invoke(body) => match body {
-                    HookBody::Builtin { name, hook } => {
-                        // Guard against recursive re-entry via `broker.call_tool`.
-                        let _depth_guard = enter_hook_depth()?;
-                        if let Err(e) = hook.invoke(params, ctx, cancel).await {
-                            if matches!(e, McpError::Cancelled) || cancel.is_cancelled() {
-                                return Err(McpError::Cancelled);
-                            }
-                            let reason = format!("hook body `{name}` returned error: {e}");
-                            return Ok(PhaseOutcome::Deny {
-                                hook_id: entry.id,
-                                reason,
-                                ask: None,
-                            });
-                        }
-                        if cancel.is_cancelled() {
-                            return Err(McpError::Cancelled);
-                        }
-                    }
-                    HookBody::Kaish(script) => {
-                        let _depth_guard = enter_hook_depth()?;
-                        let outcome = self
-                            .run_kaish_hook(
-                                phase, &script, params, ctx, &payload, cancel,
-                                early_gate_config.as_ref(),
-                            )
-                            .await?;
-                        if cancel.is_cancelled() {
-                            return Err(McpError::Cancelled);
-                        }
-                        match outcome {
-                            KaishHookOutcome::Continue => {}
-                            KaishHookOutcome::Escalate(description) => add_escalation(&mut escalation, &entry.id, description),
-                            KaishHookOutcome::Deny(reason) => {
-                                return Ok(PhaseOutcome::Deny { hook_id: entry.id, reason, ask: None });
-                            }
-                        }
-                    }
-                    HookBody::KaishPath(path) => {
-                        // Read fresh per fire (uncached); unreadable path denies.
-                        let body_read = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(McpError::Cancelled),
-                            result = self.read_kaish_hook_body(&path) => result,
-                        };
-                        let body = match body_read {
-                            Ok(body) => body,
-                            Err(err) => {
-                                let reason = unreadable_hook_body_reason(&path, &err);
+                HookAction::Invoke(body) => {
+                    let script = match body {
+                        HookBody::Builtin { name, hook } => {
+                            // Guard against recursive re-entry via `broker.call_tool`.
+                            let _depth_guard = enter_hook_depth()?;
+                            if let Err(e) = hook.invoke(params, ctx, cancel).await {
+                                if matches!(e, McpError::Cancelled) || cancel.is_cancelled() {
+                                    return Err(McpError::Cancelled);
+                                }
+                                let reason = format!("hook body `{name}` returned error: {e}");
                                 return Ok(PhaseOutcome::Deny {
                                     hook_id: entry.id,
                                     reason,
                                     ask: None,
                                 });
                             }
-                        };
-                        if cancel.is_cancelled() {
-                            return Err(McpError::Cancelled);
-                        }
-                        let _depth_guard = enter_hook_depth()?;
-                        let outcome = self
-                            .run_kaish_hook(
-                                phase, &body, params, ctx, &payload, cancel,
-                                early_gate_config.as_ref(),
-                            )
-                            .await?;
-                        if cancel.is_cancelled() {
-                            return Err(McpError::Cancelled);
-                        }
-                        match outcome {
-                            KaishHookOutcome::Continue => {}
-                            KaishHookOutcome::Escalate(description) => add_escalation(&mut escalation, &entry.id, description),
-                            KaishHookOutcome::Deny(reason) => {
-                                return Ok(PhaseOutcome::Deny { hook_id: entry.id, reason, ask: None });
+                            if cancel.is_cancelled() {
+                                return Err(McpError::Cancelled);
                             }
+                            continue;
+                        }
+                        HookBody::Kaish(script) => script,
+                        HookBody::KaishPath(path) => {
+                            // Read fresh per fire (uncached); unreadable path denies.
+                            let body_read = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(McpError::Cancelled),
+                                result = self.read_kaish_hook_body(&path) => result,
+                            };
+                            let script = match body_read {
+                                Ok(script) => script,
+                                Err(err) => {
+                                    let reason = unreadable_hook_body_reason(&path, &err);
+                                    return Ok(PhaseOutcome::Deny {
+                                        hook_id: entry.id,
+                                        reason,
+                                        ask: None,
+                                    });
+                                }
+                            };
+                            if cancel.is_cancelled() {
+                                return Err(McpError::Cancelled);
+                            }
+                            script
+                        }
+                    };
+                    let _depth_guard = enter_hook_depth()?;
+                    let outcome = self
+                        .run_kaish_hook(
+                            phase, &script, params, ctx, &payload, cancel,
+                            early_gate_config.as_ref(),
+                        )
+                        .await?;
+                    if cancel.is_cancelled() {
+                        return Err(McpError::Cancelled);
+                    }
+                    match outcome {
+                        KaishHookOutcome::Continue => {}
+                        KaishHookOutcome::Escalate(description) => add_escalation(&mut escalation, &entry.id, description),
+                        KaishHookOutcome::Deny(reason) => {
+                            return Ok(PhaseOutcome::Deny { hook_id: entry.id, reason, ask: None });
                         }
                     }
-                },
+                }
             }
         }
         let Some((hook_id, description)) = escalation else {
@@ -2845,7 +2737,7 @@ impl Broker {
     }
 
     /// Read a `HookBody::KaishPath` body fresh from the VFS. Deliberately
-    /// uncached: every call re-reads `path` (`docs/rc-on-disk.md`), so an
+    /// uncached: every call re-reads `path`, so an
     /// edit to the file reaches the running hook with no reinstall. Reached the same way
     /// `run_kaish_hook` reaches its `KjDispatcher`: upgrade the stashed
     /// `Weak`, then `dispatcher.kernel().vfs()`.
@@ -2956,26 +2848,7 @@ impl Broker {
             },
             other => other,
         };
-        match outcome {
-            Ok(PhaseOutcome::Continue) => ShellHookVerdict::Proceed(judged),
-            Ok(PhaseOutcome::ShortCircuit { hook_id, result }) => {
-                emit_short_circuit_attribution(McpHookPhase::PreCall, &hook_id);
-                ShellHookVerdict::ShortCircuit(result)
-            }
-            Ok(PhaseOutcome::Deny { hook_id, reason, ask }) => {
-                emit_deny_attribution(McpHookPhase::PreCall, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::refused_gate(RefusalKind::Denied, &hook_id.0, ask, &reason))
-            }
-            Ok(PhaseOutcome::GateUnavailable { hook_id, reason, ask }) => {
-                emit_gate_unavailable_attribution(McpHookPhase::PreCall, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::gate_unavailable(Some(hook_id), ask, reason))
-            }
-            Ok(PhaseOutcome::GatePending { hook_id, reason, ask }) => {
-                emit_gate_pending_attribution(McpHookPhase::PreCall, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::gate_pending(Some(hook_id), ask, reason))
-            }
-            Err(e) => ShellHookVerdict::Denied(e),
-        }
+        ShellHookVerdict::from_phase(McpHookPhase::PreCall, outcome, judged)
     }
 
     /// Asking statements in `command` under gate policy (`Ok(None)` when allowed/denied/unparseable).
@@ -3068,7 +2941,7 @@ impl Broker {
         {
             PermissionAskOutcome::Proceed { judged } => Ok(judged),
             PermissionAskOutcome::Denied { reason, ask } => {
-                emit_deny_attribution(McpHookPhase::PreCall, &hook_id, &reason);
+                tracing::info!(hook_id = %format!("hook:{hook_id}"), phase = ?McpHookPhase::PreCall, reason = %reason, "hook.deny");
                 return Err(McpError::submission_denied(&hook_id.0, ask, reason));
             }
             PermissionAskOutcome::Unavailable { reason, ask } => {
@@ -3090,35 +2963,10 @@ impl Broker {
         review: Option<&dyn ResultReview>,
         cancel: &CancellationToken,
     ) -> ShellHookVerdict {
-        match self
-            .evaluate_phase(
-                McpHookPhase::PostCall,
-                params,
-                ctx,
-                PhasePayload::Result(result, review),
-                cancel,
-            )
-            .await
-        {
-            Ok(PhaseOutcome::Continue) => ShellHookVerdict::Proceed(Vec::new()),
-            Ok(PhaseOutcome::ShortCircuit { hook_id, result }) => {
-                emit_short_circuit_attribution(McpHookPhase::PostCall, &hook_id);
-                ShellHookVerdict::ShortCircuit(result)
-            }
-            Ok(PhaseOutcome::Deny { hook_id, reason, ask }) => {
-                emit_deny_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::refused_gate(RefusalKind::Denied, &hook_id.0, ask, &reason))
-            }
-            Ok(PhaseOutcome::GateUnavailable { hook_id, reason, ask }) => {
-                emit_gate_unavailable_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::gate_unavailable(Some(hook_id), ask, reason))
-            }
-            Ok(PhaseOutcome::GatePending { hook_id, reason, ask }) => {
-                emit_gate_pending_attribution(McpHookPhase::PostCall, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::gate_pending(Some(hook_id), ask, reason))
-            }
-            Err(e) => ShellHookVerdict::Denied(e),
-        }
+        let outcome = self
+            .evaluate_phase(McpHookPhase::PostCall, params, ctx, PhasePayload::Result(result, review), cancel)
+            .await;
+        ShellHookVerdict::from_phase(McpHookPhase::PostCall, outcome, Vec::new())
     }
 
     /// Apply OnError to captured execution failure using its original invocation.
@@ -3131,31 +2979,10 @@ impl Broker {
         review: Option<&dyn ResultReview>,
         cancel: &CancellationToken,
     ) -> ShellHookVerdict {
-        match self
-            .evaluate_phase(
-                McpHookPhase::OnError, params, ctx, PhasePayload::Error(err, review), cancel,
-            )
-            .await
-        {
-            Ok(PhaseOutcome::Continue) => ShellHookVerdict::Proceed(Vec::new()),
-            Ok(PhaseOutcome::ShortCircuit { hook_id, result }) => {
-                emit_short_circuit_attribution(McpHookPhase::OnError, &hook_id);
-                ShellHookVerdict::ShortCircuit(result)
-            }
-            Ok(PhaseOutcome::Deny { hook_id, reason, ask }) => {
-                emit_deny_attribution(McpHookPhase::OnError, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::refused_gate(RefusalKind::Denied, &hook_id.0, ask, &reason))
-            }
-            Ok(PhaseOutcome::GateUnavailable { hook_id, reason, ask }) => {
-                emit_gate_unavailable_attribution(McpHookPhase::OnError, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::gate_unavailable(Some(hook_id), ask, reason))
-            }
-            Ok(PhaseOutcome::GatePending { hook_id, reason, ask }) => {
-                emit_gate_pending_attribution(McpHookPhase::OnError, &hook_id, &reason);
-                ShellHookVerdict::Denied(McpError::gate_pending(Some(hook_id), ask, reason))
-            }
-            Err(e) => ShellHookVerdict::Denied(e),
-        }
+        let outcome = self
+            .evaluate_phase(McpHookPhase::OnError, params, ctx, PhasePayload::Error(err, review), cancel)
+            .await;
+        ShellHookVerdict::from_phase(McpHookPhase::OnError, outcome, Vec::new())
     }
 
     // ── Resource dispatch ─────────────────────────────────
@@ -3626,22 +3453,11 @@ impl Broker {
         match self.evaluate_phase(
             McpHookPhase::OnNotification, params, ctx, PhasePayload::None, cancel,
         ).await {
-            Ok(PhaseOutcome::Continue) => {}
-            Ok(PhaseOutcome::ShortCircuit { hook_id, .. }) => {
-                emit_short_circuit_attribution(McpHookPhase::OnNotification, &hook_id);
-                return;
-            }
-            Ok(PhaseOutcome::Deny { hook_id, reason, ask: _ }) => {
-                emit_deny_attribution(McpHookPhase::OnNotification, &hook_id, &reason);
-                return;
-            }
-            Ok(PhaseOutcome::GateUnavailable { hook_id, reason, ask: _ }) => {
-                emit_gate_unavailable_attribution(McpHookPhase::OnNotification, &hook_id, &reason);
-                return;
-            }
-            Ok(PhaseOutcome::GatePending { hook_id, reason, ask: _ }) => {
-                emit_gate_pending_attribution(McpHookPhase::OnNotification, &hook_id, &reason);
-                return;
+            // A replaced result and a refusal both drop the notification.
+            Ok(outcome) => {
+                if !matches!(outcome.settle(McpHookPhase::OnNotification), Ok(None)) {
+                    return;
+                }
             }
             Err(McpError::Cancelled) => return,
             Err(error) => {
@@ -3960,6 +3776,49 @@ enum PhaseOutcome {
     },
 }
 
+impl PhaseOutcome {
+    /// What the end of a `phase` means to the call it guards: `Ok(None)` lets
+    /// it go on, `Ok(Some)` replaces its result, and `Err` refuses it. Every
+    /// end but `Continue` is logged with the hook it is attributed to.
+    fn settle(self, phase: McpHookPhase) -> McpResult<Option<KernelToolResult>> {
+        match self {
+            PhaseOutcome::Continue => Ok(None),
+            PhaseOutcome::ShortCircuit { hook_id, result } => {
+                tracing::info!(hook_id = %format!("hook:{hook_id}"), phase = ?phase, "hook.short_circuit");
+                Ok(Some(result))
+            }
+            PhaseOutcome::Deny { hook_id, reason, ask } => {
+                tracing::info!(hook_id = %format!("hook:{hook_id}"), phase = ?phase, reason = %reason, "hook.deny");
+                Err(McpError::refused_gate(RefusalKind::Denied, &hook_id.0, ask, &reason))
+            }
+            PhaseOutcome::GateUnavailable { hook_id, reason, ask } => {
+                tracing::info!(hook_id = %format!("hook:{hook_id}"), phase = ?phase, reason = %reason, "hook.gate_unavailable");
+                Err(McpError::gate_unavailable(Some(hook_id), ask, reason))
+            }
+            PhaseOutcome::GatePending { hook_id, reason, ask } => {
+                tracing::info!(hook_id = %format!("hook:{hook_id}"), phase = ?phase, reason = %reason, "hook.gate_pending");
+                Err(McpError::gate_pending(Some(hook_id), ask, reason))
+            }
+        }
+    }
+}
+
+impl ShellHookVerdict {
+    /// The verdict for a caller that runs source itself. `judged` goes with
+    /// `Proceed`.
+    fn from_phase(
+        phase: McpHookPhase,
+        outcome: McpResult<PhaseOutcome>,
+        judged: Vec<crate::council::programs::JudgedFile>,
+    ) -> Self {
+        match outcome.and_then(|outcome| outcome.settle(phase)) {
+            Ok(None) => ShellHookVerdict::Proceed(judged),
+            Ok(Some(result)) => ShellHookVerdict::ShortCircuit(result),
+            Err(error) => ShellHookVerdict::Denied(error),
+        }
+    }
+}
+
 /// Own a result-review wait without yielding its command for re-execution.
 #[async_trait::async_trait]
 pub trait ResultReview: Send + Sync {
@@ -4162,41 +4021,6 @@ fn hook_matches(
         return false;
     }
     true
-}
-
-fn emit_short_circuit_attribution(phase: McpHookPhase, hook_id: &HookId) {
-    tracing::info!(
-        hook_id = %format!("hook:{hook_id}"),
-        phase = ?phase,
-        "hook.short_circuit",
-    );
-}
-
-fn emit_deny_attribution(phase: McpHookPhase, hook_id: &HookId, reason: &str) {
-    tracing::info!(
-        hook_id = %format!("hook:{hook_id}"),
-        phase = ?phase,
-        reason = %reason,
-        "hook.deny",
-    );
-}
-
-fn emit_gate_unavailable_attribution(phase: McpHookPhase, hook_id: &HookId, reason: &str) {
-    tracing::info!(
-        hook_id = %format!("hook:{hook_id}"),
-        phase = ?phase,
-        reason = %reason,
-        "hook.gate_unavailable",
-    );
-}
-
-fn emit_gate_pending_attribution(phase: McpHookPhase, hook_id: &HookId, reason: &str) {
-    tracing::info!(
-        hook_id = %format!("hook:{hook_id}"),
-        phase = ?phase,
-        reason = %reason,
-        "hook.gate_pending",
-    );
 }
 
 /// Per-instance notification pump dispatching into coalescer, tool diffs, and emission.
@@ -4883,7 +4707,7 @@ mod tests {
 
     /// Closure-driven `McpServerLike` fake. Tests build an instance with
     /// `MockServer::new(id).with_tool(...).on_call(|p| async { ... })`.
-    /// Phase 2 extensions: tools are interior-mutable via `set_tools()` so
+    /// Tools are interior-mutable via `set_tools()` so
     /// a test can swap the advertised list and push ToolsChanged, and the
     /// notification sender is exposed via `sender()` so tests can push
     /// events into the pump directly.
@@ -5449,7 +5273,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_aborts_in_flight_call() {
-        // M2-B5: cancelling the supplied token should abort the broker
+        // Cancelling the supplied token should abort the broker
         // call within bounded time (well below the policy timeout). Without
         // this the user waits the full call_timeout for builtin servers
         // that don't observe the token themselves.
@@ -5540,7 +5364,7 @@ mod tests {
 
     #[tokio::test]
     async fn policy_result_too_large_truncates() {
-        // M3-D4 (head+tail revision): oversized results truncate in place
+        // Oversized results truncate in place
         // with a middle-elision marker instead of erroring. The model gets
         // both the head AND the tail — compiler/test output puts errors and
         // the summary line at the END, so a prefix-only truncation (the old
@@ -6010,7 +5834,7 @@ mod tests {
             .collect()
     }
 
-    /// Exit criterion #1: register → ToolAdded block in bound context.
+    /// Register → ToolAdded block in bound context.
     #[tokio::test]
     async fn register_emits_tool_added_into_bound_context() {
         let (broker, store, ctx) = wired_broker().await;
@@ -6031,7 +5855,7 @@ mod tests {
         assert_eq!(notifs[0].instance, "svc");
     }
 
-    /// D-38: register_silently suppresses synthetic ToolAdded.
+    /// Register_silently suppresses synthetic ToolAdded.
     #[tokio::test]
     async fn register_silently_suppresses_synthetic_tool_added() {
         let (broker, store, ctx) = wired_broker().await;
@@ -6048,7 +5872,7 @@ mod tests {
         );
     }
 
-    /// Exit criterion #3: unregister emits ToolRemoved + future calls error.
+    /// Unregister emits ToolRemoved + future calls error.
     #[tokio::test]
     async fn unregister_emits_tool_removed_and_future_call_errors() {
         let (broker, store, ctx) = wired_broker().await;
@@ -6165,7 +5989,7 @@ mod tests {
         let _ = call_result;
     }
 
-    /// Exit criterion #4: Log burst produces one Coalesced summary block.
+    /// Log burst produces one Coalesced summary block.
     #[tokio::test]
     async fn log_burst_coalesces_to_one_summary_block() {
         // Custom coalescer with a tight window and small cap so 25 Logs
@@ -6192,6 +6016,7 @@ mod tests {
                 bindings: RwLock::new(HashMap::new()),
                 policies: RwLock::new(HashMap::new()),
                 semaphores: RwLock::new(HashMap::new()),
+                registration: Mutex::new(()),
                 hooks: RwLock::new(HookTables::default()),
                 coalescer: Arc::new(NotificationCoalescer::new(CoalescePolicy {
                     window: Duration::from_millis(100),
@@ -6273,7 +6098,7 @@ mod tests {
         );
     }
 
-    /// D-35: ToolsChanged is diffed per-instance (one ToolAdded block per
+    /// ToolsChanged is diffed per-instance (one ToolAdded block per
     /// instance listing all new tools, one ToolRemoved block per instance
     /// listing all gone tools).
     #[tokio::test]
@@ -6481,7 +6306,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Phase 3 (D-44): ResourceUpdated without a live subscription emits
+    /// ResourceUpdated without a live subscription emits
     /// nothing. The flush body walks `subscriptions`, finds no matching
     /// `(ctx, instance, uri)` entry, and returns silently. Locks the
     /// "subscription is the trigger, not the notification" contract.
@@ -6515,7 +6340,7 @@ mod tests {
         );
     }
 
-    /// D-39 / R2: the flush timer is aborted on unregister so no orphan
+    /// The flush timer is aborted on unregister so no orphan
     /// Coalesced block fires after teardown.
     #[tokio::test]
     async fn flush_timer_aborts_on_unregister() {
@@ -6526,6 +6351,7 @@ mod tests {
                 bindings: RwLock::new(HashMap::new()),
                 policies: RwLock::new(HashMap::new()),
                 semaphores: RwLock::new(HashMap::new()),
+                registration: Mutex::new(()),
                 hooks: RwLock::new(HookTables::default()),
                 coalescer: Arc::new(NotificationCoalescer::new(CoalescePolicy {
                     window: Duration::from_millis(500),
@@ -6609,7 +6435,7 @@ mod tests {
     /// Test fake that implements the resource surface on top of `MockServer`.
     /// Tests push resources/contents into interior-mutable fields; the server
     /// returns them on read. `read_fails` makes `read_resource` return an
-    /// error to exercise the D-43 failure path.
+    /// error to exercise the failure path.
     struct ResourceMock {
         id: InstanceId,
         resources: std::sync::Mutex<Vec<KernelResource>>,
@@ -7059,7 +6885,7 @@ mod tests {
         store.query_blocks(ctx, &filter).unwrap_or_default()
     }
 
-    /// Exit criterion #1: read_resource emits a root BlockKind::Resource block.
+    /// Read_resource emits a root BlockKind::Resource block.
     #[tokio::test]
     async fn read_resource_emits_block_in_context() {
         let (broker, store, ctx) = wired_broker().await;
@@ -7087,7 +6913,7 @@ mod tests {
         assert!(blocks[0].parent_id.is_none(), "root read has no parent");
     }
 
-    /// Exit criterion #2: ResourceUpdated produces a child block under the root.
+    /// ResourceUpdated produces a child block under the root.
     #[tokio::test]
     async fn resource_updated_emits_child_block_under_parent() {
         let (broker, store, ctx) = wired_broker().await;
@@ -7112,7 +6938,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Fire a single ResourceUpdated; default policy (D-45) opens a window
+        // Fire a single ResourceUpdated; default policy opens a window
         // immediately. Wait past the window for the flush timer + re-read.
         tx.send(ServerNotification::ResourceUpdated {
             uri: "file:///a".to_string(),
@@ -7135,7 +6961,7 @@ mod tests {
         );
     }
 
-    /// Exit criterion #3: a burst collapses to exactly one child block per window (D-45).
+    /// A burst collapses to exactly one child block per window.
     #[tokio::test]
     async fn resource_updated_burst_coalesces_to_one_child() {
         let (broker, store, ctx) = wired_broker().await;
@@ -7178,7 +7004,7 @@ mod tests {
         );
     }
 
-    /// D-40: per-URI windows track independently — two URIs produce two children.
+    /// Per-URI windows track independently — two URIs produce two children.
     #[tokio::test]
     async fn two_uris_coalesce_independently() {
         let (broker, store, ctx) = wired_broker().await;
@@ -7276,7 +7102,7 @@ mod tests {
         );
     }
 
-    /// Exit criterion #4: clear_binding unsubscribes every live URI cleanly.
+    /// Clear_binding unsubscribes every live URI cleanly.
     #[tokio::test]
     async fn clear_binding_unsubscribes_all_uris() {
         let (broker, _store, ctx) = wired_broker().await;
@@ -7996,7 +7822,7 @@ mod tests {
         );
     }
 
-    /// R2 / D-44: unregister tears down subscriptions even if clear_binding
+    /// Unregister tears down subscriptions even if clear_binding
     /// was never called.
     #[tokio::test]
     async fn unregister_unsubscribes_bound_contexts() {
@@ -8030,7 +7856,7 @@ mod tests {
         );
     }
 
-    /// D-43 failure path: a failing re-read emits a Log notification under
+    /// A failing re-read emits a Log notification under
     /// the parent Resource block, not a fake Resource block.
     #[tokio::test]
     async fn failed_reread_emits_log_not_resource() {
@@ -8399,7 +8225,7 @@ mod tests {
         );
     }
 
-    /// Locks the "PostCall fires after success" half of §4.3. Uses an
+    /// Locks the "PostCall fires after success" half of the evaluation law. Uses an
     /// `Invoke` Hook body to count fires — simplest reliable counter.
     #[tokio::test]
     async fn post_call_fires_after_success() {
@@ -8531,7 +8357,7 @@ mod tests {
         assert_eq!(post.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// §4.3 evaluation law: OnError ShortCircuit converts an error into a
+    /// Evaluation law: OnError ShortCircuit converts an error into a
     /// success result. The LLM sees `Ok(KernelToolResult)`; the original
     /// error is attribution-only in tracing.
     #[tokio::test]
@@ -8573,7 +8399,7 @@ mod tests {
         }
     }
 
-    /// D-46: `match_instance` and `match_tool` use `kaish_glob::glob_match`
+    /// `match_instance` and `match_tool` use `kaish_glob::glob_match`
     /// so `*`/`?` wildcards work without pre-compilation.
     #[tokio::test]
     async fn hook_match_instance_and_tool_globs() {
@@ -8622,7 +8448,7 @@ mod tests {
         assert!(!bar_ok.is_error, "bar should not match the hook");
     }
 
-    /// D-46: `match_context` / `match_principal` use equality, not globs.
+    /// `match_context` / `match_principal` use equality, not globs.
     #[tokio::test]
     async fn hook_match_context_and_principal_filters() {
         let broker = Arc::new(Broker::new());
@@ -8728,7 +8554,7 @@ mod tests {
         );
     }
 
-    /// §4.3 evaluation law: priority ascending, insertion-order tiebreak.
+    /// Evaluation law: priority ascending, insertion-order tiebreak.
     /// Higher-priority Deny fires before lower-priority Deny.
     #[tokio::test]
     async fn hook_priority_and_insertion_order_is_deterministic() {
@@ -8777,7 +8603,7 @@ mod tests {
         );
     }
 
-    /// D-48: `HookAction::Log` emits a `tracing::event!` and does NOT write a
+    /// `HookAction::Log` emits a `tracing::event!` and does NOT write a
     /// Notification block.
     #[tokio::test]
     async fn log_hook_emits_tracing_event_not_block() {
@@ -8828,8 +8654,8 @@ mod tests {
         );
     }
 
-    /// D-49: `ShortCircuit` emits a `hook.short_circuit` tracing event with
-    /// `hook_id = "hook:<id>"`. Exit criterion #3.
+    /// `ShortCircuit` emits a `hook.short_circuit` tracing event with
+    /// `hook_id = "hook:<id>"`.
     #[tokio::test]
     async fn short_circuit_emits_attribution_event() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -8872,6 +8698,130 @@ mod tests {
             }),
             "expected hook.short_circuit event with hook:sc-attr; got {recorded:?}",
         );
+    }
+
+    /// Each way a phase can end, with the refusal it becomes and the line it
+    /// logs.
+    #[tokio::test]
+    async fn each_phase_outcome_settles_to_one_result_and_attribution() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let subscriber = tracing_subscriber::registry().with(LogCaptureLayer(events.clone()));
+        let _sub_guard = tracing::subscriber::set_default(subscriber);
+        let phase = McpHookPhase::PostCall;
+        let ask = || Some(crate::kj::gate::ask_ref(
+            "01a03e66-fa87-7680-a578-305f15202d4e".to_string(),
+            approval_ledger::types::ApprovalStatus::Pending,
+        ));
+
+        assert!(PhaseOutcome::Continue.settle(phase).unwrap().is_none());
+        assert!(events.lock().unwrap().is_empty(), "Continue is not attributed");
+
+        let replaced = PhaseOutcome::ShortCircuit { hook_id: hook_id("h"), result: KernelToolResult::text("x") }
+            .settle(phase)
+            .unwrap();
+        assert!(replaced.is_some());
+
+        for (outcome, kind, event) in [
+            (PhaseOutcome::Deny { hook_id: hook_id("h"), reason: "why".into(), ask: ask() },
+                RefusalKind::Denied, "hook.deny"),
+            (PhaseOutcome::GateUnavailable { hook_id: hook_id("h"), reason: "why".into(), ask: ask() },
+                RefusalKind::GateUnavailable, "hook.gate_unavailable"),
+            (PhaseOutcome::GatePending { hook_id: hook_id("h"), reason: "why".into(), ask: ask() },
+                RefusalKind::Pending, "hook.gate_pending"),
+        ] {
+            events.lock().unwrap().clear();
+            let error = outcome.settle(phase).unwrap_err();
+            assert!(error.is_refusal_from(kind, "h"), "{event}: {error:?}");
+            let refusal = error.as_refusal().unwrap();
+            assert_eq!(refusal.ask, ask(), "{event}");
+            assert!(refusal.reason.ends_with(": why"), "{event}: {}", refusal.reason);
+            let recorded = events.lock().unwrap().join("\n");
+            assert!(
+                recorded.contains(event) && recorded.contains("hook:h") && recorded.contains("PostCall"),
+                "{event}: {recorded}",
+            );
+        }
+        assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    /// An instance with no policy is one being unregistered. The call is
+    /// refused: there are no limits to run it under.
+    #[tokio::test]
+    async fn a_call_with_no_policy_for_its_instance_is_refused() {
+        let broker = Arc::new(Broker::new());
+        let server = Arc::new(MockServer::new("s").with_tool("t"));
+        broker.register_silently(server, InstancePolicy::default()).await.unwrap();
+        broker.policies.write().await.remove(&InstanceId::new("s"));
+        let outcome = broker.call_tool(params("s", "t"), &CallContext::test(), CancellationToken::new()).await;
+        assert!(matches!(outcome, Err(McpError::InstanceNotFound(_))), "{outcome:?}");
+    }
+
+    /// An unregister that lands in the middle of a registration of the same id
+    /// takes all of it or none: no instance is left without its limits.
+    #[tokio::test]
+    async fn an_unregister_overlapping_a_register_leaves_no_instance_without_a_policy() {
+        let broker = Arc::new(Broker::new());
+        let id = InstanceId::new("s");
+        let register = |broker: Arc<Broker>| async move {
+            let server = Arc::new(MockServer::new("s").with_tool("t"));
+            broker.register_silently(server, InstancePolicy::default()).await
+        };
+        register(broker.clone()).await.unwrap();
+        broker.policies.write().await.remove(&id);
+
+        // Hold the registration between its policy and its instance.
+        let held = broker.semaphores.read().await;
+        let registering = tokio::spawn(register(broker.clone()));
+        while broker.policy_of(&id).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+        let unregistering = tokio::spawn({
+            let (broker, id) = (broker.clone(), id.clone());
+            async move { broker.unregister(&id).await }
+        });
+        // On this single-threaded runtime one yield runs it until it blocks.
+        tokio::task::yield_now().await;
+        drop(held);
+        registering.await.unwrap().unwrap();
+        unregistering.await.unwrap().unwrap();
+
+        assert_eq!(
+            broker.list_instances().await.contains(&id),
+            broker.policy_of(&id).await.is_some(),
+            "an instance and its policy stand or fall together",
+        );
+        register(broker.clone()).await.unwrap();
+        broker.call_tool(params("s", "t"), &CallContext::test(), CancellationToken::new()).await.unwrap();
+    }
+
+    /// A `PreCall` short circuit is still a result `PostCall` can refuse.
+    #[tokio::test]
+    async fn post_call_can_refuse_a_pre_call_short_circuit() {
+        let broker = Arc::new(Broker::new());
+        let server = Arc::new(MockServer::new("s").with_tool("t"));
+        broker.register_silently(server, InstancePolicy::default()).await.unwrap();
+        let entry = |id: &str, action| HookEntry {
+            id: hook_id(id),
+            match_instance: None,
+            match_tool: None,
+            match_context: None,
+            match_principal: None,
+            action,
+            priority: 0,
+            kaish_script_id: None,
+        };
+        {
+            let mut hooks = broker.hooks().write().await;
+            hooks.pre_call.entries.push(entry("replace", HookAction::ShortCircuit(KernelToolResult::text("sc"))));
+            hooks.post_call.entries.push(entry("refuse", HookAction::Deny("no".into())));
+        }
+        let error = broker
+            .call_tool(params("s", "t"), &CallContext::test(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(error.is_refusal_from(RefusalKind::Denied, "refuse"), "{error:?}");
     }
 
     // Minimal tracing Layer that stringifies events so tests can grep their
@@ -9012,6 +8962,7 @@ mod tests {
                 bindings: RwLock::new(HashMap::new()),
                 policies: RwLock::new(HashMap::new()),
                 semaphores: RwLock::new(HashMap::new()),
+                registration: Mutex::new(()),
                 hooks: RwLock::new(HookTables::default()),
                 coalescer: Arc::new(NotificationCoalescer::new(CoalescePolicy {
                     window: Duration::from_millis(100),
@@ -10091,7 +10042,7 @@ mod tests {
         assert!(!result.is_error);
     }
 
-    /// `env` (`docs/gate-resume.md`, "The ask carries its free variables"): the classifier
+    /// `env`: the classifier
     /// sees the same free-variable snapshot the ask records —
     /// `kj::env_snapshot::free_variable_values` called with the calling
     /// context's `context_env`. `FOO` is set, `BAZ` is free but unset, so
@@ -10274,7 +10225,7 @@ mod tests {
         include_str!("../../../../assets/defaults/rc/lib/create/S45-shell-guard.kai");
 
     /// The `sh -c` guard: denies any
-    /// `shell_write` command that routes through `sh`/`bash`/`zsh`/`dash` `-c`
+    /// `shell` command that routes through `sh`/`bash`/`zsh`/`dash` `-c`
     /// (optionally via `exec`) at a statement
     /// boundary or the start of the command, and lets everything else
     /// through — including three benign shapes a looser regex would block:
@@ -10294,7 +10245,7 @@ mod tests {
         let (broker, kernel, kj) = wired_kaish_broker("shell-guard-falsify").await;
         let ctx = approval_call_context(&kj, "shell_guard_denies_sh_dash_c_and_allows_");
 
-        // `HookBody::KaishPath` (docs/rc-on-disk.md) reads the
+        // `HookBody::KaishPath` reads the
         // guard's body fresh from `/config/rc` at every fire, so this test
         // needs a real seeded rc tree mounted — the same seed the create
         // lifecycle installs from.
@@ -10908,7 +10859,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
     /// `bind` with a previously-registered instance emits a single
     /// `ToolAdded` block into the calling context listing every tool that
-    /// instance advertises. D-35 coalesced: one block per (instance, batch),
+    /// instance advertises. Coalesced: one block per (instance, batch),
     /// not one block per tool.
     #[tokio::test]
     async fn bind_emits_coalesced_tool_added_for_newly_visible_tools() {
@@ -11007,7 +10958,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         broker
             .set_binding(ctx, ContextToolBinding::with_instances(vec![InstanceId::new("b")]))
             .await.unwrap();
-        // Cumulative blocks across both set_binding calls (D-35 coalesced —
+        // Cumulative blocks across both set_binding calls (coalesced —
         // one block per instance per mutation, not one block per tool):
         //   first bind  → 1 ToolAdded(a, [alpha])
         //   swap to b   → 1 ToolAdded(b, [beta, gamma]) + 1 ToolRemoved(a, [alpha])
@@ -11129,7 +11080,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         );
     }
 
-    /// D-56 exit #7(a): a `ListTools Deny` hook strips the tool from the
+    /// A `ListTools Deny` hook strips the tool from the
     /// visible set. `kj://kernel/tools`-style kernel-wide enumeration via
     /// `list_tools` (not `list_visible_tools`) stays honest — asserted in
     /// a sibling test.
@@ -11184,7 +11135,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         );
     }
 
-    /// D-56 exit #7(b): a tool hidden by `ListTools Deny` is also
+    /// A tool hidden by `ListTools Deny` is also
     /// uncallable from that context — `call_tool` returns `ToolNotFound`
     /// because the filter strips the tool before sticky resolution, so
     /// `name_map` has no entry pointing at it.
@@ -11234,7 +11185,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         // `resolve` returns None for it — callers will short-circuit to
         // `ToolNotFound`. This test exercises the contract at the broker
         // level by calling `call_tool` with the raw (instance, tool)
-        // pair: that path still runs PreCall hooks etc., but the D-56
+        // pair: that path still runs PreCall hooks etc., but the list-time
         // contract says the tool is conceptually gone from this binding.
         // We assert the indirect-resolution failure here: binding.resolve
         // must be None for file_write.
@@ -11627,7 +11578,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         );
     }
 
-    /// An allow-tier program skips the hooks: an Ask hook on `shell_write`
+    /// An allow-tier program skips the hooks: an Ask hook on `shell`
     /// never fires for `rg`, which no builtin layer knows.
     ///
     /// Falsified by dropping the config layer from PreCall: the hook fires
@@ -12154,7 +12105,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
     /// On the RPC shell paths, posture follows the actor's character sheet:
     /// an uncovered statement a live root character runs goes ahead, and one
-    /// from any other actor asks, as it would on the `shell_write` tool. A
+    /// from any other actor asks, as it would on the `shell` tool. A
     /// model character is not a root, and neither is a principal with no
     /// sheet, such as Claude Code on a key of its own through kaijutsu-mcp.
     /// The client's `user_initiated` flag plays no part.

@@ -1,4 +1,4 @@
-//! `BuiltinToolSearchServer` — keyword search across visible tools (M3-D2).
+//! `BuiltinToolSearchServer` — keyword search across visible tools.
 //!
 //! One tool, `tool_search { query, limit? }`, runs a substring scan over
 //! the calling context's visible tools (name + description) and returns

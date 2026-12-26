@@ -1,9 +1,7 @@
 //! MCP-centric tool system.
 //!
-//! See `docs/tool-system-redesign.md` for the source of truth. As of Phase 1
-//! M5 this module is the sole kernel tool-dispatch path — every tool, builtin
-//! or external, speaks `McpServerLike` and every call goes through the
-//! `Broker`. The legacy `tools.rs` / `mcp_pool.rs` / MCP FlowBuses are gone.
+//! This module is the kernel's one tool-dispatch path: every tool, builtin or
+//! external, speaks `McpServerLike` and every call goes through the `Broker`.
 
 pub mod binding;
 pub mod broker;

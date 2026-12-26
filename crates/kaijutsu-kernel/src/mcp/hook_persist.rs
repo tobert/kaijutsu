@@ -261,7 +261,7 @@ pub fn row_to_entry(
             // No re-read here: hydrate reconstructs the `KaishPath`
             // reference, and the body is read fresh from the VFS at
             // every fire — that resolve-at-fire-time is the point of
-            // this variant (`docs/rc-on-disk.md`, "slice 5"), unlike
+            // this variant, unlike
             // `ACTION_KAISH_INVOKE` above, whose snapshot rule this
             // variant deliberately reverses.
             let path = row
@@ -392,7 +392,7 @@ mod tests {
         }
     }
 
-    /// D-57: `Ask` round-trips its optional description. `None` (the
+    /// `Ask` round-trips its optional description. `None` (the
     /// "auto-generate at fire time" case) must round-trip as `None`, not
     /// coerce to an empty string — that distinction is what
     /// `Broker::run_permission_ask` keys its fallback description on.

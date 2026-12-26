@@ -1,5 +1,5 @@
 //! `BuiltinTasksServer` — virtual MCP server exposing task/plan grooming
-//! tools (household-agent arc; `docs/tasks.md`).
+//! tools (household-agent arc).
 //!
 //! A sibling of `BlockToolsServer` (`block.rs`), not an extension of it: task
 //! grooming is a distinct, curated surface (create/update/complete/cancel/

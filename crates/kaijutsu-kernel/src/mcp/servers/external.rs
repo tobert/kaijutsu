@@ -1,9 +1,9 @@
 //! `ExternalMcpServer` — wraps an rmcp subprocess behind `McpServerLike`.
 //!
-//! Phase 1 covers:
+//! Covers:
 //! - subprocess / HTTP transport spawn + handshake (lifted from
 //!   `mcp_pool.rs`)
-//! - `_meta` propagation per §5.4 / D-11 (`io.kaijutsu.v1.*`)
+//! - `_meta` propagation (`io.kaijutsu.v1.*`)
 //! - health flipping to `Down` on transport error and `Degraded` while a
 //!   `subscriptions/listen` stream is lost or after it was given up on; a
 //!   `Down` server stays down (`kj mcp reload` leaves a registered server
@@ -55,7 +55,7 @@ use super::super::types::{
     ToolContent,
 };
 
-/// `_meta` namespace per §5.4.
+/// `_meta` namespace.
 const META_NAMESPACE: &str = "io.kaijutsu.v1";
 
 /// Default request URI used for `UnixSocket` transport when `url` is omitted.
@@ -962,7 +962,7 @@ impl ExternalMcpServer {
         // RequestMetaObject wraps MetaObject wraps JsonObject (rmcp 3.x split
         // the old flat `Meta` newtype into request/notification/result
         // variants — this is the request one); populate the three kaijutsu
-        // fields per §5.4.
+        // fields.
         let mut obj = serde_json::Map::new();
         obj.insert(
             format!("{META_NAMESPACE}.principal_id"),

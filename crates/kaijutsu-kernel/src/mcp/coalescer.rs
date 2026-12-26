@@ -1,23 +1,21 @@
-//! `NotificationCoalescer` (§5.3, D-24, D-39, D-40, D-45).
+//! `NotificationCoalescer`.
 //!
-//! Phase 2 wires per-instance broadcast streams through the broker pump; the
+//! Per-instance broadcast streams run through the broker pump; the
 //! pump calls `observe()` on every incoming event. Events within the configured
 //! window and under `max_in_window` pass through as individual blocks. Events
 //! beyond the cap are tallied into a coalesced summary that is emitted once,
 //! when the window elapses, via `flush()`.
 //!
-//! Phase 3 extends the key from `(InstanceId, NotifKind)` to
-//! `(InstanceId, NotifKind, Option<String>)` (D-40). The `Option<String>` is
+//! The key is `(InstanceId, NotifKind, Option<String>)`. The `Option<String>` is
 //! the resource URI for `ResourceUpdated` events; `None` for all other kinds.
 //! Per-URI windows track independently so two URIs on the same instance do not
 //! coalesce into each other.
 //!
-//! Phase 3 also introduces a per-kind `max_in_window` override
-//! (`CoalescePolicy::per_kind_override`, D-45). `NotifKind::ResourceUpdated`
+//! There is a per-kind `max_in_window` override
+//! (`CoalescePolicy::per_kind_override`). `NotifKind::ResourceUpdated`
 //! uses `max_in_window = 0` by default — every update opens a window
-//! immediately and subsequent events fold into the summary. This matches §8
-//! Phase 3 exit criterion #3 literally: "one coalesced child block per window,
-//! not one per update."
+//! immediately and subsequent events fold into the summary: one coalesced child
+//! block per window, not one per update.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -34,7 +32,7 @@ pub struct CoalescePolicy {
     pub window: Duration,
     pub max_in_window: usize,
     pub hard_drop_after: Option<Duration>,
-    /// Per-kind override for `max_in_window` (D-45). Default inserts
+    /// Per-kind override for `max_in_window`. Default inserts
     /// `NotifKind::ResourceUpdated => 0` so resource updates coalesce
     /// immediately.
     pub per_kind_override: HashMap<NotifKind, usize>,
@@ -54,7 +52,7 @@ impl CoalescePolicy {
 impl Default for CoalescePolicy {
     fn default() -> Self {
         let mut per_kind_override = HashMap::new();
-        // D-45: ResourceUpdated has zero pass-throughs; every update folds
+        // ResourceUpdated has zero pass-throughs; every update folds
         // into the flush-emitted summary child block.
         per_kind_override.insert(NotifKind::ResourceUpdated, 0);
         Self {
@@ -66,7 +64,7 @@ impl Default for CoalescePolicy {
     }
 }
 
-/// Outcome of a single `observe()` call (D-39).
+/// Outcome of a single `observe()` call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObserveOutcome {
     /// Emit this notification as its own block.
@@ -80,7 +78,7 @@ pub enum ObserveOutcome {
     Coalesced { so_far: usize },
 }
 
-/// Composite coalescer key (D-40). `uri` is `Some(...)` for
+/// Composite coalescer key. `uri` is `Some(...)` for
 /// `NotifKind::ResourceUpdated`; `None` for all other kinds.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct CoalesceKey {
@@ -127,7 +125,7 @@ impl NotificationCoalescer {
         kind: NotifKind,
         uri: Option<&str>,
     ) -> ObserveOutcome {
-        // §5.3: ToolsChanged is never coalesced. Tool-list changes drive
+        // ToolsChanged is never coalesced. Tool-list changes drive
         // per-tool diffs downstream; dropping them would lose structural
         // state.
         if matches!(kind, NotifKind::ToolsChanged) {
@@ -268,15 +266,15 @@ mod tests {
 
     #[test]
     fn tools_changed_never_coalesces() {
-        // §5.3 rule: ToolsChanged must always pass through. Phase 2 diffs
-        // per-tool so every tool-list-dirty event matters.
+        // ToolsChanged must always pass through: the broker diffs
+        // per tool, so every tool-list-dirty event matters.
         let c = NotificationCoalescer::new(policy(500, 1));
         let inst = InstanceId::new("a");
         for _ in 0..10 {
             assert_eq!(
                 c.observe(&inst, NotifKind::ToolsChanged, None),
                 ObserveOutcome::PassThrough,
-                "ToolsChanged was coalesced (§5.3 violation)"
+                "ToolsChanged was coalesced"
             );
         }
     }
@@ -336,11 +334,11 @@ mod tests {
         assert_eq!(c.flush(&inst, NotifKind::Log, None), None);
     }
 
-    // ── Phase 3: per-URI + per-kind override ───────────────────────────
+    // ── per-URI + per-kind override ───────────────────────────
 
     #[test]
     fn uri_windows_are_independent() {
-        // D-40: two URIs on the same (instance, ResourceUpdated) must track
+        // Two URIs on the same (instance, ResourceUpdated) must track
         // independent windows. A burst on URI-A does not spill into URI-B.
         let c = NotificationCoalescer::new(CoalescePolicy {
             window: Duration::from_millis(500),
@@ -407,7 +405,7 @@ mod tests {
 
     #[test]
     fn resource_updated_has_no_pass_throughs() {
-        // D-45: default policy inserts ResourceUpdated => max_in_window=0.
+        // Default policy inserts ResourceUpdated => max_in_window=0.
         // First event already opens the window; there are zero pass-throughs.
         // Guards the pump's `unreachable!()` on PassThrough for ResourceUpdated.
         let c = NotificationCoalescer::default();

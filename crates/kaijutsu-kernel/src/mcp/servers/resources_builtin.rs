@@ -1,5 +1,5 @@
 //! `BuiltinResourcesServer` — virtual MCP server exposing broker-level
-//! resource lifecycle as tools (instance `builtin.resources`, Phase 3 / D-41).
+//! resource lifecycle as tools (instance `builtin.resources`).
 //!
 //! Four tools delegate to `Broker::{list_resources, read_resource, subscribe,
 //! unsubscribe}`:
@@ -8,7 +8,7 @@
 //!   emits the root `BlockKind::Resource` block) and returns a short
 //!   confirmation referencing the emitted block id.
 //! - `subscribe { instance, uri }` — registers a live subscription tied to
-//!   the calling `ContextToolBinding` (D-44).
+//!   the calling `ContextToolBinding`.
 //! - `unsubscribe { instance, uri }` — symmetric.
 //!
 //! Holds `Weak<Broker>` to avoid the Arc-cycle (broker owns the
@@ -285,7 +285,7 @@ mod tests {
         }
     }
 
-    /// D-41: subscribe via builtin.resources MCP tool reaches the target
+    /// Subscribe via builtin.resources MCP tool reaches the target
     /// server through the broker. Locks the admin-tool round-trip.
     #[tokio::test]
     async fn builtin_resources_server_subscribe_roundtrip() {
@@ -336,7 +336,7 @@ mod tests {
         );
 
         // Broker-side table is private; verify indirectly via clear_binding,
-        // which must call unsubscribe on every tracked entry (D-44). If the
+        // which must call unsubscribe on every tracked entry. If the
         // broker did not record the subscribe, clear_binding would be a no-op
         // on the target's `subscribed` set.
         broker.clear_binding(&ctx_id).await.unwrap();

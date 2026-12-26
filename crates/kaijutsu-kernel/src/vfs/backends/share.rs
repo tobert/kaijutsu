@@ -1,5 +1,4 @@
-//! `ShareFs` — the kernel-side half of `/r` client shares (reverse SFTP,
-//! `docs/slash-r.md`, slice 1).
+//! `ShareFs` — the kernel-side half of `/r` client shares (reverse SFTP).
 //!
 //! Mounted once at `/r` (`crates/kaijutsu-server/src/rpc.rs`, before
 //! `freeze_mounts()` — per-share mounts are impossible once the table
@@ -17,12 +16,11 @@
 //! this registry's sessions ride.
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use tokio::sync::{Mutex, RwLock};
@@ -34,12 +32,12 @@ use kaijutsu_types::share::{GENERATION_EXTENSION, GenerationReply, GenerationReq
 use russh_sftp::client::rawsession::RawSftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 
+use super::segments;
 use crate::vfs::{
-    DirEntry, FileAttr, FileType, STREAM_CHUNK_SIZE, SetAttr, StatFs, VfsError, VfsOps, VfsResult,
+    DirEntry, FileAttr, FileType, STREAM_CHUNK_SIZE, VfsError, VfsResult,
 };
 
-/// Ceiling on a single wire op against a client's share session
-/// (`docs/slash-r.md` "Every remote op gets a timeout") — a hung laptop must
+/// Ceiling on a single wire op against a client's share session — a hung laptop must
 /// not park a kernel task forever.
 pub const SHARE_OP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -61,11 +59,9 @@ struct ClientEntry {
     principal: PrincipalId,
     nick: String,
     shares: Vec<ShareRow>,
-    /// `RawSftpSession` is not internally serialized against OUR usage
-    /// discipline (`docs/slash-r.md`: "The session is a serialization
-    /// point" — deepseek review): every op against one client's session
-    /// takes this lock first, which doubles as the natural per-client
-    /// throttle.
+    /// One op at a time per client: `RawSftpSession` does not serialize them
+    /// the way this backend needs, so every op takes this lock first. It is
+    /// also the per-client throttle.
     session: Arc<Mutex<RawSftpSession>>,
     /// Compared on unregister so a fast reconnect's NEW registration can't be
     /// clobbered by the OLD connection's delayed cleanup task.
@@ -75,8 +71,8 @@ struct ClientEntry {
 /// A registration attempt refused before it reaches the registry map.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ShareRegisterError {
-    /// `docs/slash-r.md` "Session shape": "a claim of a client-id already
-    /// live from a DIFFERENT connection is rejected loudly."
+    /// A claim of a client id already live from a different connection is
+    /// rejected loudly.
     #[error("client id {0:?} is already live from a different connection")]
     AlreadyLive(String),
 }
@@ -183,8 +179,7 @@ impl ShareRegistry {
     }
 
     /// The `/r/index` registry rows: `(client, nick, share, rw)`, sorted by
-    /// client then share — `kj share ls` renders the same rows
-    /// (`docs/slash-r.md`).
+    /// client then share — `kj share ls` renders the same rows.
     pub async fn index_rows(&self) -> Vec<(String, String, String, bool)> {
         let clients = self.clients.read().await;
         let mut rows: Vec<(String, String, String, bool)> = Vec::new();
@@ -255,9 +250,7 @@ impl ShareRegistry {
     /// `readdir` handler already does this generically for every backend)
     /// calls `getattr` afterward, which is where [`Self::generations_for`]'s
     /// batching would actually pay off for `/r` browsed over forward SFTP —
-    /// tracked as follow-up, not solved by this trait method
-    /// (`docs/slash-r.md` "Open questions": "Large-directory readdir over
-    /// the wire").
+    /// tracked as follow-up, not solved by this trait method.
     pub async fn readdir(&self, client_id: &str, share: &str, remote_dir: &str) -> VfsResult<Vec<DirEntry>> {
         self.share_row(client_id, share).await?;
         let session = self.session_of(client_id).await?;
@@ -274,8 +267,7 @@ impl ShareRegistry {
     /// disk I/O client-side) under the usual [`SHARE_OP_TIMEOUT`]. The
     /// server's keepalive loop (`kaijutsu-server/src/share.rs`) calls this on
     /// an interval so an idle-but-dead session is evicted without waiting
-    /// for the next VFS op to trip over it ("shares vanish from readdir the
-    /// moment the channel drops", `docs/slash-r.md`). Takes the session lock
+    /// for the next VFS op to trip over it. Takes the session lock
     /// only for the one wire op — never across the caller's sleep.
     pub async fn ping(&self, client_id: &str) -> VfsResult<()> {
         let session = self.session_of(client_id).await?;
@@ -304,9 +296,7 @@ impl ShareRegistry {
         Ok(PathBuf::from(file.filename))
     }
 
-    /// A single wire `READ` — the plain (non-streaming) read this slice uses
-    /// throughout (`docs/slash-r.md` explicitly defers the held-handle
-    /// streaming override to a sibling lane).
+    /// A single wire `READ` — the plain (non-streaming) read.
     pub async fn read(
         &self,
         client_id: &str,
@@ -362,8 +352,7 @@ impl ShareRegistry {
     }
 
     /// Held-handle streaming read — the RTT-amplification fix the whole
-    /// design turns on (`docs/slash-r.md` "The pump rides a streaming read
-    /// primitive"): ONE remote `OPEN`, then sequential `READ`s at
+    /// design turns on: ONE remote `OPEN`, then sequential `READ`s at
     /// [`STREAM_CHUNK_SIZE`], one `CLOSE` — versus the trait default's
     /// OPEN/READ/CLOSE *per chunk* when it loops [`ShareFs::read`].
     ///
@@ -456,7 +445,7 @@ impl ShareRegistry {
     }
 
     /// Batch-fetch generations for a set of remote paths in ONE extended
-    /// request — see `docs/slash-r.md`'s RTT-amplification note and
+    /// request — a request per path would pay a round trip each. See
     /// `kaijutsu_types::share`'s module doc for why this rides
     /// `SSH_FXP_EXTENDED` rather than an ATTRS field.
     async fn generations_for(
@@ -605,7 +594,7 @@ fn wire_kind(attrs: &FileAttributes) -> FileType {
 }
 
 /// Translate a remote `FileAttributes` into a kernel `FileAttr`. Attrs are
-/// TRANSLATED, not passed through (`docs/slash-r.md`): remote uid/gid are
+/// TRANSLATED, not passed through: remote uid/gid are
 /// squashed away (a laptop's numeric ids are meaningless kernel-side), and
 /// mode bits are synthesized from the share's ro/rw state rather than
 /// trusted from the remote stat. Remote mtime stays display-only; coherence
@@ -720,25 +709,8 @@ enum Route {
 /// collides in practice.
 const INDEX_NAME: &str = "index";
 
-/// Lexically clean a mount-relative path into `Normal` components — same
-/// discipline as every other backend's path resolution in this crate
-/// (`CasFs::segments`, the forward SFTP adapter's `canonicalize`).
-fn clean_components(path: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
-        }
-    }
-    out
-}
-
 fn route(path: &Path) -> Route {
-    let comps = clean_components(path);
+    let comps = segments(path);
     match comps.as_slice() {
         [] => Route::Root,
         [name] if name == INDEX_NAME => Route::Index,
@@ -771,8 +743,7 @@ impl ShareFs {
     }
 }
 
-#[async_trait]
-impl VfsOps for ShareFs {
+read_only_vfs!(ShareFs {
     async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
         match route(path) {
             Route::Root => Ok(dir_attr()),
@@ -850,9 +821,7 @@ impl VfsOps for ShareFs {
         }
     }
 
-    /// Held-handle streaming override — the stitch both `/r` lanes were
-    /// built toward (`docs/slash-r.md` slice 0's RTT-amplification catch):
-    /// a pump from `/r/<id>/<share>/file` holds ONE remote SFTP handle for
+    /// Held-handle streaming override — a pump from `/r/<id>/<share>/file` holds ONE remote SFTP handle for
     /// the whole transfer via [`ShareRegistry::open_read_stream`], where the
     /// trait default looping [`Self::read`] would OPEN/READ/CLOSE per
     /// 256 KiB chunk — three round trips each at network latency.
@@ -915,64 +884,16 @@ impl VfsOps for ShareFs {
         }
     }
 
-    // ── writes: no write support this slice regardless of a share's
-    // advertised `rw` (`docs/slash-r.md` slice 1 scope — slice 3 is
-    // writable shares, with both-ends enforcement). ──
-
-    async fn write(&self, _path: &Path, _offset: u64, _data: &[u8]) -> VfsResult<u32> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn create(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn mkdir(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn unlink(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn rmdir(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn rename(&self, _from: &Path, _to: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn truncate(&self, _path: &Path, _size: u64) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn setattr(&self, _path: &Path, _attr: SetAttr) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn symlink(&self, _path: &Path, _target: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn link(&self, _oldpath: &Path, _newpath: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn read_only(&self) -> bool {
-        true
-    }
-
-    async fn statfs(&self) -> VfsResult<StatFs> {
-        Ok(StatFs::default())
-    }
-
-    async fn real_path(&self, _path: &Path) -> VfsResult<Option<PathBuf>> {
-        Ok(None)
-    }
-
     /// Every `readdir` under `/r` is a network round trip to somebody's
-    /// laptop (`docs/slash-r.md` "The crawl boundary") — the kernel's own
+    /// laptop — the kernel's own
     /// ambient machinery must never walk it unprompted.
     fn opaque_to_sweeps(&self) -> bool {
         true
     }
-}
+});
 
 /// Render the `/r/index` registry TSV: `client  nick  share  rw  attached  path`
-/// (slash-v index style; `kj share ls` renders the same rows,
-/// `docs/slash-r.md`). `attached` is always `"yes"` here — a row only exists
+/// (slash-v index style; `kj share ls` renders the same rows). `attached` is always `"yes"` here — a row only exists
 /// while the client is live (there is no stale-row state to distinguish).
 fn index_bytes(rows: &[(String, String, String, bool)]) -> Vec<u8> {
     let mut out = String::from("client\tnick\tshare\trw\tattached\tpath\n");
@@ -996,6 +917,7 @@ fn index_bytes(rows: &[(String, String, String, bool)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::VfsOps;
 
     #[test]
     fn route_splits_client_share_and_rest() {

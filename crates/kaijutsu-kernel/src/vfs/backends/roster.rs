@@ -1,5 +1,5 @@
 //! `RosterFs` — the read-only `/run/roster` view over
-//! [`crate::roster::RosterStore`] (slice 4 of the live roster;
+//! [`crate::roster::RosterStore`] (see the
 //! `crate::roster` module doc for the whole design).
 //!
 //! ```text
@@ -58,13 +58,13 @@
 //! the directory listing).
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 
+use super::segments;
 use crate::roster::{RosterRow, RosterStore};
-use crate::vfs::{DirEntry, FileAttr, SetAttr, StatFs, VfsError, VfsOps, VfsResult};
+use crate::vfs::{DirEntry, FileAttr, VfsError, VfsResult};
 
 const INDEX_NAME: &str = "index";
 /// The unfiltered sibling of [`INDEX_NAME`]. `index` answers "who is around
@@ -87,9 +87,9 @@ const INDEX_ALL_NAME: &str = "index-all";
 /// Whether a row survives the default (unfiltered = `index-all`) listing.
 ///
 /// Hides ONLY what we positively know is dead. `live == None` means *unknown*
-/// — the shape a status-only entity has (slice 3 re-rooted `roster_snapshot`
+/// — the shape a status-only entity has (`roster_snapshot` is rooted
 /// at `roster_entity` precisely so those stay visible), and hiding unknowns
-/// would quietly undo that fix while looking like a tidier filter.
+/// would quietly undo that while looking like a tidier filter.
 fn is_around(row: &RosterRow) -> bool {
     row.live != Some(false)
 }
@@ -135,22 +135,8 @@ impl RosterFs {
         Self { roster }
     }
 
-    fn segments(path: &Path) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for c in path.components() {
-            match c {
-                Component::Normal(s) => out.push(s.to_string_lossy().to_string()),
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            }
-        }
-        out
-    }
-
     fn resolve(&self, path: &Path) -> VfsResult<Resolved> {
-        let segs = Self::segments(path);
+        let segs = segments(path);
         match segs.as_slice() {
             [] => Ok(Resolved::Root),
             [s] if s == INDEX_NAME => Ok(Resolved::Index(false)),
@@ -248,8 +234,7 @@ impl RosterFs {
     }
 }
 
-#[async_trait]
-impl VfsOps for RosterFs {
+read_only_vfs!(RosterFs {
     async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
         let generation = self.roster.generation();
         match self.resolve(path)? {
@@ -319,69 +304,14 @@ impl VfsOps for RosterFs {
     }
 
     async fn readlink(&self, path: &Path) -> VfsResult<PathBuf> {
-        Err(VfsError::NotASymlink(Self::segments(path).join("/")))
+        Err(VfsError::NotASymlink(segments(path).join("/")))
     }
-
-    // ── writes: read-only by construction ──────────────────────────────────
-
-    async fn write(&self, _path: &Path, _offset: u64, _data: &[u8]) -> VfsResult<u32> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn create(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn mkdir(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn unlink(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn rmdir(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn rename(&self, _from: &Path, _to: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn truncate(&self, _path: &Path, _size: u64) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn setattr(&self, _path: &Path, _attr: SetAttr) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn symlink(&self, _path: &Path, _target: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn link(&self, _oldpath: &Path, _newpath: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    // ── metadata ───────────────────────────────────────────────────────────
-
-    fn read_only(&self) -> bool {
-        true
-    }
-
-    async fn statfs(&self) -> VfsResult<StatFs> {
-        Ok(StatFs::default())
-    }
-
-    async fn real_path(&self, _path: &Path) -> VfsResult<Option<PathBuf>> {
-        Ok(None)
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::VfsOps;
     use crate::kernel_db::KernelDb;
     use crate::roster::{Availability, LivenessKind, PresenceSnapshotRow, RosterEntity};
     use kaijutsu_types::PrincipalId;
@@ -463,9 +393,9 @@ mod tests {
     }
 
     /// The trap a tidier filter falls into: `live == None` is *unknown*, not
-    /// dead. A status-only entity has that shape — slice 3 re-rooted
-    /// `roster_snapshot` at `roster_entity` specifically so it stays visible —
-    /// and hiding unknowns would quietly undo that fix.
+    /// dead. A status-only entity has that shape — `roster_snapshot`
+    /// is rooted at `roster_entity` specifically so it stays visible, and
+    /// hiding unknowns would quietly undo that.
     #[tokio::test]
     async fn an_unknown_liveness_row_is_not_treated_as_idle() {
         let (roster, fs) = fs();

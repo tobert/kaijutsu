@@ -1,10 +1,7 @@
-//! Reconciles `/config/kernel/mcp.toml`, an ordinary host file
-//! (docs/config-namespace.md), with
+//! Reconciles `/config/kernel/mcp.toml`, an ordinary host file, with
 //! the broker's live external-MCP registrations — the caller
-//! `ExternalMcpServer` always lacked. `external.rs`'s own doc comment says it
-//! plainly: "Phase 1 covers… reconnect is a follow-up" — but nothing ever
-//! constructed an `McpServerConfig` or called `connect()` outside its own
-//! unit tests. This module is that caller.
+//! `ExternalMcpServer` needs: it builds each `McpServerConfig` and calls
+//! `connect()`.
 //!
 //! ## Naming
 //!
