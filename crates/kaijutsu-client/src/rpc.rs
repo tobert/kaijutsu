@@ -311,15 +311,6 @@ pub struct Identity {
     pub principal_id: PrincipalId,
 }
 
-#[derive(Debug, Clone)]
-pub struct KernelInfo {
-    pub id: KernelId,
-    pub name: String,
-    pub user_count: u32,
-    pub agent_count: u32,
-    pub contexts: Vec<ContextInfo>,
-}
-
 /// An attached peer reported by `listPeers` (no `instance`, so windows sharing a nick are indistinguishable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
@@ -509,15 +500,6 @@ pub struct SkillMetadata {
     pub uri: String,
 }
 
-/// A semantic cluster of contexts (`get_clusters`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContextCluster {
-    pub cluster_id: u32,
-    pub context_ids: Vec<ContextId>,
-    /// Kernel-synthesized label (top shared keyword), or empty string if none.
-    pub label: String,
-}
-
 /// `ping` answer: kernel id plus the kernel's wallclock (`docs/time.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PingReply {
@@ -547,21 +529,6 @@ pub struct KernelHandle {
 }
 
 impl KernelHandle {
-    /// Get kernel info
-    #[tracing::instrument(skip(self), name = "rpc_client.get_info")]
-    pub async fn get_info(&self) -> Result<KernelInfo, RpcError> {
-        let mut request = self.kernel.get_info_request();
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let info = response.get()?.get_info()?;
-        parse_kernel_info(&info)
-    }
-
     /// Cheap liveness probe and clock sample; a `kernel_id` mismatch triggers reconnect.
     #[tracing::instrument(skip(self), name = "rpc_client.ping")]
     pub async fn ping(&self) -> Result<PingReply, RpcError> {
@@ -658,33 +625,6 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         Ok(response.get()?.get_content()?.to_string()?)
-    }
-
-    /// Group contexts into semantic clusters.
-    ///
-    /// Only clusters with at least `min_cluster_size` members are returned; each
-    /// carries a kernel-synthesized [`label`](ContextCluster::label). Empty when
-    /// the kernel has no semantic index.
-    #[tracing::instrument(skip(self), name = "rpc_client.get_clusters")]
-    pub async fn get_clusters(
-        &self,
-        min_cluster_size: u32,
-    ) -> Result<Vec<ContextCluster>, RpcError> {
-        let mut request = self.kernel.get_clusters_request();
-        request.get().set_min_cluster_size(min_cluster_size);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let clusters = response.get()?.get_clusters()?;
-        let mut out = Vec::with_capacity(clusters.len() as usize);
-        for c in clusters.iter() {
-            out.push(parse_context_cluster(&c)?);
-        }
-        Ok(out)
     }
 
     /// Resolve a label directly against `KernelDb` (indexed lookup; reaches archived contexts too).
@@ -2801,22 +2741,6 @@ fn parse_kernel_id(data: &[u8]) -> Result<KernelId, RpcError> {
     })
 }
 
-/// Parse a `ContextCluster` from the wire (`get_clusters`).
-fn parse_context_cluster(
-    reader: &crate::kaijutsu_capnp::context_cluster::Reader<'_>,
-) -> Result<ContextCluster, RpcError> {
-    let ids = reader.get_context_ids()?;
-    let mut context_ids = Vec::with_capacity(ids.len() as usize);
-    for id in ids.iter() {
-        context_ids.push(parse_context_id(id?)?);
-    }
-    Ok(ContextCluster {
-        cluster_id: reader.get_cluster_id(),
-        context_ids,
-        label: reader.get_label()?.to_string()?,
-    })
-}
-
 /// Helper to parse ContextInfo from Cap'n Proto ContextHandleInfo.
 fn parse_context_info(
     reader: &crate::kaijutsu_capnp::context_handle_info::Reader<'_>,
@@ -3104,26 +3028,6 @@ fn parse_track_info(
         last_epoch_ns: reader.get_last_epoch_ns(),
         clock_kind: reader.get_clock_kind()?.to_string()?,
         attached,
-    })
-}
-
-/// Helper to parse KernelInfo from Cap'n Proto
-fn parse_kernel_info(
-    reader: &crate::kaijutsu_capnp::kernel_info::Reader<'_>,
-) -> Result<KernelInfo, RpcError> {
-    let id = parse_kernel_id(reader.get_id()?)?;
-    let contexts_reader = reader.get_contexts()?;
-    let mut contexts = Vec::with_capacity(contexts_reader.len() as usize);
-    for ctx in contexts_reader.iter() {
-        contexts.push(parse_context_info(&ctx)?);
-    }
-
-    Ok(KernelInfo {
-        id,
-        name: reader.get_name()?.to_string()?,
-        user_count: reader.get_user_count(),
-        agent_count: reader.get_agent_count(),
-        contexts,
     })
 }
 

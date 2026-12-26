@@ -1926,31 +1926,7 @@ async fn ensure_context_joinable(
     Ok(trace_id)
 }
 
-impl KernelImpl {
-    /// The private contexts this connection may not see in listings and search.
-    fn hidden_contexts(&self) -> Result<std::collections::HashSet<ContextId>, capnp::Error> {
-        crate::console_assist_wire::Reader::of(&self.connection.borrow())
-            .hidden_contexts(&self.kernel.kernel)
-            .map_err(|_| capnp::Error::failed("private contexts unreadable".into()))
-    }
-}
-
 impl kernel::Server for KernelImpl {
-    fn get_info(
-        self: Rc<Self>,
-        params: kernel::GetInfoParams,
-        mut results: kernel::GetInfoResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = extract_rpc_trace(p.get_trace(), "get_info").entered();
-        let mut info = results.get().init_info();
-        info.set_id(self.kernel.id.as_bytes());
-        info.set_name(&self.kernel.name);
-        info.set_user_count(1);
-        info.set_agent_count(0);
-        Promise::ok(())
-    }
-
     // VFS methods
 
     fn vfs(
@@ -4516,48 +4492,6 @@ impl kernel::Server for KernelImpl {
                 Ok(())
             }
             .instrument(trace_span),
-        )
-    }
-
-    fn get_clusters(
-        self: Rc<Self>,
-        params: kernel::GetClustersParams,
-        mut results: kernel::GetClustersResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let span = extract_rpc_trace(p.get_trace(), "get_clusters");
-        let min_cluster_size = p.get_min_cluster_size() as usize;
-        let kernel = self.kernel.clone();
-        let hidden = pry!(self.hidden_contexts());
-
-        Promise::from_future(
-            async move {
-                let clusters = match &kernel.kj_dispatcher.semantic_index() {
-                    Some(idx) => {
-                        let idx = idx.clone();
-                        tokio::task::spawn_blocking(move || idx.clusters_excluding(min_cluster_size, &hidden))
-                            .await
-                            .map_err(|e| capnp::Error::failed(format!("spawn_blocking: {}", e)))?
-                            .map_err(|e| capnp::Error::failed(format!("clusters: {}", e)))?
-                    }
-                    None => vec![],
-                };
-
-                let mut list = results.get().init_clusters(clusters.len() as u32);
-                for (i, c) in clusters.iter().enumerate() {
-                    let mut entry = list.reborrow().get(i as u32);
-                    entry.set_cluster_id(c.cluster_id as u32);
-                    if let Some(ref label) = c.label {
-                        entry.set_label(label);
-                    }
-                    let mut ids = entry.init_context_ids(c.context_ids.len() as u32);
-                    for (j, ctx_id) in c.context_ids.iter().enumerate() {
-                        ids.set(j as u32, ctx_id.as_bytes());
-                    }
-                }
-                Ok(())
-            }
-            .instrument(span),
         )
     }
 

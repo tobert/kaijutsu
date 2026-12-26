@@ -42,9 +42,9 @@ pub use actor::{
     UnansweredCommands, spawn_actor, spawn_actor_thread,
 };
 pub use rpc::{
-    AskAnswer, AskListing, AuthorBlock, ContextCluster, ContextCost, ContextHud, ContextInfo, ContextMcpRefusal,
+    AskAnswer, AskListing, AuthorBlock, ContextCost, ContextHud, ContextInfo, ContextMcpRefusal,
     ContextMcpServerDecl, ContextMembership,
-    EditorKeysReply, EditorState, EditorYank, FileAttr, Identity, InputState, KernelHandle, KernelInfo,
+    EditorKeysReply, EditorState, EditorYank, FileAttr, Identity, InputState, KernelHandle, 
     PeerInfo, 
     ReplEntry, ReplExecReply, ReplJobInfo, ReplJobKind, ReplSnapshot,
     RpcClient, RpcError, ShellSubmission, SkillMetadata,

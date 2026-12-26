@@ -522,8 +522,7 @@ fn the_ledger_reads_show_no_assist_ask() {
         let listing = owner.list_asks(&AskFilter::default()).await.unwrap();
         assert!(listing.asks.iter().all(|summary| summary.request_id != ask), "listAsks shows an assist proposal: {:?}", listing.asks);
         assert!(owner.get_ask(&ask).await.unwrap().is_none(), "getAsk shows an assist proposal");
-        let info = owner.get_info().await.unwrap();
-        assert!(!info.name.is_empty());
+        assert!(!owner.list_contexts().await.unwrap().is_empty());
     });
 }
 

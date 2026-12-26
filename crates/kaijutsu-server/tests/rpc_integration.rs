@@ -118,9 +118,8 @@ fn test_bind_kernel_creates_kernel() {
 
         // Attach to a kernel (server auto-creates)
         let (kernel, kernel_id) = client.bind_kernel().await.unwrap();
-        let info = kernel.get_info().await.unwrap();
         assert!(!kernel_id.is_nil());
-        assert_eq!(info.id, kernel_id);
+        assert_eq!(kernel.ping().await.unwrap().kernel_id, kernel_id);
     });
 }
 

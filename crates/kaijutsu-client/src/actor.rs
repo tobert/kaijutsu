@@ -36,8 +36,8 @@ use crate::constants::{
 const CONTEXT_FEED_QUEUE: usize = 256;
 
 use crate::rpc::{
-    ContextCluster, ContextInfo, EditorKeysReply, EditorState, Identity, InputState,
-    KernelInfo, PeerInfo,
+    ContextInfo, EditorKeysReply, EditorState, Identity, InputState,
+    PeerInfo,
     StagedDriftInfo, SubmitResult, ToolSchema,
 };
 use crate::subscriptions::{
@@ -324,10 +324,6 @@ enum RpcCommand {
         exit_code: Option<i32>,
         reply: oneshot::Sender<Result<(), CallError>>,
     },
-    GetClusters {
-        min_cluster_size: u32,
-        reply: oneshot::Sender<Result<Vec<ContextCluster>, CallError>>,
-    },
     ResolveContextLabel {
         label: String,
         reply: oneshot::Sender<Result<Option<crate::rpc::ContextInfo>, CallError>>,
@@ -568,11 +564,6 @@ enum RpcCommand {
         reply: oneshot::Sender<Result<String, CallError>>,
     },
 
-    // ── Kernel Info ──────────────────────────────────────────────────────
-    GetInfo {
-        reply: oneshot::Sender<Result<KernelInfo, CallError>>,
-    },
-
     // ── Interrupt ─────────────────────────────────────────────────────────
     InterruptContext {
         context_id: ContextId,
@@ -674,7 +665,6 @@ impl RpcCommand {
             Self::VfsSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::AuthorBlock { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::CompleteBlock { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetClusters { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ResolveContextLabel { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetBlocksVersioned { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -719,7 +709,6 @@ impl RpcCommand {
             Self::GetToolSchemas { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Prompt { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetConfig { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetInfo { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::InterruptContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Whoami { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::JoinContext { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -1014,16 +1003,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    /// Semantic clusters of contexts (only clusters with ≥ `min_cluster_size`
-    /// members; each kernel-labeled).
-    #[tracing::instrument(skip(self))]
-    pub async fn get_clusters(
-        &self,
-        min_cluster_size: u32,
-    ) -> Result<Vec<ContextCluster>, CallError> {
-        self.send(|reply| RpcCommand::GetClusters { min_cluster_size, reply }).await
     }
 
     /// DB-driven label lookup — see `KernelHandle::resolve_context_label`.
@@ -1686,11 +1665,6 @@ impl ActorHandle {
     // ── Timeline ─────────────────────────────────────────────────────────
 
     // ── Kernel Info ──────────────────────────────────────────────────────
-
-    #[tracing::instrument(skip(self))]
-    pub async fn get_info(&self) -> Result<KernelInfo, CallError> {
-        self.send(|reply| RpcCommand::GetInfo { reply }).await
-    }
 
     // ── Interrupt ───────────────────────────────────────────────────────
 
@@ -3439,9 +3413,6 @@ async fn dispatch_kernel_command(
                 k.complete_block(context_id, &block_id, status, is_error, exit_code)
             );
         }
-        RpcCommand::GetClusters { min_cluster_size, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_clusters(min_cluster_size));
-        }
         RpcCommand::ResolveContextLabel { label, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.resolve_context_label(&label));
         }
@@ -3673,11 +3644,6 @@ async fn dispatch_kernel_command(
         }
         RpcCommand::GetConfig { path, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.get_config(&path));
-        }
-
-        // ── Kernel Info ──
-        RpcCommand::GetInfo { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_info());
         }
 
         // ── Interrupt ──
@@ -4967,7 +4933,7 @@ mod tests {
                 assert!(matches!(actor.state, ActorState::Suspended));
 
                 let (info_tx, info_rx) = oneshot::channel();
-                actor.reject_not_ready(RpcCommand::GetInfo { reply: info_tx });
+                actor.reject_not_ready(RpcCommand::Whoami { reply: info_tx });
                 assert!(matches!(
                     info_rx.await.unwrap(),
                     Err(CallError::NotReady(NotReadyReason::Suspended))
