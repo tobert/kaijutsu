@@ -83,6 +83,11 @@ pub const DEFAULT_COUNCIL_DIRECTION_CHECK: &str =
 pub const DEFAULT_COUNCIL_VIBE: &str =
     include_str!("../../../assets/defaults/council/vibe.json");
 
+/// The question set a decisions judge is asked, seeded to
+/// `/config/kernel/council/questions.toml`.
+pub const DEFAULT_COUNCIL_QUESTIONS: &str =
+    include_str!("../../../assets/defaults/council/questions.toml");
+
 /// Embedded continuation-window policy for automatic gate-resume turns.
 pub const DEFAULT_CONTINUATION_CONFIG: &str =
     include_str!("../../../assets/defaults/continuation.toml");
@@ -144,6 +149,7 @@ pub fn config_seed_files() -> Vec<(String, &'static str)> {
         (config_path("council/direction-check.json"), DEFAULT_COUNCIL_DIRECTION_CHECK),
         (config_path("council/vibe.json"), DEFAULT_COUNCIL_VIBE),
         (config_path("council/guardian.md"), DEFAULT_GUARDIAN_POLICY),
+        (config_path("council/questions.toml"), DEFAULT_COUNCIL_QUESTIONS),
         (config_path("council/guardians/supervisor.md"), DEFAULT_GUARDIAN_PROFILE_SUPERVISOR),
         (config_path("council/guardians/coder.md"), DEFAULT_GUARDIAN_PROFILE_CODER),
         (config_path("council/guardians/assistant.md"), DEFAULT_GUARDIAN_PROFILE_ASSISTANT),

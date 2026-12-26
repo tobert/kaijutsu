@@ -416,6 +416,11 @@ impl KjDispatcher {
             Ok(c) => c,
             Err(e) => return KjResult::Err(format!("kj gate check: {e}")),
         };
+        // A question set that does not load leaves every decisions judge
+        // unable to answer, so it fails the check as a bad file does.
+        if let Err(e) = crate::council::questions::load(self.kernel()).await {
+            return KjResult::Err(format!("kj gate check: {e}"));
+        }
         let known_rc = match super::rc::known_rc_dirs(self.kernel().vfs()).await {
             Ok(dirs) => dirs,
             Err(e) => return KjResult::Err(format!("kj gate check: rc directories: {e}")),
@@ -1137,6 +1142,22 @@ mod tests {
     }
 
     /// A file that still sets the retired budget loads, and the check says so.
+    /// A question file that does not load fails the check and names how to
+    /// restore it.
+    #[tokio::test]
+    async fn gate_check_refuses_a_question_file_that_does_not_load() {
+        use crate::vfs::VfsOps;
+        let (d, caller) = with_gate_toml(b"").await;
+        let check = argv(&["gate", "check"]);
+        let ok = d.dispatch(&check, &caller).await;
+        assert!(ok.is_ok(), "{}", ok.message());
+        let path = kaijutsu_types::paths::config_path(crate::council::questions::QUESTIONS_PATH);
+        d.kernel().vfs().write_all(std::path::Path::new(&path), b"[kaijutsu]\nquestion = 1\n").await.unwrap();
+        let bad = d.dispatch(&check, &caller).await;
+        assert!(!bad.is_ok(), "{}", bad.message());
+        assert!(bad.message().contains("questions.toml") && bad.message().contains("kj config reset"), "{}", bad.message());
+    }
+
     #[tokio::test]
     async fn gate_check_loads_a_file_that_sets_the_retired_house_rules_budget() {
         let d = test_dispatcher_rc().await;

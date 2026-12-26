@@ -17,6 +17,7 @@ pub(crate) mod guardian;
 mod gate_e2e;
 pub(crate) mod observe;
 pub(crate) mod programs;
+pub(crate) mod questions;
 mod projection;
 pub(crate) mod report_stop;
 mod retry;
