@@ -1,4 +1,4 @@
-"""The operator check gives the kernel's verdict on the floor fixtures.
+"""The operator check gives the verdicts the kernel and server give.
 
 Run with `python3 contrib/test_check_schema_floor.py`; needs the sqlite3 CLI.
 """
@@ -13,6 +13,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "contrib" / "check-schema-floor.sh"
 FIXTURES = ROOT / "crates" / "kaijutsu-kernel" / "src" / "kernel_db" / "floor"
 
+AUTH = """
+CREATE TABLE principals (id BLOB PRIMARY KEY{username});
+CREATE TABLE credentials (fingerprint TEXT PRIMARY KEY{role});
+CREATE TABLE agent_enrollments (fingerprint TEXT PRIMARY KEY{enrolled});
+"""
+CURRENT = dict(
+    username="",
+    role=", role TEXT CHECK (role IN ('user', 'kaishd'))",
+    enrolled=", enrolled_role TEXT",
+)
+
 
 class CheckSchemaFloor(unittest.TestCase):
     def check(self, *sql):
@@ -20,17 +31,26 @@ class CheckSchemaFloor(unittest.TestCase):
             path = pathlib.Path(temporary) / "a b%?#.db"
             conn = sqlite3.connect(path)
             conn.execute("PRAGMA journal_mode = WAL")
-            conn.executescript("\n".join((FIXTURES / name).read_text() for name in sql))
+            conn.executescript("\n".join(sql))
             conn.close()
             before = path.read_bytes()
             result = subprocess.run(["sh", str(SCRIPT), str(path)], capture_output=True, text=True)
             self.assertEqual(path.read_bytes(), before)
             return result.returncode, result.stdout.replace(str(path), "DB")
 
+    def fixture(self, name):
+        return (FIXTURES / name).read_text()
+
+    def assertFails(self, verdict, reason):
+        code, output = verdict
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"FAIL DB: {reason}\n", output)
+        self.assertIn("A database too old to open", output)
+
     def test_floor_databases_pass(self):
         for name in ("floor.sql", "floor_upgraded.sql"):
             with self.subTest(name):
-                self.assertEqual(self.check(name), (0, "PASS DB\n"))
+                self.assertEqual(self.check(self.fixture(name)), (0, "PASS DB\n"))
 
     def test_below_floor_databases_fail_for_their_reason(self):
         for name, reason in (
@@ -38,9 +58,25 @@ class CheckSchemaFloor(unittest.TestCase):
             ("legacy_table.sql", "the old table casts is still there"),
         ):
             with self.subTest(name):
-                code, output = self.check("floor.sql", f"below/{name}")
-                self.assertEqual(code, 1, output)
-                self.assertIn(f"FAIL DB: {reason}\n", output)
+                verdict = self.check(self.fixture("floor.sql"), self.fixture(f"below/{name}"))
+                self.assertFails(verdict, reason)
+
+    def test_a_current_auth_db_passes(self):
+        self.assertEqual(self.check(AUTH.format(**CURRENT)), (0, "PASS DB\n"))
+
+    def test_an_old_auth_db_fails_for_its_reason(self):
+        for change, reason in (
+            (dict(username=", username TEXT"), "`principals` still has its `username` column"),
+            (dict(role=""), "`credentials` has no `role` column that allows `kaishd`"),
+            (dict(enrolled=""), "`agent_enrollments` has no `enrolled_role` column"),
+        ):
+            with self.subTest(reason):
+                self.assertFails(self.check(AUTH.format(**{**CURRENT, **change})), reason)
+
+    def test_every_reason_names_its_database(self):
+        code, output = self.check(AUTH.format(username=", username TEXT", role="", enrolled=""))
+        self.assertEqual(code, 1, output)
+        self.assertEqual(len([line for line in output.splitlines() if line.startswith("FAIL DB: ")]), 3, output)
 
 
 if __name__ == "__main__":

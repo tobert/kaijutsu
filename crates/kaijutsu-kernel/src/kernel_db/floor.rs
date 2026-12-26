@@ -4,18 +4,15 @@
 //! [`LEGACY_TABLES`]. `contrib/check-schema-floor.sh` applies the same two
 //! rules read-only.
 //!
-//! A migration that lands below the floor needs a new
-//! [`LAST_MIGRATING_COMMIT`], here and in the script, and a regenerated
-//! `floor/floor.sql`
+//! A migration that lands below the floor needs the `last-migrations` tag on
+//! a commit that has it, and a regenerated `floor/floor.sql`
 //! (`cargo test -p kaijutsu-kernel --lib -- --ignored regenerate_floor_fixture`).
+//! "A database too old to open" in `docs/operating.md` is the operator's side.
 
 use super::*;
 
 /// The `kernel_migrations` row written after the whole ladder has run.
 pub(super) const FLOOR_MARKER: &str = "schema-floor-v1";
-
-/// The last commit that can bring a database below the floor up to it.
-pub(super) const LAST_MIGRATING_COMMIT: &str = "db675a253";
 
 /// Tables the ladder empties and drops; one still there holds rows that
 /// never moved.
@@ -63,10 +60,9 @@ impl KernelDb {
         }
         let path = conn.path().unwrap_or_default();
         Err(KernelDbError::BelowFloor(format!(
-            "{path} is older than this build can open, and was not changed: {}. \
-             Open it once with a build of commit {LAST_MIGRATING_COMMIT} (start that server, then stop it), \
-             then start this one; `contrib/check-schema-floor.sh '{path}'` checks it",
-            reasons.join("; ")
+            "nothing was written: {path} is too old for this build because {}. Migrate a copy with the build \
+             tagged `last-migrations`; see docs/operating.md, \"A database too old to open\"",
+            reasons.join(" and ")
         )))
     }
 

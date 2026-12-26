@@ -62,6 +62,80 @@ If the owner is unavailable, a person with the system capability can use
 `kj system resume --force` after coordinating with the other operators and
 verifying that the service can accept turns. This overrides any current hold.
 
+## A database too old to open
+
+The kernel refuses a `kernel.db` below its schema floor, and the server an
+`auth.db` in an old shape, before writing anything. Always work on a copy,
+with the service stopped, and keep the originals.
+
+**With the last build that could migrate, tagged `last-migrations`:**
+
+```bash
+systemctl --user stop kaijutsu-server.service
+data="${XDG_DATA_HOME:-$HOME/.local/share}/kaijutsu"
+work="$HOME/kaijutsu-migrate"   # a directory that does not exist yet
+mkdir -p "$work/kaijutsu/kernel"
+cp -p "$data"/auth.db* "$work/kaijutsu/"
+cp -p "$data"/kernel/kernel.db* "$work/kaijutsu/kernel/"
+
+git worktree add ~/src/wt/last-migrations last-migrations
+(cd ~/src/wt/last-migrations && cargo build --release -p kaijutsu-server)
+XDG_DATA_HOME="$work" ~/src/wt/last-migrations/target/release/kaijutsu-server migrate-keyring
+sh contrib/check-schema-floor.sh "$work/kaijutsu/kernel/kernel.db" "$work/kaijutsu/auth.db"
+```
+
+Run the last line from a current checkout. `migrate-keyring` opens both files,
+runs every `kernel.db` migration and converts `auth.db`. On `PASS` for both,
+move the originals and their `-wal` and `-shm` files aside, then install the
+copies:
+
+```bash
+keep="$data/before-migration"
+mkdir -p "$keep/kernel"
+mv "$data"/auth.db* "$keep/" && mv "$data"/kernel/kernel.db* "$keep/kernel/"
+cp -p "$work"/kaijutsu/auth.db* "$data/"
+cp -p "$work"/kaijutsu/kernel/kernel.db* "$data/kernel/"
+```
+
+**By hand, if that build no longer works.** The target for `kernel.db` is
+`crates/kaijutsu-kernel/src/kernel_db/floor/floor.sql` without its `INSERT`
+rows, which are test filler. Compare it with the copy:
+
+```bash
+grep -v '^INSERT' crates/kaijutsu-kernel/src/kernel_db/floor/floor.sql | sqlite3 /tmp/floor.db
+q="SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name"
+diff <(sqlite3 /tmp/floor.db "$q") <(sqlite3 "$work/kaijutsu/kernel/kernel.db" "$q")
+```
+
+Column order and SQL layout may differ; tables, columns, constraints, indexes
+and triggers may not. Several migrations also moved or rewrote rows. Read them
+with `git show last-migrations:<path>` under
+`crates/kaijutsu-kernel/src/kernel_db/`:
+
+| File | Beyond adding columns |
+|---|---|
+| `migrate_senpai.rs` | computes each context's supervisor; drops structural edges |
+| `migrate_context_characters.rs`, `migrate_cast.rs`, `migrate_fold.rs` | move casts and context characters into slots and `contexts` |
+| `migrate_rc_dir.rs`, `migrate_console.rs` | assign and rename rc directories; relabel the console |
+| `migrate_slot_roles.rs` | renames the chat slot to `model`, deletes other roles, archives judge shadows |
+| `migrate_type_melt.rs`, `migrate_context_shadows.rs`, `migrate_council_backends.rs` | drop context types; move shadow marks; rename backend kind `mk` to `council` |
+| `migrate_shell_facade.rs` | swaps the `shell` and `shell_readonly` grants; applying it twice swaps them back |
+| `migrate.rs` | rebuilds tables to drop `CHECK` constraints and to reshape `embedding_config`; grants `house` and `supervise`; rewrites old values |
+
+`crates/approval-ledger/src/schema.rs` renames ledger columns, fills
+`seat_bump`, rebuilds tables and replaces triggers. For `auth.db` read
+`crates/kaijutsu-server/src/auth_db.rs` and `migrate_keyring.rs` at the same
+tag: usernames become characters in `kernel.db` before their columns go.
+
+Write the marker **last**, then run the check:
+
+```sql
+INSERT INTO kernel_migrations (name) VALUES ('schema-floor-v1');
+```
+
+The marker is the only record that the rows were converted. The check and the
+kernel believe it, so a database marked early opens half migrated.
+
 ## Host key administration
 
 `kaijutsu-server add-key`, `set-key-role`, `remove-key`, `list-keys` and `init` edit `auth.db` as the service's own Unix user, with no server RPC. They are the person's path for enrolling keys, and they work while the service runs. `init` also writes `kernel.db`, so run it with the service stopped. Same-uid access to `auth.db` is trusted, so the checks below make a wrong enrollment deliberate; they do not stop a local user who can edit the file.

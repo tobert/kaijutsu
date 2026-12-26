@@ -177,7 +177,8 @@ fn a_database_below_the_floor_is_refused_and_left_alone() {
         let before = bytes(&path);
         let error = refusal(&path);
         assert!(error.contains(reason), "{error}");
-        assert!(error.contains(super::LAST_MIGRATING_COMMIT), "{error}");
+        assert!(error.contains("nothing was written") && error.contains("`last-migrations`"), "{error}");
+        assert!(error.contains("docs/operating.md, \"A database too old to open\""), "{error}");
         assert!(bytes(&path) == before, "{reason}: the refused database changed");
         assert_no_copy_was_made(dir.path());
     }
@@ -216,7 +217,22 @@ fn a_new_database_is_at_the_floor() {
 fn the_operator_script_states_the_same_floor() {
     let script = include_str!("../../../../../contrib/check-schema-floor.sh");
     assert!(script.contains(&format!("marker='{}'", super::FLOOR_MARKER)));
-    assert!(script.contains(&format!("last_migrating_commit='{}'", super::LAST_MIGRATING_COMMIT)));
     assert!(script.contains(&format!("legacy_tables='{}'", super::LEGACY_TABLES.join(" "))));
 }
 
+/// The refusals and the check send a reader to a section of
+/// `docs/operating.md`, and that section names files of this repository.
+#[test]
+fn the_section_the_refusals_name_exists() {
+    let operating = include_str!("../../../../../docs/operating.md");
+    let (_, section) = operating.split_once("\n## A database too old to open\n").expect("the section");
+    let section = section.split("\n## ").next().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for path in ["contrib/check-schema-floor.sh", "crates/kaijutsu-kernel/src/kernel_db/floor/floor.sql"] {
+        assert!(section.contains(path), "{path}");
+        assert!(root.join(path).is_file(), "{path}");
+    }
+    assert!(section.contains("last-migrations") && section.contains(super::FLOOR_MARKER));
+    let script = include_str!("../../../../../contrib/check-schema-floor.sh");
+    assert!(script.contains("docs/operating.md, \\\"A database too old to open\\\""));
+}

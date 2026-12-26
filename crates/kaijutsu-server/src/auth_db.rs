@@ -823,6 +823,7 @@ mod tests {
                 Err(e) => e.to_string(),
             };
             assert!(error.contains("nothing was written") && error.contains("`last-migrations`"), "{name}: {error}");
+            assert!(error.contains("docs/operating.md, \"A database too old to open\""), "{name}: {error}");
             assert_eq!(std::fs::read(&path).unwrap(), before, "{name}");
         }
     }
