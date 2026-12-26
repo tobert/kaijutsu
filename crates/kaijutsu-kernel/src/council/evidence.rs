@@ -19,6 +19,7 @@ use super::programs::{
 use super::secrets::{mask_noting, mask_text, names_only, withheld_value};
 use super::shell_case::{Facts, Runs};
 use super::unseen;
+use super::checkout;
 use super::quote::{self, one_line, quoted, word};
 
 /// Starts each line of text the kernel did not write.
@@ -776,7 +777,9 @@ pub(crate) async fn gather(
         }
         (None, None) => {
             let scripts = read_scripts(kernel, planned, facts, &mut not_shown).await;
-            (resolved(planned, facts, &scripts.variables, &mut not_shown), scripts)
+            let mut resolved = resolved(planned, facts, &scripts.variables, &mut not_shown);
+            resolved.push_str(&checkout::state(kernel, planned, facts).await);
+            (resolved, scripts)
         }
     };
     if facts.unchecked_paths && away.is_none() {

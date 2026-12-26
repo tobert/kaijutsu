@@ -297,7 +297,7 @@ One user message of named sections, in this order, the ones that change least fi
 | `# Transcript` | One JSON line per block, described below |
 | `# Recent commands` | The context's latest ten gated submissions, oldest first: how long ago, the decision and who made it, how it ended, and the text, shortened and marked when long. Bumps are listed without text, which is not kept |
 | `# Submission` | The command, and the shell tool's `stdin` |
-| `# Resolved by the kernel` | What each command name runs, the paths and redirect targets with their mounts, the value of `PATH`, of each variable the command or a shown script names, and of each set variable that loads code (`LD_PRELOAD`, `BASH_ENV` and the like), and repository facts for `git commit` and `git push` |
+| `# Resolved by the kernel` | What each command name runs, the paths and redirect targets with their mounts, the value of `PATH`, of each variable the command or a shown script names, and of each set variable that loads code (`LD_PRELOAD`, `BASH_ENV` and the like), and repository facts for `git commit` and `git push`. For a command that can discard work in a checkout (`git reset`, `clean`, `checkout`, `restore`, `rm`, `stash drop`, or `rm` inside one): the branch, the counts of uncommitted and untracked files and of commits not pushed, read for at most two seconds |
 | `# Script: <path>` | One per program text |
 | `# Not shown` | Each thing left out and why; absent when nothing is |
 

@@ -403,3 +403,54 @@ async fn a_long_context_shows_its_tail_and_counts_the_rest() {
     assert_eq!(prompt.contains(&format!("<truncated {dropped} earlier blocks />")), dropped > 0, "{dropped}: {prompt}");
     rig.finish().await;
 }
+
+/// A git repository on the host, mounted for the rig, with a commit, a
+/// remote-tracking branch behind it, a modified file and an untracked one.
+async fn repo_at_work(rig: &Rig) -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Player", "-c", "user.email=player@example.com"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(&["init", "-b", "feat/check"]);
+    std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "initial"]);
+    run(&["remote", "add", "origin", "https://example.com/r.git"]);
+    run(&["update-ref", "refs/remotes/origin/feat/check", "HEAD"]);
+    run(&["branch", "--set-upstream-to=origin/feat/check"]);
+    std::fs::write(repo.path().join("b.txt"), "two\n").unwrap();
+    run(&["add", "b.txt"]);
+    run(&["commit", "-m", "not pushed"]);
+    std::fs::write(repo.path().join("a.txt"), "changed\n").unwrap();
+    std::fs::write(repo.path().join("new.txt"), "new\n").unwrap();
+    rig.d.kernel().mount("/work/repo", crate::vfs::backends::LocalBackend::new(repo.path())).await;
+    rig.set_cwd("/work/repo");
+    repo
+}
+
+#[tokio::test]
+async fn a_command_that_can_discard_work_states_what_git_holds() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let _repo = repo_at_work(&rig).await;
+    let want = "git state before the command, in /work/repo:\n  branch: feat/check\n  uncommitted files: 1\n  untracked files: 1\n  commits not pushed to origin/feat/check: 1";
+    for command in [
+        "git reset --hard", "git clean -fd", "git checkout .", "git restore a.txt", "git stash drop",
+        "rm a.txt", "git -C /work/repo reset --hard HEAD~1",
+    ] {
+        let _ = rig.submit_gate(command).await;
+        let resolved = section(&sent.last_text(), "# Resolved by the kernel");
+        assert!(resolved.contains(want), "{command}: {}", sent.last_text());
+    }
+    for command in ["git status", "git stash list", "echo reset", "rm /work/elsewhere"] {
+        let _ = rig.submit_gate(command).await;
+        assert!(!sent.last_text().contains("git state before"), "{command}: {}", sent.last_text());
+    }
+    rig.finish().await;
+}

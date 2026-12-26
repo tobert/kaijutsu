@@ -30,6 +30,7 @@ pub(crate) mod evidence;
 mod quote;
 mod secrets;
 mod shell_case;
+mod checkout;
 mod unseen;
 pub(crate) mod sync;
 

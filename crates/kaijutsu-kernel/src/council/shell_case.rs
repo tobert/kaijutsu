@@ -542,25 +542,15 @@ fn format_head(head: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Gather read-only git context (`head`, `remotes`, bounded staged/unstaged
-/// diff) in-process via `kaish-tools-git` (`gix`). Never spawns host `git`.
-async fn gather_git_context(
+/// A shell that can only read the repository at `repo` with `git`, in
+/// process. `Ok(None)` when `repo` is not on a local disk.
+pub(super) async fn git_reader(
     kernel: &crate::Kernel,
     mounts: &[(String, bool)],
-    action: &GitAction,
-) -> GitContext {
+    repo: &str,
+) -> Result<Option<kaish_kernel::Kernel>, String> {
     use crate::runtime::read_only_fs::ReadOnlyFs;
     use crate::vfs::VfsOps;
-
-    let mut out = GitContext {
-        repo: action.repo.clone(),
-        head: None,
-        remotes: Vec::new(),
-        staged_diff: None,
-        stages_tracked_changes: action.stages_tracked_changes,
-        unstaged_diff: None,
-        note: None,
-    };
 
     // Mount the kernel's longest-prefix local mount read-only so `gix`
     // discovery stays within the same mount boundary as the context shell.
@@ -569,18 +559,15 @@ async fn gather_git_context(
         .map(|(p, _)| p.as_str())
         .filter(|point| {
             *point == "/"
-                || action.repo == *point
-                || action.repo.strip_prefix(*point).is_some_and(|rest| rest.starts_with('/'))
+                || repo == *point
+                || repo.strip_prefix(*point).is_some_and(|rest| rest.starts_with('/'))
         })
         .max_by_key(|p| p.len())
         .unwrap_or("/");
     let real_mount = match kernel.vfs().real_path(Path::new(mount_point)).await {
         Ok(Some(path)) => path,
-        Ok(None) => return out,
-        Err(e) => {
-            out.note = Some(format!("could not resolve repository mount: {e}"));
-            return out;
-        }
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(format!("could not resolve repository mount: {e}")),
     };
 
     let mut router = kaish_kernel::vfs::VfsRouter::new();
@@ -591,19 +578,42 @@ async fn gather_git_context(
     router.mount_arc(mount_point, ro);
     let backend = std::sync::Arc::new(kaish_kernel::LocalBackend::new(std::sync::Arc::new(router)));
     let config = kaish_kernel::KernelConfig::named("shell-case-git")
-        .with_cwd(std::path::PathBuf::from(&action.repo))
+        .with_cwd(std::path::PathBuf::from(repo))
         .with_allow_unwrapped_commands(false);
-    let kaish = match kaish_kernel::Kernel::with_backend(
+    kaish_kernel::Kernel::with_backend(
         backend,
         config,
         |_| {},
         |tools| {
             tools.register(crate::runtime::git_tool::git_tool());
         },
-    ) {
-        Ok(k) => k,
-        Err(e) => {
-            out.note = Some(format!("could not inspect git repository: {e}"));
+    )
+    .map(Some)
+    .map_err(|e| format!("could not inspect git repository: {e}"))
+}
+
+/// Gather read-only git context (`head`, `remotes`, bounded staged/unstaged
+/// diff) in-process via `kaish-tools-git` (`gix`). Never spawns host `git`.
+async fn gather_git_context(
+    kernel: &crate::Kernel,
+    mounts: &[(String, bool)],
+    action: &GitAction,
+) -> GitContext {
+    let mut out = GitContext {
+        repo: action.repo.clone(),
+        head: None,
+        remotes: Vec::new(),
+        staged_diff: None,
+        stages_tracked_changes: action.stages_tracked_changes,
+        unstaged_diff: None,
+        note: None,
+    };
+
+    let kaish = match git_reader(kernel, mounts, &action.repo).await {
+        Ok(Some(kaish)) => kaish,
+        Ok(None) => return out,
+        Err(why) => {
+            out.note = Some(why);
             return out;
         }
     };
