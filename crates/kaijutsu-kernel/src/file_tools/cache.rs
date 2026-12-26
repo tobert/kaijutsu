@@ -43,7 +43,7 @@ impl std::error::Error for CacheReadError {}
 /// Why a flush to disk did not happen.
 #[derive(Debug)]
 pub enum FlushError {
-    /// Disk generation moved past `loaded_generation` (W12; only with `force: false`).
+    /// Disk generation moved off `loaded_generation` (W12; only with `force: false`).
     DiskChanged {
         path: String,
         loaded: Option<u64>,
@@ -91,9 +91,9 @@ struct CachedFileDoc {
     /// Edited since last flush.
     dirty: bool,
     last_access: Instant,
-    /// VFS `generation` at load/flush; clean entries reload if disk generation advances.
+    /// VFS `generation` at load/flush; clean entries reload if disk's differs.
     loaded_generation: Option<u64>,
-    /// Disk moved past `loaded_generation` while dirty (used by the W12 `:w` guard).
+    /// Disk moved off `loaded_generation` while dirty (used by the W12 `:w` guard).
     disk_changed_since_load: bool,
     /// Forces a reload on next clean read (e.g. rename-over-path with lower generation).
     needs_reload: bool,
@@ -643,8 +643,10 @@ impl FileDocumentCache {
                 }
             };
             let disk_generation = disk_attr.as_ref().map(|a| a.generation);
+            // Any other stamp is another file: `cp -p`, `mv` and `rsync -a`
+            // leave an earlier one.
             let stale =
-                matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d > l);
+                matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d != l);
             if dirty {
                 // Keep unsaved work, but record if disk moved under it for W12.
                 if stale {
@@ -1100,7 +1102,7 @@ impl FileDocumentCache {
     }
 
     /// Force the next clean read to reload from disk (used after rename-over-path,
-    /// where an older file's mtime-based generation can be lower than the prior one).
+    /// where the new file can carry the same mtime-based generation as the old).
     pub fn recheck_disk_on_next_read(&self, path: &str) {
         let ctx_id = file_context_id(path);
         let mut cache = self.cache.write();
@@ -1223,10 +1225,11 @@ impl FileDocumentCache {
             (Some(attr), None) => attr.kind.is_symlink(),
             _ => false,
         };
-        // Combine sticky flag with live check since LocalBackend mtime-based generations can step backward.
+        // The sticky flag keeps a change seen earlier even if the old stamp
+        // has since returned.
         let disk_moved = already_flagged
             || target_moved
-            || matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d > l);
+            || matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d != l);
 
         if disk_moved {
             let mut cache = self.cache.write();
@@ -3215,6 +3218,47 @@ mod tests {
                 .contains_key(&file_context_id("/tmp/held.txt")),
             "an unpinned invalidate must remove the entry"
         );
+    }
+
+    /// A cache over one host directory mounted at `/work`, with `f` holding
+    /// `first`.
+    async fn host_cache(first: &str) -> (tempfile::TempDir, FileDocumentCache) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f"), first).unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/work", crate::vfs::LocalBackend::new(root.path())).await;
+        let cache = FileDocumentCache::new(shared_block_store(PrincipalId::system()), vfs, tmp_db());
+        (root, cache)
+    }
+
+    /// Replace `f` with a file stamped before the one it replaces, as `cp -p`,
+    /// `mv` and `rsync -a` do.
+    fn replace_with_older_file(root: &Path, text: &str) {
+        let target = root.join("f");
+        let earlier = std::fs::metadata(&target).unwrap().modified().unwrap() - std::time::Duration::from_secs(3600);
+        std::fs::write(&target, text).unwrap();
+        std::fs::File::options().write(true).open(&target).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(earlier)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_replaced_by_an_older_one_is_read_again() {
+        let (root, cache) = host_cache("first\n").await;
+        assert_eq!(cache.try_read_content("/work/f").await.unwrap(), "first\n");
+        replace_with_older_file(root.path(), "older\n");
+        assert_eq!(cache.try_read_content("/work/f").await.unwrap(), "older\n");
+    }
+
+    #[tokio::test]
+    async fn the_guarded_write_refuses_a_file_replaced_by_an_older_one() {
+        let (root, cache) = host_cache("first\n").await;
+        cache.try_read_content("/work/f").await.unwrap();
+        cache.create_or_replace("/work/f", "edited\n", PrincipalId::system()).await.unwrap();
+        cache.mark_dirty("/work/f").unwrap();
+        replace_with_older_file(root.path(), "older\n");
+        let result = cache.flush_one_guarded("/work/f", false).await;
+        assert!(matches!(result, Err(FlushError::DiskChanged { .. })), "{result:?}");
+        assert_eq!(std::fs::read_to_string(root.path().join("f")).unwrap(), "older\n");
     }
 }
 
