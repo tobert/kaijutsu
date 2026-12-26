@@ -192,6 +192,16 @@ impl PolicyEvaluation {
         AskVerdict::Escalate
     }
 
+    /// True when no statement matched an explicit `Deny` or `Ask` rule
+    /// (every statement is `Allow` or `Uncovered`). Used for kaibo-style
+    /// `Profile::ReadOnly` remote workspace inspection where external host
+    /// execution is disabled structurally by the provider.
+    pub(crate) fn has_no_explicit_ask_or_deny(&self) -> bool {
+        self.per_statement
+            .iter()
+            .all(|v| matches!(v, PolicyVerdict::Allow(_) | PolicyVerdict::Uncovered))
+    }
+
     /// Turn every `Uncovered` statement into the judge's allow, keyed by
     /// `key(index)`. An `Ask` stays firm and a `Deny` stays a deny, so a
     /// submission holding either is decided as before.

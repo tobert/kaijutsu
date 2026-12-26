@@ -16,7 +16,7 @@ struct Event {
 /// writer a bounded opportunity to drain, even if the sink has stalled.
 pub(crate) struct Audit {
     sender: Option<SyncSender<Event>>,
-    drained: Receiver<()>,
+    drained: parking_lot::Mutex<Receiver<()>>,
 }
 
 impl Audit {
@@ -31,27 +31,32 @@ impl Audit {
     pub(crate) fn open(dir: PathBuf) -> Option<Self> {
         let (sender, events) = mpsc::sync_channel::<Event>(128);
         let (done, drained) = mpsc::channel();
-        std::thread::Builder::new().spawn(move || {
-            let provider = kaijutsu_telemetry::file_logger_provider(&dir, "kaijutsu-kaishd");
-            let logger = provider.logger("kaijutsu-kaishd");
-            for event in events {
-                let mut record = logger.create_log_record();
-                record.set_severity_number(Severity::Info);
-                record.set_body(AnyValue::from(event.name));
-                record.add_attribute("outcome", event.outcome);
-                record.add_attribute("duration_us", event.duration.as_micros() as i64);
-                if let Some(admission) = event.admission {
-                    record.add_attribute("admission", admission);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let provider = kaijutsu_telemetry::file_logger_provider(&dir, "kaijutsu-kaishd");
+                let logger = provider.logger("kaijutsu-kaishd");
+                for event in events {
+                    let mut record = logger.create_log_record();
+                    record.set_severity_number(Severity::Info);
+                    record.set_body(AnyValue::from(event.name));
+                    record.add_attribute("outcome", event.outcome);
+                    record.add_attribute("duration_us", event.duration.as_micros() as i64);
+                    if let Some(admission) = event.admission {
+                        record.add_attribute("admission", admission);
+                    }
+                    if let Some(id) = event.id {
+                        record.add_attribute("request.id", id);
+                    }
+                    logger.emit(record);
                 }
-                if let Some(id) = event.id {
-                    record.add_attribute("request.id", id);
-                }
-                logger.emit(record);
-            }
-            let _ = provider.shutdown();
-            let _ = done.send(());
-        }).ok()?;
-        Some(Self { sender: Some(sender), drained })
+                let _ = provider.shutdown();
+                let _ = done.send(());
+            })
+            .ok()?;
+        Some(Self {
+            sender: Some(sender),
+            drained: parking_lot::Mutex::new(drained),
+        })
     }
 
     fn emit(&self, event: Event) {
@@ -62,17 +67,24 @@ impl Audit {
 
     pub(crate) fn registration(&self, start: Instant, ready: bool) {
         self.emit(Event {
-            name: "kaishd.registration", id: None, admission: None,
-            outcome: if ready { "success" } else { "failed" }, duration: start.elapsed(),
+            name: "kaishd.registration",
+            id: None,
+            admission: None,
+            outcome: if ready { "success" } else { "failed" },
+            duration: start.elapsed(),
         });
     }
 
     pub(crate) fn request(&self, start: Instant, id: &str, admitted: bool, success: bool) {
-        let valid = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+        // Accept both 32-digit hex IDs and canonical 36-char hyphenated UUIDv7 IDs.
+        let valid_hex = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let valid_uuid = uuid::Uuid::parse_str(id).is_ok();
         self.emit(Event {
-            name: "kaishd.request", id: valid.then(|| id.to_owned()),
+            name: "kaishd.request",
+            id: (valid_hex || valid_uuid).then(|| id.to_owned()),
             admission: Some(if admitted { "admitted" } else { "refused" }),
-            outcome: if success { "success" } else { "failed" }, duration: start.elapsed(),
+            outcome: if success { "success" } else { "failed" },
+            duration: start.elapsed(),
         });
     }
 }
@@ -80,6 +92,6 @@ impl Audit {
 impl Drop for Audit {
     fn drop(&mut self) {
         drop(self.sender.take());
-        let _ = self.drained.recv_timeout(Duration::from_secs(1));
+        let _ = self.drained.lock().recv_timeout(Duration::from_secs(1));
     }
 }

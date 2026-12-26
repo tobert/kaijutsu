@@ -543,7 +543,8 @@ CREATE TABLE IF NOT EXISTS context_execution (
     provider    TEXT NOT NULL,
     workspace   TEXT NOT NULL,
     generation  TEXT NOT NULL,
-    fingerprint TEXT NOT NULL
+    fingerprint TEXT NOT NULL,
+    rel_cwd     TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS context_shell (

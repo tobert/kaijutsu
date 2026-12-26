@@ -6434,9 +6434,19 @@ pub(crate) mod tests {
         let c = caller_with_context(parent);
         crate::kj::test_helpers::give_character(&d, &c);
         set_cwd(&d, parent, "/work/missing");
-        let (binding, jobs) = d.kernel().execution().register(s("key"), kaijutsu_types::kaishd::Hello {
-            version: 1, provider: s("key"), workspace: s("repo"), generation: s("one"),
-        }).unwrap();
+        let (info, jobs) = d.kernel().execution().register(s("key"), kaijutsu_types::kaishd::Hello {
+            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            provider: s("key"),
+            workspace: s("repo"),
+            workspace_root: s("/work/repo"),
+            generation: s("one"),
+            boot_id: [1u8; 16],
+            conn_seq: 1,
+            profile: kaijutsu_types::kaishd::Profile::ReadOnly,
+            max_concurrent_ops: 4,
+            confinement_backend: s("none"),
+        }).await.unwrap();
+        let binding = info.binding;
         let args = [s("context"), s("create"), s("kohai-tester"), s("--name"), s("remote"),
             s("--execution"), s("key"), s("--workspace"), s("repo")];
         assert!(!d.dispatch(&args[..7], &c).await.is_ok());

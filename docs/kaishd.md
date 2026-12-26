@@ -1,6 +1,6 @@
 # kaijutsu-kaishd: bind a context to an execution environment
 
-Stage 1 (read-only probes) and Wave 1 (local delegated confinement pilot) are implemented; everything beyond the Wave 1 section is a design draft or upcoming wave spec. Proposed examples show target syntax, not commands to run today.
+Stage 1 (read-only probes), Wave 1 (local delegated confinement pilot), and Wave 2 (Cap'n Proto v2 subsystem and read-only kaish inspection) are implemented; everything beyond the Wave 2 section is a design draft or upcoming wave spec. Proposed examples show target syntax, not commands to run today.
 
 **A context works in one place by default.** Give an actor a checkout on a build machine and its ordinary `pwd`, read, edit, search, test and background operations all see that checkout. The model does not need an SSH command, a second model, or a terminal on the destination. If the machine goes away, the context can still talk to its supervisor. Its next edit must not land on the kernel host.
 

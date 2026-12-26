@@ -1614,22 +1614,46 @@ impl Broker {
         };
 
         let mut all: Vec<KernelTool> = Vec::new();
-        let bound = self.execution_binding(context_id).await?.is_some();
+        let execution_binding = self.execution_binding(context_id).await?;
+        let bound = execution_binding.is_some();
+        let bound_profile = if let (Some(binding), Some(dispatcher)) =
+            (&execution_binding, self.kj_dispatcher().await)
+        {
+            dispatcher
+                .kernel()
+                .execution()
+                .info_for_binding(binding)
+                .map(|i| i.profile)
+        } else {
+            None
+        };
         for server in servers {
             let instance = server.instance_id().as_str();
-            if bound && instance != "builtin.shell" && !Self::bound_control(instance) {
+            if bound
+                && !matches!(instance, "builtin.shell" | "builtin.shell_readonly")
+                && !Self::bound_control(instance)
+            {
                 continue;
             }
             let mut tools = server.list_tools(ctx).await?;
-            if bound && instance == "builtin.shell" {
+            if bound && matches!(instance, "builtin.shell" | "builtin.shell_readonly") {
+                let is_ro_provider = bound_profile != Some(kaijutsu_types::kaishd::Profile::Exec)
+                    || instance == "builtin.shell_readonly";
+                let desc = if is_ro_provider {
+                    "Run a kaish program on the bound read-only remote workspace (kaibo-style: \
+                     in-process kaish builtins such as pwd, cat, grep, find, glob, jq, cd and \
+                     read-only `git`, with NO system commands and NO writes). Standalone `kj` \
+                     commands run in the kernel (redirects, heredocs, and `--out` are refused); \
+                     mixed `kj` + workspace programs are refused — split them into separate calls. \
+                     Local `/v/cas` paths do not exist on the remote provider."
+                } else {
+                    "Run a kaish program on the bound remote workspace. Standalone `kj` commands \
+                     run in the kernel (redirects, heredocs, and `--out` are refused); mixed \
+                     `kj` + workspace programs are refused — split them into separate calls. \
+                     Local `/v/cas` paths do not exist on the remote provider."
+                };
                 for tool in &mut tools {
-                    tool.description = Some("Send exactly `pwd`, `cat .kaishd-sentinel`, or `git rev-parse HEAD` to the bound workspace. `kj context info .` runs in the kernel. Pass only command.".into());
-                    tool.input_schema = serde_json::json!({
-                        "type": "object",
-                        "properties": {"command": {"type": "string", "description": "One of the commands named above, exactly as written."}},
-                        "required": ["command"],
-                        "additionalProperties": false,
-                    });
+                    tool.description = Some(desc.into());
                 }
             }
             all.extend(
@@ -1818,25 +1842,46 @@ impl Broker {
         };
 
         // Resolve placement before hooks can open an ask or inspect a local path.
-        let remote = match self.execution_binding(context).await? {
-            None => None,
-            Some(binding) => match (params.instance.as_str(), params.tool.as_str()) {
-                (instance, _) if Self::bound_control(instance) => None,
-                ("builtin.shell", "shell") => {
-                    use super::servers::shell::{BoundCommand, rejected};
-                    let Some(command) = BoundCommand::parse(&params)? else {
-                        return Ok(rejected("unsupported bound shell request; send one foreground probe or `kj context info .`"));
-                    };
+        if let Some(binding) = self.execution_binding(context).await? {
+            match (params.instance.as_str(), params.tool.as_str()) {
+                (instance, _) if Self::bound_control(instance) => {}
+                ("builtin.shell", "shell") | ("builtin.shell_readonly", "shell_readonly") => {
                     let effective = self.binding_checked(&context).await?;
-                    if !effective.allows_tool(&params.instance, &params.tool)
-                        || (matches!(&command, BoundCommand::Probe(_)) && !effective.allows(&Capability::Exec)) {
-                        return Err(McpError::CapabilityDenied { instance: params.instance, tool: params.tool });
+                    if !effective.allows_tool(&params.instance, &params.tool) {
+                        return Err(McpError::CapabilityDenied {
+                            instance: params.instance,
+                            tool: params.tool,
+                        });
                     }
-                    Some((binding, command))
+                    // Validate ShellParams shape (e.g. wake_on_completion without background)
+                    // before hooks run.
+                    super::servers::shell::validate_shell_params(&params)?;
+                    // Only `Profile::Exec` writable workspace calls spend `Capability::Exec`;
+                    // `Profile::ReadOnly` (kaibo-style, ExternalExec::Deny) requires no `exec`.
+                    if params.tool == "shell"
+                        && let Some(dispatcher) = self.kj_dispatcher().await
+                        && let Some(info) = dispatcher.kernel().execution().info_for_binding(&binding)
+                        && info.profile == kaijutsu_types::kaishd::Profile::Exec
+                        && !effective.allows(&Capability::Exec)
+                        && let Some(cmd) = params.arguments.get("command").and_then(|v| v.as_str())
+                        && matches!(
+                            crate::execution::classify_bound_program(cmd),
+                            crate::execution::ProgramTarget::Workspace
+                        )
+                    {
+                        return Err(McpError::CapabilityDenied {
+                            instance: params.instance,
+                            tool: params.tool,
+                        });
+                    }
                 }
-                _ => return Err(McpError::Protocol("tool unsupported for a bound execution context".into())),
-            },
-        };
+                _ => {
+                    return Err(McpError::Protocol(
+                        "tool unsupported for a bound execution context".into(),
+                    ));
+                }
+            }
+        }
 
         // PreCall — may short-circuit the call entirely, or deny it outright.
         match self
@@ -1908,13 +1953,8 @@ impl Broker {
         if let Some(reviewer) = ctx.inv.reviewer_id {
             span.record("reviewer.id", tracing::field::display(reviewer));
         }
-        let execution_owns_hooks = remote.is_none() && server.result_hook_owner() == super::server_like::ResultHookOwner::Execution;
-        let call_fut = async move {
-            match remote {
-                Some((binding, command)) => command.run(self, binding, ctx, cancel_for_call).await,
-                None => server.call_tool(params, ctx, cancel_for_call).await,
-            }
-        }.instrument(span);
+        let execution_owns_hooks = server.result_hook_owner() == super::server_like::ResultHookOwner::Execution;
+        let call_fut = server.call_tool(params, ctx, cancel_for_call).instrument(span);
 
         // Race against both the per-instance timeout and external cancellation.
         let call_result: Result<McpResult<KernelToolResult>, McpError> = tokio::select! {
@@ -2113,10 +2153,38 @@ impl Broker {
                     });
                 }
                 approval_ledger::types::AskVerdict::Escalate => {
-                    if let Some(context) = ctx.inv.context_id && self.execution_binding(context).await?.is_some() {
+                    if let Some(context) = ctx.inv.context_id
+                        && let Some(binding) = self.execution_binding(context).await?
+                    {
+                        let target = crate::execution::classify_planned(&statements);
+                        if matches!(target, crate::execution::ProgramTarget::Refused(_)) {
+                            // Let ShellServer return a structured ShellStatus::Rejected hint.
+                            return Ok(PhaseOutcome::Continue);
+                        }
+                        if matches!(target, crate::execution::ProgramTarget::Workspace) {
+                            let is_ro_provider = match self.kj_dispatcher().await {
+                                Some(d) => d
+                                    .kernel()
+                                    .execution()
+                                    .info_for_binding(&binding)
+                                    .map(|i| i.profile == kaijutsu_types::kaishd::Profile::ReadOnly)
+                                    .unwrap_or(true),
+                                None => true,
+                            };
+                            // Kaibo-style read-only remote inspection: honor explicit `deny`
+                            // and `ask` keys, but admit uncovered read-only builtins without
+                            // requiring `[global].allow` expansion in `gate.toml`.
+                            if (params.tool == "shell_readonly" || is_ro_provider)
+                                && policy.has_no_explicit_ask_or_deny()
+                            {
+                                return Ok(PhaseOutcome::Continue);
+                            }
+                        }
                         return Ok(PhaseOutcome::Deny {
-                            hook_id: HookId(GATE_POLICY_SUBJECT.into()), ask: None,
-                            reason: "bound execution requires a deterministic allow; nothing was run".into(),
+                            hook_id: HookId(GATE_POLICY_SUBJECT.into()),
+                            ask: None,
+                            reason: "bound execution requires a deterministic allow; nothing was run"
+                                .into(),
                         });
                     }
                     early_gate_config = Some(config.clone());

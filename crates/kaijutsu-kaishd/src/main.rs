@@ -2,25 +2,40 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-mod audit;
-use audit::Audit;
-
 use anyhow::{Result, ensure};
+use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
 use clap::Parser;
+use futures::AsyncReadExt;
 use kaijutsu_client::ssh::{HostKeyPolicy, KeySource, SshClient, SshConfig};
+use kaijutsu_confinement::{ConfinementHandle, ConfinementMode, ExecLimits};
 use kaijutsu_types::SSH_KAISHD_SUBSYSTEM;
-use kaijutsu_types::kaishd::{Hello, MAX_FRAME, Reply, Request};
-use russh::keys::{HashAlg, load_secret_key};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use kaijutsu_types::kaishd::{
+    Hello, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS, PROTOCOL_VERSION, Profile, valid_label,
+};
+use russh::keys::{HashAlg, PrivateKey, load_secret_key};
 use tokio::time::timeout;
+use tokio_util::compat::TokioAsyncReadCompatExt;
 
+pub mod kaishd_capnp {
+    include!(concat!(env!("OUT_DIR"), "/kaishd_capnp.rs"));
+}
+
+mod audit;
+mod backend;
+mod ops;
+mod rpc;
 mod workspace;
-use workspace::Workspace;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
+use audit::Audit;
+use ops::OpTable;
+use rpc::{KaishdProviderImpl, kaishd_reader_options, write_hello};
+use workspace::Workspace;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(about)]
@@ -47,118 +62,261 @@ struct Args {
     /// Refuse Git reads even when the kernel admits them.
     #[arg(long)]
     deny_git: bool,
+    /// Maximum concurrent kaish operations before returning Rejected(Busy).
+    #[arg(long, default_value_t = 4)]
+    max_concurrent_ops: u32,
+    /// Confinement startup mode (`auto` or `required`).
+    #[arg(long, default_value = "auto")]
+    confinement: String,
+    /// Exit instead of reconnecting after the first connection ends (useful in one-shot tests).
+    #[arg(long)]
+    no_reconnect: bool,
 }
 
-fn valid_label(label: &str) -> bool {
-    (1..=128).contains(&label.len())
-        && label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+enum SessionEnd {
+    /// Transport dropped after successful registration; eligible for same-boot_id reconnect.
+    TransportLost,
+    /// Authentication, subsystem admission, or registration explicitly refused; exit cleanly.
+    TerminalRefused,
+    /// Initial connect failed before any session was established.
+    ConnectFailed(anyhow::Error),
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
-    ensure!(valid_label(&args.workspace) && valid_label(&args.generation),
-        "workspace and generation must each match [A-Za-z0-9_-]{{1,128}}");
-    let workspace = Workspace::open(&args.root, args.deny_git)?;
-    let key = load_secret_key(&args.key_file, None)?;
-    let hello = Hello {
-        version: 1,
-        provider: key.public_key().fingerprint(HashAlg::Sha256).to_string(),
-        workspace: args.workspace,
-        generation: args.generation,
+    ensure!(
+        valid_label(&args.workspace) && valid_label(&args.generation),
+        "workspace and generation must each match [A-Za-z0-9_-]{{1,128}}"
+    );
+    ensure!(
+        args.max_concurrent_ops >= 1,
+        "max-concurrent-ops must be at least 1"
+    );
+
+    // Initialize confinement BEFORE building the Tokio runtime so cgroup v2 self-migration
+    // observes an exclusive single-process anchor when delegated.
+    let confinement_mode = match args.confinement.as_str() {
+        "auto" => ConfinementMode::Auto,
+        "required" => ConfinementMode::Required,
+        other => anyhow::bail!("invalid --confinement '{other}' (expected 'auto' or 'required')"),
     };
-    let mut ssh = SshClient::new(SshConfig {
-        host: args.host,
-        port: args.port,
-        username: args.username,
-        key_source: KeySource::InMemory(Arc::new(key)),
-        host_key_policy: HostKeyPolicy::PinnedFingerprint(args.server_fingerprint),
+    let confinement = ConfinementHandle::init(confinement_mode, ExecLimits::default())?;
+    let confinement_backend = format!("{:?}", confinement.backend_status().kind).to_lowercase();
+
+    let workspace = Arc::new(Workspace::open(&args.root, args.deny_git)?);
+    let key = Arc::new(load_secret_key(&args.key_file, None)?);
+    let provider_fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let boot_id = *uuid::Uuid::new_v4().as_bytes();
+    let audit = Audit::from_env().map(Arc::new);
+
+    let ops = Arc::new(OpTable::new(
+        Arc::clone(&workspace),
+        args.workspace.clone(),
+        args.generation.clone(),
+        Profile::ReadOnly,
+        args.max_concurrent_ops,
+        audit.clone(),
+    ));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let local = tokio::task::LocalSet::new();
+    let result = local.block_on(&rt, async move {
+        run_loop(
+            &args,
+            key,
+            provider_fp,
+            boot_id,
+            confinement_backend,
+            workspace,
+            ops,
+            audit,
+        )
+        .await
     });
-    let channel = timeout(IO_TIMEOUT, ssh.connect_subsystem(SSH_KAISHD_SUBSYSTEM)).await??;
-    serve(channel.into_stream(), hello, workspace, Audit::from_env()).await
+    result
 }
 
-async fn send(writer: &mut (impl AsyncWrite + Unpin), mut bytes: Vec<u8>) -> Result<()> {
-    ensure!(bytes.len() < MAX_FRAME, "outgoing frame too large");
-    bytes.push(b'\n');
-    timeout(IO_TIMEOUT, async {
-        writer.write_all(&bytes).await?;
-        writer.flush().await
-    }).await??;
-    Ok(())
-}
-
-async fn frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Vec<u8>>> {
-    // Idle providers stay connected. Start the deadline with the first byte.
-    if reader.fill_buf().await?.is_empty() {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    let mut bounded = reader.take(MAX_FRAME as u64);
-    timeout(IO_TIMEOUT, bounded.read_until(b'\n', &mut bytes)).await??;
-    ensure!(bytes.last() == Some(&b'\n'), "oversized or truncated frame");
-    Ok(Some(bytes))
-}
-
-async fn register(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), hello: &Hello) -> Result<()> {
-    send(stream, serde_json::to_vec(hello)?).await?;
-    const READY: &[u8] = b"ready-v1\n";
-    let mut ack = [0; READY.len()];
-    timeout(IO_TIMEOUT, stream.read_exact(&mut ack)).await??;
-    ensure!(ack.as_slice() == READY, "provider registration not acknowledged");
-    Ok(())
-}
-
-async fn serve(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
-    hello: Hello,
-    workspace: Workspace,
-    audit: Option<Audit>,
+#[allow(clippy::too_many_arguments)]
+async fn run_loop(
+    args: &Args,
+    key: Arc<PrivateKey>,
+    provider_fp: String,
+    boot_id: [u8; 16],
+    confinement_backend: String,
+    workspace: Arc<Workspace>,
+    ops: Arc<OpTable>,
+    audit: Option<Arc<Audit>>,
 ) -> Result<()> {
-    let mut stream = BufReader::new(stream);
-    let start = Instant::now();
-    let ready = register(&mut stream, &hello).await;
-    if let Some(log) = &audit {
-        log.registration(start, ready.is_ok());
-    }
-    ready?;
-    let workspace = Arc::new(workspace);
-    while let Some(bytes) = frame(&mut stream).await? {
-        let req: Request = serde_json::from_slice(&bytes)?;
-        let start = Instant::now();
-        let admission = if req.workspace != hello.workspace || req.generation != hello.generation {
-            Err(anyhow::anyhow!("workspace or generation mismatch"))
-        } else {
-            workspace.admit(&req.command)
+    let mut conn_seq: u64 = 0;
+    let mut ever_registered = false;
+    let mut backoff = Duration::from_millis(200);
+
+    loop {
+        conn_seq += 1;
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            provider: provider_fp.clone(),
+            workspace: args.workspace.clone(),
+            workspace_root: workspace.root_path().display().to_string(),
+            generation: args.generation.clone(),
+            boot_id,
+            conn_seq,
+            profile: Profile::ReadOnly,
+            max_concurrent_ops: args.max_concurrent_ops,
+            confinement_backend: confinement_backend.clone(),
         };
-        let admitted = admission.is_ok();
-        let outcome: Result<bool> = async {
-            let result = match admission {
-                Err(e) => Err(e.to_string()),
-                Ok(run) => {
-                    // A stuck filesystem must not block runtime shutdown or accumulate workers.
-                    // On timeout drop the connection and exit the process.
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let root = Arc::clone(&workspace);
-                    std::thread::Builder::new().spawn(move || {
-                        let _ = tx.send(run(&root).map_err(|e| e.to_string()));
-                    })?;
-                    timeout(Duration::from_secs(3), rx).await??
+
+        let outcome = tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            res = run_one_session(args, Arc::clone(&key), hello, Arc::clone(&ops), audit.as_deref()) => res,
+        };
+
+        match outcome {
+            SessionEnd::TerminalRefused => {
+                // Key revoked, subsystem refused, or registration explicitly rejected.
+                // Exit cleanly if we were previously registered (revocation teardown);
+                // exit with error if initial startup registration failed.
+                if ever_registered {
+                    return Ok(());
                 }
-            };
-            let mut reply = Reply { id: req.id.clone(), result };
-            let mut encoded = serde_json::to_vec(&reply)?;
-            if encoded.len() >= MAX_FRAME {
-                reply.result = Err("output exceeds frame limit".into());
-                encoded = serde_json::to_vec(&reply)?;
+                anyhow::bail!("provider registration or authentication refused");
             }
-            send(&mut stream, encoded).await?;
-            Ok(reply.result.is_ok())
-        }.await;
-        if let Some(log) = &audit {
-            log.request(start, &req.id, admitted, matches!(outcome, Ok(true)));
+            SessionEnd::TransportLost => {
+                ever_registered = true;
+                backoff = Duration::from_millis(200);
+                if args.no_reconnect {
+                    return Ok(());
+                }
+            }
+            SessionEnd::ConnectFailed(err) => {
+                if !ever_registered {
+                    return Err(err);
+                }
+                if args.no_reconnect {
+                    return Ok(());
+                }
+            }
         }
-        outcome?;
+
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(5));
     }
-    Ok(())
+}
+
+async fn run_one_session(
+    args: &Args,
+    key: Arc<PrivateKey>,
+    hello: Hello,
+    ops: Arc<OpTable>,
+    audit: Option<&Audit>,
+) -> SessionEnd {
+    let mut ssh = SshClient::new(SshConfig {
+        host: args.host.clone(),
+        port: args.port,
+        username: args.username.clone(),
+        key_source: KeySource::InMemory(key),
+        host_key_policy: HostKeyPolicy::PinnedFingerprint(args.server_fingerprint.clone()),
+    });
+
+    let channel = match timeout(CONNECT_TIMEOUT, ssh.connect_subsystem(SSH_KAISHD_SUBSYSTEM)).await {
+        Ok(Ok(ch)) => ch,
+        Ok(Err(
+            kaijutsu_client::ssh::SshError::AuthFailed(_)
+            | kaijutsu_client::ssh::SshError::ChannelFailed(_)
+            | kaijutsu_client::ssh::SshError::HostKeyMismatch { .. }
+            | kaijutsu_client::ssh::SshError::HostKeyVerificationFailed(_),
+        )) => {
+            return SessionEnd::TerminalRefused;
+        }
+        Ok(Err(e)) => {
+            return SessionEnd::ConnectFailed(e.into());
+        }
+        Err(_) => return SessionEnd::ConnectFailed(anyhow::anyhow!("SSH connect timed out")),
+    };
+
+    let (reader, writer) = channel.into_stream().compat().split();
+    let network = twoparty::VatNetwork::new(
+        reader,
+        writer,
+        rpc_twoparty_capnp::Side::Client,
+        kaishd_reader_options(),
+    );
+    let mut rpc_system = RpcSystem::new(Box::new(network), None);
+    let host: kaishd_capnp::kaishd_host::Client =
+        rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+    let disconnector = rpc_system.get_disconnector();
+
+    let rpc_task = tokio::task::spawn_local(rpc_system);
+
+    let provider_client: kaishd_capnp::kaishd_provider::Client =
+        capnp_rpc::new_client(KaishdProviderImpl { ops });
+
+    let start = Instant::now();
+    let mut reg_req = host.register_request();
+    write_hello(reg_req.get().init_hello(), &hello);
+    reg_req.get().set_provider(provider_client);
+
+    let session = match timeout(REGISTER_TIMEOUT, reg_req.send().promise).await {
+        Ok(Ok(resp)) => match resp.get().and_then(|r| r.get_session()) {
+            Ok(session) => {
+                if let Some(log) = audit {
+                    log.registration(start, true);
+                }
+                session
+            }
+            Err(_) => {
+                if let Some(log) = audit {
+                    log.registration(start, false);
+                }
+                let _ = disconnector.await;
+                rpc_task.abort();
+                return SessionEnd::TerminalRefused;
+            }
+        },
+        Ok(Err(_)) | Err(_) => {
+            if let Some(log) = audit {
+                log.registration(start, false);
+            }
+            let _ = disconnector.await;
+            rpc_task.abort();
+            return SessionEnd::TerminalRefused;
+        }
+    };
+
+    // Session registered: run client-side keepalive pings alongside RpcSystem.
+    let mut keepalive = tokio::time::interval(Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
+
+    let mut rpc_task = rpc_task;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut rpc_task => {
+                return SessionEnd::TransportLost;
+            }
+            _ = keepalive.tick() => {
+                let ok = matches!(
+                    timeout(
+                        Duration::from_secs(KEEPALIVE_TIMEOUT_SECS),
+                        session.ping_request().send().promise,
+                    )
+                    .await,
+                    Ok(Ok(_))
+                );
+                if !ok {
+                    let _ = disconnector.await;
+                    rpc_task.abort();
+                    return SessionEnd::TransportLost;
+                }
+            }
+        }
+    }
 }

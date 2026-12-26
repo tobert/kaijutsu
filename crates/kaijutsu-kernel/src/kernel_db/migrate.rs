@@ -118,6 +118,7 @@ impl KernelDb {
             "ALTER TABLE context_slots ADD COLUMN decide TEXT CHECK (decide IS NULL OR decide != '')",
             "ALTER TABLE backend_models ADD COLUMN embedding_profile TEXT",
             "ALTER TABLE character_models ADD COLUMN preview_kib INTEGER CHECK (preview_kib IS NULL OR preview_kib > 0)",
+            "ALTER TABLE context_execution ADD COLUMN rel_cwd TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE character_models ADD COLUMN context_cap INTEGER CHECK (context_cap IS NULL OR context_cap > 0)",
             "ALTER TABLE context_slots ADD COLUMN preview_kib INTEGER CHECK (preview_kib IS NULL OR preview_kib > 0)",
             "ALTER TABLE character_models ADD COLUMN verbosity TEXT CHECK (verbosity IS NULL OR verbosity IN ('low', 'medium', 'high'))",
