@@ -36,7 +36,7 @@ use crate::constants::{
 const CONTEXT_FEED_QUEUE: usize = 256;
 
 use crate::rpc::{
-    Completion, ContextCluster, ContextInfo, EditorKeysReply, EditorState, HistoryEntry, Identity, InputState,
+    ContextCluster, ContextInfo, EditorKeysReply, EditorState, Identity, InputState,
     KernelInfo, McpResource, PeerInfo, ShellValue, SimilarContext,
     StagedDriftInfo, SubmitResult, ToolSchema, VersionSnapshot,
 };
@@ -387,11 +387,6 @@ enum RpcCommand {
         reply: oneshot::Sender<Result<(u64, u64), CallError>>,
     },
 
-    // ── Shell / Execution ────────────────────────────────────────────────
-    Execute {
-        code: String,
-        reply: oneshot::Sender<Result<u64, CallError>>,
-    },
     ShellExecute {
         code: String,
         context_id: ContextId,
@@ -403,19 +398,6 @@ enum RpcCommand {
         block_id: BlockId,
         excluded: bool,
         reply: oneshot::Sender<Result<u64, CallError>>,
-    },
-    Interrupt {
-        exec_id: u64,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    Complete {
-        partial: String,
-        cursor: u32,
-        reply: oneshot::Sender<Result<Vec<Completion>, CallError>>,
-    },
-    GetCommandHistory {
-        limit: u32,
-        reply: oneshot::Sender<Result<Vec<HistoryEntry>, CallError>>,
     },
 
     // ── Addressed Shell State ───────────────────────────────────────────
@@ -765,12 +747,8 @@ impl RpcCommand {
             Self::GetContextVersion { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::TurnInFlight { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::CompactContext { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::Execute { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ShellExecute { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SetBlockExcluded { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::Interrupt { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::Complete { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetCommandHistory { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetContextCwd { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SetContextCwd { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::DeclareContextMcpServers { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -1355,15 +1333,6 @@ impl ActorHandle {
     // ── Shell / Execution ────────────────────────────────────────────────
 
     #[tracing::instrument(skip(self, code))]
-    pub async fn execute(&self, code: &str) -> Result<u64, CallError> {
-        self.send(|reply| RpcCommand::Execute {
-            code: code.into(),
-            reply,
-        })
-        .await
-    }
-
-    #[tracing::instrument(skip(self, code))]
     pub async fn shell_execute(
         &self,
         code: &str,
@@ -1408,32 +1377,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn interrupt(&self, exec_id: u64) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::Interrupt { exec_id, reply })
-            .await
-    }
-
-    #[tracing::instrument(skip(self, partial))]
-    pub async fn complete(
-        &self,
-        partial: &str,
-        cursor: u32,
-    ) -> Result<Vec<Completion>, CallError> {
-        self.send(|reply| RpcCommand::Complete {
-            partial: partial.into(),
-            cursor,
-            reply,
-        })
-        .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn get_command_history(&self, limit: u32) -> Result<Vec<HistoryEntry>, CallError> {
-        self.send(|reply| RpcCommand::GetCommandHistory { limit, reply })
-            .await
     }
 
     // ── Shell Variables ─────────────────────────────────────────────────
@@ -3793,10 +3736,6 @@ async fn dispatch_kernel_command(
             dispatch!(kernel, reply, close_tx, k, k.compact_context(context_id));
         }
 
-        // ── Shell / Execution ──
-        RpcCommand::Execute { code, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.execute(&code));
-        }
         RpcCommand::ShellExecute {
             code,
             context_id,
@@ -3818,19 +3757,6 @@ async fn dispatch_kernel_command(
                 kernel, reply, close_tx, k,
                 k.set_block_excluded(context_id, &block_id, excluded)
             );
-        }
-        RpcCommand::Interrupt { exec_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.interrupt(exec_id));
-        }
-        RpcCommand::Complete {
-            partial,
-            cursor,
-            reply,
-        } => {
-            dispatch!(kernel, reply, close_tx, k, k.complete(&partial, cursor));
-        }
-        RpcCommand::GetCommandHistory { limit, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_command_history(limit));
         }
 
         // ── Addressed Shell State ──

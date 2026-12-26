@@ -5,7 +5,7 @@
 //! `connect_with_config` → bind → `shell`. This is the
 //! layer that had no coverage — the in-`src` unit tests only exercise the
 //! local (no-server) input path, and the server-side integration tests use the
-//! raw `kernel.subscribe_output()` channel rather than the MCP's
+//! raw `shellExecute` RPC rather than the MCP's
 //! `execute_and_poll_shell`.
 //!
 //! The motivating bug: `shell` returned an empty `stdout` even though

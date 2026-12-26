@@ -16,7 +16,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
 
 use capnp::capability::Promise;
@@ -320,40 +319,6 @@ pub fn spawn_editor_reconciler(registry: Arc<ServerRegistry>) {
     }
 }
 
-/// A background execution tracked by exec_id.
-struct RunningExecution {
-    cancel: CancellationToken,
-}
-
-/// Reserve the connection's streaming slot through preparation and output
-/// delivery. Dropping the adapter cancels work; the kernel still joins settlement.
-struct StreamingRegistration {
-    connection: Rc<RefCell<ConnectionState>>,
-    exec_id: u64,
-    cancel: CancellationToken,
-}
-
-impl StreamingRegistration {
-    fn new(connection: Rc<RefCell<ConnectionState>>) -> Result<Self, capnp::Error> {
-        let (exec_id, cancel) = {
-            let mut conn = connection.borrow_mut();
-            if conn.has_running_execution() {
-                return Err(capnp::Error::failed("execution already in progress".into()));
-            }
-            let exec_id = conn.next_exec_id();
-            (exec_id, conn.register_execution(exec_id))
-        };
-        Ok(Self { connection, exec_id, cancel })
-    }
-}
-
-impl Drop for StreamingRegistration {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.connection.borrow_mut().complete_execution(self.exec_id);
-    }
-}
-
 /// Per-connection state. Lives in each connection's LocalSet.
 /// The connection-level kill switch a background task fires, with the cause
 /// of the first firing kept for the session log.
@@ -398,12 +363,6 @@ pub struct ConnectionState {
     pub session_id: SessionId,
     /// Global session map for context tracking.
     pub session_contexts: kaijutsu_kernel::runtime::context_engine::SessionContextMap,
-    pub command_history: Vec<CommandEntry>,
-    next_exec_id: AtomicU64,
-    /// Currently running executions, keyed by exec_id.
-    running_executions: HashMap<u64, RunningExecution>,
-    /// Output subscribers registered via subscribe_output().
-    output_subscribers: Vec<kernel_output::Client>,
     /// Elicitation subscribers registered via `subscribeMcpElicitations`.
     elicitation_subscribers: Vec<crate::kaijutsu_capnp::elicitation_events::Client>,
     /// Cancelled when the connection's RPC system tears down.
@@ -444,10 +403,6 @@ impl ConnectionState {
             keyring: None,
             session_id: SessionId::new(),
             session_contexts,
-            command_history: Vec::new(),
-            next_exec_id: AtomicU64::new(1),
-            running_executions: HashMap::new(),
-            output_subscribers: Vec::new(),
             elicitation_subscribers: Vec::new(),
             conn_cancel: CancellationToken::new(),
             disconnect: DisconnectToken::default(),
@@ -530,45 +485,6 @@ impl ConnectionState {
             })
     }
 
-    fn next_exec_id(&self) -> u64 {
-        self.next_exec_id.fetch_add(1, Ordering::SeqCst)
-    }
-
-    /// Register a new execution, returning the cancellation token.
-    fn register_execution(&mut self, exec_id: u64) -> CancellationToken {
-        let token = CancellationToken::new();
-        self.running_executions.insert(
-            exec_id,
-            RunningExecution {
-                cancel: token.clone(),
-            },
-        );
-        token
-    }
-
-    /// Remove a completed execution from tracking.
-    fn complete_execution(&mut self, exec_id: u64) {
-        self.running_executions.remove(&exec_id);
-    }
-
-    /// Check if any execution is currently in-flight.
-    fn has_running_execution(&self) -> bool {
-        !self.running_executions.is_empty()
-    }
-
-    /// Cancel every in-flight execution on this connection. The `execute`
-    /// owner passes this token to kaish execution and retained result review.
-    fn cancel_running_executions(&self) {
-        for running in self.running_executions.values() {
-            running.cancel.cancel();
-        }
-    }
-
-    /// Register an output subscriber callback.
-    fn add_output_subscriber(&mut self, client: kernel_output::Client) {
-        self.output_subscribers.push(client);
-    }
-
     /// Register an MCP elicitation callback (M3-D6).
     pub fn add_elicitation_subscriber(
         &mut self,
@@ -591,7 +507,6 @@ impl ConnectionState {
 impl Drop for ConnectionState {
     fn drop(&mut self) {
         self.conn_cancel.cancel();
-        self.cancel_running_executions();
         // Reap presence back to unknown (not fabricated `present=false`).
         if let Some(store) = &self.midi_presence {
             let reaped = store.reap_connection(self.session_id);
@@ -830,108 +745,6 @@ async fn initialize_kernel_models(
     embedding
 }
 
-
-#[derive(Clone)]
-pub struct CommandEntry {
-    pub id: u64,
-    pub code: String,
-    pub timestamp: u64,
-}
-
-// --- Execute Output Dispatch ---
-
-/// Dispatch stdout/stderr/exitCode events to all registered output subscribers,
-/// dropping any that fail or time out after `OUTPUT_CALLBACK_TIMEOUT`.
-async fn dispatch_output_events(
-    exec_id: u64,
-    result: &kaish_kernel::interpreter::ExecResult,
-    connection: &Rc<RefCell<ConnectionState>>,
-) {
-    const OUTPUT_CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-    // Clone subscribers out to avoid holding RefCell borrow across await points.
-    let subscribers: Vec<kernel_output::Client> =
-        { connection.borrow().output_subscribers.clone() };
-
-    if subscribers.is_empty() {
-        return;
-    }
-
-    let mut failed_indices = Vec::new();
-
-    // Inline timeout: each callback gets the same bound. Abstracting the
-    // capnp `Request<T, R>` generics into a helper hits Pipelined/Unpin/'static
-    // bounds that aren't worth the noise here.
-    macro_rules! send_callback {
-        ($req:expr) => {
-            match tokio::time::timeout(OUTPUT_CALLBACK_TIMEOUT, $req.send().promise).await {
-                Ok(Ok(_)) => true,
-                Ok(Err(_)) => false,
-                Err(_) => {
-                    log::warn!(
-                        "output subscriber callback timed out after {:?} for \
-                         exec_id={} — dropping",
-                        OUTPUT_CALLBACK_TIMEOUT,
-                        exec_id,
-                    );
-                    false
-                }
-            }
-        };
-    }
-
-    for (i, subscriber) in subscribers.iter().enumerate() {
-        let mut ok = true;
-
-        // stdout
-        let stdout = result.text_out();
-        if ok && !stdout.is_empty() {
-            let mut req = subscriber.on_output_request();
-            {
-                let mut event = req.get().init_event();
-                event.set_exec_id(exec_id);
-                event.init_event().set_stdout(&stdout);
-            }
-            ok = send_callback!(req);
-        }
-
-        // stderr
-        if ok && !result.err.is_empty() {
-            let mut req = subscriber.on_output_request();
-            {
-                let mut event = req.get().init_event();
-                event.set_exec_id(exec_id);
-                event.init_event().set_stderr(&result.err);
-            }
-            ok = send_callback!(req);
-        }
-
-        // exitCode (always — signals completion)
-        if ok {
-            let mut req = subscriber.on_output_request();
-            {
-                let mut event = req.get().init_event();
-                event.set_exec_id(exec_id);
-                event.init_event().set_exit_code(result.original_code.unwrap_or(result.code) as i32);
-            }
-            ok = send_callback!(req);
-        }
-
-        if !ok {
-            failed_indices.push(i);
-        }
-    }
-
-    // Remove failed subscribers (iterate in reverse to preserve indices).
-    if !failed_indices.is_empty() {
-        let mut conn = connection.borrow_mut();
-        for &i in failed_indices.iter().rev() {
-            if i < conn.output_subscribers.len() {
-                conn.output_subscribers.swap_remove(i);
-            }
-        }
-    }
-}
 
 // --- Semantic Index Integration ---
 
@@ -2174,164 +1987,6 @@ impl kernel::Server for KernelImpl {
         info.set_name(&self.kernel.name);
         info.set_user_count(1);
         info.set_agent_count(0);
-        Promise::ok(())
-    }
-
-    // kaish execution methods
-
-    fn execute(
-        self: Rc<Self>,
-        params: kernel::ExecuteParams,
-        mut results: kernel::ExecuteResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let trace_span = extract_rpc_trace(p.get_trace(), "execute");
-        let code = pry!(pry!(p.get_code()).to_str()).to_owned();
-        let kernel = self.kernel.clone();
-        let connection = self.connection.clone();
-        trace_span.record("principal.id", self.connection.borrow().principal.to_string());
-
-        // Return exec_id after preparation accepts; output arrives through callbacks.
-
-        Promise::from_future(
-            async move {
-                let (started_ctx, principal, session) = {
-                    let conn = connection.borrow();
-                    (conn.require_context()?, conn.principal, conn.session_id)
-                };
-                // The same facade gate and shell choice as `shell_execute`:
-                // `shell` alone gives the read-only shell.
-                // Each invocation asks again, so a demotion shows on the next one.
-                if crate::console_assist_wire::gate_shell(&connection.borrow(), &kernel.kernel, started_ctx).is_err() {
-                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
-                    return Ok(());
-                }
-                let policy = match kernel.kernel.broker().check_shell_facade(&started_ctx).await {
-                    Ok(policy) => policy,
-                    Err(e) => {
-                        let refusal = refusal_or_fault(e, "shell")?;
-                        set_refusal(&mut results.get().init_outcome().init_refused(), &refusal);
-                        return Ok(());
-                    }
-                };
-                let registration = StreamingRegistration::new(connection.clone())?;
-                let reviewer = context_reviewer_for(&kernel, started_ctx, principal).await;
-                let identity = ShellIdentity { requester: principal, performer: principal,
-                    reviewer, context: started_ctx, session };
-                let mut execution = match kaijutsu_kernel::runtime::streaming::execute(
-                    &kernel.kernel, identity, policy, code.clone(), registration.cancel.clone(),
-                ).await.map_err(capnp::Error::failed)? {
-                    Ok(execution) => execution,
-                    Err(refusal) => {
-                        set_refusal(&mut results.get().init_outcome().init_refused(), &refusal);
-                        return Ok(());
-                    }
-                };
-                let exec_id = registration.exec_id;
-                connection.borrow_mut().command_history.push(CommandEntry {
-                    id: exec_id, code,
-                    timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                        .expect("system clock before UNIX epoch").as_secs(),
-                });
-                results.get().init_outcome().set_ok(exec_id);
-
-                // Only connection callbacks live here. The kernel retains
-                // cancellation and settlement if this LocalSet disappears.
-                tokio::task::spawn_local(async move {
-                    tokio::task::yield_now().await;
-                    let outcome = loop {
-                        tokio::select! {
-                            Some(switch) = execution.switches.recv() => {
-                                record_context_switch(&registration.connection, switch.context);
-                                let _ = switch.applied.send(());
-                            }
-                            result = &mut execution.completed => break result
-                                .unwrap_or_else(|_| Err("streaming command task stopped before completion".into())),
-                        }
-                    };
-                    let result = match outcome {
-                        Ok(outcome) => outcome.exec_result(),
-                        Err(error) => {
-                            log::error!("streaming command settlement failed: {error}");
-                            kaish_kernel::interpreter::ExecResult::failure(1, error)
-                        }
-                    };
-                    dispatch_output_events(exec_id, &result, &registration.connection).await;
-                }.instrument(tracing::Span::current()));
-
-                Ok(())
-            }
-            .instrument(trace_span),
-        )
-    }
-
-    fn interrupt(
-        self: Rc<Self>,
-        params: kernel::InterruptParams,
-        _results: kernel::InterruptResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = extract_rpc_trace(p.get_trace(), "interrupt").entered();
-        let exec_id = p.get_exec_id();
-
-        let conn = self.connection.borrow();
-        if let Some(running) = conn.running_executions.get(&exec_id) {
-            log::info!("Interrupting execution {}", exec_id);
-            running.cancel.cancel();
-        }
-        // Silently ignore unknown exec_ids (may have already completed).
-        Promise::ok(())
-    }
-
-    fn complete(
-        self: Rc<Self>,
-        params: kernel::CompleteParams,
-        mut results: kernel::CompleteResults,
-    ) -> Promise<(), capnp::Error> {
-        // Wire-compatible stub: the schema keeps `complete` reserved for
-        // kaish completions but the kernel doesn't surface a completion API
-        // yet. Returns an empty list so clients render nothing rather than
-        // wiring up dead code paths. Trace is still attached so the round
-        // trip shows up in OTel.
-        let p = pry!(params.get());
-        let _span = extract_rpc_trace(p.get_trace(), "complete").entered();
-
-        let mut builder = results.get().init_completions(0);
-        let _ = builder.reborrow();
-        Promise::ok(())
-    }
-
-    fn subscribe_output(
-        self: Rc<Self>,
-        params: kernel::SubscribeOutputParams,
-        _results: kernel::SubscribeOutputResults,
-    ) -> Promise<(), capnp::Error> {
-        let _span = tracing::info_span!("rpc", method = "subscribe_output").entered();
-        let callback = pry!(pry!(params.get()).get_callback());
-        self.connection.borrow_mut().add_output_subscriber(callback);
-        log::debug!("Output subscriber registered");
-        Promise::ok(())
-    }
-
-    fn get_command_history(
-        self: Rc<Self>,
-        params: kernel::GetCommandHistoryParams,
-        mut results: kernel::GetCommandHistoryResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = extract_rpc_trace(p.get_trace(), "get_command_history").entered();
-        let limit = p.get_limit() as usize;
-
-        let conn = self.connection.borrow();
-        let entries: Vec<_> = conn.command_history.iter().rev().take(limit).collect();
-
-        let mut result_entries = results.get().init_entries(entries.len() as u32);
-        for (i, entry) in entries.iter().enumerate() {
-            let mut e = result_entries.reborrow().get(i as u32);
-            e.set_id(entry.id);
-            e.set_code(&entry.code);
-            e.set_timestamp(entry.timestamp);
-        }
         Promise::ok(())
     }
 
@@ -6009,18 +5664,6 @@ impl kernel::Server for KernelImpl {
         );
         let immediate = params_reader.get_immediate();
         let principal = self.connection.borrow().principal;
-
-        // Hard interrupt: kill this connection's in-flight kaish command(s).
-        // The per-use shell holds no persistent handle, so we cancel via the
-        // running-execution registry. The shared owner carries the token through
-        // execution and result review. Cancel only when the target context
-        // matches the one this connection is driving.
-        if immediate {
-            let conn = self.connection.borrow();
-            if conn.require_context().ok() == Some(context_id) {
-                conn.cancel_running_executions();
-            }
-        }
 
         let kernel = self.kernel.clone();
 
@@ -9806,35 +9449,13 @@ mod shell_value_conversion_tests {
 
 #[cfg(test)]
 mod connection_state_tests {
-    //! Connection teardown cancels execution and subscription tasks, removes
+    //! Connection teardown cancels subscription tasks, removes
     //! session bindings, and withdraws connection-owned registrations.
     use super::*;
     use kaijutsu_kernel::runtime::context_engine::session_context_map;
 
     fn test_principal() -> PrincipalId {
         PrincipalId::new()
-    }
-
-    #[test]
-    fn dropping_streaming_preparation_cancels_work_and_releases_its_slot() {
-        let connection = Rc::new(RefCell::new(ConnectionState::new(test_principal(), None, session_context_map())));
-        let pending = StreamingRegistration::new(connection.clone()).unwrap();
-        let cancel = pending.cancel.clone();
-        let first_id = pending.exec_id;
-        assert!(StreamingRegistration::new(connection.clone()).is_err());
-        drop(pending);
-        assert!(cancel.is_cancelled());
-        assert!(connection.borrow().command_history.is_empty(), "preparation alone is not accepted history");
-        let next = StreamingRegistration::new(connection.clone()).unwrap();
-        assert!(next.exec_id > first_id);
-    }
-
-    #[test]
-    fn drop_cancels_registered_streaming_executions() {
-        let mut state = ConnectionState::new(test_principal(), None, session_context_map());
-        let cancel = state.register_execution(1);
-        drop(state);
-        assert!(cancel.is_cancelled(), "connection teardown must stop its execution");
     }
 
     #[test]

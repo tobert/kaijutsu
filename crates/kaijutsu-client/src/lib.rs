@@ -42,9 +42,9 @@ pub use actor::{
     UnansweredCommands, spawn_actor, spawn_actor_thread,
 };
 pub use rpc::{
-    AskAnswer, AskListing, AuthorBlock, Completion, CompletionKind, ContextCluster, ContextCost, ContextHud, ContextInfo, ContextMcpRefusal,
+    AskAnswer, AskListing, AuthorBlock, ContextCluster, ContextCost, ContextHud, ContextInfo, ContextMcpRefusal,
     ContextMcpServerDecl, ContextMembership,
-    EditorKeysReply, EditorState, EditorYank, FileAttr, HistoryEntry, Identity, InputState, KernelConfig, KernelHandle, KernelInfo,
+    EditorKeysReply, EditorState, EditorYank, FileAttr, Identity, InputState, KernelConfig, KernelHandle, KernelInfo,
     McpResource, MountSpec, PeerInfo, PresetInfo,
     ReplEntry, ReplExecReply, ReplJobInfo, ReplJobKind, ReplSnapshot,
     RpcClient, RpcError, ShellSubmission, ShellValue, SimilarContext, SkillMetadata,
@@ -78,7 +78,7 @@ pub use share_server::{
 };
 pub use ssh::{HostKeyPolicy, KeySource, SshClient, SshConfig, SshError};
 pub use subscriptions::{
-    ConnectionStatus, OutputEvent, ServerEvent, TurnCompletedStopReason, TurnOrigin,
+    ConnectionStatus, ServerEvent, TurnCompletedStopReason, TurnOrigin,
     block_events_channel, editor_events_channel, ledger_events_channel, turn_events_channel,
     vfs_activity_events_channel,
 };

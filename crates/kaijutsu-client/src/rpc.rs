@@ -833,27 +833,7 @@ impl KernelHandle {
         parse_context_id(response.get()?.get_context_id()?)
     }
 
-    // kaish execution methods
-
-    /// Execute code in the kernel
-    #[tracing::instrument(skip(self, code), name = "rpc_client.execute")]
-    pub async fn execute(&self, code: &str) -> Result<u64, RpcError> {
-        let mut request = self.kernel.execute_request();
-        request.get().set_code(code);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        match response.get()?.get_outcome()?.which()? {
-            crate::kaijutsu_capnp::execute_outcome::Ok(exec_id) => Ok(exec_id),
-            crate::kaijutsu_capnp::execute_outcome::Refused(r) => {
-                Err(RpcError::Refused(refusal_from_capnp(r?)?))
-            }
-        }
-    }
+    // Shell
 
     /// Execute shell command with block output (kaish REPL mode)
     ///
@@ -971,92 +951,6 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         Ok(response.get()?.get_ack_version())
-    }
-
-    /// Subscribe to output events from `execute()` RPCs.
-    ///
-    /// Returns an unbounded receiver that yields stdout, stderr, and exit code
-    /// events tagged with their exec_id. The subscription is persistent for
-    /// the lifetime of the RPC connection.
-    #[tracing::instrument(skip(self), name = "rpc_client.subscribe_output")]
-    pub async fn subscribe_output(
-        &self,
-    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<crate::subscriptions::OutputEvent>, RpcError>
-    {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let forwarder = crate::subscriptions::KernelOutputForwarder { tx };
-        let callback: crate::kaijutsu_capnp::kernel_output::Client =
-            capnp_rpc::new_client(forwarder);
-        let mut request = self.kernel.subscribe_output_request();
-        request.get().set_callback(callback);
-        request.send().promise.await?;
-        Ok(rx)
-    }
-
-    /// Interrupt an execution
-    #[tracing::instrument(skip(self), name = "rpc_client.interrupt")]
-    pub async fn interrupt(&self, exec_id: u64) -> Result<(), RpcError> {
-        let mut request = self.kernel.interrupt_request();
-        request.get().set_exec_id(exec_id);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
-
-    /// Get completions
-    #[tracing::instrument(skip(self, partial), name = "rpc_client.complete")]
-    pub async fn complete(&self, partial: &str, cursor: u32) -> Result<Vec<Completion>, RpcError> {
-        let mut request = self.kernel.complete_request();
-        request.get().set_partial(partial);
-        request.get().set_cursor(cursor);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let completions = response.get()?.get_completions()?;
-
-        let mut result = Vec::with_capacity(completions.len() as usize);
-        for c in completions.iter() {
-            result.push(Completion {
-                text: c.get_text()?.to_string()?,
-                display_text: c.get_display_text()?.to_string()?,
-                kind: CompletionKind::from_capnp(c.get_kind()?),
-            });
-        }
-        Ok(result)
-    }
-
-    /// Get command history
-    #[tracing::instrument(skip(self), name = "rpc_client.get_command_history")]
-    pub async fn get_command_history(&self, limit: u32) -> Result<Vec<HistoryEntry>, RpcError> {
-        let mut request = self.kernel.get_command_history_request();
-        request.get().set_limit(limit);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let entries = response.get()?.get_entries()?;
-
-        let mut result = Vec::with_capacity(entries.len() as usize);
-        for e in entries.iter() {
-            result.push(HistoryEntry {
-                id: e.get_id(),
-                code: e.get_code()?.to_string()?,
-                timestamp: e.get_timestamp(),
-            });
-        }
-        Ok(result)
     }
 
     /// Detach from the kernel
@@ -4195,39 +4089,6 @@ pub(crate) fn parse_block_snapshot(
     }
 
     Ok(builder.build())
-}
-
-#[derive(Debug, Clone)]
-pub struct Completion {
-    pub text: String,
-    pub display_text: String,
-    pub kind: CompletionKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompletionKind {
-    Command,
-    Path,
-    Variable,
-    Keyword,
-}
-
-impl CompletionKind {
-    fn from_capnp(kind: crate::kaijutsu_capnp::CompletionKind) -> Self {
-        match kind {
-            crate::kaijutsu_capnp::CompletionKind::Command => CompletionKind::Command,
-            crate::kaijutsu_capnp::CompletionKind::Path => CompletionKind::Path,
-            crate::kaijutsu_capnp::CompletionKind::Variable => CompletionKind::Variable,
-            crate::kaijutsu_capnp::CompletionKind::Keyword => CompletionKind::Keyword,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct HistoryEntry {
-    pub id: u64,
-    pub code: String,
-    pub timestamp: u64,
 }
 
 /// A version snapshot in document history.

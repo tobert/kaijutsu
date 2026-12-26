@@ -647,18 +647,11 @@ struct AskAnswerOutcome {
 }
 
 # ── Refusable results ────────────────────────────────────────────────────
-# The seven methods a gate or a capability can refuse. Each returns one of
+# The methods a gate or a capability can refuse. Each returns one of
 # these instead of a bare value, so a refusal cannot be missed by a caller
 # that forgot to check a flag: the union makes the match exhaustive.
 #
 # Method ordinals are unchanged — only the return TYPES moved.
-
-struct ExecuteOutcome {
-  union {
-    ok @0 :UInt64;          # execId
-    refused @1 :Refusal;
-  }
-}
 
 struct ShellExecuteOutcome {
   union {
@@ -1789,19 +1782,6 @@ struct LlmRequest {
   inputSource @3 :Text;   # Optional input origin/modality (e.g. "android-speech"); empty = normal typed input
 }
 
-struct Completion {
-  text @0 :Text;
-  displayText @1 :Text;
-  kind @2 :CompletionKind;
-}
-
-enum CompletionKind {
-  command @0;
-  path @1;
-  variable @2;
-  keyword @3;
-}
-
 # ============================================================================
 # Tools
 # ============================================================================
@@ -1831,7 +1811,7 @@ struct ToolFilterConfig {
 # ============================================================================
 # Shell and output
 # ============================================================================
-# kaish structured output types and the KernelOutput push channel.
+# kaish structured output types.
 
 enum EntryType {
   text @0;
@@ -1855,12 +1835,6 @@ struct OutputData {
   hasHeaders @1 :Bool;       # None vs Some([]) distinction
   root @2 :List(OutputNode);
   richJson @3 :Text;   # kj / builtin structured payload (JSON-encoded); empty = none. See OutputData::rich_json.
-}
-
-struct HistoryEntry {
-  id @0 :UInt64;
-  code @1 :Text;
-  timestamp @2 :UInt64;
 }
 
 # Result from shell command execution (matches kaish ExecResult)
@@ -1935,28 +1909,6 @@ struct ReplExecReply {
   jobs @2 :List(ReplJobInfo);
   resumeClient @3 :Bool;
   hostSuspend @4 :Bool;
-}
-
-struct KernelOutputEvent {
-  execId @0 :UInt64;
-  event @1 :OutputEvent;
-}
-
-struct OutputEvent {
-  union {
-    stdout @0 :Text;
-    stderr @1 :Text;
-    exitCode @2 :Int32;
-    structured @3 :OutputData;  # Structured output
-  }
-}
-
-interface KernelOutput {
-  # Next free ordinal: 1. Ordinals are dense and permanent — never
-  # reuse one, and never renumber outside a flag day; retiring a method
-  # leaves a `retiredNN @NN ();` stub instead.
-
-  onOutput @0 (event :KernelOutputEvent);
 }
 
 # ============================================================================
@@ -2349,19 +2301,15 @@ interface Kernel {
   # kernel state.
   ping @1 (trace :TraceContext) -> (kernelId :Data, serverTimeMs :UInt64, serverTimeNs :UInt64);
 
-  # ==========================================================================
-  # kaish execution
-  # ==========================================================================
+  retired2 @2 ();
 
-  execute @2 (code :Text, trace :TraceContext) -> (outcome :ExecuteOutcome);
+  retired3 @3 ();
 
-  interrupt @3 (execId :UInt64, trace :TraceContext);
+  retired4 @4 ();
 
-  complete @4 (partial :Text, cursor :UInt32, trace :TraceContext) -> (completions :List(Completion));
+  retired5 @5 ();
 
-  subscribeOutput @5 (callback :KernelOutput);
-
-  getCommandHistory @6 (limit :UInt32, trace :TraceContext) -> (entries :List(HistoryEntry));
+  retired6 @6 ();
 
   # ==========================================================================
   # Shell (kaish REPL with block output)
