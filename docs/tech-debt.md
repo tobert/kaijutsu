@@ -46,13 +46,14 @@ Amy answered these on 2026-12-25.
 | D10 | **Drop** the aliases `self`, `done`, `sw`, `q`, `grant`, `deny` and `clear`, the no-op `ledger --compact`, and `--system-prompt` with its column. Keep `ls` and `rm` (KJA-8, KJA-11, KJB-13). |
 | D11 | **Store track tempo in finer units** and convert existing rows (B12). |
 | D12 | **Personal material leaves the repository** (DOC-6). Move `contrib/council` to `~/exomemory/kaijutsu/`, and make home paths, user names and private hosts generic elsewhere. |
+| D14 | **Old one-time conversions go with the floor.** Delete `migrate-keyring` (SRV-11), `blocks repair-order` and the retired rc lists (RUN-12). The last build with the ladder does their final run in the same stop. An old `auth.db` is still refused with a clear message. |
 | D13 | **Landing and models.** Merge to local `main` after each wave, then push `main` when the suite and reviews pass (Amy, during wave 1). Never deploy. Sonnet for bounded work, Haiku for sweeps, at most four lanes. DeepSeek through Kaibo reviews each wave; Opus reviews authority and wire changes. |
 
 **Do not touch** without a separate word from Amy: the TUI console (UI-5; last
 changed the day of the scan), the performance and rehearsal modules (MCPV-11,
 landed the day before), `kaijutsu-launcher`, `kaijutsu-kaishd`, the
-`contexts.senpai_ctx` column (DB-11), push-based MIDI capture (AUD-10), the
-ignored `audio keep` authority test (AUD-7), and `auth.db` migration (SRV-11).
+`contexts.senpai_ctx` column (DB-11), push-based MIDI capture (AUD-10), and
+the ignored `audio keep` authority test (AUD-7).
 
 ## A. Bugs found on the way
 
