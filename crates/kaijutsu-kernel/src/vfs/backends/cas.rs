@@ -42,14 +42,13 @@
 //! caching client never needs invalidation), and reads are plain offset/length
 //! passthrough — no snapshot-at-open apparatus, no symlinks.
 
-use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kaijutsu_cas::{ContentHash, FileStore};
 
 use super::segments;
-use crate::vfs::{DirEntry, FileAttr, SetAttr, StatFs, VfsError, VfsOps, VfsResult};
+use crate::vfs::{DirEntry, FileAttr, VfsError, VfsResult};
 
 /// Coherence stamp for every object leaf. Objects are immutable — a hash names one
 /// byte string forever — so the generation is a nonzero constant: a caching
@@ -159,8 +158,7 @@ fn dir_attr() -> FileAttr {
     FileAttr::directory(0o555)
 }
 
-#[async_trait]
-impl VfsOps for CasFs {
+read_only_vfs!(CasFs {
     async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
         match self.resolve(path)? {
             Resolved::Root => Ok(dir_attr()),
@@ -272,69 +270,12 @@ impl VfsOps for CasFs {
             segments(path).join("/"),
         ))
     }
-
-    // ── writes: read-only by construction ──────────────────────────────────
-
-    async fn write(&self, _path: &Path, _offset: u64, _data: &[u8]) -> VfsResult<u32> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn create(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn mkdir(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn unlink(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn rmdir(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn rename(&self, _from: &Path, _to: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn truncate(&self, _path: &Path, _size: u64) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn setattr(&self, _path: &Path, _attr: SetAttr) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn symlink(&self, _path: &Path, _target: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn link(&self, _oldpath: &Path, _newpath: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    // ── metadata ────────────────────────────────────────────────────────────
-
-    fn read_only(&self) -> bool {
-        true
-    }
-
-    async fn statfs(&self) -> VfsResult<StatFs> {
-        Ok(StatFs::default())
-    }
-
-    async fn real_path(&self, _path: &Path) -> VfsResult<Option<PathBuf>> {
-        // The backend maps onto real host files, but exposing the host path
-        // would let callers bypass the read-only virtual abstraction.
-        Ok(None)
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::{SetAttr, VfsOps};
     use kaijutsu_cas::ContentStore;
     use tempfile::TempDir;
 

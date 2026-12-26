@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use tokio::sync::{Mutex, RwLock};
@@ -36,7 +35,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 
 use super::segments;
 use crate::vfs::{
-    DirEntry, FileAttr, FileType, STREAM_CHUNK_SIZE, SetAttr, StatFs, VfsError, VfsOps, VfsResult,
+    DirEntry, FileAttr, FileType, STREAM_CHUNK_SIZE, VfsError, VfsResult,
 };
 
 /// Ceiling on a single wire op against a client's share session
@@ -755,8 +754,7 @@ impl ShareFs {
     }
 }
 
-#[async_trait]
-impl VfsOps for ShareFs {
+read_only_vfs!(ShareFs {
     async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
         match route(path) {
             Route::Root => Ok(dir_attr()),
@@ -899,60 +897,13 @@ impl VfsOps for ShareFs {
         }
     }
 
-    // ── writes: no write support this slice regardless of a share's
-    // advertised `rw` (`docs/slash-r.md` slice 1 scope — slice 3 is
-    // writable shares, with both-ends enforcement). ──
-
-    async fn write(&self, _path: &Path, _offset: u64, _data: &[u8]) -> VfsResult<u32> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn create(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn mkdir(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn unlink(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn rmdir(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn rename(&self, _from: &Path, _to: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn truncate(&self, _path: &Path, _size: u64) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn setattr(&self, _path: &Path, _attr: SetAttr) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn symlink(&self, _path: &Path, _target: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-    async fn link(&self, _oldpath: &Path, _newpath: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn read_only(&self) -> bool {
-        true
-    }
-
-    async fn statfs(&self) -> VfsResult<StatFs> {
-        Ok(StatFs::default())
-    }
-
-    async fn real_path(&self, _path: &Path) -> VfsResult<Option<PathBuf>> {
-        Ok(None)
-    }
-
     /// Every `readdir` under `/r` is a network round trip to somebody's
     /// laptop (`docs/slash-r.md` "The crawl boundary") — the kernel's own
     /// ambient machinery must never walk it unprompted.
     fn opaque_to_sweeps(&self) -> bool {
         true
     }
-}
+});
 
 /// Render the `/r/index` registry TSV: `client  nick  share  rw  attached  path`
 /// (slash-v index style; `kj share ls` renders the same rows,
@@ -980,6 +931,7 @@ fn index_bytes(rows: &[(String, String, String, bool)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::VfsOps;
 
     #[test]
     fn route_splits_client_share_and_rest() {

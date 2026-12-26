@@ -13,11 +13,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 
 use super::segments;
 use crate::kernel_db::KernelDb;
-use crate::vfs::{DirEntry, FileAttr, SetAttr, StatFs, VfsError, VfsOps, VfsResult};
+use crate::vfs::{DirEntry, FileAttr, VfsError, VfsResult};
 
 const CURRENT: &str = "current.csv";
 const HISTORY: &str = "history.csv";
@@ -80,8 +79,7 @@ impl PricesFs {
     }
 }
 
-#[async_trait]
-impl VfsOps for PricesFs {
+read_only_vfs!(PricesFs {
     async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
         let Some(view) = Self::resolve(path)? else { return Ok(FileAttr::directory(0o555)) };
         let (body, generation) = self.body(view)?;
@@ -116,63 +114,12 @@ impl VfsOps for PricesFs {
     async fn readlink(&self, path: &Path) -> VfsResult<PathBuf> {
         Err(VfsError::NotASymlink(path.display().to_string()))
     }
-
-    async fn write(&self, _path: &Path, _offset: u64, _data: &[u8]) -> VfsResult<u32> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn create(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn mkdir(&self, _path: &Path, _mode: u32) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn unlink(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn rmdir(&self, _path: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn rename(&self, _from: &Path, _to: &Path) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn truncate(&self, _path: &Path, _size: u64) -> VfsResult<()> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn setattr(&self, _path: &Path, _attr: SetAttr) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn symlink(&self, _path: &Path, _target: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    async fn link(&self, _oldpath: &Path, _newpath: &Path) -> VfsResult<FileAttr> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn read_only(&self) -> bool {
-        true
-    }
-
-    async fn statfs(&self) -> VfsResult<StatFs> {
-        Ok(StatFs::default())
-    }
-
-    async fn real_path(&self, _path: &Path) -> VfsResult<Option<PathBuf>> {
-        Ok(None)
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::VfsOps;
     use crate::kernel_db::NewToolPrice;
 
     fn fs() -> PricesFs {
