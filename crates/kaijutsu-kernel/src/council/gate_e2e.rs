@@ -4706,6 +4706,44 @@ async fn a_hanging_judge_leaves_the_reviewer_time() {
     rig.finish().await;
 }
 
+/// `kj gate replay --chain` asks the judges and the reviewer `gate.toml`
+/// names about a recorded case, and says how often the reviewer was needed.
+/// A case recorded in the older evidence format is counted and left out.
+#[tokio::test]
+async fn replay_runs_the_whole_chain_over_a_recorded_case() {
+    let (rig, sent) = panel_rig(
+        Via::Tool,
+        vec![verdict_reply(Judge::Doubtful), verdict_reply(Judge::Doubtful)],
+        vec![openai_verdict_reply(Judge::Fine), openai_verdict_reply(Judge::Fine)],
+        Some(REVIEW_ALLOW),
+        "character = \"council-seat-performer-guardian\"\n",
+    )
+    .await;
+    rig.submit("echo recorded").await.expect("the reviewer allows");
+    let caller = crate::kj::KjCaller {
+        privileged: true,
+        ..crate::kj::KjCaller::new(rig.ctx.inv.clone())
+    };
+    let argv: Vec<String> = ["gate", "replay", "--chain", "--all"].map(String::from).to_vec();
+    let replayed = rig.d.dispatch(&argv, &caller).await;
+    let crate::kj::KjResult::Ok { data: Some(data), message, .. } = &replayed else { panic!("{replayed:?}") };
+    assert_eq!(
+        (&data["replayed"], &data["agreed"], &data["needed_reviewer"], &data["older"]),
+        (&serde_json::json!(1), &serde_json::json!(1), &serde_json::json!(1), &serde_json::json!(0)),
+        "{message}"
+    );
+    for want in [
+        "the chain council-seat-performer-guardian, gemini-judge, flash-guardian",
+        "a reviewer was needed: 1 of 1",
+        "time: ",
+        "cost: $",
+    ] {
+        assert!(message.contains(want), "lacks {want}: {message}");
+    }
+    assert_eq!((calls(&sent.jev), calls(&sent.gemini), sent.reviewer.calls()), (2, 2, 2));
+    rig.finish().await;
+}
+
 #[tokio::test]
 async fn a_chat_guardian_judges_alone_whatever_gate_toml_names() {
     let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;

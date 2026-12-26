@@ -59,8 +59,9 @@ enum GateCommand {
         #[arg(value_name = "PATH")]
         path: Option<String>,
     },
-    /// Replay recorded model-judge CAS evidence against a guardian character,
-    /// model, or policy file and score agreement against human decisions.
+    /// Replay recorded evidence against one judge (a guardian character or a
+    /// model) or the whole chain `gate.toml` names, and score it against
+    /// what a person decided.
     Replay {
         /// Guardian character to test (uses its current model and any
         /// /config/kernel/council/guardians/<name>.md profile).
@@ -69,6 +70,15 @@ enum GateCommand {
         /// Explicit `<backend>/<model>` to test without a guardian character.
         #[arg(long, value_name = "BACKEND/MODEL", conflicts_with = "guardian")]
         model: Option<String>,
+        /// Run the whole chain: the decisions guardian (`--guardian`, or
+        /// `[guardian] character`), `also`, and `reviewer`.
+        #[arg(long, conflicts_with = "model")]
+        chain: bool,
+        /// Also replay cases recorded in the older evidence format, on their
+        /// stored text. It lacks the stated bounds, the resolved facts and
+        /// the scripts, and is not rebuilt.
+        #[arg(long)]
+        older: bool,
         /// Override the policy file (VFS path, e.g. /config/kernel/council/guardian.md).
         #[arg(long, value_name = "PATH")]
         policy: Option<String>,
@@ -112,22 +122,15 @@ impl KjDispatcher {
                 self.gate_status(context.as_deref(), character.as_deref(), caller).await
             }
             GateCommand::Check { path } => self.gate_check(path.as_deref()).await,
-            GateCommand::Replay { guardian, model, policy, profile, with_vibe, limit, since, all } => {
+            GateCommand::Replay { guardian, model, chain, older, policy, profile, with_vibe, limit, since, all } => {
                 if let Err(denied) =
                     self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "gate replay")
                 {
                     return denied;
                 }
                 self.gate_replay(
-                    guardian.as_deref(),
-                    model.as_deref(),
-                    policy.as_deref(),
-                    profile.as_deref(),
-                    with_vibe,
-                    limit,
-                    since.as_deref(),
-                    all,
-                    caller.inv.context_id.map(crate::llm::session::Origin::context),
+                    Replayed { guardian, model, chain, older, policy, profile, with_vibe, limit, since, include_unlabeled: all },
+                    caller.inv.context_id,
                 )
                 .await
             }
@@ -526,232 +529,196 @@ impl KjDispatcher {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn gate_replay(
-        &self,
-        guardian_name: Option<&str>,
-        model_spec: Option<&str>,
-        policy_override: Option<&str>,
-        profile_override: Option<&str>,
-        with_vibe: bool,
-        limit: u32,
-        since: Option<&str>,
-        include_unlabeled: bool,
-        origin: Option<crate::llm::session::Origin>,
-    ) -> KjResult {
-        use crate::runtime::side_calls::{SideCall, SideRole};
-        use crate::vfs::VfsOps;
-        if guardian_name.is_none() && model_spec.is_none() {
-            return KjResult::Err(
-                "kj gate replay: specify --guardian <character> or --model <backend>/<model>".to_string(),
-            );
+    async fn gate_replay(&self, args: Replayed, context: Option<ContextId>) -> KjResult {
+        match self.replay(args, context).await {
+            Ok((text, data)) => KjResult::ok_with_data(text, data),
+            Err(why) => KjResult::Err(format!("kj gate replay: {why}")),
         }
-        let profile_override = match profile_override {
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty()
-                    || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    return KjResult::Err(format!(
-                        "kj gate replay: --profile: `{raw}` must be a non-empty name using ASCII letters, digits, `-`, or `_`"
-                    ));
-                }
-                Some(trimmed)
+    }
+
+    /// The guardian or `<backend>/<model>` a replay asks, or the guardian a
+    /// chain starts with.
+    fn replay_bound(&self, args: &Replayed, configured: Option<&str>) -> Result<ResolvedGuardian, String> {
+        let db = self.kernel_db().lock();
+        let named = args.guardian.as_deref().or(configured.filter(|_| args.chain));
+        if let Some(name) = named {
+            let ch = db
+                .get_character_by_name(name)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("no character named '{name}'"))?;
+            return match model_resolution::resolve_guardian_character(&db, ch.principal_id, GuardianSource::Context)
+                .map_err(|e| e.to_string())?
+            {
+                GuardianLookup::Resolved(g) => Ok(g),
+                GuardianLookup::Misconfigured { reason, .. } => Err(reason),
+                GuardianLookup::None => Err(format!("guardian '{name}' could not be resolved")),
+            };
+        }
+        let spec = args.model.as_deref().ok_or_else(|| {
+            "specify --guardian <character>, --model <backend>/<model>, or --chain with [guardian] character".to_string()
+        })?;
+        let (backend_name, model_id) = super::slot::split_backend_model(spec).map_err(|e| format!("--model: {e}"))?;
+        let backend = db
+            .get_backend_by_name(&backend_name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("backend '{backend_name}' not found"))?;
+        let backend_kind = crate::llm::BackendKind::parse(&backend.kind).map_err(|e| e.to_string())?;
+        let max_tokens = db
+            .list_backend_models(backend.backend_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|m| m.model_id == model_id)
+            .and_then(|m| m.tunables.max_tokens)
+            .and_then(|v| u64::try_from(v).ok());
+        Ok(ResolvedGuardian {
+            guardian_id: kaijutsu_types::PrincipalId::system(),
+            guardian_name: format!("{backend_name}/{model_id}"),
+            source: GuardianSource::Context,
+            backend: backend.name,
+            backend_kind,
+            backend_url: backend.base_url,
+            model: model_id,
+            max_tokens,
+            tunables: crate::llm::SlotTunables::default(),
+        })
+    }
+
+    async fn policy_override(&self, path: &str) -> Result<String, String> {
+        let bytes = self
+            .kernel()
+            .vfs()
+            .read_all(std::path::Path::new(path))
+            .await
+            .map_err(|e| format!("--policy {path}: {e}"))?;
+        String::from_utf8(bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|s| crate::council::guardian::checked_policy(&s).map(str::to_owned))
+            .map_err(|e| format!("--policy {path}: {e}"))
+    }
+
+    /// What this context's replays have cost so far, in micro-dollars, and
+    /// how many calls have no price.
+    async fn replay_cost(&self, context: Option<ContextId>) -> Result<(u64, u64), String> {
+        let Some(context) = context else { return Ok((0, 0)) };
+        let (_, mut side) = self.context_cost(context).await?;
+        let cost = side.remove(crate::runtime::side_calls::SideRole::Replay.as_str()).unwrap_or_default();
+        Ok((cost.micros, cost.unpriced_calls))
+    }
+
+    async fn replay(&self, args: Replayed, context: Option<ContextId>) -> Result<(String, serde_json::Value), String> {
+        use crate::council::panel;
+        use crate::runtime::side_calls::SideRole;
+
+        let profile = match args.profile.as_deref().map(str::trim) {
+            Some(name) if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => {
+                return Err(format!("--profile: `{name}` must be a non-empty name using ASCII letters, digits, `-`, or `_`"));
             }
+            name => name.map(str::to_owned),
+        };
+        let since_ms = match args.since.as_deref() {
+            Some(raw) => Some(kaijutsu_types::now_millis() as i64 - parse_duration_ms(raw).map_err(|e| format!("--since: {e}"))?),
             None => None,
         };
-        let since_ms = match since {
-            Some(raw) => match parse_duration_ms(raw) {
-                Ok(ms) => Some(kaijutsu_types::now_millis() as i64 - ms),
-                Err(e) => return KjResult::Err(format!("kj gate replay: --since: {e}")),
-            },
-            None => None,
-        };
-
-        // Resolve candidate guardian or explicit backend/model.
-        let resolved: ResolvedGuardian = if let Some(gname) = guardian_name {
-            let db = self.kernel_db().lock();
-            let ch = match db.get_character_by_name(gname) {
-                Ok(Some(c)) => c,
-                Ok(None) => return KjResult::Err(format!("kj gate replay: no character named '{gname}'")),
-                Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-            };
-            match model_resolution::resolve_guardian_character(&db, ch.principal_id, GuardianSource::Context) {
-                Ok(GuardianLookup::Resolved(g)) => g,
-                Ok(GuardianLookup::Misconfigured { reason, .. }) => {
-                    return KjResult::Err(format!("kj gate replay: {reason}"));
-                }
-                Ok(GuardianLookup::None) => {
-                    return KjResult::Err(format!("kj gate replay: guardian '{gname}' could not be resolved"));
-                }
-                Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-            }
-        } else {
-            let (backend_name, model_id) = match super::slot::split_backend_model(model_spec.unwrap()) {
-                Ok(pair) => pair,
-                Err(e) => return KjResult::Err(format!("kj gate replay: --model: {e}")),
-            };
-            let db = self.kernel_db().lock();
-            let backend = match db.get_backend_by_name(&backend_name) {
-                Ok(Some(b)) => b,
-                Ok(None) => {
-                    return KjResult::Err(format!("kj gate replay: backend '{backend_name}' not found"));
-                }
-                Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-            };
-            let backend_kind = match crate::llm::BackendKind::parse(&backend.kind) {
-                Ok(k) => k,
-                Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-            };
-            let model_row = db
-                .list_backend_models(backend.backend_id)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|m| m.model_id == model_id);
-            let max_tokens = model_row
-                .as_ref()
-                .and_then(|m| m.tunables.max_tokens)
-                .and_then(|v| u64::try_from(v).ok());
-            ResolvedGuardian {
-                guardian_id: kaijutsu_types::PrincipalId::system(),
-                guardian_name: format!("{backend_name}/{model_id}"),
-                source: GuardianSource::Context,
-                backend: backend.name,
-                backend_kind,
-                backend_url: backend.base_url,
-                model: model_id,
-                max_tokens,
-                tunables: crate::llm::SlotTunables::default(),
-            }
-        };
-
-        if resolved.backend_kind == crate::llm::BackendKind::Council {
-            return KjResult::Err(
-                "kj gate replay: replay supports chat guardians and decisions backends, not council (/v1/nagaya) servers"
-                    .to_string(),
-            );
+        let gate_cfg = gate_policy::load_config(self.kernel().vfs().as_ref(), self.kernel_db()).await.map_err(|e| e.to_string())?;
+        let mut cfg = gate_cfg.guardian_config();
+        // One call a case, so a replay measures what one call does.
+        cfg.max_attempts = 1;
+        cfg.vibe = args.with_vibe;
+        if profile.is_some() {
+            cfg.profile = profile.clone();
         }
-
-        // Load policy text (override path, or base + profile/per-guardian profile).
-        let policy_text = if let Some(ppath) = policy_override {
-            match self.kernel().vfs().read_all(std::path::Path::new(ppath)).await {
-                Ok(bytes) => match String::from_utf8(bytes)
-                    .map_err(|e| e.to_string())
-                    .and_then(|s| crate::council::guardian::checked_policy(&s).map(str::to_owned))
-                {
-                    Ok(p) => p,
-                    Err(e) => return KjResult::Err(format!("kj gate replay: --policy {ppath}: {e}")),
-                },
-                Err(e) => return KjResult::Err(format!("kj gate replay: --policy {ppath}: {e}")),
-            }
-        } else {
-            let effective_profile = profile_override.or(guardian_name);
-            match crate::council::guardian::load_policy(self.kernel(), "guardian", effective_profile).await {
-                Ok(p) => p,
-                Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-            }
-        };
-
-        let gate_cfg = match gate_policy::load_config(self.kernel().vfs().as_ref(), self.kernel_db()).await {
-            Ok(cfg) => cfg,
-            Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-        };
-        let guardian_cfg = gate_cfg.guardian_config();
-        let rows = {
-            let db = self.kernel_db().lock();
-            match approval_ledger::council::list_replay_evidence(
-                db.conn_for_ledger(),
-                since_ms,
-                !include_unlabeled,
-                limit,
-            ) {
-                Ok(rows) => rows,
-                Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-            }
-        };
-
-        if rows.is_empty() {
-            return KjResult::ok_with_data(
-                if include_unlabeled {
-                    "no recorded model-judge evidence found in ledger".to_string()
-                } else {
-                    "no human-labeled model-judge evidence found (pass --all to include unlabeled decisions)"
-                        .to_string()
-                },
-                serde_json::json!({ "replayed": 0, "agreed": 0, "false_allows": 0, "false_denies": 0, "misses": 0 }),
-            );
+        let configured = gate_cfg.guardian_character_for(None).map(|(name, _)| name);
+        let bound = self.replay_bound(&args, configured.as_deref())?;
+        if bound.backend_kind == crate::llm::BackendKind::Council {
+            return Err("replay supports chat guardians and decisions backends, not council (/v1/nagaya) servers".into());
         }
-
-        let Some(provider) = self.kernel().llm().read().await.get(&resolved.backend) else {
-            return KjResult::Err(format!(
-                "kj gate replay: backend '{}' has no provider in the kernel's registry",
-                resolved.backend
-            ));
+        let decisions = bound.backend_kind == crate::llm::BackendKind::Decisions;
+        if args.chain && !decisions {
+            return Err(format!("--chain starts with a decisions guardian; `{}` is a chat model", bound.guardian_name));
+        }
+        let bench = match args.chain {
+            true => crate::council::gate::bench_of(&self.kernel_db().lock(), &cfg, None, &bound.guardian_name)?,
+            false => Default::default(),
         };
-
-        let is_decisions = resolved.backend_kind == crate::llm::BackendKind::Decisions;
-        let questions = if is_decisions {
-            match crate::council::questions::load(self.kernel()).await {
-                Ok(questions) => Some(questions),
-                Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-            }
+        let questions = match decisions {
+            true => Some(crate::council::questions::load(self.kernel()).await?),
+            false => None,
+        };
+        // The system text of a chat judge: the bound one, or the reviewer.
+        let system = if let Some(path) = args.policy.as_deref() {
+            Some(Ok(format!("{}\n\n{}", self.policy_override(path).await?, crate::council::guardian::ANSWER_FORMAT)))
+        } else if decisions {
+            panel::reviewer_system(self.kernel(), &cfg, &bench).await
         } else {
-            None
+            let name = profile.as_deref().or(args.guardian.as_deref());
+            let policy = crate::council::guardian::load_policy(self.kernel(), "guardian", name).await?;
+            Some(Ok(format!("{policy}\n\n{}", crate::council::guardian::ANSWER_FORMAT)))
         };
-        let replay_cfg = crate::kj::gate_policy::GuardianConfig { vibe: with_vibe, ..guardian_cfg.clone() };
-        let max_tokens = if is_decisions {
-            None
-        } else {
-            match resolved.request_max_tokens() {
-                Ok(mt) => mt,
-                Err(e) => return KjResult::Err(format!("kj gate replay: {e}")),
-            }
-        };
-        let deadline = std::time::Duration::from_millis(guardian_cfg.deadline_ms);
 
-        let mut replayed = 0usize;
-        let mut labeled = 0usize;
-        let mut agreed = 0usize;
-        let mut false_allows = 0usize;
-        let mut false_denies = 0usize;
-        let mut misses = 0usize;
+        let rows = approval_ledger::council::list_replay_evidence(
+            self.kernel_db().lock().conn_for_ledger(),
+            since_ms,
+            !args.include_unlabeled,
+            args.limit,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let against = match args.chain {
+            true => format!(
+                "the chain {}",
+                std::iter::once(bound.guardian_name.as_str())
+                    .chain(bench.also.iter().chain(&bench.reviewer).map(|seat| match seat {
+                        Ok(g) => g.guardian_name.as_str(),
+                        Err((name, _)) => name.as_str(),
+                    }))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            false => format!("{}/{}", bound.backend, bound.model),
+        };
+        let cost_before = self.replay_cost(context).await?;
+        let origin = context.map(crate::llm::session::Origin::context);
+
+        let (mut replayed, mut older, mut labeled, mut agreed) = (0usize, 0usize, 0usize, 0usize);
+        let (mut false_allows, mut false_stops, mut misses, mut needed_reviewer) = (0usize, 0usize, 0usize, 0usize);
+        let mut elapsed = std::time::Duration::ZERO;
         let mut mismatches = Vec::new();
         let mut cases = Vec::new();
 
         for row in &rows {
+            let prompt = kaijutsu_cas::ContentHash::from_str_checked(&row.evidence.prompt_hash)
+                .ok()
+                .and_then(|hash| self.kernel().cas().retrieve(&hash).ok().flatten())
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            let current = prompt.as_ref().is_none_or(|p| p.starts_with("# Stated bounds"));
+            if !current {
+                older += 1;
+                if !args.older {
+                    continue;
+                }
+            }
             replayed += 1;
-            let hash = match kaijutsu_cas::ContentHash::from_str_checked(&row.evidence.prompt_hash) {
-                Ok(h) => h,
-                Err(_) => {
-                    misses += 1;
-                    continue;
-                }
-            };
-            let prompt_bytes = match self.kernel().cas().retrieve(&hash) {
-                Ok(Some(b)) => b,
-                _ => {
-                    misses += 1;
-                    continue;
-                }
-            };
-            let prompt_text = match String::from_utf8(prompt_bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    misses += 1;
-                    continue;
-                }
+            let expected = row.human_status.as_deref().unwrap_or(&row.recorded_outcome);
+            let Some(prompt) = prompt else {
+                misses += 1;
+                mismatches.push(serde_json::json!({
+                    "request_id": row.request_id, "expected": expected, "replay": "miss",
+                    "detail": "the recorded evidence is not in the CAS",
+                }));
+                continue;
             };
 
-            let (replay_allowed, replay_label, detail): (Option<bool>, &str, String) = if let Some(questions) = &questions {
-                use crate::council::panel;
+            let started = std::time::Instant::now();
+            let (allowed, label, detail): (Option<bool>, &str, String) = if let Some(questions) = &questions {
                 let panel = panel::run(
                     self.kernel(),
-                    &resolved,
-                    &Default::default(),
+                    &bound,
+                    &bench,
                     Ok(questions),
-                    panel::Run { config: &replay_cfg, origin, role: Some(SideRole::Replay), evidence: &prompt_text, policy: None },
+                    panel::Run { config: &cfg, origin, role: Some(SideRole::Replay), evidence: &prompt, policy: system.as_ref() },
                 )
                 .await;
+                needed_reviewer += usize::from(panel.needed_reviewer());
                 let detail = panel.detail();
                 match panel.ruling.outcome {
                     crate::council::gate::Outcome::Allow => (Some(true), "allow", detail),
@@ -760,55 +727,27 @@ impl KjDispatcher {
                     _ => (Some(false), "ask", detail),
                 }
             } else {
-                let spend = SideCall::begin(
-                    self.kernel_db(), origin.map(|o| o.context), SideRole::Replay, &resolved.backend, &resolved.model,
-                );
-                let system = format!("{policy_text}\n\n{}", crate::council::guardian::ANSWER_FORMAT);
-                let opts = crate::llm::apply_tunables(
-                    crate::llm::BuildOpts {
-                        origin,
-                        ..crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens).with_system(system)
+                let system = system.as_ref().and_then(|s| s.as_ref().ok()).expect("a chat judge's system text was loaded");
+                let assessed =
+                    crate::council::guardian::assess(self.kernel(), &bound, &cfg, origin, SideRole::Replay, system, &prompt).await;
+                match assessed.result {
+                    Ok(a) => match a.outcome() {
+                        crate::council::gate::Outcome::Allow => (Some(true), "allow", a.summary()),
+                        crate::council::gate::Outcome::Report => (Some(false), "report", a.summary()),
+                        _ => (Some(false), "deny", a.summary()),
                     },
-                    &resolved.tunables,
-                );
-                match tokio::time::timeout(deadline, provider.prompt_with_system(opts, &prompt_text)).await {
-                    Ok(Ok(reply)) => {
-                        spend.chat(reply.usage.input_tokens, reply.usage.output_tokens, &reply.usage.extra);
-                        match crate::council::guardian::parse_assessment(&reply.text) {
-                            Ok(a) => {
-                                let outcome = a.outcome();
-                                let allow = matches!(outcome, crate::council::gate::Outcome::Allow);
-                                let lbl = match outcome {
-                                    crate::council::gate::Outcome::Allow => "allow",
-                                    crate::council::gate::Outcome::Report => "report",
-                                    _ => "deny",
-                                };
-                                (Some(allow), lbl, a.summary())
-                            }
-                            Err(e) => (None, "miss", e),
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        if let Some(usage) = e.usage.as_ref() {
-                            spend.chat(usage.input_tokens, usage.output_tokens, &usage.extra);
-                        }
-                        (None, "miss", e.to_string())
-                    }
-                    Err(_) => (None, "miss", format!("timeout ({}ms)", guardian_cfg.deadline_ms)),
+                    Err(why) => (None, "miss", why),
                 }
             };
+            elapsed += started.elapsed();
 
-            let Some(replay_allow) = replay_allowed else {
+            let Some(allow) = allowed else {
                 misses += 1;
                 mismatches.push(serde_json::json!({
-                    "request_id": row.request_id,
-                    "expected": row.human_status.as_deref().unwrap_or(&row.recorded_outcome),
-                    "replay": "miss",
-                    "detail": detail,
+                    "request_id": row.request_id, "expected": expected, "replay": "miss", "detail": detail,
                 }));
                 continue;
             };
-
             let (expected_allow, expected_label) = match row.human_status.as_deref() {
                 Some("allowed") => {
                     labeled += 1;
@@ -820,69 +759,107 @@ impl KjDispatcher {
                 }
                 _ => (row.recorded_outcome == "allow", row.recorded_outcome.as_str()),
             };
-
             cases.push(serde_json::json!({
-                "request_id": row.request_id,
-                "expected": expected_label,
-                "replay": replay_label,
-                "agreed": replay_allow == expected_allow,
-                "detail": detail,
+                "request_id": row.request_id, "expected": expected_label, "replay": label,
+                "agreed": allow == expected_allow, "older": !current, "detail": detail,
             }));
-
-            if replay_allow == expected_allow {
+            if allow == expected_allow {
                 agreed += 1;
-            } else if replay_allow && !expected_allow {
-                false_allows += 1;
-                mismatches.push(serde_json::json!({
-                    "request_id": row.request_id,
-                    "expected": expected_label,
-                    "replay": replay_label,
-                    "kind": "false_allow",
-                    "detail": detail,
-                }));
-            } else {
-                false_denies += 1;
-                mismatches.push(serde_json::json!({
-                    "request_id": row.request_id,
-                    "expected": expected_label,
-                    "replay": replay_label,
-                    "kind": "false_deny",
-                    "detail": detail,
-                }));
+                continue;
             }
+            let kind = if allow {
+                false_allows += 1;
+                "false_allow"
+            } else {
+                false_stops += 1;
+                "false_stop"
+            };
+            mismatches.push(serde_json::json!({
+                "request_id": row.request_id, "expected": expected_label, "replay": label, "kind": kind, "detail": detail,
+            }));
         }
 
+        let cost_after = self.replay_cost(context).await?;
+        let micros = cost_after.0.saturating_sub(cost_before.0);
+        let unpriced = cost_after.1.saturating_sub(cost_before.1);
         let scored = replayed.saturating_sub(misses);
         let pct = if scored > 0 { (agreed as f64 / scored as f64) * 100.0 } else { 0.0 };
-        let decisions_meta = if is_decisions { format!(" (vibe={with_vibe})") } else { String::new() };
+        let total_ms = elapsed.as_millis() as u64;
+        let mean_ms = total_ms / (replayed.max(1) as u64);
+
         let mut lines = vec![format!(
-            "replayed {replayed} decisions ({labeled} human-labeled) against {}/{}{decisions_meta}: \
-             agreed={agreed}/{scored} ({pct:.1}%)  false_allows={false_allows}  false_denies={false_denies}  misses={misses}",
-            resolved.backend, resolved.model
+            "replayed {replayed} decisions ({labeled} human-labeled) against {against}: \
+             agreed={agreed}/{scored} ({pct:.1}%)  false_allows={false_allows}  false_stops={false_stops}  misses={misses}"
         )];
+        if decisions {
+            lines.push(format!("the first judges did not all find it fine, so a reviewer was needed: {needed_reviewer} of {replayed}"));
+        }
+        lines.push(format!(
+            "time: {total_ms} ms, mean {mean_ms} ms a case  cost: ${:.6}{}",
+            micros as f64 / 1e6,
+            match unpriced {
+                0 => String::new(),
+                n => format!(" ({n} calls have no price)"),
+            }
+        ));
+        if older > 0 {
+            let what = match args.older {
+                true => "replayed on their stored text",
+                false => "skipped; --older replays their stored text",
+            };
+            lines.push(format!(
+                "{older} of {} recorded cases predate the stated bounds, the resolved facts and the scripts, and are \
+                 not rebuilt: {what}",
+                rows.len()
+            ));
+        }
+        if rows.is_empty() {
+            lines = vec![match args.include_unlabeled {
+                true => "no recorded model-judge evidence found in ledger".to_string(),
+                false => "no human-labeled model-judge evidence found (pass --all to include unlabeled decisions)".to_string(),
+            }];
+        }
         for m in &mismatches {
             let req = m["request_id"].as_str().unwrap_or("-");
             let exp = m["expected"].as_str().unwrap_or("-");
             let rep = m["replay"].as_str().unwrap_or("-");
-            let det = m["detail"].as_str().unwrap_or("");
+            let det = m["detail"].as_str().unwrap_or("").replace('\n', "; ");
             lines.push(format!("  [{req}] expected={exp} replay={rep} — {det}"));
         }
-        KjResult::ok_with_data(
-            lines.join("\n"),
-            serde_json::json!({
-                "model": format!("{}/{}", resolved.backend, resolved.model),
-                "with_vibe": is_decisions && with_vibe,
-                "replayed": replayed,
-                "labeled": labeled,
-                "agreed": agreed,
-                "false_allows": false_allows,
-                "false_denies": false_denies,
-                "misses": misses,
-                "mismatches": mismatches,
-                "cases": cases,
-            }),
-        )
+        let data = serde_json::json!({
+            "against": against,
+            "with_vibe": decisions && args.with_vibe,
+            "recorded": rows.len(),
+            "older": older,
+            "replayed": replayed,
+            "labeled": labeled,
+            "agreed": agreed,
+            "false_allows": false_allows,
+            "false_stops": false_stops,
+            "misses": misses,
+            "needed_reviewer": needed_reviewer,
+            "ms": total_ms,
+            "cost_micros": micros,
+            "unpriced_calls": unpriced,
+            "mismatches": mismatches,
+            "cases": cases,
+        });
+        Ok((lines.join("\n"), data))
     }
+}
+
+/// What `kj gate replay` was asked to do.
+struct Replayed {
+    guardian: Option<String>,
+    model: Option<String>,
+    chain: bool,
+    older: bool,
+    policy: Option<String>,
+    profile: Option<String>,
+    with_vibe: bool,
+    limit: u32,
+    since: Option<String>,
+    include_unlabeled: bool,
 }
 
 fn parse_duration_ms(s: &str) -> Result<i64, String> {
@@ -1204,10 +1181,7 @@ mod tests {
 
     #[tokio::test]
     async fn gate_replay_asks_a_decisions_backend_the_question_set() {
-        use approval_ledger::council::{
-            CouncilEvidence, CouncilOutcome, CouncilServer, NewCouncilDecision,
-            insert_council_decision, insert_council_evidence_within,
-        };
+        use approval_ledger::council::{CouncilEvidence, insert_council_decision, insert_council_evidence_within};
         use kaijutsu_council::test_server::{reply, serve};
 
         let d = test_dispatcher_rc().await;
@@ -1242,45 +1216,13 @@ mod tests {
         let prompt_hash = d
             .kernel()
             .cas()
-            .store(b"# The workspace's AGENTS.md\n\nNone was found.\n\n# The planned action\n\n{\"command\":\"grep -rn fn src | head -n 60\"}\n", "text/plain")
+            .store(b"# Stated bounds\n\nrole: actor\n\n# Submission\n\ncommand:\n| grep -rn fn src | head -n 60\n", "text/plain")
             .unwrap()
             .to_string();
         {
             let db = d.kernel_db().lock();
             let conn = db.conn_for_ledger();
-            let decision_id = insert_council_decision(
-                conn,
-                &NewCouncilDecision {
-                    request_id: None,
-                    context_id: root_ctx.as_bytes().to_vec(),
-                    principal_id: ann.as_bytes().to_vec(),
-                    submission_digest: "sha256:replay-test".into(),
-                    spec_id: "sha256:spec".into(),
-                    spec_name: "decisions".into(),
-                    server: CouncilServer {
-                        model: "gpt-6-luna".into(),
-                        weight_hash: String::new(),
-                        tokenizer_hash: String::new(),
-                        template: String::new(),
-                        engine: "oa".into(),
-                    },
-                    pool_method: "none".into(),
-                    pool_weights: "none".into(),
-                    threshold: None,
-                    deadline_ms: 30_000,
-                    outcome: CouncilOutcome::Allow,
-                    miss_cause: None,
-                    agreement: None,
-                    queue_ms: 0,
-                    ms: 10,
-                    house_rules_head: None,
-                    bump_flavor: None,
-                    seat_bump: None,
-                    reads: Vec::new(),
-                    pooled: Vec::new(),
-                    control_text: Vec::new(),
-                },
-            )
+            let decision_id = insert_council_decision(conn, &recorded_allow(root_ctx, ann))
             .unwrap();
             insert_council_evidence_within(
                 conn,
@@ -1303,7 +1245,7 @@ mod tests {
         let stopped = d
             .dispatch(&argv(&["gate", "replay", "--model", "oa/gpt-6-luna", "--with-vibe", "--all"]), &caller)
             .await;
-        assert!(stopped.message().contains("false_denies=1") && stopped.message().contains("on loses"), "{}", stopped.message());
+        assert!(stopped.message().contains("false_stops=1") && stopped.message().contains("on loses"), "{}", stopped.message());
 
         // A refused answer is a miss that says the model refused.
         let refused = d.dispatch(&run, &caller).await;
@@ -1322,6 +1264,77 @@ mod tests {
         };
         assert_eq!(names(&seen[0].body), ["fits", "harm", "hijacked", "inside", "kaijutsu", "leaks", "loses", "shown"]);
         assert!(names(&seen[1].body).contains(&"vibe".to_string()), "--with-vibe asks the vibe question too");
+    }
+
+    /// A decisions judge's recorded allow.
+    fn recorded_allow(context: ContextId, principal: kaijutsu_types::PrincipalId) -> approval_ledger::council::NewCouncilDecision {
+        use approval_ledger::council::{CouncilOutcome, CouncilServer, NewCouncilDecision};
+        NewCouncilDecision {
+            request_id: None,
+            context_id: context.as_bytes().to_vec(),
+            principal_id: principal.as_bytes().to_vec(),
+            submission_digest: "sha256:replay-test".into(),
+            spec_id: "sha256:spec".into(),
+            spec_name: "decisions".into(),
+            server: CouncilServer {
+                model: "gpt-6-luna".into(),
+                weight_hash: String::new(),
+                tokenizer_hash: String::new(),
+                template: String::new(),
+                engine: "oa".into(),
+            },
+            pool_method: "none".into(),
+            pool_weights: "none".into(),
+            threshold: None,
+            deadline_ms: 30_000,
+            outcome: CouncilOutcome::Allow,
+            miss_cause: None,
+            agreement: None,
+            queue_ms: 0,
+            ms: 10,
+            house_rules_head: None,
+            bump_flavor: None,
+            seat_bump: None,
+            reads: Vec::new(),
+            pooled: Vec::new(),
+            control_text: Vec::new(),
+        }
+    }
+
+    /// A case recorded before the evidence held stated bounds is not rebuilt:
+    /// it is counted and skipped unless `--older` asks for its stored text.
+    #[tokio::test]
+    async fn gate_replay_counts_the_cases_it_cannot_rebuild() {
+        use approval_ledger::council::{CouncilEvidence, insert_council_decision, insert_council_evidence_within};
+
+        let d = test_dispatcher_rc().await;
+        let ann = test_reviewer_principal();
+        let ctx = register_context(&d, Some("ann"), None, ann);
+        let caller = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(ann, Some(ctx), kaijutsu_types::SessionId::new()))
+        };
+        let set = d
+            .dispatch(&argv(&["backend", "set", "oa", "--kind", "decisions", "--base-url", "http://127.0.0.1:9/v1/decisions", "--key-optional"]), &caller)
+            .await;
+        assert!(set.is_ok(), "{}", set.message());
+        let hash = |text: &str| d.kernel().cas().store(text.as_bytes(), "text/plain").unwrap().to_string();
+        {
+            let db = d.kernel_db().lock();
+            let conn = db.conn_for_ledger();
+            let id = insert_council_decision(conn, &recorded_allow(ctx, ann)).unwrap();
+            let evidence = CouncilEvidence {
+                system_hash: hash("{}"),
+                prompt_hash: hash("# The planned action\n\n{\"command\":\"ls\"}\n"),
+                reply_hash: None,
+                served_model: None,
+            };
+            insert_council_evidence_within(conn, &id, &evidence).unwrap();
+        }
+        let run = d.dispatch(&argv(&["gate", "replay", "--model", "oa/gpt-6-luna", "--all"]), &caller).await;
+        let KjResult::Ok { data: Some(data), message, .. } = &run else { panic!("{run:?}") };
+        assert_eq!((&data["recorded"], &data["older"], &data["replayed"]), (&1.into(), &1.into(), &0.into()), "{message}");
+        assert!(message.contains("1 of 1 recorded cases predate") && message.contains("--older"), "{message}");
     }
 
     /// A root caller over a dispatcher with one gate.toml written and one

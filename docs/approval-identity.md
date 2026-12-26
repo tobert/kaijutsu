@@ -112,7 +112,7 @@ kj context set 'supervisor-lane' --guardian 'oss-guardian'  # or bind on a super
 
 - **Binding and inheritance (live).** Most specific wins: `contexts.guardian_id`, then the performer's `characters.guardian_id`, then the nearest `contexts.guardian_id` climbing `contexts.senpai_ctx` (a supervisor never overrides a performer's own choice), then `gate.toml` (`[character.<name>.guardian]`, `[root.guardian]`, `[rc.<dir>.guardian]`, `[guardian]` `character = "<name>"`). Binding, `gate.toml` edits, and guardian model changes take effect immediately on live contexts with no rotation. Consoles and root consoles are exempt so a broken judge never locks out an operator.
 - **Default-on for model judges.** When a bound guardian's model is on a chat or `decisions` backend, judging is on by default with no `gate.toml` edit needed. Use `[rc.<dir>.guardian] enabled = false` or `[character.<name>.guardian] enabled = false` to opt out. When a bound guardian's model is on a `council` backend, Nagaya (/v1/nagaya) runs when `[council]` and the performer's council switch are enabled in `gate.toml`.
-- **Inspect, validate, and replay.** `kj gate status` shows `gate.toml` health, every guardian character, and every live context's resolved guardian, source, and status. `kj gate check ['<path>']` validates `gate.toml` without touching live traffic. `kj gate replay --guardian '<name>' | --model '<backend>/<model>' [--policy '<path>']` re-judges recorded CAS evidence (`council_evidence`) and scores agreement, false allows, and false denies against person ledger decisions.
+- **Inspect, validate, and replay.** `kj gate status` shows `gate.toml` health, every guardian character, and every live context's resolved guardian, source, and status. `kj gate check ['<path>']` validates `gate.toml` without touching live traffic. `kj gate replay` is described [below](#replaying-recorded-cases).
 
 | Guardian character's backend | Judge | It answers | Recorded spec |
 |---|---|---|---|
@@ -234,6 +234,20 @@ guardian whose own model is a chat model judges alone, whatever these keys
 say. The context's own performer is never one of its judges. All attempts
 share `deadline_ms`; with a reviewer named, the decisions judges get half of it
 and the reviewer gets what is left.
+
+### Replaying recorded cases
+
+`kj gate replay --guardian '<name>' | --model '<backend>/<model>'` asks one
+judge about recorded evidence; `--chain` runs the decisions guardian, `also`
+and `reviewer` that `gate.toml` names. It reports agreement with what a person
+decided (`--all` also scores against the judge's recorded outcome), false
+allows, false stops, how often a reviewer was needed, the time, and what the
+calls cost. Each call is made once, without retries.
+
+A case recorded before the evidence held stated bounds is not rebuilt: what it
+was judged in is gone. The report counts such cases and skips them; `--older`
+replays their stored text, which lacks the bounds, the resolved facts and the
+scripts.
 
 ### What runs is what was judged or approved
 

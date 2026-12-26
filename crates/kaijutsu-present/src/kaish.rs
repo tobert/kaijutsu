@@ -535,10 +535,14 @@ pub fn parse_guardian_notes(notes: &[&str]) -> (Option<GuardianBadge>, Vec<Strin
     let mut badge: Option<GuardianBadge> = None;
     let mut rest = Vec::new();
     for &note in notes {
+        let (first, more) = note.split_once('\n').unwrap_or((note, ""));
         if badge.is_none()
-            && let Some(parsed) = try_parse_guardian_line(note)
+            && let Some(parsed) = try_parse_guardian_line(first)
         {
             badge = Some(parsed);
+            if !more.trim().is_empty() {
+                rest.push(more.to_string());
+            }
         } else {
             rest.push(note.to_string());
         }
@@ -757,6 +761,19 @@ mod tests {
         let gloss = tier0_prompt_gloss(prompt, 56).unwrap();
         assert!(gloss.starts_with("I want to rethink the tui's status bar"), "{gloss:?}");
         assert!(cols(&gloss) <= 56);
+    }
+
+    /// The reason a judge gave is the one line; what follows it in the same
+    /// note stays a note.
+    #[test]
+    fn parse_guardian_notes_gives_a_judges_reason_on_one_line() {
+        let notes = ["decisions judge (jev/typesafe/jev-1.13) answered bump: This would destroy work that exists nowhere else.\nThe judge refused this before, saying: This would destroy work."];
+        let (badge, rest) = parse_guardian_notes(&notes);
+        assert_eq!(
+            badge.expect("a badge").compact_line(),
+            "⚖ jev-1.13 · bump — This would destroy work that exists nowhere else."
+        );
+        assert_eq!(rest, ["The judge refused this before, saying: This would destroy work."]);
     }
 
     #[test]

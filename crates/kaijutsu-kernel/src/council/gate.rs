@@ -2186,7 +2186,7 @@ fn model_judge(kind: crate::llm::BackendKind) -> Option<super::guardian::JudgeKi
 /// The guardians `[guardian]` names beside the bound decisions guardian
 /// `bound`. The context's own performer is left out of `also`, and as
 /// reviewer it is one that cannot be asked: no character judges itself.
-fn bench_of(
+pub(crate) fn bench_of(
     db: &crate::kernel_db::KernelDb,
     config: &crate::kj::gate_policy::GuardianConfig,
     performer: Option<&crate::kj::gate_policy::GatePerformer>,

@@ -188,6 +188,11 @@ impl Panel {
             .map_or_else(|| &self.members[0].reply, |m| &m.reply)
     }
 
+    /// Whether the decisions judges left this for a reviewer.
+    pub(crate) fn needed_reviewer(&self) -> bool {
+        !all_fine(&self.members)
+    }
+
     /// The reviewer, when its answer is the ruling.
     pub(crate) fn decided_by_reviewer(&self) -> Option<&Review> {
         self.review.as_ref().filter(|r| r.assessed.result.is_ok() && !all_fine(&self.members))
