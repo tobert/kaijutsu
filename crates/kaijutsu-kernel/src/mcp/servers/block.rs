@@ -282,8 +282,7 @@ impl ImageStore {
     /// Attach `data`, an image of type `mime`, for the model: store it in
     /// the CAS, append it to `context_id`'s log as an Asset image block
     /// performed by `actor_id`, and offer the block to the context's running
-    /// turn, which delivers it after the tool's round
-    /// (`docs/conversation-session.md`, "Input during a turn"). With no turn
+    /// turn, which delivers it after the tool's round. With no turn
     /// running it waits in the log for the next one. Returns the CAS hash.
     /// `Err` is why the image was refused, worded for the tool result.
     pub fn attach(
@@ -373,7 +372,7 @@ impl McpServerLike for BlockToolsServer {
     /// `kj block reproject` is the deliberate case: it is gated on
     /// `builtin.block:block_reproject` and there is **no** `block_reproject`
     /// entry below. Reprojection re-derives a block's style spans from stored
-    /// provenance (docs/ansi-and-beyond.md) — occasional, deliberate, done
+    /// provenance — occasional, deliberate, done
     /// after a parser upgrade — which is the "kj is good enough for admin-like
     /// stuff" side of the line in CLAUDE.md, not a chatty path a model drives.
     /// Adding a tool here would mean a second implementation of the

@@ -1,9 +1,8 @@
 //! The streaming pump — drives a source's [`VfsOps::open_read_stream`] into
 //! a sink, chunk by chunk, without buffering a whole file in kernel memory.
 //!
-//! `docs/slash-r.md` slice 0: `kj cp` (a [`VfsSink`] destination) and
-//! `kj cas put` (a CAS-hashing sink) both sit on [`pump`]. Later slices
-//! (share sync) reuse it unchanged — only the sink changes.
+//! `kj cp` (a [`VfsSink`] destination) and `kj cas put` (a CAS-hashing sink)
+//! both sit on [`pump`]; another destination is another sink.
 //!
 //! **No mid-pump source consistency is promised.** If the source mutates
 //! while a pump is in flight, the destination ends up a spliced copy of
@@ -46,7 +45,7 @@ pub enum SinkError {
 /// A pump's failure, carrying how far it got. Every variant names which side
 /// failed (source read vs. sink write vs. sink finalize) and the exact byte
 /// count that reached the sink before the failure — the loud-interruption
-/// contract (`docs/slash-r.md` slice 0): no partial file is ever silently
+/// contract: no partial file is ever silently
 /// blessed as complete.
 #[derive(Debug, Error)]
 pub enum PumpError {
@@ -223,7 +222,7 @@ impl PumpSink for VfsSink {
 
 /// The `cas put` sink: streams into [`kaijutsu_cas::StreamingWriter`] —
 /// incremental hashing, staged file discarded on drop if `finalize` never
-/// runs (`docs/slash-r.md` slice 0).
+/// runs.
 pub struct CasSink {
     writer: kaijutsu_cas::StreamingWriter,
 }
@@ -363,7 +362,7 @@ mod tests {
     // the WHOLE file as a single chunk, and counts invocations) so a test
     // can prove `MountTable::open_read_stream` reached this override rather
     // than falling back to the trait's default loop-`read` — the exact
-    // regression the design doc calls out (`docs/slash-r.md` slice 0).
+    // regression the design doc calls out.
     // ========================================================================
 
     struct OverrideProbeBackend {

@@ -13,8 +13,7 @@ use super::types::{DirEntry, FileAttr, MountKind, SetAttr, StatFs};
 
 /// Chunk size for [`VfsOps::open_read_stream`]'s default loop-`read`
 /// implementation. Matches `MAX_READ_LEN` in `crates/kaijutsu-server/src/sftp.rs`
-/// (the SFTP `READ` window) so a future wire-backed backend (`ShareFs`,
-/// `docs/slash-r.md` slice 1) drives the same cadence its own streaming
+/// (the SFTP `READ` window) so a future wire-backed backend (`ShareFs`) drives the same cadence its own streaming
 /// override would use, rather than picking an unrelated size.
 pub const STREAM_CHUNK_SIZE: u32 = 256 * 1024;
 
@@ -115,7 +114,7 @@ pub trait VfsOps: Send + Sync {
     /// Whether ambient sweeps (`MountTable::snapshot` — the FSN backdrop
     /// walk, the semantic indexer, any future project crawler) must refuse to
     /// descend past this backend's mount root. Default `false`; `ShareFs`
-    /// (`/r`, `docs/slash-r.md`) overrides `true` — every `readdir` there is a
+    /// (`/r`) overrides `true` — every `readdir` there is a
     /// network round trip to somebody's laptop, and the kernel's own ambient
     /// machinery crawling a client's disk unprompted is exactly the risk the
     /// forward-SFTP doc flagged for editor indexers, reversed. A
@@ -195,7 +194,7 @@ pub trait VfsOps: Send + Sync {
     }
 
     /// Open a streaming, chunked read over `path` — the substrate for
-    /// `vfs::pump` (`docs/slash-r.md` slice 0: `cp` across mounts, CAS
+    /// `vfs::pump` (`cp` across mounts, CAS
     /// ingest, and eventually share sync all sit on this).
     ///
     /// The default implementation loops this backend's own [`Self::read`] at

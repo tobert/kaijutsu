@@ -3,7 +3,7 @@
 //! Mounted at `/v/cas`, this renders the CAS object pool as immutable files so
 //! every surface that reaches the kernel `MountTable` — kaish, the file tools,
 //! the Bevy app, **and** SFTP — can `ls`/`cat`/fetch an object by hash without a new
-//! RPC. It is the substrate for client CAS sync (`docs/slash-v.md` track B): a
+//! RPC. It is the substrate for client CAS sync: a
 //! clip sink resolves media from a local XDG cache and pulls misses from here.
 //!
 //! ```text
@@ -12,8 +12,8 @@
 //!     └── <full-hash>  # the raw bytes, immutable; leaf name is the FULL 32-hex hash
 //! ```
 //!
-//! A greppable `index` TSV (`hash  mime  size  path`) is designed in
-//! `docs/slash-v.md` but **not shipped**: nothing consumes it yet (the client
+//! A greppable `index` TSV (`hash  mime  size  path`) is not
+//! provided: nothing consumes it yet (the client
 //! resolver addresses objects by exact hash, never by browsing), and a naive
 //! walk-the-pool-per-read index is under-designed for scale. It lands with a
 //! real consumer and a cache (keyed on a pool-version stamp, or split per
@@ -22,8 +22,7 @@
 //! ## Read-only by construction, not by flag
 //!
 //! Every mutating op returns [`VfsError::ReadOnly`] from the backend itself.
-//! Ingest stays `kj cas put` (see `docs/slash-v.md` "Ingest"); this tree never
-//! writes.
+//! Ingest stays `kj cas put`; this tree never writes.
 //!
 //! ## Sharding — leading two hex chars (unlike contexts)
 //!

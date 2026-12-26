@@ -1,5 +1,5 @@
 //! `KernelInfoServer` — virtual MCP server exposing context/kernel identity
-//! tools. Phase 1 tool set: `whoami`.
+//! tools. The one tool is `whoami`.
 
 use std::sync::Arc;
 
@@ -30,8 +30,7 @@ pub struct KernelInfoServer {
     instance_id: InstanceId,
     drift_router: Arc<RwLock<DriftRouter>>,
     kernel_db: Arc<Mutex<KernelDb>>,
-    /// Seat for notifications. Phase 1 never emits onto this channel;
-    /// subscribers will get nothing.
+    /// Seat for notifications. Nothing is emitted on it.
     notif_tx: broadcast::Sender<ServerNotification>,
 }
 

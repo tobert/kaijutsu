@@ -1,10 +1,9 @@
-//! Broker-internal error type (§4.5, D-26).
+//! Broker-internal error type.
 //!
-//! Named variants only — no `Other(anyhow::Error)` catch-all. Adding a new
-//! category requires a new variant AND a decision entry in
-//! `docs/tool-system-redesign.md` §6.
+//! Named variants only — no `Other(anyhow::Error)` catch-all. A new category
+//! is a new variant.
 //!
-//! LLM-visible failures (D-28) are *not* routed through this type; they
+//! LLM-visible failures are *not* routed through this type; they
 //! arrive at the model as `KernelToolResult { is_error: true, … }`. `McpError`
 //! is for broker-internal control flow only; conversion happens at the LLM
 //! boundary.
@@ -29,7 +28,7 @@ impl std::fmt::Display for HookId {
     }
 }
 
-/// Reasons a policy rejection can fire (§5.5).
+/// Reasons a policy rejection can fire.
 #[derive(Clone, Debug, Error)]
 pub enum PolicyError {
     #[error("tool call exceeded timeout ({timeout_ms} ms) on {instance}")]
@@ -80,7 +79,7 @@ fn available_tools_clause(available: &[String], total: usize) -> String {
     }
 }
 
-/// Broker-internal errors (§4.5, D-26).
+/// Broker-internal errors.
 #[derive(Debug, Error)]
 pub enum McpError {
     #[error("server does not support this operation")]
@@ -134,7 +133,7 @@ pub enum McpError {
     /// A refusal about the caller's standing — the gate's three states,
     /// which are one refusal with three kinds. Branch on
     /// [`Refusal::kind`]; the three teach opposite lessons and collapsing
-    /// any two of them is the defect `docs/error-chain.md` exists to name.
+    /// any two of them teaches the wrong one.
     ///
     /// [`RefusalKind::Denied`] means a human or a rule decided no.
     /// [`RefusalKind::GateUnavailable`] means the control broke — still
@@ -144,7 +143,7 @@ pub enum McpError {
     /// the action runs when the answer lands, not when this call returned.
     ///
     /// `Refusal::subject` is a hook id here, and it is allowed to be empty:
-    /// the direct `shell_write` gate has no hook behind it, and requiring
+    /// the direct `shell` gate has no hook behind it, and requiring
     /// one is what forced that path — the one a model actually takes — to
     /// report verdicts as `Protocol` faults instead.
     #[error("{0}")]
@@ -222,7 +221,7 @@ impl McpError {
     /// The gate's own variant answers directly; the three capability
     /// variants are translated, because they are the same idea told to the
     /// caller — *you may not do this, here is what to change* — and
-    /// `docs/error-chain.md` gives gate and capability one shared shape on
+    /// gate and capability refusals share one shape on
     /// the wire. Every other variant is a fault and answers `None`.
     pub fn as_refusal(&self) -> Option<Refusal> {
         match self {
@@ -443,7 +442,7 @@ mod tests {
     }
 
     /// A gate with no hook behind it still produces a real verdict. The
-    /// direct `shell_write` gate is exactly this case, and a mandatory hook
+    /// direct `shell` gate is exactly this case, and a mandatory hook
     /// id is what used to force it onto `McpError::Protocol` — a fault
     /// variant carrying a verdict.
     ///

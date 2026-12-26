@@ -1,7 +1,7 @@
-//! `InstancePolicy` — modest resource-limit seat (§5.5, D-27).
+//! `InstancePolicy` — modest resource-limit seat.
 //!
-//! Phase 1 ships trivial defaults enough to keep the kernel from OOMing on
-//! pathological input. A real policy admin surface is a follow-up (§9).
+//! The defaults are only enough to keep the kernel from OOMing on
+//! pathological input. A real policy admin surface is a follow-up.
 //!
 //! ## `Default` is for tests only
 //!
@@ -67,10 +67,10 @@ impl InstancePolicy {
         policy.shell_command_max + Duration::from_secs(60)
     }
 
-    /// The result budget of `builtin.shell` and `builtin.shell_write`.
+    /// The result budget of `builtin.shell` and `builtin.shell_readonly`.
     pub const SHELL_RESULT_BYTES: usize = 64 * 1024;
 
-    /// Production constructor for `builtin.shell` and `builtin.shell_write`.
+    /// Production constructor for `builtin.shell` and `builtin.shell_readonly`.
     pub fn for_shell(kernel: &crate::Kernel) -> Self {
         Self {
             call_timeout: Self::shell_call_timeout(kernel.timeouts()),

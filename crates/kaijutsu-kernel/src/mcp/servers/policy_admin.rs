@@ -1,5 +1,5 @@
 //! `BuiltinPolicyServer` — admin MCP surface for per-instance
-//! `InstancePolicy` introspection and runtime tuning (M3-D5).
+//! `InstancePolicy` introspection and runtime tuning.
 //!
 //! Two tools, both delegate to the broker's policy state:
 //! - `policy_show { instance }` — return the current `InstancePolicy`

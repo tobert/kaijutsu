@@ -2589,7 +2589,7 @@ mod tests {
         assert_eq!(cache.read_text("/tmp/cold.md").await.unwrap(), "unsaved-edit");
     }
 
-    /// Proves the swap-recovery check (above) does not break slice 1's
+    /// Proves the swap-recovery check (above) does not break the
     /// incident fix: a document that is genuinely just a stale mirror (never
     /// dirty, no `dirty_file_buffers` row) must still reconcile against
     /// newer disk content on a cold cache — everything here is set up to

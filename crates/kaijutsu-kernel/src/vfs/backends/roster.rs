@@ -1,5 +1,5 @@
 //! `RosterFs` — the read-only `/run/roster` view over
-//! [`crate::roster::RosterStore`] (slice 4 of the live roster;
+//! [`crate::roster::RosterStore`] (see the
 //! `crate::roster` module doc for the whole design).
 //!
 //! ```text
@@ -87,9 +87,9 @@ const INDEX_ALL_NAME: &str = "index-all";
 /// Whether a row survives the default (unfiltered = `index-all`) listing.
 ///
 /// Hides ONLY what we positively know is dead. `live == None` means *unknown*
-/// — the shape a status-only entity has (slice 3 re-rooted `roster_snapshot`
+/// — the shape a status-only entity has (`roster_snapshot` is rooted
 /// at `roster_entity` precisely so those stay visible), and hiding unknowns
-/// would quietly undo that fix while looking like a tidier filter.
+/// would quietly undo that while looking like a tidier filter.
 fn is_around(row: &RosterRow) -> bool {
     row.live != Some(false)
 }
@@ -393,9 +393,9 @@ mod tests {
     }
 
     /// The trap a tidier filter falls into: `live == None` is *unknown*, not
-    /// dead. A status-only entity has that shape — slice 3 re-rooted
-    /// `roster_snapshot` at `roster_entity` specifically so it stays visible —
-    /// and hiding unknowns would quietly undo that fix.
+    /// dead. A status-only entity has that shape — `roster_snapshot`
+    /// is rooted at `roster_entity` specifically so it stays visible, and
+    /// hiding unknowns would quietly undo that.
     #[tokio::test]
     async fn an_unknown_liveness_row_is_not_treated_as_idle() {
         let (roster, fs) = fs();

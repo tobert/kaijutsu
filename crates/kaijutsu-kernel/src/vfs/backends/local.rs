@@ -88,8 +88,7 @@ impl LocalBackend {
         self.read_only = read_only;
     }
 
-    /// Mark this mount opaque to ambient sweeps (`opaque_to_sweeps` —
-    /// `docs/scenes/vfs.md`). The mount stays directly readable (`kj ls`,
+    /// Mark this mount opaque to ambient sweeps (`opaque_to_sweeps`). The mount stays directly readable (`kj ls`,
     /// SFTP, an explicit dive); only the FSN backdrop/world walk stops at
     /// this node instead of descending. Intended for host directories whose
     /// listing is a live view of kernel-process state rather than a real
@@ -1535,9 +1534,9 @@ mod tests {
     //
     // These mirror the rows `kaish_vfs::conformance` pins for the same
     // resolver shape, which both trees shipped from a common ancestor. The
-    // policy each operation follows is stated on the operation itself; see
-    // `docs/config-namespace.md` for why the composed rc tree makes the
-    // follow/no-follow split load-bearing rather than academic.
+    // policy each operation follows is stated on the operation itself. The composed
+    // rc tree, which links shared scripts, makes the follow/no-follow split
+    // load-bearing.
 
     /// `rmdir` on the mount root removes the mount itself when it happens to
     /// be empty. `MemoryBackend` refuses this explicitly, so the two backends

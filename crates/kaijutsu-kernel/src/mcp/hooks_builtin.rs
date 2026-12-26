@@ -160,7 +160,7 @@ mod tests {
     }
 
     /// `TracingAuditHook::invoke` emits a TRACE event with the expected
-    /// fields. Exit criterion #1 unit-test anchor.
+    /// fields. Anchors the unit tests.
     #[tokio::test]
     async fn tracing_audit_emits_trace_event() {
         use tracing_subscriber::layer::SubscriberExt;

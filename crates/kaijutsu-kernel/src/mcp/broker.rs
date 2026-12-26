@@ -378,7 +378,6 @@ fn unreadable_hook_body_reason(path: &str, err: &str) -> String {
     format!("kaish hook body at {path:?} could not be read: {err}")
 }
 
-/// The phase's result when the walk ended without a terminal outcome.
 /// Add a hook's ask to the chain's one ask: the first asking hook owns it,
 /// and each later one adds its reason.
 fn add_escalation(escalation: &mut Option<(HookId, String)>, hook_id: &HookId, description: String) {
@@ -1161,7 +1160,7 @@ impl Broker {
     /// Fire per-instance `ToolAdded` / `ToolRemoved` into a specific context
     /// for the set-difference between old and new pair sets. Tool names are
     /// grouped by instance so each instance's diff is one notification block
-    /// — not one block per tool (D-35 coalesced). Tool names within a batch
+    /// — not one block per tool (coalesced). Tool names within a batch
     /// are sorted for stable summary lines across runs.
     async fn emit_binding_diff(
         self: &Arc<Self>,
@@ -1204,7 +1203,7 @@ impl Broker {
         }
     }
 
-    /// D-56: walk `list_tools` hook entries and strip any `KernelTool`
+    /// Walk `list_tools` hook entries and strip any `KernelTool`
     /// whose `(instance, name)` matches a `Deny` entry. `Log` fires a
     /// `tracing::event!` and keeps the tool. `BuiltinInvoke` /
     /// `ShortCircuit` / `Kaish` are rejected by `kj hook add`
@@ -1296,7 +1295,7 @@ impl Broker {
                         );
                         return false;
                     }
-                    // Never reached in normal operation (D-56 rejects these
+                    // Never reached in normal operation (registration rejects these
                     // at add time). Defensive no-op if somehow present.
                     HookAction::ShortCircuit(_) | HookAction::Invoke(_) | HookAction::Ask(_) => {}
                 }
@@ -1843,7 +1842,7 @@ impl Broker {
         let pre_call = self
             .evaluate_phase(McpHookPhase::PreCall, &params, ctx, PhasePayload::None, &cancel)
             .await?;
-        // PostCall still runs on short-circuit per §4.3 evaluation law: it
+        // PostCall still runs on a short circuit: it
         // observes that a (synthetic) result was produced, and can itself
         // replace or refuse it.
         if let Some(result) = pre_call.settle(McpHookPhase::PreCall)? {
@@ -2730,7 +2729,7 @@ impl Broker {
     }
 
     /// Read a `HookBody::KaishPath` body fresh from the VFS. Deliberately
-    /// uncached: every call re-reads `path` (`docs/rc-on-disk.md`), so an
+    /// uncached: every call re-reads `path`, so an
     /// edit to the file reaches the running hook with no reinstall. Reached the same way
     /// `run_kaish_hook` reaches its `KjDispatcher`: upgrade the stashed
     /// `Weak`, then `dispatcher.kernel().vfs()`.
@@ -4700,7 +4699,7 @@ mod tests {
 
     /// Closure-driven `McpServerLike` fake. Tests build an instance with
     /// `MockServer::new(id).with_tool(...).on_call(|p| async { ... })`.
-    /// Phase 2 extensions: tools are interior-mutable via `set_tools()` so
+    /// Tools are interior-mutable via `set_tools()` so
     /// a test can swap the advertised list and push ToolsChanged, and the
     /// notification sender is exposed via `sender()` so tests can push
     /// events into the pump directly.
@@ -5266,7 +5265,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_aborts_in_flight_call() {
-        // M2-B5: cancelling the supplied token should abort the broker
+        // Cancelling the supplied token should abort the broker
         // call within bounded time (well below the policy timeout). Without
         // this the user waits the full call_timeout for builtin servers
         // that don't observe the token themselves.
@@ -5357,7 +5356,7 @@ mod tests {
 
     #[tokio::test]
     async fn policy_result_too_large_truncates() {
-        // M3-D4 (head+tail revision): oversized results truncate in place
+        // Oversized results truncate in place
         // with a middle-elision marker instead of erroring. The model gets
         // both the head AND the tail — compiler/test output puts errors and
         // the summary line at the END, so a prefix-only truncation (the old
@@ -5827,7 +5826,7 @@ mod tests {
             .collect()
     }
 
-    /// Exit criterion #1: register → ToolAdded block in bound context.
+    /// Register → ToolAdded block in bound context.
     #[tokio::test]
     async fn register_emits_tool_added_into_bound_context() {
         let (broker, store, ctx) = wired_broker().await;
@@ -5848,7 +5847,7 @@ mod tests {
         assert_eq!(notifs[0].instance, "svc");
     }
 
-    /// D-38: register_silently suppresses synthetic ToolAdded.
+    /// Register_silently suppresses synthetic ToolAdded.
     #[tokio::test]
     async fn register_silently_suppresses_synthetic_tool_added() {
         let (broker, store, ctx) = wired_broker().await;
@@ -5865,7 +5864,7 @@ mod tests {
         );
     }
 
-    /// Exit criterion #3: unregister emits ToolRemoved + future calls error.
+    /// Unregister emits ToolRemoved + future calls error.
     #[tokio::test]
     async fn unregister_emits_tool_removed_and_future_call_errors() {
         let (broker, store, ctx) = wired_broker().await;
@@ -5982,7 +5981,7 @@ mod tests {
         let _ = call_result;
     }
 
-    /// Exit criterion #4: Log burst produces one Coalesced summary block.
+    /// Log burst produces one Coalesced summary block.
     #[tokio::test]
     async fn log_burst_coalesces_to_one_summary_block() {
         // Custom coalescer with a tight window and small cap so 25 Logs
@@ -6090,7 +6089,7 @@ mod tests {
         );
     }
 
-    /// D-35: ToolsChanged is diffed per-instance (one ToolAdded block per
+    /// ToolsChanged is diffed per-instance (one ToolAdded block per
     /// instance listing all new tools, one ToolRemoved block per instance
     /// listing all gone tools).
     #[tokio::test]
@@ -6298,7 +6297,7 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Phase 3 (D-44): ResourceUpdated without a live subscription emits
+    /// ResourceUpdated without a live subscription emits
     /// nothing. The flush body walks `subscriptions`, finds no matching
     /// `(ctx, instance, uri)` entry, and returns silently. Locks the
     /// "subscription is the trigger, not the notification" contract.
@@ -6332,7 +6331,7 @@ mod tests {
         );
     }
 
-    /// D-39 / R2: the flush timer is aborted on unregister so no orphan
+    /// The flush timer is aborted on unregister so no orphan
     /// Coalesced block fires after teardown.
     #[tokio::test]
     async fn flush_timer_aborts_on_unregister() {
@@ -6426,7 +6425,7 @@ mod tests {
     /// Test fake that implements the resource surface on top of `MockServer`.
     /// Tests push resources/contents into interior-mutable fields; the server
     /// returns them on read. `read_fails` makes `read_resource` return an
-    /// error to exercise the D-43 failure path.
+    /// error to exercise the failure path.
     struct ResourceMock {
         id: InstanceId,
         resources: std::sync::Mutex<Vec<KernelResource>>,
@@ -6876,7 +6875,7 @@ mod tests {
         store.query_blocks(ctx, &filter).unwrap_or_default()
     }
 
-    /// Exit criterion #1: read_resource emits a root BlockKind::Resource block.
+    /// Read_resource emits a root BlockKind::Resource block.
     #[tokio::test]
     async fn read_resource_emits_block_in_context() {
         let (broker, store, ctx) = wired_broker().await;
@@ -6904,7 +6903,7 @@ mod tests {
         assert!(blocks[0].parent_id.is_none(), "root read has no parent");
     }
 
-    /// Exit criterion #2: ResourceUpdated produces a child block under the root.
+    /// ResourceUpdated produces a child block under the root.
     #[tokio::test]
     async fn resource_updated_emits_child_block_under_parent() {
         let (broker, store, ctx) = wired_broker().await;
@@ -6929,7 +6928,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Fire a single ResourceUpdated; default policy (D-45) opens a window
+        // Fire a single ResourceUpdated; default policy opens a window
         // immediately. Wait past the window for the flush timer + re-read.
         tx.send(ServerNotification::ResourceUpdated {
             uri: "file:///a".to_string(),
@@ -6952,7 +6951,7 @@ mod tests {
         );
     }
 
-    /// Exit criterion #3: a burst collapses to exactly one child block per window (D-45).
+    /// A burst collapses to exactly one child block per window.
     #[tokio::test]
     async fn resource_updated_burst_coalesces_to_one_child() {
         let (broker, store, ctx) = wired_broker().await;
@@ -6995,7 +6994,7 @@ mod tests {
         );
     }
 
-    /// D-40: per-URI windows track independently — two URIs produce two children.
+    /// Per-URI windows track independently — two URIs produce two children.
     #[tokio::test]
     async fn two_uris_coalesce_independently() {
         let (broker, store, ctx) = wired_broker().await;
@@ -7093,7 +7092,7 @@ mod tests {
         );
     }
 
-    /// Exit criterion #4: clear_binding unsubscribes every live URI cleanly.
+    /// Clear_binding unsubscribes every live URI cleanly.
     #[tokio::test]
     async fn clear_binding_unsubscribes_all_uris() {
         let (broker, _store, ctx) = wired_broker().await;
@@ -7813,7 +7812,7 @@ mod tests {
         );
     }
 
-    /// R2 / D-44: unregister tears down subscriptions even if clear_binding
+    /// Unregister tears down subscriptions even if clear_binding
     /// was never called.
     #[tokio::test]
     async fn unregister_unsubscribes_bound_contexts() {
@@ -7847,7 +7846,7 @@ mod tests {
         );
     }
 
-    /// D-43 failure path: a failing re-read emits a Log notification under
+    /// A failing re-read emits a Log notification under
     /// the parent Resource block, not a fake Resource block.
     #[tokio::test]
     async fn failed_reread_emits_log_not_resource() {
@@ -8216,7 +8215,7 @@ mod tests {
         );
     }
 
-    /// Locks the "PostCall fires after success" half of §4.3. Uses an
+    /// Locks the "PostCall fires after success" half of the evaluation law. Uses an
     /// `Invoke` Hook body to count fires — simplest reliable counter.
     #[tokio::test]
     async fn post_call_fires_after_success() {
@@ -8348,7 +8347,7 @@ mod tests {
         assert_eq!(post.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// §4.3 evaluation law: OnError ShortCircuit converts an error into a
+    /// Evaluation law: OnError ShortCircuit converts an error into a
     /// success result. The LLM sees `Ok(KernelToolResult)`; the original
     /// error is attribution-only in tracing.
     #[tokio::test]
@@ -8390,7 +8389,7 @@ mod tests {
         }
     }
 
-    /// D-46: `match_instance` and `match_tool` use `kaish_glob::glob_match`
+    /// `match_instance` and `match_tool` use `kaish_glob::glob_match`
     /// so `*`/`?` wildcards work without pre-compilation.
     #[tokio::test]
     async fn hook_match_instance_and_tool_globs() {
@@ -8439,7 +8438,7 @@ mod tests {
         assert!(!bar_ok.is_error, "bar should not match the hook");
     }
 
-    /// D-46: `match_context` / `match_principal` use equality, not globs.
+    /// `match_context` / `match_principal` use equality, not globs.
     #[tokio::test]
     async fn hook_match_context_and_principal_filters() {
         let broker = Arc::new(Broker::new());
@@ -8545,7 +8544,7 @@ mod tests {
         );
     }
 
-    /// §4.3 evaluation law: priority ascending, insertion-order tiebreak.
+    /// Evaluation law: priority ascending, insertion-order tiebreak.
     /// Higher-priority Deny fires before lower-priority Deny.
     #[tokio::test]
     async fn hook_priority_and_insertion_order_is_deterministic() {
@@ -8594,7 +8593,7 @@ mod tests {
         );
     }
 
-    /// D-48: `HookAction::Log` emits a `tracing::event!` and does NOT write a
+    /// `HookAction::Log` emits a `tracing::event!` and does NOT write a
     /// Notification block.
     #[tokio::test]
     async fn log_hook_emits_tracing_event_not_block() {
@@ -8645,8 +8644,8 @@ mod tests {
         );
     }
 
-    /// D-49: `ShortCircuit` emits a `hook.short_circuit` tracing event with
-    /// `hook_id = "hook:<id>"`. Exit criterion #3.
+    /// `ShortCircuit` emits a `hook.short_circuit` tracing event with
+    /// `hook_id = "hook:<id>"`.
     #[tokio::test]
     async fn short_circuit_emits_attribution_event() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -9994,7 +9993,7 @@ mod tests {
         assert!(!result.is_error);
     }
 
-    /// `env` (`docs/gate-resume.md`, "The ask carries its free variables"): the classifier
+    /// `env`: the classifier
     /// sees the same free-variable snapshot the ask records —
     /// `kj::env_snapshot::free_variable_values` called with the calling
     /// context's `context_env`. `FOO` is set, `BAZ` is free but unset, so
@@ -10177,7 +10176,7 @@ mod tests {
         include_str!("../../../../assets/defaults/rc/lib/create/S45-shell-guard.kai");
 
     /// The `sh -c` guard: denies any
-    /// `shell_write` command that routes through `sh`/`bash`/`zsh`/`dash` `-c`
+    /// `shell` command that routes through `sh`/`bash`/`zsh`/`dash` `-c`
     /// (optionally via `exec`) at a statement
     /// boundary or the start of the command, and lets everything else
     /// through — including three benign shapes a looser regex would block:
@@ -10197,7 +10196,7 @@ mod tests {
         let (broker, kernel, kj) = wired_kaish_broker("shell-guard-falsify").await;
         let ctx = approval_call_context(&kj, "shell_guard_denies_sh_dash_c_and_allows_");
 
-        // `HookBody::KaishPath` (docs/rc-on-disk.md) reads the
+        // `HookBody::KaishPath` reads the
         // guard's body fresh from `/config/rc` at every fire, so this test
         // needs a real seeded rc tree mounted — the same seed the create
         // lifecycle installs from.
@@ -10811,7 +10810,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
     /// `bind` with a previously-registered instance emits a single
     /// `ToolAdded` block into the calling context listing every tool that
-    /// instance advertises. D-35 coalesced: one block per (instance, batch),
+    /// instance advertises. Coalesced: one block per (instance, batch),
     /// not one block per tool.
     #[tokio::test]
     async fn bind_emits_coalesced_tool_added_for_newly_visible_tools() {
@@ -10910,7 +10909,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         broker
             .set_binding(ctx, ContextToolBinding::with_instances(vec![InstanceId::new("b")]))
             .await.unwrap();
-        // Cumulative blocks across both set_binding calls (D-35 coalesced —
+        // Cumulative blocks across both set_binding calls (Coalesced —
         // one block per instance per mutation, not one block per tool):
         //   first bind  → 1 ToolAdded(a, [alpha])
         //   swap to b   → 1 ToolAdded(b, [beta, gamma]) + 1 ToolRemoved(a, [alpha])
@@ -11032,7 +11031,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         );
     }
 
-    /// D-56 exit #7(a): a `ListTools Deny` hook strips the tool from the
+    /// A `ListTools Deny` hook strips the tool from the
     /// visible set. `kj://kernel/tools`-style kernel-wide enumeration via
     /// `list_tools` (not `list_visible_tools`) stays honest — asserted in
     /// a sibling test.
@@ -11087,7 +11086,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         );
     }
 
-    /// D-56 exit #7(b): a tool hidden by `ListTools Deny` is also
+    /// A tool hidden by `ListTools Deny` is also
     /// uncallable from that context — `call_tool` returns `ToolNotFound`
     /// because the filter strips the tool before sticky resolution, so
     /// `name_map` has no entry pointing at it.
@@ -11137,7 +11136,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         // `resolve` returns None for it — callers will short-circuit to
         // `ToolNotFound`. This test exercises the contract at the broker
         // level by calling `call_tool` with the raw (instance, tool)
-        // pair: that path still runs PreCall hooks etc., but the D-56
+        // pair: that path still runs PreCall hooks etc., but the list-time
         // contract says the tool is conceptually gone from this binding.
         // We assert the indirect-resolution failure here: binding.resolve
         // must be None for file_write.
@@ -11530,7 +11529,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         );
     }
 
-    /// An allow-tier program skips the hooks: an Ask hook on `shell_write`
+    /// An allow-tier program skips the hooks: an Ask hook on `shell`
     /// never fires for `rg`, which no builtin layer knows.
     ///
     /// Falsified by dropping the config layer from PreCall: the hook fires
@@ -12057,7 +12056,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
     /// On the RPC shell paths, posture follows the actor's character sheet:
     /// an uncovered statement a live root character runs goes ahead, and one
-    /// from any other actor asks, as it would on the `shell_write` tool. A
+    /// from any other actor asks, as it would on the `shell` tool. A
     /// model character is not a root, and neither is a principal with no
     /// sheet, such as Claude Code on a key of its own through kaijutsu-mcp.
     /// The client's `user_initiated` flag plays no part.

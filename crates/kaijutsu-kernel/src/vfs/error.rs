@@ -24,7 +24,7 @@ pub enum VfsError {
     ReadOnly,
 
     /// A write refused under a read-only mount, naming the mount and listing
-    /// where kaijutsu can write (`docs/mounts.md`, "When a write is refused").
+    /// where kaijutsu can write.
     #[error("{0}")]
     ReadOnlyMount(Box<ReadOnlyMount>),
 
@@ -80,15 +80,14 @@ pub enum VfsError {
     Io(io::Error),
 
     /// A `/r` client share's session is gone (never registered, or the
-    /// channel dropped — `docs/slash-r.md`). Distinct from [`VfsError::Io`]
+    /// channel dropped). Distinct from [`VfsError::Io`]
     /// so callers can tell "somebody's laptop went away" from a genuine
     /// local I/O fault: a half-written file plus a vanished mount beats a
     /// hung `cp`.
     #[error("/r share {0}: session disconnected")]
     ShareDisconnected(String),
 
-    /// A `/r` client share's wire op exceeded its deadline
-    /// (`docs/slash-r.md` "Every remote op gets a timeout") — a hung laptop
+    /// A `/r` client share's wire op exceeded its deadline — a hung laptop
     /// must not park a kernel task forever. Distinct from
     /// [`VfsError::ShareDisconnected`]: the session may still be alive, this
     /// one op just didn't answer in time.
@@ -105,7 +104,7 @@ impl VfsError {
     /// VFS's own [`VfsError::PermissionDenied`] or a host-backend
     /// [`VfsError::Io`] carrying `EACCES`/`EPERM`. The snapshot walker
     /// (`MountTable::snapshot`) branches on this: an unreadable directory is
-    /// real information to *render* (a denied seam, `docs/scenes/vfs.md`
+    /// real information to *render* (a denied seam, 
     /// "truth seams"), not a reason to fail a whole walk — host `/etc` alone
     /// carries a dozen root-only directories.
     pub fn is_permission_denied(&self) -> bool {

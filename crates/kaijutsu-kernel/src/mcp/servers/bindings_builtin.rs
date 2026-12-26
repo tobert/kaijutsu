@@ -1,9 +1,9 @@
 //! `BuiltinBindingsServer` — admin MCP surface for per-context tool binding
-//! management (D-53, D-55, Phase 5 / §4.2).
+//! management.
 //!
 //! Three tools delegate to `Broker::{bind, unbind, binding}`:
 //! - `bind    { instance }` — add `instance` to the calling context's
-//!   binding. Triggers the per-tool diff pump (D-35) so `tool_added`
+//!   binding. Triggers the per-tool diff pump so `tool_added`
 //!   notifications surface on the next LLM turn.
 //! - `unbind  { instance }` — symmetric; fires `tool_removed`.
 //! - `show    { }` — return the calling context's current
@@ -12,11 +12,11 @@
 //! One resource, owned by this server directly (not delegated):
 //! - `kj://kernel/tools` — kernel-wide instance-grouped listing of every
 //!   registered instance and its tools, with a per-calling-context
-//!   `bound: bool` flag (D-55). Subscribable — the bindings server's
+//!   `bound: bool` flag. Subscribable — the bindings server's
 //!   `notif_tx` is bridged in kernel bootstrap to
 //!   `Broker::notifications()`, so kernel-level `ToolsChanged` (fired by
 //!   `register` / `unregister`) becomes a `ResourceUpdated` that flows
-//!   through the Phase 3 pump and emits a child Resource block under the
+//!   through the broker pump and emits a child Resource block under the
 //!   original read.
 //!
 //! Hooks evaluate this server like any other: an overbroad `PreCall Deny(*)`
@@ -52,7 +52,7 @@ use super::super::types::{
     KernelResourceList, KernelTool, KernelToolResult, ToolContent,
 };
 
-/// Canonical resource URI for the kernel-wide instance listing (D-55).
+/// Canonical resource URI for the kernel-wide instance listing.
 /// `kj://kernel/*` is reserved for binding-agnostic kernel-wide views;
 /// `kj://context/*` is reserved for per-calling-context filtered views
 /// (follow-up).
@@ -105,7 +105,7 @@ impl BuiltinBindingsServer {
     }
 
     /// Build the JSON payload for a `kj://kernel/tools` read. Honest about
-    /// the kernel-wide installed set per D-55 — does **not** apply
+    /// the kernel-wide installed set — does **not** apply
     /// `ListTools` hook filtering (that's a binding-scoped concern;
     /// discovery is binding-agnostic).
     async fn build_kernel_tools_payload(
@@ -463,9 +463,8 @@ mod tests {
     }
 
     /// `bind` via the admin tool mutates the context binding and the
-    /// subsequent `show` reflects it. Closes exit criterion #1 at the
-    /// admin-server level (broker_e2e picks up the full LLM-visible
-    /// notification path in M5).
+    /// subsequent `show` reflects it. The full LLM-visible
+    /// notification path is covered in broker_e2e.
     #[tokio::test]
     async fn bindings_admin_bind_roundtrip() {
         let broker = Arc::new(Broker::new());
@@ -725,7 +724,7 @@ mod tests {
         );
     }
 
-    /// D-55 exit #4: `kj://kernel/tools` returns every registered instance
+    /// `kj://kernel/tools` returns every registered instance
     /// with per-tool detail and a `bound` flag relative to the calling
     /// context.
     #[tokio::test]
@@ -788,7 +787,7 @@ mod tests {
         assert!(b_tools.contains(&"gamma"));
     }
 
-    /// D-55: the `bound` flag in the resource payload reflects the calling
+    /// The `bound` flag in the resource payload reflects the calling
     /// context's current binding. A never-bound context sees false; after
     /// binding, the same context sees true.
     #[tokio::test]

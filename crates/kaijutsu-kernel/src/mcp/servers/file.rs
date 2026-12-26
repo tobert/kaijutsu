@@ -605,7 +605,7 @@ impl FileToolsServer {
         };
 
         // `try_get_or_load` above may have just recovered an unacknowledged swap
-        // into the cache (`docs/file-buffers.md` rule 4). Unlike `write_file`
+        // into the cache. Unlike `write_file`
         // (which goes through `create_or_replace`, already gated), this path
         // mutates the block directly via `store.edit_text` below — refuse
         // here, before that first mutation, or the swap gets clobbered and
@@ -1178,14 +1178,13 @@ mod tests {
 
     /// A fresh temporary `KernelDb` for tests that don't otherwise need one —
     /// `FileDocumentCache` requires a handle to back its durable swap-file
-    /// marker (docs/file-buffers.md), even when the test never exercises it.
+    /// marker, even when the test never exercises it.
     fn test_kernel_db() -> Arc<parking_lot::Mutex<KernelDb>> {
         Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()))
     }
 
     /// The file server's tools. `grep` is gone: it searched cached copies
-    /// that could be stale, and the shell's `grep` reads the files
-    /// (`docs/file-buffers.md`, "`grep` is removed").
+    /// that could be stale, and the shell's `grep` reads the files.
     #[tokio::test]
     async fn the_file_tools_are_read_view_image_edit_write_and_glob() {
         let blocks = shared_block_store(PrincipalId::system());
@@ -2501,7 +2500,7 @@ mod tests {
 
     /// `write` and `edit` under the read-only host root name the mount that
     /// refused and list the writable mounts, the same text kaish's builtins
-    /// carry. `docs/mounts.md`, "When a write is refused".
+    /// carry.
     #[tokio::test]
     async fn write_and_edit_under_the_read_only_root_list_the_writable_mounts() {
         use crate::vfs::backends::LocalBackend;
