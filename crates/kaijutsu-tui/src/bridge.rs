@@ -46,6 +46,8 @@ pub struct KernelBridge {
     character: Option<String>,
     /// This installation's id, the key of the kernel's per-client view row.
     client_id: Uuid,
+    #[cfg(test)]
+    pub(crate) quiet_calls: Option<mpsc::UnboundedSender<(ContextId, Vec<String>)>>,
 }
 
 impl KernelBridge {
@@ -136,6 +138,8 @@ impl KernelBridge {
             parent,
             character,
             client_id: crate::client_id::load_or_seed(),
+            #[cfg(test)]
+            quiet_calls: None,
         })
     }
 
@@ -151,7 +155,7 @@ impl KernelBridge {
     #[cfg(test)]
     pub(crate) fn never_answers_for_test() -> Self {
         let (actor, _cmds) = ActorHandle::never_answers_for_test();
-        Self { actor, parent: None, character: None, client_id: Uuid::nil() }
+        Self { actor, parent: None, character: None, client_id: Uuid::nil(), quiet_calls: None }
     }
 
     pub async fn list_contexts(&self) -> Result<Vec<ContextInfo>> {
@@ -404,6 +408,10 @@ impl KernelBridge {
         context_id: ContextId,
         argv: Vec<String>,
     ) -> Result<KjExecutionResult> {
+        #[cfg(test)]
+        if let Some(calls) = &self.quiet_calls {
+            calls.send((context_id, argv.clone())).unwrap();
+        }
         self.actor
             .execute_kj_quiet(context_id, argv)
             .await

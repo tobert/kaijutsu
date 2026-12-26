@@ -524,10 +524,9 @@ impl App {
             .unwrap_or_else(|| id.short())
     }
 
-    /// The context sitting on seat `digit`, or `None` when the rank is
-    /// shorter than that.
+    /// Roster digits can have gaps; the rank itself is dense for stepping.
     pub fn seat_context(&self, digit: usize) -> Option<ContextId> {
-        self.seats.get(digit).map(|s| s.context_id)
+        self.seats.iter().find(|s| s.digit == Some(digit)).map(|s| s.context_id)
     }
 
     /// The seat one step from the context on screen, wrapping at either end
@@ -548,7 +547,7 @@ impl App {
             None if step > 0 => 0,
             None => len - 1,
         };
-        self.seat_context(next)
+        Some(self.seats[next].context_id)
     }
 
     /// Switch to a context, remembering where we came from. Switching to the
@@ -1033,6 +1032,7 @@ mod tests {
             last_activity_at: None,
             track_id: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             context_window: None,
@@ -1223,6 +1223,27 @@ mod tests {
         assert_eq!(app.unwatched_hot(), vec![entering_id], "the ring's new seat");
         watch(&mut app, entering_id);
         assert!(app.unwatched_hot().is_empty(), "watched once, not again");
+    }
+
+    #[test]
+    fn sparse_pins_preserve_digits_and_neighbors_skip_empty_slots() {
+        let (mut app, low, high) = app_with_two();
+        let mut contexts = app.contexts.clone();
+        contexts[0].pinned_slot = Some(0);
+        contexts[1].pinned_slot = Some(7);
+        let review = ctx("review");
+        let recent = review.id;
+        contexts.push(review);
+        app.set_contexts(contexts);
+        assert_eq!(app.seat_context(7), Some(high));
+        assert_eq!(app.seat_context(0), Some(low));
+        assert_eq!(app.seat_context(1), Some(recent));
+        assert!((2..7).all(|n| app.seat_context(n).is_none()));
+        app.switch_to(high);
+        assert_eq!(app.seat_neighbor(1), Some(low));
+        assert_eq!(app.seat_neighbor(-1), Some(recent));
+        app.switch_to(recent);
+        assert_eq!(app.seat_neighbor(1), Some(high));
     }
 
     #[test]
@@ -1858,9 +1879,10 @@ mod tests {
         app.set_contexts(contexts);
         app.open_picker(5_000);
         let picker = app.overlay.picker().expect("open");
-        for (digit, seat) in app.seats.iter().enumerate().take(10) {
-            let row = picker.active.iter().chain(picker.recent.iter()).find(|r| r.digit == Some(digit)).expect("a row per seat");
-            assert_eq!(row.context_id, seat.context_id, "digit {digit}");
+        for seat in &app.seats {
+            let row = picker.active.iter().chain(picker.recent.iter())
+                .find(|r| r.context_id == seat.context_id).expect("a row per seat");
+            assert_eq!(row.digit, seat.digit);
         }
         assert!([a, b, rid].iter().all(|id| picker.active.iter().chain(picker.recent.iter()).any(|r| r.context_id == *id)));
     }

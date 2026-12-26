@@ -31,6 +31,7 @@ members = [
     "crates/kaijutsu-council",
     "crates/kaijutsu-android-core",
     "crates/kaijutsu-notify",
+    "crates/kaijutsu-confinement",
 ]
 
 [workspace.package]
@@ -70,6 +71,7 @@ kaijutsu-agent-tools = { path = "crates/kaijutsu-agent-tools" }
 approval-ledger = { path = "crates/approval-ledger" }
 claude-code-peer = { path = "crates/claude-code-peer" }
 kaijutsu-council = { path = "crates/kaijutsu-council" }
+kaijutsu-confinement = { path = "crates/kaijutsu-confinement" }
 
 # Nagaya API contract, typed client, and fake test server (github.com/tobert/nagaya).
 nagaya-api = { git = "https://github.com/tobert/nagaya", rev = "525f388d59d9f0c5b85a0ee22eb3f76fecc54a48" }
@@ -226,15 +228,15 @@ tracing-opentelemetry = "0.34"
 # Testing
 tempfile = "3"
 
-# Temporary git pin to unreleased kaish main (still 0.19.0 in-tree).
-# Patching crates-io keeps kaish-tools-curl / kaish-tools-git (from
-# kaish-extras, which asks for crates.io 0.19) unified on a single copy of
-# kaish-types / kaish-tool-api. Remove this block once the next kaish release
-# lands on crates.io.
+# Temporary git pin to merged PR #559 commit on tobert/kaish (still 0.19.0
+# in-tree; merge commit df7bb11e sits on 0.20.0 while kaish-extras still pins
+# 0.19). Patching crates-io keeps kaish-tools-curl / kaish-tools-git unified on
+# a single copy of kaish-types / kaish-tool-api. Remove once kaish-extras and
+# kaijutsu move to the 0.20.x release carrying PR #559.
 [patch.crates-io]
-kaish-glob = { git = "https://github.com/tobert/kaish", rev = "c7e71b3096d40f9bb01bcc88768f5b04b5901113" }
-kaish-help = { git = "https://github.com/tobert/kaish", rev = "c7e71b3096d40f9bb01bcc88768f5b04b5901113" }
-kaish-kernel = { git = "https://github.com/tobert/kaish", rev = "c7e71b3096d40f9bb01bcc88768f5b04b5901113" }
-kaish-tool-api = { git = "https://github.com/tobert/kaish", rev = "c7e71b3096d40f9bb01bcc88768f5b04b5901113" }
-kaish-types = { git = "https://github.com/tobert/kaish", rev = "c7e71b3096d40f9bb01bcc88768f5b04b5901113" }
-kaish-vfs = { git = "https://github.com/tobert/kaish", rev = "c7e71b3096d40f9bb01bcc88768f5b04b5901113" }
+kaish-glob = { git = "https://github.com/tobert/kaish", rev = "8593e573bc72433cc8146a15ffd58b40e78fffba" }
+kaish-help = { git = "https://github.com/tobert/kaish", rev = "8593e573bc72433cc8146a15ffd58b40e78fffba" }
+kaish-kernel = { git = "https://github.com/tobert/kaish", rev = "8593e573bc72433cc8146a15ffd58b40e78fffba" }
+kaish-tool-api = { git = "https://github.com/tobert/kaish", rev = "8593e573bc72433cc8146a15ffd58b40e78fffba" }
+kaish-types = { git = "https://github.com/tobert/kaish", rev = "8593e573bc72433cc8146a15ffd58b40e78fffba" }
+kaish-vfs = { git = "https://github.com/tobert/kaish", rev = "8593e573bc72433cc8146a15ffd58b40e78fffba" }

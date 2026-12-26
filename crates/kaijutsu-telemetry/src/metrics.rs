@@ -474,6 +474,152 @@ pub fn record_future_stamp(consumer: &str) {
     CLOCK_METRICS.record_future_stamp(consumer);
 }
 
+/// Process-confinement cgroup v2 gauges split by `cgroup=service|exec`.
+pub struct ConfinementMetrics {
+    cpu_usage_usec: Gauge<u64>,
+    cpu_throttled_usec: Gauge<u64>,
+    cpu_nr_throttled: Gauge<u64>,
+    memory_current_bytes: Gauge<u64>,
+    memory_peak_bytes: Gauge<u64>,
+    memory_oom_kills: Gauge<u64>,
+    io_read_bytes: Gauge<u64>,
+    io_write_bytes: Gauge<u64>,
+    pids_current: Gauge<u64>,
+    pids_peak: Gauge<u64>,
+    psi_cpu_some_avg10: Gauge<f64>,
+    psi_memory_some_avg10: Gauge<f64>,
+    psi_io_some_avg10: Gauge<f64>,
+}
+
+impl ConfinementMetrics {
+    /// Build the instruments from a meter. Public so tests can bind a meter
+    /// backed by an in-memory reader.
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            cpu_usage_usec: meter
+                .u64_gauge("kaijutsu.confinement.cpu.usage_usec")
+                .with_unit("us")
+                .with_description("Total CPU time consumed in the cgroup leaf")
+                .build(),
+            cpu_throttled_usec: meter
+                .u64_gauge("kaijutsu.confinement.cpu.throttled_usec")
+                .with_unit("us")
+                .with_description("Cumulative CPU throttling time in the cgroup leaf")
+                .build(),
+            cpu_nr_throttled: meter
+                .u64_gauge("kaijutsu.confinement.cpu.nr_throttled")
+                .with_unit("{period}")
+                .with_description("Number of throttled CPU enforcement periods in the cgroup leaf")
+                .build(),
+            memory_current_bytes: meter
+                .u64_gauge("kaijutsu.confinement.memory.current_bytes")
+                .with_unit("By")
+                .with_description("Current memory usage of the cgroup leaf")
+                .build(),
+            memory_peak_bytes: meter
+                .u64_gauge("kaijutsu.confinement.memory.peak_bytes")
+                .with_unit("By")
+                .with_description("Peak memory usage of the cgroup leaf")
+                .build(),
+            memory_oom_kills: meter
+                .u64_gauge("kaijutsu.confinement.memory.oom_kills")
+                .with_unit("{kill}")
+                .with_description("Cumulative cgroup-scoped OOM kill count (`memory.events:oom_kill`)")
+                .build(),
+            io_read_bytes: meter
+                .u64_gauge("kaijutsu.confinement.io.read_bytes")
+                .with_unit("By")
+                .with_description("Cumulative bytes read across devices in the cgroup leaf")
+                .build(),
+            io_write_bytes: meter
+                .u64_gauge("kaijutsu.confinement.io.write_bytes")
+                .with_unit("By")
+                .with_description("Cumulative bytes written across devices in the cgroup leaf")
+                .build(),
+            pids_current: meter
+                .u64_gauge("kaijutsu.confinement.pids.current")
+                .with_unit("{process}")
+                .with_description("Current process/thread count in the cgroup leaf")
+                .build(),
+            pids_peak: meter
+                .u64_gauge("kaijutsu.confinement.pids.peak")
+                .with_unit("{process}")
+                .with_description("Peak process/thread count in the cgroup leaf")
+                .build(),
+            psi_cpu_some_avg10: meter
+                .f64_gauge("kaijutsu.confinement.psi.cpu_some_avg10")
+                .with_unit("%")
+                .with_description("10-second average CPU PSI `some` stall percentage")
+                .build(),
+            psi_memory_some_avg10: meter
+                .f64_gauge("kaijutsu.confinement.psi.memory_some_avg10")
+                .with_unit("%")
+                .with_description("10-second average memory PSI `some` stall percentage")
+                .build(),
+            psi_io_some_avg10: meter
+                .f64_gauge("kaijutsu.confinement.psi.io_some_avg10")
+                .with_unit("%")
+                .with_description("10-second average I/O PSI `some` stall percentage")
+                .build(),
+        }
+    }
+
+    /// Record a point-in-time confinement snapshot for `service/` and `exec/`.
+    pub fn record_telemetry(&self, telemetry: &kaijutsu_confinement::ConfinementTelemetry) {
+        for (cgroup, stats) in [("service", &telemetry.service), ("exec", &telemetry.exec)] {
+            let Some(stats) = stats else { continue };
+            let attrs = [KeyValue::new("cgroup", cgroup)];
+            if let Some(v) = stats.cpu_usage_usec {
+                self.cpu_usage_usec.record(v, &attrs);
+            }
+            if let Some(v) = stats.cpu_throttled_usec {
+                self.cpu_throttled_usec.record(v, &attrs);
+            }
+            if let Some(v) = stats.cpu_nr_throttled {
+                self.cpu_nr_throttled.record(v, &attrs);
+            }
+            if let Some(v) = stats.memory_current {
+                self.memory_current_bytes.record(v, &attrs);
+            }
+            if let Some(v) = stats.memory_peak {
+                self.memory_peak_bytes.record(v, &attrs);
+            }
+            if let Some(v) = stats.memory_oom_kills {
+                self.memory_oom_kills.record(v, &attrs);
+            }
+            if let Some(v) = stats.io_rbytes {
+                self.io_read_bytes.record(v, &attrs);
+            }
+            if let Some(v) = stats.io_wbytes {
+                self.io_write_bytes.record(v, &attrs);
+            }
+            if let Some(v) = stats.pids_current {
+                self.pids_current.record(v, &attrs);
+            }
+            if let Some(v) = stats.pids_peak {
+                self.pids_peak.record(v, &attrs);
+            }
+            if let Some(v) = stats.psi_cpu_some_avg10 {
+                self.psi_cpu_some_avg10.record(v, &attrs);
+            }
+            if let Some(v) = stats.psi_memory_some_avg10 {
+                self.psi_memory_some_avg10.record(v, &attrs);
+            }
+            if let Some(v) = stats.psi_io_some_avg10 {
+                self.psi_io_some_avg10.record(v, &attrs);
+            }
+        }
+    }
+}
+
+static CONFINEMENT_METRICS: LazyLock<ConfinementMetrics> =
+    LazyLock::new(|| ConfinementMetrics::new(&global::meter("kaijutsu")));
+
+/// Record one confinement telemetry snapshot to the global meter provider.
+pub fn record_confinement_telemetry(telemetry: &kaijutsu_confinement::ConfinementTelemetry) {
+    CONFINEMENT_METRICS.record_telemetry(telemetry);
+}
+
 /// Process-wide LLM instruments, lazily bound to the global meter provider.
 ///
 /// Initialized on first use — which in practice is the first LLM call, well
@@ -855,6 +1001,118 @@ mod tests {
             1,
             "the flush-reason drop is discoverable separately from the stale one"
         );
+    }
+
+    fn u64_gauge_value(
+        rm: &[opentelemetry_sdk::metrics::data::ResourceMetrics],
+        metric: &str,
+        cgroup: &str,
+    ) -> Option<u64> {
+        for r in rm {
+            for sm in r.scope_metrics() {
+                for m in sm.metrics() {
+                    if m.name() != metric {
+                        continue;
+                    }
+                    let AggregatedMetrics::U64(MetricData::Gauge(g)) = m.data() else {
+                        continue;
+                    };
+                    for dp in g.data_points() {
+                        if dp.attributes().any(|kv| kv.key.as_str() == "cgroup" && kv.value.as_str() == cgroup) {
+                            return Some(dp.value());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn f64_gauge_value(
+        rm: &[opentelemetry_sdk::metrics::data::ResourceMetrics],
+        metric: &str,
+        cgroup: &str,
+    ) -> Option<f64> {
+        for r in rm {
+            for sm in r.scope_metrics() {
+                for m in sm.metrics() {
+                    if m.name() != metric {
+                        continue;
+                    }
+                    let AggregatedMetrics::F64(MetricData::Gauge(g)) = m.data() else {
+                        continue;
+                    };
+                    for dp in g.data_points() {
+                        if dp.attributes().any(|kv| kv.key.as_str() == "cgroup" && kv.value.as_str() == cgroup) {
+                            return Some(dp.value());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn records_confinement_gauges_by_cgroup() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = ConfinementMetrics::new(&provider.meter("test"));
+
+        let snapshot = kaijutsu_confinement::ConfinementTelemetry {
+            status: kaijutsu_confinement::BackendStatus {
+                kind: kaijutsu_confinement::BackendKind::CgroupV2,
+                degraded_reason: None,
+                anchor_path: Some("/sys/fs/cgroup/example.scope".to_string()),
+                controllers: vec!["cpu".into(), "memory".into(), "io".into(), "pids".into()],
+            },
+            service: Some(kaijutsu_confinement::CgroupStats {
+                cpu_usage_usec: Some(12_345),
+                memory_current: Some(4 * 1024 * 1024),
+                memory_peak: Some(8 * 1024 * 1024),
+                memory_oom_kills: Some(0),
+                pids_current: Some(12),
+                pids_peak: Some(16),
+                psi_cpu_some_avg10: Some(0.25),
+                ..Default::default()
+            }),
+            exec: Some(kaijutsu_confinement::CgroupStats {
+                cpu_usage_usec: Some(98_765),
+                cpu_throttled_usec: Some(500),
+                cpu_nr_throttled: Some(3),
+                memory_current: Some(16 * 1024 * 1024),
+                memory_peak: Some(32 * 1024 * 1024),
+                memory_oom_kills: Some(1),
+                io_rbytes: Some(1024),
+                io_wbytes: Some(2048),
+                pids_current: Some(4),
+                pids_peak: Some(10),
+                psi_cpu_some_avg10: Some(1.5),
+                psi_memory_some_avg10: Some(0.75),
+                psi_io_some_avg10: Some(0.1),
+            }),
+        };
+
+        metrics.record_telemetry(&snapshot);
+        provider.force_flush().expect("flush");
+        let rm = exporter.get_finished_metrics().expect("metrics exported");
+
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.cpu.usage_usec", "service"), Some(12_345));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.cpu.usage_usec", "exec"), Some(98_765));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.cpu.throttled_usec", "exec"), Some(500));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.cpu.nr_throttled", "exec"), Some(3));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.memory.current_bytes", "service"), Some(4 * 1024 * 1024));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.memory.peak_bytes", "exec"), Some(32 * 1024 * 1024));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.memory.oom_kills", "exec"), Some(1));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.io.read_bytes", "exec"), Some(1024));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.io.write_bytes", "exec"), Some(2048));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.pids.current", "service"), Some(12));
+        assert_eq!(u64_gauge_value(&rm, "kaijutsu.confinement.pids.peak", "exec"), Some(10));
+        assert_eq!(f64_gauge_value(&rm, "kaijutsu.confinement.psi.cpu_some_avg10", "service"), Some(0.25));
+        assert_eq!(f64_gauge_value(&rm, "kaijutsu.confinement.psi.memory_some_avg10", "exec"), Some(0.75));
+        assert_eq!(f64_gauge_value(&rm, "kaijutsu.confinement.psi.io_some_avg10", "exec"), Some(0.1));
     }
 
 }

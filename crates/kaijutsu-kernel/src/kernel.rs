@@ -278,6 +278,8 @@ pub struct Kernel {
     summarizer: crate::runtime::summarizer::SummarizerState,
     /// Ephemeral status baselines and membership wake signal for `kj context status`.
     context_status: ContextStatusState,
+    /// Startup confinement decision and launch policy provider.
+    confinement: kaijutsu_confinement::ConfinementHandle,
 }
 
 /// Removes its directory on drop.
@@ -550,6 +552,7 @@ impl Kernel {
             hud: Default::default(),
             summarizer: Default::default(),
             context_status: Default::default(),
+            confinement: kaijutsu_confinement::ConfinementHandle::noop_for_tests(),
         };
         crate::runtime::command::recover_settlements(&kernel).expect("recover shell command projections");
         kernel.rc_settlements.recover().expect("recover rc lifecycle settlements");
@@ -881,6 +884,17 @@ impl Kernel {
         self
     }
 
+    /// Startup confinement decision and child-launch policy provider.
+    pub fn confinement(&self) -> &kaijutsu_confinement::ConfinementHandle {
+        &self.confinement
+    }
+
+    /// Pre-`Arc` builder override for [`Self::confinement`].
+    pub fn with_confinement(mut self, confinement: kaijutsu_confinement::ConfinementHandle) -> Self {
+        self.confinement = confinement;
+        self
+    }
+
     /// Pre-`Arc` builder to remove `dir` when this kernel drops (for tests).
     pub fn with_temp_cleanup(mut self, dir: std::path::PathBuf) -> Self {
         self.temp_cleanup = Some(std::sync::Arc::new(TempDirGuard(dir)));
@@ -1112,7 +1126,7 @@ impl Kernel {
         kernel_db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
     ) -> crate::mcp::McpResult<()> {
         use crate::mcp::servers::{
-            BlockToolsServer, BuiltinBindingsServer, BuiltinHooksServer, BuiltinResourcesServer,
+            BlockToolsServer, BuiltinBindingsServer, BuiltinResourcesServer,
             BuiltinConsoleServer, BuiltinTasksServer, BuiltinTurnServer, FileToolsServer, KernelInfoServer,
             notes::BuiltinNotesServer,
         };
@@ -1180,13 +1194,6 @@ impl Kernel {
         self.broker
             .register_silently(
                 Arc::new(BuiltinResourcesServer::new(Arc::downgrade(&self.broker))),
-                InstancePolicy::for_kernel(self),
-            )
-            .await?;
-
-        self.broker
-            .register_silently(
-                Arc::new(BuiltinHooksServer::new(Arc::downgrade(&self.broker))),
                 InstancePolicy::for_kernel(self),
             )
             .await?;
@@ -2779,16 +2786,8 @@ impl Kernel {
         self.vfs.mount_arc(path, fs).await
     }
 
-    pub async fn unmount(&self, path: impl AsRef<Path>) -> bool {
-        self.vfs.unmount(path).await
-    }
-
     pub fn freeze_mounts(&self) {
         self.vfs.freeze();
-    }
-
-    pub async fn list_mounts(&self) -> Vec<crate::vfs::MountInfo> {
-        self.vfs.list_mounts().await
     }
 
     // LLM Providers
@@ -3867,7 +3866,6 @@ mod tests {
 
         // Whatever caused the failure clears (permissions restored, disk
         // space freed) — remount the same host directory read-write.
-        kernel.unmount("/mem").await;
         kernel.mount("/mem", LocalBackend::new(dir.path())).await;
 
         let st = kernel.editor_keys(id, ":w<CR>", kaijutsu_types::PrincipalId::system()).await.unwrap();

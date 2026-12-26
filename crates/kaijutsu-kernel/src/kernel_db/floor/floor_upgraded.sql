@@ -1690,3 +1690,7 @@ BEGIN SELECT RAISE(ABORT, 'a suspended actor needs a fresh context; its history 
 CREATE INDEX actor_context_checks ON actor_checks(context_id);
 DELETE FROM "sqlite_sequence";
 COMMIT;
+-- The pinned roster digit, added by the ladder before the floor.
+ALTER TABLE contexts ADD COLUMN pinned_slot INTEGER CHECK (pinned_slot BETWEEN 0 AND 9);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_contexts_pinned_slot
+                 ON contexts(pinned_slot) WHERE pinned_slot IS NOT NULL AND archived_at IS NULL;

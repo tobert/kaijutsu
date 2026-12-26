@@ -111,18 +111,6 @@ fn test_unknown_subsystem_is_not_bound_to_rpc() {
 }
 
 #[test]
-fn test_list_kernels_shows_shared_kernel() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let client = connect_client(addr).await;
-
-        // The shared kernel is created at server startup — always one kernel
-        let kernels = client.list_kernels().await.unwrap();
-        assert_eq!(kernels.len(), 1, "Expected one shared kernel");
-    });
-}
-
-#[test]
 fn test_bind_kernel_creates_kernel() {
     run_local(|| async {
         let addr = start_server().await;
@@ -130,9 +118,8 @@ fn test_bind_kernel_creates_kernel() {
 
         // Attach to a kernel (server auto-creates)
         let (kernel, kernel_id) = client.bind_kernel().await.unwrap();
-        let info = kernel.get_info().await.unwrap();
         assert!(!kernel_id.is_nil());
-        assert_eq!(info.id, kernel_id);
+        assert_eq!(kernel.ping().await.unwrap().kernel_id, kernel_id);
     });
 }
 
@@ -141,6 +128,15 @@ fn test_bind_kernel_creates_kernel() {
 /// the crate's own `WIRE_VERSION`, so it can never exercise a mismatch), and
 /// returns the refusal's error text. Panics if the kernel does not refuse.
 async fn bind_kernel_raw_expect_refused(addr: SocketAddr, client_wire_version: u32) -> String {
+    bind_kernel_at_ordinal_expect_refused(addr, client_wire_version, None).await
+}
+
+/// As [`bind_kernel_raw_expect_refused`], calling method `ordinal` of `World`
+/// by number when one is given, the way a client built from another schema
+/// does.
+async fn bind_kernel_at_ordinal_expect_refused(
+    addr: SocketAddr, client_wire_version: u32, ordinal: Option<u16>,
+) -> String {
     let config = kaijutsu_client::SshConfig {
         host: addr.ip().to_string(),
         port: addr.port(),
@@ -166,7 +162,14 @@ async fn bind_kernel_raw_expect_refused(addr: SocketAddr, client_wire_version: u
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
     tokio::task::spawn_local(rpc_system);
 
-    let mut request = world.bind_kernel_request();
+    let mut request = match ordinal {
+        None => world.bind_kernel_request(),
+        Some(ordinal) => world.client.new_call(
+            <kaijutsu_client::kaijutsu_capnp::world::Client as capnp::traits::HasTypeId>::TYPE_ID,
+            ordinal,
+            None,
+        ),
+    };
     request.get().set_wire_version(client_wire_version);
     match request.send().promise.await {
         Ok(_) => panic!("mismatched wire version must be refused, not tolerated"),
@@ -235,23 +238,21 @@ fn test_bind_kernel_rejects_stale_kernel() {
     });
 }
 
-/// Retiring `invokePeer` made version 4 clients stale: a v4 client is refused
-/// with the rebuild-the-client advice, a client one version ahead is refused
-/// with the stale-kernel advice, and a pre-versioned client (0) is refused as
-/// stale. The current version binds (every `connect_client` test).
+/// A client one version behind is refused with the rebuild-the-client advice,
+/// a client one version ahead with the stale-kernel advice, and a
+/// pre-versioned client (0) as stale. The current version binds.
 #[test]
 fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
     run_local(|| async {
         let addr = start_server().await;
-        assert_eq!(kaijutsu_types::WIRE_VERSION, 5, "invokePeer's retirement is wire version 5");
+        assert_eq!(kaijutsu_types::WIRE_VERSION, 6);
 
-        const PREVIOUS: u32 = 4;
-        let msg = bind_kernel_raw_expect_refused(addr, PREVIOUS).await;
-        assert!(msg.contains("client wire version 4") && msg.contains("kernel wire version 5"), "{msg}");
+        let msg = bind_kernel_raw_expect_refused(addr, 5).await;
+        assert!(msg.contains("client wire version 5") && msg.contains("kernel wire version 6"), "{msg}");
         assert!(msg.contains("client is stale"), "{msg}");
 
-        let msg = bind_kernel_raw_expect_refused(addr, kaijutsu_types::WIRE_VERSION + 1).await;
-        assert!(msg.contains("client wire version 6") && msg.contains("kernel wire version 5"), "{msg}");
+        let msg = bind_kernel_raw_expect_refused(addr, 7).await;
+        assert!(msg.contains("client wire version 7") && msg.contains("kernel wire version 6"), "{msg}");
         assert!(msg.contains("kernel is stale"), "{msg}");
 
         let msg = bind_kernel_raw_expect_refused(addr, 0).await;
@@ -262,18 +263,15 @@ fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
     });
 }
 
+/// A client built from an older schema calls `bindKernel` by the ordinal it
+/// was built with. That ordinal is 2 in every schema, so the client reads the
+/// version refusal and not an unimplemented or misread call.
 #[test]
-fn test_kernel_appears_in_list() {
+fn an_old_clients_bind_kernel_ordinal_still_reaches_the_version_check() {
     run_local(|| async {
         let addr = start_server().await;
-        let client = connect_client(addr).await;
-
-        // Attach to a kernel
-        let (_kernel, _kernel_id) = client.bind_kernel().await.unwrap();
-
-        // Check it appears in list
-        let kernels = client.list_kernels().await.unwrap();
-        assert_eq!(kernels.len(), 1);
+        let msg = bind_kernel_at_ordinal_expect_refused(addr, 5, Some(2)).await;
+        assert!(msg.contains("client wire version 5") && msg.contains("client is stale"), "{msg}");
     });
 }
 
@@ -663,163 +661,86 @@ fn pre_call_deny_on_shell_write_blocks_shell_execute_end_to_end() {
 }
 
 #[test]
-fn test_execute_returns_immediately() {
+fn shell_execute_returns_before_the_command_finishes() {
     run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
+        let context = kernel.get_context_id().await.unwrap().0;
 
-        // Subscribe to output first.
-        let mut rx = kernel.subscribe_output().await.unwrap();
+        let command = kernel.shell_execute("sleep 2", context, true).await.unwrap();
+        let output = |blocks: Vec<kaijutsu_types::BlockSnapshot>| {
+            blocks.into_iter().find(|b| b.tool_call_id == Some(command) && b.id != command)
+                .expect("the command has an output block")
+        };
+        let early = output(kernel.get_blocks(context, &kaijutsu_types::BlockQuery::All).await.unwrap());
+        assert_eq!(early.status, kaijutsu_types::Status::Running, "the RPC waited for the command: {early:?}");
 
-        // Execute a command that sleeps 2 seconds.
-        let start = std::time::Instant::now();
-        let exec_id = kernel.execute("sleep 2").await.unwrap();
-        let elapsed = start.elapsed();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let block = output(kernel.get_blocks(context, &kaijutsu_types::BlockQuery::All).await.unwrap());
+            if block.status == kaijutsu_types::Status::Done { break; }
+            assert!(tokio::time::Instant::now() < deadline, "sleep 2 never finished: {block:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+}
 
-        // The RPC should return immediately (well under 2s).
-        assert!(exec_id > 0, "exec_id should be positive");
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "execute() should return immediately, took {:?}",
-            elapsed
-        );
+/// A command started with `shellExecute` is a job of its context: another
+/// command there lists it with `jobs` and stops it with `kill %N`.
+#[test]
+fn a_running_shell_command_is_stopped_with_kill_from_the_same_context() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let (_client, kernel) = setup_execute_context(addr).await;
+        let context = kernel.get_context_id().await.unwrap().0;
 
-        // Wait for exit code event to confirm completion.
-        let exit_event = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_exit_code(&mut rx, exec_id),
-        )
-        .await
-        .expect("timed out waiting for exit code");
-        assert_eq!(exit_event, 0, "sleep 2 should exit with code 0");
+        let command = kernel.shell_execute("sleep 300", context, true).await.unwrap();
+        // The job registers after the RPC answers, so list until it shows.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let job = loop {
+            let (_, listing, status) = shell_exec_wait(&kernel, "jobs", context).await;
+            assert_eq!(status, kaijutsu_types::Status::Done, "{listing}");
+            let found = listing.lines().find(|line| line.contains("sleep 300")).and_then(|line| {
+                line.split(|c: char| !c.is_ascii_digit()).find(|word| !word.is_empty()).map(str::to_owned)
+            });
+            if let Some(job) = found { break job; }
+            assert!(tokio::time::Instant::now() < deadline, "jobs never listed the command: {listing}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+
+        let (_, output, status) = shell_exec_wait(&kernel, &format!("kill %{job}"), context).await;
+        assert_eq!(status, kaijutsu_types::Status::Done, "kill %{job}: {output}");
+
+        let canceled = loop {
+            let blocks = kernel.get_blocks(context, &kaijutsu_types::BlockQuery::All).await.unwrap();
+            let block = blocks.into_iter().find(|b| b.tool_call_id == Some(command) && b.id != command)
+                .expect("the command has an output block");
+            if block.status != kaijutsu_types::Status::Running { break block; }
+            assert!(tokio::time::Instant::now() < deadline, "the killed command never settled: {block:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(canceled.status, kaijutsu_types::Status::Error, "{canceled:?}");
+        assert_eq!(canceled.exit_code, Some(130), "a canceled command: {canceled:?}");
+
+        let (_, output, status) = shell_exec_wait(&kernel, "echo still-working", context).await;
+        assert_eq!(status, kaijutsu_types::Status::Done, "{output}");
+        assert!(output.contains("still-working"), "{output}");
     });
 }
 
 #[test]
-fn test_execute_output_events() {
+fn shell_execute_records_output_and_status() {
     run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
+        let context = kernel.get_context_id().await.unwrap().0;
 
-        let mut rx = kernel.subscribe_output().await.unwrap();
+        let (_, stdout, status) = shell_exec_wait(&kernel, "echo hello", context).await;
+        assert!(stdout.contains("hello"), "stdout should contain 'hello', got: {stdout:?}");
+        assert_eq!(status, kaijutsu_types::Status::Done);
 
-        // Run a command that produces stdout.
-        let exec_id = kernel.execute("echo hello").await.unwrap();
-
-        // Collect all events for this exec_id.
-        let events = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            collect_output_events(&mut rx, exec_id),
-        )
-        .await
-        .expect("timed out waiting for output events");
-
-        let stdout: String = events
-            .iter()
-            .filter_map(|e| match e {
-                kaijutsu_client::OutputEvent::Stdout { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            stdout.contains("hello"),
-            "stdout should contain 'hello', got: {:?}",
-            stdout
-        );
-
-        let exit_code = events
-            .iter()
-            .find_map(|e| match e {
-                kaijutsu_client::OutputEvent::ExitCode { code, .. } => Some(*code),
-                _ => None,
-            })
-            .expect("should have exit code event");
-        assert_eq!(exit_code, 0);
-
-        // Run a failing command.
-        let exec_id2 = kernel.execute("false").await.unwrap();
-        let events2 = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            collect_output_events(&mut rx, exec_id2),
-        )
-        .await
-        .expect("timed out waiting for failing command events");
-
-        let exit_code2 = events2
-            .iter()
-            .find_map(|e| match e {
-                kaijutsu_client::OutputEvent::ExitCode { code, .. } => Some(*code),
-                _ => None,
-            })
-            .expect("should have exit code event for failing command");
-        assert_ne!(exit_code2, 0, "false should exit non-zero");
-    });
-}
-
-#[test]
-fn test_interrupt_cancels_execution() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let (_client, kernel) = setup_execute_context(addr).await;
-
-        let mut rx = kernel.subscribe_output().await.unwrap();
-
-        // Start a long-running command.
-        let exec_id = kernel.execute("sleep 60").await.unwrap();
-
-        // Give it a moment to start, then interrupt.
-        tokio::task::yield_now().await;
-        kernel.interrupt(exec_id).await.unwrap();
-
-        // Should get an exit code event (non-zero).
-        let exit_code = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_exit_code(&mut rx, exec_id),
-        )
-        .await
-        .expect("timed out waiting for interrupted exit code");
-        assert_eq!(exit_code, 130, "an interrupted command reports kaish's cancellation code");
-
-        // Verify the kernel is not broken — next execute should work.
-        let exec_id2 = kernel.execute("echo ok").await.unwrap();
-        let exit_code2 = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_exit_code(&mut rx, exec_id2),
-        )
-        .await
-        .expect("timed out waiting for post-interrupt command");
-        assert_eq!(exit_code2, 0, "post-interrupt command should succeed");
-    });
-}
-
-#[test]
-fn test_concurrent_execute_rejected() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let (_client, kernel) = setup_execute_context(addr).await;
-
-        let mut rx = kernel.subscribe_output().await.unwrap();
-
-        // Start a long-running command.
-        let exec_id = kernel.execute("sleep 5").await.unwrap();
-
-        // Yield to let the background task start.
-        tokio::task::yield_now().await;
-
-        // Second execute should fail while first is running.
-        let result = kernel.execute("echo hi").await;
-        assert!(
-            result.is_err(),
-            "concurrent execute should be rejected while one is running"
-        );
-
-        // Clean up: interrupt the first command.
-        kernel.interrupt(exec_id).await.unwrap();
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_exit_code(&mut rx, exec_id),
-        )
-        .await;
+        let (_, _, status) = shell_exec_wait(&kernel, "false", context).await;
+        assert_eq!(status, kaijutsu_types::Status::Error, "false should fail");
     });
 }
 
@@ -827,21 +748,6 @@ fn test_concurrent_execute_rejected() {
 // Test Helpers
 // ============================================================================
 
-/// Wait for an ExitCode event for the given exec_id, discarding other events.
-async fn wait_for_exit_code(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<kaijutsu_client::OutputEvent>,
-    exec_id: u64,
-) -> i32 {
-    loop {
-        match rx.recv().await {
-            Some(kaijutsu_client::OutputEvent::ExitCode { exec_id: id, code }) if id == exec_id => {
-                return code;
-            }
-            Some(_) => continue,
-            None => panic!("output channel closed before exit code received"),
-        }
-    }
-}
 
 /// Regression: many short-lived connections rapidly create+join contexts.
 ///
@@ -916,35 +822,6 @@ fn test_subscribe_blocks_filtered_cleans_up_on_client_drop() {
     });
 }
 
-/// Collect all output events for the given exec_id until ExitCode is received.
-async fn collect_output_events(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<kaijutsu_client::OutputEvent>,
-    exec_id: u64,
-) -> Vec<kaijutsu_client::OutputEvent> {
-    let mut events = Vec::new();
-    loop {
-        match rx.recv().await {
-            Some(event) => {
-                let is_exit = matches!(
-                    &event,
-                    kaijutsu_client::OutputEvent::ExitCode { exec_id: id, .. } if *id == exec_id
-                );
-                let matches_id = match &event {
-                    kaijutsu_client::OutputEvent::Stdout { exec_id: id, .. } => *id == exec_id,
-                    kaijutsu_client::OutputEvent::Stderr { exec_id: id, .. } => *id == exec_id,
-                    kaijutsu_client::OutputEvent::ExitCode { exec_id: id, .. } => *id == exec_id,
-                };
-                if matches_id {
-                    events.push(event);
-                }
-                if is_exit {
-                    return events;
-                }
-            }
-            None => panic!("output channel closed before exit code received"),
-        }
-    }
-}
 
 // ─── Shell vars / cwd are durable, context-scoped L1 state ─────────────────
 // After the per-connection kaish was retired, shell-var RPCs read/write the
@@ -1126,114 +1003,24 @@ fn test_execute_kj_carries_structured_data_when_the_verb_produces_it() {
     });
 }
 
+/// Shell vars live in the context's durable env, not on a per-connection
+/// shell: a var one connection exports is visible to a second connection
+/// running in the same context.
 #[test]
-fn test_shell_var_round_trips_through_context() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let (_client, kernel) = setup_execute_context(addr).await;
-
-        kernel
-            .set_shell_var(
-                "GREETING",
-                &kaijutsu_client::ShellValue::String("hello".into()),
-            )
-            .await
-            .unwrap();
-
-        let (value, found) = kernel.get_shell_var("GREETING").await.unwrap();
-        assert!(found, "var should be found after set");
-        assert_eq!(
-            value,
-            Some(kaijutsu_client::ShellValue::String("hello".into()))
-        );
-
-        let vars = kernel.list_shell_vars().await.unwrap();
-        assert!(
-            vars.iter().any(|(k, v)| k == "GREETING"
-                && *v == kaijutsu_client::ShellValue::String("hello".into())),
-            "list_shell_vars should include the set var, got: {:?}",
-            vars
-        );
-    });
-}
-
-/// Shell vars live in the context's durable L1 env, not on a per-connection
-/// kaish. A var set by one connection MUST be visible to a second connection
-/// joined to the same context. This would fail under the old per-connection
-/// model where each connection held its own transient shell scope.
-#[test]
-fn test_shell_var_shared_across_connections() {
+fn an_exported_var_is_shared_across_connections() {
     run_local(|| async {
         let addr = start_server().await;
 
-        // Connection A creates + joins a context and sets a var.
         let client_a = connect_client(addr).await;
         let (kernel_a, _) = client_a.bind_kernel().await.unwrap();
         let ctx_id = create_context(&kernel_a, "shared-env").await.unwrap();
-        kernel_a.join_context(ctx_id, "conn-a").await.unwrap();
-        kernel_a
-            .set_shell_var(
-                "SHARED",
-                &kaijutsu_client::ShellValue::String("from-a".into()),
-            )
-            .await
-            .unwrap();
+        let (_, output, status) = shell_exec_wait(&kernel_a, "export SHARED=from-a", ctx_id).await;
+        assert_eq!(status, kaijutsu_types::Status::Done, "{output}");
 
-        // Connection B joins the SAME context and reads the var back.
         let client_b = connect_client(addr).await;
         let (kernel_b, _) = client_b.bind_kernel().await.unwrap();
-        kernel_b.join_context(ctx_id, "conn-b").await.unwrap();
-
-        let (value, found) = kernel_b.get_shell_var("SHARED").await.unwrap();
-        assert!(
-            found,
-            "var set on connection A must be visible to connection B (durable L1)"
-        );
-        assert_eq!(
-            value,
-            Some(kaijutsu_client::ShellValue::String("from-a".into()))
-        );
-    });
-}
-
-/// A durable env var seeds every materialized shell, so `$VAR` expands inside an
-/// interactive `execute`. Proves the L1 → materialized-shell seeding path that
-/// replaced the cached per-connection kaish.
-#[test]
-fn test_shell_var_seeds_materialized_shell() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let (_client, kernel) = setup_execute_context(addr).await;
-
-        kernel
-            .set_shell_var(
-                "SEEDED",
-                &kaijutsu_client::ShellValue::String("visible".into()),
-            )
-            .await
-            .unwrap();
-
-        let mut rx = kernel.subscribe_output().await.unwrap();
-        let exec_id = kernel.execute("echo $SEEDED").await.unwrap();
-        let events = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            collect_output_events(&mut rx, exec_id),
-        )
-        .await
-        .expect("timed out waiting for output events");
-
-        let stdout: String = events
-            .iter()
-            .filter_map(|e| match e {
-                kaijutsu_client::OutputEvent::Stdout { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            stdout.contains("visible"),
-            "materialized shell should expand the durable env var, got: {:?}",
-            stdout
-        );
+        let (_, stdout, _) = shell_exec_wait(&kernel_b, "echo $SHARED", ctx_id).await;
+        assert!(stdout.contains("from-a"), "got: {stdout:?}");
     });
 }
 
@@ -1344,10 +1131,14 @@ fn test_promote_demote_pause_round_trip_over_rpc() {
             argv
         };
 
-        let promoted = kernel.execute_kj(steward, &placement("promote", false)).await.unwrap();
+        let mut pin = placement("promote", false);
+        pin.extend(["--slot".to_string(), "7".to_string()]);
+        let promoted = kernel.execute_kj_quiet(steward, &pin).await.unwrap();
         assert_eq!(promoted.exit_code, 0, "{}", promoted.stderr);
         let contexts = kernel.list_contexts().await.unwrap();
         let row = find(&contexts, ctx).expect("promoted context still listed");
+        assert_eq!(row.pinned_slot, Some(7));
+        assert_eq!(kernel.resolve_context_label("ring-rider").await.unwrap().unwrap().pinned_slot, Some(7));
         assert!(row.promoted_at.is_some());
         assert!(row.demoted_at.is_none());
 
@@ -1357,6 +1148,7 @@ fn test_promote_demote_pause_round_trip_over_rpc() {
         let contexts = kernel.list_contexts().await.unwrap();
         let row = find(&contexts, ctx).unwrap();
         assert!(row.promoted_at.is_none());
+        assert_eq!(row.pinned_slot, None);
         assert!(row.demoted_at.is_none());
         assert!(!row.archived);
 
@@ -1396,6 +1188,7 @@ fn test_promote_demote_pause_round_trip_over_rpc() {
         let contexts = kernel.list_contexts().await.unwrap();
         let row = find(&contexts, ctx).unwrap();
         assert!(!row.archived, "promote must resurrect an archived context");
+        assert_eq!(row.pinned_slot, Some(0));
         assert!(row.promoted_at.is_some());
         assert!(row.demoted_at.is_none());
 

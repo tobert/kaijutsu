@@ -98,7 +98,7 @@ fn shutdown_joins_submit_lifecycle_before_finishing_the_turn() {
         common::perform_with_rc_dir(&server, context, "preparation");
         kj.edit_input(context, 0, "retained submitted draft", 0).await.unwrap();
         let (block_callback, mut blocks) = block_events_channel(32, MidiExchangeSlot::new());
-        kj.subscribe_blocks(block_callback).await.unwrap();
+        kj.subscribe_blocks_filtered(block_callback, &Default::default(), "submitter").await.unwrap();
         let (turn_callback, mut turns) = turn_events_channel(32);
         kj.subscribe_turn_events(turn_callback).await.unwrap();
         let submitter = kj.clone();
@@ -140,7 +140,7 @@ fn disconnect_during_preparation(path: InputPath) {
         }
 
         let (block_callback, mut blocks) = block_events_channel(32, MidiExchangeSlot::new());
-        observer.subscribe_blocks(block_callback).await.unwrap();
+        observer.subscribe_blocks_filtered(block_callback, &Default::default(), "observer").await.unwrap();
         let (turn_callback, mut turns) = turn_events_channel(32);
         observer.subscribe_turn_events(turn_callback).await.unwrap();
 

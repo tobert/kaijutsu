@@ -148,7 +148,7 @@ impl Rig {
                             context_id: console, label: Some("amy-console".into()), system_prompt: None,
                             context_state: ContextState::Live, created_at: now_millis() as i64,
                             created_by: amy, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-                            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+                            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
                             demoted_at: None, paused_at: None, origin_host: None, performer: None,
                             supervisor_ctx: None, persona: None, board_id: None,
                         },
@@ -509,10 +509,10 @@ fn stop_and_replay_after_reconnect_run_nothing() {
     });
 }
 
-/// What an older client sees: an assist proposal is not in the ledger it
-/// lists, its existing calls work, and the handshake is the same wire version.
+/// The ledger reads do not show an assist proposal, and the owner's other
+/// calls work beside it.
 #[test]
-fn an_older_client_sees_no_assist_ask_and_the_wire_version_is_unchanged() {
+fn the_ledger_reads_show_no_assist_ask() {
     run_local(|| async {
         let rig = Rig::new(vec![propose_reply("never")]).await;
         let assist = rig.configure_assist();
@@ -522,11 +522,7 @@ fn an_older_client_sees_no_assist_ask_and_the_wire_version_is_unchanged() {
         let listing = owner.list_asks(&AskFilter::default()).await.unwrap();
         assert!(listing.asks.iter().all(|summary| summary.request_id != ask), "listAsks shows an assist proposal: {:?}", listing.asks);
         assert!(owner.get_ask(&ask).await.unwrap().is_none(), "getAsk shows an assist proposal");
-        let info = owner.get_info().await.unwrap();
-        assert!(!info.name.is_empty());
-        // The handshake is checked by `bind_kernel` inside `handle`; the
-        // number is pinned here so an additive change that bumps it is noticed.
-        assert_eq!(kaijutsu_types::WIRE_VERSION, 5, "console assist is additive; a bump needs its own change");
+        assert!(!owner.list_contexts().await.unwrap().is_empty());
     });
 }
 
@@ -573,7 +569,7 @@ mod read_gate {
                     context_state: ContextState::Live, created_at: now_millis() as i64,
                     created_by: self.amy, forked_from: Some(self.console), fork_kind: None, archived_at: None,
                     workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
-                    promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: None,
+                    promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None, performer: None,
                     supervisor_ctx: None, persona: None, board_id: None,
                 },
                 workspace,
@@ -598,7 +594,7 @@ mod read_gate {
                     context_state: ContextState::Live, created_at: now_millis() as i64,
                     created_by: owner, forked_from: Some(self.console), fork_kind: None, archived_at: None,
                     workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
-                    promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: Some(actor),
+                    promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None, performer: Some(actor),
                     supervisor_ctx: None, persona: None, board_id: None,
                 },
                 workspace,
@@ -661,9 +657,6 @@ mod read_gate {
         let refused = handle.get_context_version(assist).await.expect_err(&format!("{who}: version"));
         let absent = handle.get_context_version(ghost).await.expect_err("absent");
         assert_eq!(wording(&refused, assist), wording(&absent, ghost), "{who}: version");
-        let refused = handle.get_context_history(assist, 10).await.expect_err(&format!("{who}: history"));
-        let absent = handle.get_context_history(ghost, 10).await.expect_err("absent");
-        assert_eq!(wording(&refused, assist), wording(&absent, ghost), "{who}: history");
     }
 
     async fn subscribe_sees_nothing(rig: &Rig, handle: &KernelHandle, assist: ContextId, who: &str) {
@@ -731,7 +724,6 @@ mod read_gate {
             let blocks = owner.get_blocks(assist, &BlockQuery::All).await.unwrap();
             assert!(blocks.iter().any(|b| b.content == SECRET));
             assert!(owner.get_context_version(assist).await.unwrap() > 0);
-            assert!(!owner.get_context_history(assist, 10).await.unwrap().is_empty());
             assert!(owner.list_contexts().await.unwrap().iter().any(|c| c.id == assist), "the owner's list shows the assist");
 
             let (observer, mut rx) = context_feed_channel(64);
@@ -850,18 +842,16 @@ mod read_gate {
             let mut taps = Vec::new();
             for who in ["user", "bob", "unknown", "mcp"] {
                 let handle = rig.session(who).await;
-                let (all_cb, all_rx) = block_events_channel(256, MidiExchangeSlot::new());
-                handle.subscribe_blocks(all_cb).await.unwrap();
                 let (filtered_cb, filtered_rx) = block_events_channel(256, MidiExchangeSlot::new());
                 handle.subscribe_blocks_filtered(filtered_cb, &filter, &format!("tap-{who}")).await.unwrap();
-                taps.push((who, all_rx, filtered_rx));
+                taps.push((who, filtered_rx));
             }
             rig.plant(assist, SECRET);
             rig.plant(plain, ORDINARY);
             rig.plant(assist, "second secret");
             rig.plant(plain, "second ordinary");
-            for (who, mut all_rx, mut filtered_rx) in taps {
-                for (which, rx) in [("subscribe_blocks", &mut all_rx), ("subscribe_blocks_filtered", &mut filtered_rx)] {
+            for (who, mut filtered_rx) in taps {
+                for (which, rx) in [("subscribe_blocks_filtered", &mut filtered_rx)] {
                     let seen = drain_blocks(rx).await;
                     assert!(seen.iter().any(|(c, t)| *c == plain && t == "second ordinary"), "{who} {which}: the stream stopped flowing: {seen:?}");
                     if who == "user" {
@@ -884,9 +874,9 @@ mod read_gate {
             let bob = rig.session("bob").await;
             let owner = rig.session("user").await;
             let (cb, mut bob_rx) = block_events_channel(256, MidiExchangeSlot::new());
-            bob.subscribe_blocks(cb).await.unwrap();
+            bob.subscribe_blocks_filtered(cb, &Default::default(), "all-bob").await.unwrap();
             let (cb, mut owner_rx) = block_events_channel(256, MidiExchangeSlot::new());
-            owner.subscribe_blocks(cb).await.unwrap();
+            owner.subscribe_blocks_filtered(cb, &Default::default(), "all-owner").await.unwrap();
             let (turn_cb, mut turns) = turn_events_channel(64);
             bob.subscribe_turn_events(turn_cb).await.unwrap();
 
@@ -1013,7 +1003,6 @@ mod read_gate {
                 rig.plant(plain, &format!("{ORDINARY}-{who}"));
                 assert!(handle.get_blocks(plain, &BlockQuery::All).await.unwrap().iter().any(|b| b.content == format!("{ORDINARY}-{who}")), "{who}");
                 assert!(handle.get_context_version(plain).await.unwrap() > 0);
-                assert!(!handle.get_context_history(plain, 10).await.unwrap().is_empty());
                 let (observer, mut rx) = context_feed_channel(64);
                 handle.subscribe_context(plain, observer).await.unwrap();
                 rig.plant(plain, &format!("live-{who}"));
@@ -1295,19 +1284,20 @@ mod input_authority {
         });
     }
 
-    /// The streaming `execute` door and the REPL door, asked on each invocation.
-    /// The streaming door takes the shell door's rule (the owner's user key, or
-    /// the connection's own seat); the REPL takes the owner's user key alone.
-    /// Either refusal reads as a context that is not there.
-    mod streaming_and_repl_doors {
+    /// The shell door and the REPL door, asked on each invocation. The shell
+    /// door takes the owner's user key or the connection's own seat; the REPL
+    /// takes the owner's user key alone. Either refusal reads as a context that
+    /// is not there.
+    mod shell_and_repl_doors {
         use super::*;
+        use kaijutsu_types::BlockId;
         use kaijutsu_kernel::mcp::{AskSpec, CallContext, GlobPattern, Hook, HookAction, HookBody, HookEntry, HookId, KernelCallParams, KernelToolResult, McpResult};
 
-        /// Join `ctx` as `who` and run on the streaming door.
-        async fn streaming(rig: &Rig, who: &'static str, ctx: ContextId) -> Result<u64, RpcError> {
+        /// Join `ctx` as `who` and run on the shell door.
+        async fn shell(rig: &Rig, who: &'static str, ctx: ContextId) -> Result<BlockId, RpcError> {
             let key = rig.session(who).await;
             key.join_context(ctx, who).await.expect("joining names a context, it does not run in it");
-            key.execute("echo through-the-stream").await
+            key.shell_execute("echo through-the-shell", ctx, false).await
         }
 
         /// Attach as `who` and run on the REPL door.
@@ -1325,8 +1315,8 @@ mod input_authority {
                 let ctx = rig.ordinary(&amy, "owned-by-amy").await;
                 let before = rig.state_of(ctx);
                 for who in ["bob", "unknown", "mcp"] {
-                    let said = said(streaming(&rig, who, ctx).await);
-                    assert!(said.contains("context not found"), "{who}: streaming: {said}");
+                    let said = said(shell(&rig, who, ctx).await);
+                    assert!(said.contains("context not found"), "{who}: shell: {said}");
                     let refused = repl(&rig, who, ctx).await;
                     assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{who}: repl: {refused:?}");
                 }
@@ -1340,21 +1330,23 @@ mod input_authority {
                 let rig = Rig::new(vec![]).await;
                 let amy = rig.session("user").await;
                 let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-                streaming(&rig, "user", ctx).await.expect("the owner's user key runs a streaming command");
+                shell(&rig, "user", ctx).await.expect("the owner's user key runs a shell command");
                 let entry = repl(&rig, "user", ctx).await.expect("the owner's user key runs the REPL");
                 assert!(entry.contains("through-the-repl"), "{entry}");
             });
         }
 
-        /// The seat is the shell door's second way in, so the streaming door
-        /// takes it. The REPL is a person's terminal and does not.
+        /// The seat is the shell door's second way in. The REPL is a person's
+        /// terminal and does not take it.
         #[test]
-        fn the_agents_own_seat_runs_the_streaming_door_and_not_the_repl() {
+        fn the_agents_own_seat_runs_the_shell_door_and_not_the_repl() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
                 let amy = rig.session("user").await;
                 let ctx = rig.ordinary(&amy, "agent-seat").await;
-                streaming(&rig, "agent", ctx).await.expect("the agent's own seat runs a streaming command");
+                let seat = rig.session("agent").await;
+                let (_, output, status) = common::shell_exec_wait(&seat, "echo through-the-shell", ctx).await;
+                assert_eq!(status, Status::Done, "the agent's own seat runs a shell command: {output}");
                 let before = rig.state_of(ctx);
                 let refused = repl(&rig, "agent", ctx).await;
                 assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "repl: {refused:?}");
@@ -1498,10 +1490,10 @@ mod input_authority {
                 let key = rig.session("user").await;
                 key.join_context(ctx, "user").await.unwrap();
                 let attached = key.repl_attach(ctx, "user").await.unwrap();
-                key.execute("echo first").await.expect("allowed before the demotion");
+                key.shell_execute("echo first", ctx, false).await.expect("allowed before the demotion");
                 key.repl_exec(attached.repl_id, "echo first").await.expect("allowed before the demotion");
                 rig.set_role("user", KeyRole::Unknown);
-                let said = said(key.execute("echo second").await);
+                let said = said(key.shell_execute("echo second", ctx, false).await);
                 assert!(said.contains("context not found"), "{said}");
                 let refused = key.repl_exec(attached.repl_id, "echo second").await;
                 assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{refused:?}");
@@ -1570,7 +1562,7 @@ mod input_authority {
                         context_id: legacy, label: Some("legacy-console".into()), system_prompt: None,
                         context_state: ContextState::Live, created_at: now_millis() as i64,
                         created_by: bob, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-                        preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+                        preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
                         demoted_at: None, paused_at: None, origin_host: None, performer: None,
                         supervisor_ctx: None, persona: None, board_id: None,
                     },
@@ -2103,6 +2095,9 @@ mod input_authority {
                 let key = rig.session("unknown").await;
                 said(key.execute_kj_quiet(ctx, &argv(&["context", "create", "x", "--name", "help"])).await);
                 said(key.execute_kj_quiet(ctx, &argv(&["context", "rename", "help", "--context", &ctx.to_hex()])).await);
+                said(key.execute_kj_quiet(ctx, &argv(&["context", "rename", "help"])).await);
+                said(key.execute_kj_quiet(ctx, &argv(&["context", "create", "help"])).await);
+                said(key.execute_kj_quiet(ctx, &argv(&["drift", "push", ".", "please", "help"])).await);
                 assert_eq!(rig.kernel.kernel_db.lock().list_all_contexts().unwrap().len(), contexts);
             });
         }
@@ -2314,7 +2309,7 @@ mod input_authority {
                         context_id: console, label: Some(format!("{name}-console")), system_prompt: None,
                         context_state: ContextState::Live, created_at: now_millis() as i64,
                         created_by: person, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-                        preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+                        preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
                         demoted_at: None, paused_at: None, origin_host: None, performer: None,
                         supervisor_ctx: None, persona: None, board_id: None,
                     },
@@ -2656,27 +2651,22 @@ mod input_authority {
             });
         }
 
-        /// The streaming `execute` and the kernel REPL run `kj` as the connection's
-        /// principal without the shell gate. The ledger decision itself must still
-        /// need the user key there.
+        /// The kernel REPL runs `kj` as the connection's principal, so a key
+        /// that is not the owner's user key is refused at attach and never
+        /// reaches the ledger through it.
         #[test]
-        fn the_streaming_and_repl_doors_cannot_decide_a_held_drift_without_the_user_key() {
+        fn the_repl_door_cannot_decide_a_held_drift_without_the_user_key() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
                 let owner = rig.session("user").await;
-                let (asks, hers) = held(&rig, &owner, 2).await;
+                let (asks, hers) = held(&rig, &owner, 1).await;
                 for who in ["unknown", "mcp"] {
                     let key = rig.session(who).await;
-                    let joined = key.join_context(hers, who).await;
-                    let _ = (joined.is_ok(), key.execute(&format!("kj ledger allow {}", asks[0])).await);
-                    if let Ok(repl) = key.repl_attach(hers, who).await {
-                        let _ = key.repl_exec(repl.repl_id, &format!("kj ledger deny {}", asks[1])).await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let attach = key.repl_attach(hers, who).await;
+                    assert!(attach.as_ref().is_err_and(|e| e.to_string().contains("context not found")),
+                        "{who}: attach must be refused: {:?}", attach.map(|snapshot| snapshot.repl_id));
                 }
-                for ask in &asks {
-                    assert_eq!(status(&rig, ask), "pending", "{ask} was decided through the streaming or REPL door");
-                }
+                assert_eq!(status(&rig, &asks[0]), "pending");
             });
         }
 
@@ -2831,7 +2821,7 @@ mod wake_combined {
                     context_state: ContextState::Live, created_at: now_millis() as i64,
                     created_by: self.amy, forked_from: Some(assist), fork_kind: None, archived_at: None,
                     workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None,
-                    promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: Some(actor),
+                    promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None, performer: Some(actor),
                     supervisor_ctx: None, persona: None, board_id: None,
                 },
                 workspace,
@@ -2930,13 +2920,13 @@ mod wake_combined {
             for who in strangers {
                 let handle = rig.session(who).await;
                 let (cb, rx) = block_events_channel(256, MidiExchangeSlot::new());
-                handle.subscribe_blocks(cb).await.unwrap();
+                handle.subscribe_blocks_filtered(cb, &Default::default(), &format!("all-{who}")).await.unwrap();
                 let (feed, feed_rx) = context_feed_channel(64);
                 handle.subscribe_context(assist, feed).await.expect("a refused subscribe looks like any other");
                 taps.push((who, handle, rx, feed_rx));
             }
             let (cb, mut owner_rx) = block_events_channel(256, MidiExchangeSlot::new());
-            owner.subscribe_blocks(cb).await.unwrap();
+            owner.subscribe_blocks_filtered(cb, &Default::default(), "all-owner").await.unwrap();
 
             let before = [rig.w_state(assist), rig.w_state(copy), rig.w_state(sender)];
             let known: Vec<BlockId> = [assist, copy].iter().flat_map(|c| rig.w_snapshots(*c)).map(|b| b.id).collect();
@@ -2974,7 +2964,6 @@ mod wake_combined {
             for (who, handle, rx, feed_rx) in &mut taps {
                 for target in [assist, copy] {
                     assert!(handle.get_blocks(target, &BlockQuery::All).await.is_err(), "{who}: get_blocks {target}");
-                    assert!(handle.get_context_history(target, 10).await.is_err(), "{who}: history {target}");
                     assert!(!handle.list_contexts().await.unwrap().iter().any(|c| c.id == target), "{who}: listed {target}");
                     for id in [secret, copy_secret] {
                         let (code, said) = kj(handle, sender, &["block", "read", &id.to_key()]).await;
@@ -2990,10 +2979,6 @@ mod wake_combined {
                 let asks = handle.list_asks(&AskFilter::default()).await.unwrap().asks;
                 assert!(asks.iter().all(|a| !a.description.contains(AMBER) && !(a.origin == AskOrigin::Drift && (a.context_id == Some(assist) || a.context_id == Some(copy)))),
                     "{who}: an ask exposes the assist or a held drift into it: {asks:?}");
-                // Semantic search, where an index exists, names neither context nor its text.
-                if let Ok(found) = handle.search_similar(AMBER, 10).await {
-                    assert!(found.iter().all(|f| f.context_id != assist && f.context_id != copy), "{who}: search found the assist");
-                }
             }
             // Control: the owner's user key reads all of it and it sees the live feed.
             let blocks = owner.get_blocks(assist, &BlockQuery::All).await.unwrap();
@@ -3322,11 +3307,8 @@ mod wake_combined {
                 out += &seen(&handle.get_blocks(console, &query).await);
             }
             out += &seen(&handle.get_blocks_versioned(console, &BlockQuery::All).await);
-            out += &seen(&handle.get_context_history(console, 100).await);
             out += &seen(&handle.get_context_version(console).await);
             out += &seen(&handle.list_contexts().await);
-            out += &seen(&handle.search_similar("HP-PENDING", 10).await);
-            out += &seen(&handle.get_neighbors(console, 10).await);
             for view in [kaijutsu_types::AskView::Queue, kaijutsu_types::AskView::History] {
                 out += &seen(&handle.list_asks(&AskFilter { view, ..Default::default() }).await);
             }
@@ -3441,7 +3423,7 @@ mod wake_combined {
             handle.subscribe_context(w.rig.console, observer).await.unwrap();
             said += &drain_feed(&mut feed).await;
             let (cb, mut rx) = block_events_channel(256, MidiExchangeSlot::new());
-            handle.subscribe_blocks(cb).await.unwrap();
+            handle.subscribe_blocks_filtered(cb, &Default::default(), &format!("all-{who}")).await.unwrap();
             said += &format!("{:?}", drain_firehose(&mut rx).await);
             said
         }
@@ -3565,23 +3547,20 @@ mod wake_combined {
                     let handle = w.rig.session(who).await;
                     let (observer, feed) = context_feed_channel(256);
                     handle.subscribe_context(w.rig.console, observer).await.unwrap();
-                    let (all_cb, all_rx) = block_events_channel(256, MidiExchangeSlot::new());
-                    handle.subscribe_blocks(all_cb).await.unwrap();
                     let (filtered_cb, filtered_rx) = block_events_channel(256, MidiExchangeSlot::new());
                     handle.subscribe_blocks_filtered(filtered_cb, &filter, &format!("held-tap-{who}")).await.unwrap();
-                    taps.push((who, feed, all_rx, filtered_rx));
+                    taps.push((who, feed, filtered_rx));
                 }
                 let mut requested = w.rig.kernel.kernel.turn_flows().subscribe("turn.requested");
                 let console_hex = w.rig.console.to_hex();
                 let (code, said) = kj(&w.agent, w.sender, &["drift", "push", &console_hex, LIVE]).await;
                 assert_eq!(code, 0, "{said}");
-                for (who, mut feed, mut all_rx, mut filtered_rx) in taps {
+                for (who, mut feed, mut filtered_rx) in taps {
                     let feed = drain_feed(&mut feed).await;
                     // The sender's own command block holds what it typed; the console's events are the question.
                     let console = w.rig.console;
-                    let all: Vec<_> = drain_firehose(&mut all_rx).await.into_iter().filter(|(c, _)| *c == console).collect();
                     let filtered: Vec<_> = drain_firehose(&mut filtered_rx).await.into_iter().filter(|(c, _)| *c == console).collect();
-                    let firehose = format!("{all:?}{filtered:?}");
+                    let firehose = format!("{filtered:?}");
                     if who == "user" {
                         assert!(feed.contains(LIVE), "the owner's feed carries the body: {feed}");
                         assert!(firehose.contains(LIVE), "the owner's firehoses carry the body: {firehose}");
@@ -3623,11 +3602,9 @@ mod wake_combined {
                     let handle = w.rig.session(who).await;
                     let (observer, feed) = context_feed_channel(256);
                     handle.subscribe_context(w.rig.console, observer).await.unwrap();
-                    let (all_cb, all_rx) = block_events_channel(256, MidiExchangeSlot::new());
-                    handle.subscribe_blocks(all_cb).await.unwrap();
                     let (filtered_cb, filtered_rx) = block_events_channel(256, MidiExchangeSlot::new());
                     handle.subscribe_blocks_filtered(filtered_cb, &filter, &format!("suffix-tap-{who}")).await.unwrap();
-                    taps.push((who, feed, all_rx, filtered_rx));
+                    taps.push((who, feed, filtered_rx));
                 }
                 let bus = w.rig.kernel.kernel.block_flows();
                 // A feed expects the context's versions in order.
@@ -3643,10 +3620,10 @@ mod wake_combined {
                         version, source: Default::default(),
                     });
                 }
-                for (who, mut feed, mut all_rx, mut filtered_rx) in taps {
+                for (who, mut feed, mut filtered_rx) in taps {
                     let feed = drain_feed(&mut feed).await;
                     let mut firehose = String::new();
-                    for rx in [&mut all_rx, &mut filtered_rx] {
+                    for rx in [&mut filtered_rx] {
                         while let Ok(Ok(event)) = tokio::time::timeout(QUIET, rx.recv()).await {
                             firehose += &format!("{event:?}");
                         }

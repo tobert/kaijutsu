@@ -828,6 +828,7 @@ CREATE TABLE contexts (
     preset_id    BLOB REFERENCES presets(preset_id) ON DELETE SET NULL,
     last_activity_at INTEGER,
     promoted_at  INTEGER,
+    pinned_slot  INTEGER CHECK (pinned_slot BETWEEN 0 AND 9),
     demoted_at   INTEGER,
     paused_at    INTEGER,
     -- Advisory hostname the registering client self-reported at creation
@@ -1610,8 +1611,8 @@ INSERT INTO context_usage VALUES(X'01010101010101010101010101010101', 'provider-
 INSERT INTO context_usage VALUES(X'02020202020202020202020202020202', 'provider-2', 'model-2', 2, 2, 2, 2, 2, 2, 2);
 INSERT INTO context_watches VALUES(1, X'01010101010101010101010101010101', 'kind-1', 'target-1', 'host_path-1', X'01010101010101010101010101010101', 1, 1, 1, 1, 1, 1, 1);
 INSERT INTO context_watches VALUES(2, X'02020202020202020202020202020202', 'kind-2', 'target-2', 'host_path-2', X'02020202020202020202020202020202', 2, 2, 2, 2, 2, 2, 2);
-INSERT INTO contexts VALUES(X'01010101010101010101010101010101', 'label-1', 'system_prompt-1', 'archived', 1, X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'fork_kind-1', 1, 1, X'01010101010101010101010101010101', X'01010101010101010101010101010101', 1, 1, 1, 1, 'origin_host-1', X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'persona-1', X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'placement-1');
-INSERT INTO contexts VALUES(X'02020202020202020202020202020202', 'label-2', 'system_prompt-2', 'archived', 2, X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'fork_kind-2', 2, 2, X'02020202020202020202020202020202', X'02020202020202020202020202020202', 2, 2, 2, 2, 'origin_host-2', X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'persona-2', X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'placement-2');
+INSERT INTO contexts VALUES(X'01010101010101010101010101010101', 'label-1', 'system_prompt-1', 'context_state-1', 1, X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'fork_kind-1', 1, 1, X'01010101010101010101010101010101', X'01010101010101010101010101010101', 1, 1, 1, 1, 1, 'origin_host-1', X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'persona-1', X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'placement-1');
+INSERT INTO contexts VALUES(X'02020202020202020202020202020202', 'label-2', 'system_prompt-2', 'context_state-2', 2, X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'fork_kind-2', 2, 2, X'02020202020202020202020202020202', X'02020202020202020202020202020202', 2, 2, 2, 2, 2, 'origin_host-2', X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'persona-2', X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'placement-2');
 INSERT INTO council_assessments VALUES(X'01010101010101010101010101010101', 'verdict-1', 'risk_level-1', 'user_authorization-1', 'rationale-1');
 INSERT INTO council_assessments VALUES(X'02020202020202020202020202020202', 'verdict-2', 'risk_level-2', 'user_authorization-2', 'rationale-2');
 INSERT INTO council_control_text VALUES(X'01010101010101010101010101010101', 1, 'location-1', 'token-1');
@@ -1664,19 +1665,8 @@ INSERT INTO hooks VALUES('hook_id-1', 'phase-1', 1, 1, 'match_instance-1', 'matc
 INSERT INTO hooks VALUES('hook_id-2', 'phase-2', 2, 2, 'match_instance-2', 'match_tool-2', X'02020202020202020202020202020202', 'match_principal-2', 'action_kind-2', 'action_builtin_name-2', 'action_kaish_body-2', 'action_kaish_script_id-2', 'action_kaish_path-2', 'action_result_text-2', 2, 'action_deny_reason-2', 'action_log_target-2', 'action_log_level-2', 'action_ask_description-2', 2);
 INSERT INTO internal_actors VALUES(X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'kind-1');
 INSERT INTO internal_actors VALUES(X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'kind-2');
-INSERT INTO kernel VALUES(1, X'01A2B02351D5747991FB6118A4418940', X'5948B21120F65695A6C06C272D25FB02', NULL, 1798251434453);
-INSERT INTO kernel_migrations VALUES('console-label-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('context-shadows-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('council-backends-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('grant-house-capability-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('rc-dir-actor-cutover-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('rc-dir-backfill-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('rc-dir-rename-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('schema-floor-v1', 1798251434455);
-INSERT INTO kernel_migrations VALUES('shell-facade-swap-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('slot-roles-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('supervise-capability-v1', 1798251434447);
-INSERT INTO kernel_migrations VALUES('type-melt-v1', 1798251434447);
+INSERT INTO kernel VALUES(1, X'01A2B07767EF7230A760DD399E5F9542', X'5948B21120F65695A6C06C272D25FB02', NULL, 1798256945135);
+INSERT INTO kernel_migrations VALUES('schema-floor-v1', 1798256945138);
 INSERT INTO ledger_generation VALUES(1, 200);
 INSERT INTO model_aliases VALUES('alias-1', X'01010101010101010101010101010101', 'model-1');
 INSERT INTO model_aliases VALUES('alias-2', X'02020202020202020202020202020202', 'model-2');
@@ -1873,6 +1863,8 @@ CREATE UNIQUE INDEX idx_contexts_label
     ON contexts(label) WHERE label IS NOT NULL AND archived_at IS NULL;
 CREATE INDEX idx_contexts_performer
                  ON contexts(performer) WHERE performer IS NOT NULL;
+CREATE UNIQUE INDEX idx_contexts_pinned_slot
+                 ON contexts(pinned_slot) WHERE pinned_slot IS NOT NULL AND archived_at IS NULL;
 CREATE INDEX idx_contexts_senpai
                  ON contexts(senpai_ctx) WHERE senpai_ctx IS NOT NULL;
 CREATE INDEX idx_contexts_workspace

@@ -272,20 +272,6 @@ impl RpcClient {
         })
     }
 
-    /// List available kernels
-    #[tracing::instrument(skip(self), name = "rpc_client.list_kernels")]
-    pub async fn list_kernels(&self) -> Result<Vec<KernelInfo>, RpcError> {
-        let request = self.world.list_kernels_request();
-        let response = request.send().promise.await?;
-        let kernels = response.get()?.get_kernels()?;
-
-        let mut result = Vec::with_capacity(kernels.len() as usize);
-        for kernel in kernels.iter() {
-            result.push(parse_kernel_info(&kernel)?);
-        }
-        Ok(result)
-    }
-
     /// Bind to the server's kernel, returning the shared kernel capability and ID.
     /// No per-client state is attached; attach lifecycle lives at `kj attach` and `attach_peer`.
     #[tracing::instrument(skip(self), name = "rpc_client.bind_kernel")]
@@ -323,15 +309,6 @@ pub struct Identity {
     pub display_name: String,
     /// Authenticated principal (server-stamped).
     pub principal_id: PrincipalId,
-}
-
-#[derive(Debug, Clone)]
-pub struct KernelInfo {
-    pub id: KernelId,
-    pub name: String,
-    pub user_count: u32,
-    pub agent_count: u32,
-    pub contexts: Vec<ContextInfo>,
 }
 
 /// An attached peer reported by `listPeers` (no `instance`, so windows sharing a nick are indistinguishable).
@@ -379,6 +356,8 @@ pub struct ContextInfo {
     pub track_id: Option<String>,
     /// Unix-millis of explicit ring-0 promote (first-write-wins server-side; 0 on wire -> `None`).
     pub promoted_at: Option<u64>,
+    /// Reserved roster digit (0–9), absent for automatic and legacy placement.
+    pub pinned_slot: Option<u8>,
     /// Unix-millis of explicit push to demoted ring (0 on wire -> `None`).
     pub demoted_at: Option<u64>,
     /// Unix-millis of suspend-activity flag (design-only; no behavioral gating wired yet).
@@ -523,48 +502,6 @@ pub struct SkillMetadata {
     pub uri: String,
 }
 
-/// A context returned by semantic search (`search_similar`) or neighbor lookup
-/// (`get_neighbors`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SimilarContext {
-    pub context_id: ContextId,
-    /// Cosine similarity in `[0.0, 1.0]`.
-    pub score: f32,
-    /// Context label, or empty string if the kernel had none.
-    pub label: String,
-}
-
-/// A semantic cluster of contexts (`get_clusters`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContextCluster {
-    pub cluster_id: u32,
-    pub context_ids: Vec<ContextId>,
-    /// Kernel-synthesized label (top shared keyword), or empty string if none.
-    pub label: String,
-}
-
-/// Preset template info from the server. A preset holds fork filters and
-/// names no model.
-#[derive(Debug, Clone)]
-pub struct PresetInfo {
-    pub id: Vec<u8>,
-    pub label: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct KernelConfig {
-    pub name: String,
-    pub mounts: Vec<MountSpec>,
-}
-
-#[derive(Debug, Clone)]
-pub struct MountSpec {
-    pub path: String,
-    pub source: String,
-    pub writable: bool,
-}
-
 /// `ping` answer: kernel id plus the kernel's wallclock (`docs/time.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PingReply {
@@ -594,21 +531,6 @@ pub struct KernelHandle {
 }
 
 impl KernelHandle {
-    /// Get kernel info
-    #[tracing::instrument(skip(self), name = "rpc_client.get_info")]
-    pub async fn get_info(&self) -> Result<KernelInfo, RpcError> {
-        let mut request = self.kernel.get_info_request();
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let info = response.get()?.get_info()?;
-        parse_kernel_info(&info)
-    }
-
     /// Cheap liveness probe and clock sample; a `kernel_id` mismatch triggers reconnect.
     #[tracing::instrument(skip(self), name = "rpc_client.ping")]
     pub async fn ping(&self) -> Result<PingReply, RpcError> {
@@ -707,89 +629,6 @@ impl KernelHandle {
         Ok(response.get()?.get_content()?.to_string()?)
     }
 
-    /// Semantic search: find contexts similar to a free-text query.
-    ///
-    /// Returns up to `k` results ranked by cosine similarity. Returns an error
-    /// when the kernel's semantic index is unavailable.
-    #[tracing::instrument(skip(self, query), name = "rpc_client.search_similar")]
-    pub async fn search_similar(
-        &self,
-        query: &str,
-        k: u32,
-    ) -> Result<Vec<SimilarContext>, RpcError> {
-        let mut request = self.kernel.search_similar_request();
-        request.get().set_query(query);
-        request.get().set_k(k);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let results = response.get()?.get_results()?;
-        let mut out = Vec::with_capacity(results.len() as usize);
-        for r in results.iter() {
-            out.push(parse_similar_context(&r)?);
-        }
-        Ok(out)
-    }
-
-    /// Find contexts semantically similar to a given context.
-    ///
-    /// Returns up to `k` neighbors ranked by cosine similarity. Empty when the
-    /// kernel has no semantic index.
-    #[tracing::instrument(skip(self), name = "rpc_client.get_neighbors")]
-    pub async fn get_neighbors(
-        &self,
-        context_id: ContextId,
-        k: u32,
-    ) -> Result<Vec<SimilarContext>, RpcError> {
-        let mut request = self.kernel.get_neighbors_request();
-        request.get().set_context_id(context_id.as_bytes());
-        request.get().set_k(k);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let results = response.get()?.get_results()?;
-        let mut out = Vec::with_capacity(results.len() as usize);
-        for r in results.iter() {
-            out.push(parse_similar_context(&r)?);
-        }
-        Ok(out)
-    }
-
-    /// Group contexts into semantic clusters.
-    ///
-    /// Only clusters with at least `min_cluster_size` members are returned; each
-    /// carries a kernel-synthesized [`label`](ContextCluster::label). Empty when
-    /// the kernel has no semantic index.
-    #[tracing::instrument(skip(self), name = "rpc_client.get_clusters")]
-    pub async fn get_clusters(
-        &self,
-        min_cluster_size: u32,
-    ) -> Result<Vec<ContextCluster>, RpcError> {
-        let mut request = self.kernel.get_clusters_request();
-        request.get().set_min_cluster_size(min_cluster_size);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let clusters = response.get()?.get_clusters()?;
-        let mut out = Vec::with_capacity(clusters.len() as usize);
-        for c in clusters.iter() {
-            out.push(parse_context_cluster(&c)?);
-        }
-        Ok(out)
-    }
-
     /// Resolve a label directly against `KernelDb` (indexed lookup; reaches archived contexts too).
     #[tracing::instrument(skip(self), name = "rpc_client.resolve_context_label")]
     pub async fn resolve_context_label(&self, label: &str) -> Result<Option<ContextInfo>, RpcError> {
@@ -833,27 +672,7 @@ impl KernelHandle {
         parse_context_id(response.get()?.get_context_id()?)
     }
 
-    // kaish execution methods
-
-    /// Execute code in the kernel
-    #[tracing::instrument(skip(self, code), name = "rpc_client.execute")]
-    pub async fn execute(&self, code: &str) -> Result<u64, RpcError> {
-        let mut request = self.kernel.execute_request();
-        request.get().set_code(code);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        match response.get()?.get_outcome()?.which()? {
-            crate::kaijutsu_capnp::execute_outcome::Ok(exec_id) => Ok(exec_id),
-            crate::kaijutsu_capnp::execute_outcome::Refused(r) => {
-                Err(RpcError::Refused(refusal_from_capnp(r?)?))
-            }
-        }
-    }
+    // Shell
 
     /// Execute shell command with block output (kaish REPL mode)
     ///
@@ -973,114 +792,12 @@ impl KernelHandle {
         Ok(response.get()?.get_ack_version())
     }
 
-    /// Subscribe to output events from `execute()` RPCs.
-    ///
-    /// Returns an unbounded receiver that yields stdout, stderr, and exit code
-    /// events tagged with their exec_id. The subscription is persistent for
-    /// the lifetime of the RPC connection.
-    #[tracing::instrument(skip(self), name = "rpc_client.subscribe_output")]
-    pub async fn subscribe_output(
-        &self,
-    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<crate::subscriptions::OutputEvent>, RpcError>
-    {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let forwarder = crate::subscriptions::KernelOutputForwarder { tx };
-        let callback: crate::kaijutsu_capnp::kernel_output::Client =
-            capnp_rpc::new_client(forwarder);
-        let mut request = self.kernel.subscribe_output_request();
-        request.get().set_callback(callback);
-        request.send().promise.await?;
-        Ok(rx)
-    }
-
-    /// Interrupt an execution
-    #[tracing::instrument(skip(self), name = "rpc_client.interrupt")]
-    pub async fn interrupt(&self, exec_id: u64) -> Result<(), RpcError> {
-        let mut request = self.kernel.interrupt_request();
-        request.get().set_exec_id(exec_id);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
-
-    /// Get completions
-    #[tracing::instrument(skip(self, partial), name = "rpc_client.complete")]
-    pub async fn complete(&self, partial: &str, cursor: u32) -> Result<Vec<Completion>, RpcError> {
-        let mut request = self.kernel.complete_request();
-        request.get().set_partial(partial);
-        request.get().set_cursor(cursor);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let completions = response.get()?.get_completions()?;
-
-        let mut result = Vec::with_capacity(completions.len() as usize);
-        for c in completions.iter() {
-            result.push(Completion {
-                text: c.get_text()?.to_string()?,
-                display_text: c.get_display_text()?.to_string()?,
-                kind: CompletionKind::from_capnp(c.get_kind()?),
-            });
-        }
-        Ok(result)
-    }
-
-    /// Get command history
-    #[tracing::instrument(skip(self), name = "rpc_client.get_command_history")]
-    pub async fn get_command_history(&self, limit: u32) -> Result<Vec<HistoryEntry>, RpcError> {
-        let mut request = self.kernel.get_command_history_request();
-        request.get().set_limit(limit);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let entries = response.get()?.get_entries()?;
-
-        let mut result = Vec::with_capacity(entries.len() as usize);
-        for e in entries.iter() {
-            result.push(HistoryEntry {
-                id: e.get_id(),
-                code: e.get_code()?.to_string()?,
-                timestamp: e.get_timestamp(),
-            });
-        }
-        Ok(result)
-    }
-
     /// Detach from the kernel
     #[tracing::instrument(skip(self), name = "rpc_client.detach")]
     pub async fn detach(self) -> Result<(), RpcError> {
         let request = self.kernel.detach_peer_request();
         request.send().promise.await?;
         Ok(())
-    }
-
-    /// No-op kept for wire compatibility; returns `(0, 0)`.
-    #[tracing::instrument(skip(self), name = "rpc_client.compact_context")]
-    pub async fn compact_context(&self, context_id: ContextId) -> Result<(u64, u64), RpcError> {
-        let mut request = self.kernel.compact_context_request();
-        request.get().set_context_id(context_id.as_bytes());
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let r = response.get()?;
-        Ok((r.get_new_size(), r.get_generation()))
     }
 
     /// Fetch blocks by query, dropping the context version.
@@ -1197,20 +914,6 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         Ok(response.get()?.get_prompt_id()?.to_string()?)
-    }
-
-    /// Subscribe to block events (for LLM streaming updates)
-    ///
-    /// The callback will receive block insertions, edits, and other events.
-    #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_blocks")]
-    pub async fn subscribe_blocks(
-        &self,
-        callback: crate::kaijutsu_capnp::block_events::Client,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_blocks_request();
-        request.get().set_callback(callback);
-        request.send().promise.await?;
-        Ok(())
     }
 
     /// Subscribe to one context's change feed.
@@ -1483,89 +1186,6 @@ impl KernelHandle {
         Ok(result)
     }
 
-    // =========================================================================
-    // MCP Resource operations (push-first with caching)
-    // =========================================================================
-
-    /// List resources from an MCP server
-    ///
-    /// Returns a list of resources available from the specified server.
-    /// Results may be cached on the server for efficiency.
-    #[tracing::instrument(skip(self), name = "rpc_client.list_mcp_resources")]
-    pub async fn list_mcp_resources(&self, server: &str) -> Result<Vec<McpResource>, RpcError> {
-        let mut request = self.kernel.list_mcp_resources_request();
-        request.get().set_server(server);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let resources = response.get()?.get_resources()?;
-
-        let mut result = Vec::with_capacity(resources.len() as usize);
-        for r in resources.iter() {
-            result.push(McpResource {
-                uri: r.get_uri()?.to_string()?,
-                name: r.get_name()?.to_string()?,
-                description: if r.get_has_description() {
-                    Some(r.get_description()?.to_string()?)
-                } else {
-                    None
-                },
-                mime_type: if r.get_has_mime_type() {
-                    Some(r.get_mime_type()?.to_string()?)
-                } else {
-                    None
-                },
-            });
-        }
-        Ok(result)
-    }
-
-    /// Subscribe to MCP resource events.
-    ///
-    /// `instance` is the client's stable per-session UUID — see
-    /// `subscribe_blocks_filtered` for dedupe semantics.
-    #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_mcp_resources")]
-    pub async fn subscribe_mcp_resources(
-        &self,
-        callback: crate::kaijutsu_capnp::resource_events::Client,
-        instance: &str,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_mcp_resources_request();
-        {
-            let mut params = request.get();
-            params.set_callback(callback);
-            params.set_instance(instance);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
-
-    /// Subscribe to MCP elicitation requests.
-    ///
-    /// `instance` is the client's stable per-session UUID — see
-    /// `subscribe_blocks_filtered` for dedupe semantics. Elicitation
-    /// subscriptions are per-connection on the server today, so dedupe is
-    /// a no-op there; the parameter exists for protocol uniformity.
-    #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_mcp_elicitations")]
-    pub async fn subscribe_mcp_elicitations(
-        &self,
-        callback: crate::kaijutsu_capnp::elicitation_events::Client,
-        instance: &str,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_mcp_elicitations_request();
-        {
-            let mut params = request.get();
-            params.set_callback(callback);
-            params.set_instance(instance);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
-
     /// Subscribe to the kernel-wide ledger push: every ask that changed
     /// after `since_generation`, then each later change. Pass the generation
     /// a [`Self::list_asks`] returned so nothing between the two is lost.
@@ -1786,47 +1406,6 @@ impl KernelHandle {
     // Timeline / Fork operations
     // =========================================================================
 
-    /// Get document history (version snapshots).
-    ///
-    /// Returns a list of version snapshots for timeline navigation.
-    #[tracing::instrument(skip(self), name = "rpc_client.get_context_history")]
-    pub async fn get_context_history(
-        &self,
-        context_id: ContextId,
-        limit: u32,
-    ) -> Result<Vec<VersionSnapshot>, RpcError> {
-        let mut request = self.kernel.get_context_history_request();
-        {
-            let mut params = request.get();
-            params.set_context_id(context_id.as_bytes());
-            params.set_limit(limit);
-        }
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let snapshots = response.get()?.get_snapshots()?;
-
-        let mut result = Vec::with_capacity(snapshots.len() as usize);
-        for snap in snapshots.iter() {
-            result.push(VersionSnapshot {
-                version: snap.get_version(),
-                timestamp: snap.get_timestamp(),
-                block_count: snap.get_block_count(),
-                change_kind: match snap.get_change_kind()? {
-                    crate::kaijutsu_capnp::ChangeKind::BlockAdded => "block_added".to_string(),
-                    crate::kaijutsu_capnp::ChangeKind::BlockDeleted => "block_deleted".to_string(),
-                    crate::kaijutsu_capnp::ChangeKind::Edit => "edit".to_string(),
-                    crate::kaijutsu_capnp::ChangeKind::StatusChange => "status_change".to_string(),
-                },
-            });
-        }
-        Ok(result)
-    }
-
     // ========================================================================
     // Drift: Cross-Context Communication
     // ========================================================================
@@ -1885,16 +1464,6 @@ impl KernelHandle {
         request.get().set_staged_id(staged_id);
         let response = request.send().promise.await?;
         Ok(response.get()?.get_success())
-    }
-
-    /// Rename a context's human-friendly label.
-    #[tracing::instrument(skip(self), name = "rpc_client.rename_context")]
-    pub async fn rename_context(&self, context_id: ContextId, label: &str) -> Result<(), RpcError> {
-        let mut request = self.kernel.rename_context_request();
-        request.get().set_context_id(context_id.as_bytes());
-        request.get().set_label(label);
-        request.send().promise.await?;
-        Ok(())
     }
 
     /// Author one block over RPC — no separate replication step required.
@@ -2019,10 +1588,11 @@ impl KernelHandle {
     // Context Interrupt
     // =========================================================================
 
-    /// Interrupt a running LLM stream or shell jobs for a context.
+    /// Interrupt a context's turns.
     ///
     /// `immediate=false` → soft interrupt (stop after current tool turn).
-    /// `immediate=true`  → hard interrupt (abort stream + kill kaish jobs).
+    /// `immediate=true`  → hard interrupt (abort the stream and cancel the turn's
+    /// tool calls in flight). A `shell_execute` command keeps running.
     /// Returns `false` when the context has no active stream (no-op).
     #[tracing::instrument(skip(self), name = "rpc_client.interrupt_context")]
     pub async fn interrupt_context(
@@ -2046,50 +1616,22 @@ impl KernelHandle {
         Ok(response.get()?.get_success())
     }
 
-    /// List all presets for this kernel.
-    pub async fn list_presets(&self) -> Result<Vec<PresetInfo>, RpcError> {
-        let mut request = self.kernel.list_presets_request();
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let presets = response.get()?.get_presets()?;
-
-        let mut result = Vec::with_capacity(presets.len() as usize);
-        for p in presets.iter() {
-            result.push(PresetInfo {
-                id: p.get_id()?.to_vec(),
-                label: p.get_label()?.to_string()?,
-                description: p.get_description()?.to_string()?,
-            });
-        }
-        Ok(result)
-    }
-
     // =========================================================================
     // Peer roster and audio nodes
     // =========================================================================
 
     /// Announce this client on the kernel's roster. Presence only: the kernel
-    /// never calls back. The `commands` capability the schema still carries is
-    /// an empty server.
+    /// never calls back.
     #[tracing::instrument(skip(self, config), name = "rpc_client.attach_peer")]
     pub async fn attach_peer(
         &self,
         config: &crate::actor::PeerConfig,
     ) -> Result<crate::actor::PeerAttachResult, RpcError> {
-        let commands_client: crate::kaijutsu_capnp::peer_commands::Client =
-            capnp_rpc::new_client(NoPeerCommands);
-
         let mut request = self.kernel.attach_peer_request();
         {
             let mut cfg = request.get().init_config();
             cfg.set_nick(&config.nick);
             cfg.set_instance(&config.instance);
-            request.get().set_commands(commands_client);
         }
 
         let response = request.send().promise.await?;
@@ -2369,55 +1911,6 @@ impl KernelHandle {
         }).collect()
     }
 
-    /// Get a shell variable by name.
-    #[tracing::instrument(skip(self), name = "rpc_client.get_shell_var")]
-    pub async fn get_shell_var(&self, name: &str) -> Result<(Option<ShellValue>, bool), RpcError> {
-        let mut request = self.kernel.get_shell_var_request();
-        request.get().set_name(name);
-        let response = request.send().promise.await?;
-        let result = response.get()?;
-        let found = result.get_found();
-        if found {
-            let value = read_shell_value(result.get_value()?)?;
-            Ok((Some(value), true))
-        } else {
-            Ok((None, false))
-        }
-    }
-
-    /// Set a shell variable.
-    #[tracing::instrument(skip(self, value), name = "rpc_client.set_shell_var")]
-    pub async fn set_shell_var(&self, name: &str, value: &ShellValue) -> Result<(), RpcError> {
-        let mut request = self.kernel.set_shell_var_request();
-        request.get().set_name(name);
-        write_shell_value(request.get().init_value(), value);
-        let response = request.send().promise.await?;
-        let result = response.get()?;
-        if !result.get_success() {
-            let error = result.get_error()?.to_str()?;
-            if !error.is_empty() {
-                return Err(RpcError::ServerError(error.to_string()));
-            }
-        }
-        Ok(())
-    }
-
-    /// List all shell variables with their values.
-    #[tracing::instrument(skip(self), name = "rpc_client.list_shell_vars")]
-    pub async fn list_shell_vars(&self) -> Result<Vec<(String, ShellValue)>, RpcError> {
-        let request = self.kernel.list_shell_vars_request();
-        let response = request.send().promise.await?;
-        let vars = response.get()?.get_vars()?;
-
-        let mut result = Vec::with_capacity(vars.len() as usize);
-        for var in vars.iter() {
-            let name = var.get_name()?.to_string()?;
-            let value = read_shell_value(var.get_value()?)?;
-            result.push((name, value));
-        }
-        Ok(result)
-    }
-
     // Per-client durable view state
 
     /// Record `context_id` as the last-viewed context for `client_id` (upsert).
@@ -2489,9 +1982,7 @@ impl KernelHandle {
     ///
     /// The input document is an ordinary draft block (`Status::Draft`,
     /// ephemeral, one per (context, principal)) read off the per-context
-    /// change feed — not a separate scratchpad. Returns the current content and
-    /// version; `ops` is a legacy wire field kept for schema compatibility
-    /// and carries no meaning today.
+    /// change feed. Returns the current content and version.
     #[tracing::instrument(skip(self), name = "rpc_client.get_input_state")]
     pub async fn get_input_state(&self, context_id: ContextId) -> Result<InputState, RpcError> {
         let mut request = self.kernel.get_input_state_request();
@@ -2506,7 +1997,6 @@ impl KernelHandle {
         let result = response.get()?;
         Ok(InputState {
             content: result.get_content()?.to_string()?,
-            ops: result.get_ops().map(|d| d.to_vec()).unwrap_or_default(),
             version: result.get_version(),
         })
     }
@@ -2688,26 +2178,6 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Clear the input document for a context (discard draft).
-    ///
-    /// The server clears the draft block; there is no dedicated clear event —
-    /// the change rides the ordinary block-event / change-feed stream like
-    /// any other block deletion. Use this for Escape×3 (discard draft) —
-    /// `submit_input` already clears internally.
-    #[tracing::instrument(skip(self), name = "rpc_client.clear_input")]
-    pub async fn clear_input(&self, context_id: ContextId) -> Result<(), RpcError> {
-        let mut request = self.kernel.clear_input_request();
-        request.get().set_context_id(context_id.as_bytes());
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
-
     // VFS
 
     /// Recursive snapshot listing with kernel-clamped depth/cap and generation stamps.
@@ -2820,23 +2290,6 @@ impl KernelHandle {
         let response = request.send().promise.await?;
         Ok(response.get()?.get_written())
     }
-
-    /// Subscribe to VFS activity digests (`interval_ms = 0` uses server default, floored below min).
-    #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_vfs_activity")]
-    pub async fn subscribe_vfs_activity(
-        &self,
-        callback: crate::kaijutsu_capnp::vfs_activity_events::Client,
-        interval_ms: u32,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_vfs_activity_request();
-        {
-            let mut p = request.get();
-            p.set_callback(callback);
-            p.set_interval_ms(interval_ms);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
 }
 
 /// File type of a [`SnapshotNode`].
@@ -2939,67 +2392,6 @@ fn parse_snapshot_node(
         truncated_here: reader.get_truncated_here(),
         denied: reader.get_denied(),
     })
-}
-
-/// One directory entry in a VFS activity digest tick.
-/// `total` is an absolute monotonic count since kernel boot (safe across dropped ticks).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VfsActivityEntry {
-    pub path: String,
-    pub total: u64,
-    pub generation: u64,
-}
-
-/// Parse a capnp `VfsActivityEntry` reader into the owned client struct.
-/// Shared by the push forwarder (`subscriptions.rs`).
-pub(crate) fn parse_vfs_activity_entry(
-    r: crate::kaijutsu_capnp::vfs_activity_entry::Reader<'_>,
-) -> Result<VfsActivityEntry, RpcError> {
-    Ok(VfsActivityEntry {
-        path: r.get_path()?.to_string()?,
-        total: r.get_total(),
-        generation: r.get_generation(),
-    })
-}
-
-/// Read a `ShellValue` from a Cap'n Proto reader.
-fn read_shell_value(
-    reader: crate::kaijutsu_capnp::shell_value::Reader<'_>,
-) -> Result<ShellValue, RpcError> {
-    use crate::kaijutsu_capnp::shell_value;
-    match reader.which().map_err(|e| RpcError::Capnp(e.into()))? {
-        shell_value::Null(()) => Ok(ShellValue::Null),
-        shell_value::Bool(b) => Ok(ShellValue::Bool(b)),
-        shell_value::Int(i) => Ok(ShellValue::Int(i)),
-        shell_value::Float(f) => Ok(ShellValue::Float(f)),
-        shell_value::String(s) => Ok(ShellValue::String(s?.to_string()?)),
-        shell_value::Json(j) => {
-            let json_str = j?.to_str()?;
-            let parsed: serde_json::Value = serde_json::from_str(json_str)
-                .map_err(|e| RpcError::ServerError(format!("invalid JSON: {}", e)))?;
-            Ok(ShellValue::Json(parsed))
-        }
-        shell_value::Bytes(b) => Ok(ShellValue::Bytes(b?.to_vec())),
-        // LEGACY: kaish 0.9 dropped Value::Blob; a `blob` only arrives from an
-        // older peer and carries a path string, so surface it as a String.
-        shell_value::Blob(b) => Ok(ShellValue::String(b?.to_string()?)),
-    }
-}
-
-/// Write a `ShellValue` into a Cap'n Proto builder.
-fn write_shell_value(
-    mut builder: crate::kaijutsu_capnp::shell_value::Builder<'_>,
-    value: &ShellValue,
-) {
-    match value {
-        ShellValue::Null => builder.set_null(()),
-        ShellValue::Bool(b) => builder.set_bool(*b),
-        ShellValue::Int(i) => builder.set_int(*i),
-        ShellValue::Float(f) => builder.set_float(*f),
-        ShellValue::String(s) => builder.set_string(s),
-        ShellValue::Json(j) => builder.set_json(serde_json::to_string(j).unwrap_or_default()),
-        ShellValue::Bytes(b) => builder.set_bytes(b),
-    }
 }
 
 // Block query builders
@@ -3351,33 +2743,6 @@ fn parse_kernel_id(data: &[u8]) -> Result<KernelId, RpcError> {
     })
 }
 
-/// Parse a `SimilarContext` from the wire (search/neighbor results).
-fn parse_similar_context(
-    reader: &crate::kaijutsu_capnp::similar_context::Reader<'_>,
-) -> Result<SimilarContext, RpcError> {
-    Ok(SimilarContext {
-        context_id: parse_context_id(reader.get_context_id()?)?,
-        score: reader.get_score(),
-        label: reader.get_label()?.to_string()?,
-    })
-}
-
-/// Parse a `ContextCluster` from the wire (`get_clusters`).
-fn parse_context_cluster(
-    reader: &crate::kaijutsu_capnp::context_cluster::Reader<'_>,
-) -> Result<ContextCluster, RpcError> {
-    let ids = reader.get_context_ids()?;
-    let mut context_ids = Vec::with_capacity(ids.len() as usize);
-    for id in ids.iter() {
-        context_ids.push(parse_context_id(id?)?);
-    }
-    Ok(ContextCluster {
-        cluster_id: reader.get_cluster_id(),
-        context_ids,
-        label: reader.get_label()?.to_string()?,
-    })
-}
-
 /// Helper to parse ContextInfo from Cap'n Proto ContextHandleInfo.
 fn parse_context_info(
     reader: &crate::kaijutsu_capnp::context_handle_info::Reader<'_>,
@@ -3581,6 +2946,11 @@ fn parse_context_info(
         last_activity_at,
         track_id,
         promoted_at,
+        pinned_slot: match reader.get_pinned_slot() {
+            -1 => None,
+            digit @ 0..=9 => Some(digit as u8),
+            n => return Err(RpcError::ServerError(format!("invalid pinned slot {n}"))),
+        },
         demoted_at,
         paused_at,
         context_window,
@@ -3665,26 +3035,6 @@ fn parse_track_info(
         last_epoch_ns: reader.get_last_epoch_ns(),
         clock_kind: reader.get_clock_kind()?.to_string()?,
         attached,
-    })
-}
-
-/// Helper to parse KernelInfo from Cap'n Proto
-fn parse_kernel_info(
-    reader: &crate::kaijutsu_capnp::kernel_info::Reader<'_>,
-) -> Result<KernelInfo, RpcError> {
-    let id = parse_kernel_id(reader.get_id()?)?;
-    let contexts_reader = reader.get_contexts()?;
-    let mut contexts = Vec::with_capacity(contexts_reader.len() as usize);
-    for ctx in contexts_reader.iter() {
-        contexts.push(parse_context_info(&ctx)?);
-    }
-
-    Ok(KernelInfo {
-        id,
-        name: reader.get_name()?.to_string()?,
-        user_count: reader.get_user_count(),
-        agent_count: reader.get_agent_count(),
-        contexts,
     })
 }
 
@@ -4197,49 +3547,6 @@ pub(crate) fn parse_block_snapshot(
     Ok(builder.build())
 }
 
-#[derive(Debug, Clone)]
-pub struct Completion {
-    pub text: String,
-    pub display_text: String,
-    pub kind: CompletionKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompletionKind {
-    Command,
-    Path,
-    Variable,
-    Keyword,
-}
-
-impl CompletionKind {
-    fn from_capnp(kind: crate::kaijutsu_capnp::CompletionKind) -> Self {
-        match kind {
-            crate::kaijutsu_capnp::CompletionKind::Command => CompletionKind::Command,
-            crate::kaijutsu_capnp::CompletionKind::Path => CompletionKind::Path,
-            crate::kaijutsu_capnp::CompletionKind::Variable => CompletionKind::Variable,
-            crate::kaijutsu_capnp::CompletionKind::Keyword => CompletionKind::Keyword,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct HistoryEntry {
-    pub id: u64,
-    pub code: String,
-    pub timestamp: u64,
-}
-
-/// A version snapshot in document history.
-#[derive(Debug, Clone)]
-pub struct VersionSnapshot {
-    pub version: u64,
-    /// Unix timestamp (ms) when this version was created.
-    pub timestamp: u64,
-    pub block_count: u32,
-    pub change_kind: String,
-}
-
 /// Info about a staged drift operation.
 #[derive(Debug, Clone)]
 pub struct StagedDriftInfo {
@@ -4362,18 +3669,6 @@ fn read_repl_snapshot(
     })
 }
 
-/// Shell variable value (mirrors kaish `ast::Value`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum ShellValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    String(String),
-    Json(serde_json::Value),
-    Bytes(Vec<u8>),
-}
-
 /// Result from submitting the input document (`submitInput @78`).
 #[derive(Debug, Clone)]
 pub struct SubmitResult {
@@ -4384,8 +3679,6 @@ pub struct SubmitResult {
 #[derive(Debug, Clone)]
 pub struct InputState {
     pub content: String,
-    /// Legacy wire field kept for schema compatibility; no longer populated.
-    pub ops: Vec<u8>,
     pub version: u64,
 }
 
@@ -4554,19 +3847,6 @@ pub struct ToolSchema {
     pub input_schema: String,
 }
 
-/// Information about an MCP resource
-#[derive(Debug, Clone)]
-pub struct McpResource {
-    /// Resource URI (e.g., "file:///path/to/file")
-    pub uri: String,
-    /// Resource name
-    pub name: String,
-    /// Optional description
-    pub description: Option<String>,
-    /// Optional MIME type
-    pub mime_type: Option<String>,
-}
-
 /// Read a VFS verdict off the wire (`None` means `Ok`). Must be checked before trusting `data`.
 fn vfs_error_kind_from_capnp(
     kind: crate::kaijutsu_capnp::VfsErrorKind,
@@ -4688,12 +3968,6 @@ pub enum RpcError {
     Other(String),
 }
 
-/// The `PeerCommands` capability `attachPeer` still carries. The kernel never
-/// calls it, and its one method is retired, so this serves nothing.
-struct NoPeerCommands;
-
-impl crate::kaijutsu_capnp::peer_commands::Server for NoPeerCommands {}
-
 /// Client-side `AudioNodeCommands` Cap'n Proto server (`!Send`, runs in `spawn_local`).
 /// Forwards the kernel's requests via `std::sync::mpsc` so any executor can process them.
 struct AudioNodeCommandsImpl {
@@ -4754,19 +4028,6 @@ impl crate::kaijutsu_capnp::audio_node_commands::Server for AudioNodeCommandsImp
 mod tests {
     use super::*;
     use capnp::message::Builder as MessageBuilder;
-
-    /// `write_shell_value` -> `read_shell_value` round-trip.
-    fn roundtrip_shell_value(value: &ShellValue) -> ShellValue {
-        let mut message = MessageBuilder::new_default();
-        write_shell_value(
-            message.init_root::<crate::kaijutsu_capnp::shell_value::Builder>(),
-            value,
-        );
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::shell_value::Reader>()
-            .expect("read back shell_value");
-        read_shell_value(reader).expect("decode shell_value")
-    }
 
     /// A kernel that implements no method, as a kernel from before console
     /// assist: every call answers `Unimplemented`.
@@ -4832,32 +4093,6 @@ mod tests {
             let error = kernel.console_assist_status(kaijutsu_types::ContextId::new()).await.unwrap_err();
             assert!(matches!(error, AssistCallError::Unavailable(Unavailable::Unknown)), "got {error:?}");
         });
-    }
-
-    #[test]
-    fn shell_value_bytes_round_trip_is_byte_exact() {
-        // NUL + non-UTF-8 byte: exactly what a String-decode or base64 fudge corrupts.
-        let original = ShellValue::Bytes(vec![0x00, 0x01, 0xFF, 0xFE, b'h', b'i']);
-        assert_eq!(roundtrip_shell_value(&original), original);
-        assert_eq!(
-            roundtrip_shell_value(&ShellValue::Bytes(vec![])),
-            ShellValue::Bytes(vec![])
-        );
-    }
-
-    #[test]
-    fn shell_value_legacy_blob_decodes_to_string() {
-        let mut message = MessageBuilder::new_default();
-        message
-            .init_root::<crate::kaijutsu_capnp::shell_value::Builder>()
-            .set_blob("/v/cas/deadbeef");
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::shell_value::Reader>()
-            .unwrap();
-        assert_eq!(
-            read_shell_value(reader).unwrap(),
-            ShellValue::String("/v/cas/deadbeef".into())
-        );
     }
 
     #[test]
@@ -6021,6 +5256,19 @@ mod tests {
                 "LogLevel::{:?} did not roundtrip through capnp",
                 level,
             );
+        }
+    }
+
+    #[test]
+    fn pinned_slot_distinguishes_zero_from_an_absent_wire_field() {
+        for slot in [None, Some(0), Some(9)] {
+            let mut message = MessageBuilder::new_default();
+            let mut builder = message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            builder.set_id(&[7u8; 16]);
+            if let Some(digit) = slot {
+                builder.set_pinned_slot(digit as i8);
+            }
+            assert_eq!(parse_context_info(&builder.into_reader()).unwrap().pinned_slot, slot);
         }
     }
 

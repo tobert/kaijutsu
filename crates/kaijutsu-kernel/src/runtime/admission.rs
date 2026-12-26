@@ -123,9 +123,9 @@ impl Kernel {
     ///
     /// Reserves a worker-pool slot before minting the `ContextAdmission`
     /// (`docs/resource-admission.md`, rule 1: a reservation precedes even the
-    /// admission mint, not only a block write) — shell, structured `kj`, and
-    /// streaming submission all route through here, so fixing the order once
-    /// covers all three.
+    /// admission mint, not only a block write) — shell and structured `kj`
+    /// submission both route through here, so fixing the order once covers
+    /// both.
     pub(crate) fn spawn_context_task<F, W>(&self, context: ContextId, work: W) -> Result<(), String>
     where F: std::future::Future<Output = ()> + 'static,
         W: FnOnce(ContextAdmission, tokio_util::sync::CancellationToken) -> F + Send + 'static,
@@ -148,7 +148,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_shell_preparation_survives_archive_before_worker_entry() {
-        for path in ["interactive", "structured", "quiet", "streaming"] {
+        for path in ["interactive", "structured", "quiet"] {
             let dispatcher = Arc::new(test_dispatcher_persistent().await);
             dispatcher.set_self_arc();
             let kernel = dispatcher.kernel();
@@ -176,9 +176,6 @@ mod tests {
                     }
                     "structured" | "quiet" => crate::runtime::structured::execute_kj(kernel, identity,
                         &["context".into(), "current".into()], path == "quiet").await.unwrap().unwrap().stdout,
-                    "streaming" => crate::runtime::streaming::execute(kernel, identity, crate::runtime::context_shell::ShellPolicy::Agent,
-                        "echo admitted-before-archive".into(), tokio_util::sync::CancellationToken::new())
-                        .await.unwrap().unwrap().completed.await.unwrap().unwrap().envelope().stdout,
                     _ => unreachable!(),
                 }
             };

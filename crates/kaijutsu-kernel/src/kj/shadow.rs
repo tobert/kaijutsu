@@ -58,15 +58,14 @@ enum ShadowCommand {
     /// Write a text description of an image block, and print it with the id
     /// of the rendition block that holds it. The block is a media block of the
     /// context whose CAS type is image/*. The context's performer needs an
-    /// `image` slot (`kj character slot set <character> image
-    /// <backend>/<model> --max-tokens <n>`). A description of the same
+    /// `image` slot (`kj character slot set '<character>' 'image'
+    /// '<backend>/<model>' --max-tokens '<n>'`). A description of the same
     /// image by the same model that any context already holds is copied
     /// without a model call, and the output says it was reused. Waits at most
     /// 120 seconds for the model.
     Describe {
         /// Block id: the full context_principal_seq id, or `<principal8>#<seq>`
-        /// as `kj block list` prints it. In kaish, quote the short form,
-        /// since kaish reads `#` as a comment
+        /// as `kj block list` prints it. Quote the whole id, e.g. `'0123abcd#7'`
         block: String,
         /// Context the block is in: . (default) | .parent | <label> | <hex prefix>
         #[arg(long, short = 'c')]

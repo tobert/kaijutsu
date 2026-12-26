@@ -459,8 +459,7 @@ impl Tool for KjBuiltin {
         // kaish's overlay backend may have writable temporary mounts.
         if self.read_only {
             use crate::kj::effect::{classify, ClassifyError, Effect};
-            let normalized = crate::kj::parse::normalize_trailing_help(&argv);
-            match classify(&normalized) {
+            match classify(&argv) {
                 Ok(Effect::Read) => {}
                 Ok(_) => return ExecResult::failure(1,
                     "kj: this command changes state and is unavailable in a read-only shell; use shell"),
@@ -490,7 +489,7 @@ impl Tool for KjBuiltin {
         // plain `.data` is ids and whose `--json` `.data` is rows) must still
         // see it, or the flag is spent on the ids.
         if args.has_flag("json") && crate::kj::parse::verb_declares_json(&argv) {
-            argv.push("--json".into());
+            insert_flag(&mut argv, "--json");
         }
 
         // Preserve stdin exactly when the command accepts content and no
@@ -636,11 +635,16 @@ impl Tool for KjBuiltin {
     }
 }
 
-/// The command that confirms a latched `kj`: its argv with `--confirm`, each
-/// word quoted when it is empty or holds anything the shell would split or
-/// expand, so the re-run is the command that latched.
-fn confirm_hint(argv: &[String]) -> String {
-    let words: Vec<String> = argv
+// Reinstated options must not become operands on the way back to clap.
+fn insert_flag(argv: &mut Vec<String>, flag: &str) {
+    let end = argv.iter().position(|word| word == "--").unwrap_or(argv.len());
+    argv.insert(end, flag.into());
+}
+
+/// The kaish command that confirms a latched `kj`. Insert `--confirm`
+/// before any `--` and quote words that kaish would split or expand.
+pub fn confirm_hint(argv: &[String]) -> String {
+    let mut words: Vec<String> = argv
         .iter()
         .map(|word| {
             let plain = !word.is_empty()
@@ -648,7 +652,8 @@ fn confirm_hint(argv: &[String]) -> String {
             if plain { word.clone() } else { super::structured::kaish_quote(word) }
         })
         .collect();
-    format!("kj {} --confirm", words.join(" "))
+    insert_flag(&mut words, "--confirm");
+    format!("kj {}", words.join(" "))
 }
 
 /// Make `message` end with exactly one trailing newline, the way an
@@ -825,6 +830,14 @@ mod tests {
         assert!(approved.confirms(&argv(&["context", "archive", "--json", "con"])), "and from the invocation");
         let bare = ApprovedKj::planned_in("kj context archive con");
         assert!(bare.confirms(&argv(&["context", "archive", "con", "--confirm", "--json"])));
+    }
+
+    #[test]
+    fn approval_compares_flag_shaped_operands_after_the_terminator() {
+        let approved = ApprovedKj::planned_in("kj context archive -- '--confirm'");
+        assert!(approved.confirms(&argv(&["context", "archive", "--", "--confirm"])));
+        assert!(!approved.confirms(&argv(&["context", "archive", "--"])));
+        assert!(!approved.confirms(&argv(&["context", "archive", "--", "--json"])));
     }
 
     /// A planned `kj` with an argument that expands confirms nothing: the
@@ -2005,6 +2018,20 @@ mod tests {
             "the literal content value must survive alongside a real --json flag: {}",
             show.text_out()
         );
+    }
+
+    #[tokio::test]
+    async fn flag_shaped_label_latches_and_the_hint_confirms_before_the_terminator() {
+        let dispatcher = Arc::new(test_dispatcher().await);
+        dispatcher.set_self_arc();
+        let context = register_context(&dispatcher, Some("alpha"), None, PrincipalId::new());
+        let shell = embedded_with_kj(dispatcher, context).await;
+        let held = shell.execute_with_options("kj context retag -- '--confirm' 'alpha'", ExecuteOptions::default()).await.unwrap();
+        assert_eq!(held.code, 2, "{held:?}");
+        let latch = latch_from_result(&held).unwrap();
+        assert_eq!(latch.target, "--confirm");
+        let confirmed = shell.execute_with_options(&latch.hint, ExecuteOptions::default()).await.unwrap();
+        assert!(confirmed.ok(), "{}: {confirmed:?}", latch.hint);
     }
 
     /// The confirmation gate round-trips across a *fresh* `EmbeddedKaish` for

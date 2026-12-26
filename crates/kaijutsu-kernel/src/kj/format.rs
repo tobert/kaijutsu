@@ -32,6 +32,14 @@ fn origin_host_tag(origin_host: &Option<String>) -> String {
         .unwrap_or_default()
 }
 
+fn placement_tag(ctx: &ContextRow) -> String {
+    match ctx.pinned_slot {
+        Some(slot) => format!(" [ring0] [slot:{slot}]"),
+        None if ctx.promoted_at.is_some() => " [ring0]".into(),
+        None => String::new(),
+    }
+}
+
 /// Format a context list as a flat table.
 ///
 /// Marks the current context with `*` and ring-0 (promoted) contexts with a
@@ -69,11 +77,7 @@ pub fn format_context_table(
         let label = ctx.label.as_deref().unwrap_or("-");
         let model = model_column(bound.get(&ctx.context_id));
         let id_short = ctx.context_id.short();
-        let ring0 = if ctx.promoted_at.is_some() {
-            " [ring0]"
-        } else {
-            ""
-        };
+        let ring0 = placement_tag(ctx);
         let host = origin_host_tag(&ctx.origin_host);
         let age = format_age_compact(ctx.last_activity_at.unwrap_or(ctx.created_at));
         lines.push(format!(
@@ -143,8 +147,9 @@ pub fn format_context_tree(
         let host = origin_host_tag(&ctx.origin_host);
 
         let prefix = if *depth > 0 { "└─ " } else { "" };
+        let placement = placement_tag(ctx);
         lines.push(format!(
-            "{marker} {indent}{prefix}{id_short}  {label:<16} {model}{host}"
+            "{marker} {indent}{prefix}{id_short}  {label:<16} {model}{placement}{host}"
         ));
     }
 
@@ -611,6 +616,7 @@ mod tests {
             concluded_at: None,
             last_activity_at: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             origin_host: None,

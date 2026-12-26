@@ -28,7 +28,7 @@ impl KernelDb {
                 context_id: console, label: Some(format!("root-fixture-{}", console.short())), system_prompt: None,
                 context_state: ContextState::Live, created_at: now_millis(),
                 created_by: principal_id, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-                preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, demoted_at: None,
+                preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None,
                 paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
             },
             workspace,
@@ -344,7 +344,7 @@ impl KernelDb {
                     context_state: ContextState::Live,
                     created_at: now_millis(), created_by: reviewer, forked_from: None, fork_kind: None,
                     archived_at: None, workspace_id: None, preset_id: None, concluded_at: None,
-                    last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None,
+                    last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None,
                     origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
                 };
                 // The reviewer's own supervisor is where the context answered

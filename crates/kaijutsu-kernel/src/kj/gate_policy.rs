@@ -2027,8 +2027,7 @@ enum CharacterTarget {
 /// `interrupt.rs` and `context.rs`.
 fn character_target(args: &[String]) -> CharacterTarget {
     use CharacterTarget::*;
-    // After `--` a token such as `--json` is a word, which `strip_flag`
-    // would drop: the target read here could then differ from the verb's.
+    // Keep the target exemption limited to its audited option syntax.
     if args.iter().any(|a| a == "--") {
         return Unread;
     }
@@ -2129,8 +2128,7 @@ fn supervisor_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCalle
     }
     let here = caller.context_id?;
     let mut args = literal_args(cmd)?;
-    // After `--` a token such as `--json` is a word, which `strip_flag`
-    // would drop: the target read here could then differ from the verb's.
+    // Keep the target exemption limited to its audited option syntax.
     if args.iter().any(|a| a == "--") {
         return None;
     }
@@ -2199,8 +2197,7 @@ fn supervisor_edge_archive(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCal
     }
     let here = caller.context_id?;
     let mut args = literal_args(cmd)?;
-    // After `--` a token such as `--json` is a word, which `strip_flag`
-    // would drop: the target read here could then differ from the verb's.
+    // Keep the target exemption limited to its audited option syntax.
     if args.iter().any(|a| a == "--") {
         return None;
     }
@@ -2711,8 +2708,7 @@ fn mcp_session_attach(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, 
     }
     let here = caller.context_id?;
     let mut args = literal_args(cmd)?;
-    // After `--` a token such as `--json` is a word, which `strip_flag`
-    // would drop: the flags read here could then differ from the verb's.
+    // Session attach only exempts its audited option syntax.
     if args.iter().any(|a| a == "--") {
         return None;
     }
@@ -2750,12 +2746,9 @@ fn command_clause(cmd: &PlannedCommand) -> String {
     truncate_for_reason(&words.join(" "))
 }
 
-/// `kj … --help` / `kj … -h`: clap resolves help before dispatch, so
-/// nothing runs. Three conditions, and the third is what makes it a rule
-/// rather than a convenience: the help flag is the LAST argument, and no
-/// argument before it starts with `-`. `kj rc add <path> --content --help`
-/// binds `--help` as the content VALUE (the field allows hyphen values)
-/// and performs a real write, so it is not help.
+/// Only exempt a final help flag with no earlier options, and only when
+/// clap stops at help. Both `--content --help` and trailing message text
+/// can consume the flag as a value and perform a real write.
 fn is_kj_help(args: &[String]) -> bool {
     let Some(last) = args.last() else {
         return false;
@@ -2763,7 +2756,7 @@ fn is_kj_help(args: &[String]) -> bool {
     if last != "--help" && last != "-h" {
         return false;
     }
-    !args[..args.len() - 1].iter().any(|a| a.starts_with('-'))
+    !args[..args.len() - 1].iter().any(|a| a.starts_with('-')) && super::effect::is_help_request(args)
 }
 
 #[cfg(test)]
@@ -3079,6 +3072,9 @@ mod tests {
     /// help as a VALUE and writes for real; it must stay uncovered.
     #[test]
     fn help_is_builtin_allowed_and_the_content_help_bypass_is_not() {
+        for source in ["kj context rename 'help'", "kj drift push 'dest' please help", "kj drift push 'dest' please --help"] {
+            assert_eq!(unconfigured(source).per_statement[0], PolicyVerdict::Uncovered, "{source} is a write");
+        }
         assert_eq!(builtin_key_of(&unconfigured("kj rc add --help").per_statement[0]), "kj rc --help");
         assert_eq!(builtin_key_of(&unconfigured("kj -h").per_statement[0]), "kj --help");
         assert_eq!(

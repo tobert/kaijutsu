@@ -53,7 +53,7 @@ mod tests {
                 context_state: ContextState::Live, created_at: 1_000, created_by: PrincipalId::system(),
                 forked_from: None, fork_kind: None, archived_at: None, concluded_at: None,
                 workspace_id: Some(ws), preset_id: None, last_activity_at: None,
-                promoted_at: None, demoted_at: None, paused_at: None, origin_host: None,
+                promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None,
                 performer: None, supervisor_ctx: None, persona: None, board_id: None,
             }, ws).unwrap();
             guard.update_performer(context, Some(performer)).unwrap();

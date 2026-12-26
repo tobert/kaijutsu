@@ -58,6 +58,9 @@ pointing, and music-room presence.
 | Previous / next part | `part prev`, `part next` | `LeftTrigger` / `RightTrigger` (LB/RB) |
 | Quit | `quit` / `q` | `Start` |
 
+Agents will send cues with `kj xr`. The headset does not read them yet; see
+[`xr-design.md`](xr-design.md), section 2, item 6.
+
 ## Build and run
 
 Core tests (no GPU, headset, or `glslc` needed):

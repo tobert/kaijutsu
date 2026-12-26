@@ -51,13 +51,12 @@ pub struct MountInfo {
 /// `/mnt/project` are both mounted, a path like `/mnt/project/src/main.rs`
 /// will be routed to the `/mnt/project` mount.
 ///
-/// Once `freeze()` is called, `mount()` and `unmount()` become no-ops and
-/// return `false`. This is the security perimeter: the set of paths visible
+/// Once `freeze()` is called, `mount()` becomes a no-op that returns `false`. This is the security perimeter: the set of paths visible
 /// to the kernel is fixed at startup and cannot be expanded at runtime.
 pub struct MountTable {
     /// Mount points, keyed by normalized path.
     mounts: RwLock<BTreeMap<PathBuf, Arc<dyn VfsOps>>>,
-    /// When true, mount()/unmount() are rejected.
+    /// When true, mount() is rejected.
     frozen: AtomicBool,
     /// Per-directory listing-generation stamps (stage-1 groundwork,
     /// `docs/scenes/vfs.md`), keyed by the directory's normalized full VFS
@@ -67,8 +66,7 @@ pub struct MountTable {
     /// the path. In-memory only, `DashMap` for lock-independence from
     /// `mounts`. See [`Self::snapshot`] for the bump policy.
     generations: dashmap::DashMap<PathBuf, u64>,
-    /// Per-directory ACTIVITY totals (Lane K, FSN slice-1 digest stream,
-    /// `docs/scenes/vfs.md`) — ABSOLUTE monotonic counts of content +
+    /// Per-directory ACTIVITY totals: ABSOLUTE monotonic counts of content +
     /// structure mutations attributed to the directory, keyed exactly like
     /// [`Self::generations`] (normalized parent-dir VFS path via
     /// [`Self::normalize_mount_path`] + [`Self::parent_dir`]). Where
@@ -80,9 +78,7 @@ pub struct MountTable {
     /// arrives; there is no "since when" promise to keep).
     activity: dashmap::DashMap<PathBuf, u64>,
     /// Global activity total — the sum of every bump across every directory,
-    /// tracked separately (not derived by summing `activity` each tick) so a
-    /// quiet kernel's digest tick is a single relaxed load-and-compare
-    /// against the subscriber's cursor, never a full-map walk.
+    /// tracked separately so reading it never walks the map.
     activity_epoch: AtomicU64,
     /// Paths left out of their parent's listing (see [`Self::unlist`]),
     /// keyed by normalized path. Fixed at boot with the mounts.
@@ -119,7 +115,7 @@ impl MountTable {
         }
     }
 
-    /// Freeze the mount table. After this, `mount()` and `unmount()` are rejected.
+    /// Freeze the mount table. After this, `mount()` is rejected.
     ///
     /// This establishes the security perimeter: the set of real paths visible
     /// to the kernel is fixed and cannot be expanded at runtime.
@@ -184,20 +180,6 @@ impl MountTable {
             .expect("unlisted set lock poisoned")
             .insert(path);
         true
-    }
-
-    /// Unmount the filesystem at the given path.
-    ///
-    /// Returns `true` if a mount was removed, `false` if nothing was mounted
-    /// there or the table is frozen.
-    pub async fn unmount(&self, path: impl AsRef<Path>) -> bool {
-        if self.is_frozen() {
-            tracing::warn!("unmount rejected: mount table is frozen");
-            return false;
-        }
-        let path = Self::normalize_mount_path(path.as_ref().to_path_buf());
-        let mut mounts = self.mounts.write().await;
-        mounts.remove(&path).is_some()
     }
 
     /// Whether the mount backing `path` is writable (longest-prefix match).
@@ -493,12 +475,8 @@ impl MountTable {
     /// The current listing-generation of `dir_path`, or
     /// [`BASELINE_GENERATION`] if it has never been observed to mutate since
     /// boot.
-    /// Public per the same reasoning as [`Self::global_activity`] /
-    /// [`Self::activity_snapshot`] below: the activity digest bridge
-    /// (`kaijutsu-server::rpc::subscribe_vfs_activity`) stamps each wire
-    /// activity entry with the directory's current listing-generation for
-    /// stale-listing detection on the client, and that's a one-off lookup,
-    /// not a full snapshot walk.
+    /// Public so `kj vfs activity` can report it beside each activity total
+    /// without a snapshot walk.
     pub fn generation_of(&self, dir_path: &Path) -> u64 {
         let key = Self::normalize_mount_path(dir_path.to_path_buf());
         self.generations
@@ -508,8 +486,7 @@ impl MountTable {
     }
 
     // ========================================================================
-    // Activity counters (Lane K, FSN slice-1 digest groundwork,
-    // docs/scenes/vfs.md)
+    // Activity counters
     // ========================================================================
 
     /// Bump the activity total of the directory at `dir_path` by one, and
@@ -517,22 +494,15 @@ impl MountTable {
     /// same chokepoint discipline as [`Self::bump_generation`]. Unlike
     /// generations there is no "baseline" offset: a directory's activity
     /// starts implicitly at 0 (absent from the map) and every bump is +1,
-    /// so the raw total IS the lifetime event count, which is exactly what
-    /// makes it safe to ship as an absolute value over the wire (a client
-    /// that missed N ticks still lands on the correct total on tick N+1).
+    /// so the raw total IS the lifetime event count.
     ///
     /// ORDERING INVARIANT (Release here, Acquire in
     /// [`Self::global_activity`] — same pairing precedent as the `frozen`
     /// flag above): the map write is sequenced before the epoch bump, and a
     /// reader that observes epoch N must also see every `activity`-map
     /// write sequenced before the Release that produced N. With Relaxed on
-    /// both sides, a digest tick could observe the new epoch WITHOUT the
-    /// map entry behind it — the digest would ship missing that entry, its
-    /// commit would advance `last_global` past the bump, and the entry
-    /// would strand until some future bump anywhere reopened the epoch
-    /// check (the same failure shape as the truncated-commit bug in
-    /// `activity.rs`, but sourced from the memory model). Masked on x86's
-    /// strong ordering; live on ARM.
+    /// both sides, a reader could observe the new epoch without the map entry
+    /// behind it. Masked on x86's strong ordering; live on ARM.
     fn bump_activity(&self, dir_path: &Path) {
         let key = Self::normalize_mount_path(dir_path.to_path_buf());
         self.activity.entry(key).and_modify(|a| *a += 1).or_insert(1);
@@ -540,9 +510,7 @@ impl MountTable {
     }
 
     /// The global activity epoch — the running total of every bump across
-    /// every directory since kernel boot. A digest tick that finds this
-    /// unchanged from the subscriber's cursor can short-circuit without
-    /// touching the per-directory map at all (see `activity.rs`).
+    /// every directory since kernel boot.
     ///
     /// Acquire, paired with [`Self::bump_activity`]'s Release: observing
     /// epoch N here guarantees visibility of every `activity`-map write
@@ -810,11 +778,9 @@ impl MountTable {
     /// track STRUCTURE (name-set) changes only —
     /// create/mkdir/unlink/rmdir/rename (both parents)/symlink/link bump the
     /// parent's generation; write/truncate/setattr do NOT. Content/activity
-    /// is a separate counter (`activity`/`activity_epoch`, Lane K, FSN
-    /// slice-1) that ALL of the above bump, plus write/truncate/setattr,
-    /// which bump activity alone — see `activity.rs` for the digest stream
-    /// built on top of it. A directory never observed to mutate since kernel
-    /// boot reports
+    /// is a separate counter (`activity`/`activity_epoch`) that ALL of the
+    /// above bump, plus write/truncate/setattr, which bump activity alone.
+    /// A directory never observed to mutate since kernel boot reports
     /// [`BASELINE_GENERATION`]. Files always report generation 0.
     /// In-memory only — a kernel restart resets every counter, which is fine
     /// (`docs/scenes/vfs.md`: "a kernel restart invalidating all generations
@@ -1266,8 +1232,7 @@ impl VfsOps for MountTable {
     // Deliberately does NOT bump listing-generation: see the note above
     // `truncate`/`setattr` below — writing bytes into an existing file
     // changes content/activity, not the parent directory's name set. It DOES
-    // bump activity (Lane K, FSN slice-1) — the digest stream now exists
-    // (`activity.rs`), and this is exactly the heat it reports.
+    // bump activity.
     async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> VfsResult<u32> {
         let (fs, relative) = self.find_mount(path).await?;
         let n = self.name_refusal(path, fs.write(&relative, offset, data).await).await?;
@@ -1335,8 +1300,8 @@ impl VfsOps for MountTable {
     // DO bump activity — content mutation (truncate) and metadata mutation
     // (setattr, e.g. chmod) both count as heat by decision: an `ls -la`-visible
     // change to a file is exactly the kind of "something happened here" signal
-    // the digest stream exists to surface, even though it leaves the parent's
-    // name-set untouched.
+    // activity counts, even though it leaves the parent's name-set
+    // untouched.
     async fn truncate(&self, path: &Path, size: u64) -> VfsResult<()> {
         let (fs, relative) = self.find_mount(path).await?;
         self.name_refusal(path, fs.truncate(&relative, size).await).await?;
@@ -1634,32 +1599,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unmount() {
-        let table = MountTable::new();
-
-        let fs = MemoryBackend::new();
-        fs.create(Path::new("test.txt"), 0o644).await.unwrap();
-        fs.write(Path::new("test.txt"), 0, b"data").await.unwrap();
-        table.mount("/scratch", fs).await;
-
-        assert!(
-            table
-                .read(Path::new("/scratch/test.txt"), 0, 100)
-                .await
-                .is_ok()
-        );
-
-        table.unmount("/scratch").await;
-
-        assert!(
-            table
-                .read(Path::new("/scratch/test.txt"), 0, 100)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn test_list_mounts() {
         let table = MountTable::new();
         table.mount("/scratch", MemoryBackend::new()).await;
@@ -1854,20 +1793,6 @@ mod tests {
         let mounts = table.list_mounts().await;
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].path, PathBuf::from("/scratch"));
-    }
-
-    #[tokio::test]
-    async fn test_freeze_blocks_unmount() {
-        let table = MountTable::new();
-        table.mount("/scratch", MemoryBackend::new()).await;
-        table.freeze();
-
-        // unmount after freeze returns false
-        assert!(!table.unmount("/scratch").await);
-
-        // mount is still there
-        let mounts = table.list_mounts().await;
-        assert_eq!(mounts.len(), 1);
     }
 
     #[tokio::test]
@@ -2153,7 +2078,7 @@ mod tests {
     }
 
     // ========================================================================
-    // Activity counters (Lane K, stage-1 digest groundwork, docs/scenes/vfs.md)
+    // Activity counters
     // ========================================================================
 
     /// Helper: current activity total recorded for `dir`, or 0 if never bumped.

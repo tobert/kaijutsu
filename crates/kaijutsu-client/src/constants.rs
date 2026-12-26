@@ -94,11 +94,6 @@ pub const AUDIO_NODE_REQUEST_TIMEOUT: Duration = TRANSPORT.audio_node_dispatch;
 
 // ── Legacy alias (deprecated) ───────────────────────────────────────────────
 
-/// Legacy single-budget connect timeout. Kept as an alias for any code that
-/// hasn't migrated to the per-phase budgets yet; equals `CONNECT_TOTAL_BUDGET`.
-#[deprecated(note = "use CONNECT_TOTAL_BUDGET or the per-phase budgets")]
-pub const CONNECT_TIMEOUT: Duration = CONNECT_TOTAL_BUDGET;
-
 #[cfg(test)]
 mod tests {
     use super::*;

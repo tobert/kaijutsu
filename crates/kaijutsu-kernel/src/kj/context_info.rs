@@ -369,6 +369,9 @@ fn state(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         let shown: Vec<String> = pending.iter().take(LIST_CAP).map(|id| format!("'{id}'")).collect();
         section = section.line(format!("Asks:    {} pending: {}{}", pending.len(), shown.join(", "), more(pending.len())));
     }
+    if let Some(slot) = row.pinned_slot {
+        section = section.line(format!("Slot:    {slot}"));
+    }
     for (label, stamp) in [("Ring:    seated", row.promoted_at), ("Ring:    demoted", row.demoted_at), ("Paused:  since", row.paused_at)] {
         if let Some(ts) = stamp {
             section = section.line(format!("{label} {}", super::format::format_timestamp(ts)));
@@ -383,6 +386,7 @@ fn state(view: &InfoView<'_>) -> Result<Option<Section>, String> {
             .field("refusal_ask", serde_json::json!(refusal_asks.first()))
             .field("pending_asks", serde_json::json!(pending))
             .field("promoted_at", serde_json::json!(row.promoted_at))
+            .field("pinned_slot", serde_json::json!(row.pinned_slot))
             .field("demoted_at", serde_json::json!(row.demoted_at))
             .field("paused_at", serde_json::json!(row.paused_at)),
     ))
@@ -760,15 +764,22 @@ fn environment(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     let (db, row) = (view.db, view.row);
     let id = row.context_id;
     let execution = db.execution_binding(id).map_err(|e| e.to_string())?;
-    let shell = if execution.is_none() { db.get_context_shell(id).ok().flatten() } else { None };
-    let env_vars = db.get_context_env(id).unwrap_or_default();
     // A read failure is an error, never "none": an empty list claims this
     // context reaches nothing.
     let egress = db.list_context_egress(id).map_err(|e| format!("egress: {e}"))?;
     let controls = db.list_context_controls(id).map_err(|e| format!("controls: {e}"))?;
-    let workspace_paths = if execution.is_none() { db.context_workspace_paths(id).ok().flatten() } else { None };
+    let shell = if execution.is_none() { db.get_context_shell(id).map_err(|e| format!("shell: {e}"))? } else { None };
+    let env_vars = db.get_context_env(id).map_err(|e| format!("env: {e}"))?;
+    let workspace_paths = if execution.is_none() {
+        db.context_workspace_paths(id).map_err(|e| format!("workspace paths: {e}"))?
+    } else {
+        None
+    };
     let workspace_id = row.workspace_id.filter(|_| execution.is_none());
-    let workspace_label = workspace_id.and_then(|w| db.get_workspace(w).ok().flatten()).map(|w| w.label);
+    let workspace_label = match workspace_id {
+        Some(w) => db.get_workspace(w).map_err(|e| format!("workspace: {e}"))?.map(|w| w.label),
+        None => None,
+    };
     // The document version a client hydrates against. Absent when the
     // document is not resident in this kernel.
     let version = view.version;

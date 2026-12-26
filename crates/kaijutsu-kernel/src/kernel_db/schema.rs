@@ -210,6 +210,7 @@ CREATE TABLE IF NOT EXISTS contexts (
     preset_id    BLOB REFERENCES presets(preset_id) ON DELETE SET NULL,
     last_activity_at INTEGER,
     promoted_at  INTEGER,
+    pinned_slot  INTEGER CHECK (pinned_slot BETWEEN 0 AND 9),
     demoted_at   INTEGER,
     paused_at    INTEGER,
     -- Advisory hostname the registering client self-reported at creation
@@ -235,6 +236,8 @@ CREATE TABLE IF NOT EXISTS contexts (
 );
 CREATE INDEX IF NOT EXISTS idx_contexts_board
                  ON contexts(board_id) WHERE board_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_contexts_pinned_slot
+                 ON contexts(pinned_slot) WHERE pinned_slot IS NOT NULL AND archived_at IS NULL;
 -- Labels are unique among LIVE contexts only. An archived context keeps its
 -- label as history and leaves this index, so the name can be given again.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_contexts_label

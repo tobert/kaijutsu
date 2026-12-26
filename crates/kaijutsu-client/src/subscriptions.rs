@@ -3,7 +3,7 @@
 //! Provides [`ServerEvent`] — a typed enum of all events the server pushes
 //! to the client — and [`ConnectionStatus`] for connection lifecycle tracking.
 //!
-//! The callback forwarder structs (`BlockEventsForwarder`, `ResourceEventsForwarder`)
+//! The callback forwarder structs (`BlockEventsForwarder`, `TurnEventsForwarder`)
 //! implement Cap'n Proto's generated Server traits and bridge incoming RPC callbacks
 //! into tokio broadcast channels that [`ActorHandle`](crate::ActorHandle) consumers
 //! can subscribe to.
@@ -16,12 +16,10 @@ use kaijutsu_types::{BlockId, BlockSnapshot};
 use tokio::sync::broadcast;
 
 use crate::kaijutsu_capnp::{
-    block_events, editor_events, kernel_output, ledger_events, resource_events, turn_events,
-    vfs_activity_events,
+    block_events, editor_events, ledger_events, turn_events,
 };
 use crate::rpc::{
-    EditorState, VfsActivityEntry, parse_block_id, parse_block_snapshot, parse_editor_state,
-    parse_vfs_activity_entry,
+    EditorState, parse_block_id, parse_block_snapshot, parse_editor_state,
 };
 
 // ============================================================================
@@ -111,10 +109,6 @@ pub enum ServerEvent {
         /// The queue depth that was exceeded.
         capacity: u64,
     },
-    /// An MCP resource's content was updated.
-    ResourceUpdated { server: String, uri: String },
-    /// An MCP server's resource list changed.
-    ResourceListChanged { server: String },
     /// Server-side context switch (fork, context switch command).
     ContextSwitched { context_id: ContextId },
     /// An in-app editor session's state changed (keystroke or save). Carries
@@ -142,11 +136,6 @@ pub enum ServerEvent {
     BeatSync {
         context_id: ContextId,
         beat_ref: kaijutsu_audio::BeatRef,
-    },
-    /// VFS activity digest tick (absolute monotonic counts per changed directory).
-    VfsActivity {
-        entries: Vec<VfsActivityEntry>,
-        global_total: u64,
     },
     /// A turn reached a deliberate ending:
     /// the model finished, a player cancelled, or a ceiling was hit.
@@ -491,63 +480,6 @@ impl editor_events::Server for EditorEventsForwarder {
 }
 
 // VFS Activity Events Forwarder
-
-pub(crate) struct VfsActivityEventsForwarder {
-    pub event_tx: broadcast::Sender<ServerEvent>,
-}
-
-/// Build a `VfsActivityEvents` callback client plus the receiver its pushes
-/// land on — the dedicated-channel counterpart to [`editor_events_channel`]
-/// for callers (headless e2e tests, direct API consumers) that want their
-/// own stream rather than riding the actor's shared `event_tx`. Pass the
-/// returned client to
-/// [`KernelHandle::subscribe_vfs_activity`](crate::rpc::KernelHandle::subscribe_vfs_activity);
-/// drain the receiver for [`ServerEvent::VfsActivity`].
-pub fn vfs_activity_events_channel(
-    capacity: usize,
-) -> (
-    crate::kaijutsu_capnp::vfs_activity_events::Client,
-    broadcast::Receiver<ServerEvent>,
-) {
-    let (tx, rx) = broadcast::channel(capacity);
-    let client: crate::kaijutsu_capnp::vfs_activity_events::Client =
-        capnp_rpc::new_client(VfsActivityEventsForwarder { event_tx: tx });
-    (client, rx)
-}
-
-#[allow(refining_impl_trait)]
-impl vfs_activity_events::Server for VfsActivityEventsForwarder {
-    fn on_activity_digest(
-        self: Rc<Self>,
-        params: vfs_activity_events::OnActivityDigestParams,
-        _results: vfs_activity_events::OnActivityDigestResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-        let mut entries = Vec::new();
-        let list = match params.get_entries() {
-            Ok(l) => l,
-            Err(e) => return Promise::err(e),
-        };
-        for entry in list.iter() {
-            match parse_vfs_activity_entry(entry) {
-                Ok(e) => entries.push(e),
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
-            }
-        }
-        let global_total = params.get_global_total();
-        if self
-            .event_tx
-            .send(ServerEvent::VfsActivity { entries, global_total })
-            .is_err()
-        {
-            tracing::warn!("Event channel closed, dropping VfsActivity event");
-        }
-        Promise::ok(())
-    }
-}
 
 // ============================================================================
 // Turn Events Forwarder
@@ -1501,153 +1433,6 @@ fn parse_render_cue(
         }
     };
     Ok(kaijutsu_audio::RenderCue { mime, payload, lead, epoch_ns, onset_beat })
-}
-
-// ============================================================================
-// Resource Events Forwarder
-// ============================================================================
-
-/// Implements the Cap'n Proto `ResourceEvents::Server` trait, forwarding
-/// resource update notifications into a `broadcast::Sender<ServerEvent>`.
-pub(crate) struct ResourceEventsForwarder {
-    pub event_tx: broadcast::Sender<ServerEvent>,
-}
-
-#[allow(refining_impl_trait)]
-impl resource_events::Server for ResourceEventsForwarder {
-    fn on_resource_updated(
-        self: Rc<Self>,
-        params: resource_events::OnResourceUpdatedParams,
-        _results: resource_events::OnResourceUpdatedResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-
-        let server = match params.get_server() {
-            Ok(s) => match read_text(s) {
-                Ok(s) => s,
-                Err(e) => return Promise::err(e),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        let uri = match params.get_uri() {
-            Ok(s) => match read_text(s) {
-                Ok(s) => s,
-                Err(e) => return Promise::err(e),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        let event = ServerEvent::ResourceUpdated { server, uri };
-        if self.event_tx.send(event).is_err() {
-            tracing::warn!("Event channel closed, dropping ResourceUpdated event");
-        }
-        Promise::ok(())
-    }
-
-    fn on_resource_list_changed(
-        self: Rc<Self>,
-        params: resource_events::OnResourceListChangedParams,
-        _results: resource_events::OnResourceListChangedResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-
-        let server = match params.get_server() {
-            Ok(s) => match read_text(s) {
-                Ok(s) => s,
-                Err(e) => return Promise::err(e),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        let event = ServerEvent::ResourceListChanged { server };
-        if self.event_tx.send(event).is_err() {
-            tracing::warn!("Event channel closed, dropping ResourceListChanged event");
-        }
-        Promise::ok(())
-    }
-}
-
-// ============================================================================
-// Kernel Output Events
-// ============================================================================
-
-/// Events from an `execute()` RPC: stdout, stderr, and exit code.
-#[derive(Clone, Debug)]
-pub enum OutputEvent {
-    Stdout { exec_id: u64, text: String },
-    Stderr { exec_id: u64, text: String },
-    ExitCode { exec_id: u64, code: i32 },
-}
-
-/// Implements Cap'n Proto `KernelOutput::Server`, forwarding each output event
-/// into an mpsc channel for consumption by tests and actors.
-pub(crate) struct KernelOutputForwarder {
-    pub tx: tokio::sync::mpsc::UnboundedSender<OutputEvent>,
-}
-
-#[allow(refining_impl_trait)]
-impl kernel_output::Server for KernelOutputForwarder {
-    fn on_output(
-        self: Rc<Self>,
-        params: kernel_output::OnOutputParams,
-        _results: kernel_output::OnOutputResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-
-        let event_reader = match params.get_event() {
-            Ok(e) => e,
-            Err(e) => return Promise::err(e),
-        };
-
-        let exec_id = event_reader.get_exec_id();
-
-        let output_event = match event_reader.get_event() {
-            Ok(inner) => match inner.which() {
-                Ok(crate::kaijutsu_capnp::output_event::Stdout(text)) => {
-                    match text {
-                        Ok(t) => match t.to_str() {
-                            Ok(s) => OutputEvent::Stdout { exec_id, text: s.to_owned() },
-                            Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
-                        },
-                        Err(e) => return Promise::err(e),
-                    }
-                }
-                Ok(crate::kaijutsu_capnp::output_event::Stderr(text)) => {
-                    match text {
-                        Ok(t) => match t.to_str() {
-                            Ok(s) => OutputEvent::Stderr { exec_id, text: s.to_owned() },
-                            Err(e) => return Promise::err(capnp::Error::failed(e.to_string())),
-                        },
-                        Err(e) => return Promise::err(e),
-                    }
-                }
-                Ok(crate::kaijutsu_capnp::output_event::ExitCode(code)) => {
-                    OutputEvent::ExitCode { exec_id, code }
-                }
-                Ok(crate::kaijutsu_capnp::output_event::Structured(_)) => {
-                    // Structured output not yet used — ignore silently.
-                    return Promise::ok(());
-                }
-                Err(e) => return Promise::err(e.into()),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        if self.tx.send(output_event).is_err() {
-            tracing::warn!("Output channel closed, dropping output event");
-        }
-        Promise::ok(())
-    }
 }
 
 // ============================================================================

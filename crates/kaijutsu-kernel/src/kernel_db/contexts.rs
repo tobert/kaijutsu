@@ -7,7 +7,7 @@ use super::*;
 /// with another table relies on these names being ambiguous in neither.
 pub(super) const CONTEXT_COLS: &str = "context_id, label, system_prompt, context_state, created_at, created_by, \
      forked_from, fork_kind, archived_at, workspace_id, preset_id, concluded_at, last_activity_at, promoted_at, \
-     demoted_at, paused_at, origin_host, performer, senpai_ctx, persona, board_id";
+     demoted_at, paused_at, origin_host, performer, senpai_ctx, persona, board_id, pinned_slot";
 
 /// A context row — superset of `Context` + `ContextHandle`.
 #[derive(Debug, Clone)]
@@ -30,13 +30,11 @@ pub struct ContextRow {
     /// Stamped by `touch_context_activity`, called from `BlockStore::journal_op`
     /// — the one chokepoint every mutating block op funnels through.
     pub last_activity_at: Option<i64>,
-    /// Unix-millis of the explicit ring-0 ("active") promote, or `None` if
-    /// never promoted. First-write-wins: re-promoting an already-promoted
-    /// context is a no-op that preserves this timestamp, so ring-0 order
-    /// stays append-stable. Mutually exclusive with `demoted_at` — setting
-    /// one clears the other. Cleared by `conclude_context` (gives up the
-    /// ring-0 seat) and by `archive_context`.
+    /// Unix-millis of promotion. Moving a pin preserves this timestamp.
+    /// Mutually exclusive with `demoted_at`; cleared on conclusion or archive.
     pub promoted_at: Option<i64>,
+    /// Reserved roster digit. Older promotions have a timestamp but no pin.
+    pub pinned_slot: Option<u8>,
     /// Unix-millis of the explicit push to the demoted ring, or `None` if
     /// never demoted. Mutually exclusive with `promoted_at`. Cleared by
     /// `archive_context`. See the demote ladder in `demote_context`.
@@ -141,7 +139,7 @@ impl KernelDb {
         conn.execute(
                 &format!(
                     "INSERT INTO contexts ({CONTEXT_COLS}) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
                     )"
                 ),
                 params![
@@ -166,6 +164,7 @@ impl KernelDb {
                     row.supervisor_ctx.as_ref().map(|id| id.as_bytes().to_vec()),
                     row.persona,
                     row.board_id.as_ref().map(|id| id.as_bytes().to_vec()),
+                    row.pinned_slot,
                 ],
             )
             .map_err(|e| {

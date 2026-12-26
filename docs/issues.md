@@ -17,6 +17,24 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Worker verbs are not gated by caller in the kernel.** `block`, `drift`, `context list` and the like run on a context the caller only names. For an enrolled key the wire gate alone enforces "everything else refused".
 - **A held create's enrollment is checked by agent, not by key.** An approved create resumes after its asker's connection is gone, so the kernel asks `auth.db` whether any key bound to that agent is enrolled to that person (`AuthDb::agent_enrolled_to`), not whether the asking key still is. With two enrolled keys on one agent and person, revoking one does not stop a create the other's ask left held. Record the asking key's fingerprint on the ask to make it exact. `session list` and `session show` narrow to an agent's own bindings only for an enrolled key in the person's console; an agent in its own seat still reads every binding.
 
+## Stopping a running shell command (2026-12-25)
+
+A `shellExecute` command is stopped with `jobs` and `kill %N` from another
+command in the same context. `interruptContext` does not stop it. Two cases
+have no way to stop it:
+
+- A context bound to the read-only shell: `kill` is denied there, so a long
+  command runs until it ends or the kernel shuts down.
+- While PreCall hooks run: the command and output blocks already read
+  `running`, but no job exists yet, so `jobs` does not list it.
+
+## Dead letters that cannot reach lost+found (2026-12-25)
+
+`kj drift flush` cannot write a dead letter whose origin is a peer to
+`lost+found`: the drift block needs a source context. Such an item is restored
+to the queue on every flush and reported as retained. No verb lists, replays or
+drops it. No production code stages a peer-origin drift today.
+
 ## Peer roster and audio nodes
 
 - **A roster nick belongs to one principal.** `kaijutsu-app`, `kaijutsu-tui` and
@@ -670,6 +688,17 @@ A player's text registers are shared through the kernel's register store: compos
 - **No selection is written to PRIMARY.**
 - **The kernel's register map is never pruned.**
 
+## Client seats and the assignment inbox
+
+- **A client-driven context cannot take or give an assignment.** `kj drift push
+  --assign` and `.reply-to` need a managed actor on both ends. Membership
+  requires kernel placement (`worker` in `kernel_db/actor_instance.rs`), and each
+  message must name the sending model turn (`actor_messages.source_turn`). So a
+  headset, a Claude Code session and a Gemini session have an ordinary drift
+  inbox but no tracked work or results. Decide what stands in for the turn as
+  evidence of who sent a message, and who may assign work to a session that a
+  person drives.
+
 ## A kernel ledger ask for agent control
 
 An agent asks for control with `kaijutsu/request_control`, and only the player at that app sees the request (`docs/input.md`, "Agent control over BRP"). A ledger ask would also reach the tui and other clients, and leave a record. It needs a gated kernel verb that flips the latch on a named app peer, so it waits on a dedicated principal-checked route to the app (the generic peer invoke is gone) and a design conversation about the identity rules in `docs/approval-identity.md`. `AgentControl` is one resource, so the approval only has to write it.
@@ -714,7 +743,7 @@ Folds and the reader's block landed in both clients (`docs/input.md`). Left from
   `KernelBackend::read` receives a path and byte range. Count repeated reads
   of a path once in the summary and keep the count for detail. Exercise
   `cat`, input redirection, and path discovery in one test. Kaijutsu's
-  existing VFS activity digest counts mutations per directory across all
+  existing VFS activity counters (`kj vfs activity`) count mutations per directory across all
   callers and serves a different purpose.
 
 ## `kj watch`: what the first build leaves open (2026-11-08)
@@ -748,7 +777,7 @@ An Aperture gateway (e.g. `http://gateway.example.ts.net`) authenticates by Tail
 - **Session titles are the first user message.** Aperture titles a session with its first user text, which for a rotated context is S17's `=== Rotated from context …` note. rc create notes (`kj block create --role system --kind notification` from S16/S17) are neither kernel-authored nor turn-scoped, so they hydrate as plain user messages at the head of the conversation (`llm/hydrate.rs`, `is_kernel_instruction`) instead of in the context's system-message form. Decide whether create-time notes hydrate as system instructions.
 - **Requests for a context that still name no session or trace.** Turns, one-shots, decisions calls, council generation and decisions, and MCP calls and resource reads over HTTP send `x-session-id` and the caller's W3C `traceparent` (`llm/session.rs`, `edge_headers`; `mcp/servers/http_origin.rs`). Still bare:
   - **MCP task polls** (`get_task`, `update_task`, `cancel_task` in `mcp/servers/external.rs`) run inside one context's call but send no `_meta`, so no session or trace. `subscriptions/listen` is shared by every context and rightly names none.
-  - **Query embeddings** (`kj board search`, the `searchSimilar` RPC) go out bare; the `Embedder` trait carries no context. Moot on an Aperture gateway while it answers `/v1/embeddings` with 405.
+  - **Query embeddings** (`kj board search`) go out bare; the `Embedder` trait carries no context. Moot on an Aperture gateway while it answers `/v1/embeddings` with 405.
   - **Responses WebSocket messages.** The upgrade names the session; each `response.create` sent over a pooled connection carries no `traceparent`, since a socket outlives one span.
   - **Council setup requests** (context builds, pins, specs, objects in `council/sync.rs` and `llm/council/generation.rs`) carry neither; only generations and decisions are tagged, though context builds are the most frequent council requests.
   - **A turn's trace is its own.** `llm.turn` is a root span on the worker pool (`runtime/llm_stream.rs`, `spawn_runtime_task` is not instrumented), so a turn's `traceparent` does not join the RPC trace captured in `runtime/turn_request.rs`. The gateway joins the turn's trace; `x-kaijutsu-turn` still correlates.

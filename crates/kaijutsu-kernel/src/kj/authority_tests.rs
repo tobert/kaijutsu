@@ -122,6 +122,7 @@ fn new_row(label: &str) -> ContextRow {
         concluded_at: None,
         last_activity_at: None,
         promoted_at: None,
+        pinned_slot: None,
         demoted_at: None,
         paused_at: None,
         origin_host: None,
@@ -3066,4 +3067,110 @@ fn count_cas_objects(rig: &Rig) -> usize {
             .sum()
     }
     count(&rig.d.kernel().cas().config().objects_dir())
+}
+
+/// Each of these verbs writes shared state and refuses a context that lacks its
+/// capability, leaving that state as it was.
+#[tokio::test]
+async fn mutating_verbs_refuse_a_context_without_their_capability() {
+    use crate::kj::test_helpers::{performer_caller, register_context, test_dispatcher};
+
+    let d = std::sync::Arc::new(test_dispatcher().await);
+    d.kernel()
+        .register_builtin_mcp_servers(d.block_store().clone(), d.kernel().file_cache().clone(), None, d.kernel_db().clone())
+        .await
+        .unwrap();
+    let ctx = register_context(&d, Some("narrow"), None, PrincipalId::new());
+    d.drift_router().write().set_state(ctx, kaijutsu_types::ContextState::Staging).unwrap();
+    // `house` lists the administration verbs; it grants none of their writes.
+    let mut binding = ContextToolBinding::with_instances(vec![crate::mcp::InstanceId::new("builtin.file")]);
+    binding.grant(Capability::House);
+    d.kernel()
+        .broker()
+        .set_binding(ctx, binding)
+        .await
+        .unwrap();
+    // Confirmed, so a latch cannot answer before the capability check.
+    let narrow = KjCaller { confirmed: true, ..performer_caller(&d, ctx) };
+    let person = privileged(ctx);
+    let argv = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+    for setup in ["preset save kept", "workspace create kept --path /work/kept"] {
+        let r = d.dispatch(&argv(setup), &person).await;
+        assert!(r.is_ok(), "{setup}: {}", r.message());
+    }
+
+    let reads = ["preset list", "workspace list", "workspace show kept", "embedding show", "policy show builtin.block"];
+    let mut before = Vec::new();
+    for read in reads {
+        let r = d.dispatch(&argv(read), &person).await;
+        assert!(r.is_ok(), "{read}: {}", r.message());
+        before.push(r.message().to_string());
+    }
+
+    for (line, capability) in [
+        ("policy set builtin.block --timeout-ms 7", "policy_set"),
+        ("preset save added", "operator"),
+        ("preset remove kept", "operator"),
+        ("preset reseed", "operator"),
+        ("workspace create added", "operator"),
+        ("workspace add kept /work/added", "operator"),
+        ("workspace bind kept", "operator"),
+        ("workspace remove kept", "operator"),
+        ("embedding set backend/model --dimensions 8", "config-write"),
+        ("embedding off", "config-write"),
+        ("stage commit", "drift"),
+    ] {
+        let r = d.dispatch(&argv(line), &narrow).await;
+        assert!(
+            matches!(&r, KjResult::Err(m) if m.contains("denied") && m.contains(capability)),
+            "{line}: {r:?}"
+        );
+    }
+
+    for (read, before) in reads.iter().zip(&before) {
+        let r = d.dispatch(&argv(read), &person).await;
+        assert_eq!(r.message(), before, "{read}");
+    }
+    assert_eq!(d.drift_router().read().context_state(ctx), Some(kaijutsu_types::ContextState::Staging));
+    let row = d.kernel_db().lock().get_context(ctx).unwrap().unwrap();
+    assert!(row.workspace_id.is_none_or(|id| {
+        d.kernel_db().lock().get_workspace(id).unwrap().unwrap().label != "kept"
+    }));
+}
+
+/// `unbind` records the revocation before the write. When the write fails and
+/// the record cannot be taken back, the error says the revocation stands.
+#[test]
+fn a_failed_unbind_that_leaves_its_revocation_says_so() {
+    crate::on_rc_thread(a_failed_unbind_that_leaves_its_revocation_says_so_body);
+}
+
+async fn a_failed_unbind_that_leaves_its_revocation_says_so_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    {
+        let db = rig.d.kernel_db().lock();
+        db.fail_context_binding_writes_for_test().unwrap();
+        db.conn_for_ledger()
+            .execute_batch("CREATE TRIGGER keep_revocation BEFORE DELETE ON context_binding_revocations \
+                BEGIN SELECT RAISE(ABORT, 'simulated undo failure'); END")
+            .unwrap();
+    }
+    let error = rig.d.kernel().broker().unbind(ctx, &InstanceId::new("builtin.file")).await.unwrap_err();
+    assert!(error.to_string().contains("revocation is still recorded"), "{error}");
+}
+
+#[test]
+fn show_reports_unreadable_activations() {
+    crate::on_rc_thread(show_reports_unreadable_activations_body);
+}
+
+async fn show_reports_unreadable_activations_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    rig.d.kernel_db().lock().conn_for_ledger()
+        .execute_batch("ALTER TABLE context_binding_activations RENAME TO gone")
+        .unwrap();
+    let r = rig.run(&["binding", "show"], &privileged(ctx)).await;
+    assert!(matches!(&r, KjResult::Err(m) if m.contains("activat")), "{r:?}");
 }

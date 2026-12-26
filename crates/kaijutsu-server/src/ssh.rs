@@ -126,6 +126,8 @@ pub struct SshServerConfig {
     pub unlisted: Vec<PathBuf>,
     /// Interactive or headless (`--headless`). Default: interactive.
     pub mode: KernelMode,
+    /// Startup confinement handle initialized before worker threads or MCP helpers spawn.
+    pub confinement: kaijutsu_confinement::ConfinementHandle,
     /// Maximum number of concurrent SSH connections. Default: 100.
     pub max_connections: usize,
     /// RAII guard that removes an `ephemeral()` temp dir on drop (`Arc` preserves `Clone`).
@@ -367,6 +369,7 @@ impl SshServerConfig {
             rw_mounts: Vec::new(),
             unlisted: Vec::new(),
             mode: KernelMode::Interactive,
+            confinement: kaijutsu_confinement::ConfinementHandle::noop_for_tests(),
             max_connections: 100,
             _cleanup: Some(std::sync::Arc::new(TempDirGuard(path))),
             root_key: Some(std::sync::Arc::new(root_key)),
@@ -408,6 +411,7 @@ impl SshServerConfig {
             rw_mounts: Vec::new(),
             unlisted: Vec::new(),
             mode: KernelMode::Interactive,
+            confinement: kaijutsu_confinement::ConfinementHandle::noop_for_tests(),
             max_connections: 100,
             _cleanup: None,
             root_key: None,
@@ -424,6 +428,26 @@ impl SshServerConfig {
 /// SSH server
 pub struct SshServer {
     config: SshServerConfig,
+}
+
+/// Periodically sample `service/` and `exec/` cgroup v2 counters into OTel gauges.
+fn spawn_confinement_telemetry(
+    confinement: kaijutsu_confinement::ConfinementHandle,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let snapshot = confinement.snapshot_telemetry();
+                    kaijutsu_telemetry::record_confinement_telemetry(&snapshot);
+                }
+            }
+        }
+    });
 }
 
 /// On SIGTERM or SIGINT, stop command admission, await settlement, then
@@ -563,8 +587,9 @@ impl SshServer {
 
         // Create the shared kernel at server startup — 会の場所 (the meeting place).
         // All connections share this single kernel.
-        let shared_kernel = crate::rpc::create_shared_kernel_in(
+        let shared_kernel = crate::rpc::create_shared_kernel_with_confinement(
             self.config.mode,
+            self.config.confinement.clone(),
             self.config.config_dir.as_deref(),
             &self.config.config_mounts,
             self.config.data_dir.as_deref(),
@@ -573,6 +598,18 @@ impl SshServer {
         )
         .await
         .map_err(|e| std::io::Error::other(format!("Failed to create shared kernel: {}", e)))?;
+
+        if kaijutsu_telemetry::otel_enabled()
+            && matches!(
+                self.config.confinement.backend_status().kind,
+                kaijutsu_confinement::BackendKind::CgroupV2
+            )
+        {
+            spawn_confinement_telemetry(
+                self.config.confinement.clone(),
+                shared_kernel.shutdown.clone(),
+            );
+        }
 
         // Subscribe before publishing the kernel so startup fails rather than leaving approved work undelivered.
         shared_kernel.kernel.start_approval_delivery().map_err(std::io::Error::other)?;

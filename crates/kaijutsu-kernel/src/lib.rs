@@ -186,7 +186,7 @@ pub use llm::{
 pub use model_resolution::{ContextModel, ContextModelLookup, NoModel, RoleSlot, context_model, role_slot};
 pub use execution::ExecResult;
 pub use vfs::{
-    ActivityCursor, ActivityDigest, DirEntry, FileAttr, FileType, MountTable, SHARE_OP_TIMEOUT,
+    DirEntry, FileAttr, FileType, MountTable, SHARE_OP_TIMEOUT,
     SetAttr, ShareFs, ShareRegisterError, ShareRegistry, ShareRow, SnapshotNode, SnapshotResult,
     StatFs, VfsError, VfsOps, VfsResult,
     backends::{AuthorityGuard, LocalBackend, MemoryBackend},

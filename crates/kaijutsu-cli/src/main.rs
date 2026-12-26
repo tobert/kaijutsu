@@ -2,9 +2,9 @@
 //! print what it returned, and exit with its exit code.
 //!
 //! ```text
-//! kjc kj block list --tail 3
-//! kjc --session deploy sh 'cd ~/src/kaijutsu && git log -1 --oneline'
-//! kjc --context verify kj whoami
+//! kjc kj block list --tail '3'
+//! kjc --session 'deploy' sh 'echo "two words" && pwd'
+//! kjc --context 'verify' kj whoami
 //! ```
 //!
 //! kjc is a portal into the kernel, like a remote shell: a command runs in
@@ -66,19 +66,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run one kj verb, e.g. `kjc kj block list --tail 3`.
+    /// Run one kj verb with separate arguments from the host shell.
+    ///
+    /// Quote each literal for your host shell: `kjc kj context info 'release notes'`.
+    /// For a pipeline or other kaish syntax, use `kjc sh` instead.
     Kj {
-        /// Print the verb's structured result. Place before the verb.
-        /// A successful verb without structured data prints null.
+        /// Place before the verb to print the RPC result's structured `.data` (null if absent).
+        /// A `--json` after the verb goes to that command, if supported.
+        /// `kjc kj --json character list` returns ids; `kjc kj --json character list --json` returns rows.
         #[arg(long)]
         json: bool,
-        /// The verb and its arguments, as at a kj prompt.
+        /// The verb followed by its arguments. Use --help after the verb for its usage.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,
     },
-    /// Run one kaish command line and print its output.
+    /// Run one kaish command string in the context's working directory.
     Sh {
-        /// The command line, quoted as one argument.
+        /// Quote the whole line as one argument for your host shell. Inner quotes
+        /// reach kaish: `kjc sh 'echo "two words" && pwd'`.
         code: String,
         /// Seconds to wait for the command before reporting it still running.
         #[arg(long, default_value_t = 300)]
@@ -107,7 +112,55 @@ fn main() -> ExitCode {
     }
 }
 
+// These hints are pasted into a POSIX host shell, not kaish.
+fn host_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+// Once the host removes the quotes, a leading dash still looks like a flag.
+fn host_option(flag: &str, value: &str) -> String {
+    let separator = if value.starts_with('-') { "=" } else { " " };
+    format!("{flag}{separator}{}", host_quote(value))
+}
+
+impl Cli {
+    fn connection_hint(&self) -> String {
+        let mut cmd = vec!["kjc".into(), host_option("--host", &self.host), format!("--port {}", self.port)];
+        if self.insecure { cmd.push("--insecure".into()); }
+        if let Some(key) = &self.key.key_file {
+            cmd.push(host_option("--key-file", key.to_str().unwrap_or("<key-file>")));
+        }
+        if let Some(key) = &self.key.key_fingerprint {
+            cmd.push(host_option("--key-fingerprint", key));
+        }
+        cmd.join(" ")
+    }
+
+    fn confirm_hint(&self, argv: &[String], json: bool) -> String {
+        let mut cmd = vec![self.connection_hint()];
+        if let Some(label) = &self.context {
+            cmd.push(host_option("--context", label));
+        } else {
+            cmd.push(host_option("--session", &self.session));
+            cmd.push(host_option("--character", &self.character));
+            if let Some(parent) = &self.parent { cmd.push(host_option("--parent", parent)); }
+        }
+        cmd.push(if json { "kj --json" } else { "kj" }.into());
+        let end = argv.iter().position(|word| word == "--").unwrap_or(argv.len());
+        cmd.extend(argv[..end].iter().map(|word| host_quote(word)));
+        cmd.push("--confirm".into());
+        cmd.extend(argv[end..].iter().map(|word| host_quote(word)));
+        cmd.join(" ")
+    }
+}
+
 async fn run(cli: Cli) -> Result<u8> {
+    if let Command::Kj { argv, .. } = &cli.command
+        && argv.first().is_some_and(|verb| verb.contains(char::is_whitespace))
+    {
+        bail!("the kj verb contains whitespace; pass separate arguments, e.g. `kjc kj context list`, \
+            or pass one kaish string to `kjc sh 'kj context list'`");
+    }
     let config = SshConfig {
         host: cli.host.clone(),
         port: cli.port,
@@ -120,14 +173,15 @@ async fn run(cli: Cli) -> Result<u8> {
     let context = match &cli.context {
         Some(label) => actor.resolve_context_label(label).await
             .with_context(|| format!("resolve context {label:?} on {}:{}", cli.host, cli.port))?
-            .ok_or_else(|| anyhow!("no context labeled {label:?} on {}:{}; create one with \
-                `kj context create <character> --name {label}`", cli.host, cli.port))?
+            .ok_or_else(|| anyhow!("no context labeled {label:?} on {}:{}; substitute a console label and character to create one:\n\
+                {} --context '<console>' kj context create '<character>' {}",
+                cli.host, cli.port, cli.connection_hint(), host_option("--name", label)))?
             .id,
         None => bind_session(&actor, &cli).await?,
     };
-    match cli.command {
-        Command::Kj { argv, json } => run_kj(&actor, context, argv, json).await,
-        Command::Sh { code, timeout } => run_sh(&actor, context, &code, timeout).await,
+    match &cli.command {
+        Command::Kj { argv, json } => run_kj(&actor, context, &cli, argv, *json).await,
+        Command::Sh { code, timeout } => run_sh(&actor, context, code, *timeout).await,
     }
 }
 
@@ -144,8 +198,8 @@ async fn bind_session(actor: &ActorHandle, cli: &Cli) -> Result<ContextId> {
     match actor.attach_session(parent.context_id, &attach).await {
         Ok(attached) => Ok(attached.context_id),
         Err(AttachError::Refused(message)) if message.contains(&format!("no character named '{}'", cli.character)) => bail!(
-            "{message}\nmake it once: kjc --context {} kj character create {} --rc mcp",
-            parent.label, cli.character,
+            "{message}\nmake it once: {} {} kj character create {} --rc 'mcp'",
+            cli.connection_hint(), host_option("--context", &parent.label), host_quote(&cli.character),
         ),
         Err(e) => Err(e.into()),
     }
@@ -168,20 +222,23 @@ async fn connected(actor: &ActorHandle, host: &str, port: u16) -> Result<()> {
     }
 }
 
-async fn run_kj(actor: &ActorHandle, context: ContextId, argv: Vec<String>, json: bool) -> Result<u8> {
-    let result = actor.execute_kj(context, argv).await.context("execute kj")?;
+async fn run_kj(actor: &ActorHandle, context: ContextId, cli: &Cli, argv: &[String], json: bool) -> Result<u8> {
+    let result = actor.execute_kj(context, argv.to_vec()).await.context("execute kj")?;
+    if let Some(latch) = result.latch {
+        // The kernel's error and latch message both suggest a kaish re-run.
+        let target = if latch.target.is_empty() { String::new() } else { format!(" on {}", host_quote(&latch.target)) };
+        eprintln!("kjc: {}{target} is permanent and needs confirmation.\nTo confirm, run: {}",
+            latch.command, cli.confirm_hint(argv, json));
+        return Ok(2);
+    }
     if !json {
         print!("{}", result.stdout);
-    } else if result.exit_code == 0 && result.latch.is_none() {
+    } else if result.exit_code == 0 {
         println!("{}", result.data.unwrap_or_default());
     } else if !result.stdout.is_empty() {
         eprint!("{}", result.stdout);
     }
     eprint!("{}", result.stderr);
-    if let Some(latch) = result.latch {
-        eprintln!("kjc: `{}` on {} needs confirmation: {}", latch.command, latch.target, latch.message);
-        return Ok(2);
-    }
     Ok(exit_byte(result.exit_code))
 }
 

@@ -64,7 +64,7 @@ pub(super) async fn handle_picker_key(
             app.overlay.close();
             switch_seat(bridge, app, id, feeds).await;
         }
-        PickerOutcome::Placement { context_id, argv } => match bridge.execute_kj_quiet(context_id, argv).await {
+        PickerOutcome::Placement { context_id, argv } => match bridge.execute_kj_quiet(app.current.unwrap_or(context_id), argv).await {
             // A latch exits 2; its message is the command that confirms it.
             Ok(result) if result.latch.is_some() => {
                 let message = result.latch.map(|l| l.message).unwrap_or_default();
@@ -1131,6 +1131,26 @@ mod tests {
         release.kind = crossterm::event::KeyEventKind::Release;
         runtime.block_on(handle_picker_key(&bridge, &mut app, release, false, &mut feeds)).expect("the key is handled");
         assert_eq!(app.notice(), Some("kept"), "a key release is not a keystroke");
+    }
+
+    #[tokio::test]
+    async fn picker_placement_runs_quiet_on_the_attachment_but_targets_the_row() {
+        let mut bridge = KernelBridge::never_answers_for_test();
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        bridge.quiet_calls = Some(tx);
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let target = crate::picker::tests::ctx("review");
+        let mut app = App::new("operator");
+        app.set_contexts(vec![target.clone()]);
+        for current in [Some(ContextId::new()), None] {
+            app.current = current;
+            app.open_picker(0);
+            let key = KeyEvent::new(crossterm::event::KeyCode::Char('p'), crossterm::event::KeyModifiers::NONE);
+            handle_picker_key(&bridge, &mut app, key, false, &mut feeds).await.unwrap();
+            let (execution, argv) = calls.try_recv().expect("one quiet placement command");
+            assert_eq!(argv, ["context", "promote", &target.id.to_hex()]);
+            assert_eq!(execution, current.unwrap_or(target.id));
+        }
     }
 
     /// A placement key is a UI gesture: it runs quiet, so the target's

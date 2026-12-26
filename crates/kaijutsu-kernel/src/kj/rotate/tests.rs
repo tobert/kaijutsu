@@ -2300,3 +2300,38 @@ async fn rotate_continue_skips_turn_when_successor_has_no_model_body() {
 fn rotate_continue_skips_turn_when_successor_has_no_model() {
     crate::on_rc_thread(rotate_continue_skips_turn_when_successor_has_no_model_body);
 }
+
+/// An orphaned rotation is abandoned by putting its predecessor back on its
+/// tracks. When the tracks cannot be read, the record stays for a later pass.
+#[test]
+fn an_orphaned_rotation_is_kept_when_the_tracks_cannot_be_read() {
+    crate::on_rc_thread(an_orphaned_rotation_is_kept_when_the_tracks_cannot_be_read_body);
+}
+
+async fn an_orphaned_rotation_is_kept_when_the_tracks_cannot_be_read_body() {
+    for from_the_verb in [true, false] {
+        let f = rotation_fixture().await;
+        let successor = register_context(&f.d, None, Some(f.root), f.amy);
+        {
+            let db = f.d.kernel_db().lock();
+            db.update_performer(successor, Some(f.banto)).unwrap();
+            db.record_rotation_start(f.seat, successor).unwrap();
+            db.conn_for_ledger().execute_batch("ALTER TABLE attachments RENAME TO gone").unwrap();
+        }
+        let refusal = if from_the_verb {
+            Some(f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await)
+        } else {
+            f.d.abandon_unsettled_rotation(&crate::runtime::turn_state::PendingRotation {
+                predecessor: f.seat, successor, name: s("banto"), principal: f.banto, actor: f.banto,
+                reviewer: None, session: kaijutsu_types::SessionId::new(), continue_successor: false,
+            });
+            None
+        };
+        let db = f.d.kernel_db().lock();
+        assert_eq!(db.unfinished_rotations().unwrap(), vec![(f.seat, successor)], "verb: {from_the_verb}");
+        assert!(!db.get_context(successor).unwrap().unwrap().is_archived(), "verb: {from_the_verb}");
+        if let Some(refused) = refusal {
+            assert!(!refused.is_ok() && refused.message().contains("track attachments"), "{}", refused.message());
+        }
+    }
+}

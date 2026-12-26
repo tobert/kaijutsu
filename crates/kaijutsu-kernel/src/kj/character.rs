@@ -710,6 +710,7 @@ impl KjDispatcher {
                     concluded_at: None,
                     last_activity_at: None,
                     promoted_at: None,
+                    pinned_slot: None,
                     demoted_at: None,
                     paused_at: None,
                     origin_host: None,
@@ -790,6 +791,7 @@ impl KjDispatcher {
                 concluded_at: None,
                 last_activity_at: None,
                 promoted_at: None,
+                pinned_slot: None,
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
@@ -960,8 +962,13 @@ impl KjDispatcher {
                     Ok(None) => None,
                     Err(e) => return KjResult::Err(format!("kj character show: guardian: {e}")),
                 };
-                let guarding_chars = db.list_characters_using_guardian(row.principal_id).unwrap_or_default();
-                let guarding_ctxs = db.list_contexts_using_guardian(row.principal_id).unwrap_or_default();
+                let (guarding_chars, guarding_ctxs) = match db
+                    .list_characters_using_guardian(row.principal_id)
+                    .and_then(|chars| Ok((chars, db.list_contexts_using_guardian(row.principal_id)?)))
+                {
+                    Ok(guarded) => guarded,
+                    Err(e) => return KjResult::Err(format!("kj character show: guarded: {e}")),
+                };
                 if let Some(g) = &guardian_name {
                     text.push_str(&format!("\nGuardian:        {g}"));
                 }
@@ -1557,7 +1564,7 @@ impl Classify for CharacterCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_helpers::{caller_with_context, register_context, test_caller};
+    use super::super::test_helpers::{caller_with_context, register_context, test_caller, test_dispatcher};
     use super::super::KjResult;
     use crate::mcp::ContextToolBinding;
     use kaijutsu_types::PrincipalId;
@@ -1591,6 +1598,35 @@ mod tests {
         caller.inv.principal_id = principal;
         caller.inv.actor_id = principal;
         caller
+    }
+
+    /// `show` lists who a character guards. A list that cannot be read is an
+    /// error, not a character that guards nobody.
+    #[tokio::test]
+    async fn show_refuses_a_guarded_list_it_cannot_read() {
+        for damage in ["UPDATE characters SET name = x'ff' WHERE guardian_id IS NOT NULL", "UPDATE contexts SET label = x'ff' WHERE guardian_id IS NOT NULL"] {
+            let d = test_dispatcher().await;
+            let guardian = PrincipalId::new();
+            let ward = PrincipalId::new();
+            let ctx = register_context(&d, Some("warded"), None, ward);
+            {
+                let db = d.kernel_db().lock();
+                for (principal_id, name) in [(guardian, "watch"), (ward, "ward")] {
+                    db.insert_character(&crate::kernel_db::CharacterRow {
+                        principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None,
+                        root_ctx: None, root: false, rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
+                    }).unwrap();
+                }
+                db.set_character_guardian(ward, Some(guardian)).unwrap();
+                db.conn_for_ledger()
+                    .execute("UPDATE contexts SET guardian_id = ?1 WHERE context_id = ?2",
+                        rusqlite::params![guardian.as_bytes().as_slice(), ctx.as_bytes().as_slice()])
+                    .unwrap();
+                db.conn_for_ledger().execute_batch(damage).unwrap();
+            }
+            let result = d.dispatch(&["character".into(), "show".into(), "watch".into()], &test_caller()).await;
+            assert!(!result.is_ok(), "{damage}: {}", result.message());
+        }
     }
 
     #[test]

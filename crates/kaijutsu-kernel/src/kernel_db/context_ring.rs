@@ -2,15 +2,16 @@
 
 use super::*;
 
-/// Hard cap on the number of contexts holding a ring-0 seat
-/// (`promoted_at IS NOT NULL AND archived_at IS NULL`) at once. Ring 0
-/// renders exactly this many slots, addressed by digit hotkeys 0-9, and is
-/// Amy's hand-curated seat row: seats must never appear or vanish without an
-/// explicit act, so [`KernelDb::promote_context`] refuses loudly instead of
-/// bumping the oldest occupant when the ring is full. Derived from the
-/// canonical [`kaijutsu_types::RING_SLOTS`] (the same 10 the app's ring
-/// layout seats).
+/// Number of independently pinnable roster digits.
 pub const ACTIVE_RING_CAPACITY: i64 = kaijutsu_types::RING_SLOTS as i64;
+
+/// The slot and any previous occupant changed together in the promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Promotion {
+    pub outcome: PromoteOutcome,
+    pub slot: u8,
+    pub displaced: Option<ContextId>,
+}
 
 /// Outcome of one step on the demote ladder — see
 /// [`KernelDb::demote_context`].
@@ -251,7 +252,7 @@ impl KernelDb {
         let updated = self.conn.execute(
             "UPDATE contexts
                 SET archived_at = ?1, context_state = 'archived',
-                    promoted_at = NULL, demoted_at = NULL
+                    promoted_at = NULL, pinned_slot = NULL, demoted_at = NULL
              WHERE context_id = ?2 AND archived_at IS NULL",
             params![now, blob_param(id.as_bytes())],
         )?;
@@ -389,8 +390,8 @@ impl KernelDb {
                 params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes())],
             )?;
             db.conn.execute(
-                "UPDATE contexts SET label = ?1, promoted_at = ?2, demoted_at = ?3 WHERE context_id = ?4",
-                params![row.label, row.promoted_at, row.demoted_at, blob_param(successor.as_bytes())],
+                "UPDATE contexts SET label = ?1, promoted_at = ?2, demoted_at = ?3, pinned_slot = ?4 WHERE context_id = ?5",
+                params![row.label, row.promoted_at, row.demoted_at, row.pinned_slot, blob_param(successor.as_bytes())],
             )?;
             let moved = db.conn.execute(
                 "UPDATE characters SET handoff_ctx = ?1 WHERE handoff_ctx = ?2",
@@ -670,7 +671,7 @@ impl KernelDb {
         let now = now_millis();
         let updated = self.conn.execute(
             "UPDATE contexts
-                SET context_state = 'concluded', concluded_at = ?1, promoted_at = NULL
+                SET context_state = 'concluded', concluded_at = ?1, promoted_at = NULL, pinned_slot = NULL
              WHERE context_id = ?2
                AND archived_at IS NULL
                AND concluded_at IS NULL",
@@ -679,51 +680,92 @@ impl KernelDb {
         Ok(updated > 0)
     }
 
-    /// Promote a context into ring 0 ("active"). First-write-wins on
-    /// `promoted_at` — re-promoting an already-promoted context is a no-op
-    /// that preserves the original timestamp, so ring-0 order stays
-    /// append-stable — and clears `demoted_at`. Promoting an ARCHIVED
-    /// context resurrects it: `archived_at` cleared, a fresh `promoted_at`
-    /// stamped (the old seat was surrendered at archive time), `concluded_at`
-    /// untouched — see [`PromoteOutcome::Resurrected`]. Enforces
-    /// [`ACTIVE_RING_CAPACITY`] on every seat grant (resurrection included):
-    /// a full ring fails loudly rather than silently bumping anything —
-    /// ring-0 is a hand-curated row of seats addressed by digit hotkeys, so
-    /// seats must never appear or vanish without an explicit act. On the
-    /// ring-full error an archived context STAYS archived (no partial write).
+    /// Keep a live pin or claim the lowest free digit. Never displaces another pin.
     pub fn promote_context(&self, id: ContextId) -> KernelDbResult<PromoteOutcome> {
-        let (promoted_at, archived_at, concluded_at): (Option<i64>, Option<i64>, Option<i64>) =
-            self.conn
-                .query_row(
-                    "SELECT promoted_at, archived_at, concluded_at
-                     FROM contexts WHERE context_id = ?1",
-                    params![blob_param(id.as_bytes())],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?
-                .ok_or_else(|| KernelDbError::NotFound(format!("context {}", id.short())))?;
+        Ok(self.promote_context_to_slot(id, None)?.outcome)
+    }
 
-        if archived_at.is_none() && promoted_at.is_some() {
-            return Ok(PromoteOutcome::AlreadyPromoted);
+    /// Pin a context, restoring it from the archive if needed. Only an
+    /// explicit digit can return another context to automatic placement.
+    pub fn promote_context_to_slot(&self, id: ContextId, requested: Option<u8>) -> KernelDbResult<Promotion> {
+        self.atomically(|db| db.promote_context_writes(id, requested))
+    }
+
+    /// Give every promotion without a pin the digit the roster draws it at,
+    /// so that digit stays its own. Runs on every open: an upgraded database
+    /// holds promotions with no pin, and so does a full ring's overflow once
+    /// a digit frees.
+    pub(super) fn pin_shown_roster_digits(conn: &Connection) -> KernelDbResult<()> {
+        for (slot, id) in Self::promoted_slots(conn)?.into_iter().enumerate() {
+            if let Some(id) = id {
+                conn.execute(
+                    "UPDATE contexts SET pinned_slot = ?1 WHERE context_id = ?2 AND pinned_slot IS NULL",
+                    params![slot as u8, blob_param(id.as_bytes())],
+                )?;
+            }
         }
+        Ok(())
+    }
 
-        let active_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM contexts WHERE promoted_at IS NOT NULL AND archived_at IS NULL",
-            [],
-            |row| row.get(0),
+    // Match the roster: reserve pins first, then place legacy promotions in
+    // the gaps. Migration, displacement authority and the write must agree
+    // on who owns a digit even before a legacy promotion has a stored pin.
+    pub(super) fn promoted_slots(conn: &Connection) -> KernelDbResult<[Option<ContextId>; kaijutsu_types::RING_SLOTS]> {
+        let mut slots = [None; kaijutsu_types::RING_SLOTS];
+        let mut stmt = conn.prepare(
+            "SELECT context_id, pinned_slot FROM contexts
+             WHERE archived_at IS NULL
+               AND (pinned_slot IS NOT NULL OR (promoted_at IS NOT NULL AND demoted_at IS NULL))
+             ORDER BY pinned_slot IS NULL, promoted_at, context_id
+             LIMIT ?1",
         )?;
-        if active_count >= ACTIVE_RING_CAPACITY {
-            return Err(KernelDbError::Validation(format!(
-                "active ring full ({ACTIVE_RING_CAPACITY} seats) — demote something first"
-            )));
+        let mut rows = stmt.query([ACTIVE_RING_CAPACITY])?;
+        while let Some(row) = rows.next()? {
+            let pin: Option<u8> = row.get(1)?;
+            let slot = match pin {
+                Some(digit) => slots.get_mut(usize::from(digit)),
+                None => slots.iter_mut().find(|slot| slot.is_none()),
+            }.ok_or_else(|| KernelDbError::Corrupt(format!("invalid roster pin {pin:?}")))?;
+            *slot = Some(read_context_id(row, 0)?);
+        }
+        Ok(slots)
+    }
+
+    pub(crate) fn pinned_context(&self, slot: u8) -> KernelDbResult<Option<ContextId>> {
+        if usize::from(slot) >= kaijutsu_types::RING_SLOTS {
+            return Err(KernelDbError::Validation(format!("slot {slot} is outside 0–9")));
+        }
+        Ok(Self::promoted_slots(&self.conn)?[usize::from(slot)])
+    }
+
+    fn promote_context_writes(&self, id: ContextId, requested: Option<u8>) -> KernelDbResult<Promotion> {
+        let row = self.get_context(id)?
+            .ok_or_else(|| KernelDbError::NotFound(format!("context {}", id.short())))?;
+        if !row.is_archived() && row.promoted_at.is_some()
+            && let Some(slot) = row.pinned_slot
+            && requested.is_none_or(|n| n == slot)
+        {
+            return Ok(Promotion { outcome: PromoteOutcome::AlreadyPromoted, slot, displaced: None });
         }
 
-        if archived_at.is_some() {
-            if self.supervisor_of(id)?.is_none() && !self.is_root_console(id)? {
+        let (slot, displaced) = if let Some(slot) = requested {
+            (slot, self.pinned_context(slot)?.filter(|old| *old != id))
+        } else {
+            let slots = Self::promoted_slots(&self.conn)?;
+            let slot = slots.iter().position(|owner| *owner == Some(id))
+                .or_else(|| slots.iter().position(Option::is_none))
+                .ok_or_else(|| KernelDbError::Validation(format!(
+                    "active ring full ({ACTIVE_RING_CAPACITY} slots) — demote a context or specify --slot to replace a pin"
+                )))?;
+            (slot as u8, None)
+        };
+
+        if row.is_archived() {
+            if row.supervisor_ctx.is_none() && !self.is_root_console(id)? {
                 // Only a live root performs a context with no supervisor, so one
                 // whose performer is now an ordinary character was its root
                 // console, and `--root` makes a new one instead.
-                let former = match self.get_context(id)?.and_then(|row| row.performer) {
+                let former = match row.performer {
                     Some(performer) => self.get_character(performer)?.filter(|sheet| !sheet.root && sheet.retired_at.is_none()),
                     None => None,
                 };
@@ -746,7 +788,7 @@ impl KernelDb {
             // --supervisor` requires.
             // The remedies name both by full id, which reaches an archived
             // context.
-            if let Some(supervisor) = self.supervisor_of(id)?
+            if let Some(supervisor) = row.supervisor_ctx
                 && self.get_context(supervisor)?.is_some_and(|row| row.is_archived())
             {
                 return Err(KernelDbError::Validation(format!(
@@ -759,43 +801,42 @@ impl KernelDb {
                     id_hex = id.to_hex(),
                 )));
             }
-            // Resurrection: unarchive + a FRESH promoted_at in one write.
-            // `archive_context` clears promoted_at, so an archived row
-            // shouldn't still carry one — but stamp unconditionally anyway:
-            // the old seat was surrendered at archive time either way.
-            let resurrect = |db: &KernelDb| -> KernelDbResult<()> {
-                let at = now_millis();
-                db.conn.execute(
-                    // The restored state is derived from `concluded_at`, not
-                    // remembered from before the archive: the timestamps are what
-                    // survive, so they are what the state is read back out of.
-                    "UPDATE contexts
-                        SET archived_at = NULL,
-                            context_state = CASE WHEN concluded_at IS NULL
-                                                 THEN 'live' ELSE 'concluded' END,
-                            promoted_at = ?1, demoted_at = NULL
-                     WHERE context_id = ?2",
-                    params![at, blob_param(id.as_bytes())],
-                )?;
-                // Its watches do not re-arm (`docs/watch.md`, "Lifecycle").
-                db.stop_watches(id, at)
-            };
-            if self.conn.is_autocommit() {
-                self.in_transaction(resurrect)?;
-            } else {
-                resurrect(self)?;
-            }
-            return Ok(PromoteOutcome::Resurrected {
-                concluded: concluded_at.is_some(),
-            });
         }
 
+        // Release the old pin before claiming it (the live-slot index is
+        // unique). A failed resurrection or watch update rolls both writes back.
+        if let Some(old) = displaced {
+            self.unpin_context(old)?;
+        }
+        let at = now_millis();
+        let outcome = if row.is_archived() {
+            self.conn.execute(
+                "UPDATE contexts SET archived_at = NULL,
+                     context_state = CASE WHEN concluded_at IS NULL THEN 'live' ELSE 'concluded' END,
+                     promoted_at = ?1, pinned_slot = ?2, demoted_at = NULL
+                 WHERE context_id = ?3",
+                params![at, slot, blob_param(id.as_bytes())],
+            )?;
+            // Resurrection does not re-arm watches.
+            self.stop_watches(id, at)?;
+            PromoteOutcome::Resurrected { concluded: row.concluded_at.is_some() }
+        } else {
+            self.conn.execute(
+                "UPDATE contexts SET promoted_at = COALESCE(promoted_at, ?1), pinned_slot = ?2, demoted_at = NULL
+                 WHERE context_id = ?3",
+                params![at, slot, blob_param(id.as_bytes())],
+            )?;
+            PromoteOutcome::Promoted
+        };
+        Ok(Promotion { outcome, slot, displaced })
+    }
+
+    fn unpin_context(&self, id: ContextId) -> KernelDbResult<()> {
         self.conn.execute(
-            "UPDATE contexts SET promoted_at = ?1, demoted_at = NULL
-             WHERE context_id = ?2 AND promoted_at IS NULL",
-            params![now_millis(), blob_param(id.as_bytes())],
+            "UPDATE contexts SET promoted_at = NULL, pinned_slot = NULL WHERE context_id = ?1",
+            params![blob_param(id.as_bytes())],
         )?;
-        Ok(PromoteOutcome::Promoted)
+        Ok(())
     }
 
     /// Push a context outward one step on the demote ladder (kernel-owned
@@ -831,17 +872,10 @@ impl KernelDb {
         archives: bool,
         by: Option<PrincipalId>,
     ) -> KernelDbResult<(DemoteOutcome, Archived)> {
-        let (promoted_at, demoted_at, archived_at): (Option<i64>, Option<i64>, Option<i64>) = self
-            .conn
-            .query_row(
-                "SELECT promoted_at, demoted_at, archived_at FROM contexts WHERE context_id = ?1",
-                params![blob_param(id.as_bytes())],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
+        let row = self.get_context(id)?
             .ok_or_else(|| KernelDbError::NotFound(format!("context {}", id.short())))?;
-
-        if archived_at.is_some() {
+        let demoted_at = row.demoted_at;
+        if row.is_archived() {
             return Err(KernelDbError::Validation(
                 "cannot demote an archived context".to_string(),
             ));
@@ -864,11 +898,8 @@ impl KernelDb {
         if demoted_at.is_some() {
             let archived = self.archive_with_shadows_by(id, by)?;
             Ok((DemoteOutcome::Archived, archived))
-        } else if promoted_at.is_some() {
-            self.conn.execute(
-                "UPDATE contexts SET promoted_at = NULL WHERE context_id = ?1",
-                params![blob_param(id.as_bytes())],
-            )?;
+        } else if row.promoted_at.is_some() || row.pinned_slot.is_some() {
+            self.unpin_context(id)?;
             Ok((DemoteOutcome::Unpromoted, Archived::default()))
         } else {
             self.conn.execute(

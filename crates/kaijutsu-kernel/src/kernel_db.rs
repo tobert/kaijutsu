@@ -120,7 +120,7 @@ pub use cas_reads::{CasRead, CasReadRoute, CasReadRow, CasReadStop};
 pub use context_placement::ContextPlacement;
 pub use shadows::{IndexKey, Rendition, DESCRIBE as DESCRIBE_SHADOW, JUDGE as JUDGE_SHADOW};
 pub use editor_recovery::{CorruptRecovery, RecoveryEntry, RecoveryFile, RecoveryId, RecoverySession};
-pub use context_ring::{ACTIVE_RING_CAPACITY, Archived, DemoteOutcome, Demotion, PromoteOutcome, Retirement, RotationCommit};
+pub use context_ring::{ACTIVE_RING_CAPACITY, Archived, DemoteOutcome, Demotion, PromoteOutcome, Promotion, Retirement, RotationCommit};
 use schema::SCHEMA;
 
 // ============================================================================
@@ -597,6 +597,7 @@ impl KernelDb {
         conn.execute_batch(actor_instance::SLEEP_SCHEMA)?;
         conn.execute_batch(actor_instance::CHECK_SCHEMA)?;
         conn.execute_batch(actor_instance::REMINDER_SCHEMA)?;
+        Self::pin_shown_roster_digits(conn)?;
         Self::ensure_context_guards(conn)?;
         Self::refresh_track_periods(conn)?;
         Ok(())
@@ -875,6 +876,7 @@ fn row_to_context_row(row: &rusqlite::Row<'_>) -> SqliteResult<ContextRow> {
         concluded_at: row.get(11)?,
         last_activity_at: row.get(12)?,
         promoted_at: row.get(13)?,
+        pinned_slot: row.get(21)?,
         demoted_at: row.get(14)?,
         paused_at: row.get(15)?,
         origin_host: row.get(16)?,

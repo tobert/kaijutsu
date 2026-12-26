@@ -178,24 +178,46 @@ stand-depth convergence for reticles/halos (no infinity diplopia), and
         meter/beat-unit, `score_block_id`, and `repeat_expanded`.
      4. Explicit separation from *Hyoushigi*'s beat-path `Resolver` contract.
 
-6. **Agent control surface (`kj xr` -> `xr-cmd/1`) and summarizer subcontexts.**
-   - Agents never hand-craft raw JSON or add VR-specific RPCs to
-     `kaijutsu.capnp`. They call typed `kj xr` subverbs (`whisper`, `choices`,
-     `calm`, `resume`, `toggle-calm`, `rec [--seconds N]`, `dist 1..=9`,
-     `bpm 30..=300`, `bar prev|next`, `part prev|next`, `recenter [--gaze]`,
-     `react good|neutral|bad`, `mic`, `quit`), which fit directly into
-     `gate.toml` / `authority.toml` / the approval ledger and emit canonical
-     `xr-cmd/1` envelopes (`{"v":1,"id":"xr-...","cmd":...}`) into the watched
-     context stream (`crates/kaijutsu-kernel/src/kj/xr.rs`, parsed in
-     `crates/kaijutsu-xr/src/xr_cmd.rs`).
-   - Policy and nuance (including calling `calm` and `resume` for smooth voice
-     mode) live in the character's system message and `authority.toml`; local
-     gamepad `B` / `Esc` always remains an immediate physical override.
+6. **The headset's seat and the agent control surface (`kj xr`).**
+   - **The headset is an actor with a supervisor.** It plays its own
+     client-driven context, performed by `xr-helper` (section 1), and answers to
+     the person's console or a coordinator. Its inbox is that context: a sender
+     drifts to it. Its outbox is `kj drift push` to `.supervisor` or to whoever
+     asked. No RPC method or feed is added for XR. No kernel model runs on the
+     seat, so commands in its log reach no model's conversation.
+   - **Commands have a format; everything else is prose.** `kj xr` writes a
+     command as a drift to the seat whose whole body is one `xr-cmd/1` envelope
+     (`{"v":1,"id":"xr-...","cmd":...}`). Agents call the typed subverbs
+     (`whisper`, `choices`, `calm`, `resume`, `toggle-calm`,
+     `rec [--seconds N]`, `dist 1..=9`, `bpm 30..=300`, `bar prev|next`,
+     `part prev|next`, `recenter [--gaze]`, `react good|neutral|bad`, `mic`,
+     `quit`) and never write the JSON. A drift that is not an envelope is a
+     message for the person, and the headset shows it as one. The envelope type
+     is defined once, in `kaijutsu-types`, and both sides use it.
+   - **The format carries no authority.** Any context that may drift to the seat
+     can write an envelope, so `gate.toml` rules on `kj xr` do not bound what
+     arrives. The headset decides what a remote command may do. A remote `mic`
+     may close the microphone or ask for it; only the person opens it, at the
+     headset. Local `B` / `Esc` always wins.
+   - **Only new mail acts.** The headset starts at the end of its log when it
+     connects. A command from before that never runs, and an `id` runs once.
+     Earlier prose may still be shown.
+   - **`kj xr` addresses the seat, not the caller.** It finds the person's
+     headset seat, and refuses when no headset is connected or more than one
+     matches and none is named. It says what it knows: sent to a connected
+     headset, not shown.
+   - **An answer is a drift back.** The pick from a `choices` card goes to the
+     context that asked, as one line of text that names the `id` and repeats the
+     chosen option, because a model reads it.
    - To avoid copying large transcripts across contexts, each character can
      enable a dedicated **summarizer subcontext** that condenses its own turns
-     and streams concise `whisper` / `choices` cues straight to its buddy's
-     thought bubble (with zero-latency local `T:` score-title whispers as the
-     fallback when no summary cue is present).
+     and sends short `whisper` / `choices` cues to the seat (with local `T:`
+     score-title whispers as the fallback when no summary cue is present).
+
+   Built today: the `kj xr` verb and the parser
+   (`crates/kaijutsu-xr/src/xr_cmd.rs`). Not built: everything that joins them.
+   `kj xr` still writes a plain text block to the caller's own context and
+   reports `queued`, and no headset code reads one.
 
 ## 3. Build order
 
@@ -224,5 +246,9 @@ stand-depth convergence for reticles/halos (no infinity diplopia), and
 5. **Homelab FFT worker + aligned score ribbon** (once prerequisites in §2.5
    are met).
 6. **Direct GPU vector score marks + Steam Frame 6DoF controllers.**
-7. **Mediated-intent provenance** (only if real `xr-helper` + `banto` usage
+7. **The seat's mail** (section 2, item 6; needs the `xr-helper` context from
+   step 4, but not dictation). Kernel: the shared envelope type, and `kj xr`
+   addressing the seat. Headset: join the seat, read new drifts, apply or show
+   them, enforce the microphone rule, and drift answers back.
+8. **Mediated-intent provenance** (only if real `xr-helper` + `banto` usage
    reveals a gap the 3-party ledger cannot cover).

@@ -247,7 +247,7 @@ mod tests {
             context_id: assist, label: Some("assist".into()), system_prompt: None,
             context_state: kaijutsu_types::ContextState::Live, created_at: 1, created_by: owner,
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
-            concluded_at: None, last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None,
+            concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None,
             origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         db.insert_context_with_document(&row, ws).unwrap();

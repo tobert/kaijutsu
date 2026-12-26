@@ -81,9 +81,9 @@ async fn seat_a_sink(
     // the same callback in the reverse direction.
     let (callback, _events) = block_events_channel(64, slot.clone());
     kernel
-        .subscribe_blocks(callback)
+        .subscribe_blocks_filtered(callback, &Default::default(), "exchange")
         .await
-        .expect("subscribe_blocks (registers the exchange bridge)");
+        .expect("subscribing registers the exchange bridge");
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     slot.install(tx);
