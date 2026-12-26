@@ -7945,6 +7945,12 @@ fn parse_block_query(
     }
 }
 
+/// A filter value sent without its `has` flag would be ignored, which widens
+/// the result.
+fn unflagged(field: &str) -> capnp::Error {
+    capnp::Error::failed(format!("filter refused: {field} is filled and its has flag is unset"))
+}
+
 /// Parse a Cap'n Proto BlockFilter into a Rust BlockFilter.
 fn parse_block_filter(
     reader: &crate::kaijutsu_capnp::block_filter::Reader<'_>,
@@ -7973,6 +7979,8 @@ fn parse_block_filter(
             ));
         }
         kinds
+    } else if reader.has_kinds() && !reader.get_kinds()?.is_empty() {
+        return Err(unflagged("kinds"));
     } else {
         vec![]
     };
@@ -7995,6 +8003,8 @@ fn parse_block_filter(
             ));
         }
         roles
+    } else if reader.has_roles() && !reader.get_roles()?.is_empty() {
+        return Err(unflagged("roles"));
     } else {
         vec![]
     };
@@ -8018,12 +8028,16 @@ fn parse_block_filter(
             ));
         }
         statuses
+    } else if reader.has_statuses() && !reader.get_statuses()?.is_empty() {
+        return Err(unflagged("statuses"));
     } else {
         vec![]
     };
 
     let parent_id = if reader.get_has_parent_id() {
         Some(parse_block_id_from_reader(&reader.get_parent_id()?)?)
+    } else if reader.has_parent_id() {
+        return Err(unflagged("parentId"));
     } else {
         None
     };
@@ -8067,6 +8081,8 @@ fn parse_block_event_filter(
                 refused(format_args!("a context id is {} bytes, not 16", bytes.len()))
             })?);
         }
+    } else if reader.has_context_ids() && !reader.get_context_ids()?.is_empty() {
+        return Err(unflagged("contextIds"));
     }
 
     let mut event_types = Vec::new();
@@ -8120,6 +8136,8 @@ fn parse_block_event_filter(
                             }
             });
         }
+    } else if reader.has_event_types() && !reader.get_event_types()?.is_empty() {
+        return Err(unflagged("eventTypes"));
     }
 
     let mut block_kinds = Vec::new();
@@ -8142,6 +8160,8 @@ fn parse_block_event_filter(
                             crate::kaijutsu_capnp::BlockKind::Task => BlockKind::Task,
             });
         }
+    } else if reader.has_block_kinds() && !reader.get_block_kinds()?.is_empty() {
+        return Err(unflagged("blockKinds"));
     }
 
     Ok(kaijutsu_types::BlockEventFilter {
@@ -10795,6 +10815,45 @@ mod block_event_filter_tests {
         let reader = message.get_root::<block_event_filter::Reader>().unwrap();
         let error = parse_block_event_filter(reader).expect_err("an unknown type is refused");
         assert!(error.to_string().contains("200"), "{error}");
+    }
+
+    #[test]
+    fn a_filled_list_with_its_flag_unset_is_refused() {
+        type Fill = fn(block_event_filter::Builder<'_>);
+        let cases: [(&str, Fill); 3] = [
+            ("contextIds", |b| b.init_context_ids(1).set(0, &[7; 16])),
+            ("eventTypes", |b| b.init_event_types(1).set(0, BlockFlowKind::Deleted)),
+            ("blockKinds", |b| {
+                b.init_block_kinds(1).set(0, crate::kaijutsu_capnp::BlockKind::Text)
+            }),
+        ];
+        for (field, fill) in cases {
+            let error = parse(&filter_message(fill))
+                .expect_err(&format!("{field} without its flag widens the filter"));
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_block_query_filter_with_a_flag_unset_is_refused() {
+        use crate::kaijutsu_capnp::block_filter;
+        type Fill = fn(block_filter::Builder<'_>);
+        let cases: [(&str, Fill); 4] = [
+            ("kinds", |b| b.init_kinds(1).set(0, crate::kaijutsu_capnp::BlockKind::Text)),
+            ("roles", |b| b.init_roles(1).set(0, crate::kaijutsu_capnp::Role::User)),
+            ("statuses", |b| b.init_statuses(1).set(0, crate::kaijutsu_capnp::Status::Done)),
+            ("parentId", |b| {
+                b.init_parent_id();
+            }),
+        ];
+        for (field, fill) in cases {
+            let mut message = capnp::message::Builder::new_default();
+            fill(message.init_root::<block_filter::Builder>());
+            let reader = message.get_root_as_reader::<block_filter::Reader>().unwrap();
+            let error = super::parse_block_filter(&reader)
+                .expect_err(&format!("{field} without its flag widens the query"));
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
     }
 
     #[test]

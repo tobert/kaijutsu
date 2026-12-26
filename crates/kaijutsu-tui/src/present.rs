@@ -539,7 +539,7 @@ pub struct BlockView<'a> {
     /// what an `Error` block's provenance line names (`tool error ← shell
     /// (#12)`). Resolved by the caller from the context mirror; empty when
     /// nothing above the block is known, and the line then says so.
-    pub lineage: Vec<BlockSnapshot>,
+    pub lineage: Vec<&'a BlockSnapshot>,
     /// Moves when the block or its lineage changes
     /// (`crate::app::App::revision_for`).
     pub revision: u64,
@@ -641,7 +641,7 @@ pub fn render_block(
         block.content.trim_end().to_string()
     } else {
         let formatted = format_single_block(block, view.local_ctx, &|id| {
-            view.lineage.iter().find(|b| b.id == *id).cloned()
+            view.lineage.iter().find(|b| b.id == *id).map(|b| (*b).clone())
         });
         if block.kind == BlockKind::ToolCall && view.show_divider {
             let raw_name = block.tool_name.as_deref().unwrap_or("unknown");
@@ -1425,7 +1425,7 @@ mod tests {
             .content("the kernel restarted while this was still in progress")
             .build();
 
-        let with = BlockView { lineage: vec![result.clone(), call.clone()], ..view() };
+        let with = BlockView { lineage: vec![&result, &call], ..view() };
         let text = line_text(&render_block(&error, &with, 80, &palette)[0]);
         assert!(text.contains("tool error ← shell (#5)"), "got {text:?}");
 
@@ -1670,7 +1670,7 @@ mod tests {
     }
 
     /// A summary that lands after the block settled must move the wrap
-    /// cache's version, since `set_summary` leaves `updated_at` alone.
+    /// cache's version.
     #[test]
     fn a_late_summary_moves_the_block_version() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
