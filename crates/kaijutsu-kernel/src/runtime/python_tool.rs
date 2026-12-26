@@ -322,16 +322,13 @@ mod tests {
         let principal = PrincipalId::system();
         let kernel = Arc::new(crate::Kernel::new_ephemeral("python-wrap").await);
         kernel.mount("/", crate::vfs::backends::LocalBackend::read_only("/")).await;
-        EmbeddedKaish::with_identity(
-            "python-wrap",
-            shared_block_store(principal),
-            kernel,
-            Some(cwd.to_path_buf()),
-            ShellIdentity { requester: principal, performer: principal, reviewer: None,
-                context: ContextId::new(), session: SessionId::new() },
-            crate::runtime::context_engine::session_context_map(),
-            ExternalExec::Allow { path: Some(path.to_string()) },
-            OutputProfile::AGENT,
+        EmbeddedKaish::build(
+            crate::runtime::embedded_kaish::ShellSpec {
+                project_root: Some(cwd.to_path_buf()),
+                mode: crate::runtime::embedded_kaish::ShellMode::writable(ExternalExec::Allow { path: Some(path.to_string()) }, OutputProfile::AGENT),
+                ..crate::runtime::embedded_kaish::ShellSpec::new("python-wrap", shared_block_store(principal), kernel, ShellIdentity { requester: principal, performer: principal, reviewer: None,
+                context: ContextId::new(), session: SessionId::new() })
+            },
             |_, _, _| {},
         )
         .expect("build an exec shell")

@@ -73,8 +73,8 @@ mod tests {
     }
     use crate::Kernel as KaijutsuKernel;
     use crate::block_store::shared_block_store;
-    use crate::runtime::context_engine::session_context_map;
-    use crate::runtime::embedded_kaish::{EmbeddedKaish, ExternalExec, OutputProfile};
+    use crate::runtime::context_shell::ShellIdentity;
+    use crate::runtime::embedded_kaish::{EmbeddedKaish, ShellSpec};
     use kaijutsu_types::{ContextId, PrincipalId, SessionId};
     use kaish_kernel::ExecuteOptions;
     use std::sync::Arc;
@@ -109,15 +109,9 @@ mod tests {
             move |_scm, _sid: SessionId, tools: &mut kaish_kernel::ToolRegistry| {
                 tools.register(curl_tool(&hosts));
             };
-        EmbeddedKaish::with_identity(
-            name,
-            blocks,
-            kernel,
-            None,
-            crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() },
-            session_context_map(),
-            ExternalExec::Deny,
-            OutputProfile::AGENT,
+        EmbeddedKaish::build(
+            ShellSpec::new(name, blocks, kernel, ShellIdentity { requester: principal, performer: principal,
+                reviewer: None, context: ContextId::new(), session: SessionId::new() }),
             configure_tools,
         )
         .expect("EmbeddedKaish init")

@@ -13,7 +13,7 @@ use kaijutsu_types::{ContextId, PrincipalId, SessionId};
 use crate::kj::KjDispatcher;
 use crate::rc::RcAuthority;
 use super::context_engine::SessionContextMap;
-use super::embedded_kaish::{EmbeddedKaish, OutputProfile};
+use super::embedded_kaish::{EmbeddedKaish, OutputProfile, ShellMode, ShellSpec};
 
 /// Identity captured before execution; context switches do not change the performer.
 #[derive(Clone, Copy, Debug)]
@@ -145,29 +145,15 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
     ) -> Result<Self> {
-        Self::for_context_impl(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None).await
+        Self::for_context_with_origin(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None).await
     }
 
-    /// Kernel-only variant carrying the model shell's bound request origin.
-    /// Only the real writable foreground model shell calls this; the origin is
+    /// [`Self::for_context`] carrying the model shell's bound request origin.
+    /// Only the real writable foreground model shell passes one; the origin is
     /// dropped unless the policy is `Agent` (never Approved replay, Rc, ReadOnly
     /// or Internal) and is handed only to `KjBuiltin`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn for_context_with_origin(
-        dispatcher: &KjDispatcher,
-        name: &str,
-        identity: ShellIdentity,
-        policy: ShellPolicy,
-        cwd: ShellCwd,
-        semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
-        block_source: Arc<dyn kaijutsu_index::BlockSource>,
-        origin: Option<crate::invocation::ShellOrigin>,
-    ) -> Result<Self> {
-        Self::for_context_impl(dispatcher, name, identity, policy, cwd, semantic_index, block_source, origin).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn for_context_impl(
         dispatcher: &KjDispatcher,
         name: &str,
         identity: ShellIdentity,
@@ -267,35 +253,27 @@ impl EmbeddedKaish {
                 }
             };
 
-        let kaish = if read_only {
-            EmbeddedKaish::with_identity_read_only(
-                name,
-                dispatcher.block_store().clone(),
-                dispatcher.kernel().clone(),
-                inputs.cwd.clone(),
-                identity,
-                session_contexts,
-                inputs.preview,
-                configure_tools,
-            )?
+        let mode = if read_only {
+            ShellMode::ReadOnly { preview: inputs.preview }
         } else {
-            // The rc lifecycle is the kernel's own work on a person's scripts
-            // and writes every `/config` tree; any other shell takes its
-            // performer's reach.
-            let config_writes = privileged.then_some(crate::vfs::ConfigWrites::Open);
-            EmbeddedKaish::with_identity_writes(
-                name,
-                dispatcher.block_store().clone(),
-                dispatcher.kernel().clone(),
-                inputs.cwd.clone(),
-                identity,
-                session_contexts,
-                inputs.external_exec,
+            ShellMode::Writable {
+                external_exec: inputs.external_exec,
                 output,
-                config_writes,
-                configure_tools,
-            )?
+                // The rc lifecycle is the kernel's own work on a person's
+                // scripts and writes every `/config` tree; any other shell
+                // takes its performer's reach.
+                config_writes: privileged.then_some(crate::vfs::ConfigWrites::Open),
+            }
         };
+        let kaish = EmbeddedKaish::build(
+            ShellSpec {
+                project_root: inputs.cwd.clone(),
+                session_contexts,
+                mode,
+                ..ShellSpec::new(name, dispatcher.block_store().clone(), dispatcher.kernel().clone(), identity)
+            },
+            configure_tools,
+        )?;
 
         if bound_rc {
             kaish.set_var("HOME", kaish_kernel::ast::Value::String(kaijutsu_types::paths::RC_ROOT.into())).await;
