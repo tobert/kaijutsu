@@ -512,10 +512,19 @@ impl FreshReplyTracker {
         self.hydrated
     }
 
-    /// Seed the baseline on attach or reconnect: every existing block is marked
-    /// seen and will NEVER trigger automatic speech playback.
+    /// Seed the baseline on attach or reconnect: every settled/non-running block
+    /// is marked seen and will NEVER trigger automatic speech playback.
+    /// In-flight (`Status::Running`) public assistant replies are left unseen
+    /// so reconnecting mid-turn still speaks the reply once it settles to `Done`.
     pub fn seed_baseline(&mut self, blocks: &[BlockSnapshot]) {
         for block in blocks {
+            if block.role == Role::Model
+                && block.kind == BlockKind::Text
+                && !block.excluded
+                && block.status == Status::Running
+            {
+                continue;
+            }
             self.seen_or_spoken.insert(block.id);
         }
         self.hydrated = true;
@@ -787,6 +796,29 @@ mod tests {
 
         // Second poll does not repeat the spoken reply.
         assert!(tracker.drain_fresh_replies(&[old_reply, settled]).is_empty());
+    }
+
+    #[test]
+    fn fresh_reply_tracker_speaks_running_reply_after_mid_turn_reconnect() {
+        let ctx = ContextId::new();
+        let old_reply = mk_block(ctx, 1, Role::Model, BlockKind::Text, Status::Done, "Already said");
+        let in_flight = mk_block(ctx, 2, Role::Model, BlockKind::Text, Status::Running, "Partial");
+
+        let mut tracker = FreshReplyTracker::default();
+        tracker.seed_baseline(&[old_reply.clone(), in_flight.clone()]);
+
+        // Neither settled history nor still-streaming text speaks immediately.
+        assert!(tracker.drain_fresh_replies(&[old_reply.clone(), in_flight.clone()]).is_empty());
+
+        // When the in-flight reply completes after reconnect, it speaks once.
+        let mut completed = in_flight;
+        completed.status = Status::Done;
+        completed.content = "Done after reconnect.".into();
+        let out = tracker.drain_fresh_replies(&[old_reply.clone(), completed.clone()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, "Done after reconnect.");
+
+        assert!(tracker.drain_fresh_replies(&[old_reply, completed]).is_empty());
     }
 
     #[test]

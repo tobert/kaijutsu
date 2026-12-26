@@ -240,7 +240,18 @@ fun PairingSheet(
                 OutlinedButton(
                     onClick = {
                         val user = username.trim().ifEmpty { "console" }
-                        val cmd = "kaijutsu-server add-key --as '$user' '$publicKeyOpenssh'"
+                        val fp = fingerprint?.trim().orEmpty()
+                        val escKey = publicKeyOpenssh.replace("'", "'\\''")
+                        val escUser = user.replace("'", "'\\''")
+                        val roleArgs = if (fp.isNotEmpty()) {
+                            val escFp = fp.replace("'", "'\\''")
+                            " --role user --fingerprint '$escFp'"
+                        } else {
+                            ""
+                        }
+                        val cmd = "printf '%s\\n' '$escKey' > /tmp/kaijutsu-device.pub && " +
+                            "kaijutsu-server add-key /tmp/kaijutsu-device.pub --as '$escUser'$roleArgs && " +
+                            "rm -f /tmp/kaijutsu-device.pub"
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("Kaijutsu add-key command", cmd))
                     },

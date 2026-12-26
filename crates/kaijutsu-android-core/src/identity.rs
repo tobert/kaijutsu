@@ -3,7 +3,8 @@
 //! Each phone generates its own revocable Ed25519 keypair. Kotlin encrypts
 //! `private_key_openssh` at rest using Android Keystore (StrongBox / Titan M2)
 //! and displays `public_key_openssh` (copy / QR) so the person authorizes the
-//! device with `kaijutsu-server add-key --as '<character>'`.
+//! device with `kaijutsu-server add-key '<pubkey-file>' --as '<character>'`
+//! (adding `--role user --fingerprint 'SHA256:...'` for a root character).
 
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
