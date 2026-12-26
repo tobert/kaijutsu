@@ -429,60 +429,6 @@ impl KjDispatcher {
             .kernel_id()
             .expect("KernelDb singleton row must exist");
         drop(effect::cached_kj_args_command());
-        warm_command::<context::ContextArgs>();
-        warm_command::<alias::AliasArgs>();
-        warm_command::<attach::AttachArgs>();
-        warm_command::<config::ConfigArgs>();
-        warm_command::<kaish::KaishArgs>();
-        warm_command::<price::PriceArgs>();
-        warm_command::<block::BlockArgs>();
-        warm_command::<swap::SwapArgs>();
-        warm_command::<cc::CcArgs>();
-        warm_command::<cas::CasArgs>();
-        warm_command::<backend::BackendArgs>();
-        warm_command::<decide::DecideArgs>();
-        warm_command::<drive::DriveArgs>();
-        warm_command::<council::CouncilArgs>();
-        warm_command::<db::DbArgs>();
-        warm_command::<cp::CpArgs>();
-        warm_command::<binding::BindingArgs>();
-        warm_command::<tool::ToolArgs>();
-        warm_command::<policy::PolicyArgs>();
-        warm_command::<diff::DiffArgs>();
-        warm_command::<embedding::EmbeddingArgs>();
-        warm_command::<handoff::HandoffArgs>();
-        warm_command::<cache::CacheArgs>();
-        warm_command::<doc::DocArgs>();
-        warm_command::<character::CharacterArgs>();
-        warm_command::<actor::ActorArgs>();
-        warm_command::<board::BoardArgs>();
-        warm_command::<roster::RosterArgs>();
-        warm_command::<interrupt::InterruptArgs>();
-        warm_command::<xr::XrArgs>();
-        warm_command::<watch::WatchArgs>();
-        warm_command::<midi::MidiArgs>();
-        warm_command::<mcp::McpArgs>();
-        warm_command::<ledger::LedgerArgs>();
-        warm_command::<ping::PingArgs>();
-        warm_command::<session::SessionArgs>();
-        warm_command::<skill::SkillArgs>();
-        warm_command::<whoami::WhoamiArgs>();
-        warm_command::<drift::DriftArgs>();
-        warm_command::<preset::PresetArgs>();
-        warm_command::<audio::AudioArgs>();
-        warm_command::<rc::RcArgs>();
-        warm_command::<stage::StageArgs>();
-        warm_command::<vi::EditorArgs>();
-        warm_command::<system::SystemArgs>();
-        warm_command::<hook::HookArgs>();
-        warm_command::<search::SearchArgs>();
-        warm_command::<play::PlayArgs>();
-        warm_command::<workspace::WorkspaceArgs>();
-        warm_command::<fork::ForkArgs>();
-        warm_command::<shadow::ShadowArgs>();
-        warm_command::<transport::TransportArgs>();
-        warm_command::<vfs::VfsArgs>();
-        warm_command::<wait::WaitArgs>();
         Self {
             audio_keeps: Arc::new(audio_capture::KeepJobs::default()),
             drift,
@@ -1380,10 +1326,31 @@ fn unbound_denial(verb: &str, ctx: ContextId, state: &str, label: &str) -> KjRes
     ))
 }
 
-/// Render clap help text for a parser when `argv` is empty.
-pub(crate) fn clap_help_for<T: clap::CommandFactory>() -> KjResult {
-    let mut cmd = T::command();
+/// Render `T`'s help, the answer to a bare verb or subcommand.
+pub(crate) fn clap_help_for<T: clap::CommandFactory + 'static>() -> KjResult {
+    let mut cmd = cached_command::<T>();
     KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain)
+}
+
+/// `argv` parsed by `T`, or what to answer instead: `T`'s help, or the parse
+/// error under `kj {verb}`. A verb whose bare form is its help calls
+/// [`parse_or_help`].
+pub(crate) fn parse_args<T: clap::Parser + 'static>(verb: &str, argv: &[String]) -> Result<T, KjResult> {
+    use clap::error::ErrorKind::{DisplayHelp, DisplayHelpOnMissingArgumentOrSubcommand};
+    try_parse_cached::<T, _, _>(argv).map_err(|e| match e.kind() {
+        DisplayHelp | DisplayHelpOnMissingArgumentOrSubcommand => {
+            KjResult::ok_ephemeral(e.to_string(), ContentType::Plain)
+        }
+        _ => KjResult::Err(format!("kj {verb}: {e}")),
+    })
+}
+
+/// [`parse_args`], answering an empty `argv` with `T`'s help.
+pub(crate) fn parse_or_help<T: clap::Parser + 'static>(verb: &str, argv: &[String]) -> Result<T, KjResult> {
+    if argv.is_empty() {
+        return Err(clap_help_for::<T>());
+    }
+    parse_args(verb, argv)
 }
 
 /// Build and box the future in this frame. In debug builds this keeps
@@ -1396,11 +1363,6 @@ pub(crate) fn boxed<'a, F: std::future::Future + Send + 'a>(
 }
 
 /// `T::try_parse_from(argv)` over a clap `Command` built once per parser type.
-///
-/// Deriving a large `Command` (`kj context`'s is about half a MiB of stack in
-/// one unoptimized frame) on every parse stacks that frame under every rc nest.
-/// Build it once, clone it per parse; [`warm_command`] builds it ahead of time
-/// from a shallow stack.
 pub(crate) fn try_parse_cached<T, I, A>(argv: I) -> Result<T, clap::Error>
 where
     T: clap::Parser + 'static,
@@ -1421,20 +1383,100 @@ fn command_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::a
     CACHE.get_or_init(Default::default)
 }
 
+/// Deriving a large `Command` (`kj context`'s is about half a MiB of stack in
+/// one unoptimized frame) on the caller's stack puts that frame under every rc
+/// nest, so each one is built on a thread of its own, once.
+const COMMAND_BUILD_STACK: usize = 4 * 1024 * 1024;
+
 fn cached_command<T: clap::CommandFactory + 'static>() -> clap::Command {
     let id = std::any::TypeId::of::<T>();
     if let Some(cmd) = command_cache().lock().unwrap().get(&id) {
         return cmd.clone();
     }
-    let cmd = T::command();
+    let cmd = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("kj-clap-build".to_string())
+            .stack_size(COMMAND_BUILD_STACK)
+            .spawn_scoped(scope, T::command)
+            .expect("spawn the clap build thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
     command_cache().lock().unwrap().insert(id, cmd.clone());
     cmd
 }
 
-/// Build the cached `Command` for `T` now, so the first parse does not.
-pub(crate) fn warm_command<T: clap::CommandFactory + 'static>() {
-    if !command_cache().lock().unwrap().contains_key(&std::any::TypeId::of::<T>()) {
-        drop(cached_command::<T>());
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    /// Records the thread its `Command` was built on.
+    struct StackProbe;
+    static BUILT_ON: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+
+    impl clap::CommandFactory for StackProbe {
+        fn command() -> clap::Command {
+            *BUILT_ON.lock().unwrap() = Some(std::thread::current().id());
+            clap::Command::new("probe")
+        }
+        fn command_for_update() -> clap::Command {
+            Self::command()
+        }
+    }
+
+    /// Deriving a large `Command` takes more stack than a nested rc lifecycle
+    /// has left, so no caller's stack ever pays for it.
+    #[test]
+    fn a_command_is_built_off_the_callers_stack() {
+        drop(cached_command::<StackProbe>());
+        let built_on = BUILT_ON.lock().unwrap().expect("the command was built");
+        assert_ne!(built_on, std::thread::current().id());
+    }
+
+    #[derive(clap::Parser, Debug)]
+    #[command(name = "flat", no_binary_name = true)]
+    struct FlatArgs {
+        target: String,
+    }
+
+    #[derive(clap::Parser, Debug)]
+    #[command(name = "nested", no_binary_name = true)]
+    struct NestedArgs {
+        #[command(subcommand)]
+        _command: NestedCommand,
+    }
+
+    #[derive(clap::Subcommand, Debug)]
+    enum NestedCommand {
+        Go,
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
+    fn assert_help<T: std::fmt::Debug>(answer: Result<T, KjResult>) {
+        match answer {
+            Err(KjResult::Ok { message, ephemeral: true, content_type: ContentType::Plain, .. }) => {
+                assert!(message.contains("Usage:"), "{message}")
+            }
+            other => panic!("expected help, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_parse_answers_help_or_names_its_verb_in_the_error() {
+        assert_eq!(parse_args::<FlatArgs>("flat", &argv(&["x"])).unwrap().target, "x");
+        assert_help(parse_args::<FlatArgs>("flat", &argv(&["--help"])));
+        assert_help(parse_or_help::<FlatArgs>("flat", &[]));
+        // A missing subcommand is help; a missing argument is an error.
+        assert_help(parse_args::<NestedArgs>("nested", &[]));
+        for answer in [parse_args::<FlatArgs>("flat", &[]), parse_or_help::<FlatArgs>("flat", &argv(&["--nope"]))] {
+            match answer {
+                Err(KjResult::Err(message)) => assert!(message.starts_with("kj flat: error:"), "{message}"),
+                other => panic!("expected an error, got {other:?}"),
+            }
+        }
     }
 }
 
