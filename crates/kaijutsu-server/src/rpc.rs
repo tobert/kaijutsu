@@ -5888,7 +5888,7 @@ impl kernel::Server for KernelImpl {
         // Parse the BlockEventFilter from the capnp struct
         let filter = if p.has_filter() {
             let f = pry!(p.get_filter());
-            parse_block_event_filter(f)
+            pry!(parse_block_event_filter(f))
         } else {
             kaijutsu_types::BlockEventFilter::default()
         };
@@ -8039,29 +8039,43 @@ fn parse_block_filter(
 }
 
 /// Parse a BlockEventFilter from a Cap'n Proto reader.
+///
+/// An empty list in [`kaijutsu_types::BlockEventFilter`] constrains nothing, so
+/// a value that cannot be read refuses the whole filter: dropping it could turn
+/// a narrow subscription into all events.
 fn parse_block_event_filter(
     reader: crate::kaijutsu_capnp::block_event_filter::Reader<'_>,
-) -> kaijutsu_types::BlockEventFilter {
-    let context_ids = if reader.get_has_context_ids() {
-        reader
-            .get_context_ids()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|bytes| bytes.ok().and_then(ContextId::try_from_slice))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
+) -> Result<kaijutsu_types::BlockEventFilter, capnp::Error> {
+    fn refused(what: std::fmt::Arguments<'_>) -> capnp::Error {
+        capnp::Error::failed(format!("block event filter refused: {what}"))
+    }
+    fn present(dimension: &str, len: u32) -> Result<(), capnp::Error> {
+        if len == 0 {
+            return Err(refused(format_args!(
+                "{dimension} is set and empty; unset it to match everything"
+            )));
+        }
+        Ok(())
+    }
+    let mut context_ids = Vec::new();
+    if reader.get_has_context_ids() {
+        let list = reader.get_context_ids()?;
+        present("contextIds", list.len())?;
+        for bytes in list.iter() {
+            let bytes = bytes?;
+            context_ids.push(ContextId::try_from_slice(bytes).ok_or_else(|| {
+                refused(format_args!("a context id is {} bytes, not 16", bytes.len()))
+            })?);
+        }
+    }
 
-    let event_types = if reader.get_has_event_types() {
-        reader
-            .get_event_types()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|k| {
-                        k.ok().map(|k| match k {
+    let mut event_types = Vec::new();
+    if reader.get_has_event_types() {
+        let list = reader.get_event_types()?;
+        present("eventTypes", list.len())?;
+        for kind in list.iter() {
+            let kind = kind.map_err(|e| refused(format_args!("unknown event type {}", e.0)))?;
+            event_types.push(match kind {
                             crate::kaijutsu_capnp::BlockFlowKind::Inserted => {
                                 kaijutsu_types::BlockFlowKind::Inserted
                             }
@@ -8104,22 +8118,17 @@ fn parse_block_event_filter(
                             crate::kaijutsu_capnp::BlockFlowKind::BeatSync => {
                                 kaijutsu_types::BlockFlowKind::BeatSync
                             }
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
+            });
+        }
+    }
 
-    let block_kinds = if reader.get_has_block_kinds() {
-        reader
-            .get_block_kinds()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|k| {
-                        k.ok().map(|k| match k {
+    let mut block_kinds = Vec::new();
+    if reader.get_has_block_kinds() {
+        let list = reader.get_block_kinds()?;
+        present("blockKinds", list.len())?;
+        for kind in list.iter() {
+            let kind = kind.map_err(|e| refused(format_args!("unknown block kind {}", e.0)))?;
+            block_kinds.push(match kind {
                             crate::kaijutsu_capnp::BlockKind::Text => BlockKind::Text,
                             crate::kaijutsu_capnp::BlockKind::Thinking => BlockKind::Thinking,
                             crate::kaijutsu_capnp::BlockKind::ToolCall => BlockKind::ToolCall,
@@ -8131,20 +8140,15 @@ fn parse_block_event_filter(
                             crate::kaijutsu_capnp::BlockKind::Resource => BlockKind::Resource,
                             crate::kaijutsu_capnp::BlockKind::Trace => BlockKind::Trace,
                             crate::kaijutsu_capnp::BlockKind::Task => BlockKind::Task,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
+            });
+        }
+    }
 
-    kaijutsu_types::BlockEventFilter {
+    Ok(kaijutsu_types::BlockEventFilter {
         context_ids,
         event_types,
         block_kinds,
-    }
+    })
 }
 
 /// Fill an `EditorState` capnp builder from the kernel's editor state + the
@@ -10732,5 +10736,75 @@ mod get_config_tests {
             assert!(reader.get_content().unwrap().to_str().unwrap().contains("bg"));
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod block_event_filter_tests {
+    use super::parse_block_event_filter;
+    use crate::kaijutsu_capnp::{BlockFlowKind, block_event_filter};
+
+    type Message = capnp::message::Builder<capnp::message::HeapAllocator>;
+
+    fn filter_message(fill: impl FnOnce(block_event_filter::Builder<'_>)) -> Message {
+        let mut message = capnp::message::Builder::new_default();
+        fill(message.init_root::<block_event_filter::Builder>());
+        message
+    }
+
+    fn parse(message: &Message) -> Result<kaijutsu_types::BlockEventFilter, capnp::Error> {
+        parse_block_event_filter(message.get_root_as_reader::<block_event_filter::Reader>().unwrap())
+    }
+
+    #[test]
+    fn a_malformed_context_id_does_not_widen_the_filter() {
+        let message = filter_message(|mut b| {
+            b.set_has_context_ids(true);
+            b.init_context_ids(1).set(0, &[1, 2, 3]);
+        });
+        let error = parse(&message).expect_err("a short context id is refused");
+        assert!(error.to_string().contains("3 bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_set_and_empty_list_does_not_widen_the_filter() {
+        let message = filter_message(|mut b| {
+            b.set_has_block_kinds(true);
+            b.init_block_kinds(0);
+        });
+        parse(&message).expect_err("an empty constraint is refused");
+    }
+
+    #[test]
+    fn an_unknown_event_type_does_not_widen_the_filter() {
+        let bytes = |kind: BlockFlowKind| {
+            let message = filter_message(|mut b| {
+                b.set_has_event_types(true);
+                b.init_event_types(1).set(0, kind);
+            });
+            let mut bytes = Vec::new();
+            capnp::serialize::write_message(&mut bytes, &message).unwrap();
+            bytes
+        };
+        // The byte that differs is the enumerant; write one no schema defines.
+        let mut wire = bytes(BlockFlowKind::Deleted);
+        let other = bytes(BlockFlowKind::Moved);
+        let at = (0..wire.len()).find(|&i| wire[i] != other[i]).expect("they differ");
+        wire[at] = 200;
+        let message = capnp::serialize::read_message(&mut wire.as_slice(), Default::default()).unwrap();
+        let reader = message.get_root::<block_event_filter::Reader>().unwrap();
+        let error = parse_block_event_filter(reader).expect_err("an unknown type is refused");
+        assert!(error.to_string().contains("200"), "{error}");
+    }
+
+    #[test]
+    fn a_well_formed_filter_keeps_its_constraint() {
+        let message = filter_message(|mut b| {
+            b.set_has_event_types(true);
+            b.init_event_types(1).set(0, BlockFlowKind::Deleted);
+        });
+        let filter = parse(&message).expect("parses");
+        assert_eq!(filter.event_types, [kaijutsu_types::BlockFlowKind::Deleted]);
+        assert!(filter.context_ids.is_empty() && filter.block_kinds.is_empty());
     }
 }

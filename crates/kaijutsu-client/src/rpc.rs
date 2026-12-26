@@ -3762,6 +3762,34 @@ pub(crate) fn parse_provenance(
     })
 }
 
+/// A snapshot's text field, or an error naming it. A field that cannot be read
+/// is corrupt, which is different from absent.
+fn wire_text<'a>(
+    id: &BlockId,
+    field: &str,
+    value: capnp::Result<capnp::text::Reader<'a>>,
+) -> Result<&'a str, RpcError> {
+    let corrupt = |e: String| RpcError::ServerError(format!("block {id:?}: corrupt {field}: {e}"));
+    value
+        .map_err(|e| corrupt(e.to_string()))?
+        .to_str()
+        .map_err(|e| corrupt(e.to_string()))
+}
+
+/// An enum in an optional field. A value outside this build's schema comes from
+/// a newer kernel; the field is dropped and logged so the block, and the feed
+/// carrying it, stay usable. `kind`, `role` and `status` have no such way out
+/// and stay errors.
+fn known<T>(id: &BlockId, field: &str, value: Result<T, capnp::NotInSchema>) -> Option<T> {
+    match value {
+        Ok(value) => Some(value),
+        Err(e) => {
+            log::warn!("block {id:?}: dropping {field}: unknown enumerant {}", e.0);
+            None
+        }
+    }
+}
+
 /// Helper to parse a flat BlockSnapshot from Cap'n Proto using BlockSnapshotBuilder.
 pub(crate) fn parse_block_snapshot(
     reader: &crate::kaijutsu_capnp::block_snapshot::Reader<'_>,
@@ -3821,14 +3849,14 @@ pub(crate) fn parse_block_snapshot(
 
     // Tool-specific fields
     if reader.has_tool_name() {
-        let name = reader.get_tool_name()?.to_str()?;
+        let name = wire_text(&id, "toolName", reader.get_tool_name())?;
         if !name.is_empty() {
             builder = builder.tool_name(name);
         }
     }
 
     if reader.has_tool_input() {
-        let input = reader.get_tool_input()?.to_str()?;
+        let input = wire_text(&id, "toolInput", reader.get_tool_input())?;
         if !input.is_empty() {
             builder = builder.tool_input(input);
         }
@@ -3846,18 +3874,12 @@ pub(crate) fn parse_block_snapshot(
         builder = builder.is_error(true);
     }
 
-    if reader.get_has_stderr()
-        && let Ok(s) = reader.get_stderr()
-        && let Ok(s) = s.to_str()
-    {
-        builder = builder.stderr(s);
+    if reader.get_has_stderr() {
+        builder = builder.stderr(wire_text(&id, "stderr", reader.get_stderr())?);
     }
 
-    if reader.get_has_signature()
-        && let Ok(s) = reader.get_signature()
-        && let Ok(s) = s.to_str()
-    {
-        builder = builder.signature(s);
+    if reader.get_has_signature() {
+        builder = builder.signature(wire_text(&id, "signature", reader.get_signature())?);
     }
 
     // Pointer presence distinguishes absent output from an explicitly empty
@@ -3868,24 +3890,28 @@ pub(crate) fn parse_block_snapshot(
 
     // Drift-specific fields — source_context is now binary Data (16-byte ContextId)
     let source_data = reader.get_source_context()?;
-    if source_data.len() == 16
-        && let Some(ctx) = ContextId::try_from_slice(source_data)
-        && !ctx.is_nil()
-    {
-        builder = builder.source_context(ctx);
+    if !source_data.is_empty() {
+        let ctx = ContextId::try_from_slice(source_data).ok_or_else(|| {
+            RpcError::ServerError(format!(
+                "block {id:?}: corrupt sourceContext: expected 16 bytes, got {}",
+                source_data.len()
+            ))
+        })?;
+        if !ctx.is_nil() {
+            builder = builder.source_context(ctx);
+        }
     }
 
-    if reader.has_source_model()
-        && let Ok(model) = reader.get_source_model()
-        && let Ok(s) = model.to_str()
-        && !s.is_empty()
-    {
-        builder = builder.source_model(s);
+    if reader.has_source_model() {
+        let s = wire_text(&id, "sourceModel", reader.get_source_model())?;
+        if !s.is_empty() {
+            builder = builder.source_model(s);
+        }
     }
 
     // DriftKind — wire is now an enum, not a string
     if reader.get_has_drift_kind()
-        && let Ok(dk) = reader.get_drift_kind()
+        && let Some(dk) = known(&id, "driftKind", reader.get_drift_kind())
     {
         let drift_kind = match dk {
             crate::kaijutsu_capnp::DriftKind::Push => DriftKind::Push,
@@ -3900,7 +3926,7 @@ pub(crate) fn parse_block_snapshot(
 
     // ToolKind — wire enum
     if reader.get_has_tool_kind()
-        && let Ok(tk) = reader.get_tool_kind()
+        && let Some(tk) = known(&id, "toolKind", reader.get_tool_kind())
     {
         let tool_kind = match tk {
             crate::kaijutsu_capnp::ToolKind::Shell => ToolKind::Shell,
@@ -3912,50 +3938,47 @@ pub(crate) fn parse_block_snapshot(
     }
 
     // tool_use_id (LLM-assigned tool invocation ID)
-    if reader.has_tool_use_id()
-        && let Ok(tui) = reader.get_tool_use_id()
-        && let Ok(s) = tui.to_str()
-        && !s.is_empty()
-    {
-        builder = builder.tool_use_id(s);
+    if reader.has_tool_use_id() {
+        let s = wire_text(&id, "toolUseId", reader.get_tool_use_id())?;
+        if !s.is_empty() {
+            builder = builder.tool_use_id(s);
+        }
     }
 
     // File path (for BlockKind::File blocks)
-    if reader.has_file_path()
-        && let Ok(path) = reader.get_file_path()
-        && let Ok(s) = path.to_str()
-        && !s.is_empty()
-    {
-        builder = builder.file_path(s);
+    if reader.has_file_path() {
+        let s = wire_text(&id, "filePath", reader.get_file_path())?;
+        if !s.is_empty() {
+            builder = builder.file_path(s);
+        }
     }
 
     // Content type hint (MIME type)
-    if reader.has_content_type()
-        && let Ok(ct) = reader.get_content_type()
-        && let Ok(s) = ct.to_str()
-        && !s.is_empty()
-    {
-        builder = builder.content_type(ContentType::from_mime(s));
+    if reader.has_content_type() {
+        let s = wire_text(&id, "contentType", reader.get_content_type())?;
+        if !s.is_empty() {
+            builder = builder.content_type(ContentType::from_mime(s));
+        }
     }
 
     // Task lifecycle status (BlockKind::Task; "" falls back to the builder's
     // default Open, same "empty = default" convention as content_type)
-    if reader.has_task_status()
-        && let Ok(ts) = reader.get_task_status()
-        && let Ok(s) = ts.to_str()
-        && let Some(status) = kaijutsu_types::TaskStatus::from_str(s)
-    {
-        builder = builder.task_status(status);
+    if reader.has_task_status() {
+        let s = wire_text(&id, "taskStatus", reader.get_task_status())?;
+        match kaijutsu_types::TaskStatus::from_str(s) {
+            Some(status) => builder = builder.task_status(status),
+            None if s.is_empty() => {}
+            None => log::warn!("block {id:?}: dropping taskStatus: unknown value {s:?}"),
+        }
     }
 
     // Kernel-derived summary (Thinking blocks; "" means none, same
     // "empty = unset" convention as content_type/task_status)
-    if reader.has_summary()
-        && let Ok(s) = reader.get_summary()
-        && let Ok(s) = s.to_str()
-        && !s.is_empty()
-    {
-        builder = builder.summary(s);
+    if reader.has_summary() {
+        let s = wire_text(&id, "summary", reader.get_summary())?;
+        if !s.is_empty() {
+            builder = builder.summary(s);
+        }
     }
 
     // Submit-time edge, set on user blocks promoted from a draft.
@@ -3965,28 +3988,24 @@ pub(crate) fn parse_block_snapshot(
     if reader.get_has_edge_shown() {
         builder = builder.edge_shown(reader.get_edge_shown());
     }
-    if reader.has_input_source()
-        && let Ok(src) = reader.get_input_source()
-        && let Ok(s) = src.to_str()
-        && !s.is_empty()
-    {
-        builder = builder.input_source(s);
+    if reader.has_input_source() {
+        let s = wire_text(&id, "inputSource", reader.get_input_source())?;
+        if !s.is_empty() {
+            builder = builder.input_source(s);
+        }
     }
 
-    if reader.has_style_spans()
-        && let Ok(spans) = reader.get_style_spans()
-    {
-        let spans = parse_style_spans(spans);
+    if reader.has_style_spans() {
+        let spans = parse_style_spans(reader.get_style_spans()?);
         if !spans.is_empty() {
             builder = builder.style_spans(spans);
         }
     }
-    if reader.has_provenance_transform()
-        && let Ok(t) = reader.get_provenance_transform()
-        && let Ok(s) = t.to_str()
-        && let Some(tag) = parse_provenance(s, reader.get_provenance_version())
-    {
-        builder = builder.provenance(tag);
+    if reader.has_provenance_transform() {
+        let s = wire_text(&id, "provenanceTransform", reader.get_provenance_transform())?;
+        if let Some(tag) = parse_provenance(s, reader.get_provenance_version()) {
+            builder = builder.provenance(tag);
+        }
     }
 
     if reader.get_ephemeral() {
@@ -4001,10 +4020,8 @@ pub(crate) fn parse_block_snapshot(
         builder = builder.tick(Tick::new(reader.get_tick()));
     }
 
-    if reader.get_has_track()
-        && let Ok(s) = reader.get_track()
-        && let Ok(s) = s.to_str()
-    {
+    if reader.get_has_track() {
+        let s = wire_text(&id, "track", reader.get_track())?;
         match TrackId::new(s) {
             Ok(track) => builder = builder.track(track),
             Err(e) => log::warn!("parse_block_snapshot: invalid track {s:?} on wire: {e}"),
@@ -4012,10 +4029,9 @@ pub(crate) fn parse_block_snapshot(
     }
 
     // Error payload (for Error blocks)
-    if reader.get_has_error_payload()
-        && let Ok(ep) = reader.get_error_payload()
-    {
-        let category = match ep.get_category()? {
+    if reader.get_has_error_payload() {
+        let ep = reader.get_error_payload()?;
+        let category = known(&id, "errorPayload.category", ep.get_category()).map(|c| match c {
             crate::kaijutsu_capnp::ErrorCategory::Tool => ErrorCategory::Tool,
             crate::kaijutsu_capnp::ErrorCategory::Stream => ErrorCategory::Stream,
             crate::kaijutsu_capnp::ErrorCategory::Rpc => ErrorCategory::Rpc,
@@ -4024,18 +4040,16 @@ pub(crate) fn parse_block_snapshot(
             crate::kaijutsu_capnp::ErrorCategory::Validation => ErrorCategory::Validation,
             crate::kaijutsu_capnp::ErrorCategory::Kernel => ErrorCategory::Kernel,
             crate::kaijutsu_capnp::ErrorCategory::Context => ErrorCategory::Context,
-        };
-        let severity = match ep.get_severity()? {
+        });
+        let severity = known(&id, "errorPayload.severity", ep.get_severity()).map(|s| match s {
             crate::kaijutsu_capnp::ErrorSeverity::Warning => ErrorSeverity::Warning,
             crate::kaijutsu_capnp::ErrorSeverity::Error => ErrorSeverity::Error,
             crate::kaijutsu_capnp::ErrorSeverity::Fatal => ErrorSeverity::Fatal,
-        };
-        let code = ep.get_code().ok()
-            .and_then(|s| s.to_str().ok())
+        });
+        let code = Some(wire_text(&id, "errorPayload.code", ep.get_code())?)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        let detail = ep.get_detail().ok()
-            .and_then(|s| s.to_str().ok())
+        let detail = Some(wire_text(&id, "errorPayload.detail", ep.get_detail())?)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let span = if ep.get_has_span() {
@@ -4048,7 +4062,7 @@ pub(crate) fn parse_block_snapshot(
             None
         };
         let source_kind = if ep.get_has_source_kind() {
-            ep.get_source_kind().ok().map(|sk| match sk {
+            known(&id, "errorPayload.sourceKind", ep.get_source_kind()).map(|sk| match sk {
                 crate::kaijutsu_capnp::BlockKind::Text => BlockKind::Text,
                 crate::kaijutsu_capnp::BlockKind::Thinking => BlockKind::Thinking,
                 crate::kaijutsu_capnp::BlockKind::ToolCall => BlockKind::ToolCall,
@@ -4064,25 +4078,23 @@ pub(crate) fn parse_block_snapshot(
         } else {
             None
         };
-        builder = builder.error_payload(ErrorPayload {
-            category,
-            severity,
-            code,
-            detail,
-            span,
-            source_kind,
-        });
+        if let (Some(category), Some(severity)) = (category, severity) {
+            builder = builder.error_payload(ErrorPayload {
+                category,
+                severity,
+                code,
+                detail,
+                span,
+                source_kind,
+            });
+        }
     }
 
     // Notification payload (for Notification blocks)
-    if reader.get_has_notification_payload()
-        && let Ok(np) = reader.get_notification_payload()
-    {
-        let instance = np.get_instance().ok()
-            .and_then(|s| s.to_str().ok())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let kind = match np.get_kind()? {
+    if reader.get_has_notification_payload() {
+        let np = reader.get_notification_payload()?;
+        let instance = wire_text(&id, "notificationPayload.instance", np.get_instance())?.to_string();
+        let kind = known(&id, "notificationPayload.kind", np.get_kind()).map(|k| match k {
             crate::kaijutsu_capnp::NotificationKind::ToolAdded => {
                 kaijutsu_types::NotificationKind::ToolAdded
             }
@@ -4104,9 +4116,9 @@ pub(crate) fn parse_block_snapshot(
             crate::kaijutsu_capnp::NotificationKind::ToolLoaded => {
                 kaijutsu_types::NotificationKind::ToolLoaded
             }
-        };
+        });
         let level = if np.get_has_level() {
-            np.get_level().ok().map(|l| match l {
+            known(&id, "notificationPayload.level", np.get_level()).map(|l| match l {
                 crate::kaijutsu_capnp::LogLevel::Trace => kaijutsu_types::LogLevel::Trace,
                 crate::kaijutsu_capnp::LogLevel::Debug => kaijutsu_types::LogLevel::Debug,
                 crate::kaijutsu_capnp::LogLevel::Info => kaijutsu_types::LogLevel::Info,
@@ -4116,50 +4128,38 @@ pub(crate) fn parse_block_snapshot(
         } else {
             None
         };
-        let tools: Vec<String> = np
-            .get_tools()
-            .ok()
-            .map(|list| {
-                (0..list.len())
-                    .filter_map(|i| list.get(i).ok().and_then(|s| s.to_str().ok()).map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let list = np.get_tools()?;
+        let mut tools = Vec::with_capacity(list.len() as usize);
+        for tool in list.iter() {
+            tools.push(wire_text(&id, "notificationPayload.tools", tool)?.to_string());
+        }
         let count = if np.get_has_count() {
             Some(np.get_count() as usize)
         } else {
             None
         };
-        let detail = np.get_detail().ok()
-            .and_then(|s| s.to_str().ok())
+        let detail = Some(wire_text(&id, "notificationPayload.detail", np.get_detail())?)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        builder = builder.notification_payload(kaijutsu_types::NotificationPayload {
-            instance,
-            kind,
-            level,
-            tools,
-            count,
-            detail,
-        });
+        if let Some(kind) = kind {
+            builder = builder.notification_payload(kaijutsu_types::NotificationPayload {
+                instance,
+                kind,
+                level,
+                tools,
+                count,
+                detail,
+            });
+        }
     }
 
     // Resource payload (for Resource blocks)
-    if reader.get_has_resource_payload()
-        && let Ok(rp) = reader.get_resource_payload()
-    {
-        let instance = rp.get_instance().ok()
-            .and_then(|s| s.to_str().ok())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let uri = rp.get_uri().ok()
-            .and_then(|s| s.to_str().ok())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+    if reader.get_has_resource_payload() {
+        let rp = reader.get_resource_payload()?;
+        let instance = wire_text(&id, "resourcePayload.instance", rp.get_instance())?.to_string();
+        let uri = wire_text(&id, "resourcePayload.uri", rp.get_uri())?.to_string();
         let mime_type = if rp.get_has_mime_type() {
-            rp.get_mime_type().ok()
-                .and_then(|s| s.to_str().ok())
-                .map(|s| s.to_string())
+            Some(wire_text(&id, "resourcePayload.mimeType", rp.get_mime_type())?.to_string())
         } else {
             None
         };
@@ -4169,22 +4169,17 @@ pub(crate) fn parse_block_snapshot(
             None
         };
         let text = if rp.get_has_text() {
-            rp.get_text().ok()
-                .and_then(|s| s.to_str().ok())
-                .map(|s| s.to_string())
+            Some(wire_text(&id, "resourcePayload.text", rp.get_text())?.to_string())
         } else {
             None
         };
         let blob_base64 = if rp.get_has_blob() {
-            rp.get_blob_base64().ok()
-                .and_then(|s| s.to_str().ok())
-                .map(|s| s.to_string())
+            Some(wire_text(&id, "resourcePayload.blobBase64", rp.get_blob_base64())?.to_string())
         } else {
             None
         };
         let parent_resource_block_id = if rp.get_has_parent_resource_block_id() {
-            rp.get_parent_resource_block_id().ok()
-                .and_then(|r| parse_block_id(&r).ok())
+            Some(parse_block_id(&rp.get_parent_resource_block_id()?)?)
         } else {
             None
         };
@@ -5227,6 +5222,104 @@ mod tests {
         );
         assert_eq!(output.rich_json, Some(rich), "rich_json must survive the round trip");
         assert!(output.root.is_empty(), "test premise: no node tree on the wire");
+    }
+
+    /// A snapshot message with the required fields, then whatever `fill` adds.
+    fn snapshot_message(
+        fill: impl FnOnce(&mut crate::kaijutsu_capnp::block_snapshot::Builder<'_>),
+    ) -> MessageBuilder<capnp::message::HeapAllocator> {
+        let mut message = MessageBuilder::new_default();
+        let mut builder = message.init_root::<crate::kaijutsu_capnp::block_snapshot::Builder>();
+        let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
+        set_block_id_builder(&mut builder.reborrow().init_id(), &id);
+        builder.set_kind(crate::kaijutsu_capnp::BlockKind::Error);
+        builder.set_content("body");
+        fill(&mut builder);
+        message
+    }
+
+    fn parse_message(
+        message: &MessageBuilder<capnp::message::HeapAllocator>,
+    ) -> Result<BlockSnapshot, RpcError> {
+        let reader = message
+            .get_root_as_reader::<crate::kaijutsu_capnp::block_snapshot::Reader>()
+            .unwrap();
+        parse_block_snapshot(&reader)
+    }
+
+    #[test]
+    fn a_corrupt_text_field_is_an_error_and_not_an_absent_field() {
+        const BAD: capnp::text::Reader<'static> = capnp::text::Reader(&[0xff, 0xfe]);
+        type Fill = fn(&mut crate::kaijutsu_capnp::block_snapshot::Builder<'_>);
+        let cases: [(&str, Fill); 6] = [
+            ("stderr", |b| {
+                b.set_has_stderr(true);
+                b.set_stderr(BAD);
+            }),
+            ("signature", |b| {
+                b.set_has_signature(true);
+                b.set_signature(BAD);
+            }),
+            ("sourceModel", |b| b.set_source_model(BAD)),
+            ("sourceContext", |b| b.set_source_context(&[1, 2, 3])),
+            ("errorPayload.detail", |b| {
+                b.set_has_error_payload(true);
+                b.reborrow().init_error_payload().set_detail(BAD);
+            }),
+            ("resourcePayload.uri", |b| {
+                b.set_has_resource_payload(true);
+                b.reborrow().init_resource_payload().set_uri(BAD);
+            }),
+        ];
+        for (field, fill) in cases {
+            let parsed = parse_message(&snapshot_message(fill));
+            let error = parsed.expect_err(&format!("corrupt {field} parsed as absent"));
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+    }
+
+    /// The same message with the one value that differs between `a` and `b`
+    /// replaced by an enumerant no schema defines.
+    fn unknown_enumerant(
+        build: impl Fn(u8) -> MessageBuilder<capnp::message::HeapAllocator>,
+    ) -> Vec<u8> {
+        let mut first = Vec::new();
+        capnp::serialize::write_message(&mut first, &build(0)).unwrap();
+        let mut second = Vec::new();
+        capnp::serialize::write_message(&mut second, &build(1)).unwrap();
+        // Block ids are random, so compare from the end, where the payload sits.
+        let at = (0..first.len())
+            .rev()
+            .find(|&i| first[i] != second[i])
+            .expect("the two messages differ");
+        first[at] = 200;
+        first
+    }
+
+    /// A newer kernel's category must cost the payload, not the block or the
+    /// feed that carried it.
+    #[test]
+    fn an_unknown_payload_enumerant_keeps_the_block() {
+        use crate::kaijutsu_capnp::ErrorCategory as Wire;
+        let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
+        let bytes = unknown_enumerant(|which| {
+            let mut message = MessageBuilder::new_default();
+            let mut b = message.init_root::<crate::kaijutsu_capnp::block_snapshot::Builder>();
+            set_block_id_builder(&mut b.reborrow().init_id(), &id);
+            b.set_kind(crate::kaijutsu_capnp::BlockKind::Error);
+            b.set_content("body");
+            b.set_has_error_payload(true);
+            b.init_error_payload()
+                .set_category(if which == 0 { Wire::Tool } else { Wire::Stream });
+            message
+        });
+        let message = capnp::serialize::read_message(&mut bytes.as_slice(), Default::default()).unwrap();
+        let reader = message
+            .get_root::<crate::kaijutsu_capnp::block_snapshot::Reader>()
+            .unwrap();
+        let parsed = parse_block_snapshot(&reader).expect("the block survives");
+        assert_eq!(parsed.content, "body");
+        assert!(parsed.error.is_none(), "no category to report: {:?}", parsed.error);
     }
 
     #[test]
