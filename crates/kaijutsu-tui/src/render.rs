@@ -381,10 +381,11 @@ fn render_block_window_slice(
     // Copy only the rows the window shows: a block can be far taller than it.
     let gap = item.gap.then(Line::default);
     let drawn: Vec<Line<'static>> = gap
-        .into_iter()
-        .chain(paint.wrap.lines(block, &view, width, &palette).iter().cloned())
+        .iter()
+        .chain(paint.wrap.lines(block, &view, width, &palette))
         .skip(skip)
         .take(room)
+        .cloned()
         .collect();
     (drawn, false)
 }
