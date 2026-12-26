@@ -670,6 +670,17 @@ A player's text registers are shared through the kernel's register store: compos
 - **No selection is written to PRIMARY.**
 - **The kernel's register map is never pruned.**
 
+## Client seats and the assignment inbox
+
+- **A client-driven context cannot take or give an assignment.** `kj drift push
+  --assign` and `.reply-to` need a managed actor on both ends. Membership
+  requires kernel placement (`worker` in `kernel_db/actor_instance.rs`), and each
+  message must name the sending model turn (`actor_messages.source_turn`). So a
+  headset, a Claude Code session and a Gemini session have an ordinary drift
+  inbox but no tracked work or results. Decide what stands in for the turn as
+  evidence of who sent a message, and who may assign work to a session that a
+  person drives.
+
 ## A kernel ledger ask for agent control
 
 An agent asks for control with `kaijutsu/request_control`, and only the player at that app sees the request (`docs/input.md`, "Agent control over BRP"). A ledger ask would also reach the tui and other clients, and leave a record. It needs a gated kernel verb that flips the latch on a named app peer, so it waits on a dedicated principal-checked route to the app (the generic peer invoke is gone) and a design conversation about the identity rules in `docs/approval-identity.md`. `AgentControl` is one resource, so the approval only has to write it.
