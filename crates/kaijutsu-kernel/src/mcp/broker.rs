@@ -554,24 +554,6 @@ impl Broker {
         );
     }
 
-    /// Look up a `hook_script` body by id.
-    pub async fn get_hook_script_body(&self, script_id: &str) -> Option<String> {
-        let db = self.db.read().await.clone()?;
-        let guard = db.lock();
-        match guard.get_hook_script(script_id) {
-            Ok(Some(row)) => Some(row.body),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(
-                    script_id = %script_id,
-                    error = ?e,
-                    "failed to load hook_script",
-                );
-                None
-            }
-        }
-    }
-
     /// Delete a hook from DB before mutating in-memory `HookTables` (idempotent; no-op without DB).
     pub async fn persist_hook_delete(
         &self,

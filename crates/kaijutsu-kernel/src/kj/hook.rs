@@ -59,12 +59,11 @@ enum HookCommand {
         match_json: String,
         /// JSON action, one of `{"type":"deny","reason":"..."}`, `{"type":"ask","description":"..."}`,
         /// `{"type":"log","level":"info","target":"..."}`, `{"type":"kaish","body":"..."}`,
-        /// `{"type":"kaish_path","path":"..."}`, `{"type":"kaish_script","script_id":"..."}`,
+        /// `{"type":"kaish_path","path":"..."}`,
         /// `{"type":"short_circuit","result_text":"...","is_error":false}`, or
         /// `{"type":"builtin_invoke","name":"tracing_audit"}`. A `kaish` body continues on
         /// exit 0, asks for approval on 3, 124 or a runtime fault, and denies on other exits.
-        /// `kaish_path` is read at each fire. `kaish_script` copies a script already stored in the
-        /// kernel; no command creates one.
+        /// `kaish_path` is read at each fire.
         /// `list_tools` accepts only `deny` and `log`.
         action_json: String,
     },
@@ -262,7 +261,7 @@ impl KjDispatcher {
         };
 
         let broker = self.kernel().broker();
-        let (action, kaish_script_id) = match build_hook_action(broker, action_wire).await {
+        let action = match build_hook_action(broker, action_wire) {
             Ok(a) => a,
             Err(e) => return KjResult::Err(format!("kj hook add: {e}")),
         };
@@ -273,7 +272,7 @@ impl KjDispatcher {
             match_tool: m.match_tool.map(GlobPattern),
             match_context,
             match_principal,
-            kaish_script_id,
+            kaish_script_id: None,
             action,
             priority: m.priority.unwrap_or(0),
         };
@@ -613,7 +612,6 @@ mod tests {
             r#"{"type":"short_circuit","result_text":"nope"}"#,
             r#"{"type":"kaish","body":"true"}"#,
             r#"{"type":"kaish_path","path":"/config/x.kai"}"#,
-            r#"{"type":"kaish_script","script_id":"x"}"#,
             r#"{"type":"ask"}"#,
         ] {
             let result = add(&d, "list_tools", "refused", action).await;
@@ -691,9 +689,9 @@ mod tests {
         assert!(matches!(&hooks.pre_call.entries[0].action, HookAction::Deny(r) if r == "v1"));
     }
 
-    /// A `kaish_script` hook keeps the body it was added with.
+    /// `kj hook add` takes no `kaish_script` action, and nothing is installed.
     #[tokio::test]
-    async fn kaish_script_is_snapshotted_at_add_time() {
+    async fn add_refuses_a_stored_script_reference() {
         let d = test_helpers::test_dispatcher().await;
         d.kernel().broker().set_db(d.kernel_db().clone()).await;
         d.kernel_db()
@@ -709,15 +707,65 @@ mod tests {
             .unwrap();
 
         let added = add(&d, "pre_call", "from-script", r#"{"type":"kaish_script","script_id":"snap"}"#).await;
-        assert!(added.is_ok(), "{added:?}");
-        d.kernel_db().lock().update_hook_script("snap", "echo two", None).unwrap();
+        assert!(matches!(&added, KjResult::Err(m) if m.contains("unknown variant `kaish_script`")), "{added:?}");
+        assert!(d.kernel_db().lock().load_all_hooks().unwrap().is_empty());
+    }
+
+    /// A stored row that names the script it was copied from loads with its own
+    /// body, shows the script id, and runs.
+    #[tokio::test]
+    async fn a_stored_script_hook_loads_and_runs() {
+        let d = dispatcher_with_builtin_servers().await;
+        d.set_self_arc();
+        d.kernel().broker().set_kj_dispatcher(&d).await;
+        d.kernel_db()
+            .lock()
+            .upsert_hook(&crate::kernel_db::HookRow {
+                hook_id: "from-script".into(),
+                phase: "pre_call".into(),
+                priority: 0,
+                match_instance: None,
+                match_tool: None,
+                match_context: None,
+                match_principal: None,
+                action_kind: "kaish_invoke".into(),
+                action_builtin_name: None,
+                action_kaish_body: Some("exit 1".into()),
+                action_kaish_script_id: Some("snap".into()),
+                action_kaish_path: None,
+                action_result_text: None,
+                action_is_error: None,
+                action_deny_reason: None,
+                action_log_target: None,
+                action_log_level: None,
+                action_ask_description: None,
+            })
+            .unwrap();
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
 
         let entry = show(&d, "from-script").await;
-        assert_eq!(entry["action"]["body"], "echo one");
+        assert_eq!(entry["action"]["body"], "exit 1");
         assert_eq!(entry["kaish_script_id"], "snap");
 
-        let missing = add(&d, "pre_call", "nope", r#"{"type":"kaish_script","script_id":"absent"}"#).await;
-        assert!(matches!(&missing, KjResult::Err(m) if m.contains("absent")), "{missing:?}");
+        let ctx = test_helpers::register_context(&d, None, None, kaijutsu_types::PrincipalId::system());
+        d.kernel()
+            .broker()
+            .set_binding(ctx, crate::mcp::ContextToolBinding::with_instances(vec![InstanceId::new("builtin.block")]))
+            .await
+            .unwrap();
+        let call_ctx = CallContext::new(
+            kaijutsu_types::PrincipalId::new(),
+            ctx,
+            kaijutsu_types::SessionId::new(),
+            d.kernel_id(),
+        );
+        let refused = d
+            .kernel()
+            .broker()
+            .call_tool(list_call(), &call_ctx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(refused.is_refusal_from(RefusalKind::Denied, "from-script"), "{refused:?}");
     }
 
     #[tokio::test]
