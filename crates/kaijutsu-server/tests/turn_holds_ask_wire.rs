@@ -350,7 +350,7 @@ fn an_allowed_ask_continues_the_same_turn_with_the_real_output() {
         ]).await;
 
         let asks = h.wait_for_asks(1).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for("the turn to hold on its ask", || h.server.kernel.turn_holds_ask(&asks[0])).await;
         assert_eq!(sent.lock().len(), 1, "the model is not asked again while its call waits");
         assert!(h.server.kernel.turn_in_flight(h.context), "the turn holds while its ask is pending");
         assert!(!marker.exists(), "nothing runs before the answer");
@@ -428,7 +428,8 @@ fn parallel_calls_wait_for_every_answer() {
         let (a, b) = (ask_for(&first), ask_for(&second));
         h.answer(&b, true).await;
         wait_for("the second command to run", || second.exists()).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for("the second answer to reach the turn", || !h.server.kernel.turn_holds_ask(&b)).await;
+        wait_for("the turn to hold on the first ask", || h.server.kernel.turn_holds_ask(&a)).await;
         assert_eq!(sent.lock().len(), 1, "one answer is not enough to continue");
         h.answer(&a, true).await;
         assert!(matches!(turn_end(&mut events, h.context).await, ServerEvent::TurnCompleted { .. }));
@@ -467,7 +468,10 @@ fn interrupt_ends_the_hold(immediate: bool) {
         assert_eq!(h.result_block("held-3").status, Status::Error);
         let late = h.reviewer_kj.shell_execute(&format!("kj ledger allow {}", asks[0]), h.reviewer_context, true).await;
         drop(late);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The worker runs only answered asks, and has had a pass at this one.
+        assert!(!h.server.kernel_db.lock().undelivered_answers().unwrap().iter().any(|a| a.request_id == asks[0]),
+            "an abandoned ask takes no answer");
+        kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&h.server.kernel).await;
         assert!(!marker.exists(), "an answer after the interrupt runs nothing");
         assert_eq!(sent.lock().len(), 1, "an interrupted hold asks the model nothing more");
         h.assert_no_seed();
@@ -527,7 +531,7 @@ fn an_allowed_background_call_returns_a_running_receipt() {
             reply("it finished"),
         ]).await;
         let asks = h.wait_for_asks(1).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for("the turn to hold on its ask", || h.server.kernel.turn_holds_ask(&asks[0])).await;
         assert_eq!(sent.lock().len(), 1, "a background call holds until its answer");
         h.answer(&asks[0], true).await;
         assert!(matches!(turn_end(&mut events, h.context).await, ServerEvent::TurnCompleted { .. }));
@@ -589,7 +593,7 @@ fn an_allowed_hook_ask_on_another_tool_runs_the_call_in_the_same_turn() {
         ]).await;
         let asks = h.wait_for_asks(1).await;
         assert!(h.approval(&asks[0]).exec_source.is_none(), "a hook ask on glob stores no command");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for("the turn to hold on its ask", || h.server.kernel.turn_holds_ask(&asks[0])).await;
         assert_eq!(sent.lock().len(), 1);
         h.answer(&asks[0], true).await;
         assert!(matches!(turn_end(&mut events, h.context).await, ServerEvent::TurnCompleted { .. }));

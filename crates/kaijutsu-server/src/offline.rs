@@ -32,7 +32,9 @@ pub fn consolidate_console(data_dir: &Path, owner: &str, replace: &str) -> Resul
 }
 
 /// Exclusive advisory `flock` on `<data_dir>/kernel.lock`, held until drop so
-/// the server and `kj` cannot open `kernel.db` concurrently.
+/// the server and `kj` cannot open `kernel.db` concurrently. Drop unlocks
+/// explicitly: a child between fork and exec shares the descriptor, so closing
+/// ours alone would leave the lock held until the child execs.
 pub struct KernelLock {
     _file: File,
     path: PathBuf,
@@ -70,6 +72,15 @@ impl KernelLock {
             });
         }
         Ok(Self { _file: file, path })
+    }
+}
+
+impl Drop for KernelLock {
+    fn drop(&mut self) {
+        // SAFETY: `_file` is still open; it closes after this returns.
+        if unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            log::warn!("unlock {}: {}", self.path.display(), std::io::Error::last_os_error());
+        }
     }
 }
 
@@ -345,5 +356,23 @@ mod default_log_directive_tests {
     fn kj_defaults_to_warn_everything_else_defaults_to_info() {
         assert_eq!(default_log_directive(true), "warn");
         assert_eq!(default_log_directive(false), "info");
+    }
+}
+
+#[cfg(test)]
+mod kernel_lock_tests {
+    use super::KernelLock;
+
+    /// A child process holds a copy of every descriptor from fork until exec.
+    /// Such a copy must not keep the lock after its owner has dropped it.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_descriptor_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = KernelLock::acquire(dir.path()).unwrap();
+        // The same open file description a fork would share.
+        let copy = lock._file.try_clone().unwrap();
+        drop(lock);
+        KernelLock::acquire(dir.path()).expect("the dropped lock is free");
+        drop(copy);
     }
 }

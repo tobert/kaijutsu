@@ -4071,6 +4071,8 @@ mod tests {
         let who = PrincipalId::new();
         let (captured, _guard) = crate::file_read_event::capture::install();
 
+        // Another test's thread may be the first to reach the event.
+        std::thread::spawn(crate::file_read_event::enabled).join().unwrap();
         kernel.editor_open_as("/mem/a.txt", Some(opener_for(who))).await.unwrap();
 
         let events = captured.events();

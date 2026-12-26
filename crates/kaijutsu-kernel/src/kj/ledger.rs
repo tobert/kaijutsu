@@ -4028,6 +4028,34 @@ mod tests {
         assert_eq!(ask3.status, kaijutsu_types::AskStatus::Allowed);
     }
 
+    /// A `session` rule belongs to the requester it was learned from, not
+    /// to everyone who drives that context.
+    #[tokio::test]
+    async fn a_session_rule_does_not_cover_another_requester_in_the_same_context() {
+        for family in [false, true] {
+            let d = test_dispatcher().await;
+            let c = registered_caller(&d);
+            let spec = || crate::kj::shell_gate::build_shell_gate_spec("mkdir made").unwrap();
+
+            let first = gate_once(&d, &c, spec()).await;
+            let request_id = first.ask.expect("an escalated ask has a row").request_id;
+            let mut answer = vec![s("ledger"), s("allow"), s(&request_id), s("--remember"), s("session")];
+            if family {
+                answer.push(s("--family"));
+            }
+            let result = d.dispatch(&answer, &answering_seat()).await;
+            assert!(result.message().contains("remembered"), "{}", result.message());
+            // The requester's own retry spends the answer, then meets the rule.
+            assert!(gate_once(&d, &c, spec()).await.allowed());
+            assert!(gate_once(&d, &c, spec()).await.allowed(), "family={family}");
+
+            let mut other = c.clone();
+            other.inv.principal_id = PrincipalId::new();
+            let theirs = gate_once(&d, &other, spec()).await;
+            assert_eq!(theirs.verdict, crate::kj::gate::GateVerdict::Pending, "family={family}: {}", theirs.reason);
+        }
+    }
+
     /// A banto-shaped house: ann's root context; banto's seat under it,
     /// performed by banto; two lanes under banto's seat; a context under
     /// ann's console; and kei's seat with a lane under it.

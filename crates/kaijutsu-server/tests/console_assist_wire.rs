@@ -3086,7 +3086,7 @@ mod wake_combined {
                     }
                 }
             }
-            tokio::time::sleep(QUIET).await;
+            kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&rig.kernel.kernel).await;
             assert_eq!(rig.w_held(rig.console).len(), 2, "a stranger or a non-user key settled a held drift");
             assert_eq!(drift_asks(&owner, rig.console).await.len(), 2, "an ask was answered");
 
@@ -3196,7 +3196,10 @@ mod wake_combined {
                 },
                 done("tool_use"),
             ];
-            let rig = Rig::new(vec![script]).await;
+            // A collaborator holds no `done`: the call is refused and the next
+            // reply ends the turn.
+            let closing = vec![StreamEvent::TextStart, StreamEvent::TextDelta("noted".into()), StreamEvent::TextEnd, done("end_turn")];
+            let rig = Rig::new(vec![script, closing]).await;
             let owner = rig.session("user").await;
             let created = rig.allow_once_collaborator(&owner).await;
             let assist = {
@@ -3214,12 +3217,13 @@ mod wake_combined {
             owner.edit_input(created, 0, "hello scribe", 0).await.expect("the owner types");
             owner.submit_input(created, false).await.expect("the owner submits");
             rig.await_turn_end(created).await;
-            // Leave room for a wake that would arrive late.
-            tokio::time::sleep(QUIET).await;
+            // A wake the worker would deliver has had a whole pass to arrive.
+            kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&rig.kernel.kernel).await;
 
             let blocks = owner.get_blocks(created, &BlockQuery::All).await.unwrap();
             assert!(blocks.iter().any(|b| b.role == Role::Model && b.content.contains("scripted collaborator reply")), "{blocks:?}");
             assert!(blocks.iter().any(|b| b.kind == BlockKind::ToolCall && b.tool_name.as_deref() == Some("done")), "the model called done: {blocks:?}");
+            assert!(blocks.iter().any(|b| b.role == Role::Model && b.content == "noted"), "the turn ran on to its closing reply: {blocks:?}");
             assert_eq!(rig.w_state(created).1, 1, "the collaborator ran exactly the owner's turn");
             for (ctx, state) in others.iter().zip(&before) {
                 assert_eq!(&rig.w_state(*ctx), state, "context {ctx} changed after the collaborator's done");
@@ -3277,7 +3281,7 @@ mod wake_combined {
                 let (code, said) = kj(&agent, seat, &["ledger", verb, &ask.request_id]).await;
                 assert!(code != 0, "kj ledger {verb} from the mirror's seat succeeded: {said}");
             }
-            tokio::time::sleep(QUIET).await;
+            kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&rig.kernel.kernel).await;
             assert_eq!(rig.w_state(rig.console), console_before, "the console moved");
             assert_eq!(rig.w_held(rig.console).len(), 1, "the held drift was settled");
             assert!(rig.w_snapshots(seat).iter().any(|b| b.content == "mirrored prompt"));
@@ -3438,7 +3442,7 @@ mod wake_combined {
                 assert!(!said.contains(PENDING), "{said}");
 
                 // Nothing here woke anything.
-                tokio::time::sleep(QUIET).await;
+                kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&w.rig.kernel.kernel).await;
                 assert!(requested.try_recv().is_none(), "a turn was requested");
                 assert_eq!(w.rig.w_all_turns(), turns, "a turn began");
                 assert!(w.rig.kernel.kernel.turns_in_flight().is_empty());
@@ -3452,13 +3456,11 @@ mod wake_combined {
         /// stopped first, as it is when the kernel stops between the answer
         /// and the settling. The block stays `Pending` and held.
         async fn answered_but_unsettled(w: &World, verdict: AskVerdict) {
-            w.rig.kernel.kernel.stop_runtime_worker();
-            // The worker checks for its stop before each scan, which runs at least once a second.
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // Joins the worker: no delivery pass runs after this.
+            w.rig.kernel.kernel.shutdown_runtime_worker().await.unwrap();
             w.owner.decide_ask(&w.pending_ask, verdict, None).await.expect("decide").expect("the owner answers");
             let status = w.rig.kernel.kernel_db.lock().get_approval(&w.pending_ask).unwrap().expect("the ask").status;
             assert_eq!(status.to_string(), if verdict == AskVerdict::Allow { "allowed" } else { "denied" }, "the ledger holds the answer");
-            tokio::time::sleep(QUIET).await;
             let held = w.rig.w_held(w.rig.console);
             assert!(held.len() == 1 && held[0].id == w.pending, "nothing settled the answered drift: {held:?}");
         }
@@ -3538,7 +3540,7 @@ mod wake_combined {
                 let reconciled = kaijutsu_kernel::kj::drift::reconcile_root_held_drifts(&w.rig.kernel.kernel).unwrap();
                 assert_eq!(reconciled, 0, "nothing held is left to dismiss");
                 assert!(w.rig.kernel.kernel.blocks().settle_held_drift(w.rig.console, &w.pending, true).is_err(), "a settled drift was settled again");
-                tokio::time::sleep(Duration::from_millis(2500)).await;
+                kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&w.rig.kernel.kernel).await;
                 assert_eq!(w.rig.kernel.kernel.blocks().version(w.rig.console).unwrap(), version, "a second settlement published a change");
                 assert_eq!(w.rig.w_snapshots(w.rig.console).len(), blocks_before, "a block was duplicated");
                 assert!(w.rig.kernel.kernel_db.lock().undelivered_answers().unwrap().iter().all(|a| a.request_id != w.pending_ask),
@@ -3629,7 +3631,7 @@ mod wake_combined {
                 assert!(!seen.contains(LATER), "a demoted key got a held body mid-feed: {seen}");
                 assert!(seen.contains(HELD_PLACEHOLDER), "{seen}");
                 w.rig.set_role("user", KeyRole::User);
-                tokio::time::sleep(QUIET).await;
+                kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&w.rig.kernel.kernel).await;
                 assert!(requested.try_recv().is_none(), "a held drift requested a turn");
             });
         }
@@ -3752,7 +3754,7 @@ mod wake_combined {
                 assert!(!matches!(again, Ok(Ok(_))), "a second release was accepted: {again:?}");
                 let denied = w.owner.decide_ask(&w.pending_ask, AskVerdict::Deny, None).await;
                 assert!(!matches!(denied, Ok(Ok(_))), "an answered ask was turned: {denied:?}");
-                tokio::time::sleep(QUIET).await;
+                kaijutsu_kernel::runtime::approval_resume::await_delivery_pass(&w.rig.kernel.kernel).await;
                 let blocks = w.rig.w_snapshots(w.rig.console);
                 assert_eq!(blocks.iter().filter(|b| b.content == PENDING && !b.excluded).count(), 1, "{blocks:?}");
                 assert_eq!(blocks.iter().filter(|b| b.content == PENDING).count(), 1, "no duplicate block");

@@ -140,6 +140,13 @@ pub(crate) mod capture {
     /// Install the capture for the current thread until the guard drops.
     /// Use on a current-thread runtime so the read and the capture share a thread.
     pub(crate) fn install() -> (Captured, tracing::subscriber::DefaultGuard) {
+        // With only one dispatcher alive, a callsite's interest is cached from
+        // whichever thread reaches it first, so a thread with no subscriber can
+        // switch it off for this one. A second dispatcher that is never anyone's
+        // default makes tracing consult them all.
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> =
+            std::sync::LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        std::sync::LazyLock::force(&SECOND);
         let captured = Captured::default();
         let subscriber = tracing_subscriber::registry().with(Sink(captured.clone()));
         let guard = tracing::subscriber::set_default(subscriber);

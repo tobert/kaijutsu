@@ -327,8 +327,8 @@ mod tests {
         assert!(matches!(&event.payload, crate::flows::TurnFlow::Requested { context_id, .. } if *context_id == h.lane), "{:?}", event.payload);
         assert!(kernel.refusal_hold(h.lane).is_ok(), "the hold is lifted until a newer turn ends refused");
 
+        // A turn is requested, and published, before settling returns.
         kernel.settle_refusal_answer(&id, true).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(turns.try_recv().is_none(), "the answer is spent: no second turn");
         assert!(kernel.kernel_db().lock().ask_redeemed(&id).unwrap());
         kernel.shutdown_runtime_worker().await.unwrap();
@@ -344,7 +344,6 @@ mod tests {
         let mut turns = requested(kernel).await;
         crate::kj::ledger::decide_ask(kernel, h.banto, Some(h.banto_seat), &id, AskVerdict::Deny, None, false).expect("the reviewer denies");
         kernel.settle_refusal_answer(&id, false).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(turns.try_recv().is_none(), "a deny requests no turn");
         assert!(kernel.refusal_hold(h.lane).is_err(), "the context stays held");
         assert!(kernel.kernel_db().lock().ask_redeemed(&id).unwrap(), "the answer is spent");
@@ -368,7 +367,6 @@ mod tests {
         }
         let mut turns = requested(kernel).await;
         kernel.settle_refusal_answer(&id, true).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(turns.try_recv().is_none());
         assert!(kernel.kernel_db().lock().ask_redeemed(&id).unwrap());
         kernel.shutdown_runtime_worker().await.unwrap();
@@ -393,7 +391,6 @@ mod tests {
 
             let mut turns = requested(kernel).await;
             kernel.settle_refusal_answer(&a1, verdict == AskVerdict::Allow).unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             assert!(turns.try_recv().is_none(), "{verdict:?}: the earlier answer requests no turn");
             assert!(kernel.refusal_hold(h.lane).is_err(), "{verdict:?}: the later refusal is still held");
             assert_eq!(refusal_asks(kernel, h.lane).len(), 1, "{verdict:?}: the later ask is still open");
@@ -419,8 +416,8 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), changed.recv()).await
             .expect("watchers are told the ask is gone").unwrap();
 
+        // An announcement is published before withdrawing returns.
         assert_eq!(kernel.withdraw_refusal_asks(h.lane).unwrap(), 0);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(changed.try_recv().is_none(), "nothing withdrawn, nothing announced");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
@@ -460,9 +457,18 @@ mod tests {
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), turns.recv()).await
             .expect("the worker settles the allow and requests a turn").unwrap();
         assert!(matches!(&event.payload, crate::flows::TurnFlow::Requested { context_id, .. } if *context_id == h.lane), "{:?}", event.payload);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(turns.try_recv().is_none(), "the worker requests the turn once");
         assert!(kernel.kernel_db().lock().ask_redeemed(&id).unwrap());
+
+        // The worker settles answers oldest first, so the next turn it requests
+        // being the seat's shows it requested no second one for the lane.
+        let turn = refuse(kernel, h.banto_seat, h.banto, 2_000);
+        let next = kernel.open_refusal_ask(h.banto_seat, turn).unwrap().unwrap();
+        crate::kj::ledger::decide_ask(kernel, h.ann, None, &next, AskVerdict::Allow, None, false).unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), turns.recv()).await
+            .expect("the worker settles the seat's allow").unwrap();
+        assert!(matches!(&event.payload, crate::flows::TurnFlow::Requested { context_id, .. } if *context_id == h.banto_seat),
+            "the worker requests the lane's turn once: {:?}", event.payload);
+        assert!(turns.try_recv().is_none(), "one turn each");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 }
