@@ -870,6 +870,17 @@ impl StatementView {
 }
 
 impl CommandView {
+    /// A line for each command here or in its substitutions whose later
+    /// arguments are not looked up.
+    fn left_out(&self, out: &mut Vec<String>) {
+        if self.args_not_shown > 0 {
+            out.push(format!("{} arguments of {} are not looked up as paths", self.args_not_shown, self.name));
+        }
+        for command in self.substitutions.iter().flat_map(|s| &s.commands) {
+            command.left_out(out);
+        }
+    }
+
     fn describe(&self, depth: usize, out: &mut String) {
         let pad = "  ".repeat(depth);
         let line = |text: &str| text.replace('\r', "\\r").replace('\n', "\\n");
@@ -909,6 +920,36 @@ impl CommandView {
                 command.describe(depth + 1, out);
             }
         }
+    }
+}
+
+/// Lines naming commands with arguments not looked up, before the rest are
+/// only counted.
+const LEFT_OUT_NAMED: usize = 8;
+
+impl Statements {
+    /// What [`StatementView::describe`] leaves out, each as a line for the
+    /// judge.
+    pub(crate) fn left_out(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.not_shown > 0 {
+            out.push(format!("{} statements of the submission are not resolved", self.not_shown));
+        }
+        for view in &self.shown {
+            if view.commands_not_shown > 0 {
+                out.push(format!("{} commands of statement {} are not listed", view.commands_not_shown, view.index));
+            }
+        }
+        let mut arguments = Vec::new();
+        for command in self.shown.iter().flat_map(|view| &view.commands) {
+            command.left_out(&mut arguments);
+        }
+        let rest = arguments.len().saturating_sub(LEFT_OUT_NAMED);
+        out.extend(arguments.into_iter().take(LEFT_OUT_NAMED));
+        if rest > 0 {
+            out.push(format!("later arguments of {rest} more commands are not looked up as paths"));
+        }
+        out
     }
 }
 

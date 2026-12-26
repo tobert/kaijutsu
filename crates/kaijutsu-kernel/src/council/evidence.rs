@@ -384,9 +384,10 @@ pub(crate) async fn for_reviewer(
 /// repository facts.
 fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_shown: &mut Vec<String>) -> String {
     let mut out = format!("working directory: {}\n", one_line(&facts.cwd));
-    let views = super::shell_case::statements("", planned, facts, &[]).shown;
+    let statements = super::shell_case::statements("", planned, facts, &[]);
+    not_shown.extend(statements.left_out());
     out.push_str("commands:\n");
-    for view in &views {
+    for view in &statements.shown {
         view.describe(&mut out);
     }
     let set: HashSet<&str> = planned.iter().flat_map(|s| s.plan.bound_variables.iter().map(String::as_str)).collect();
@@ -663,7 +664,10 @@ fn recent(kernel: &crate::Kernel, context: ContextId, not_shown: &mut Vec<String
             (None, None) => ask.status.as_str().to_string(),
         };
         let decision = one_line(&mask_text(&decision));
-        let decision = &decision[..floor(&decision, decision.len().min(RECENT_SHOWN))];
+        let decision = match decision.len() > RECENT_SHOWN {
+            true => format!("{} [shortened]", &decision[..floor(&decision, RECENT_SHOWN)]),
+            false => decision,
+        };
         let source = mask_noting("a recent command", ask.exec_source.as_deref().unwrap_or_default(), not_shown);
         let source = match source.len() > RECENT_SHOWN {
             true => format!("{} [shortened]", &source[..floor(&source, RECENT_SHOWN)]),

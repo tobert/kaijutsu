@@ -5597,7 +5597,15 @@ async fn a_large_heredoc_and_many_statements_are_shown_whole() {
         for (what, command) in [("heredoc", heredoc), ("statements", many)] {
             let (rig, sent) = guardian_rig(via, GUARDIAN_ALLOW).await;
             rig.submit(&command).await.unwrap_or_else(|e| panic!("{via:?} {what}: {e:?}"));
-            assert_judge_read_marker(what, &sent);
+            match what {
+                "heredoc" => assert_judge_read_marker(what, &sent),
+                // Every word is shown; the statements not resolved are counted.
+                _ => {
+                    let prompt = sent.last_text();
+                    assert!(section(&prompt, "# Submission").contains(MARK), "{prompt}");
+                    assert!(section(&prompt, "# Not shown").contains("statements of the submission are not resolved"), "{prompt}");
+                }
+            }
             rig.finish().await;
         }
     }

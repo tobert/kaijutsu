@@ -243,3 +243,21 @@ async fn loader_variables_and_the_variables_a_script_reads_are_shown_and_pinned(
     assert_eq!(value("MISSING"), Some(None));
     rig.finish().await;
 }
+
+/// Statements and arguments the resolved section leaves out are counted.
+#[tokio::test]
+async fn what_the_resolved_section_leaves_out_is_counted() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let long = format!("{}rm /work/precious", format!("echo {}\n", "a".repeat(700)).repeat(30));
+    let _ = rig.submit_gate(&long).await;
+    let unseen = not_shown(&sent.last_text());
+    assert!(unseen.contains("statements of the submission are not resolved"), "{}", sent.last_text());
+
+    let many: Vec<String> = (0..60).map(|i| format!("w{i}")).collect();
+    let _ = rig.submit_gate(&format!("echo {}", many.join(" "))).await;
+    assert!(not_shown(&sent.last_text()).contains("12 arguments of echo are not looked up as paths"), "{}", sent.last_text());
+
+    let _ = rig.submit_gate(&vec!["true"; 40].join(" | ")).await;
+    assert!(not_shown(&sent.last_text()).contains("8 commands of statement 0 are not listed"), "{}", sent.last_text());
+    rig.finish().await;
+}
