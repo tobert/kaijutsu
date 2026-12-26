@@ -1646,10 +1646,11 @@ impl KernelHandle {
     // Context Interrupt
     // =========================================================================
 
-    /// Interrupt a running LLM stream or shell jobs for a context.
+    /// Interrupt a context's turns.
     ///
     /// `immediate=false` → soft interrupt (stop after current tool turn).
-    /// `immediate=true`  → hard interrupt (abort stream + kill kaish jobs).
+    /// `immediate=true`  → hard interrupt (abort the stream and cancel the turn's
+    /// tool calls in flight). A `shell_execute` command keeps running.
     /// Returns `false` when the context has no active stream (no-op).
     #[tracing::instrument(skip(self), name = "rpc_client.interrupt_context")]
     pub async fn interrupt_context(

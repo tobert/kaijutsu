@@ -722,7 +722,6 @@ async fn initialize_kernel_models(
     embedding
 }
 
-
 // --- Semantic Index Integration ---
 
 pub(crate) use kaijutsu_kernel::runtime::synthesis::BlockStoreSource;
@@ -4064,8 +4063,6 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // --- Timeline Navigation ---
-
     // --- Config Methods ---
 
     fn get_config(
@@ -4191,8 +4188,6 @@ impl kernel::Server for KernelImpl {
             .instrument(span),
         )
     }
-
-    // --- Shell Variable Introspection ---
 
     // --- Per-client durable view state ---
 
@@ -4391,7 +4386,6 @@ impl kernel::Server for KernelImpl {
             ))),
         }
     }
-
 
     fn submit_input(
         self: Rc<Self>,
@@ -5358,8 +5352,6 @@ impl kernel::Server for KernelImpl {
 
 }
 
-// --- Shell Value Conversion Helpers ---
-
 // --- OutputData Build Helpers ---
 
 fn entry_type_to_capnp(et: kaijutsu_types::OutputEntryType) -> crate::kaijutsu_capnp::EntryType {
@@ -5959,7 +5951,6 @@ mod kj_rpc_tests {
             );
         }
     }
-
 
 }
 

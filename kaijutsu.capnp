@@ -1707,9 +1707,8 @@ interface World {
   # These ordinals never move, at a flag day either: a client built from any
   # older schema must reach `bindKernel` and read the version refusal.
 
-  # Next free ordinal: 3. Ordinals are dense and permanent — never
-  # reuse one, and never renumber outside a flag day; retiring a method
-  # leaves a `retiredNN @NN ();` stub instead.
+  # Next free ordinal: 3. Never reuse or renumber an ordinal; retiring a method
+  # leaves a `retiredNN @NN ();` stub.
 
   # Identity
   whoami @0 () -> (identity :Identity);
@@ -2006,9 +2005,10 @@ interface Kernel {
   # running. A tool that needs serialization arranges it itself. Every tool
   # field is a first-class parameter.
 
-  # Author one block. `principalId` is supplied by the caller (shared-trust
-  # model). Callers pass their agent-session principal
-  # (`PrincipalId::for_agent_session`) so a block names the agent that caused it
+  # Author one block. `principalId` must be the connection's own principal, or,
+  # for a hook mirror, an agent-session id (`PrincipalId::for_agent_session`)
+  # writing into the context the connection performs; any other value is
+  # refused. A mirror's agent-session id names the agent that caused the block
   # and keeps naming it across process restarts.
   #
   # Empty `Data`/`Text` means absent: no `parentId` = root, no `afterId` =
@@ -2053,7 +2053,8 @@ interface Kernel {
 
   # Interrupt a context's turns.
   # immediate=false → soft interrupt (stop the agentic loop after the current tool turn).
-  # immediate=true  → hard interrupt (abort the LLM stream).
+  # immediate=true  → hard interrupt (abort the LLM stream and cancel the
+  #                   turn's tool calls in flight).
   # A command started with `shellExecute` is not cancelled.
   # Returns success=false when context has no active interrupt state (i.e. nothing running).
   interruptContext @15 (contextId :Data, immediate :Bool, trace :TraceContext) -> (success :Bool);

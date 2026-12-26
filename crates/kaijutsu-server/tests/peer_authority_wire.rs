@@ -1,10 +1,10 @@
 //! Who may be on the peer roster, who may pop an editor, and who may be an
 //! audio node.
 //!
-//! The kernel no longer calls peers back. A nick belongs to the principal
-//! holding it; `invokePeer` is retired; an editor pop-up reaches only the
-//! principals that opened the session; and `kj audio` reaches a daemon only
-//! when its connection authenticated as the character named exactly the node.
+//! The kernel does not call peers back. A nick belongs to the principal
+//! holding it; an editor pop-up reaches only the principals that opened the
+//! session; and `kj audio` reaches a daemon only when its connection
+//! authenticated as the character named exactly the node.
 
 use crate::common;
 use common::*;
