@@ -443,9 +443,10 @@ impl KjDispatcher {
             Err(error) => return Hold::Held(KjResult::Err(format!("{name}: could not read who is calling: {error}"))),
         }
         let file = hook_file(&gated);
-        // A person who allowed the command text saw a path, not the file, and
-        // a label, not the context it names when the command runs.
-        if person_allowed && file.is_none() && !moves_with_a_label(&gated) {
+        // A person who allowed the command text saw a path, not the file; a
+        // label, not the context it names when the command runs; and an ask
+        // id, not what a rule would be learned from.
+        if person_allowed && file.is_none() && !moves_with_a_label(&gated) && gated.leaf != "ledger allow" {
             return Hold::Run;
         }
         match self.refusal_before_the_ask(&gated, argv, caller).await {

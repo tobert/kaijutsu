@@ -804,3 +804,25 @@ async fn an_allow_holds_for_the_ids_it_named() {
     let done = rig.d.dispatch_allowed(&argv, &caller, true).await;
     assert!(!done.is_ok() && guardian(second).is_none(), "{done:?}");
 }
+
+/// A person's allow of command text shows an ask id, not what a rule would be
+/// learned from, so `--remember` asks again with that shown.
+#[tokio::test]
+async fn an_allow_of_command_text_does_not_cover_learning_a_rule() {
+    let rig = rig(SHIPPED_GATE, true).await;
+    rig.shell(&format!("kj rc add {RC_PATH} --content '# {MARK}'")).await;
+    let held = rig.asks().into_iter().find(|ask| ask.origin == Origin::ShellGate).expect("a shell ask");
+    let lead = rig.d.kernel_db().lock().find_context_by_label("lead-seat").unwrap().unwrap().context_id;
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Supervise);
+    rig.bind(lead, binding).await;
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.reviewer, Some(lead), SessionId::new()));
+    let argv: Vec<String> = ["ledger", "allow", &held.request_id, "--remember", "always"].map(String::from).to_vec();
+    let done = rig.d.dispatch_allowed(&argv, &caller, true).await;
+    assert!(matches!(&done, KjResult::Err(message) if message.contains("person")), "{done:?}");
+    assert_eq!(rig.d.kernel_db().lock().get_approval(&held.request_id).unwrap().unwrap().status, ApprovalStatus::Pending);
+    let learned = rig.d.kernel_db().lock();
+    let ask = approval_ledger::ask::list_pending(learned.conn_for_ledger()).unwrap().into_iter()
+        .find(|ask| ask.origin == Origin::KjVerb).expect("a person ask");
+    assert!(ask.description.contains("kj rc add"), "it shows what will be learned: {}", ask.description);
+}
