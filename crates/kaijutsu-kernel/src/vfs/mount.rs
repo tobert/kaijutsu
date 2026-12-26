@@ -810,7 +810,7 @@ impl MountTable {
 
     /// The mount point owning `path` (longest-prefix match) paired with its
     /// backend — the "what owns this path?" question. `None` when nothing is
-    /// mounted over `path`, or when [`Self::route`] refuses it.
+    /// mounted over `path`.
     pub async fn owner_of(&self, path: &Path) -> Option<(PathBuf, Arc<dyn VfsOps>)> {
         let mounts = self.mounts.read().await;
         Self::route(&mounts, path).ok().map(|(mount, fs, _)| (mount, fs))
@@ -824,38 +824,50 @@ impl MountTable {
     }
 
     /// The mount that serves `path`, its backend, and the path relative to
-    /// the mount point. Every route through the table goes through here.
-    ///
-    /// Refuses a path whose `..` would have one mount serve a name inside a
-    /// mount nested in it: `/a/x/../b` is `/a/b`, which has its own rules.
+    /// the mount point. Every lookup through the table goes through here. A
+    /// `..` is left in the relative path: the backend follows any link before
+    /// it, as the host does.
     fn route(
         mounts: &BTreeMap<PathBuf, Arc<dyn VfsOps>>,
         path: &Path,
     ) -> VfsResult<(PathBuf, Arc<dyn VfsOps>, PathBuf)> {
         let spelled = Self::squeeze(path);
-        let owner = |path: &Path| {
-            mounts
-                .iter()
-                .filter(|(point, _)| path.starts_with(point))
-                .max_by_key(|(point, _)| point.as_os_str().len())
-        };
-        let (point, fs) = owner(&spelled).ok_or_else(|| VfsError::no_mount_point(path.display().to_string()))?;
-        if spelled.components().any(|c| c == std::path::Component::ParentDir) {
-            let named = super::config_writes::lexical(&spelled);
-            if let Some((inner, _)) = owner(&named)
-                && inner != point
-                && inner.starts_with(point)
-            {
-                return Err(VfsError::path_escapes_root(format!(
-                    "{} reaches the mount at {} through `..`; name it as {}",
-                    path.display(),
-                    inner.display(),
-                    named.display()
-                )));
-            }
-        }
+        let (point, fs) = Self::deepest(mounts, &spelled)
+            .ok_or_else(|| VfsError::no_mount_point(path.display().to_string()))?;
         let relative = spelled.strip_prefix(point).unwrap_or(Path::new("")).to_path_buf();
         Ok((point.clone(), Arc::clone(fs), relative))
+    }
+
+    /// The longest mount point that is a prefix of `spelled`.
+    fn deepest<'a>(
+        mounts: &'a BTreeMap<PathBuf, Arc<dyn VfsOps>>,
+        spelled: &Path,
+    ) -> Option<(&'a PathBuf, &'a Arc<dyn VfsOps>)> {
+        mounts
+            .iter()
+            .filter(|(point, _)| spelled.starts_with(point))
+            .max_by_key(|(point, _)| point.as_os_str().len())
+    }
+
+    /// [`Self::find_mount`] for an operation that changes `path`. Refuses a
+    /// `..` that would have one mount change a name inside a mount nested in
+    /// it, past that mount's rules: `/a/x/../b` may be `/a/b`.
+    async fn find_mount_to_change(&self, path: &Path) -> VfsResult<(Arc<dyn VfsOps>, PathBuf)> {
+        let mounts = self.mounts.read().await;
+        let (point, fs, relative) = Self::route(&mounts, path)?;
+        let spelled = Self::squeeze(path);
+        if spelled.components().any(|c| c == std::path::Component::ParentDir)
+            && let Some((inner, _)) = Self::deepest(&mounts, &super::config_writes::lexical(&spelled))
+            && *inner != point
+            && inner.starts_with(&point)
+        {
+            return Err(VfsError::path_escapes_root(format!(
+                "{}: its `..` may lead into the mount at {}, so nothing was changed; name the file without `..`",
+                path.display(),
+                inner.display()
+            )));
+        }
+        Ok((fs, relative))
     }
 
     /// Sync virtual→real path resolution for the subprocess seam: kaish's
@@ -1043,7 +1055,7 @@ impl VfsOps for MountTable {
     /// replacement is reached; the trait default would truncate and rewrite
     /// in place.
     async fn write_all(&self, path: &Path, data: &[u8]) -> VfsResult<()> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         let existed = fs.getattr(&relative).await.is_ok();
         self.name_refusal(path, fs.write_all(&relative, data).await).await?;
         let parent = Self::parent_dir(path);
@@ -1059,7 +1071,7 @@ impl VfsOps for MountTable {
     async fn write_all_with_preimage(
         &self, path: &Path, data: &[u8], limit: Option<usize>,
     ) -> VfsResult<FilePreimage> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         if !fs.is_workspace() {
             self.write_all(path, data).await?;
             return Ok(FilePreimage::Unavailable);
@@ -1126,14 +1138,14 @@ impl VfsOps for MountTable {
     // changes content/activity, not the parent directory's name set. It DOES
     // bump activity.
     async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> VfsResult<u32> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         let n = self.name_refusal(path, fs.write(&relative, offset, data).await).await?;
         self.bump_activity(&Self::parent_dir(path));
         Ok(n)
     }
 
     async fn create(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         let attr = self.name_refusal(path, fs.create(&relative, mode).await).await?;
         self.bump_generation(&Self::parent_dir(path));
         self.bump_activity(&Self::parent_dir(path));
@@ -1141,7 +1153,7 @@ impl VfsOps for MountTable {
     }
 
     async fn mkdir(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         let attr = self.name_refusal(path, fs.mkdir(&relative, mode).await).await?;
         self.bump_generation(&Self::parent_dir(path));
         self.bump_activity(&Self::parent_dir(path));
@@ -1149,7 +1161,7 @@ impl VfsOps for MountTable {
     }
 
     async fn unlink(&self, path: &Path) -> VfsResult<()> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         self.name_refusal(path, fs.unlink(&relative).await).await?;
         self.bump_generation(&Self::parent_dir(path));
         self.bump_activity(&Self::parent_dir(path));
@@ -1157,7 +1169,7 @@ impl VfsOps for MountTable {
     }
 
     async fn rmdir(&self, path: &Path) -> VfsResult<()> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         self.name_refusal(path, fs.rmdir(&relative).await).await?;
         self.bump_generation(&Self::parent_dir(path));
         self.bump_activity(&Self::parent_dir(path));
@@ -1166,8 +1178,8 @@ impl VfsOps for MountTable {
 
     async fn rename(&self, from: &Path, to: &Path) -> VfsResult<()> {
         // Both paths must be in the same mount
-        let (from_fs, from_relative) = self.find_mount(from).await?;
-        let (to_fs, to_relative) = self.find_mount(to).await?;
+        let (from_fs, from_relative) = self.find_mount_to_change(from).await?;
+        let (to_fs, to_relative) = self.find_mount_to_change(to).await?;
 
         // Check if they're the same mount (by Arc pointer)
         if !Arc::ptr_eq(&from_fs, &to_fs) {
@@ -1195,21 +1207,21 @@ impl VfsOps for MountTable {
     // activity counts, even though it leaves the parent's name-set
     // untouched.
     async fn truncate(&self, path: &Path, size: u64) -> VfsResult<()> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         self.name_refusal(path, fs.truncate(&relative, size).await).await?;
         self.bump_activity(&Self::parent_dir(path));
         Ok(())
     }
 
     async fn setattr(&self, path: &Path, attr: SetAttr) -> VfsResult<FileAttr> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         let attr = self.name_refusal(path, fs.setattr(&relative, attr).await).await?;
         self.bump_activity(&Self::parent_dir(path));
         Ok(attr)
     }
 
     async fn symlink(&self, path: &Path, target: &Path) -> VfsResult<FileAttr> {
-        let (fs, relative) = self.find_mount(path).await?;
+        let (fs, relative) = self.find_mount_to_change(path).await?;
         // An absolute target on the link's own mount is rewritten relative to
         // the link, so `ln -s /config/rc/lib/hooks/foo.kai .../S45-foo.kai`
         // resolves inside the host directory behind the mount instead of
@@ -1234,8 +1246,8 @@ impl VfsOps for MountTable {
 
     async fn link(&self, oldpath: &Path, newpath: &Path) -> VfsResult<FileAttr> {
         // Both paths must be in the same mount
-        let (old_fs, old_relative) = self.find_mount(oldpath).await?;
-        let (new_fs, new_relative) = self.find_mount(newpath).await?;
+        let (old_fs, old_relative) = self.find_mount_to_change(oldpath).await?;
+        let (new_fs, new_relative) = self.find_mount_to_change(newpath).await?;
 
         if !Arc::ptr_eq(&old_fs, &new_fs) {
             return Err(VfsError::CrossDeviceLink);
@@ -2739,5 +2751,40 @@ mod tests {
         table.mount("/scratch", MemoryBackend::new()).await;
         let listed = table.readdir(Path::new("/")).await;
         assert!(listed.is_err(), "listed as {listed:?}");
+    }
+
+    /// A read-only root over a host directory, with a writable mount nested
+    /// over its `src`, as `$HOME/src` sits under `/`.
+    #[tokio::test]
+    async fn a_dot_dot_path_into_a_nested_mount_reads_as_the_host_reads_it() {
+        use crate::vfs::backends::LocalBackend;
+        let host = tempfile::tempdir().unwrap();
+        for dir in ["docs", "src/p", "far/deep", "far/src/p"] {
+            std::fs::create_dir_all(host.path().join(dir)).unwrap();
+        }
+        std::fs::write(host.path().join("src/p/f"), "near").unwrap();
+        std::fs::write(host.path().join("far/src/p/f"), "far").unwrap();
+        std::os::unix::fs::symlink("far/deep", host.path().join("link")).unwrap();
+        let table = MountTable::new();
+        table.mount("/", LocalBackend::read_only(host.path())).await;
+        table.mount("/src", LocalBackend::new(host.path().join("src"))).await;
+
+        assert_eq!(table.read_all(Path::new("/docs/../src/p/f")).await.unwrap(), b"near");
+        // The host follows `link` before `..`, and so does the read.
+        assert_eq!(table.read_all(Path::new("/link/../src/p/f")).await.unwrap(), b"far");
+        assert_eq!(table.getattr(Path::new("/docs/../src/p/f")).await.unwrap().size, 4);
+        assert!(table.owner_of(Path::new("/docs/../src/p/f")).await.is_some());
+
+        let refused = table.write_all(Path::new("/docs/../src/p/f"), b"new").await.unwrap_err().to_string();
+        assert!(refused.contains("`..`") && !refused.contains("/src/p/f;"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_symlink_target_with_dot_dot_is_not_stored_as_a_kernel_path() {
+        let (table, host) = nested_read_only().await;
+        table.symlink(Path::new("/a/to-kept"), Path::new("/a/other/../kept/f")).await.unwrap();
+        let stored = std::fs::read_link(host.path().join("to-kept")).unwrap();
+        assert!(stored.is_relative(), "stored {stored:?}");
+        assert_eq!(std::fs::read_to_string(host.path().join("to-kept")).unwrap(), "original");
     }
 }
