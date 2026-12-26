@@ -20,6 +20,9 @@ use crate::llm::{LlmError, LlmResult, http_user_agent};
 /// OpenRouter's Decisions endpoint.
 pub const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions";
 
+/// OpenRouter's Decisions endpoint outside its alpha path.
+const OPENROUTER_V1_DECISIONS_URL: &str = "https://openrouter.ai/api/v1/decisions";
+
 /// Google's Gemini Decisions endpoint.
 pub const GEMINI_DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 
@@ -40,7 +43,8 @@ fn sum_tolerance(n: usize) -> f64 {
 
 /// Read a decisions endpoint: its wire, from the end of its path
 /// (`/api/alpha/decisions` is OpenRouter, `/v1beta/decisions` is Gemini,
-/// `/v1/decisions` is OpenAI), and the URL as it is stored and sent, trimmed
+/// `/v1/decisions` is OpenAI, except openrouter.ai's own
+/// `/api/v1/decisions`), and the URL as it is stored and sent, trimmed
 /// and without a trailing slash. The endpoint is https, or http on a
 /// loopback host, and carries no user info, query, or fragment, where a key
 /// would sit in config; that refusal does not echo the URL. Any other URL is
@@ -87,7 +91,8 @@ pub fn endpoint_with_plain_http(url: &str, allow_plain_http: bool) -> Result<(Wi
         }
     };
     let path = parsed.path().trim_end_matches('/');
-    let wire = if path.ends_with("/api/alpha/decisions") {
+    let openrouter_v1 = host == "openrouter.ai" && path == "/api/v1/decisions";
+    let wire = if path.ends_with("/api/alpha/decisions") || openrouter_v1 {
         Wire::OpenRouter
     } else if path.ends_with("/v1beta/decisions") {
         Wire::Gemini
@@ -182,7 +187,7 @@ impl Wire {
     /// provider's key never goes to another host.
     pub fn hosted_key_env(url: &str) -> Option<&'static str> {
         match endpoint(url).ok()?.1.as_str() {
-            OPENROUTER_DECISIONS_URL => Some(Self::OpenRouter.standard_env_var()),
+            OPENROUTER_DECISIONS_URL | OPENROUTER_V1_DECISIONS_URL => Some(Self::OpenRouter.standard_env_var()),
             GEMINI_DECISIONS_URL => Some(Self::Gemini.standard_env_var()),
             OPENAI_DECISIONS_URL => Some(Self::OpenAi.standard_env_var()),
             _ => None,
@@ -192,8 +197,8 @@ impl Wire {
     /// The models this wire is known to serve.
     pub fn models(self) -> Vec<&'static str> {
         match self {
-            Self::OpenRouter => vec!["typesafe/jev-1.13", "~typesafe/jev-latest"],
-            Self::Gemini => vec!["gemini-decision-2"],
+            Self::OpenRouter => vec!["typesafe/jev-1.14", "typesafe/jev-1.13", "~typesafe/jev-latest"],
+            Self::Gemini => vec!["gemini-decision-2", "gemini-decision-1"],
             Self::OpenAi => vec!["gpt-6-luna"],
         }
     }
@@ -526,7 +531,8 @@ impl MediaResolution {
 pub enum MediaSource {
     /// Base64-encoded inline bytes and their MIME type (never generic binary).
     Inline { data: String, mime_type: String },
-    /// Public/signed HTTPS URL, Files API URI, or `gs://` URI and its MIME type.
+    /// Public or signed HTTPS URL, or Files API URI, and its MIME type. The
+    /// Decisions API takes no `gs://` URI.
     Uri { uri: String, mime_type: String },
 }
 
@@ -779,7 +785,8 @@ impl Question {
 pub enum Input {
     Text(String),
     Json(serde_json::Value),
-    /// Multimodal content blocks (supported on [`Wire::Gemini`] only).
+    /// Multimodal content blocks (this client sends them to [`Wire::Gemini`]
+    /// only).
     Blocks(Vec<ContentBlock>),
 }
 
@@ -2754,5 +2761,15 @@ mod tests {
         let gemini = usage(json!({"total_input_tokens": 100, "total_output_tokens": 0, "total_cached_tokens": 25}));
         assert_eq!(gemini.cached_tokens, Some(25));
         assert_eq!(usage(json!({"input_tokens": 1})).cached_tokens, None);
+    }
+
+    /// OpenRouter documents `/api/v1/decisions` as well as the alpha path,
+    /// which ends like OpenAI's.
+    #[test]
+    fn openrouters_v1_endpoint_speaks_the_openrouter_wire() {
+        let v1 = "https://openrouter.ai/api/v1/decisions";
+        assert_eq!(Wire::for_url(v1), Ok(Wire::OpenRouter));
+        assert_eq!(Wire::hosted_key_env(v1), Some("OPENROUTER_API_KEY"));
+        assert_eq!(Wire::for_url("https://proxy.test/api/v1/decisions"), Ok(Wire::OpenAi));
     }
 }

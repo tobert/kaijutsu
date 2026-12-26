@@ -750,9 +750,10 @@ An Aperture gateway (e.g. `http://gateway.example.ts.net`) authenticates by Tail
 
 ## Decisions backend (2026-11-18)
 
-`kind = decisions` (`llm/decisions.rs`) asks OpenRouter's, Gemini's, or OpenAI's Decisions API a `choice` question; the gate's model judge calls `Provider::decisions`. Open:
+`kind = decisions` (`llm/decisions.rs`) asks OpenRouter's, Gemini's, or OpenAI's Decisions API yes/no, `choice`, and `score` questions; the gate's model judge calls `Provider::decisions` with `choice` alone. Open:
 
-- **Question types.** Only `choice`. kaibo's `decide.rs` also has `score` and `noul` (Gemini reads `noul` criteria; Jev ignores them).
+- **Question types not built.** Jev's `box`, and OpenRouter's `multi_choice` and `extract_*`. Structured `instructions` and criteria, `input_json` and images on OpenAI and OpenRouter, and OpenAI's prompt cache controls are not sent.
+- **Refusal and block wording in the judge.** `council/decisions_judge.rs` and `kj gate` report a refused verdict as "the reply has no verdict".
 - **Wire from the URL path.** `--base-url` is the full endpoint and its path (`/api/alpha/decisions`, `/v1beta/decisions`, or `/v1/decisions`) picks the wire. A proxy that rewrites the path needs an explicit setting, which the `backends` table has no column for.
 - **`data_collection`.** OpenRouter takes `provider.data_collection = "deny"` on a decisions request; kaijutsu backends have no such setting, so none is sent.
 - **Character model on a decisions backend.** `kj character model set` accepts one; the refusal comes at `kj context create`. A backend whose kind is changed to `decisions` after contexts copied its model fails at the turn instead (`Provider::stream` refuses).

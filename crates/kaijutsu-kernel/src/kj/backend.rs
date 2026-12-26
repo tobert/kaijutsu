@@ -79,8 +79,8 @@ enum BackendCommand {
         /// or a workspace endpoint); optional gateway override for anthropic;
         /// unnecessary for deepseek; required for council (the server
         /// address, such as http://nagaya.example.ts.net:8091) and for decisions, as
-        /// the full endpoint, https://openrouter.ai/api/alpha/decisions (key
-        /// defaults to OPENROUTER_API_KEY),
+        /// the full endpoint, https://openrouter.ai/api/alpha/decisions or
+        /// /api/v1/decisions (key defaults to OPENROUTER_API_KEY),
         /// https://generativelanguage.googleapis.com/v1beta/decisions (key
         /// defaults to GEMINI_API_KEY), or https://api.openai.com/v1/decisions
         /// (key defaults to OPENAI_API_KEY). A decisions gateway on a
@@ -179,7 +179,7 @@ enum BackendCommand {
         /// for 2 to 255 levels (at most 10 on OpenAI and Jev)
         #[arg(long = "level", value_name = "TEXT")]
         levels: Vec<String>,
-        /// Optional media URI (HTTPS, Files API, or gs://) to attach as a
+        /// Optional media URI (HTTPS or Files API) to attach as a
         /// multimodal content block alongside --state (Gemini only)
         #[arg(long)]
         media_uri: Option<String>,
