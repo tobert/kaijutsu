@@ -1118,7 +1118,7 @@ mod tests {
         let bytes = index_bytes(&rows);
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.starts_with("client\tnick\tshare\trw\tattached\tpath\n"));
-        assert!(text.contains("c1\tamy-laptop\tdownloads\tro\tyes\t/r/c1/downloads\n"));
+        assert!(text.contains("c1\tann-laptop\tdownloads\tro\tyes\t/r/c1/downloads\n"));
     }
 
     #[tokio::test]

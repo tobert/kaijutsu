@@ -127,6 +127,6 @@ fn two_nodes_from_different_reports_are_separate_directories() {
         let listing = kernel.vfs_snapshot("/run/audio", 1, 100).await.unwrap();
         let mut names: Vec<String> = listing.root.children.iter().map(|c| c.name.clone()).collect();
         names.sort();
-        assert_eq!(names, vec!["audio-harbor".to_string(), "audio-ember".to_string()]);
+        assert_eq!(names, vec!["audio-ember".to_string(), "audio-harbor".to_string()]);
     });
 }

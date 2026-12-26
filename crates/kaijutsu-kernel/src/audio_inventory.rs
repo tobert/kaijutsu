@@ -654,7 +654,7 @@ mod tests {
             .into_iter()
             .map(|e| e.name)
             .collect();
-        assert_eq!(names, vec!["audio-harbor".to_string(), "audio-ember".into()]);
+        assert_eq!(names, vec!["audio-ember".to_string(), "audio-harbor".into()]);
 
         let leaf: Vec<String> = fs
             .readdir(Path::new("audio-harbor"))
