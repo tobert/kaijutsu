@@ -210,31 +210,6 @@ fn cas_reads_query(performer: Option<PrincipalId>, hash: Option<&str>, limit: us
 mod tests {
     use super::*;
 
-    /// A database made before the switch and the record gains both on open,
-    /// with every existing character still reading.
-    #[test]
-    fn an_existing_database_gains_the_switch_and_the_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("kernel.db");
-        let reader = PrincipalId::new();
-        {
-            let db = KernelDb::open(&path).unwrap();
-            db.insert_character(&CharacterRow {
-                principal_id: reader, name: "reader".into(), created_at: 0, retired_at: None, handoff_ctx: None,
-                root: false, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
-            }).unwrap();
-            db.conn.execute_batch(
-                "DROP INDEX idx_cas_reads_performer; DROP INDEX idx_cas_reads_hash; DROP TABLE cas_reads;
-                 ALTER TABLE characters DROP COLUMN reads_cas;",
-            ).unwrap();
-        }
-        let db = KernelDb::open(&path).unwrap();
-        assert_eq!(db.character_reads_cas(reader).unwrap(), Some(true));
-        let read = CasRead { requester: reader, performer: reader, context: None, hash: Some("ab"), route: CasReadRoute::Sftp };
-        assert!(db.admit_cas_read(&read).unwrap());
-        assert_eq!(db.cas_reads(Some(reader), None, 10).unwrap().len(), 1);
-    }
-
     /// The listing narrows by performer and by object, newest first.
     #[test]
     fn reads_filter_by_performer_and_by_object() {

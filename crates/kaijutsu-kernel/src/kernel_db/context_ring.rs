@@ -645,14 +645,15 @@ impl KernelDb {
         })
     }
 
-    /// Update the lifecycle state of a context.
+    /// Update the lifecycle state of a context. An archived context keeps its
+    /// state: `false` means it is archived or unknown and nothing changed.
     pub fn update_context_state(
         &self,
         id: ContextId,
         state: ContextState,
     ) -> KernelDbResult<bool> {
         let updated = self.conn.execute(
-            "UPDATE contexts SET context_state = ?1 WHERE context_id = ?2",
+            "UPDATE contexts SET context_state = ?1 WHERE context_id = ?2 AND archived_at IS NULL",
             params![state.as_str(), blob_param(id.as_bytes())],
         )?;
         Ok(updated > 0)
@@ -689,6 +690,22 @@ impl KernelDb {
     /// explicit digit can return another context to automatic placement.
     pub fn promote_context_to_slot(&self, id: ContextId, requested: Option<u8>) -> KernelDbResult<Promotion> {
         self.atomically(|db| db.promote_context_writes(id, requested))
+    }
+
+    /// Give every promotion without a pin the digit the roster draws it at,
+    /// so that digit stays its own. Runs on every open: an upgraded database
+    /// holds promotions with no pin, and so does a full ring's overflow once
+    /// a digit frees.
+    pub(super) fn pin_shown_roster_digits(conn: &Connection) -> KernelDbResult<()> {
+        for (slot, id) in Self::promoted_slots(conn)?.into_iter().enumerate() {
+            if let Some(id) = id {
+                conn.execute(
+                    "UPDATE contexts SET pinned_slot = ?1 WHERE context_id = ?2 AND pinned_slot IS NULL",
+                    params![slot as u8, blob_param(id.as_bytes())],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     // Match the roster: reserve pins first, then place legacy promotions in

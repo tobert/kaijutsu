@@ -370,7 +370,6 @@ fn everything_survives_a_reopen_of_the_file_and_the_guards_still_hold() {
         principal_id: PrincipalId::new(), name: name.clone(), created_at: 0, retired_at: None, handoff_ctx: None,
         root_ctx: None, root: false, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
     }).is_err());
-    assert_eq!(KernelDb::character_rc_dirs(&path).unwrap().iter().filter(|(n, _)| *n == name).count(), 0);
 
     assert_eq!(refusal(db.decide_console_proposal(&pending, PrincipalId::new(), true)), ConsoleRefusal::NotOwner);
     assert_eq!(refusal(db.decide_console_proposal(&allowed, owner, true)), ConsoleRefusal::AlreadyDecided("allowed".into()));

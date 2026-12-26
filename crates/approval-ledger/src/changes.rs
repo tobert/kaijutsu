@@ -84,24 +84,4 @@ mod tests {
         ).unwrap();
         assert_eq!(changed_since(&conn, seen).unwrap()[0].0, current(&conn).unwrap());
     }
-
-    /// A database whose triggers predate the stamp gets stamping triggers
-    /// from `migrate`, which drops a trigger whose body does not stamp.
-    #[test]
-    fn migrate_replaces_a_trigger_that_does_not_stamp() {
-        let conn = open_memory();
-        conn.execute_batch(
-            "DROP TRIGGER ledger_generation_bump_on_approval_insert;
-             CREATE TRIGGER ledger_generation_bump_on_approval_insert
-             AFTER INSERT ON approvals
-             BEGIN
-                 UPDATE ledger_generation SET generation = generation + 1 WHERE id = 1;
-             END;",
-        ).unwrap();
-        crate::schema::migrate(&conn).unwrap();
-        let before = current(&conn).unwrap();
-        crate::ask::create_ask(&conn, &minimal_ask()).unwrap();
-        assert_eq!(changed_since(&conn, before).unwrap().len(), 1);
-        assert_eq!(current(&conn).unwrap(), before + 1, "still one bump per insert");
-    }
 }

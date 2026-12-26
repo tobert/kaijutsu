@@ -9,6 +9,7 @@
 use rusqlite::types::Value as SqlValue;
 
 use super::*;
+use super::contexts::CONTEXT_COLS;
 
 /// A row in `boards`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -722,15 +723,12 @@ impl KernelDb {
     /// Return all contexts pointing to `board_id`, live contexts first.
     pub fn contexts_for_board(&self, board_id: BoardId) -> KernelDbResult<Vec<ContextRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT context_id, label,
-                    system_prompt, context_state,
-                    created_at, created_by, forked_from, fork_kind,
-                    archived_at, workspace_id, preset_id, concluded_at,
-                    last_activity_at, promoted_at, demoted_at, paused_at,
-                    origin_host, performer, senpai_ctx, persona, board_id, pinned_slot
+            &format!(
+            "SELECT {CONTEXT_COLS}
              FROM contexts
              WHERE board_id = ?1
-             ORDER BY CASE WHEN archived_at IS NULL THEN 0 ELSE 1 END, created_at DESC",
+             ORDER BY CASE WHEN archived_at IS NULL THEN 0 ELSE 1 END, created_at DESC"
+        ),
         )?;
         let rows = stmt.query_map(params![blob_param(board_id.as_bytes())], row_to_context_row)?;
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)

@@ -820,3 +820,84 @@ fn a_rotate_to_an_archived_successor_leaves_the_predecessor_live() {
         "the archived successor takes nothing"
     );
 }
+
+/// A promotion with no pin gets the digit it is drawn at when the database
+/// opens: after the stored pins, in promotion then id order, live and not
+/// demoted only, and none past the tenth.
+#[test]
+fn an_open_pins_the_digits_the_roster_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    let (pinned, archived, demoted) = {
+        let db = KernelDb::open(&path).unwrap();
+        let ws = setup_test_db(&db);
+        let promoted = |stamp| {
+            let mut row = make_context_row(None);
+            row.promoted_at = Some(stamp);
+            row
+        };
+        let mut pinned = promoted(30);
+        pinned.pinned_slot = Some(1);
+        insert_context_with_doc(&db, &pinned, ws);
+        for n in (1..=10).rev() {
+            let mut row = promoted(20);
+            row.context_id = ContextId::from_bytes([n; 16]);
+            insert_context_with_doc(&db, &row, ws);
+        }
+        let mut archived = promoted(10);
+        archived.archived_at = Some(15);
+        insert_context_with_doc(&db, &archived, ws);
+        let mut demoted = promoted(10);
+        demoted.demoted_at = Some(15);
+        insert_context_with_doc(&db, &demoted, ws);
+        (pinned.context_id, archived.context_id, demoted.context_id)
+    };
+
+    let db = KernelDb::open(&path).unwrap();
+    let slot = |id| db.get_context(id).unwrap().unwrap().pinned_slot;
+    assert_eq!(slot(pinned), Some(1));
+    assert_eq!(slot(archived), None);
+    assert_eq!(slot(demoted), None);
+    assert_eq!(slot(ContextId::from_bytes([1; 16])), Some(0));
+    for n in 2..=9 {
+        assert_eq!(slot(ContextId::from_bytes([n; 16])), Some(n));
+    }
+    assert_eq!(slot(ContextId::from_bytes([10; 16])), None, "overflow stays unpinned");
+}
+
+#[test]
+fn a_pin_is_a_digit_that_one_live_context_holds() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let [holder, other] = [(); 2].map(|_| {
+        let row = make_context_row(None);
+        insert_context_with_doc(&db, &row, ws);
+        row.context_id
+    });
+    let pin = |id: ContextId, slot: i64| {
+        db.conn.execute(
+            "UPDATE contexts SET pinned_slot = ?1 WHERE context_id = ?2",
+            params![slot, blob_param(id.as_bytes())],
+        )
+    };
+    pin(holder, 0).unwrap();
+    assert!(pin(other, -1).is_err());
+    assert!(pin(other, 10).is_err());
+    assert!(pin(other, 0).is_err(), "two live pins cannot hold one digit");
+    db.conn
+        .execute("UPDATE contexts SET archived_at = 1 WHERE context_id = ?1", params![blob_param(holder.as_bytes())])
+        .unwrap();
+    pin(other, 0).expect("an archived row claims no live digit");
+}
+
+#[test]
+fn an_archived_context_keeps_its_state() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let row = make_context_row(Some("gone"));
+    insert_context_with_doc(&db, &row, ws);
+    db.archive_context(row.context_id).unwrap();
+
+    assert!(!db.update_context_state(row.context_id, ContextState::Live).unwrap());
+    assert_eq!(db.get_context(row.context_id).unwrap().unwrap().context_state, ContextState::Archived);
+}

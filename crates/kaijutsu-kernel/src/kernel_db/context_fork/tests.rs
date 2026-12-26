@@ -1,31 +1,5 @@
 use super::*;
 
-#[test]
-fn fork_copies_binding() {
-    // Permissions follow the fork: copy_context_binding clones the parent's
-    // loadout so a fork is not locked out under deny-by-default.
-    use crate::mcp::Capability;
-    let mut db = KernelDb::temporary().unwrap();
-    let ws_id = setup_test_db(&db);
-    let parent = make_context_row(Some("fork-parent"));
-    let child = make_context_row(Some("fork-child"));
-    insert_context_with_doc(&db, &parent, ws_id);
-    insert_context_with_doc(&db, &child, ws_id);
-
-    let mut b = ContextToolBinding::new();
-    b.grant(Capability::AllInstances);
-    b.grant(Capability::Facade("shell".into()));
-    db.upsert_context_binding(parent.context_id, &b).unwrap();
-
-    assert!(db.copy_context_binding(parent.context_id, child.context_id).unwrap());
-    let loaded = db
-        .get_context_binding(child.context_id)
-        .unwrap()
-        .expect("child inherited a binding");
-    assert!(loaded.all_instances);
-    assert!(loaded.allows(&Capability::Facade("shell".into())));
-}
-
 /// The composite fork — document row + context row + shell/env/binding + attachment
 /// copy — lands in one shot. Insert a source with full config, fork it into a
 /// brand-new target via `insert_forked_context`, and prove every piece arrived.

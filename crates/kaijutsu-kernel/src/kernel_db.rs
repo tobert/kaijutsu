@@ -13,10 +13,8 @@
 //! `impl KernelDb` block, with its tests in `<module>/tests.rs`: `contexts`,
 //! `context_ring`, `context_fork`, `context_characters`, `review`, `approvals`,
 //! `documents`, `lineage`, `llm_backends`, `llm_characters`, `usage`, and the
-//! rest below. `schema` holds the DDL; `migrate`, `migrate_senpai`,
-//! `migrate_cast`, `migrate_context_characters` and `migrate_fold` hold the
-//! migration ladder. Shared test fixtures live in
-//! `test_support`.
+//! rest below. `schema` holds the DDL; `floor` refuses a database older than
+//! this schema can use. Shared test fixtures live in `test_support`.
 //!
 //! The live handle is a single `Arc<Mutex<KernelDb>>`, so every write
 //! serializes on one lock. See `docs/architecture/kernel.md` for the
@@ -26,11 +24,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Result as SqliteResult, params};
 use tracing::{info, warn};
 
 use kaijutsu_types::{
-    BackendId, BlockId, BoardId, BoardWritePolicy, CastId, ContextId, ContextState, DocKind,
+    BackendId, BlockId, BoardId, BoardWritePolicy, ContextId, ContextState, DocKind,
     ForkKind, KernelId, PresetId, PrincipalId, TopicStatus, TurnId, WorkspaceId,
 };
 
@@ -86,18 +85,8 @@ pub mod storage_report;
 mod fixtures;
 mod context_fork;
 mod schema;
-mod migrate_senpai;
-mod migrate_context_characters;
-mod migrate_fold;
-mod migrate_console;
-mod migrate_rc_dir;
-mod migrate_slot_roles;
-mod migrate_type_melt;
-mod migrate_council_backends;
-mod migrate_context_shadows;
-mod migrate_shell_facade;
-mod migrate_cast;
-mod migrate;
+mod floor;
+mod console_consolidation;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -196,6 +185,11 @@ pub enum KernelDbError {
     /// inferred from message text. See `classify_document_insert_error`.
     #[error("document already exists: {0}")]
     DuplicateDocument(ContextId),
+
+    /// The file is from before the schema floor (`floor.rs`). Nothing was
+    /// written to it.
+    #[error("{0}")]
+    BelowFloor(String),
 }
 
 pub type KernelDbResult<T> = Result<T, KernelDbError>;
@@ -280,20 +274,6 @@ fn read_opt_preset_id(row: &rusqlite::Row<'_>, idx: usize) -> SqliteResult<Optio
                 idx,
                 rusqlite::types::Type::Blob,
                 "invalid PresetId bytes".into(),
-            )
-        }),
-        None => Ok(None),
-    }
-}
-
-fn read_opt_cast_id(row: &rusqlite::Row<'_>, idx: usize) -> SqliteResult<Option<CastId>> {
-    let bytes: Option<Vec<u8>> = row.get(idx)?;
-    match bytes {
-        Some(b) => CastId::try_from_slice(&b).map(Some).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                idx,
-                rusqlite::types::Type::Blob,
-                "invalid CastId bytes".into(),
             )
         }),
         None => Ok(None),
@@ -496,22 +476,6 @@ fn map_unique_violation(e: rusqlite::Error, msg: impl Into<String>) -> KernelDbE
     KernelDbError::Db(e)
 }
 
-/// True when `e` is SQLite's "duplicate column name" error — the expected,
-/// ignorable outcome of `apply_additive_migrations` re-running an `ALTER
-/// TABLE ... ADD COLUMN` against a DB that already has the column (either a
-/// fresh DB created from the current `SCHEMA`, or an already-migrated one).
-/// SQLite has no dedicated extended code for this (it's a generic
-/// `SQLITE_ERROR`, surfaced by rusqlite as `ErrorCode::Unknown`), so we match
-/// on the message text — the same shape SQLite itself uses across versions.
-fn is_duplicate_column_error(e: &rusqlite::Error) -> bool {
-    matches!(
-        e,
-        rusqlite::Error::SqliteFailure(err, Some(msg))
-            if err.code == rusqlite::ErrorCode::Unknown
-                && msg.starts_with("duplicate column name")
-    )
-}
-
 // ============================================================================
 // KernelDb
 // ============================================================================
@@ -561,41 +525,33 @@ impl KernelDb {
         &mut self.conn
     }
 
-    /// Open or create at the given path.
-    ///
-    /// The DB schema (`SCHEMA`) is the source of truth for a new database;
-    /// [`Self::apply_additive_migrations`] brings an older one up to it with
-    /// guarded steps (additive columns, and the named migrations and drops
-    /// that each guard on what is still there). A database still on casts is
-    /// copied aside first ([`Self::back_up_before_character_slots`]). rc
-    /// lifecycle scripts are no longer table rows — they live as files under
-    /// `/config/rc` (see `seed_scripts` and `rc/mod.rs`), seeded to disk
-    /// at server boot.
+    /// Open or create at the given path. A database below the schema floor
+    /// is refused before anything is written ([`floor`]); any other gets
+    /// whatever it lacks of the schema ([`Self::create_schema`]). rc
+    /// lifecycle scripts are files under `/config/rc`, not rows (see
+    /// `seed_scripts` and `rc/mod.rs`), seeded to disk at server boot.
     pub fn open<P: AsRef<Path>>(path: P) -> KernelDbResult<Self> {
         if let Some(parent) = path.as_ref().parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let path = path.as_ref();
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Closing the last connection folds the write-ahead log into the
+        // file. A refused database keeps both as they are.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        let new = Self::check_schema_floor(&conn)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         Self::init_connection(&conn)?;
-        Self::back_up_before_character_slots(&conn, path)?;
-        Self::back_up_before_context_fold(&conn, path)?;
-        Self::back_up_before_rc_dir_backfill(&conn, path)?;
-        Self::back_up_before_rc_dir_rename(&conn, path)?;
-        Self::back_up_before_slot_roles(&conn, path)?;
-        Self::back_up_before_type_melt(&conn, path)?;
-        conn.execute_batch(SCHEMA)?;
-        Self::apply_additive_migrations(&conn)?;
-        Self::migrate_ledger(&conn)?;
-        Self::ensure_singleton_kernel(&conn)?;
-        conn.execute_batch(actor_instance::SCHEMA)?;
-        conn.execute_batch(actor_instance::DELIVERY_SCHEMA)?;
-        conn.execute_batch(actor_instance::INBOX_SCHEMA)?;
-        conn.execute_batch(actor_instance::NOTEBOOK_SCHEMA)?;
-        conn.execute_batch(actor_instance::SLEEP_SCHEMA)?;
-        conn.execute_batch(actor_instance::CHECK_SCHEMA)?;
-        conn.execute_batch(actor_instance::REMINDER_SCHEMA)?;
-        Self::record_schema_floor(&conn)?;
+        // One transaction, so a new database never holds part of a schema
+        // without the floor marker.
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        Self::create_schema(&tx)?;
+        if new {
+            Self::record_schema_floor(&tx)?;
+        }
+        tx.commit()?;
+        Self::mark_restart_in_ledger(&conn)?;
         Ok(Self {
             conn,
             authority: None,
@@ -606,9 +562,78 @@ impl KernelDb {
         })
     }
 
+    /// Under WAL, `synchronous = NORMAL` fsyncs at checkpoint instead of on
+    /// every commit, and stays consistent through a process crash; only a
+    /// power loss or kernel panic can drop the most recent commits. The
+    /// default `FULL` fsyncs every commit, and a streaming turn commits once
+    /// per delta.
+    ///
+    /// `journal_size_limit` caps how large the `-wal` file is allowed to grow
+    /// before a checkpoint truncates it back down; SQLite's default is -1
+    /// (no limit), which lets the WAL's high-water mark become permanent disk
+    /// cost with no correctness benefit.
+    fn init_connection(conn: &Connection) -> SqliteResult<()> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA journal_size_limit = 67108864;",
+        )?;
+        Ok(())
+    }
+
+    /// Create whatever this database lacks of the current schema, and do the
+    /// writes every open owes it. A column added to an existing table is not
+    /// created here: see `floor.rs`.
+    fn create_schema(conn: &Connection) -> KernelDbResult<()> {
+        conn.execute_batch(SCHEMA)?;
+        approval_ledger::create_schema(conn)?;
+        Self::ensure_singleton_kernel(conn)?;
+        conn.execute_batch(actor_instance::SCHEMA)?;
+        conn.execute_batch(actor_instance::DELIVERY_SCHEMA)?;
+        conn.execute_batch(actor_instance::INBOX_SCHEMA)?;
+        conn.execute_batch(actor_instance::NOTEBOOK_SCHEMA)?;
+        conn.execute_batch(actor_instance::SLEEP_SCHEMA)?;
+        conn.execute_batch(actor_instance::CHECK_SCHEMA)?;
+        conn.execute_batch(actor_instance::REMINDER_SCHEMA)?;
+        Self::pin_shown_roster_digits(conn)?;
+        Self::ensure_context_guards(conn)?;
+        Self::refresh_track_periods(conn)?;
+        Ok(())
+    }
+
+    /// Jump the approval ledger's change generation forward, once per open,
+    /// which for the live kernel is the process restart it marks.
+    ///
+    /// The counter is durable, so it is already monotonic; the gap covers a
+    /// crash mid-transaction or a database restored from a backup, where a
+    /// client could otherwise be handed a generation it already held with
+    /// different facts behind it. A failure fails the open: a kernel unable
+    /// to advance it would hand out change notifications indistinguishable
+    /// from the previous boot's.
+    fn mark_restart_in_ledger(conn: &Connection) -> KernelDbResult<()> {
+        approval_ledger::generation::bump_for_restart(conn)?;
+        Ok(())
+    }
+
+    fn has_column(conn: &Connection, table: &str, column: &str) -> KernelDbResult<bool> {
+        Ok(conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
+            [column], |row| row.get(0),
+        )?)
+    }
+
+    fn has_table(conn: &Connection, table: &str) -> KernelDbResult<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table], |row| row.get(0),
+        )?)
+    }
+
     /// Open an existing `kernel.db` as a genuine read-only SQLite connection:
-    /// no `SCHEMA` execution, no migration. `open()` always runs both, which
-    /// needs write access even when nothing changes — unusable for a reader
+    /// no `SCHEMA` execution and no floor check. `open()` always writes, even
+    /// when the schema is complete — unusable for a reader
     /// that must never contend with a live server's write connection.
     ///
     /// The lockout-recovery CLI (`kaijutsu-server list-characters`) and
@@ -628,35 +653,6 @@ impl KernelDb {
         })
     }
 
-    /// Every live character's `(name, rc_dir)` from the database at `path`,
-    /// read without migrating it. No `characters` table means no characters.
-    /// A `characters` table with no `rc_dir` column predates rc directories
-    /// and is an error: the next server start backfills them, so the answer
-    /// is not yet knowable. Waits up to five seconds on a writer.
-    pub fn character_rc_dirs<P: AsRef<Path>>(path: P) -> KernelDbResult<Vec<(String, Option<String>)>> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        if !Self::has_table(&conn, "characters")? {
-            return Ok(Vec::new());
-        }
-        if !Self::has_column(&conn, "characters", "rc_dir")? {
-            return Err(KernelDbError::Corrupt(
-                "the database predates rc directories: start the server once so it migrates, then reseed".into(),
-            ));
-        }
-        let mut conditions = Vec::new();
-        if Self::has_column(&conn, "characters", "retired_at")? {
-            conditions.push("retired_at IS NULL");
-        }
-        if Self::has_table(&conn, "internal_actors")? {
-            conditions.push("principal_id NOT IN (SELECT principal_id FROM internal_actors)");
-        }
-        let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-        let mut stmt = conn.prepare(&format!("SELECT name, rc_dir FROM characters{filter} ORDER BY name"))?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
     /// Create a real, file-backed database under a fresh throwaway directory,
     /// owned by the returned handle: the directory (and the `.db` file inside
     /// it) is removed when this `KernelDb` drops.
@@ -666,8 +662,7 @@ impl KernelDb {
     /// separate, unrelated databases even though the name suggested shared
     /// state — and none of it exercised WAL mode, file locking, or reopening
     /// across a restart, all of which durability work needs to hit. `open()`
-    /// and `temporary()` run the identical setup sequence (`SCHEMA`,
-    /// migrations); the only difference is a real file under a directory
+    /// and `temporary()` run the identical setup sequence; the only difference is a real file under a directory
     /// nobody but this handle knows about.
     ///
     /// Test-only: gated behind `cfg(test)` for this crate's own tests and
@@ -767,7 +762,6 @@ impl KernelDb {
         self.conn.execute_batch(pragma)?;
         Ok(())
     }
-
 }
 
 // ============================================================================

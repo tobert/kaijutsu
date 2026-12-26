@@ -58,8 +58,8 @@ pub(crate) fn append_escalation(
 /// per-`request_id` `seq` assignment as [`append`], computed inside the
 /// INSERT, so this table has exactly one write path too.
 ///
-/// A separate table from `approval_events` because `migrate` has no
-/// ALTER-TABLE path — see `schema::DDL`'s comment on `approval_refusals`.
+/// A separate table from `approval_events` — see `schema::DDL`'s comment on
+/// `approval_refusals`.
 pub(crate) fn append_refusal(
     conn: &Connection,
     request_id: &str,

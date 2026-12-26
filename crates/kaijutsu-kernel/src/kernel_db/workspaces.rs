@@ -23,19 +23,6 @@ pub struct WorkspacePathRow {
 }
 
 impl KernelDb {
-    /// Get or create the `__system` workspace (for config docs).
-    /// Returns the workspace ID.
-    pub fn get_or_create_system_workspace(
-        &self,
-        created_by: PrincipalId,
-    ) -> KernelDbResult<WorkspaceId> {
-        self.get_or_create_builtin_workspace(
-            "__system",
-            "System configuration documents",
-            created_by,
-        )
-    }
-
     /// Get or create the `__default` workspace (for conversations and file cache).
     /// Returns the workspace ID.
     pub fn get_or_create_default_workspace(
@@ -140,19 +127,6 @@ impl KernelDb {
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
     }
 
-    /// List all workspaces (including archived).
-    pub fn list_all_workspaces(&self) -> KernelDbResult<Vec<WorkspaceRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT workspace_id, label, description, created_at,
-                    created_by, archived_at
-             FROM workspaces
-             ORDER BY label",
-        )?;
-
-        let rows = stmt.query_map([], row_to_workspace_row)?;
-        Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
-    }
-
     /// Archive a workspace (soft delete). Returns true if it was active.
     pub fn archive_workspace(&self, id: WorkspaceId) -> KernelDbResult<bool> {
         let now = now_millis();
@@ -204,19 +178,6 @@ impl KernelDb {
             })
         })?;
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
-    }
-
-    /// Delete a workspace path. Returns true if it existed.
-    pub fn delete_workspace_path(
-        &self,
-        workspace_id: WorkspaceId,
-        path: &str,
-    ) -> KernelDbResult<bool> {
-        let deleted = self.conn.execute(
-            "DELETE FROM workspace_paths WHERE workspace_id = ?1 AND path = ?2",
-            params![blob_param(workspace_id.as_bytes()), path],
-        )?;
-        Ok(deleted > 0)
     }
 
     /// Get workspace paths for a context (via contexts.workspace_id FK).
@@ -272,17 +233,6 @@ impl KernelDb {
                 path,
             ))),
         }
-    }
-
-    /// Count contexts using a specific workspace.
-    pub fn contexts_using_workspace(&self, workspace_id: WorkspaceId) -> KernelDbResult<usize> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM contexts
-             WHERE workspace_id = ?1 AND archived_at IS NULL",
-            params![blob_param(workspace_id.as_bytes())],
-            |row| row.get(0),
-        )?;
-        Ok(count as usize)
     }
 }
 

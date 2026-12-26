@@ -210,21 +210,6 @@ fn context_env_accepts_underscore_led_alnum_key() {
 }
 
 #[test]
-fn context_env_clear() {
-    let db = KernelDb::temporary().unwrap();
-    let ws_id = setup_test_db(&db);
-    let ctx = make_context_row(Some("env-clear"));
-    insert_context_with_doc(&db, &ctx, ws_id);
-
-    db.set_context_env(ctx.context_id, "A", "1").unwrap();
-    db.set_context_env(ctx.context_id, "B", "2").unwrap();
-    db.set_context_env(ctx.context_id, "C", "3").unwrap();
-
-    assert_eq!(db.clear_context_env(ctx.context_id).unwrap(), 3);
-    assert!(db.get_context_env(ctx.context_id).unwrap().is_empty());
-}
-
-#[test]
 fn context_env_copy() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);

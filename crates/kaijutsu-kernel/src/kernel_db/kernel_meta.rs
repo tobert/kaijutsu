@@ -117,32 +117,6 @@ impl KernelDb {
         })
     }
 
-    /// Set or clear the kernel's human-friendly label.
-    pub fn set_kernel_label(&self, label: Option<&str>) -> KernelDbResult<()> {
-        if let Some(l) = label {
-            validate_label(l)?;
-        }
-        self.conn.execute(
-            "UPDATE kernel SET label = ?1 WHERE singleton = 1",
-            params![label],
-        )?;
-        Ok(())
-    }
-
-    /// True when the named one-time migration has already been recorded in
-    /// `kernel_migrations` on this database.
-    pub fn migration_applied(&self, name: &str) -> KernelDbResult<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM kernel_migrations WHERE name = ?1",
-                params![name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
-    }
-
     /// Drop the quiesce table, so `quiesce_state` returns an error rather than
     /// "not quiesced". The turn path fails closed on that error, and this is
     /// the only way to reach that branch. Never compiled outside test builds.

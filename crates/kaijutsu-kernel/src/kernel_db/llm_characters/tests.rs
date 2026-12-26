@@ -144,3 +144,24 @@ fn name_for_resolves_sentinels_then_sheet_then_short_id() {
         "a credential with no characters row renders as its short id, never blank"
     );
 }
+
+/// Naming an rc directory clears that character's stored notes about the
+/// directory, and no one else's.
+#[test]
+fn setting_the_rc_dir_clears_that_characters_notes() {
+    let db = KernelDb::temporary().unwrap();
+    let [left, kept] = seed_characters(&db, &["left", "kept"])[..] else { unreachable!() };
+    for (who, kind) in [(left, "rc_dir_unset"), (left, "rc_dir_renamed"), (kept, "rc_dir_renamed")] {
+        db.conn
+            .execute(
+                "INSERT INTO context_character_migration_report (kind, principal_id, note, recorded_at) VALUES (?1, ?2, 'note', 1)",
+                rusqlite::params![kind, crate::kernel_db::blob_param(who.as_bytes())],
+            )
+            .unwrap();
+    }
+
+    db.set_character_rc_dir(left, Some("coder")).unwrap();
+
+    let reported: Vec<_> = db.context_character_migration_report().unwrap().into_iter().map(|n| n.principal_id).collect();
+    assert_eq!(reported, vec![Some(kept)]);
+}

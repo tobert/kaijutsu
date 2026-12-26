@@ -13,7 +13,7 @@ pub fn current(conn: &Connection) -> Result<i64> {
     Ok(generation)
 }
 
-/// Advance the generation by [`RESTART_GAP`]. Call once at kernel boot, outside [`crate::schema::migrate`].
+/// Advance the generation by [`RESTART_GAP`]. Call once at kernel boot, outside [`crate::schema::create_schema`].
 pub fn bump_for_restart(conn: &Connection) -> Result<i64> {
     let generation = conn.query_row(
         "UPDATE ledger_generation SET generation = generation + ?1 WHERE id = 1 RETURNING generation",
@@ -28,12 +28,12 @@ mod tests {
     use rusqlite::params;
 
     use crate::fixtures::{minimal_ask, open_memory, reviewer};
-    use crate::schema::migrate;
+    use crate::schema::create_schema;
 
     use super::*;
 
     #[test]
-    fn a_freshly_migrated_ledger_starts_at_generation_zero() {
+    fn a_new_ledger_starts_at_generation_zero() {
         let conn = open_memory();
         assert_eq!(current(&conn).unwrap(), 0);
     }
@@ -177,18 +177,18 @@ mod tests {
     }
 
     #[test]
-    fn generation_survives_across_separate_migrate_calls_on_the_same_connection() {
-        let conn = open_memory(); // already migrated once by the fixture
+    fn generation_survives_creating_the_schema_again() {
+        let conn = open_memory(); // the fixture created the schema once
         crate::ask::create_ask(&conn, &minimal_ask()).unwrap();
         let before = current(&conn).unwrap();
         assert!(before > 0, "the insert above must have bumped it already");
 
-        // A second migrate() call, exactly what the kernel does on every
+        // A second create_schema() call, exactly what the kernel does on every
         // process start (schema.rs: "safe to call on every process
         // start") — the seed's `INSERT OR IGNORE` must not re-zero an
         // already-advancing counter.
-        migrate(&conn).unwrap();
-        assert_eq!(current(&conn).unwrap(), before, "idempotent migrate() must not reset the generation");
+        create_schema(&conn).unwrap();
+        assert_eq!(current(&conn).unwrap(), before, "creating the schema again must not reset the generation");
     }
 
     #[test]

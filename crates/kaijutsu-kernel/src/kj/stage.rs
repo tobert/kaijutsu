@@ -108,19 +108,24 @@ impl KjDispatcher {
             return result;
         }
 
-        // Transition DriftRouter
+        // The stored row moves first; the router follows only if it did.
+        {
+            let db = self.kernel_db().lock();
+            match db.update_context_state(context_id, ContextState::Live) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return KjResult::Err(
+                        "kj stage commit: the context is archived or not stored; nothing was changed".to_string(),
+                    );
+                }
+                Err(e) => return KjResult::Err(format!("kj stage commit: nothing was changed: {e}")),
+            }
+        }
+
         {
             let mut drift = self.drift_router().write();
             if let Err(e) = drift.set_state(context_id, ContextState::Live) {
                 return KjResult::Err(format!("kj stage commit: {e}"));
-            }
-        }
-
-        // Persist to KernelDb
-        {
-            let db = self.kernel_db().lock();
-            if let Err(e) = db.update_context_state(context_id, ContextState::Live) {
-                tracing::warn!("kj stage commit: KernelDb update failed: {e}");
             }
         }
 
@@ -355,5 +360,34 @@ mod tests {
             other => panic!("expected a refusal, got {other:?}"),
         }
         assert!(!excluded(&d, ctx, &block));
+    }
+
+    #[tokio::test]
+    async fn commit_moves_a_staging_context_to_live() {
+        let d = test_dispatcher().await;
+        let (ctx, _) = context_with_block(&d, ContextState::Staging);
+        d.kernel_db().lock().update_context_state(ctx, ContextState::Staging).unwrap();
+
+        let result = d.dispatch(&[s("stage"), s("commit")], &performer_caller(&d, ctx)).await;
+
+        assert!(result.is_ok(), "{}", result.message());
+        assert_eq!(d.drift_router().read().context_state(ctx), Some(ContextState::Live));
+        assert_eq!(d.kernel_db().lock().get_context(ctx).unwrap().unwrap().context_state, ContextState::Live);
+    }
+
+    /// An archived row keeps its state, and the router does not move ahead of
+    /// it.
+    #[tokio::test]
+    async fn commit_on_an_archived_context_fails_and_moves_nothing() {
+        let d = test_dispatcher().await;
+        let (ctx, _) = context_with_block(&d, ContextState::Staging);
+        d.kernel_db().lock().archive_context(ctx).unwrap();
+
+        let result = d.dispatch(&[s("stage"), s("commit")], &performer_caller(&d, ctx)).await;
+
+        assert!(!result.is_ok(), "{}", result.message());
+        assert!(result.message().contains("archived"), "{}", result.message());
+        assert_eq!(d.drift_router().read().context_state(ctx), Some(ContextState::Staging));
+        assert_eq!(d.kernel_db().lock().get_context(ctx).unwrap().unwrap().context_state, ContextState::Archived);
     }
 }

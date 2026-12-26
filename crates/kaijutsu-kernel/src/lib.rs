@@ -52,7 +52,6 @@ pub mod path_watch;
 pub mod peers;
 mod price_csv;
 pub mod pricing;
-pub mod order_repair;
 pub mod roster;
 pub mod roster_sources;
 pub mod rc;

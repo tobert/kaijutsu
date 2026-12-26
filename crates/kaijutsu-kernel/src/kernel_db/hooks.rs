@@ -208,10 +208,10 @@ impl KernelDb {
         Ok(rows > 0)
     }
 
-    /// Insert a new hook script. Duplicate `script_id` returns
-    /// `KernelDbError::AlreadyExists` so callers can distinguish create
-    /// vs update.
-    pub fn insert_hook_script(&self, row: &HookScriptRow) -> KernelDbResult<()> {
+    /// Store a script for a test. No command writes `hook_scripts`; `kj hook
+    /// add` reads a stored one.
+    #[cfg(test)]
+    pub(crate) fn insert_hook_script(&self, row: &HookScriptRow) -> KernelDbResult<()> {
         self.conn
             .execute(
                 "INSERT INTO hook_scripts (
@@ -233,10 +233,10 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Replace the body (and optional description) of an existing
-    /// script, bumping `updated_at`. Returns `Ok(false)` if no row
-    /// exists with the given `script_id`.
-    pub fn update_hook_script(
+    /// Replace a stored script for a test. Returns `Ok(false)` if no row
+    /// has this `script_id`.
+    #[cfg(test)]
+    pub(crate) fn update_hook_script(
         &self,
         script_id: &str,
         body: &str,
@@ -266,43 +266,6 @@ impl KernelDb {
         } else {
             Ok(None)
         }
-    }
-
-    /// Load every hook script in the DB, ordered by `script_id`.
-    /// Used by both the admin surface (`hook_script_list`) and
-    /// `Broker::hydrate_hooks_from_db` (to build the script lookup
-    /// table for resolving `action_kaish_script_id` references).
-    pub fn list_all_hook_scripts(&self) -> KernelDbResult<Vec<HookScriptRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT script_id, body, description,
-                    created_at, created_by, updated_at
-             FROM hook_scripts
-             ORDER BY script_id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_hook_script_row)?;
-        Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
-    }
-
-    /// Count hooks referencing this script. Callers use this to enforce
-    /// the "fail deletion when referenced" guard rather than cascading.
-    pub fn count_hooks_referencing_script(&self, script_id: &str) -> KernelDbResult<usize> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT COUNT(*) FROM hooks WHERE action_kaish_script_id = ?1")?;
-        let n: i64 = stmt.query_row(params![script_id], |r| r.get(0))?;
-        Ok(n as usize)
-    }
-
-    /// Delete a hook script. Caller must verify
-    /// `count_hooks_referencing_script == 0` first to avoid orphaning
-    /// `hooks.action_kaish_script_id` references — the schema has no FK
-    /// constraint by design (FKs across SQLite ATTACH boundaries hurt;
-    /// the guard lives in the application layer).
-    pub fn delete_hook_script(&self, script_id: &str) -> KernelDbResult<bool> {
-        let rows = self
-            .conn
-            .execute("DELETE FROM hook_scripts WHERE script_id = ?1", params![script_id])?;
-        Ok(rows > 0)
     }
 
     /// Load every persisted hook row, ordered by

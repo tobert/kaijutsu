@@ -13,7 +13,6 @@ pub mod init;
 mod kaishd;
 mod console_assist_wire;
 mod ledger_wire;
-pub mod migrate_keyring;
 pub mod offline;
 pub mod pair_qr;
 pub mod rpc;

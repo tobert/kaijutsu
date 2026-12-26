@@ -152,130 +152,24 @@ fn explicit_dir_wins_over_config_root() {
     );
 }
 
-/// A retired seed still on disk is named by a plain reseed and left alone;
-/// `--force` removes it and says so.
+/// A file the build does not ship is named by a reseed, forced or not, and
+/// left as it is.
 #[test]
-fn reseed_names_a_retired_seed_and_force_removes_it() {
+fn reseed_names_the_files_it_does_not_ship_and_leaves_them() {
     let xdg = Xdg::new();
     let dir = xdg.path().join("rc");
     let dir_arg = dir.to_str().unwrap();
-    let rel = kaijutsu_kernel::seed_scripts::RETIRED_RC_SEEDS[0];
-    let retired = dir.join(rel);
-    std::fs::create_dir_all(retired.parent().unwrap()).unwrap();
-    std::fs::write(&retired, "kj context set . --env RETIRED=1\n").unwrap();
+    let mine = dir.join("shell/create/S60-mine.kai");
+    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    std::fs::write(&mine, "mine\n").unwrap();
 
-    let out = xdg.run(&["rc", "reseed", "--dir", dir_arg]);
-    assert!(out.status.success(), "reseed failed: {}", stderr(&out));
-    assert!(stdout(&out).contains("retired") && stdout(&out).contains(rel), "{}", stdout(&out));
-    assert!(retired.exists(), "a plain reseed leaves a retired seed alone");
-
-    let out = xdg.run(&["rc", "reseed", "--force", "--dir", dir_arg]);
-    assert!(out.status.success(), "reseed --force failed: {}", stderr(&out));
-    assert!(stdout(&out).contains("removed") && stdout(&out).contains(rel), "{}", stdout(&out));
-    assert!(!retired.exists(), "--force removes a retired seed");
-}
-
-/// A retired directory is named with the files in it that may be the
-/// player's; `--force` moves it aside, says where, and deletes nothing.
-#[test]
-fn reseed_force_moves_a_retired_directory_aside_and_says_where() {
-    let xdg = Xdg::new();
-    let dir = xdg.path().join("rc");
-    let dir_arg = dir.to_str().unwrap();
-    std::fs::create_dir_all(dir.join("shell/create")).unwrap();
-    std::fs::write(dir.join("shell/create/S60-mine.kai"), "mine\n").unwrap();
-
-    let out = xdg.run(&["rc", "reseed", "--dir", dir_arg]);
-    assert!(out.status.success(), "reseed failed: {}", stderr(&out));
-    assert!(stdout(&out).contains("shell/create/S60-mine.kai") && stdout(&out).contains("may be yours"), "{}", stdout(&out));
-    assert!(dir.join("shell/create/S60-mine.kai").exists());
-
-    let out = xdg.run(&["rc", "reseed", "--force", "--dir", dir_arg]);
-    assert!(out.status.success(), "reseed --force failed: {}", stderr(&out));
-    assert!(stdout(&out).contains("shell/ -> shell.retired-"), "{}", stdout(&out));
-    assert!(!dir.join("shell").exists());
-    let moved: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path())
-        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("shell.retired-")).collect();
-    assert_eq!(moved.len(), 1);
-    assert_eq!(std::fs::read_to_string(moved[0].join("create/S60-mine.kai")).unwrap(), "mine\n");
-}
-
-/// A retired directory that is a symlink is named with its target. A plain
-/// reseed says what `--force` will do and moves nothing; `--force` says
-/// what it did, moves the link, and leaves the target where it is.
-/// Falsified by printing the same line for both runs.
-#[test]
-fn reseed_says_what_force_does_to_a_retired_symlink() {
-    let xdg = Xdg::new();
-    let dir = xdg.path().join("rc");
-    let dir_arg = dir.to_str().unwrap();
-    let target = xdg.path().join("elsewhere");
-    std::fs::create_dir_all(&target).unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::os::unix::fs::symlink(&target, dir.join("shell")).unwrap();
-
-    let out = xdg.run(&["rc", "reseed", "--dir", dir_arg]);
-    assert!(out.status.success(), "reseed failed: {}", stderr(&out));
-    assert!(stdout(&out).contains("--force moves the link aside and leaves its target where it is"), "{}", stdout(&out));
-    assert!(std::fs::symlink_metadata(dir.join("shell")).unwrap().file_type().is_symlink(), "a plain reseed moves nothing");
-
-    let out = xdg.run(&["rc", "reseed", "--force", "--dir", dir_arg]);
-    assert!(out.status.success(), "reseed --force failed: {}", stderr(&out));
-    assert!(stdout(&out).contains("--force moved the link and left its target where it is"), "{}", stdout(&out));
-    assert!(std::fs::symlink_metadata(dir.join("shell")).is_err(), "--force moved the link");
-    assert!(target.is_dir(), "the target stays where it is");
-}
-
-/// A kernel.db under the fixture's data home holding one character on `sol`
-/// (retired or not), and a `sol/` directory in the default rc tree.
-fn retired_dir_fixture(xdg: &Xdg, retired: bool) {
-    use kaijutsu_kernel::kernel_db::{CharacterRow, KernelDb};
-    use kaijutsu_types::PrincipalId;
-    let data = xdg.path().join("xdg-data/kaijutsu/kernel");
-    std::fs::create_dir_all(&data).unwrap();
-    let db = KernelDb::open(data.join("kernel.db")).unwrap();
-    db.insert_character(&CharacterRow {
-        rc_dir: Some("sol".into()),
-        console_ctx: None,
-        mcp_hub_ctx: None,
-        principal_id: PrincipalId::new(),
-        name: "kohai-on-sol".into(),
-        created_at: 0,
-        retired_at: retired.then_some(1),
-        handoff_ctx: None,
-        root_ctx: None,
-        root: false,
-    })
-    .unwrap();
-    drop(db);
-    let sol = xdg.default_rc_dir().join("sol");
-    std::fs::create_dir_all(&sol).unwrap();
-    std::fs::write(sol.join("mine.kai"), "x").unwrap();
-}
-
-/// `--force` without `--dir` refuses while a live character runs a retired
-/// directory, names the character, and leaves the tree as it was.
-#[test]
-fn force_refuses_a_retired_directory_a_character_runs() {
-    let xdg = Xdg::new();
-    retired_dir_fixture(&xdg, false);
-    let out = xdg.run(&["rc", "reseed", "--force"]);
-    assert!(!out.status.success(), "must refuse: {}", stdout(&out));
-    assert!(stderr(&out).contains("kohai-on-sol") && stderr(&out).contains("sol/"), "{}", stderr(&out));
-    let rc = xdg.default_rc_dir();
-    assert!(rc.join("sol/mine.kai").is_file(), "sol/ stays where it is");
-    let entries: Vec<_> = std::fs::read_dir(&rc).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert_eq!(entries.len(), 1, "nothing was seeded or moved: {entries:?}");
-}
-
-/// A retired character names nothing: the reseed moves `sol/` aside.
-#[test]
-fn force_proceeds_when_only_a_retired_character_runs_the_directory() {
-    let xdg = Xdg::new();
-    retired_dir_fixture(&xdg, true);
-    let out = xdg.run(&["rc", "reseed", "--force"]);
-    assert!(out.status.success(), "reseed failed: {}", stderr(&out));
-    assert!(!xdg.default_rc_dir().join("sol").exists(), "sol/ moved aside");
+    for args in [&["rc", "reseed", "--dir", dir_arg][..], &["rc", "reseed", "--force", "--dir", dir_arg]] {
+        let out = xdg.run(args);
+        assert!(out.status.success(), "reseed failed: {}", stderr(&out));
+        let said = stdout(&out);
+        assert!(said.contains("not shipped") && said.contains("shell/create/S60-mine.kai"), "{said}");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine\n");
+    }
 }
 
 /// `rc reseed --diff` with no `--dir` resolves the default rc tree and, with

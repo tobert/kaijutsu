@@ -1,13 +1,10 @@
 //! The server refuses to start against a pre-melt `auth.db`.
 //!
-//! `AuthDb::open`'s `CREATE TABLE IF NOT EXISTS` is a no-op against an
-//! existing `principals` table, so a binary carrying the keyring melt opens
-//! an unmigrated file without complaint: existing fingerprints keep
-//! authenticating (the lookup never reads the dropped columns), while every
-//! path that mints a principal — `kaijutsu-server init`, `add-key` —
-//! fails later on the legacy `NOT NULL username` constraint. That is a
-//! half-working kernel discovered at the worst moment. Refuse at boot
-//! instead, and name the migration that fixes it.
+//! `CREATE TABLE IF NOT EXISTS` is a no-op against an existing `principals`
+//! table, so without a refusal an unconverted file would open: existing
+//! fingerprints would authenticate, while every path that mints a principal
+//! (`kaijutsu-server init`, `add-key`) failed on the `NOT NULL username`
+//! column. Refuse at boot instead, and say how to convert it.
 
 use std::time::Duration;
 
@@ -66,8 +63,8 @@ async fn server_refuses_to_start_on_a_pre_melt_auth_db() {
          principal mint",
     );
     assert!(
-        msg.contains("migrate-keyring"),
-        "the refusal must name the command that fixes it, got: {msg}"
+        msg.contains("last-migrations") && msg.contains("docs/operating.md"),
+        "the refusal must say where the fix is, got: {msg}"
     );
 }
 
@@ -77,7 +74,7 @@ async fn server_refuses_to_start_on_a_pre_melt_auth_db() {
 async fn server_starts_on_a_melted_auth_db() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("auth.db");
-    // `AuthDb::open` on a fresh file writes the post-melt schema.
+    // `AuthDb::open` on a fresh file writes the current schema.
     drop(AuthDb::open(&path).unwrap());
 
     if let Some(msg) = boot_outcome(path).await {

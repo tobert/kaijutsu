@@ -244,42 +244,6 @@ fn archive_excludes_from_active() {
 }
 
 #[test]
-fn context_row_to_context() {
-    let creator = PrincipalId::new();
-    let parent = ContextId::new();
-    let now = now_millis();
-
-    let row = ContextRow {
-        context_id: ContextId::new(),
-        label: Some("test".into()),
-        system_prompt: None,
-        context_state: ContextState::Live,
-        created_at: now,
-        created_by: creator,
-        forked_from: Some(parent),
-        fork_kind: Some(ForkKind::Full),
-        archived_at: None,
-        workspace_id: None,
-        preset_id: None,
-        concluded_at: None,
-        last_activity_at: None,
-        promoted_at: None,
-        pinned_slot: None,
-        demoted_at: None,
-        paused_at: None,
-        origin_host: None,
-        performer: None, supervisor_ctx: None, persona: None, board_id: None,
-    };
-
-    let ctx = row.to_context();
-    assert_eq!(ctx.id, row.context_id);
-    assert_eq!(ctx.label, Some("test".into()));
-    assert_eq!(ctx.forked_from, Some(parent));
-    assert_eq!(ctx.created_by, creator);
-    assert_eq!(ctx.created_at, now as u64);
-}
-
-#[test]
 fn roundtrip_create_and_recover() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
@@ -352,11 +316,6 @@ fn roundtrip_create_and_recover() {
     // Verify list_active_contexts returns both
     let active = db.list_active_contexts().unwrap();
     assert_eq!(active.len(), 2);
-
-    // Verify to_context() preserves forked_from
-    let ctx = recovered.to_context();
-    assert_eq!(ctx.forked_from, Some(parent_id));
-    assert_eq!(ctx.created_by, creator);
 
     // A fixture's performer is the principal of the context's context
     // character.

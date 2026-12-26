@@ -1,6 +1,7 @@
 //! Forked-from tree and drift edges.
 
 use super::*;
+use super::contexts::CONTEXT_COLS;
 
 /// A drift edge row: content moved from `source_id` to `target_id`.
 #[derive(Debug, Clone)]
@@ -16,14 +17,12 @@ impl KernelDb {
     /// Get the live children of a context: the contexts forked from it.
     pub fn fork_children(&self, id: ContextId) -> KernelDbResult<Vec<ContextRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.context_id, c.label,
-                    c.system_prompt, c.context_state,
-                    c.created_at, c.created_by, c.forked_from, c.fork_kind,
-                    c.archived_at, c.workspace_id, c.preset_id, c.concluded_at,
-                    c.last_activity_at, c.promoted_at, c.demoted_at, c.paused_at, c.origin_host, c.performer, c.senpai_ctx, c.persona, c.board_id, c.pinned_slot
+            &format!(
+            "SELECT {CONTEXT_COLS}
              FROM contexts c
              WHERE c.forked_from = ?1 AND c.archived_at IS NULL
-             ORDER BY c.created_at, c.context_id",
+             ORDER BY c.created_at, c.context_id"
+        ),
         )?;
 
         let rows = stmt.query_map(params![blob_param(id.as_bytes())], |row| {
@@ -76,7 +75,7 @@ impl KernelDb {
     /// Walk fork lineage from a context upward via `forked_from`.
     /// Returns `(ContextRow, depth)` where depth 0 = the starting context.
     pub fn fork_lineage(&self, context_id: ContextId) -> KernelDbResult<Vec<(ContextRow, i64)>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "WITH RECURSIVE lineage(ctx_id, depth) AS (
                 SELECT ?1, 0
                 UNION ALL
@@ -85,16 +84,11 @@ impl KernelDb {
                 JOIN contexts c ON c.context_id = lineage.ctx_id
                 WHERE c.forked_from IS NOT NULL
             )
-            SELECT c.context_id, c.label,
-                   c.system_prompt, c.context_state,
-                   c.created_at, c.created_by, c.forked_from, c.fork_kind,
-                   c.archived_at, c.workspace_id, c.preset_id, c.concluded_at,
-                   c.last_activity_at, c.promoted_at, c.demoted_at, c.paused_at,
-                   c.origin_host, c.performer, c.senpai_ctx, c.persona, c.board_id, c.pinned_slot, lineage.depth
+            SELECT {CONTEXT_COLS}, lineage.depth
             FROM lineage
             JOIN contexts c ON c.context_id = lineage.ctx_id
             ORDER BY lineage.depth",
-        )?;
+        ))?;
 
         let rows = stmt.query_map(params![blob_param(context_id.as_bytes())], |row| {
             let ctx = row_to_context_row(row)?;

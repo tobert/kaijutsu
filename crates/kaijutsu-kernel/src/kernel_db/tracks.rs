@@ -107,6 +107,18 @@ pub struct PersistedAttachment {
 }
 
 impl KernelDb {
+    /// A row whose `period_ms` is not its `period_ns` rounded, as
+    /// `upsert_track_with_period` rounds it, was last written by a kernel that
+    /// knows only `period_ms`: that tempo wins. Runs on every open.
+    pub(super) fn refresh_track_periods(conn: &Connection) -> KernelDbResult<()> {
+        conn.execute(
+            "UPDATE tracks SET period_ns = period_ms * 1000000
+             WHERE period_ns IS NULL OR period_ms != MAX(1, (period_ns + 500000) / 1000000)",
+            [],
+        )?;
+        Ok(())
+    }
+
     /// [`Self::upsert_track_with_period`] for a period of exactly
     /// `t.period_ms`.
     pub fn upsert_track(&self, t: &PersistedTrack) -> KernelDbResult<()> {

@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// The `contexts` columns of a [`ContextRow`], in the order
+/// `row_to_context_row` reads them by position. A query that joins `contexts`
+/// with another table relies on these names being ambiguous in neither.
+pub(super) const CONTEXT_COLS: &str = "context_id, label, system_prompt, context_state, created_at, created_by, \
+     forked_from, fork_kind, archived_at, workspace_id, preset_id, concluded_at, last_activity_at, promoted_at, \
+     demoted_at, paused_at, origin_host, performer, senpai_ctx, persona, board_id, pinned_slot";
+
 /// A context row — superset of `Context` + `ContextHandle`.
 #[derive(Debug, Clone)]
 pub struct ContextRow {
@@ -78,17 +85,6 @@ impl ContextRow {
     pub fn is_archived(&self) -> bool {
         self.archived_at.is_some() || self.context_state == ContextState::Archived
     }
-
-    /// Convert to the lightweight `kaijutsu_types::Context`.
-    pub fn to_context(&self) -> kaijutsu_types::Context {
-        kaijutsu_types::Context {
-            id: self.context_id,
-            label: self.label.clone(),
-            forked_from: self.forked_from,
-            created_by: self.created_by,
-            created_at: self.created_at as u64,
-        }
-    }
 }
 
 impl KernelDb {
@@ -141,21 +137,11 @@ impl KernelDb {
             validate_label(label)?;
         }
         conn.execute(
-                "INSERT INTO contexts (
-                context_id, label,
-                system_prompt, context_state,
-                created_at, created_by, forked_from, fork_kind,
-                archived_at, workspace_id, preset_id, concluded_at,
-                last_activity_at, promoted_at, demoted_at, paused_at,
-                origin_host, performer, senpai_ctx, persona, board_id, pinned_slot
-            ) VALUES (
-                ?1, ?2,
-                ?3, ?4,
-                ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20, ?21, ?22
-            )",
+                &format!(
+                    "INSERT INTO contexts ({CONTEXT_COLS}) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+                    )"
+                ),
                 params![
                     blob_param(row.context_id.as_bytes()),
                     row.label,
@@ -194,12 +180,10 @@ impl KernelDb {
     /// Get a context by ID.
     pub fn get_context(&self, id: ContextId) -> KernelDbResult<Option<ContextRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT context_id, label,
-                    system_prompt, context_state,
-                    created_at, created_by, forked_from, fork_kind,
-                    archived_at, workspace_id, preset_id, concluded_at,
-                    last_activity_at, promoted_at, demoted_at, paused_at, origin_host, performer, senpai_ctx, persona, board_id, pinned_slot
-             FROM contexts WHERE context_id = ?1",
+            &format!(
+            "SELECT {CONTEXT_COLS}
+             FROM contexts WHERE context_id = ?1"
+        ),
         )?;
 
         let mut rows = stmt.query(params![blob_param(id.as_bytes())])?;
@@ -312,14 +296,12 @@ impl KernelDb {
     /// List active (non-archived) contexts.
     pub fn list_active_contexts(&self) -> KernelDbResult<Vec<ContextRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT context_id, label,
-                    system_prompt, context_state,
-                    created_at, created_by, forked_from, fork_kind,
-                    archived_at, workspace_id, preset_id, concluded_at,
-                    last_activity_at, promoted_at, demoted_at, paused_at, origin_host, performer, senpai_ctx, persona, board_id, pinned_slot
+            &format!(
+            "SELECT {CONTEXT_COLS}
              FROM contexts
              WHERE archived_at IS NULL
-             ORDER BY COALESCE(last_activity_at, created_at)",
+             ORDER BY COALESCE(last_activity_at, created_at)"
+        ),
         )?;
 
         let rows = stmt.query_map([], row_to_context_row)?;
@@ -329,13 +311,11 @@ impl KernelDb {
     /// List all contexts (including archived).
     pub fn list_all_contexts(&self) -> KernelDbResult<Vec<ContextRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT context_id, label,
-                    system_prompt, context_state,
-                    created_at, created_by, forked_from, fork_kind,
-                    archived_at, workspace_id, preset_id, concluded_at,
-                    last_activity_at, promoted_at, demoted_at, paused_at, origin_host, performer, senpai_ctx, persona, board_id, pinned_slot
+            &format!(
+            "SELECT {CONTEXT_COLS}
              FROM contexts
-             ORDER BY COALESCE(last_activity_at, created_at)",
+             ORDER BY COALESCE(last_activity_at, created_at)"
+        ),
         )?;
 
         let rows = stmt.query_map([], row_to_context_row)?;
@@ -406,12 +386,10 @@ impl KernelDb {
     /// archived rows carry it, so the label is free to give again.
     pub fn find_context_by_label(&self, label: &str) -> KernelDbResult<Option<ContextRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT context_id, label,
-                    system_prompt, context_state,
-                    created_at, created_by, forked_from, fork_kind,
-                    archived_at, workspace_id, preset_id, concluded_at,
-                    last_activity_at, promoted_at, demoted_at, paused_at, origin_host, performer, senpai_ctx, persona, board_id, pinned_slot
-             FROM contexts WHERE label = ?1 AND archived_at IS NULL",
+            &format!(
+            "SELECT {CONTEXT_COLS}
+             FROM contexts WHERE label = ?1 AND archived_at IS NULL"
+        ),
         )?;
 
         let mut rows = stmt.query(params![label])?;

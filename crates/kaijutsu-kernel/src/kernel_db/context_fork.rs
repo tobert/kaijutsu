@@ -136,29 +136,6 @@ impl KernelDb {
         };
         Ok((binding, basis))
     }
-
-    /// Copy the capability binding (flags + instances + tools + facades +
-    /// sticky names) from `source` to `target`. No-op if the source has no
-    /// binding. The child can later attenuate (self-narrow) but inherits the
-    /// parent's loadout as its starting point, without the parent's
-    /// context-scoped MCP server grants.
-    pub fn copy_context_binding(
-        &mut self,
-        source: ContextId,
-        target: ContextId,
-    ) -> KernelDbResult<bool> {
-        let (binding, basis) = self.forkable_binding(source)?;
-        if let Some(binding) = &binding {
-            self.upsert_context_binding(target, binding)?;
-        }
-        if let Some(basis) = &basis {
-            self.write_binding_basis(target, basis)?;
-        }
-        if binding.is_some() || basis.is_some() {
-            self.copy_binding_revocations(source, target)?;
-        }
-        Ok(binding.is_some())
-    }
 }
 
 #[cfg(test)]

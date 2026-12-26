@@ -639,7 +639,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let path = file.path().to_owned();
         let setup = Connection::open(&path).unwrap();
-        crate::migrate(&setup).unwrap();
+        crate::create_schema(&setup).unwrap();
         let run_id = start_run(&setup, b"ctx", "coder", "create").unwrap();
         set_run_script_count(&setup, &run_id, 1).unwrap();
         begin_run_script(&setup, &run_id, "S00.kai", "echo ready", 10).unwrap();

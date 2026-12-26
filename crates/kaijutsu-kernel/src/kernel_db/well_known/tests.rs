@@ -15,9 +15,6 @@ fn well_known_context_set_get_clear_roundtrip() {
         db.well_known_context(WellKnownRole::LostFound).unwrap(),
         Some(row.context_id)
     );
-
-    db.clear_well_known_context(WellKnownRole::LostFound).unwrap();
-    assert_eq!(db.well_known_context(WellKnownRole::LostFound).unwrap(), None);
 }
 
 /// This is the rotation primitive: assigning a role that is already held
