@@ -130,6 +130,14 @@ impl KjCaller {
         self.inv = self.inv.with_actor(actor_id, reviewer_id);
         self
     }
+    /// No model turn, delegation or rc lifecycle acts for this requester.
+    /// The caller still needs the right session key and a live character.
+    fn is_direct_request(&self) -> bool {
+        let inv = &self.inv;
+        !self.privileged && inv.principal_id == inv.actor_id && inv.turn.is_none() && inv.tool_call.is_none()
+            && inv.rc_depth == 0 && inv.shell_origin.is_none() && inv.continuation.is_none()
+    }
+
     pub(crate) fn require_context(&self) -> Result<ContextId, KjResult> {
         self.inv.context_id.ok_or_else(|| {
             KjResult::Err(
@@ -848,6 +856,25 @@ impl KjDispatcher {
             None => return Ok(false),
         }
         Ok(self.owns_with_user_key(caller, ctx))
+    }
+
+    /// Check the recipient's live declaration, not the sender's directory or
+    /// the label used to address it. A flush must account for the original
+    /// author as well: the person flushing a queue does not endorse its text.
+    async fn check_context_input(&self, target: ContextId, author: PrincipalId, caller: &KjCaller) -> Result<(), String> {
+        let performer = gate_policy::performer_of(&self.kernel_db().lock(), Some(target))?;
+        let Some(dir) = performer.and_then(|p| p.rc_dir) else { return Ok(()) };
+        if !crate::rc::rc_toml::declaration(self, &dir).await?.human_only {
+            return Ok(());
+        }
+        let inv = &caller.inv;
+        if caller.is_direct_request() && author == inv.actor_id && self.kernel().session_acts_as_owner(inv.session_id)
+            && self.kernel_db().lock().get_character(author).map_err(|e| e.to_string())?.is_some_and(|c| c.is_live_root())
+        {
+            return Ok(());
+        }
+        Err(format!("context {} accepts input only from a person ({}: input.human_only = true)",
+            target.short(), crate::rc::rc_toml::rc_toml_path(&dir)))
     }
 
     /// The authority of an agent key an operator enrolled to work for a person,

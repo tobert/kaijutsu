@@ -235,6 +235,13 @@ impl KjDispatcher {
             Ok(config) => config,
             Err(e) => return KjResult::Err(format!("kj drift: cannot check delivery policy: {e}")),
         };
+        let recipient = match plan.target {
+            Target::Active(actor) => actor.current_context,
+            Target::Dormant { previous, .. } => previous,
+        };
+        if let Err(why) = self.check_context_input(recipient, caller.inv.actor_id, caller).await {
+            return KjResult::Err(format!("kj drift: {why}; nothing was sent"));
+        }
         let authorize = |db: &KernelDb| plan.authorize(db, caller, &config).map_err(KernelDbError::Validation);
         if let Target::Dormant { id, previous } = plan.target {
             let Send::Assign { goal, .. } = &plan.action else {

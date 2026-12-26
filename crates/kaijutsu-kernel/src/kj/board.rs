@@ -429,9 +429,13 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
 
-        let ping = match parsed.ping_target().map(|query| self.prepare_board_ping(query, caller)).transpose() {
-            Ok(target) => target,
-            Err(answer) => return answer,
+        let ping = if let Some(query) = parsed.ping_target() {
+            match self.prepare_board_ping(query, caller).await {
+                Ok(target) => Some(target),
+                Err(answer) => return answer,
+            }
+        } else {
+            None
         };
         let mut result = match parsed.command {
             BoardCommand::Notes { topic, track, performer, after, before, limit, json } => {
@@ -518,7 +522,7 @@ impl KjDispatcher {
         {
             // The post is durable. A later ping failure must not invite a duplicate write.
             let (status, detail, mut ack) = if data["held"] == false {
-                match self.ping_context(target, caller) {
+                match self.ping_context(target, caller).await {
                     KjResult::Ok { message, data: Some(ack), .. } => {
                         let status = if ack["client_driven"] == true { "client_driven" } else { "acknowledged" };
                         (status, message, ack)

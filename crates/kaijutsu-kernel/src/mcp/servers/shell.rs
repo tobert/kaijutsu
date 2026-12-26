@@ -1309,6 +1309,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn human_only_refuses_actor_assignments_even_with_a_standing_allow() {
+        use crate::kj::test_helpers::{install_rc_script_file, perform_with_rc_dir, register_rooted_context};
+        let (broker, d) = wired().await;
+        install_rc_script_file(&d, "/config/kernel/gate.toml", "[global]\nallow = ['kj drift push']\n").await;
+        let sender = register_rooted_context(&d, Some("sender"), PrincipalId::new());
+        let worker = register_rooted_context(&d, Some("worker"), PrincipalId::new());
+        let cc = actor_caller(&broker, &d, sender).await;
+        d.kernel_db().lock().in_transaction(|tx| tx.start_actor_instance(worker)).unwrap();
+        d.block_store().load_one_from_db(worker).unwrap();
+        perform_with_rc_dir(&d, worker, "private");
+        install_rc_script_file(&d, "/config/rc/private/rc.toml", "[input]\nhuman_only = true\n").await;
+        let result = broker.call_tool(call_write("kj drift push worker --assign 'review'"), &cc, CancellationToken::new()).await.unwrap();
+        assert!(result.is_error && body_of(&result).to_string().contains("human_only"), "{}", body_of(&result));
+        assert!(d.kernel_db().lock().actor_assignments(&cc.inv).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn actor_delivery_crosses_the_gated_shell_as_one_literal_call() {
         use crate::kj::test_helpers::register_rooted_context;
         use crate::vfs::VfsOps;
