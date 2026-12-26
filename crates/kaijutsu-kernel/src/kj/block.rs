@@ -4453,6 +4453,28 @@ mod tests {
         assert_eq!(snap.content, "first\nsecond\nthird", "got: {:?}", snap.content);
     }
 
+    /// An edit is authored by the performer, not by whoever asked for it.
+    #[tokio::test]
+    async fn block_edit_is_attributed_to_the_performer() {
+        let d = test_dispatcher().await;
+        let requester = PrincipalId::new();
+        let ctx = register_context_with_doc(&d, Some("c"), requester);
+        let mut c = performer_caller(&d, ctx);
+        c.inv.principal_id = requester;
+        assert_ne!(c.inv.actor_id, requester);
+        let bid = insert_text_block(&d, ctx, "first");
+
+        let result = d
+            .dispatch(
+                &[s("block"), s("edit"), bid.to_key(), s("replace"), s("--start"), s("1"), s("--end"), s("1"), s("--content"), s("new")],
+                &c,
+            )
+            .await;
+
+        assert!(result.is_ok(), "{}", result.message());
+        assert_eq!(d.block_store().get(ctx).unwrap().doc.principal_id(), c.inv.actor_id);
+    }
+
     /// The line numbers are read from the text before the edit. A write that
     /// lands in between moves that text, so the edit is refused.
     #[tokio::test]

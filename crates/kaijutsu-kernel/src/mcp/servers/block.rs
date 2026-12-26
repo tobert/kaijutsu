@@ -1386,6 +1386,28 @@ mod tests {
         assert_eq!(store.block_snapshots(context).unwrap().len(), before, "a refused import appends no block");
     }
 
+    /// An edit is authored by the performer, not by whoever asked for it.
+    #[tokio::test]
+    async fn block_edit_is_attributed_to_the_performer() {
+        let (broker, ctx, _db, store) = setup().await;
+        let context = ctx.inv.context_id.unwrap();
+        let block = store
+            .insert_block(context, None, None, Role::User, BlockKind::Text, "first", Status::Done, ContentType::Plain)
+            .unwrap();
+        let performer = PrincipalId::new();
+        let performing = ctx.clone().with_actor(performer, ctx.inv.reviewer_id);
+        assert_ne!(performing.inv.principal_id, performer);
+
+        let result = call(&broker, &performing, "block_edit", serde_json::json!({
+            "block_id": block.to_key(),
+            "operations": [{ "op": "replace", "start_line": 1, "end_line": 1, "content": "new" }],
+        }))
+        .await;
+
+        assert!(!result.is_error, "{}", text_of(&result));
+        assert_eq!(store.get(context).unwrap().doc.principal_id(), performer);
+    }
+
     #[tokio::test]
     async fn test_block_append() {
         let (broker, ctx, _db, store) = setup().await;
