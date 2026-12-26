@@ -3866,7 +3866,8 @@ impl kernel::Server for KernelImpl {
         use crate::console_assist_wire as wire;
         use kaijutsu_kernel::runtime::console_assist::{self as assist, AssistState};
         let p = pry!(params.get());
-        let _span = extract_rpc_trace(p.get_trace(), "console_assist_submit").entered();
+        let span = extract_rpc_trace(p.get_trace(), "console_assist_submit");
+        let _entered = span.clone().entered();
         let console = pry!(ContextId::try_from_slice(pry!(p.get_console_ctx()))
             .ok_or_else(|| capnp::Error::failed("invalid console context ID".into())));
         let text = pry!(pry!(p.get_text()).to_str()).to_owned();
@@ -3894,7 +3895,6 @@ impl kernel::Server for KernelImpl {
             wire::set_submit_refused(results.get().init_result(), refusal);
             return Promise::ok(());
         }
-        let span = tracing::info_span!("rpc", method = "console_assist_submit");
         Promise::from_future(
             async move {
                 let receipt = match assist::submit(&kernel, origin, console, &text).await {
@@ -3927,7 +3927,8 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         use crate::console_assist_wire as wire;
         let p = pry!(params.get());
-        let _span = extract_rpc_trace(p.get_trace(), "console_assist_decide").entered();
+        let span = extract_rpc_trace(p.get_trace(), "console_assist_decide");
+        let _entered = span.clone().entered();
         let ask_id = pry!(pry!(p.get_ask_id()).to_str()).to_owned();
         let allow = p.get_allow();
         let kernel = self.kernel.kernel.clone();
@@ -3938,7 +3939,6 @@ impl kernel::Server for KernelImpl {
                 return Promise::ok(());
             }
         };
-        let span = tracing::info_span!("rpc", method = "console_assist_decide");
         Promise::from_future(
             async move {
                 match kaijutsu_kernel::runtime::console_assist::decide(&kernel, origin, &ask_id, allow).await {
@@ -4779,27 +4779,31 @@ impl kernel::Server for KernelImpl {
         );
         let immediate = params_reader.get_immediate();
         let principal = self.connection.borrow().principal;
+        let span = extract_rpc_trace(params_reader.get_trace(), "interrupt_context");
 
         let kernel = self.kernel.clone();
 
-        Promise::from_future(async move {
-            let outcome = kernel.kernel.interrupt_context(context_id, immediate, principal).map_err(|error| {
-                capnp::Error::failed(format!("interruptContext: could not record the interrupt: {error}"))
-            })?;
-            let success = outcome.turn_interrupted || outcome.continuation_closed;
+        Promise::from_future(
+            async move {
+                let outcome = kernel.kernel.interrupt_context(context_id, immediate, principal).map_err(|error| {
+                    capnp::Error::failed(format!("interruptContext: could not record the interrupt: {error}"))
+                })?;
+                let success = outcome.turn_interrupted || outcome.continuation_closed;
 
-            log::info!(
-                "interruptContext: context={}, immediate={}, turn_interrupted={}, continuation_closed={}, success={}",
-                context_id,
-                immediate,
-                outcome.turn_interrupted,
-                outcome.continuation_closed,
-                success
-            );
+                log::info!(
+                    "interruptContext: context={}, immediate={}, turn_interrupted={}, continuation_closed={}, success={}",
+                    context_id,
+                    immediate,
+                    outcome.turn_interrupted,
+                    outcome.continuation_closed,
+                    success
+                );
 
-            results.get().set_success(success);
-            Ok(())
-        })
+                results.get().set_success(success);
+                Ok(())
+            }
+            .instrument(span),
+        )
     }
 
     /// Author one block on behalf of a client that never sequences blocks
@@ -5018,7 +5022,7 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::CommitCaptureResults,
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
-        let _trace_guard = extract_rpc_trace(p.get_trace(), "commit_capture").entered();
+        let span = extract_rpc_trace(p.get_trace(), "commit_capture");
         let context_id_bytes = pry!(p.get_context_id());
         let context_id = pry!(
             ContextId::try_from_slice(context_id_bytes)
@@ -5030,51 +5034,54 @@ impl kernel::Server for KernelImpl {
         let played_by = self.connection.borrow().principal;
         let kernel = self.kernel.clone();
 
-        Promise::from_future(async move {
-            if let Err(e) = kernel
-                .kernel
-                .broker()
-                .check_facade(&context_id, "commit_capture")
-                .await
-            {
-                let refusal = refusal_or_fault(e, "commit_capture")?;
-                let mut b = results.get().init_outcome().init_refused();
-                set_refusal(&mut b, &refusal);
-                return Ok(());
-            }
+        Promise::from_future(
+            async move {
+                if let Err(e) = kernel
+                    .kernel
+                    .broker()
+                    .check_facade(&context_id, "commit_capture")
+                    .await
+                {
+                    let refusal = refusal_or_fault(e, "commit_capture")?;
+                    let mut b = results.get().init_outcome().init_refused();
+                    set_refusal(&mut b, &refusal);
+                    return Ok(());
+                }
 
-            if !cas_hash.is_empty() {
-                return Err(capnp::Error::failed(
-                    "commitCapture: CAS payloads are not built yet — send the batch inline"
-                        .into(),
-                ));
-            }
-            if mime != kaijutsu_audio::MIDI_CAPTURE_MIME {
-                return Err(capnp::Error::failed(format!(
-                    "commitCapture: unsupported mime {mime} (this build accepts {})",
-                    kaijutsu_audio::MIDI_CAPTURE_MIME
-                )));
-            }
-            let rx = kernel
-                .kernel
-                .send_capture_commit(context_id, payload, played_by)
-                .ok_or_else(|| capnp::Error::failed("no beat scheduler is running".into()))?;
-            let block_id = rx
-                .await
-                .map_err(|_| {
-                    capnp::Error::failed("beat scheduler dropped the capture commit".into())
-                })?
-                .map_err(capnp::Error::failed)?;
+                if !cas_hash.is_empty() {
+                    return Err(capnp::Error::failed(
+                        "commitCapture: CAS payloads are not built yet — send the batch inline"
+                            .into(),
+                    ));
+                }
+                if mime != kaijutsu_audio::MIDI_CAPTURE_MIME {
+                    return Err(capnp::Error::failed(format!(
+                        "commitCapture: unsupported mime {mime} (this build accepts {})",
+                        kaijutsu_audio::MIDI_CAPTURE_MIME
+                    )));
+                }
+                let rx = kernel
+                    .kernel
+                    .send_capture_commit(context_id, payload, played_by)
+                    .ok_or_else(|| capnp::Error::failed("no beat scheduler is running".into()))?;
+                let block_id = rx
+                    .await
+                    .map_err(|_| {
+                        capnp::Error::failed("beat scheduler dropped the capture commit".into())
+                    })?
+                    .map_err(capnp::Error::failed)?;
 
-            log::info!(
-                "commit_capture: context={} block={}",
-                context_id.short(),
-                block_id
-            );
-            let mut b = results.get().init_outcome().init_ok();
-            set_block_id(&mut b, &block_id);
-            Ok(())
-        })
+                log::info!(
+                    "commit_capture: context={} block={}",
+                    context_id.short(),
+                    block_id
+                );
+                let mut b = results.get().init_outcome().init_ok();
+                set_block_id(&mut b, &block_id);
+                Ok(())
+            }
+            .instrument(span),
+        )
     }
 
     fn report_clock_estimate(
@@ -8471,5 +8478,117 @@ mod block_event_filter_tests {
         let filter = parse(&message).expect("parses");
         assert_eq!(filter.event_types, [kaijutsu_types::BlockFlowKind::Deleted]);
         assert!(filter.context_ids.is_empty() && filter.block_kinds.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rpc_trace_tests {
+    use super::*;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    /// One `rpc` span: its `method`, its parent's name and how often it was
+    /// entered. A guard over a handler's synchronous part enters it once; a
+    /// future it instruments enters it again.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        id: tracing::span::Id,
+        method: String,
+        parent: Option<&'static str>,
+        entered: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct RpcSpans(std::sync::Arc<std::sync::Mutex<Vec<Seen>>>);
+
+    struct Method(String);
+
+    impl tracing::field::Visit for Method {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "method" {
+                self.0 = value.to_string();
+            }
+        }
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S> tracing_subscriber::Layer<S> for RpcSpans
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &tracing::span::Id, ctx: Context<'_, S>) {
+            if attrs.metadata().name() != "rpc" {
+                return;
+            }
+            let mut method = Method(String::new());
+            attrs.record(&mut method);
+            let parent = ctx.span(id).and_then(|s| s.parent()).map(|p| p.name());
+            self.0.lock().unwrap().push(Seen { id: id.clone(), method: method.0, parent, entered: 0 });
+        }
+
+        fn on_enter(&self, id: &tracing::span::Id, _: Context<'_, S>) {
+            if let Some(seen) = self.0.lock().unwrap().iter_mut().rev().find(|s| &s.id == id) {
+                seen.entered += 1;
+            }
+        }
+    }
+
+    /// These handlers finish their work in a future, which must run inside the
+    /// span linked to the caller's trace.
+    #[tokio::test]
+    async fn a_handlers_future_runs_inside_the_callers_trace() {
+        let spans = RpcSpans::default();
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(spans.clone()));
+        tokio::task::LocalSet::new().run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db = KernelDb::open(dir.path().join("kernel.db")).unwrap();
+            db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
+                rc_dir: Some("person".into()),
+                console_ctx: None,
+                mcp_hub_ctx: None,
+                principal_id: PrincipalId::new(),
+                name: "tester".to_string(),
+                created_at: kaijutsu_types::now_millis() as i64,
+                retired_at: None,
+                handoff_ctx: None,
+                root_ctx: None,
+                root: true,
+            })
+            .unwrap();
+            drop(db);
+            let shared = create_shared_kernel(
+                None,
+                &crate::config_mounts::ConfigMounts::new(dir.path().join("config")),
+                Some(dir.path()),
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+            let connection = Rc::new(RefCell::new(ConnectionState::new(
+                PrincipalId::system(),
+                None,
+                shared.session_contexts.clone(),
+            )));
+            let client: kernel::Client = capnp_rpc::new_client(KernelImpl::new(shared, connection));
+            let context = ContextId::new();
+
+            // Neither call needs to succeed: the work is in the future either way.
+            let mut interrupt = client.interrupt_context_request();
+            interrupt.get().set_context_id(context.as_bytes());
+            let _ = interrupt.send().promise.await;
+
+            let mut capture = client.commit_capture_request();
+            capture.get().set_context_id(context.as_bytes());
+            let _ = capture.send().promise.await;
+        })
+        .await;
+
+        let seen = spans.0.lock().unwrap().clone();
+        for (method, least) in [("interrupt_context", 1), ("commit_capture", 2)] {
+            let of_method: Vec<_> = seen.iter().filter(|s| s.method == method).collect();
+            assert_eq!(of_method.len(), 1, "{method}: {seen:?}");
+            assert_eq!(of_method[0].parent, Some("rpc.request"), "{method}: {seen:?}");
+            assert!(of_method[0].entered >= least, "{method}'s future ran outside its span: {seen:?}");
+        }
     }
 }
