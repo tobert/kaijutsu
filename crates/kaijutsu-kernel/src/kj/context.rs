@@ -198,13 +198,11 @@ enum ContextCommand {
     /// Print the current context.
     Current,
     /// Switch the session to another context.
-    #[command(alias = "sw")]
     Switch {
         /// Context to switch to. Ids and labels come from `kj context list`.
         context: String,
     },
     /// Get-or-create the well-known "scratch" context.
-    #[command(alias = "self")]
     Scratch,
     /// Re-run the `create` rc lifecycle on a context left with no usable
     /// loadout — the repair for a create-time rc failure (default: current).
@@ -361,7 +359,6 @@ enum ContextCommand {
         performer: Option<String>,
     },
     /// Conclude a context: move it from active to recent so it stops warming at startup.
-    #[command(alias = "done")]
     Conclude {
         /// Context to conclude. Does not recurse into children. Ids and
         /// labels come from `kj context list`.
