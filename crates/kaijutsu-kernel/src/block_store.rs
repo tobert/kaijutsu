@@ -556,7 +556,8 @@ impl BlockStore {
     /// Decide whether the row already persisted at `id` is the same document
     /// `row` describes. `Ok(())` is the benign already-in-DB-not-in-memory
     /// recovery; `DocumentDiverged` means a different document is squatting
-    /// this id and must not be written to. Shared by
+    /// this id, and a replay error that its stored history is damaged. Neither
+    /// may be written to. Shared by
     /// `insert_or_reconcile_document` and `create_document_with_block`, which
     /// reach the same conflict from a plain insert and from a transaction.
     fn reconcile_persisted_document(
@@ -610,6 +611,11 @@ impl BlockStore {
                 "Document language differs from persisted row; not treated as divergence"
             );
         }
+        // A row that is not resident may be a document boot could not load.
+        // Starting it fresh would write over its history, and a later
+        // compaction would replace the old snapshot.
+        Self::replay_document(db, id, PrincipalId::system())?;
+
         // The routine case: `kj context create` writes the row, then the
         // document is created here. Divergence returned above; this is not it.
         tracing::debug!(context_id = %id.to_hex(), "Document already in DB but not in memory, recovering");
@@ -7679,12 +7685,8 @@ mod tests {
         assert!(store.get(ctx).is_some(), "the kept document must still load");
     }
 
-    /// The recovery above journals the block's op at seq 1, so a persisted
-    /// row that already carries an oplog fails loudly on the oplog primary
-    /// key rather than writing past history the store never replayed. Not
-    /// reachable from the file cache — `load_from_db` makes any document with
-    /// an oplog resident, which the `Occupied` arm refuses first — but this
-    /// pins which way it breaks if it ever is.
+    /// A persisted row whose oplog this store cannot replay is refused before
+    /// anything is written beside it.
     #[test]
     fn create_document_with_block_refuses_a_persisted_row_that_already_has_an_oplog() {
         let (db, ws_id, _store) = store_with_db();
@@ -7707,8 +7709,8 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(err, BlockStoreError::Db(_)),
-            "expected a loud Db failure on the oplog primary key, got: {err}"
+            matches!(err, BlockStoreError::CorruptOplog { seq: 1, .. }),
+            "expected the unreplayable op to be named, got: {err}"
         );
         assert_eq!(
             db.lock().load_oplog_since(ctx, 0).unwrap().len(),
@@ -8850,6 +8852,42 @@ mod tests {
             let err = reloaded.load_from_db().expect_err(sql);
             assert!(matches!(err, BlockStoreError::Db(_)), "{sql}: {err}");
         }
+    }
+
+    /// A document boot could not load keeps its history: nothing creates a
+    /// fresh document over it. A compacted one has no oplog row for a new
+    /// first op to collide with.
+    #[tokio::test]
+    async fn a_document_that_cannot_be_replayed_is_not_created_again() {
+        use crate::file_tools::cache::{file_context_id, FileDocumentCache};
+        use crate::vfs::{MemoryBackend, MountTable};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store, _ctx, ws) = fresh_db_store(dir.path());
+        let path = "/tmp/notes.md";
+        let ctx = file_context_id(path);
+        store
+            .create_document_with_block(ctx, PrincipalId::system(), DocumentKind::File, None,
+                Role::System, BlockKind::Text, "years of notes", Status::Done, ContentType::Plain)
+            .unwrap();
+        db.lock().write_snapshot_and_truncate(ctx, 1, 1, b"not a snapshot").unwrap();
+        drop(store);
+
+        let reloaded = Arc::new(BlockStore::with_db(db.clone(), ws, PrincipalId::system()));
+        reloaded.load_from_db().unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        let cache = FileDocumentCache::new(reloaded.clone(), vfs, db.clone());
+
+        let err = cache.create_or_replace(path, "new text", PrincipalId::system()).await.unwrap_err();
+        assert!(err.contains(&ctx.to_string()), "the refusal names the document: {err}");
+        let err = reloaded.create_document(ctx, DocumentKind::File, None).unwrap_err();
+        assert!(matches!(err, BlockStoreError::CorruptSnapshot { .. }), "{err}");
+
+        assert!(!reloaded.contains(ctx));
+        let db = db.lock();
+        assert!(db.load_oplog_since(ctx, 0).unwrap().is_empty(), "no op lands beside the old snapshot");
+        assert_eq!(db.load_latest_snapshot(ctx).unwrap().unwrap().state, b"not a snapshot");
     }
 
     /// The version rides on the event, not on the delivery, so a subscriber can
