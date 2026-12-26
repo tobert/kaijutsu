@@ -5303,181 +5303,6 @@ mod tests {
         assert_eq!(snapshots[0].status, Status::Done);
     }
 
-    #[tokio::test]
-    async fn test_concurrent_document_access() {
-        use std::sync::Arc;
-        use tokio::task::JoinSet;
-
-        let store = Arc::new(BlockStore::new(test_agent()));
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::File, None)
-            .unwrap();
-
-        let mut tasks = JoinSet::new();
-        let num_tasks = 4;
-        let ops_per_task = 10;
-
-        // Spawn multiple tasks that concurrently insert blocks to the same document
-        for i in 0..num_tasks {
-            let store_clone = Arc::clone(&store);
-            tasks.spawn(async move {
-                for j in 0..ops_per_task {
-                    // Each task inserts a uniquely identifiable block
-                    let text = format!("[task-{}-op-{}]", i, j);
-                    let _ = store_clone.insert_block(
-                        ctx,
-                        None,
-                        None,
-                        Role::User,
-                        BlockKind::Text,
-                        &text,
-                        Status::Done,
-                        ContentType::Plain,
-                    );
-                }
-            });
-        }
-
-        // Wait for all tasks to complete
-        while let Some(result) = tasks.join_next().await {
-            result.expect("Task panicked");
-        }
-
-        // Verify the document has content from all tasks
-        let content = store.get_content(ctx).unwrap();
-
-        // Should have at least some content (exact ordering is non-deterministic)
-        assert!(!content.is_empty());
-
-        // Count how many blocks we have - should be num_tasks * ops_per_task
-        let snapshots = store.block_snapshots(ctx).unwrap();
-        assert_eq!(
-            snapshots.len(),
-            num_tasks * ops_per_task,
-            "Expected {} blocks, got {}",
-            num_tasks * ops_per_task,
-            snapshots.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_multi_document_access() {
-        use std::sync::Arc;
-        use tokio::task::JoinSet;
-
-        let store = Arc::new(BlockStore::new(test_agent()));
-
-        // Create multiple documents
-        let num_docs = 3;
-        let doc_ids: Vec<ContextId> = (0..num_docs).map(|_| ContextId::new()).collect();
-        for &ctx in &doc_ids {
-            store
-                .create_document(ctx, DocumentKind::File, None)
-                .unwrap();
-        }
-
-        let mut tasks = JoinSet::new();
-        let num_tasks = 6;
-
-        // Each task works on different documents
-        for i in 0..num_tasks {
-            let store_clone = Arc::clone(&store);
-            let ctx = doc_ids[i % num_docs];
-            tasks.spawn(async move {
-                for j in 0..5 {
-                    let text = format!("task-{}-op-{}", i, j);
-                    let _ = store_clone.insert_block(
-                        ctx,
-                        None,
-                        None,
-                        Role::User,
-                        BlockKind::Text,
-                        &text,
-                        Status::Done,
-                        ContentType::Plain,
-                    );
-                }
-            });
-        }
-
-        // Wait for all tasks
-        while let Some(result) = tasks.join_next().await {
-            result.expect("Task panicked");
-        }
-
-        // Each document should have content
-        for &ctx in &doc_ids {
-            let content = store.get_content(ctx).unwrap();
-            assert!(
-                !content.is_empty(),
-                "Document {} should have content",
-                ctx.to_hex()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_read_write() {
-        use std::sync::Arc;
-        use tokio::task::JoinSet;
-
-        let store = Arc::new(BlockStore::new(test_agent()));
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::File, None)
-            .unwrap();
-
-        // Insert initial content
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "initial content",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let mut tasks = JoinSet::new();
-
-        // Spawn writer tasks
-        for i in 0..3 {
-            let store_clone = Arc::clone(&store);
-            let bid = block_id;
-            tasks.spawn(async move {
-                for j in 0..5 {
-                    // Append text
-                    let text = format!(" [w{}:{}]", i, j);
-                    let _ = store_clone.append_text(ctx, &bid, &text);
-                }
-            });
-        }
-
-        // Spawn reader tasks
-        for _ in 0..3 {
-            let store_clone = Arc::clone(&store);
-            tasks.spawn(async move {
-                for _ in 0..10 {
-                    // Read content
-                    let _ = store_clone.get_content(ctx);
-                }
-            });
-        }
-
-        // Wait for all tasks
-        while let Some(result) = tasks.join_next().await {
-            result.expect("Task panicked");
-        }
-
-        // Content should still be valid
-        let content = store.get_content(ctx).unwrap();
-        assert!(content.starts_with("initial content"));
-    }
-
     // SyncPayload sync tests
 
     use crate::flows::{BlockFlow, FlowBus, SharedBlockFlowBus};
@@ -7176,6 +7001,83 @@ mod tests {
         };
         assert_eq!(snap.status, Status::Done, "status must survive drop + reload");
         assert!(snap.collapsed, "collapsed must survive drop + reload");
+    }
+
+    #[test]
+    fn concurrent_writers_lose_nothing_and_keep_their_own_order() {
+        const WRITERS: usize = 4;
+        // Each writer makes two writes a round, so one document passes
+        // `COMPACTION_OP_THRESHOLD` while the others are still writing.
+        const ROUNDS: usize = 80;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store, ctx, ws) = fresh_db_store(dir.path());
+        let shared = store
+            .insert_block(ctx, None, None, Role::User, BlockKind::Text, "", Status::Done, ContentType::Plain)
+            .unwrap();
+
+        let start = std::sync::Barrier::new(WRITERS + 1);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let (store, start) = (&store, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut after = shared;
+                        for n in 0..ROUNDS {
+                            store.append_text(ctx, &shared, &format!("<{w}:{n}>")).unwrap();
+                            after = store
+                                .insert_block(ctx, None, Some(&after), Role::User, BlockKind::Text,
+                                    format!("{w}:{n}"), Status::Done, ContentType::Plain)
+                                .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            scope.spawn(|| {
+                start.wait();
+                let mut seen = 0;
+                while !done.load(Ordering::SeqCst) {
+                    let blocks = store.block_snapshots(ctx).unwrap();
+                    assert!(blocks.len() >= seen, "a reader saw a block disappear");
+                    seen = blocks.len();
+                }
+            });
+            let results: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+            done.store(true, Ordering::SeqCst);
+            for result in results {
+                result.unwrap();
+            }
+        });
+
+        let check = |store: &BlockStore| {
+            let blocks = store.block_snapshots(ctx).unwrap();
+            assert_eq!(blocks.len(), 1 + WRITERS * ROUNDS);
+            let text = &blocks.iter().find(|b| b.id == shared).unwrap().content;
+            assert_eq!(text.matches('<').count(), WRITERS * ROUNDS);
+            for w in 0..WRITERS {
+                let appended: Vec<usize> = text
+                    .split(['<', '>'])
+                    .filter_map(|token| token.strip_prefix(&format!("{w}:")))
+                    .map(|n| n.parse().unwrap())
+                    .collect();
+                assert_eq!(appended, (0..ROUNDS).collect::<Vec<_>>(), "writer {w} appends");
+                let inserted: Vec<usize> = blocks
+                    .iter()
+                    .filter_map(|b| b.content.strip_prefix(&format!("{w}:")))
+                    .map(|n| n.parse().unwrap())
+                    .collect();
+                assert_eq!(inserted, (0..ROUNDS).collect::<Vec<_>>(), "writer {w} inserts");
+            }
+        };
+        check(&store);
+        assert!(
+            db.lock().load_latest_snapshot(ctx).unwrap().is_some(),
+            "the run is meant to cross a compaction"
+        );
+        drop(store);
+        check(&drop_and_reload(db, ws));
     }
 
     // ====================================================================
