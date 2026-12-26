@@ -749,6 +749,21 @@ mod tests {
         (kernel, ctx_id, performer, sent)
     }
 
+    /// Every admitted gloss holds a permit until it is done, and admission
+    /// happens before the spawn call returns. All permits free means nothing
+    /// is admitted or in flight.
+    async fn glosses_done(kernel: &Kernel) {
+        // A gloss wrongly deferred to a task on this runtime gets to run first.
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while kernel.summarizer().in_flight.available_permits() != MAX_IN_FLIGHT_GLOSSES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("glosses finish");
+    }
+
     #[test]
     fn clean_gloss_strips_quotes_dots_and_separators() {
         assert_eq!(
@@ -794,11 +809,7 @@ mod tests {
                 Status::Done, ContentType::Media, Some(performer),
             ).unwrap();
             spawn_user_prompt_gloss(&kernel, ctx, asset);
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while kernel.summarizer().in_flight.available_permits() != MAX_IN_FLIGHT_GLOSSES {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }).await.unwrap();
+            glosses_done(&kernel).await;
             let calls = sent.lock();
             if expected_parts == 0 {
                 assert!(calls.is_empty(), "audio alone must not trigger a gloss");
@@ -841,7 +852,7 @@ mod tests {
             .unwrap()
             .len();
         spawn_user_prompt_gloss(&kernel, ctx, b1);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        glosses_done(&kernel).await;
         let ops_after = kernel
             .kernel_db()
             .lock()
@@ -875,7 +886,7 @@ mod tests {
             .unwrap()
             .len();
         spawn_user_prompt_gloss(&kernel2, ctx2, b2);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        glosses_done(&kernel2).await;
         let ops_after2 = kernel2
             .kernel_db()
             .lock()
@@ -927,7 +938,7 @@ mod tests {
             "shell",
             &serde_json::json!({"command": "cargo test -p kaijutsu-tui && cargo test -p kaijutsu-kernel && git status --short"}),
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        glosses_done(&kernel).await;
 
         assert!(sent.lock().is_empty(), "client-driven context must not invoke summarizer");
         assert!(kernel.kernel_db().lock().list_turns(ctx, 10).unwrap().is_empty());
@@ -1074,7 +1085,7 @@ mod tests {
 
         // Turn 2 (e.g. continuation with no new user block): must NOT retry `first_id`.
         spawn_user_prompt_gloss(&kernel, ctx, first_id);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        glosses_done(&kernel).await;
         assert_eq!(sent.lock().len(), 1, "failed prompt block must not be retried");
 
         // Turn 3 with a genuinely new long user prompt DOES run.
@@ -1136,7 +1147,7 @@ mod tests {
         spawn_tool_call_gloss(&kernel, ctx, saturated_call, "shell", &cmd);
         assert!(sent.lock().is_empty(), "saturated worker pool must refuse gloss admission");
         drop(holds);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        glosses_done(&kernel).await;
         assert!(sent.lock().is_empty());
 
         // 2. A burst of 10 complex tool calls in the same instant is capped at RATE_BURST (4).
@@ -1159,7 +1170,7 @@ mod tests {
             spawn_tool_call_gloss(&kernel, ctx, call, "shell", &cmd);
             prev = call;
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        glosses_done(&kernel).await;
         let count = sent.lock().len();
         assert!(
             count <= MAX_IN_FLIGHT_GLOSSES,
