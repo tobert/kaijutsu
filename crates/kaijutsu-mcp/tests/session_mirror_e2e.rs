@@ -714,6 +714,92 @@ fn a_hook_cut_off_while_closing_a_subagent_still_archives_it() {
     });
 }
 
+/// Claude Code resumes a finished subagent under the same agent id. Once its
+/// context is archived the second run is mirrored into a new child, which is
+/// archived in turn. Both a start and a tool event show the resume. Falsified
+/// by treating a closed mirror as final.
+#[test]
+fn a_resumed_subagent_is_mirrored_and_archived_again() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        let author = PrincipalId::for_agent_session(SID);
+        let id = "agent-again001";
+        assert_mirrored(&listener.handle_event(prompt(SID, "delegate")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, id, "Explore")).await);
+        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "go", id)).await);
+        let first = remote(&mcp).bound_subagent("claude-code", SID, id).await.unwrap().context_id;
+        assert_mirrored(&listener.handle_event(subagent_stop(SID, id, "Explore", "first answer")).await);
+        await_archived(&mcp, first).await;
+
+        let mut previous = first;
+        for (resume, reply) in [
+            (subagent_start(SID, id, "Explore"), "second answer"),
+            (bash_before_in(SID, id, "Explore"), "third answer"),
+        ] {
+            assert_mirrored(&listener.handle_event(resume).await);
+            let bindings = subagent_bindings(&mcp, SID).await;
+            let child = kaijutsu_types::ContextId::parse(bindings[0]["context_id"].as_str().unwrap()).unwrap();
+            assert_ne!(child, previous, "the archived context is replaced: {bindings:?}");
+            assert_mirrored(&listener.handle_event(subagent_stop(SID, id, "Explore", reply)).await);
+            await_archived(&mcp, child).await;
+            assert_eq!(user_and_model(&mirrored(&mcp, child, author).await), [(Role::Model, reply.to_string())]);
+            previous = child;
+        }
+        assert_eq!(
+            user_and_model(&mirrored(&mcp, first, author).await),
+            [(Role::User, "go".to_string()), (Role::Model, "first answer".to_string())]
+        );
+    });
+}
+
+/// A resume that meets an archive already on its way to the kernel waits for
+/// it, rather than writing into a context about to be archived.
+#[test]
+fn a_subagent_resumed_while_its_archive_runs_gets_a_new_child() {
+    run_local(async {
+        let server = start_server().await;
+        let rc = server.config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        std::fs::create_dir_all(rc.join("mcp/archive")).unwrap();
+        std::fs::write(
+            rc.join("mcp/archive/S00-hold.kai"),
+            format!(
+                "touch {root}/archive-held\nwhile ! test -f {root}/release-archive; do sleep 0.05; done\n",
+                root = kaijutsu_types::paths::RC_ROOT
+            ),
+        )
+        .unwrap();
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        let id = "agent-again002";
+        assert_mirrored(&listener.handle_event(prompt(SID, "delegate")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, id, "Explore")).await);
+        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "go", id)).await);
+        let first = remote(&mcp).bound_subagent("claude-code", SID, id).await.unwrap().context_id;
+        assert_mirrored(&listener.handle_event(subagent_stop(SID, id, "Explore", "first answer")).await);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !rc.join("archive-held").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the archive script runs");
+
+        let (reply, ()) = tokio::join!(listener.handle_event(subagent_start(SID, id, "Explore")), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::write(rc.join("release-archive"), "").unwrap();
+        });
+        assert_mirrored(&reply);
+        let bindings = subagent_bindings(&mcp, SID).await;
+        let child = kaijutsu_types::ContextId::parse(bindings[0]["context_id"].as_str().unwrap()).unwrap();
+        assert_ne!(child, first, "{bindings:?}");
+        assert!(!is_archived(&mcp, child).await, "the resumed run's context is live");
+    });
+}
+
 /// A plain `kj drift push` into the session's context reaches the agent in
 /// the next hook reply, once. It is written straight into the log, not
 /// queued, so the bridge reads it from its context's block events.

@@ -18,6 +18,7 @@ use kaijutsu_client::{ActorHandle, ArchiveError, AuthorBlock, CallError};
 use kaijutsu_types::{ContextId, RefusalKind};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 /// Where queued jobs go: the kernel, or a test's stand-in.
 pub trait MirrorSink: Send + Sync + 'static {
@@ -106,11 +107,25 @@ async fn run_write(sink: impl MirrorSink, block: AuthorBlock, retry: Retry) {
     }
 }
 
-/// Archive `id`, returning once it is archived or given up, which is logged.
-async fn run_archive(sink: impl MirrorSink, id: ContextId, retry: Retry) {
+/// What a resumed subagent can do about its context's queued archive.
+#[derive(Default)]
+struct Archive {
+    /// Whether the context is archived. Held while an attempt is at the
+    /// kernel, so a cancel waits out the one in flight.
+    archived: tokio::sync::Mutex<bool>,
+    cancel: CancellationToken,
+}
+
+/// Archive `id`, returning once it is archived, cancelled or given up, the
+/// last of which is logged.
+async fn run_archive(sink: impl MirrorSink, id: ContextId, retry: Retry, state: Arc<Archive>) {
     let context = id.short();
     let mut delay = retry.first_delay;
     for attempt in 1..=retry.attempts {
+        let mut archived = state.archived.lock().await;
+        if state.cancel.is_cancelled() {
+            return;
+        }
         // A call that timed out may have landed, and a cleared session
         // archives its children itself.
         let outcome = match sink.is_archived(id).await {
@@ -120,6 +135,7 @@ async fn run_archive(sink: impl MirrorSink, id: ContextId, retry: Retry) {
         };
         let error = match outcome {
             Ok(()) => {
+                *archived = true;
                 tracing::info!(%context, attempt, "archived a finished subagent's context");
                 return;
             }
@@ -130,7 +146,11 @@ async fn run_archive(sink: impl MirrorSink, id: ContextId, retry: Retry) {
             return;
         }
         tracing::debug!(%context, attempt, ?delay, "could not archive a subagent's context yet: {error}");
-        tokio::time::sleep(delay).await;
+        drop(archived);
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = state.cancel.cancelled() => return,
+        }
         delay = (delay * 2).min(retry.max_delay);
     }
 }
@@ -143,6 +163,8 @@ pub(crate) struct MirrorQueue {
     tails: Mutex<HashMap<ContextId, oneshot::Receiver<()>>>,
     /// Unfinished jobs per context.
     pending: Arc<Mutex<HashMap<ContextId, u32>>>,
+    /// The latest archive queued for each context.
+    archives: Mutex<HashMap<ContextId, Arc<Archive>>>,
 }
 
 impl MirrorQueue {
@@ -152,9 +174,29 @@ impl MirrorQueue {
     }
 
     /// Archive `id` after what is already queued for it. The caller queues
-    /// each context's archive once, after its last write.
+    /// it after the context's last write, and again only after
+    /// [`Self::cancel_archive`].
     pub(crate) fn archive(&self, sink: impl MirrorSink, id: ContextId) {
-        self.push(id, run_archive(sink, id, Retry::default()));
+        self.archive_with(sink, id, Retry::default());
+    }
+
+    fn archive_with(&self, sink: impl MirrorSink, id: ContextId, retry: Retry) {
+        let state = Arc::new(Archive::default());
+        self.archives.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::clone(&state));
+        self.push(id, run_archive(sink, id, retry, state));
+    }
+
+    /// Stop `id`'s queued archive, waiting for an attempt already at the
+    /// kernel. `false` when the context is archived. Cutting this future off
+    /// cancels nothing.
+    pub(crate) async fn cancel_archive(&self, id: ContextId) -> bool {
+        let state = self.archives.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
+        let Some(state) = state else { return true };
+        let archived = state.archived.lock().await;
+        if !*archived {
+            state.cancel.cancel();
+        }
+        !*archived
     }
 
     fn push(&self, id: ContextId, job: impl Future<Output = ()> + Send + 'static) {
@@ -292,7 +334,7 @@ mod tests {
     async fn finish(kernel: &Kernel) {
         let queue = MirrorQueue::default();
         let id = ContextId::new();
-        queue.push(id, run_archive(kernel.clone(), id, QUICK));
+        queue.archive_with(kernel.clone(), id, QUICK);
         queue.drain(Duration::from_secs(30)).await;
         assert!(queue.pending.lock().unwrap().is_empty(), "the archive did not settle");
     }
@@ -351,7 +393,7 @@ mod tests {
         let queue = MirrorQueue::default();
         let id = ContextId::new();
         queue.push(id, run_write(kernel.clone(), block(id), QUICK));
-        queue.push(id, run_archive(kernel.clone(), id, QUICK));
+        queue.archive_with(kernel.clone(), id, QUICK);
         queue.drain(Duration::from_secs(30)).await;
         assert_eq!(kernel.0.lock().unwrap().log, ["write", "archive"]);
     }
@@ -369,11 +411,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancelled_archive_is_not_sent_again() {
+        let kernel = Kernel::answering([Answer::Fail(timed_out())]);
+        let queue = MirrorQueue::default();
+        let id = ContextId::new();
+        let slow = Retry { first_delay: Duration::from_secs(600), max_delay: Duration::from_secs(600), ..QUICK };
+        queue.archive_with(kernel.clone(), id, slow);
+        while kernel.state().0 == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(queue.cancel_archive(id).await);
+        queue.drain(Duration::from_secs(30)).await;
+        assert_eq!(kernel.state(), (1, false));
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_archive_that_is_done_says_so() {
+        let kernel = Kernel::default();
+        let queue = MirrorQueue::default();
+        let id = ContextId::new();
+        queue.archive_with(kernel.clone(), id, QUICK);
+        while !kernel.state().1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!queue.cancel_archive(id).await);
+    }
+
+    #[tokio::test]
     async fn drain_abandons_an_archive_that_does_not_finish() {
         let kernel = Kernel::answering([Answer::Never]);
         let queue = MirrorQueue::default();
         let id = ContextId::new();
-        queue.push(id, run_archive(kernel.clone(), id, QUICK));
+        queue.archive_with(kernel.clone(), id, QUICK);
         queue.drain(Duration::from_millis(50)).await;
         assert!(queue.pending.lock().unwrap().contains_key(&id), "the abandoned archive is still named as pending");
     }

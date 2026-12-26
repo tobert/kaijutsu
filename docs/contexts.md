@@ -287,8 +287,12 @@ calls, file edits, transcripts, or thinking.
 - **A subagent** gets its child context at `SubagentStart`. The `Agent` tool's
   prompt becomes the child's User block and `SubagentStop`'s reply its Model
   block; the prompt may land after the reply. Once both are in, in either
-  order, the child is archived, and later events for it are dropped. A
+  order, the child is archived, and a second `SubagentStop` is dropped. A
   `SubagentStop` with no final message still ends it, with a System note.
+  A later start, prompt or tool event for the same id means it was resumed:
+  a queued archive is cancelled, or, if the child is already archived, the
+  run is mirrored into a new child. The bridge does not promote the old one,
+  which the gate holds for a person.
   The hook does not wait for the child's prompt and reply blocks or for the
   archive: the bridge queues them in that order. It retries a failure that
   can pass, with a doubling delay, then logs that it gave up; a refusal to
