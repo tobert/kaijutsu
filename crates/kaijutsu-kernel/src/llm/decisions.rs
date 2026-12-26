@@ -1095,6 +1095,11 @@ impl ChoiceAnswer {
 pub struct DecisionUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The part of `input_tokens` read from the provider's prompt cache, when
+    /// it reports one.
+    pub cached_tokens: Option<u64>,
+    /// The part of `input_tokens` written to the cache (OpenAI).
+    pub cache_write_tokens: Option<u64>,
     /// USD, when the provider reports it.
     pub cost: Option<f64>,
 }
@@ -1109,13 +1114,30 @@ struct RawUsage {
     output_tokens: Option<u64>,
     #[serde(default)]
     total_output_tokens: Option<u64>,
+    /// OpenAI and OpenRouter.
+    #[serde(default)]
+    input_tokens_details: Option<RawInputDetails>,
+    /// Gemini.
+    #[serde(default)]
+    total_cached_tokens: Option<u64>,
     #[serde(default)]
     cost: Option<f64>,
 }
 
+#[derive(Deserialize)]
+struct RawInputDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+}
+
 impl From<RawUsage> for DecisionUsage {
     fn from(r: RawUsage) -> Self {
+        let details = r.input_tokens_details.as_ref();
         Self {
+            cached_tokens: details.and_then(|d| d.cached_tokens).or(r.total_cached_tokens),
+            cache_write_tokens: details.and_then(|d| d.cache_write_tokens),
             input_tokens: r.input_tokens.or(r.total_input_tokens).unwrap_or(0),
             output_tokens: r.output_tokens.or(r.total_output_tokens).unwrap_or(0),
             cost: r.cost,
@@ -1937,13 +1959,13 @@ mod tests {
     fn the_probed_replies_parse_and_check() {
         let r = DecisionResponse::parse(OPENROUTER_REPLY, &request(Wire::OpenRouter)).unwrap();
         assert_eq!(r.model, "typesafe/jev-1.13-20260917");
-        assert_eq!(r.usage, DecisionUsage { input_tokens: 399, output_tokens: 72, cost: Some(0.000016758) });
+        assert_eq!(r.usage, DecisionUsage { input_tokens: 399, output_tokens: 72, cost: Some(0.000016758), ..Default::default() });
         assert_eq!(r.id.as_deref(), Some("gen-dec-1"));
         assert_eq!(r.answers["verdict"].as_choice().unwrap().p("risky"), Some(1.0));
 
         let g = DecisionResponse::parse(GEMINI_REPLY, &request(Wire::Gemini)).unwrap();
         assert_eq!(g.model, "asked-model", "Gemini names no model, so it is the one asked for");
-        assert_eq!(g.usage, DecisionUsage { input_tokens: 295, output_tokens: 0, cost: None });
+        assert_eq!(g.usage, DecisionUsage { input_tokens: 295, output_tokens: 0, cost: None, ..Default::default() });
         assert_eq!(g.answers["verdict"].confidence(), Some(0.89));
         assert_eq!(g.answers["verdict"].as_choice().unwrap().p("safe"), Some(0.06));
     }
@@ -2262,7 +2284,10 @@ mod tests {
     fn the_openai_reply_parses_and_checks() {
         let r = DecisionResponse::parse(OPENAI_REPLY, &request(Wire::OpenAi)).unwrap();
         assert_eq!(r.model, "gpt-6-luna");
-        assert_eq!(r.usage, DecisionUsage { input_tokens: 145, output_tokens: 0, cost: None });
+        assert_eq!(
+            r.usage,
+            DecisionUsage { input_tokens: 145, output_tokens: 0, cached_tokens: Some(0), cache_write_tokens: Some(0), cost: None }
+        );
         assert_eq!(r.id, None);
         assert_eq!(r.answers["verdict"].as_choice().unwrap().choice, "risky");
         assert_eq!(r.answers["verdict"].as_choice().unwrap().p("risky"), Some(1.0));
@@ -2712,5 +2737,22 @@ mod tests {
         assert!(matches!(&err, DecideError::Blocked { code, .. } if code == "prohibited_content"), "{err}");
         let err = ask().await.unwrap_err();
         assert!(matches!(err, DecideError::Provider { status: 400, .. }), "{err}");
+    }
+
+    /// Cached input as each API reports it: OpenAI and OpenRouter under
+    /// `input_tokens_details`, Gemini as `total_cached_tokens`.
+    #[test]
+    fn cached_input_tokens_are_read_where_reported() {
+        let usage = |v: serde_json::Value| serde_json::from_value::<DecisionUsage>(v).unwrap();
+        let openai = usage(json!({"input_tokens": 2000, "output_tokens": 0, "total_tokens": 2000,
+            "input_tokens_details": {"cached_tokens": 1024, "cache_write_tokens": 512},
+            "output_tokens_details": {"reasoning_tokens": 0}}));
+        assert_eq!((openai.cached_tokens, openai.cache_write_tokens), (Some(1024), Some(512)));
+        let openrouter = usage(json!({"input_tokens": 128, "output_tokens": 0, "cost": 0.0000384,
+            "input_tokens_details": {"cached_tokens": 64}}));
+        assert_eq!((openrouter.cached_tokens, openrouter.cache_write_tokens), (Some(64), None));
+        let gemini = usage(json!({"total_input_tokens": 100, "total_output_tokens": 0, "total_cached_tokens": 25}));
+        assert_eq!(gemini.cached_tokens, Some(25));
+        assert_eq!(usage(json!({"input_tokens": 1})).cached_tokens, None);
     }
 }

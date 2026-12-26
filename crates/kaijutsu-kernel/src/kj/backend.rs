@@ -1577,7 +1577,8 @@ mod tests {
         d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
         let c = super::super::test_helpers::performer_caller(&d, ctx);
         let answer = r#"{"model":"typesafe/jev-1.13-20260917","answers":{"q":{"type":"choice","choice":"ask",
-            "probabilities":{"allow":0.25,"ask":0.75},"confidence":0.75}},"usage":{"input_tokens":12,"output_tokens":3,"cost":0.00001}}"#;
+            "probabilities":{"allow":0.25,"ask":0.75},"confidence":0.75}},"usage":{"input_tokens":12,"output_tokens":3,"cost":0.00001,
+            "input_tokens_details":{"cached_tokens":8}}}"#;
         let (base, seen) = serve(vec![reply(200, answer)]).await;
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key");
@@ -1616,6 +1617,11 @@ mod tests {
         }
         let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
         assert_eq!(body["questions"]["q"]["criteria"]["ask"], "needs a person");
+        // The cached count the reply reported is kept with the call's spend.
+        let cached: i64 = d.kernel_db().lock().conn_for_ledger()
+            .query_row("SELECT cache_read_tokens FROM side_calls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cached, 8);
         // The cost the provider reported is kept on the asking context.
         let info = d.dispatch(&argv(&["context", "info", "."]), &c).await;
         match &info {

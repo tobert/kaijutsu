@@ -78,7 +78,20 @@ impl<'a> SideCall<'a> {
             return;
         }
         let usage = decided.usage.as_ref();
-        self.record(usage.map(|u| u.input_tokens), usage.map(|u| u.output_tokens), &None, decided.served_model.as_deref(), usage.and_then(|u| u.cost));
+        // Both cache counts are inside `input_tokens`, as on the
+        // OpenAI-compatible chat APIs.
+        let extra = usage
+            .filter(|u| u.cached_tokens.is_some() || u.cache_write_tokens.is_some())
+            .map(|u| {
+                let hit = u.cached_tokens.unwrap_or(0);
+                UsageExtra::OpenAiCompat(crate::llm::stream::OpenAiCompatUsageExtra {
+                    prompt_cache_hit_tokens: hit,
+                    prompt_cache_miss_tokens: u.input_tokens.saturating_sub(hit),
+                    prompt_cache_write_tokens: u.cache_write_tokens.unwrap_or(0),
+                    ..Default::default()
+                })
+            });
+        self.record(usage.map(|u| u.input_tokens), usage.map(|u| u.output_tokens), &extra, decided.served_model.as_deref(), usage.and_then(|u| u.cost));
     }
 
     fn record(
