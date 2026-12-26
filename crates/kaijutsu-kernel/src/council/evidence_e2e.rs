@@ -379,3 +379,27 @@ async fn a_long_brief_keeps_its_end_and_a_cut_is_named() {
     assert!(not_shown(&prompt).contains("the supervisor's instruction: 24 KB"), "{prompt}");
     rig.finish().await;
 }
+
+/// A long context: the transcript still ends with the newest blocks and
+/// counts the ones before them. Run with `--nocapture` for the time.
+#[tokio::test]
+async fn a_long_context_shows_its_tail_and_counts_the_rest() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let actor = rig.ctx.inv.actor_id;
+    let person = character(rig.d.kernel(), "amy-like", false);
+    say(&rig, person, "EARLY brief");
+    let count: usize = std::env::var("KJ_TEST_BLOCKS").ok().and_then(|n| n.parse().ok()).unwrap_or(300).max(1);
+    let filler = "x".repeat(2000);
+    for i in 0..count {
+        say(&rig, actor, &format!("turn-{i} {filler}"));
+    }
+    let started = std::time::Instant::now();
+    rig.submit("echo long-context").await.unwrap();
+    println!("{count} blocks of 2 KB: {:?}", started.elapsed());
+    let prompt = sent.last_text();
+    let entries = transcript_of(&prompt);
+    assert!(entries.last().unwrap()["text"].as_str().unwrap().starts_with(&format!("turn-{}", count - 1)));
+    let dropped = count + 1 - entries.len();
+    assert_eq!(prompt.contains(&format!("<truncated {dropped} earlier blocks />")), dropped > 0, "{dropped}: {prompt}");
+    rig.finish().await;
+}

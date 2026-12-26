@@ -132,6 +132,15 @@ impl BlockDocument {
             .map(|b| *b.header())
     }
 
+    /// Each live block's header and content length, in document order,
+    /// without copying any content.
+    pub fn outline(&self) -> Vec<(BlockHeader, usize)> {
+        self.block_ids_ordered()
+            .into_iter()
+            .filter_map(|id| Some((self.get_block_header(&id)?, self.block_content_len(&id)?)))
+            .collect()
+    }
+
     /// Text lookup without building a full snapshot.
     pub fn block_text(&self, id: &BlockId) -> Option<String> {
         self.blocks

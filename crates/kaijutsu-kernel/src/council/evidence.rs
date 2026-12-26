@@ -7,8 +7,9 @@
 //! [`UNTRUSTED`], so no body can pose as another section.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
-use kaijutsu_types::{BlockKind, ContextId, Status};
+use kaijutsu_types::{BlockHeader, BlockKind, BlockSnapshot, ContextId, Status};
 use kaish_kernel::PlannedStatement;
 use kaish_types::plan::PlannedValue;
 
@@ -60,7 +61,13 @@ pub(crate) struct Action {
     pub(crate) resolved: String,
     pub(crate) programs: Vec<ShownProgram>,
     pub(crate) not_shown: Vec<String>,
+    /// The context's blocks as they were listed for this submission, so the
+    /// transcript does not list them again.
+    pub(crate) outline: Option<Arc<Outline>>,
 }
+
+/// A context's blocks by header and content length, in document order.
+pub(crate) type Outline = Vec<(BlockHeader, usize)>;
 
 /// An [`Action`] and the files its text was read from.
 pub(crate) struct Gathered {
@@ -617,18 +624,66 @@ fn ago(now: i64, then: i64) -> String {
     format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
 }
 
+/// How much older than the oldest recent ask a result block of one of them
+/// may be.
+const RESULT_BEFORE_ASK_MS: i64 = 60 * 60 * 1000;
+
+/// The tool result blocks of `asks`, read newest first until each is found.
+fn results_of(
+    kernel: &crate::Kernel,
+    context: ContextId,
+    outline: &Outline,
+    asks: &[(approval_ledger::types::ApprovalRow, Option<kaijutsu_types::BlockId>)],
+) -> Result<Vec<BlockSnapshot>, crate::block_store::BlockStoreError> {
+    let Some(oldest) = asks.iter().map(|(ask, _)| ask.created_at).min() else { return Ok(Vec::new()) };
+    let mut wanted: Vec<usize> = (0..asks.len())
+        .filter(|&i| asks[i].1.is_some() || asks[i].0.output_block_id.is_some())
+        .collect();
+    let mut found = Vec::new();
+    for (header, _) in outline.iter().rev().filter(|(h, _)| h.kind == BlockKind::ToolResult) {
+        if wanted.is_empty() || (header.created_at as i64) < oldest - RESULT_BEFORE_ASK_MS {
+            break;
+        }
+        let Some(block) = kernel.blocks().blocks_without_held(context, &[header.id])?.pop() else { continue };
+        let before = wanted.len();
+        wanted.retain(|&i| {
+            let (ask, call) = &asks[i];
+            let by_call = call.is_some() && block.tool_call_id == *call;
+            let by_key = ask.output_block_id.as_deref().is_some_and(|key| block.id.to_key() == key);
+            !(by_call || by_key)
+        });
+        if wanted.len() < before {
+            found.push(block);
+        }
+    }
+    Ok(found)
+}
+
 /// The context's latest gated submissions, oldest first: how long ago, who
 /// decided and how, how it ended, and the text.
-fn recent(kernel: &crate::Kernel, context: ContextId, not_shown: &mut Vec<String>) -> String {
+fn recent(kernel: &crate::Kernel, context: ContextId, outline: &Outline, not_shown: &mut Vec<String>) -> String {
     let now = kaijutsu_types::now_millis() as i64;
     let mut entries: Vec<(i64, String)> = Vec::new();
-    let blocks = match kernel.blocks().block_snapshots_without_held(context) {
-        Ok(blocks) => blocks,
-        Err(e) => {
-            not_shown.push(format!("results of recent commands: the context's blocks could not be read ({e})"));
-            Vec::new()
+    let asks = {
+        let db = kernel.kernel_db().lock();
+        match approval_ledger::ask::list_recent_submissions(db.conn_for_ledger(), context.as_bytes(), RECENT as i64) {
+            Ok(asks) => asks
+                .into_iter()
+                .map(|ask| {
+                    let call = db.approval_tool_call(&ask.request_id).ok().flatten();
+                    (ask, call)
+                })
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                not_shown.push(format!("recent commands: the ledger could not be read ({e})"));
+                return String::new();
+            }
         }
     };
+    let blocks = results_of(kernel, context, outline, &asks).unwrap_or_else(|e| {
+        not_shown.push(format!("results of recent commands: the context's blocks could not be read ({e})"));
+        Vec::new()
+    });
     // Read before the database lock, which this takes itself.
     let operations = kernel.shell_operations().list_for_context(context).unwrap_or_else(|e| {
         not_shown.push(format!("results of recent commands: the operation records could not be read ({e})"));
@@ -636,15 +691,7 @@ fn recent(kernel: &crate::Kernel, context: ContextId, not_shown: &mut Vec<String
     });
     let db = kernel.kernel_db().lock();
     let conn = db.conn_for_ledger();
-    let asks = match approval_ledger::ask::list_recent_submissions(conn, context.as_bytes(), RECENT as i64) {
-        Ok(asks) => asks,
-        Err(e) => {
-            not_shown.push(format!("recent commands: the ledger could not be read ({e})"));
-            return String::new();
-        }
-    };
-    for ask in asks {
-        let call = db.approval_tool_call(&ask.request_id).ok().flatten();
+    for (ask, call) in asks {
         let output = ask.output_block_id.as_deref();
         let result = blocks.iter().filter(|b| b.kind == BlockKind::ToolResult).find(|b| {
             call.as_ref().is_some_and(|call| b.tool_call_id.as_ref() == Some(call))
@@ -736,9 +783,13 @@ pub(crate) async fn gather(
         not_shown.push("whether some named paths exist: the submission names more than are looked up".into());
     }
     let bounds = bounds(kernel, context, performer, facts, away).await;
-    let recent = recent(kernel, context, &mut not_shown);
+    let outline = Arc::new(kernel.blocks().block_outline(context).unwrap_or_else(|e| {
+        not_shown.push(format!("results of recent commands: the context's blocks could not be read ({e})"));
+        Vec::new()
+    }));
+    let recent = recent(kernel, context, &outline, &mut not_shown);
     Gathered {
-        action: Action { bounds, recent, submission, resolved, programs: scripts.shown, not_shown },
+        action: Action { bounds, recent, submission, resolved, programs: scripts.shown, not_shown, outline: Some(outline) },
         files: scripts.files,
         scripts: scripts.scripts,
         variables: scripts.variables,

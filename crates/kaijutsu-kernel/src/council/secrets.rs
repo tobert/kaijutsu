@@ -119,7 +119,8 @@ pub(crate) fn withheld_value(name: &str, value: &str) -> Option<String> {
 }
 
 /// The value of the variable `name` as a judge is shown it.
-pub(crate) fn shown_value(name: &str, value: &str) -> String {
+#[cfg(test)]
+fn shown_value(name: &str, value: &str) -> String {
     withheld_value(name, value).unwrap_or_else(|| mask_text(value))
 }
 

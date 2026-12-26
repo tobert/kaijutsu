@@ -3396,6 +3396,19 @@ impl BlockStore {
         Ok(self.without_held_private(context_id, self.block_snapshots(context_id)?))
     }
 
+    /// Each block's header and content length, in document order, for a
+    /// reader that picks a few blocks to read ([`Self::blocks_without_held`]).
+    pub(crate) fn block_outline(&self, context_id: ContextId) -> BlockStoreResult<Vec<(kaijutsu_types::BlockHeader, usize)>> {
+        let entry = self.get(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+        Ok(entry.doc.outline())
+    }
+
+    /// The blocks `ids` names, without held console drifts, as
+    /// [`Self::block_snapshots_without_held`] leaves them out.
+    pub(crate) fn blocks_without_held(&self, context_id: ContextId, ids: &[BlockId]) -> BlockStoreResult<Vec<BlockSnapshot>> {
+        Ok(self.without_held_private(context_id, self.get_blocks_by_ids(context_id, ids)?))
+    }
+
     /// `blocks` of `context_id` without its held console drifts that no
     /// generic reader may see. Asks the database only when a block could be one.
     fn without_held_private(&self, context_id: ContextId, blocks: Vec<BlockSnapshot>) -> Vec<BlockSnapshot> {

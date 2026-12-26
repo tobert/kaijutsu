@@ -14,11 +14,12 @@
 //! ([`evidence_prompt`]). Both use the gate's durable bump history.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use kaijutsu_types::{BlockKind, BlockSnapshot, ContextId, Role, Status};
 use serde::Deserialize;
 
-use super::evidence::Action;
+use super::evidence::{Action, Outline};
 use super::gate::Outcome;
 
 /// The name a guardian decision is recorded under, as a council spec's
@@ -538,12 +539,13 @@ pub(crate) async fn evidence_prompt(
     action: &Action,
 ) -> Result<String, String> {
     let budget = usize::try_from(config.transcript_tokens.saturating_mul(super::projection::HOUSE_RULES_BYTES_PER_TOKEN)).unwrap_or(usize::MAX);
-    let blocks = kernel
-        .blocks()
-        .block_snapshots_without_held(context)
-        .map_err(|e| format!("the {noun} could not read the context's transcript: {e}"))?;
+    let unreadable = |e| format!("the {noun} could not read the context's transcript: {e}");
+    let outline = match &action.outline {
+        Some(outline) => outline.clone(),
+        None => Arc::new(kernel.blocks().block_outline(context).map_err(unreadable)?),
+    };
     let mut read = Read::default();
-    let (performer, supervisor, names) = {
+    let (performer, supervisor) = {
         let db = kernel.kernel_db().lock();
         let row = db.get_context(context)
             .map_err(|e| format!("the {noun} could not read the context: {e}"))?;
@@ -556,6 +558,12 @@ pub(crate) async fn evidence_prompt(
                 .map(|author| (id, author)),
             None => None,
         };
+        (performer, supervisor)
+    };
+    let opening = kernel.turns().opening_block(context);
+    let blocks = blocks_needed(kernel, context, &outline, budget, opening, supervisor, &mut read).map_err(unreadable)?;
+    let names = {
+        let db = kernel.kernel_db().lock();
         read.editors = db.block_editors(context)
             .map_err(|e| format!("the {noun} could not read who edited the context's blocks: {e}"))?;
         let mut names = HashMap::new();
@@ -566,9 +574,8 @@ pub(crate) async fn evidence_prompt(
                 names.insert(author, sheet.name);
             }
         }
-        (performer, supervisor, names)
+        names
     };
-    let opening = kernel.turns().opening_block(context);
     let transcript = transcript(&blocks, budget, performer, &names, opening, supervisor, &mut read)?;
     let mut action = action.clone();
     action.not_shown.append(&mut read.unseen);
@@ -684,6 +691,84 @@ const BLOCK_BYTES: usize = 2048;
 /// start and the end.
 const BRIEF_BYTES: usize = 12 * 1024;
 
+/// The fewest bytes one block's line takes, past its text.
+const LINE_BYTES: usize = 40;
+
+/// The blocks a transcript of `budget` bytes can use, each read once: the
+/// newest ones past the budget, the opening prompt, the supervisor's latest
+/// instruction, and the person's or supervisor's blocks that are withheld.
+/// The older blocks left unread are counted in `read`.
+fn blocks_needed(
+    kernel: &crate::Kernel,
+    context: ContextId,
+    outline: &Outline,
+    budget: usize,
+    opening: Option<kaijutsu_types::BlockId>,
+    supervisor: Option<(ContextId, kaijutsu_types::PrincipalId)>,
+    read: &mut Read,
+) -> Result<Vec<BlockSnapshot>, crate::block_store::BlockStoreError> {
+    let mut needed: HashMap<kaijutsu_types::BlockId, BlockSnapshot> = HashMap::new();
+    let fetch = |needed: &mut HashMap<_, _>, id| -> Result<Option<usize>, crate::block_store::BlockStoreError> {
+        if let Some(block) = kernel.blocks().blocks_without_held(context, &[id])?.pop() {
+            let bytes = block.content.len();
+            needed.insert(id, block);
+            return Ok(Some(bytes));
+        }
+        Ok(None)
+    };
+    let spoken = |kind, role| kind == BlockKind::Drift || (kind == BlockKind::Text && role == Role::User);
+    if let Some(id) = opening.filter(|id| outline.iter().any(|(h, _)| h.id == *id)) {
+        fetch(&mut needed, id)?;
+    }
+    if let Some((source, author)) = supervisor {
+        for (header, _) in outline.iter().rev() {
+            let candidate = header.id.principal_id == author && spoken(header.kind, header.role)
+                && header.status == Status::Done && !header.excluded && !header.ephemeral;
+            if !candidate || fetch(&mut needed, header.id)?.is_none() {
+                continue;
+            }
+            let found = &needed[&header.id];
+            let theirs = match found.kind {
+                BlockKind::Drift => found.source_context == Some(source),
+                _ => found.drive_source().is_none_or(|from| from == source),
+            };
+            if theirs && !found.content.is_empty() {
+                break;
+            }
+        }
+    }
+    for (header, _) in outline {
+        if (header.excluded || header.ephemeral) && header.status == Status::Done && spoken(header.kind, header.role) {
+            fetch(&mut needed, header.id)?;
+        }
+    }
+    let shown = |(header, bytes): &&(kaijutsu_types::BlockHeader, usize)| {
+        !header.excluded && !header.ephemeral && header.status == Status::Done
+            && match (header.kind, header.role) {
+                (BlockKind::Text, Role::User | Role::Model) | (BlockKind::ToolResult | BlockKind::Drift, _) => *bytes > 0,
+                (BlockKind::ToolCall, _) => true,
+                _ => false,
+            }
+    };
+    let (mut filled, mut unread) = (0, Vec::new());
+    for (header, _) in outline.iter().rev().filter(shown) {
+        // Past the budget, so the transcript itself decides what is dropped.
+        if filled > budget {
+            unread.push(header.id);
+            continue;
+        }
+        let bytes = match needed.get(&header.id) {
+            Some(block) => Some(block.content.len()),
+            None => fetch(&mut needed, header.id)?,
+        };
+        if let Some(bytes) = bytes {
+            filled += LINE_BYTES + bytes.min(BLOCK_BYTES);
+        }
+    }
+    read.earlier = unread.iter().filter(|id| !needed.contains_key(id)).count();
+    Ok(outline.iter().filter_map(|(header, _)| needed.remove(&header.id)).collect())
+}
+
 /// What the transcript is built from besides the blocks, and what it leaves
 /// out that the judge must be told about.
 #[derive(Default)]
@@ -692,6 +777,8 @@ struct Read {
     editors: HashMap<kaijutsu_types::BlockId, Vec<kaijutsu_types::PrincipalId>>,
     /// Lines for `# Not shown`.
     unseen: Vec<String>,
+    /// Older blocks that were not read, being past the budget.
+    earlier: usize,
 }
 
 /// Trusted blocks named under `# Not shown` before the rest are only counted.
@@ -817,13 +904,13 @@ fn transcript(
     while start > 0 {
         let next = start - 1;
         let line = entries[next].len() + 1;
-        let marker_bytes = if next > 0 { marker(next).len() + 1 } else { 0 };
+        let marker_bytes = if next + read.earlier > 0 { marker(next + read.earlier).len() + 1 } else { 0 };
         if line + marker_bytes > budget - used { break; }
         used += line;
         start = next;
     }
-    if start > 0 {
-        let omitted = marker(start);
+    if start + read.earlier > 0 {
+        let omitted = marker(start + read.earlier);
         if omitted.len() < budget - used { first.push(omitted); }
     }
     first.extend(entries.into_iter().skip(start));
