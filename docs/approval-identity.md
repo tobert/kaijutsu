@@ -69,6 +69,10 @@ set`; an ask for a tool call allows that tool call only.
   each context and character the call names, so a moved label asks again. An
   allow of command text does not cover a call that names a context by label. It does
   not cover `ledger allow --remember` either, whose ask shows what is learned.
+- **What MCP would start.** The ask for `mcp reload`, `restart` or `login`
+  lists the servers `mcp.toml` would add, change or remove, with their commands
+  and the names of their `env` and `headers`, and the file's digest. A changed
+  file asks again.
 - **A hook body in a file.** For a `hook add` whose body is a `kaish_path`, the
   ask shows the file's text, the allow holds for that text only, and the hook
   is installed with that text as its body. A person's own `hook add` still

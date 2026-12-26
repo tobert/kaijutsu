@@ -500,6 +500,19 @@ impl Broker {
         }
     }
 
+    /// Every running external server by its `mcp.toml` name, with what it was
+    /// started from when the server records it.
+    pub(crate) async fn external_configs(
+        &self,
+    ) -> HashMap<String, Option<crate::mcp::servers::external::McpServerConfig>> {
+        self.instances.read().await.iter()
+            .filter_map(|(id, server)| {
+                let name = id.as_str().strip_prefix("external.")?;
+                Some((name.to_string(), server.started_from().cloned()))
+            })
+            .collect()
+    }
+
     /// Upgrade the stashed `Weak<KjDispatcher>` (`None` in bare-broker tests or after drop).
     pub async fn kj_dispatcher(&self) -> Option<Arc<crate::kj::KjDispatcher>> {
         self.kj_dispatcher

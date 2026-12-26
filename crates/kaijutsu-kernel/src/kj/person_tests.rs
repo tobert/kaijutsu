@@ -826,3 +826,64 @@ async fn an_allow_of_command_text_does_not_cover_learning_a_rule() {
         .find(|ask| ask.origin == Origin::KjVerb).expect("a person ask");
     assert!(ask.description.contains("kj rc add"), "it shows what will be learned: {}", ask.description);
 }
+
+/// What `mcp reload` starts is in `mcp.toml`, so the ask shows it, and an
+/// allow holds for the file as it was shown.
+#[tokio::test]
+async fn an_mcp_reload_ask_shows_what_would_start() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let toml = |arg: &str| format!(
+        "[servers.kept]\ncommand = \"/nowhere/kept\"\n\n[servers.added]\ncommand = \"/nowhere/{MARK}\"\nargs = [\"{arg}\"]\n\
+         env = {{ TOKEN = \"hunter2\" }}\n");
+    rig.broker.register_silently(Arc::new(Running::new("kept", "/nowhere/before")), InstancePolicy::default()).await.unwrap();
+    rig.broker.register_silently(Arc::new(Running::new("gone", "/nowhere/gone")), InstancePolicy::default()).await.unwrap();
+    rig.write("/config/kernel/mcp.toml", &toml("--first")).await;
+
+    let output = rig.shell("kj mcp reload").await;
+    let ask = rig.person_ask("mcp reload", &output);
+    for word in ["new: added", "--first", "changed: kept", "/nowhere/kept", "removed: gone", "TOKEN"] {
+        assert!(ask.description.contains(word), "{word}: {}", ask.description);
+    }
+    assert!(!ask.description.contains("hunter2"), "an env value is shown: {}", ask.description);
+    rig.answer(&ask.request_id, test_reviewer_principal(), true).unwrap();
+    rig.write("/config/kernel/mcp.toml", &toml("--second")).await;
+    let output = rig.shell("kj mcp reload").await;
+    assert_eq!(rig.d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap().status, ApprovalStatus::Allowed);
+    assert!(rig.asks().iter().any(|ask| ask.status == ApprovalStatus::Pending && ask.description.contains("--second")), "{output}");
+}
+
+/// A server already running, started from `command`.
+struct Running {
+    id: InstanceId,
+    config: crate::mcp::servers::external::McpServerConfig,
+}
+
+impl Running {
+    fn new(name: &str, command: &str) -> Self {
+        let config = crate::mcp::servers::external::McpServerConfig { name: name.into(), command: command.into(), ..Default::default() };
+        Self { id: InstanceId::new(format!("external.{name}")), config }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::mcp::McpServerLike for Running {
+    fn instance_id(&self) -> &InstanceId {
+        &self.id
+    }
+    fn started_from(&self) -> Option<&crate::mcp::servers::external::McpServerConfig> {
+        Some(&self.config)
+    }
+    async fn list_tools(&self, _ctx: &CallContext) -> crate::mcp::McpResult<Vec<crate::mcp::KernelTool>> {
+        Ok(Vec::new())
+    }
+    async fn call_tool(&self, _params: KernelCallParams, _ctx: &CallContext, _cancel: CancellationToken)
+        -> crate::mcp::McpResult<crate::mcp::KernelToolResult> {
+        Err(crate::mcp::McpError::Unsupported)
+    }
+    fn notifications(&self) -> tokio::sync::broadcast::Receiver<crate::mcp::ServerNotification> {
+        tokio::sync::broadcast::channel(1).1
+    }
+    async fn health(&self) -> crate::mcp::Health {
+        crate::mcp::Health::Ready
+    }
+}

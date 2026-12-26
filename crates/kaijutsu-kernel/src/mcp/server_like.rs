@@ -56,6 +56,9 @@ pub enum ResultHookOwner {
 pub trait McpServerLike: Send + Sync + 'static {
     fn instance_id(&self) -> &InstanceId;
 
+    /// The `mcp.toml` entry an external server was started from.
+    fn started_from(&self) -> Option<&crate::mcp::servers::external::McpServerConfig> { None }
+
     fn result_hook_owner(&self) -> ResultHookOwner { ResultHookOwner::Broker }
 
     /// List tools visible to `ctx`. Builtins typically ignore the context;

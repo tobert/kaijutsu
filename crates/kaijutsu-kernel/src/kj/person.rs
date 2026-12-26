@@ -474,6 +474,12 @@ impl KjDispatcher {
             run_as = Some(pinned);
             shown.push(format!("The text of {path}, which is what the hook will run:\n{body}"));
         }
+        if matches!(gated.leaf.as_str(), "mcp reload" | "mcp restart" | "mcp login") {
+            match crate::mcp::external_registry::pending_changes(self.kernel(), gated.value("name")).await {
+                Ok(changes) => shown.push(changes),
+                Err(error) => return Hold::Held(KjResult::Err(format!("{name}: {error}"))),
+            }
+        }
         let shown = (!shown.is_empty()).then(|| shown.join("\n"));
         match self.ask_a_person(&gated, argv, caller, tool, shown.as_deref()).await {
             Some(held) => Hold::Held(held),

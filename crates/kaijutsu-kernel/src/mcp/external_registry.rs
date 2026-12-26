@@ -110,6 +110,64 @@ fn policy_for(kernel: &Kernel, cfg: &McpServerConfig) -> InstancePolicy {
     policy
 }
 
+/// What a reload or restart would run, from `mcp.toml` as it is now: each
+/// server that is new, changed since it started, or gone, or the one `name`d.
+/// Commands, arguments and addresses are shown; of `env` and `headers` only
+/// the names, and the file's digest stands for the rest.
+pub(crate) async fn pending_changes(kernel: &Arc<Kernel>, name: Option<&str>) -> Result<String, String> {
+    use crate::vfs::VfsOps;
+    use sha2::{Digest, Sha256};
+
+    let mcp_path = paths::config_path("mcp.toml");
+    let raw = match kernel.vfs().read_all(std::path::Path::new(&mcp_path)).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => crate::config_seed::DEFAULT_MCP_CONFIG.to_string(),
+    };
+    let load = load_mcp_config_toml(&raw)?;
+    let running = kernel.broker().external_configs().await;
+    let entry = |cfg: &McpServerConfig| {
+        let mut words = vec![cfg.command.clone()];
+        words.extend(cfg.args.iter().cloned());
+        words.extend(cfg.url.clone());
+        words.extend(cfg.socket.clone());
+        words.retain(|word| !word.is_empty());
+        let mut line = format!("{}: {:?} {words:?}", cfg.name, cfg.transport);
+        for (what, keys) in [("env", &cfg.env), ("headers", &cfg.headers)] {
+            if !keys.is_empty() {
+                let mut names: Vec<&String> = keys.keys().collect();
+                names.sort();
+                line.push_str(&format!(" {what} {names:?}"));
+            }
+        }
+        if let Some(cwd) = &cfg.cwd {
+            line.push_str(&format!(" in {cwd}"));
+        }
+        line
+    };
+    let digest: String = Sha256::digest(raw.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut lines = vec![format!("{mcp_path} (sha256:{digest}):")];
+    let listed = |server: &str| name.is_none_or(|name| name == server);
+    for cfg in load.servers.iter().filter(|cfg| listed(&cfg.name)) {
+        match running.get(&cfg.name) {
+            None => lines.push(format!("new: {}", entry(cfg))),
+            Some(started) if started.as_ref() != Some(cfg) => {
+                lines.push(format!("changed: {} (runs this from its next start)", entry(cfg)))
+            }
+            Some(_) if name.is_some() => lines.push(format!("unchanged: {}", entry(cfg))),
+            Some(_) => {}
+        }
+    }
+    let mut gone: Vec<&String> = running.keys()
+        .filter(|server| listed(server) && !load.servers.iter().any(|cfg| &cfg.name == *server))
+        .collect();
+    gone.sort();
+    lines.extend(gone.into_iter().map(|server| format!("removed: {server}")));
+    if lines.len() == 1 {
+        lines.push("no server is new, changed or removed".to_string());
+    }
+    Ok(lines.join("\n"))
+}
+
 /// Reconcile a specific TOML body against the broker.
 ///
 /// Split out from [`reconcile_external_mcp_servers`] so the reconciliation
