@@ -1,13 +1,14 @@
 //! Source payload carried by each rotate mode, before it writes new history.
 
 use kaijutsu_cas::FileStore;
-use kaijutsu_types::{BlockKind, BlockSnapshot, Status, ToolKind};
+use kaijutsu_types::{BlockKind, BlockSnapshot, ToolKind};
 use serde::Serialize;
 
 use super::{ContextRow, KjDispatcher, KjResult, migration_filter, select_compact_tail};
 use crate::blocks::{DropSpec, slim};
+use crate::llm::hydrate::is_history_eligible;
 
-const BYTE_BASIS: &str = "Visible, submitted blocks: UTF-8 content, model-facing tool result text, and recorded media size (hash bytes if unavailable). Excludes new lifecycle output, receipts, and any generated summary.";
+const BYTE_BASIS: &str = "Model-visible history only: UTF-8 content, model-facing tool result text, and recorded media size (hash bytes if unavailable). Excludes system instructions and new lifecycle output, receipts, and any generated summary.";
 
 #[derive(Default, Serialize)]
 struct Size {
@@ -85,13 +86,14 @@ impl KjDispatcher {
             ("fresh", &[][..], source, Vec::new())
         };
 
-        let kept_by_id: std::collections::HashMap<_, _> = carried.iter().map(|b| (b.id, b)).collect();
+        let kept_by_id: std::collections::HashMap<_, _> = carried.iter()
+            .filter(|b| is_history_eligible(b)).map(|b| (b.id, b)).collect();
         let mut total = Size::default();
         let mut kept = Size::default();
         let mut changed = Size::default();
         let mut thinking = Size::default();
         let mut breakdown = Breakdown::default();
-        for original in source.iter().filter(|b| b.status != Status::Draft) {
+        for original in source.iter().filter(|b| is_history_eligible(b)) {
             let before = payload_bytes(cas, original);
             total.add(before);
             let after = if let Some(&copied) = kept_by_id.get(&original.id) {

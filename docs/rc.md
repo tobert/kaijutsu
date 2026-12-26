@@ -216,8 +216,10 @@ run with `kj ledger runs '<run-id>'`.
   `KJ_PLACEMENT=session` in every lifecycle of a client-driven context
   (information only; `kj binding profile` reads the stored placement), context
   environment variables (`kj context env`), `ROTATED_FROM` (on rotation), and
-  verb-specific variables (`KJ_PARENT_BLOCK_COUNT` on `fork`, submit/tick
-  facts, `KJ_DONE_STATUS`, `KJ_DONE_FEEDBACK`, `KJ_TURN_ID`, `KJ_INPUT_BLOCK`,
+  verb-specific variables (`KJ_PARENT_BLOCK_COUNT` on `fork`,
+  `KJ_ROTATE_MODE` on the successor's `create` after rotation: `fresh`,
+  `migrate`, or `compact`; submit/tick facts;
+  `KJ_DONE_STATUS`, `KJ_DONE_FEEDBACK`, `KJ_TURN_ID`, `KJ_INPUT_BLOCK`,
   and `KJ_OUTPUT_BLOCK` on `done`). The input names the block the turn started
   from. An autonomous drive with a prompt anchors its turn at that prompt.
 

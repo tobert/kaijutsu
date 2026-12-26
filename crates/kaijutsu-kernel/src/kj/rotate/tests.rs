@@ -440,6 +440,55 @@ async fn rotate_dry_run_reports_without_writing() {
 }
 
 #[tokio::test]
+async fn rotate_dry_run_counts_only_history_payload() {
+    use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, Role};
+    let f = rotation_fixture().await;
+    let store = f.d.block_store();
+    store.create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    let put = |seq, kind, text, ephemeral, excluded| {
+        let mut block = BlockSnapshot::text(BlockId::new(f.seat, f.banto, seq), None, Role::Model, text);
+        block.kind = kind;
+        block.ephemeral = ephemeral;
+        block.excluded = excluded;
+        store.insert_from_snapshot_as(f.seat, block, store.last_block_id(f.seat).as_ref(), Some(f.banto)).unwrap();
+    };
+    put(0, BlockKind::Text, "keep", false, false);
+    put(1, BlockKind::Trace, "lifecycle trace", false, false);
+    put(2, BlockKind::File, "file body", false, false);
+    put(3, BlockKind::Text, "ephemeral note", true, false);
+    put(4, BlockKind::Text, "excluded note", false, true);
+
+    for (flags, kept, dropped) in [(&[][..], 0, 1), (&["--migrate"][..], 1, 0)] {
+        let argv: Vec<_> = ["context", "rotate", "--dry-run"].into_iter().chain(flags.iter().copied()).map(s).collect();
+        let result = f.d.dispatch(&argv, &rotation_caller(f.seat, f.banto)).await;
+        let KjResult::Ok { data: Some(data), .. } = result else { panic!("missing estimate: {result:?}") };
+        assert_eq!(data["total"], serde_json::json!({"blocks": 1, "bytes": 4}));
+        assert_eq!(data["carried"], serde_json::json!({"blocks": kept, "bytes": kept * 4}));
+        assert_eq!(data["dropped_or_slimmed"], serde_json::json!({"blocks": dropped, "bytes": dropped * 4}));
+        assert_eq!(data["estimated_tokens_saved"], dropped as f64);
+    }
+}
+
+#[tokio::test]
+async fn rotate_dry_run_refuses_to_disclose_private_context() {
+    let f = rotation_fixture().await;
+    let actor = f.d.kernel_db().lock().ensure_internal_actor(f.ann).unwrap();
+    let assist = register_context(&f.d, Some("private-assist"), Some(f.root), f.ann);
+    {
+        let db = f.d.kernel_db().lock();
+        db.update_performer(assist, Some(actor)).unwrap();
+        assert_eq!(db.console_private_owner(assist).unwrap(), Some(f.ann));
+    }
+    let caller = rotation_caller(f.root, f.ann);
+    let estimate = |label| vec![s("context"), s("rotate"), s("--dry-run"), s(label)];
+    let missing = f.d.dispatch(&estimate("missing"), &caller).await;
+    let private = f.d.dispatch(&estimate("private-assist"), &caller).await;
+    assert!(!private.is_ok(), "{private:?}");
+    assert!(missing.message().contains("no context matches 'missing'"), "{missing:?}");
+    assert_eq!(private.message(), missing.message().replace("'missing'", "'private-assist'"));
+}
+
+#[tokio::test]
 async fn rotate_estimate_shell_json_and_text_cover_fresh_and_compact() {
     use crate::runtime::context_shell::{ShellCwd, ShellIdentity, ShellPolicy};
     use crate::runtime::embedded_kaish::EmbeddedKaish;

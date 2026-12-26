@@ -9,7 +9,7 @@
 //!   drift-a-summary-back). Preserves DTE history (the plain `fork_document`).
 //! - **Filtered fork** — any narrowing selection (`--preset window|spawn`, a
 //!   user patch, or ad-hoc `--include`/`--exclude` ranges; `--exclude <block>`
-//!   exact-key drops still ride here). Routes through `fork_document_filtered`.
+//!   exact-key drops and `--drop` still ride here). Uses `fork_document_slimmed`.
 //!   Last-N is spelled `--include end-N:` (the retired `--shallow`/`--depth`).
 //! - **Compact fork** (`--compact`) — distill a summary seed (`fork_compact`).
 

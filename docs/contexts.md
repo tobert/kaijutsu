@@ -93,10 +93,10 @@ separate batch before using relative paths in that directory.
   migration, which carries the existing recap. `S17-predecessor.kai` skips the
   predecessor tail when history or an explicit handoff brief comes along.
   `kj context rotate --dry-run --drop 'media,tool_results'` (alias `--estimate`)
-  reports carried and dropped source payload in text or `--json`, without
-  running scripts, changing contexts, or calling a model. The estimate divides
-  net bytes saved by four; it is not a provider token count and excludes new
-  output such as the compact summary and lifecycle notes.
+  reports carried and dropped payload from model-visible history in text or
+  `--json`, without running scripts, changing contexts, or calling a model.
+  The estimate divides net bytes saved by four; it is not a provider token
+  count and excludes new output such as the compact summary and lifecycle notes.
   Rotation moves `root_ctx`, `console_ctx`, or `handoff_ctx` pointers
   atomically and archives the predecessor. When a
   context rotates itself from its running turn, it gets one final model call

@@ -16,7 +16,7 @@
 #    (kj/lifecycle.rs "Failure semantics"). `kj handoff tail` legitimately
 #    fails when the principal has no character sheet — a pre-character
 #    principal is not an error condition — so its exit is guarded INSIDE
-#    the substitution (`|| true`), and `exit 0` is the literal last line.
+#    the substitution (`|| true`). Both skips and successful injection exit 0.
 #    Under `set -e` a failing `$(...)` assignment aborts the whole script,
 #    and no later line runs. The kernel test
 #    `set_e_substitution_guards_behave_as_rc_scripts_place_them` pins this.
