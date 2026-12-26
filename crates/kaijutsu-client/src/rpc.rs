@@ -518,19 +518,6 @@ pub struct ContextCluster {
     pub label: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct KernelConfig {
-    pub name: String,
-    pub mounts: Vec<MountSpec>,
-}
-
-#[derive(Debug, Clone)]
-pub struct MountSpec {
-    pub path: String,
-    pub source: String,
-    pub writable: bool,
-}
-
 /// `ping` answer: kernel id plus the kernel's wallclock (`docs/time.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PingReply {
@@ -1691,22 +1678,17 @@ impl KernelHandle {
     // =========================================================================
 
     /// Announce this client on the kernel's roster. Presence only: the kernel
-    /// never calls back. The `commands` capability the schema still carries is
-    /// an empty server.
+    /// never calls back.
     #[tracing::instrument(skip(self, config), name = "rpc_client.attach_peer")]
     pub async fn attach_peer(
         &self,
         config: &crate::actor::PeerConfig,
     ) -> Result<crate::actor::PeerAttachResult, RpcError> {
-        let commands_client: crate::kaijutsu_capnp::peer_commands::Client =
-            capnp_rpc::new_client(NoPeerCommands);
-
         let mut request = self.kernel.attach_peer_request();
         {
             let mut cfg = request.get().init_config();
             cfg.set_nick(&config.nick);
             cfg.set_instance(&config.instance);
-            request.get().set_commands(commands_client);
         }
 
         let response = request.send().promise.await?;
@@ -2057,9 +2039,7 @@ impl KernelHandle {
     ///
     /// The input document is an ordinary draft block (`Status::Draft`,
     /// ephemeral, one per (context, principal)) read off the per-context
-    /// change feed — not a separate scratchpad. Returns the current content and
-    /// version; `ops` is a legacy wire field kept for schema compatibility
-    /// and carries no meaning today.
+    /// change feed. Returns the current content and version.
     #[tracing::instrument(skip(self), name = "rpc_client.get_input_state")]
     pub async fn get_input_state(&self, context_id: ContextId) -> Result<InputState, RpcError> {
         let mut request = self.kernel.get_input_state_request();
@@ -2074,7 +2054,6 @@ impl KernelHandle {
         let result = response.get()?;
         Ok(InputState {
             content: result.get_content()?.to_string()?,
-            ops: result.get_ops().map(|d| d.to_vec()).unwrap_or_default(),
             version: result.get_version(),
         })
     }
@@ -3788,8 +3767,6 @@ pub struct SubmitResult {
 #[derive(Debug, Clone)]
 pub struct InputState {
     pub content: String,
-    /// Legacy wire field kept for schema compatibility; no longer populated.
-    pub ops: Vec<u8>,
     pub version: u64,
 }
 
@@ -4078,12 +4055,6 @@ pub enum RpcError {
     #[error("{0}")]
     Other(String),
 }
-
-/// The `PeerCommands` capability `attachPeer` still carries. The kernel never
-/// calls it, and its one method is retired, so this serves nothing.
-struct NoPeerCommands;
-
-impl crate::kaijutsu_capnp::peer_commands::Server for NoPeerCommands {}
 
 /// Client-side `AudioNodeCommands` Cap'n Proto server (`!Send`, runs in `spawn_local`).
 /// Forwards the kernel's requests via `std::sync::mpsc` so any executor can process them.

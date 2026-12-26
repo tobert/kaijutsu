@@ -509,10 +509,10 @@ fn stop_and_replay_after_reconnect_run_nothing() {
     });
 }
 
-/// What an older client sees: an assist proposal is not in the ledger it
-/// lists, its existing calls work, and the handshake is the same wire version.
+/// The ledger reads do not show an assist proposal, and the owner's other
+/// calls work beside it.
 #[test]
-fn an_older_client_sees_no_assist_ask_and_the_wire_version_is_unchanged() {
+fn the_ledger_reads_show_no_assist_ask() {
     run_local(|| async {
         let rig = Rig::new(vec![propose_reply("never")]).await;
         let assist = rig.configure_assist();
@@ -524,9 +524,6 @@ fn an_older_client_sees_no_assist_ask_and_the_wire_version_is_unchanged() {
         assert!(owner.get_ask(&ask).await.unwrap().is_none(), "getAsk shows an assist proposal");
         let info = owner.get_info().await.unwrap();
         assert!(!info.name.is_empty());
-        // The handshake is checked by `bind_kernel` inside `handle`; the
-        // number is pinned here so an additive change that bumps it is noticed.
-        assert_eq!(kaijutsu_types::WIRE_VERSION, 5, "console assist is additive; a bump needs its own change");
     });
 }
 

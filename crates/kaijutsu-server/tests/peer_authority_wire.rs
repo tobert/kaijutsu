@@ -123,8 +123,8 @@ impl World {
         (client, handle)
     }
 
-    /// The raw kernel capability of `who`, for calls the client library no
-    /// longer makes (a retired method) and for impersonating an older client.
+    /// The raw kernel capability of `who`, for calls the client library does
+    /// not make.
     async fn raw_kernel(&self, who: &str) -> (kaijutsu_client::kaijutsu_capnp::kernel::Client, kaijutsu_client::SshClient) {
         let config = kaijutsu_client::SshConfig {
             host: self.addr.ip().to_string(),
@@ -173,30 +173,6 @@ async fn roster(handle: &KernelHandle) -> Vec<String> {
     let mut nicks: Vec<String> = handle.list_peers().await.unwrap().into_iter().map(|p| p.nick).collect();
     nicks.sort();
     nicks
-}
-
-// ── invokePeer is retired ───────────────────────────────────────────────────
-
-#[test]
-fn invoke_peer_is_refused_for_every_caller() {
-    run_local(|| async {
-        let w = world(&[OTHER]).await;
-        // A peer to aim at: under the old method this call reached it.
-        let (_c, victim) = w.handle("root").await;
-        victim.attach_peer(&peer("kaijutsu-app", "win")).await.unwrap();
-
-        for who in ["root", "other"] {
-            let (kernel, _ssh) = w.raw_kernel(who).await;
-            let err = kernel
-                .retired73_request()
-                .send()
-                .promise
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("{who}: the retired invokePeer slot must refuse the call"));
-            assert_eq!(err.kind, capnp::ErrorKind::Unimplemented, "{who}: {err}");
-        }
-    });
 }
 
 // ── a nick belongs to the principal holding it ──────────────────────────────

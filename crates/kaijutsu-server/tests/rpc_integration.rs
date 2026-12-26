@@ -129,6 +129,15 @@ fn test_bind_kernel_creates_kernel() {
 /// the crate's own `WIRE_VERSION`, so it can never exercise a mismatch), and
 /// returns the refusal's error text. Panics if the kernel does not refuse.
 async fn bind_kernel_raw_expect_refused(addr: SocketAddr, client_wire_version: u32) -> String {
+    bind_kernel_at_ordinal_expect_refused(addr, client_wire_version, None).await
+}
+
+/// As [`bind_kernel_raw_expect_refused`], calling method `ordinal` of `World`
+/// by number when one is given, the way a client built from another schema
+/// does.
+async fn bind_kernel_at_ordinal_expect_refused(
+    addr: SocketAddr, client_wire_version: u32, ordinal: Option<u16>,
+) -> String {
     let config = kaijutsu_client::SshConfig {
         host: addr.ip().to_string(),
         port: addr.port(),
@@ -154,7 +163,14 @@ async fn bind_kernel_raw_expect_refused(addr: SocketAddr, client_wire_version: u
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
     tokio::task::spawn_local(rpc_system);
 
-    let mut request = world.bind_kernel_request();
+    let mut request = match ordinal {
+        None => world.bind_kernel_request(),
+        Some(ordinal) => world.client.new_call(
+            <kaijutsu_client::kaijutsu_capnp::world::Client as capnp::traits::HasTypeId>::TYPE_ID,
+            ordinal,
+            None,
+        ),
+    };
     request.get().set_wire_version(client_wire_version);
     match request.send().promise.await {
         Ok(_) => panic!("mismatched wire version must be refused, not tolerated"),
@@ -223,23 +239,21 @@ fn test_bind_kernel_rejects_stale_kernel() {
     });
 }
 
-/// Retiring `invokePeer` made version 4 clients stale: a v4 client is refused
-/// with the rebuild-the-client advice, a client one version ahead is refused
-/// with the stale-kernel advice, and a pre-versioned client (0) is refused as
-/// stale. The current version binds (every `connect_client` test).
+/// A client one version behind is refused with the rebuild-the-client advice,
+/// a client one version ahead with the stale-kernel advice, and a
+/// pre-versioned client (0) as stale. The current version binds.
 #[test]
 fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
     run_local(|| async {
         let addr = start_server().await;
-        assert_eq!(kaijutsu_types::WIRE_VERSION, 5, "invokePeer's retirement is wire version 5");
+        assert_eq!(kaijutsu_types::WIRE_VERSION, 6);
 
-        const PREVIOUS: u32 = 4;
-        let msg = bind_kernel_raw_expect_refused(addr, PREVIOUS).await;
-        assert!(msg.contains("client wire version 4") && msg.contains("kernel wire version 5"), "{msg}");
+        let msg = bind_kernel_raw_expect_refused(addr, 5).await;
+        assert!(msg.contains("client wire version 5") && msg.contains("kernel wire version 6"), "{msg}");
         assert!(msg.contains("client is stale"), "{msg}");
 
-        let msg = bind_kernel_raw_expect_refused(addr, kaijutsu_types::WIRE_VERSION + 1).await;
-        assert!(msg.contains("client wire version 6") && msg.contains("kernel wire version 5"), "{msg}");
+        let msg = bind_kernel_raw_expect_refused(addr, 7).await;
+        assert!(msg.contains("client wire version 7") && msg.contains("kernel wire version 6"), "{msg}");
         assert!(msg.contains("kernel is stale"), "{msg}");
 
         let msg = bind_kernel_raw_expect_refused(addr, 0).await;
@@ -247,6 +261,18 @@ fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
 
         let client = connect_client(addr).await;
         client.bind_kernel().await.expect("the current version binds");
+    });
+}
+
+/// A client built from an older schema calls `bindKernel` by the ordinal it
+/// was built with. That ordinal is 2 in every schema, so the client reads the
+/// version refusal and not an unimplemented or misread call.
+#[test]
+fn an_old_clients_bind_kernel_ordinal_still_reaches_the_version_check() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let msg = bind_kernel_at_ordinal_expect_refused(addr, 5, Some(2)).await;
+        assert!(msg.contains("client wire version 5") && msg.contains("client is stale"), "{msg}");
     });
 }
 

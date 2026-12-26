@@ -3519,15 +3519,6 @@ impl kernel::Server for KernelImpl {
         }.instrument(trace_span))
     }
 
-    /// Retired: HookAction::Ask now uses the approval ledger (`subscribeLedgerEvents`).
-    fn retired93(
-        self: Rc<Self>,
-        _params: kernel::Retired93Params,
-        _results: kernel::Retired93Results,
-    ) -> Promise<(), capnp::Error> {
-        Promise::ok(())
-    }
-
     /// Forward `LedgerFlow` ask changes since `sinceGeneration` (coalescing across
     /// `FEED_BATCH_WINDOW`); drops the connection on delivery failure so the client resyncs.
     fn subscribe_ledger_events(
@@ -3662,8 +3653,6 @@ impl kernel::Server for KernelImpl {
             principal: Some(principal),
         };
 
-        // `commands` is accepted for old clients and dropped: the kernel never
-        // calls a peer.
         let kernel_arc = self.kernel.kernel.clone();
         let connection = self.connection.clone();
 
@@ -4393,8 +4382,6 @@ impl kernel::Server for KernelImpl {
             Ok(draft) => {
                 let mut r = results.get();
                 r.set_content(draft.as_ref().map(|d| d.content.as_str()).unwrap_or(""));
-                // Legacy wire field; drafts are plain String blocks with no oplog.
-                r.set_ops(&[]);
                 r.set_version(documents.version(context_id).unwrap_or(0));
                 Promise::ok(())
             }
@@ -6874,8 +6861,6 @@ async fn send_block_event(
                 if let Some(after) = after_id {
                     set_block_id_builder(&mut params.reborrow().init_after_id(), after);
                 }
-                // Legacy empty wire field.
-                params.set_ops(&[]);
                 params.set_sub_seq(sub_seq);
                 let mut block_state = params.init_block();
                 set_block_snapshot(&mut block_state, block);

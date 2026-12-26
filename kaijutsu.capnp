@@ -299,14 +299,10 @@ struct BlockFilter {
   hasRoles @3 :Bool;
   statuses @4 :List(Status);
   hasStatuses @5 :Bool;
-  # Retired 2026-08-02 with the dead `compacted` block flag it filtered on.
-  # Cap'n Proto ordinals must stay sequential, so the slot is kept — unread,
-  # unwritten — rather than reused.
-  unusedExcludeCompacted @6 :Bool;
-  limit @7 :UInt32;
-  maxDepth @8 :UInt32;
-  parentId @9 :BlockId;
-  hasParentId @10 :Bool;
+  limit @6 :UInt32;
+  maxDepth @7 :UInt32;
+  parentId @8 :BlockId;
+  hasParentId @9 :Bool;
 }
 
 # Server-side filter for block event subscriptions.
@@ -995,10 +991,7 @@ interface BlockEvents {
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
-  # `ops` is retired: the server always sends an empty list and no client
-  # reads it. Removing the field renumbers `subSeq`, so it waits for a flag
-  # day.
-  onBlockInserted @0 (contextId :Data, block :BlockSnapshot, afterId :BlockId, hasAfterId :Bool, ops :Data, subSeq :UInt64);
+  onBlockInserted @0 (contextId :Data, block :BlockSnapshot, afterId :BlockId, hasAfterId :Bool, subSeq :UInt64);
   onBlockDeleted @1 (contextId :Data, blockId :BlockId, subSeq :UInt64);
   onBlockCollapsed @2 (contextId :Data, blockId :BlockId, collapsed :Bool, subSeq :UInt64);
   onBlockMoved @3 (contextId :Data, blockId :BlockId, afterId :BlockId, hasAfterId :Bool, subSeq :UInt64);
@@ -1260,12 +1253,6 @@ interface TurnEvents {
 # ============================================================================
 # A context's identity and metadata, plus staged and dead-lettered cross-context drift.
 
-# A context within a kernel
-struct Context {
-  id @0 :Data;                    # 16-byte ContextId (UUIDv7)
-  label @1 :Text;                 # Optional human-friendly name
-}
-
 # What the provider calls made about a context outside its turns have cost, for one role.
 # The three figures read as `costMicros`, `costPricedCalls` and `costUnpricedCalls` do.
 struct RoleCost {
@@ -1289,14 +1276,13 @@ struct ContextHandleInfo {
   keywords @9 :List(Text);        # Synthesis keywords (empty if not yet synthesized)
   topBlockPreview @10 :Text;      # Preview of most representative block (empty if none)
   contextState @11 :Text;         # "live"/"staging"/"concluded"/"archived" (default "live")
-  contextType @12 :Text;          # UNUSED — always empty; do not repurpose. The facts below (performer @39 to isMcpSession @43) say what a context is
-  concludedAt @13 :UInt64;        # 0 = not concluded, else Unix millis of the explicit `conclude` act
-  liveStatus @14 :Status;         # live activity: running (working) / error (last turn failed) / else idle
-  lastActivityAt @15 :UInt64;     # Unix millis of the most recent block append/mutation; 0 = never/unknown
-  trackId @16 :Text;              # Track this context is attached to (empty = unattached; TrackIds are never empty)
-  promotedAt @17 :UInt64;         # 0 = not promoted, else Unix millis of the explicit ring-0 promote (append-ordered, never restamped)
-  demotedAt @18 :UInt64;          # 0 = not demoted, else Unix millis of the explicit push to the demoted ring
-  pausedAt @19 :UInt64;           # 0 = not paused, else Unix millis of the explicit pause; gating deferred (`kj context pause`)
+  concludedAt @12 :UInt64;        # 0 = not concluded, else Unix millis of the explicit `conclude` act
+  liveStatus @13 :Status;         # live activity: running (working) / error (last turn failed) / else idle
+  lastActivityAt @14 :UInt64;     # Unix millis of the most recent block append/mutation; 0 = never/unknown
+  trackId @15 :Text;              # Track this context is attached to (empty = unattached; TrackIds are never empty)
+  promotedAt @16 :UInt64;         # 0 = not promoted, else Unix millis of the explicit ring-0 promote (append-ordered, never restamped)
+  demotedAt @17 :UInt64;          # 0 = not demoted, else Unix millis of the explicit push to the demoted ring
+  pausedAt @18 :UInt64;           # 0 = not paused, else Unix millis of the explicit pause; gating deferred (`kj context pause`)
 
   # Context-window usage — the bottom-dock gauge's wire spine. Resolved
   # kernel-side from the SAME KernelDb::get_context_usage + the binding
@@ -1304,9 +1290,9 @@ struct ContextHandleInfo {
   # `kj context info --json` uses, so the two surfaces can never disagree.
   # `contextUsedTokens` is the LAST completed call's fill (input+output),
   # NOT a running total across turns — see `ContextUsageRow`.
-  contextWindow @20 :UInt64;         # 0 = unknown (the binding slot holds no window, or no usage yet)
-  contextUsedTokens @21 :UInt64;         # 0 = no usage yet (this context has never completed an LLM call)
-  contextUsedPct @22 :Float32 = -1.0; # -1.0 = unknown (window unconfigured or no usage yet). This struct's
+  contextWindow @19 :UInt64;         # 0 = unknown (the binding slot holds no window, or no usage yet)
+  contextUsedTokens @20 :UInt64;         # 0 = no usage yet (this context has never completed an LLM call)
+  contextUsedPct @21 :Float32 = -1.0; # -1.0 = unknown (window unconfigured or no usage yet). This struct's
                                          # usual "0 = unknown" convention doesn't work here because 0.0 is a
                                          # legitimate value (a fresh context is genuinely 0% used), so -1.0 is
                                          # the dedicated sentinel — never clamped, never fabricated. The schema
@@ -1322,20 +1308,17 @@ struct ContextHandleInfo {
   # `kill_background_process` MCP tools already enforce). This is the
   # aggregate ambient signal for a human glancing at the dock, not the
   # per-process detail those tools return.
-  backgroundRunningCount @23 :UInt32;           # 0 = none running right now
-  backgroundOldestRunningStartedAt @24 :UInt64; # Unix ms of the OLDEST still-running process; 0 = nothing running
-  backgroundLastFinishedAt @25 :UInt64;         # Unix ms the most-recently-finished process ended; 0 = none finished yet
+  backgroundRunningCount @22 :UInt32;           # 0 = none running right now
+  backgroundOldestRunningStartedAt @23 :UInt64; # Unix ms of the OLDEST still-running process; 0 = nothing running
+  backgroundLastFinishedAt @24 :UInt64;         # Unix ms the most-recently-finished process ended; 0 = none finished yet
                                                  # (including one that finished >DEFAULT_RETENTION ago and was reaped —
                                                  # the registry's own forgetting is this field's natural TTL)
-  backgroundLastFinishedStatus @26 :Text;       # "exited"/"killed" for the process backgroundLastFinishedAt describes;
+  backgroundLastFinishedStatus @25 :Text;       # "exited"/"killed" for the process backgroundLastFinishedAt describes;
                                                  # empty = none finished yet
-  backgroundLastExitCode @27 :Int32 = -1;       # exit code for an "exited" finish; -1 sentinel = "killed" or none
+  backgroundLastExitCode @26 :Int32 = -1;       # exit code for an "exited" finish; -1 sentinel = "killed" or none
                                                  # (real exit codes, incl. 128+signal, are never negative — see
                                                  # background_exec.rs's exit_code_from_status)
 
-  # UNUSED — always empty; do not repurpose. A context's model comes from its
-  # own slots, and no cast exists to name.
-  castLabel @28 :Text;
 
   # Advisory hostname the registering client self-reported (`kj session
   # attach --host`) — set ONCE at creation, never overwritten on a later
@@ -1346,7 +1329,7 @@ struct ContextHandleInfo {
   # the client's self-report (docs/issues.md "cc-* hook re-registration
   # mints a new context per MCP relaunch"). `kj context info`/`list` render
   # empty as "-".
-  originHost @29 :Text;
+  originHost @27 :Text;
 
   # Durable working directory (`context_shell.cwd`, `kj/context_shell.rs`) —
   # the same fact `getContextCwd`/`setContextCwd` read and write, carried
@@ -1355,60 +1338,60 @@ struct ContextHandleInfo {
   # (a context nobody has run a shell command against yet), same
   # absence-is-the-wire-sentinel convention as `castLabel`/`originHost`
   # above.
-  cwd @30 :Text;
+  cwd @28 :Text;
 
   # Cache health (docs/tui.md "Cache health") — the rest of `ContextUsageRow`
   # (`kernel_db.rs`) not already carried by `contextWindow`/`contextUsedTokens`
   # above. Resolved from the SAME `KernelDb::get_context_usage` row, so a
   # listing caller never has to loop a per-context RPC for it. 0 = unknown/
   # none on every field below — never a guessed value.
-  lastCallAt @31 :UInt64;       # Unix MILLISECONDS `context_usage.updated_at` of the last completed call; 0 = never
-  cacheReadTokens @32 :UInt64;  # `context_usage.cache_read_tokens` of the last completed call
-  cacheWriteTokens @33 :UInt64; # `context_usage.cache_write_tokens` of the last completed call
-  cacheTtlSecs @34 :UInt64;     # TTL the last call's cache breakpoints actually chose, in seconds
+  lastCallAt @29 :UInt64;       # Unix MILLISECONDS `context_usage.updated_at` of the last completed call; 0 = never
+  cacheReadTokens @30 :UInt64;  # `context_usage.cache_read_tokens` of the last completed call
+  cacheWriteTokens @31 :UInt64; # `context_usage.cache_write_tokens` of the last completed call
+  cacheTtlSecs @32 :UInt64;     # TTL the last call's cache breakpoints actually chose, in seconds
                                  # (300 ephemeral, 3600 extended, longest wins when mixed); 0 = the
                                  # provider/request declared no cache TTL (DeepSeek, a local model,
                                  # or a request with no breakpoints)
-  inputTokens @35 :UInt64;      # `context_usage.input_tokens`: the last call's whole prompt, cache reads and
+  inputTokens @33 :UInt64;      # `context_usage.input_tokens`: the last call's whole prompt, cache reads and
                                  # writes included for every provider; `contextUsedTokens` is this plus the
                                  # completion. The cache share's denominator. 0 = unknown/none
   # What this context's turns have cost (`kj price`, `pricing.rs`): micro-dollars over the calls a
   # price covered, and how many calls were and were not priced. A call is unpriced when no price was
   # in force when its turn started or the price lacks a rate the call needed. Both counts 0 = the
   # context has no recorded calls; priced 0 with unpriced > 0 = every call's cost is unknown.
-  costMicros @36 :UInt64;
-  costPricedCalls @37 :UInt64;
-  costUnpricedCalls @38 :UInt64;
+  costMicros @34 :UInt64;
+  costPricedCalls @35 :UInt64;
+  costUnpricedCalls @36 :UInt64;
 
   # What the context is, read from its performer and the character pointers
   # (docs/character.md, "A person, the console, MCP sessions, the judge").
   # Clients decide from these, never from a label.
-  performer @39 :Text;          # The performer's name; empty = the context has no performer
-  performedByPerson @40 :Bool;  # The performer is a root character (a person): no model turns, the draft runs as shell
-  isRootConsole @41 :Bool;      # Some character's `root_ctx` names this context
-  isConsole @42 :Bool;          # Some character's `console_ctx` names this context
-  isMcpSession @43 :Bool;       # The parent (`parentId`) is the MCP hub some character's `mcp_hub_ctx` names
+  performer @37 :Text;          # The performer's name; empty = the context has no performer
+  performedByPerson @38 :Bool;  # The performer is a root character (a person): no model turns, the draft runs as shell
+  isRootConsole @39 :Bool;      # Some character's `root_ctx` names this context
+  isConsole @40 :Bool;          # Some character's `console_ctx` names this context
+  isMcpSession @41 :Bool;       # The parent (`parentId`) is the MCP hub some character's `mcp_hub_ctx` names
 
   # Live context HUD telemetry and posture (`kaijutsu_types::ContextHud`).
   # 0 / -1.0 / empty = absent or off, matching the sentinels above.
-  isCouncilBackend @44 :Bool;
-  heldRefusal @45 :Bool;
-  controlCount @46 :UInt32;
-  decideProgram @47 :Text;
-  gateLabel @48 :Text;
-  bumpStreak @49 :UInt32;
-  bumpLimit @50 :UInt32;
-  lastBumpFlavor @51 :Text;
-  judgingTool @52 :Text;
-  judgingStartedAt @53 :UInt64;
-  vibe @54 :Text;
-  councilPhase @55 :Text;
-  councilTps @56 :Float32 = -1.0;
-  councilTtftMs @57 :UInt32;
-  councilEntropy @58 :Text;
-  modelEffort @59 :Text;  # Effort configured on the context's model slot. Empty when unset.
-  turnInFlight @60 :Bool;  # An accepted turn is queued or running.
-  sideCosts @61 :List(RoleCost);  # Cost outside the context's turns, by role; not part of `costMicros`. Empty = no such calls.
+  isCouncilBackend @42 :Bool;
+  heldRefusal @43 :Bool;
+  controlCount @44 :UInt32;
+  decideProgram @45 :Text;
+  gateLabel @46 :Text;
+  bumpStreak @47 :UInt32;
+  bumpLimit @48 :UInt32;
+  lastBumpFlavor @49 :Text;
+  judgingTool @50 :Text;
+  judgingStartedAt @51 :UInt64;
+  vibe @52 :Text;
+  councilPhase @53 :Text;
+  councilTps @54 :Float32 = -1.0;
+  councilTtftMs @55 :UInt32;
+  councilEntropy @56 :Text;
+  modelEffort @57 :Text;  # Effort configured on the context's model slot. Empty when unset.
+  turnInFlight @58 :Bool;  # An accepted turn is queued or running.
+  sideCosts @59 :List(RoleCost);  # Cost outside the context's turns, by role; not part of `costMicros`. Empty = no such calls.
 }
 
 struct ContextCluster {
@@ -1533,34 +1516,10 @@ struct KernelInfo {
   contexts @4 :List(ContextHandleInfo);
 }
 
-struct KernelConfig {
-  name @0 :Text;
-  mounts @1 :List(MountSpec);
-}
-
-# Kernel-wide timeout policy. Mirrors `kaijutsu_types::TimeoutPolicy`.
-# Wire form is millis (UInt64); Rust side uses `Duration`.
-struct TimeoutPolicy {
-  kaishRequestTimeoutMs @0 :UInt64;
-  rcScriptTimeoutMs @1 :UInt64;
-  hookBodyTimeoutMs @2 :UInt64;
-  initScriptTimeoutMs @3 :UInt64;
-  llmRequestTimeoutMs @4 :UInt64;
-  llmIdleTimeoutMs @5 :UInt64;
-  mcpConnectTimeoutMs @6 :UInt64;
-  mcpCallTimeoutDefaultMs @7 :UInt64;
-}
-
 # ============================================================================
 # VFS and mounts
 # ============================================================================
 # The virtual filesystem's wire types and its RPC interface.
-
-struct MountSpec {
-  path @0 :Text;           # e.g. "/mnt/kaijutsu"
-  source @1 :Text;         # e.g. "~/src/kaijutsu" or "kernel://other"
-  writable @2 :Bool;
-}
 
 enum FileType {
   file @0;
@@ -1583,30 +1542,6 @@ struct FileAttr {
                                 # LocalBackend derives it from mtime-nanos:
                                 # equal means unchanged, but a deliberately
                                 # rewound mtime moves it backwards.
-}
-
-struct DirEntry {
-  name @0 :Text;
-  kind @1 :FileType;
-}
-
-struct SetAttr {
-  size @0 :UInt64;             # 0 = not set (use hasSize)
-  hasSize @1 :Bool;
-  perm @2 :UInt32;
-  hasPerm @3 :Bool;
-  mtimeSecs @4 :UInt64;
-  hasMtime @5 :Bool;
-}
-
-struct StatFs {
-  blocks @0 :UInt64;
-  bfree @1 :UInt64;
-  bavail @2 :UInt64;
-  files @3 :UInt64;
-  ffree @4 :UInt64;
-  bsize @5 :UInt32;
-  namelen @6 :UInt32;
 }
 
 # One node of a recursive `Vfs.snapshot` walk — the FSN world's stage-0/1
@@ -1632,16 +1567,9 @@ struct SnapshotNode {
 }
 
 interface Vfs {
-  # Next free ordinal: 18. Ordinals are dense and permanent — never
+  # Next free ordinal: 5. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
-
-  # Thirteen methods retired: general filesystem access over this interface
-  # was superseded by SFTP (`docs/sftp.md`), which is how every remote
-  # filesystem consumer reaches the VFS now. They had no caller. The ones
-  # that remain are the ones a client actually uses.
-  retired0 @0 ();
-  retired1 @1 ();
 
   # `error` is `ok` on success. A refused read is a RESULT, not a transport
   # fault: a read-only mount or an unreadable directory is the filesystem
@@ -1650,24 +1578,12 @@ interface Vfs {
   #
   # Zero-length `data` with `error = ok` is EOF, unchanged. A short read is
   # not EOF — the next request resumes at the advanced offset.
-  read @2 (path :Text, offset :UInt64, size :UInt32)
+  read @0 (path :Text, offset :UInt64, size :UInt32)
       -> (data :Data, error :VfsErrorKind);
 
-  retired3 @3 ();
-
   # Writing
-  write @4 (path :Text, offset :UInt64, data :Data) -> (written :UInt32);
-  create @5 (path :Text, mode :UInt32) -> (attr :FileAttr);
-  retired6 @6 ();
-  retired7 @7 ();
-  retired8 @8 ();
-  retired9 @9 ();
-  retired10 @10 ();
-  retired11 @11 ();
-  retired12 @12 ();
-  retired13 @13 ();
-  retired14 @14 ();
-  retired15 @15 ();
+  write @1 (path :Text, offset :UInt64, data :Data) -> (written :UInt32);
+  create @2 (path :Text, mode :UInt32) -> (attr :FileAttr);
 
   # FSN world stage-0/1 plumbing (docs/scenes/vfs.md). Recursive listing walk
   # with generation stamps, VFS-mediated (never touches the host filesystem
@@ -1681,7 +1597,7 @@ interface Vfs {
   # cheap "is this reply complete" check without walking the whole tree). A
   # backend error mid-walk fails the whole call rather than returning a
   # partial tree that would look indistinguishable from an intentional cut.
-  snapshot @16 (path :Text, depth :UInt32, maxEntries :UInt32)
+  snapshot @3 (path :Text, depth :UInt32, maxEntries :UInt32)
       -> (root :SnapshotNode, generation :UInt64, truncated :Bool);
 
   # Attributes only, no data — lets a client compare `attr.generation`
@@ -1691,7 +1607,7 @@ interface Vfs {
   # result): the only caller (a coherence poll) has no fallback path that
   # would benefit from a distinguishable refusal today, and stat calls are
   # rare enough that this can grow a result type later if that changes.
-  getattr @17 (path :Text) -> (attr :FileAttr);
+  getattr @4 (path :Text) -> (attr :FileAttr);
 }
 
 # ============================================================================
@@ -1701,9 +1617,8 @@ interface Vfs {
 
 struct LlmRequest {
   content @0 :Text;       # The prompt text
-  retiredModel @1 :Text;  # UNUSED — always empty; do not repurpose. A turn runs on the model its context's binding gives it
-  contextId @2 :Data;     # 16-byte ContextId — target context for response blocks
-  inputSource @3 :Text;   # Optional input origin/modality (e.g. "android-speech"); empty = normal typed input
+  contextId @1 :Data;     # 16-byte ContextId — target context for response blocks
+  inputSource @2 :Text;   # Optional input origin/modality (e.g. "android-speech"); empty = normal typed input
 }
 
 # ============================================================================
@@ -1711,25 +1626,11 @@ struct LlmRequest {
 # ============================================================================
 # Generic tool-call vocabulary.
 
-struct ToolInfo {
-  name @0 :Text;
-  description @1 :Text;
-}
-
 struct ToolSchema {
   name @0 :Text;
   description @1 :Text;
   inputSchema @2 :Text;  # JSON Schema for params
   category @3 :Text;
-}
-
-# Tool filter mode — controls which tools are available
-struct ToolFilterConfig {
-  union {
-    all @0 :Void;                 # All tools available
-    allowList @1 :List(Text);     # Only these tools available
-    denyList @2 :List(Text);      # All except these tools available
-  }
 }
 
 # ============================================================================
@@ -1824,16 +1725,6 @@ struct PeerInfo {
   attachedAt @1 :UInt64;      # Unix timestamp ms
 }
 
-# Retained so `attachPeer` keeps its parameter list. The kernel drops the
-# capability on receipt and never invokes it.
-interface PeerCommands {
-  # Next free ordinal: 1. Ordinals are dense and permanent — never
-  # reuse one, and never renumber outside a flag day; retiring a method
-  # leaves a `retiredNN @NN ();` stub instead.
-
-  retired0 @0 ();
-}
-
 # The one kernel→daemon request channel: an audio node's daemon serves the
 # kernel's `kj audio` verbs. Only kernel code holds the capability and the
 # kernel sends it a closed action set (inventory, keep, keep_status,
@@ -1862,12 +1753,11 @@ interface AudioNodeCommands {
 # jumps it ahead by a gap at boot. Int64 because SQLite's INTEGER is i64.
 
 interface LedgerEvents {
-  # Next free ordinal: 2. Ordinals are dense and permanent — never
+  # Next free ordinal: 1. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
-  retired0 @0 ();
-  onAsks @1 (generation :Int64, asks :List(AskSummary)) -> ();
+  onAsks @0 (generation :Int64, asks :List(AskSummary)) -> ();
 }
 
 # ============================================================================
@@ -1888,6 +1778,9 @@ struct KjCommand {
 # World and Kernel — the RPC surface everything above exists to serve; last because it is built from the vocabulary above it.
 
 interface World {
+  # These ordinals never move, at a flag day either: a client built from any
+  # older schema must reach `bindKernel` and read the version refusal.
+
   # Next free ordinal: 3. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
@@ -2027,7 +1920,7 @@ struct ConsoleAssistStopResult {
 }
 
 interface Kernel {
-  # Next free ordinal: 124. Ordinals are dense and permanent — never
+  # Next free ordinal: 68. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
@@ -2048,107 +1941,47 @@ interface Kernel {
   # kernel state.
   ping @1 (trace :TraceContext) -> (kernelId :Data, serverTimeMs :UInt64, serverTimeNs :UInt64);
 
-  retired2 @2 ();
-
-  retired3 @3 ();
-
-  retired4 @4 ();
-
-  retired5 @5 ();
-
-  retired6 @6 ();
-
   # ==========================================================================
   # Shell (kaish REPL with block output)
   # ==========================================================================
 
   # Creates ToolCall (ToolKind::Shell) and ToolResult (ToolKind::Shell) blocks, streams output via BlockEvents
-  shellExecute @7 (code :Text, contextId :Data, trace :TraceContext, userInitiated :Bool) -> (outcome :ShellExecuteOutcome);
-
-  retired8 @8 ();
-
-  retired9 @9 ();
-
-  retired10 @10 ();
-
-  retired11 @11 ();
-
-  retired12 @12 ();
-
-  retired13 @13 ();
+  shellExecute @2 (code :Text, contextId :Data, trace :TraceContext, userInitiated :Bool) -> (outcome :ShellExecuteOutcome);
 
   # The durable context cwd, by context id. Neither call reads or changes the
   # connection's joined context.
-  getContextCwd @97 (contextId :Data, trace :TraceContext) -> (path :Text, found :Bool);
+  getContextCwd @42 (contextId :Data, trace :TraceContext) -> (path :Text, found :Bool);
 
-  setContextCwd @98 (contextId :Data, path :Text, trace :TraceContext) -> (success :Bool, error :Text);
+  setContextCwd @43 (contextId :Data, path :Text, trace :TraceContext) -> (success :Bool, error :Text);
 
   # ==========================================================================
   # VFS & mounts
   # ==========================================================================
 
-  vfs @14 () -> (vfs :Vfs);
-
-  retired15 @15 ();
-
-  retired16 @16 ();
-
-  retired17 @17 ();
-
-  retired89 @89 ();
+  vfs @3 () -> (vfs :Vfs);
 
   # ==========================================================================
   # Tool execution
   # ==========================================================================
 
-  # Tool execution enters through shellExecute and retains an operation receipt.
-  retired18 @18 ();
-
-  getToolSchemas @19 (trace :TraceContext) -> (schemas :List(ToolSchema));
+  getToolSchemas @4 (trace :TraceContext) -> (schemas :List(ToolSchema));
 
   # ==========================================================================
   # LLM operations & configuration (per-kernel multi-provider)
   # ==========================================================================
 
-  prompt @20 (request :LlmRequest, trace :TraceContext) -> (promptId :Text);
-
-  # A turn's model comes from its context's character instance binding alone
-  # (`kj character slot set`, `kj context rotate`); there is no
-  # default provider or model, and no per-context model assignment.
-  retired21 @21 ();
-
-  retired22 @22 ();
-
-  retired23 @23 ();
-
-  retired24 @24 ();
+  prompt @5 (request :LlmRequest, trace :TraceContext) -> (promptId :Text);
 
   # ==========================================================================
   # Context management & lifecycle (ContextId = 16-byte UUIDv7 as Data)
   # ==========================================================================
 
-  listContexts @25 (trace :TraceContext) -> (contexts :List(ContextHandleInfo));
+  listContexts @6 (trace :TraceContext) -> (contexts :List(ContextHandleInfo));
 
-  # Creating a context is `kj context create`, run through `executeKj` from
-  # the context that becomes its parent. There is no parentless create.
-  retired26 @26 ();
-
-  joinContext @27 (contextId :Data, instance :Text, trace :TraceContext) -> (contextId :Data);
+  joinContext @7 (contextId :Data, instance :Text, trace :TraceContext) -> (contextId :Data);
 
   # Get this kernel's context ID and label
-  getContextId @28 (trace :TraceContext) -> (id :Data, label :Text);
-
-  retired29 @29 ();
-
-  retired30 @30 ();
-
-  # Concluding a context is `kj context conclude`, run through `executeKj`:
-  # the verb checks placement authority.
-  retired31 @31 ();
-
-  retired32 @32 ();
-
-  retired33 @33 ();
+  getContextId @8 (trace :TraceContext) -> (id :Data, label :Text);
 
   # ── Label resolution (DB-driven — deliberately NOT `listContexts`) ──
 
@@ -2168,22 +2001,9 @@ interface Kernel {
   # listContexts, which would mean scanning + label-matching every context in
   # the kernel instead of one indexed lookup. `found = false` means no
   # context currently holds this label.
-  resolveContextLabel @92 (label :Text, trace :TraceContext) -> (found :Bool, info :ContextHandleInfo);
-
-  # Retired: a context's `originHost` is stamped at creation by `kj session
-  # attach --host`; clients read it back through `ContextHandleInfo.originHost`.
-  retired94 @94 ();
+  resolveContextLabel @39 (label :Text, trace :TraceContext) -> (found :Bool, info :ContextHandleInfo);
 
   # ── Time-well ring placement (docs/timewell.md) ──
-
-  # Promotion, demotion, pause, resume, and archive are `kj context
-  # promote|demote|pause|resume|archive`, run through `executeKj`: the verbs
-  # check authority, latch each step that archives behind `--confirm`, and
-  # run the archive rc lifecycle.
-  retired83 @83 ();
-  retired84 @84 ();
-  retired85 @85 ();
-  retired86 @86 ();
 
   # ── Per-client durable view state (docs/shared-state.md "Retiring KV") ──
   # The kernel-managed replacement for the app's one production KV use:
@@ -2194,11 +2014,11 @@ interface Kernel {
   # Record the last-viewed context for `clientId`. Idempotent re-write on the
   # same value is harmless (the app fires this on every context switch,
   # including the restore itself).
-  setLastContext @80 (clientId :Text, contextId :Text);
+  setLastContext @32 (clientId :Text, contextId :Text);
 
   # Read back the last-viewed context for `clientId`. `found = false` when no
   # view is on record for this client.
-  getClientView @81 (clientId :Text) -> (contextId :Text, found :Bool);
+  getClientView @33 (clientId :Text) -> (contextId :Text, found :Bool);
 
   # ==========================================================================
   # Blocks: queries
@@ -2213,11 +2033,11 @@ interface Kernel {
   # version and applies the rest (docs/change-feed.md rules 21-26). Without it
   # a client cannot tell whether a buffered append is already included, and
   # applying one twice corrupts the text.
-  getBlocks @34 (contextId :Data, query :BlockQuery, trace :TraceContext) -> (blocks :List(BlockSnapshot), version :UInt64);
+  getBlocks @9 (contextId :Data, query :BlockQuery, trace :TraceContext) -> (blocks :List(BlockSnapshot), version :UInt64);
 
   # Projected revision of a context's block document, with no oplog bytes:
   # clients use it for staleness/gap detection without decoding DTE.
-  getContextVersion @35 (contextId :Data, trace :TraceContext) -> (version :UInt64);
+  getContextVersion @10 (contextId :Data, trace :TraceContext) -> (version :UInt64);
 
   # Whether a context has a turn executing right now. An agentic turn
   # alternates model block → tool_call(running) → tool_result(done) → model
@@ -2227,20 +2047,16 @@ interface Kernel {
   # frontend without access to the kernel's turn-liveness registry — ACP's
   # quiet-poll fallback, once per quiet window — asks here instead of
   # inferring liveness from block state.
-  turnInFlight @102 (contextId :Data, trace :TraceContext) -> (inFlight :Bool);
-
-  retired36 @36 ();
+  turnInFlight @47 (contextId :Data, trace :TraceContext) -> (inFlight :Bool);
 
   # ==========================================================================
   # Blocks: subscriptions
   # ==========================================================================
 
-  retired37 @37 ();
-
   # Subscribe to block events with server-side filtering.
   # The server applies the filter before sending, reducing bandwidth and client
   # CPU during high-throughput streaming.
-  subscribeBlocksFiltered @38 (callback :BlockEvents, filter :BlockEventFilter, instance :Text);
+  subscribeBlocksFiltered @11 (callback :BlockEvents, filter :BlockEventFilter, instance :Text);
 
   # Subscribe to ONE context's change feed (docs/change-feed.md). The
   # replacement for the method above, and for the raw-operation events
@@ -2255,30 +2071,26 @@ interface Kernel {
   # One subscription is one context, because the version is one context's
   # counter. Watching several means several subscriptions. The feed ends when
   # the observer capability is dropped — there is no unsubscribe call.
-  subscribeContext @39 (contextId :Data, observer :ContextObserver, trace :TraceContext);
+  subscribeContext @12 (contextId :Data, observer :ContextObserver, trace :TraceContext);
 
   # ==========================================================================
   # Blocks: mutation & curation
   # ==========================================================================
 
   # Set the excluded flag on a block (staging curation).
-  setBlockExcluded @40 (contextId :Data, blockId :BlockId, excluded :Bool, trace :TraceContext) -> (ackVersion :UInt64);
+  setBlockExcluded @13 (contextId :Data, blockId :BlockId, excluded :Bool, trace :TraceContext) -> (ackVersion :UInt64);
 
   # Move a block to a new position. When `hasAfter` is true, `after` is
   # the block to land after; otherwise the block is parked at the
   # beginning of the document. Mirrors the `has_parent_id` idiom used
   # elsewhere in the schema.
-  moveBlock @41 (contextId :Data, blockId :BlockId, hasAfter :Bool, after :BlockId, trace :TraceContext) -> (ackVersion :UInt64);
+  moveBlock @14 (contextId :Data, blockId :BlockId, hasAfter :Bool, after :BlockId, trace :TraceContext) -> (ackVersion :UInt64);
 
   # ==========================================================================
   # Blocks: timeline & lineage
   # ==========================================================================
 
   # The past is read-only, but forking is ubiquitous.
-
-  retired47 @47 ();
-
-  retired48 @48 ();
 
   # ── RPC authoring (docs/change-feed.md, "The feed is read-only, and that
   # is the whole client contract") ────────────────────────────────────────
@@ -2314,7 +2126,7 @@ interface Kernel {
   # Empty `Data`/`Text` means absent: no `parentId` = root, no `afterId` =
   # append, no `toolName`/`toolInput` = not a tool block. `contentType` is the
   # MIME hint (empty = heuristic detection), matching `BlockSnapshot`.
-  authorBlock @95 (
+  authorBlock @40 (
     contextId :Data,
     principalId :Data,
     role :Role,
@@ -2337,7 +2149,7 @@ interface Kernel {
   # finishes. The other half of reserve-then-flow: whoever reserved the block
   # calls this whenever the result is ready, with no lock held in between and
   # no ordering relationship to any other tool call in flight.
-  completeBlock @96 (
+  completeBlock @41 (
     contextId :Data,
     blockId :BlockId,
     status :Status,
@@ -2355,7 +2167,7 @@ interface Kernel {
   # immediate=false → soft interrupt (stop agentic loop after current tool turn).
   # immediate=true  → hard interrupt (abort LLM stream + kill all kaish jobs).
   # Returns success=false when context has no active interrupt state (i.e. nothing running).
-  interruptContext @42 (contextId :Data, immediate :Bool, trace :TraceContext) -> (success :Bool);
+  interruptContext @15 (contextId :Data, immediate :Bool, trace :TraceContext) -> (success :Bool);
 
   # Push channel: the server bridges the kernel's `TurnFlow` outcome bus onto
   # `TurnEvents` callbacks. Every turn announces — interactive prompts and
@@ -2367,7 +2179,7 @@ interface Kernel {
   # because the event names its own `contextId` and a client watching several
   # contexts should not need several subscriptions. Connection-scoped — the
   # bridge dies with the connection, no cross-connection dedupe.
-  subscribeTurnEvents @91 (callback :TurnEvents);
+  subscribeTurnEvents @38 (callback :TurnEvents);
 
   # ==========================================================================
   # Input document (compose draft per context)
@@ -2378,43 +2190,33 @@ interface Kernel {
   # can read/write it. Submit snapshots it to a conversation block.
 
   # High-level edit: insert text at position, delete characters
-  editInput @43 (contextId :Data, pos :UInt64, insert :Text, delete :UInt64, trace :TraceContext) -> (outcome :EditInputOutcome);
+  editInput @16 (contextId :Data, pos :UInt64, insert :Text, delete :UInt64, trace :TraceContext) -> (outcome :EditInputOutcome);
 
   # Full state fetch for join/reconnect recovery
-  getInputState @44 (contextId :Data, trace :TraceContext) -> (content :Text, ops :Data, version :UInt64);
+  getInputState @17 (contextId :Data, trace :TraceContext) -> (content :Text, version :UInt64);
 
   # Atomic submit: read input, create block, clear input.
   # Mode is explicit — no prefix detection. `edge` is a null pointer (check
   # with the generated has_edge()) when the client sends none; the kernel
   # never guesses one.
-  submitInput @45 (contextId :Data, mode :InputMode, trace :TraceContext, edge :InputEdge) -> (outcome :SubmitInputOutcome);
-
-  retired46 @46 ();
+  submitInput @18 (contextId :Data, mode :InputMode, trace :TraceContext, edge :InputEdge) -> (outcome :SubmitInputOutcome);
 
   # ==========================================================================
   # Semantic search & clustering
   # ==========================================================================
 
-  retired49 @49 ();
-
-  retired50 @50 ();
-
   # Clustering: group contexts by semantic similarity
-  getClusters @51 (minClusterSize :UInt32, trace :TraceContext) -> (clusters :List(ContextCluster));
+  getClusters @19 (minClusterSize :UInt32, trace :TraceContext) -> (clusters :List(ContextCluster));
 
   # ==========================================================================
   # Drift (cross-context communication with provenance)
   # ==========================================================================
 
   # List staged drifts pending flush
-  driftQueue @52 () -> (staged :List(StagedDriftInfo));
+  driftQueue @20 () -> (staged :List(StagedDriftInfo));
 
   # Cancel a staged drift by ID
-  driftCancel @53 (stagedId :UInt64) -> (success :Bool);
-
-  retired54 @54 ();
-
-  retired55 @55 ();
+  driftCancel @21 (stagedId :UInt64) -> (success :Bool);
 
   # ==========================================================================
   # Configuration
@@ -2426,33 +2228,7 @@ interface Kernel {
   # reads config the way it reads any other file.
 
   # Get config content
-  getConfig @56 (path :Text) -> (content :Text, error :Text);
-
-  retired57 @57 ();
-
-  retired58 @58 ();
-
-  retired59 @59 ();
-
-  retired60 @60 ();
-
-  retired61 @61 ();
-
-  retired62 @62 ();
-
-  retired63 @63 ();
-
-  retired64 @64 ();
-
-  retired65 @65 ();
-
-  retired66 @66 ();
-
-  retired67 @67 ();
-
-  retired68 @68 ();
-
-  retired69 @69 ();
+  getConfig @22 (path :Text) -> (content :Text, error :Text);
 
   # ==========================================================================
   # Peer roster
@@ -2462,23 +2238,18 @@ interface Kernel {
   # belongs to the principal holding it: an attach under a held nick by a
   # different principal is refused, and only the owner detaches it. The same
   # principal re-attaching replaces its own entry. Nicks starting `audio/` are
-  # reserved for `attachAudioNode`. `commands` is accepted for wire
-  # compatibility and never called.
+  # reserved for `attachAudioNode`.
 
   # Attach a peer to this kernel's roster.
-  attachPeer @70 (config :PeerConfig, commands :PeerCommands) -> (info :PeerInfo);
+  attachPeer @23 (config :PeerConfig) -> (info :PeerInfo);
 
   # List all attached peers on this kernel.
-  listPeers @71 () -> (peers :List(PeerInfo));
+  listPeers @24 () -> (peers :List(PeerInfo));
 
   # Detach every peer the caller holds under `nick`. Refused when another
   # principal holds it, and for `audio/` nicks (an audio node leaves when its
   # daemon disconnects).
-  detachPeer @72 (nick :Text);
-
-  # Retired: the kernel no longer invokes peers. Editor pop-ups ride
-  # `EditorEvents.onEditorOpen`; the audio daemon uses `attachAudioNode`.
-  retired73 @73 ();
+  detachPeer @25 (nick :Text);
 
   # ==========================================================================
   # In-app editor sessions (the vi/edit builtin; see docs/vi.md)
@@ -2490,33 +2261,33 @@ interface Kernel {
   # `editorKeys`. Edits mirror onto the block — rc/config permission errors
   # surface here loudly (crash over corruption).
 
-  editorOpen @74 (path :Text, trace :TraceContext) -> (state :EditorState);
+  editorOpen @26 (path :Text, trace :TraceContext) -> (state :EditorState);
   # `yank` is set when the batch yanked (`y`, never a delete) and unset
   # otherwise; check with `hasYank`. Only the caller that sent the keys gets it.
-  editorKeys @75 (sessionId :UInt64, keys :Text, trace :TraceContext) -> (state :EditorState, yank :EditorYank);
-  editorState @76 (sessionId :UInt64, trace :TraceContext) -> (state :EditorState);
-  editorSave @77 (sessionId :UInt64, trace :TraceContext) -> (state :EditorState);
-  editorQuit @78 (sessionId :UInt64, trace :TraceContext) -> ();
+  editorKeys @27 (sessionId :UInt64, keys :Text, trace :TraceContext) -> (state :EditorState, yank :EditorYank);
+  editorState @28 (sessionId :UInt64, trace :TraceContext) -> (state :EditorState);
+  editorSave @29 (sessionId :UInt64, trace :TraceContext) -> (state :EditorState);
+  editorQuit @30 (sessionId :UInt64, trace :TraceContext) -> ();
 
   # Push channel: server streams editor state changes (incl. future remote merges).
-  subscribeEditor @79 (callback :EditorEvents);
+  subscribeEditor @31 (callback :EditorEvents);
 
   # Insert `text` at the session's cursor — a paste, not keystrokes:
   # `editorKeys`' notation cannot carry a literal `<`. Lands wherever the
   # cursor already is and leaves the session's mode untouched (insert stays
   # insert, normal stays normal); refuses with the state unchanged while the
   # `:` command line is open, reporting on `EditorState.message`.
-  editorInsert @105 (sessionId :UInt64, text :Text, trace :TraceContext) -> (state :EditorState);
+  editorInsert @49 (sessionId :UInt64, text :Text, trace :TraceContext) -> (state :EditorState);
 
   # Apply the register writes a key made in this client's editor, in order,
   # to the caller's registers on the kernel. The kernel writes them to its
   # table, then sends each to the caller's other connections through
   # `EditorEvents.onRegisterWrite`. A write naming a register outside a-z,
   # or a failed table write, refuses them all.
-  registersPut @111 (writes :List(RegisterWrite), trace :TraceContext) -> ();
+  registersPut @55 (writes :List(RegisterWrite), trace :TraceContext) -> ();
   # The caller's text registers as the kernel holds them; an empty register
   # is left out.
-  registersGet @112 (trace :TraceContext) -> (cells :List(RegisterCell));
+  registersGet @56 (trace :TraceContext) -> (cells :List(RegisterCell));
 
   # ==========================================================================
   # Transport and time (tracks, MIDI capture/presence, clock estimates)
@@ -2527,7 +2298,7 @@ interface Kernel {
   # Enumerate every track's live state, straight from the beat scheduler's
   # in-memory TrackState (see TrackInfo). Empty when no tracks exist or no
   # scheduler is wired (embedded/test kernels).
-  listTracks @82 (trace :TraceContext) -> (tracks :List(TrackInfo));
+  listTracks @34 (trace :TraceContext) -> (tracks :List(TrackInfo));
 
   # Commit a captured-MIDI batch onto the track `contextId` is attached to
   # (docs/midi.md M2, "the ear is the sink's twin" — the structural reverse
@@ -2538,7 +2309,7 @@ interface Kernel {
   # today; a non-empty casHash is the reserved CAS arm, mirroring
   # RenderCue's union — rejected until the client→kernel CAS write surface
   # lands, docs/issues.md).
-  commitCapture @87 (contextId :Data, mime :Text, payload :Data, casHash :Text, trace :TraceContext) -> (outcome :CommitCaptureOutcome);
+  commitCapture @35 (contextId :Data, mime :Text, payload :Data, casHash :Text, trace :TraceContext) -> (outcome :CommitCaptureOutcome);
 
   # One clock reference from an edge observer (docs/midi.md M3, "distribute
   # tempo, not pulses" — the reverse of the BeatSync push, third mirror in
@@ -2547,7 +2318,7 @@ interface Kernel {
   # sender's track and slaves it only when that track's clock is `modeled`
   # (`kj transport clock <track> modeled`). `source` is the observed ALSA
   # port ("client:port"), for logs/attribution.
-  reportClockEstimate @88 (contextId :Data, beat :Float64, tempoBps :Float64, epochNs :UInt64, source :Text, trace :TraceContext) -> ();
+  reportClockEstimate @36 (contextId :Data, beat :Float64, tempoBps :Float64, epochNs :UInt64, source :Text, trace :TraceContext) -> ();
 
   # ── Sink-fed MIDI presence (docs/midi-next.md "Presence is sink-fed") ──
 
@@ -2570,18 +2341,14 @@ interface Kernel {
   # per-connection id and drops every record attributed to a connection when
   # it dies), because a sink that crashes cannot send an unplug and cannot be
   # trusted to identify itself honestly either. Empty from an older peer.
-  reportMidiPresence @90 (device :Text, present :Bool, backend :Text, ports :List(MidiPortFact), epochNs :UInt64, trace :TraceContext, sinkHost :Text) -> ();
-
-  # Retired: HookAction::Ask now runs through the approval ledger
-  # (docs/gate-resume.md) and announces via subscribeLedgerEvents.
-  retired93 @93 ();
+  reportMidiPresence @37 (device :Text, present :Bool, backend :Text, ports :List(MidiPortFact), epochNs :UInt64, trace :TraceContext, sinkHost :Text) -> ();
 
   # Kernel-wide: a ledger change can originate from any call path, so one
   # subscription serves every context. Pushes every ask changed after
   # `sinceGeneration`; pass the generation a `listAsks` returned. Delivery
   # coalesces within the change feed's latency budget
   # (`kaijutsu-server`'s `context_feed::FEED_BATCH_WINDOW`).
-  subscribeLedgerEvents @101 (callback :LedgerEvents, sinceGeneration :Int64);
+  subscribeLedgerEvents @46 (callback :LedgerEvents, sinceGeneration :Int64);
 
   # ==========================================================================
   # kj (context-addressed command execution)
@@ -2595,15 +2362,12 @@ interface Kernel {
   #
   # quiet: run the verb but author no blocks for it. For a client's own
   # bookkeeping, never for a player's command.
-  executeKj @99 (contextId :Data, argv :List(Text), trace :TraceContext, quiet :Bool) -> (outcome :ExecuteKjOutcome);
+  executeKj @44 (contextId :Data, argv :List(Text), trace :TraceContext, quiet :Bool) -> (outcome :ExecuteKjOutcome);
 
   # ACP-facing command metadata. argvPrefix is the exact kj argv represented
   # by name; clients append parsed user arguments. The server owns curation so
   # every frontend observes the same loadout-aware surface.
-  getKjCommandCatalog @100 (contextId :Data, trace :TraceContext) -> (commands :List(KjCommand));
-
-  # Retired: dry-run hook evaluation for players outside the kernel.
-  retired103 @103 ();
+  getKjCommandCatalog @45 (contextId :Data, trace :TraceContext) -> (commands :List(KjCommand));
 
   # ── Sink-fed audio inventory (docs/audio-daemon.md "One inventory owner") ──
 
@@ -2626,7 +2390,7 @@ interface Kernel {
   # at observation, in the kernel's clock domain. The report is refused
   # unless `node` is `audio/<host>` and the connection's principal is the
   # live character of exactly that name, as for `attachAudioNode`.
-  reportAudioInventory @104 (node :Text, revision :UInt64, observedEpochNs :UInt64, report :Data) -> ();
+  reportAudioInventory @48 (node :Text, revision :UInt64, observedEpochNs :UInt64, report :Data) -> ();
 
   # ── Client-declared MCP servers (docs/acp.md, "Client-declared MCP servers") ──
 
@@ -2641,7 +2405,7 @@ interface Kernel {
   # true when the declaration itself must change (a duplicate name, an
   # empty name or command, a name an mcp.toml server already holds) and
   # false when a server failed to start.
-  declareContextMcpServers @106 (contextId :Data, servers :List(ContextMcpServer), trace :TraceContext)
+  declareContextMcpServers @50 (contextId :Data, servers :List(ContextMcpServer), trace :TraceContext)
       -> (instances :List(Text), error :Text, invalid :Bool);
 
   # ── The approval ledger (docs/approval-identity.md) ─────────────────────
@@ -2650,37 +2414,37 @@ interface Kernel {
 
   # Asks matching `filter`, the ledger generation they were read at, and
   # how many matched before `limit`.
-  listAsks @107 (filter :AskFilter, trace :TraceContext)
+  listAsks @51 (filter :AskFilter, trace :TraceContext)
       -> (generation :Int64, asks :List(AskSummary), total :UInt64);
 
   # One ask's full record. `ask` is absent when no such ask exists.
-  getAsk @108 (requestId :Text, trace :TraceContext) -> (ask :AskDetail);
+  getAsk @52 (requestId :Text, trace :TraceContext) -> (ask :AskDetail);
 
   # Answer an ask as its assigned reviewer. Recorded in the ledger only;
   # no block is authored. `remember` absent: no standing rule.
-  decideAsk @109 (requestId :Text, verdict :AskVerdict, remember :Remember, trace :TraceContext)
+  decideAsk @53 (requestId :Text, verdict :AskVerdict, remember :Remember, trace :TraceContext)
       -> (outcome :AskAnswerOutcome);
 
   # Reassign a pending ask. The assigned reviewer or the lineage root of the
   # ask's context may. An empty `to` names the next responsible character
   # above the current reviewer.
-  escalateAsk @110 (requestId :Text, to :Data, trace :TraceContext)
+  escalateAsk @54 (requestId :Text, to :Data, trace :TraceContext)
       -> (outcome :AskAnswerOutcome);
 
   # ── Kernel-hosted kaish REPL sessions (Ctrl+Z) ──────────────────────────
   # Attach to (or create) the persistent kaish REPL associated with `contextId`.
-  replAttach @113 (contextId :Data, clientLabel :Text, trace :TraceContext)
+  replAttach @57 (contextId :Data, clientLabel :Text, trace :TraceContext)
       -> (snapshot :ReplSnapshot);
 
   # Execute one kaish statement in a REPL session.
-  replExec @114 (replId :UInt64, code :Text, trace :TraceContext)
+  replExec @58 (replId :UInt64, code :Text, trace :TraceContext)
       -> (reply :ReplExecReply);
 
   # Cancel any running foreground command in a REPL session without closing it.
-  replInterrupt @115 (replId :UInt64, trace :TraceContext) -> (interrupted :Bool);
+  replInterrupt @59 (replId :UInt64, trace :TraceContext) -> (interrupted :Bool);
 
   # Replace a REPL session with a fresh shell while keeping its context binding.
-  replReset @116 (replId :UInt64, trace :TraceContext) -> (snapshot :ReplSnapshot);
+  replReset @60 (replId :UInt64, trace :TraceContext) -> (snapshot :ReplSnapshot);
 
   # ── Audio node daemons ──────────────────────────────────────────────────
 
@@ -2692,7 +2456,7 @@ interface Kernel {
   # new instance of the same node replaces the older ones (a restarted daemon
   # whose old connection is half open), and a stale connection's teardown
   # never removes the newer attach.
-  attachAudioNode @117 (node :Text, instance :Text, commands :AudioNodeCommands)
+  attachAudioNode @61 (node :Text, instance :Text, commands :AudioNodeCommands)
       -> (info :PeerInfo);
 
   # ── Console assist ──────────────────────────────────────────────────────
@@ -2700,16 +2464,16 @@ interface Kernel {
   # connection's key has role `user` in auth.db now and the caller owns the
   # console; see the console assist header above.
 
-  consoleAssistStatus @118 (consoleCtx :Data, trace :TraceContext)
+  consoleAssistStatus @62 (consoleCtx :Data, trace :TraceContext)
       -> (state :ConsoleAssistState);
 
-  consoleAssistSubmit @119 (consoleCtx :Data, text :Text, trace :TraceContext)
+  consoleAssistSubmit @63 (consoleCtx :Data, text :Text, trace :TraceContext)
       -> (result :ConsoleAssistSubmitResult);
 
-  consoleAssistDecide @120 (askId :Text, allow :Bool, trace :TraceContext)
+  consoleAssistDecide @64 (askId :Text, allow :Bool, trace :TraceContext)
       -> (result :ConsoleAssistDecideResult);
 
-  consoleAssistStop @121 (consoleCtx :Data, trace :TraceContext)
+  consoleAssistStop @65 (consoleCtx :Data, trace :TraceContext)
       -> (result :ConsoleAssistStopResult);
 
   # ── Kernel Skills ───────────────────────────────────────────────────────
@@ -2721,10 +2485,10 @@ interface Kernel {
   # Discoverable skill metadata, sorted by name. Content stays out until
   # `readSkill`; returns an error when the connection has no authorized active
   # context or the catalog cannot be read.
-  listSkills @122 (trace :TraceContext) -> (skills :List(SkillMetadata));
+  listSkills @66 (trace :TraceContext) -> (skills :List(SkillMetadata));
 
   # One skill's Markdown, at most 64 KiB. `nameOrUri` must be an exact slug
   # from `listSkills` or its canonical `kj://skills/<slug>/SKILL.md`; any other
   # string is refused.
-  readSkill @123 (nameOrUri :Text, trace :TraceContext) -> (content :Text);
+  readSkill @67 (nameOrUri :Text, trace :TraceContext) -> (content :Text);
 }
