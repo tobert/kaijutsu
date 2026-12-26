@@ -222,7 +222,7 @@ impl LocalBackend {
     /// can say where it leads: creating the missing parents would create
     /// them inside a link's target and then climb beside it. The host answers
     /// such a path `ENOENT`, so refuse it before any I/O.
-    fn refuse_unresolved_parent(resolved: &Path, asked: &Path) -> VfsResult<()> {
+    pub(crate) fn refuse_unresolved_parent(resolved: &Path, asked: &Path) -> VfsResult<()> {
         if resolved.components().any(|c| c == std::path::Component::ParentDir) {
             return Err(VfsError::not_found(asked.display().to_string()));
         }

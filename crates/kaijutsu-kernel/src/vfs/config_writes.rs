@@ -292,12 +292,12 @@ pub async fn refuse_host_read(vfs: &MountTable, host: &Path) -> VfsResult<()> {
     let host = absolute(host);
     let shown = host.clone();
     let (in_state, host_only) = tokio::task::spawn_blocking(move || {
-        let resolved = resolve_host(&host, Reach::Follow);
+        let resolved = resolve_host(&host, Reach::Follow)?;
         let host_only = is_host_only_grant(&host, &resolved);
-        (in_kernel_state(&state, &served, &host, &resolved), host_only)
+        VfsResult::Ok((in_kernel_state(&state, &served, &host, &resolved), host_only))
     })
     .await
-    .map_err(|e| VfsError::other(format!("judging {} failed, so it was not read: {e}", shown.display())))?;
+    .map_err(|e| VfsError::other(format!("judging {} failed, so it was not read: {e}", shown.display())))??;
     if in_state {
         return Err(kernel_state_refusal(&shown));
     }
@@ -319,13 +319,13 @@ pub async fn refuse_host_write(vfs: &MountTable, writes: &ConfigWrites, host: &P
     let abs = absolute(host);
     let shown = abs.clone();
     let (in_state, host_only) = tokio::task::spawn_blocking(move || {
-        let resolved = resolve_host(&abs, Reach::Follow);
+        let resolved = resolve_host(&abs, Reach::Follow)?;
         let in_state =
             in_kernel_state(&state, &served, &abs, &resolved) || state.iter().any(|dir| dir.starts_with(&resolved));
-        (in_state, is_host_only_grant(&abs, &resolved))
+        VfsResult::Ok((in_state, is_host_only_grant(&abs, &resolved)))
     })
     .await
-    .map_err(|e| VfsError::other(format!("judging {} failed, so nothing was written: {e}", shown.display())))?;
+    .map_err(|e| VfsError::other(format!("judging {} failed, so nothing was written: {e}", shown.display())))??;
     if in_state {
         return Err(kernel_state_refusal(&shown));
     }
@@ -360,8 +360,16 @@ const MAX_LINK_HOPS: usize = 40;
 
 /// The host file `host` names, following links. With [`Reach::Name`] only the
 /// parent is resolved. A dangling link is chased by hand, so a create through
-/// it is judged where it would land.
-pub(crate) fn resolve_host(host: &Path, reach: Reach) -> PathBuf {
+/// it is judged where it would land. A path that cannot be resolved (a `..`
+/// after a missing name) is an error: there is nothing to judge.
+pub(crate) fn resolve_host(host: &Path, reach: Reach) -> VfsResult<PathBuf> {
+    use super::backends::LocalBackend;
+    let resolved = follow_host(host, reach);
+    LocalBackend::refuse_unresolved_parent(&resolved, host)?;
+    Ok(resolved)
+}
+
+fn follow_host(host: &Path, reach: Reach) -> PathBuf {
     use super::backends::LocalBackend;
     if reach == Reach::Name {
         return match (host.parent(), host.file_name()) {
@@ -562,6 +570,22 @@ mod tests {
             assert!(err.to_string().contains("/config/skills is read-only for kohai"), "{err}");
         }
         agent(&["/config/skills"]).check(&t, Path::new("/config/skills/draw.md"), Reach::Follow).await.unwrap();
+    }
+
+    /// A `..` after a missing name leaves nothing to judge, so the judgment
+    /// refuses it itself rather than leaving it to whoever opens the path.
+    #[tokio::test]
+    async fn a_host_path_that_cannot_be_resolved_is_refused() {
+        let (t, dir) = table().await;
+        std::os::unix::fs::symlink(dir.path().join("config/rc/kohai"), dir.path().join("other/link")).unwrap();
+        for tail in ["other/link/missing/../authority.toml", "other/missing/../plain.txt", "other/missing/.."] {
+            let host = dir.path().join(tail);
+            for writes in [&agent(&[]), &ConfigWrites::Open] {
+                assert!(refuse_host_write(&t, writes, &host).await.is_err(), "write {tail}");
+            }
+            assert!(refuse_host_read(&t, &host).await.is_err(), "read {tail}");
+            assert!(agent(&[]).check_host(&t, &host).await.is_err(), "check_host {tail}");
+        }
     }
 
     /// A host path a verb writes without the VFS is judged like a VFS write:

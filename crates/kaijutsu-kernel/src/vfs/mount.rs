@@ -313,7 +313,7 @@ impl MountTable {
                 roots.into_iter().map(|(point, root)| (point, root.canonicalize().unwrap_or(root))).collect();
             let mut found = Vec::new();
             for host in hosts {
-                let resolved = super::config_writes::resolve_host(&host, reach);
+                let resolved = super::config_writes::resolve_host(&host, reach)?;
                 // Removing or moving a directory above a tree takes the tree with it.
                 if let Some((point, _)) = roots.iter().find(|(_, root)| root.starts_with(&resolved) && *root != resolved) {
                     found.push((point.clone(), point.clone()));
@@ -330,11 +330,11 @@ impl MountTable {
                     .map(|(_, point, rel)| (if rel.as_os_str().is_empty() { point.clone() } else { point.join(rel) }, point));
                 found.extend(owner);
             }
-            found
+            VfsResult::Ok(found)
         })
         .await
         // A judgment that did not finish refuses: nothing is written unjudged.
-        .map_err(|e| VfsError::other(format!("judging the host path under /config failed, so nothing was written: {e}")))
+        .map_err(|e| VfsError::other(format!("judging the host path under /config failed, so nothing was written: {e}")))?
     }
 
     /// Record the kernel's own state paths (the data directory, the directory

@@ -73,8 +73,15 @@ struct Judge {
 }
 
 impl Judge {
-    /// Canonical host path `path` (mount-relative) resolves to.
+    /// Canonical host path `path` (mount-relative) resolves to. A path that
+    /// cannot be resolved is an error, never a path to judge.
     fn resolve(&self, path: &Path, mode: Resolve) -> VfsResult<PathBuf> {
+        let resolved = self.follow(path, mode)?;
+        LocalBackend::refuse_unresolved_parent(&resolved, path)?;
+        Ok(resolved)
+    }
+
+    fn follow(&self, path: &Path, mode: Resolve) -> VfsResult<PathBuf> {
         let rel = path.strip_prefix("/").unwrap_or(path);
         let full = self.root.join(rel);
         match mode {
@@ -688,6 +695,20 @@ mod tests {
         assert_refused(t.rename(&p("audio/harbor"), &p("harbor")).await, "rename audio/harbor");
         assert_eq!(std::fs::read_to_string(dir.join(AUTHORITY_FILE)).unwrap(), "secret\n");
         t.write_all(&p("audio/harbor/rc.toml"), b"r2\n").await.unwrap();
+    }
+
+    /// The guard refuses what it cannot resolve; it does not count on the
+    /// backend under it to do so.
+    #[test]
+    fn the_judge_refuses_a_path_it_cannot_resolve() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let judge = Judge { root: root.clone(), rc: root.join("rc"), state: Vec::new(), served: Vec::new() };
+        for mode in [Resolve::Follow, Resolve::Name] {
+            for path in ["missing/../file", "a/missing/../../file"] {
+                assert!(judge.resolve(Path::new(path), mode).is_err(), "{path}");
+            }
+        }
     }
 
     /// A `..` after a name that does not exist cannot be resolved, so no
