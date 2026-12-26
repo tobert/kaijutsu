@@ -572,20 +572,6 @@ impl Broker {
         }
     }
 
-    /// Persist a hook entry before mutating the in-memory table (`Ok(())` when no DB is wired).
-    pub async fn persist_hook_insert(
-        &self,
-        phase: McpHookPhase,
-        entry: &HookEntry,
-    ) -> crate::kernel_db::KernelDbResult<()> {
-        let db = match self.db.read().await.clone() {
-            Some(h) => h,
-            None => return Ok(()),
-        };
-        let row = super::hook_persist::entry_to_row(phase, entry);
-        db.lock().insert_hook(&row)
-    }
-
     /// Delete a hook from DB before mutating in-memory `HookTables` (idempotent; no-op without DB).
     pub async fn persist_hook_delete(
         &self,
@@ -9796,9 +9782,8 @@ mod tests {
             priority: 0,
             kaish_script_id: None,
         };
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &entry)
-            .await
+        db.lock()
+            .upsert_hook(&crate::mcp::hook_persist::entry_to_row(McpHookPhase::PreCall, &entry))
             .unwrap();
 
         let rows = db.lock().load_all_hooks().unwrap();
@@ -11403,9 +11388,9 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     // ── Hook persistence round-trip ────────────────────────────────────
     //
     // These tests exercise the round-trip: in-memory HookTables →
-    // `persist_hook_insert` → SQLite → `set_db` → hydrate → HookTables.
-    // An end-to-end test stitches this through the admin handler; these
-    // tests isolate each direction.
+    // `upsert_hook` → SQLite → `set_db` → hydrate → HookTables. An
+    // end-to-end test stitches this through `kj hook add`; these tests
+    // isolate each direction.
 
     fn hook_db() -> DbHandle {
         use crate::kernel_db::KernelDb;
@@ -11523,88 +11508,28 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         assert!(hooks.list_tools.entries.is_empty());
     }
 
-    /// `persist_hook_insert` writes a row that `load_all_hooks` returns.
-    /// The persist half of the loop; exercise without the admin handler
-    /// so failure points are obvious.
-    #[tokio::test]
-    async fn persist_hook_insert_writes_row() {
-        let db = hook_db();
-        let broker = Arc::new(Broker::new());
-        broker.set_db(db.clone()).await;
-
-        let entry = log_entry("h1", Some("file_*"));
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &entry)
-            .await
-            .unwrap();
-
-        let rows = db.lock().load_all_hooks().unwrap();
-        assert_eq!(rows.len(), 1);
-        let r = &rows[0];
-        assert_eq!(r.hook_id, "h1");
-        assert_eq!(r.phase, "pre_call");
-        assert_eq!(r.match_tool.as_deref(), Some("file_*"));
-        assert_eq!(r.action_kind, "log");
-    }
-
-    /// `persist_hook_delete` removes the row written by insert.
+    /// `persist_hook_delete` removes the row, and deleting it again is fine.
     #[tokio::test]
     async fn persist_hook_delete_removes_row() {
         let db = hook_db();
         let broker = Arc::new(Broker::new());
         broker.set_db(db.clone()).await;
 
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &log_entry("h-del", None))
-            .await
+        db.lock()
+            .upsert_hook(&crate::mcp::hook_persist::entry_to_row(McpHookPhase::PreCall, &log_entry("h-del", None)))
             .unwrap();
         assert_eq!(db.lock().load_all_hooks().unwrap().len(), 1);
 
         broker.persist_hook_delete("h-del").await.unwrap();
         assert_eq!(db.lock().load_all_hooks().unwrap().len(), 0);
-
-        // Idempotent — deleting again is fine.
         broker.persist_hook_delete("h-del").await.unwrap();
     }
 
-    /// A failed durable write surfaces as `Err`, never a swallowed warn —
-    /// the operator has to be able to observe it, and the caller relies on
-    /// the `Err` to leave the in-memory mirror untouched. Forced with a
-    /// duplicate `hook_id` (the PK), which `insert_hook` rejects.
+    /// With no DB wired the in-memory tables are authoritative, so a delete
+    /// is `Ok`.
     #[tokio::test]
-    async fn persist_hook_insert_surfaces_write_failure() {
-        let db = hook_db();
-        let broker = Arc::new(Broker::new());
-        broker.set_db(db.clone()).await;
-
-        let entry = log_entry("dup", None);
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &entry)
-            .await
-            .expect("first insert occupies the PK");
-
-        let second = broker.persist_hook_insert(McpHookPhase::PreCall, &entry).await;
-        assert!(
-            second.is_err(),
-            "duplicate hook_id must surface as Err, not a silent warn",
-        );
-        // The failed write left no partial/duplicate state behind.
-        assert_eq!(db.lock().load_all_hooks().unwrap().len(), 1);
-    }
-
-    /// No DB wired (bootstrap / tests) is a legitimate no-op, not a failure:
-    /// in-memory is authoritative there, so persistence returns `Ok`.
-    #[tokio::test]
-    async fn persist_hook_insert_no_db_is_ok() {
-        let broker = Arc::new(Broker::new());
-        broker
-            .persist_hook_insert(McpHookPhase::PreCall, &log_entry("x", None))
-            .await
-            .expect("no DB wired is Ok, not an error");
-        broker
-            .persist_hook_delete("x")
-            .await
-            .expect("delete with no DB wired is Ok too");
+    async fn persist_hook_delete_without_a_db_is_ok() {
+        Arc::new(Broker::new()).persist_hook_delete("x").await.expect("no DB wired is not an error");
     }
 
     /// A row with an `action_builtin_name` not in the registry is

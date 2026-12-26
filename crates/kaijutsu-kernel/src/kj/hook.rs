@@ -303,9 +303,8 @@ impl KjDispatcher {
         }
         let replaced = existing.is_some();
 
-        // Durable store is a single atomic upsert — not
-        // `Broker::persist_hook_insert` (a bare INSERT that errors on a
-        // PRIMARY KEY collision), and not a delete followed by an insert
+        // Durable store is a single atomic upsert — not a bare INSERT (which
+        // errors on a PRIMARY KEY collision), and not a delete followed by an insert
         // (a write that fails midway would lose a row that was already
         // there). Either the whole write lands or nothing changes.
         let row = entry_to_row(phase, &entry);
@@ -648,6 +647,47 @@ mod tests {
             panic!("expected Ok, got {list:?}");
         };
         assert_eq!(data.as_ref().unwrap(), &serde_json::json!(["ask"]));
+    }
+
+    #[tokio::test]
+    async fn add_writes_the_row() {
+        let d = test_helpers::test_dispatcher().await;
+        let result = d
+            .dispatch_hook(
+                &[s("add"), s("pre_call"), s(r#"{"hook_id":"h1","match_tool":"file_*"}"#), s(r#"{"type":"log","level":"info"}"#)],
+                &test_helpers::test_caller(),
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        let rows = d.kernel_db().lock().load_all_hooks().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].hook_id.as_str(), rows[0].phase.as_str()), ("h1", "pre_call"));
+        assert_eq!((rows[0].match_tool.as_deref(), rows[0].action_kind.as_str()), (Some("file_*"), "log"));
+    }
+
+    /// A durable write that fails leaves the live table as it was, both for a
+    /// new hook and for a replacement.
+    #[tokio::test]
+    async fn a_failed_add_leaves_the_live_table_alone() {
+        let d = test_helpers::test_dispatcher().await;
+        assert!(add(&d, "pre_call", "guard", r#"{"type":"deny","reason":"v1"}"#).await.is_ok());
+        d.kernel_db()
+            .lock()
+            .conn_for_ledger()
+            .execute_batch(
+                "CREATE TRIGGER no_hook_insert BEFORE INSERT ON hooks BEGIN SELECT RAISE(ABORT, 'simulated'); END; \
+                 CREATE TRIGGER no_hook_update BEFORE UPDATE ON hooks BEGIN SELECT RAISE(ABORT, 'simulated'); END",
+            )
+            .unwrap();
+
+        for (id, action) in [("new", r#"{"type":"deny","reason":"new"}"#), ("guard", r#"{"type":"deny","reason":"v2"}"#)] {
+            let result = add(&d, "pre_call", id, action).await;
+            assert!(matches!(&result, KjResult::Err(m) if m.contains("failed to persist")), "{id}: {result:?}");
+        }
+
+        let hooks = d.kernel().broker().hooks().read().await;
+        assert_eq!(hooks.pre_call.entries.len(), 1);
+        assert!(matches!(&hooks.pre_call.entries[0].action, HookAction::Deny(r) if r == "v1"));
     }
 
     /// A `kaish_script` hook keeps the body it was added with.

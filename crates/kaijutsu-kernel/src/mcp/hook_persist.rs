@@ -2,8 +2,8 @@
 //! `Arc<dyn Hook>` bodies) and `HookRow` (DB row, pure data).
 //!
 //! Callers:
-//! - `Broker::persist_hook_insert` → `entry_to_row` (lossy for
-//!   `Arc<dyn Hook>`; stores only the builtin name).
+//! - `kj hook add` → `entry_to_row` (lossy for `Arc<dyn Hook>`; stores only
+//!   the builtin name).
 //! - `Broker::hydrate_hooks_from_db` → `row_to_entry`, which resolves
 //!   `action_builtin_name` against `BuiltinHookRegistry` to get a fresh
 //!   `Arc<dyn Hook>`. Rows with an unknown name return
