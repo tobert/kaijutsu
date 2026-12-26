@@ -710,4 +710,24 @@ data: {\"type\":\"message_stop\"}
         }
     }
 
+
+    /// Anthropic names a full context only in the message of a 400.
+    ///
+    /// Falsified by `InvalidRequest` for that message, or `ContextFull` for
+    /// another 400.
+    #[tokio::test]
+    async fn a_full_context_is_told_from_an_invalid_request() {
+        use kaijutsu_council::test_server::{reply, serve};
+        let refused = |message: &str| {
+            reply(400, format!(r#"{{"type": "error", "error": {{"type": "invalid_request_error", "message": "{message}"}}}}"#))
+        };
+        let (base, _) = serve(vec![refused("prompt is too long: 250000 tokens > 200000 maximum"), refused("bad tool schema")]).await;
+        let client = Client::new("k").unwrap().with_base_url(&base);
+        let open = || client.stream(BuildOpts::new("claude-sonnet-4-6", 1024), vec![Message::user("hi")]);
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::ContextFull(m) if m.contains("250000")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::InvalidRequest(_)), "{err:?}");
+    }
+
 }

@@ -1177,4 +1177,27 @@ data: [DONE]
         }
     }
 
+
+    /// A reply that named its `finish_reason` is whole, though the connection
+    /// closes without `[DONE]`.
+    ///
+    /// Falsified by an error, or a missing `Done`.
+    #[tokio::test]
+    async fn a_finished_reply_that_closes_without_done_ends_whole() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        let (base, _) = serve(vec![sse(body)]).await;
+        let client = Client::new("local").with_base_url(&base);
+        let mut stream = client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next_event().await {
+            events.push(ev);
+        }
+        assert!(matches!(events.last(), Some(StreamEvent::Done { stop_reason: Some(r), .. }) if r == "stop"), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::Error(_))), "{events:?}");
+    }
+
 }
