@@ -196,6 +196,23 @@ impl Held {
         self.answer_with(request_id, if allow { "allow" } else { "deny" }).await
     }
 
+    /// `allow --remember always`. Only a person makes a standing allow rule,
+    /// so the reviewer is one for the length of the answer.
+    async fn allow_always_as_a_person(&self, request_id: &str) {
+        let reviewer = {
+            let db = self.server.kernel_db.lock();
+            let row = db.get_approval(request_id).unwrap().expect("the ask");
+            kaijutsu_types::PrincipalId::try_from_slice(&row.reviewer_id.expect("a reviewer")).unwrap()
+        };
+        self.server.kernel_db.lock().update_character_root(reviewer, true).unwrap();
+        let answered = kaijutsu_kernel::kj::ledger::decide_ask(
+            &self.server.kernel, reviewer, None, request_id, kaijutsu_types::AskVerdict::Allow,
+            Some(kaijutsu_types::Remember { scope: kaijutsu_types::RememberScope::Always, family: false }), true,
+        );
+        self.server.kernel_db.lock().update_character_root(reviewer, false).unwrap();
+        answered.expect("the person's answer");
+    }
+
     /// Answer with `verb` and any flags, e.g. `allow --remember always`.
     async fn answer_with(&self, request_id: &str, verb: &str) {
         self.reviewer_kj.join_context(self.reviewer_context, "held-review").await.unwrap();
@@ -625,7 +642,7 @@ fn an_always_allowed_hook_ask_spends_its_answer() {
             reply("listed"),
         ]).await;
         let asks = h.wait_for_asks(1).await;
-        h.answer_with(&asks[0], "allow --remember always").await;
+        h.allow_always_as_a_person(&asks[0]).await;
         assert!(matches!(turn_end(&mut events, h.context).await, ServerEvent::TurnCompleted { .. }));
         let rules = common::shell_exec_wait(&h.reviewer_kj, "kj ledger rules", h.reviewer_context).await;
         assert!(rules.1.contains("builtin.file.glob") && rules.1.contains("user rule (always"),

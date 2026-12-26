@@ -1922,7 +1922,43 @@ pub fn decide_ask(
     remember: Option<Remember>,
     answered_with_user_key: bool,
 ) -> Result<AskAnswered, AskAnswerFailure> {
+    // A standing allow rule changes what runs without anyone looking. By this
+    // route only a person makes one; `kj ledger allow --remember` asks one.
+    if remember.is_some() && verdict == AskVerdict::Allow {
+        let person = kernel.kernel_db().lock().is_live_person(answerer).map_err(refused)?;
+        if !(person && answered_with_user_key) {
+            return Err(failure(AskAnswerFailureKind::Refused, format!(
+                "only a person makes a standing allow rule; ask {request_id} is still open. Answer it without --remember"
+            )));
+        }
+    }
     decide_ask_with_reason(kernel, answerer, answerer_context, request_id, verdict, remember, None, answered_with_user_key)
+}
+
+/// Who may allow an ask that stands for a change to kaijutsu itself
+/// (`kj/person.rs`). The verb's own ask takes a person's `user` key and no one
+/// else. A shell ask holding such a verb takes anyone who may answer it, but a
+/// person's allow runs the verb, so a person's other key does not give it.
+fn person_answer_refusal(
+    db: &crate::kernel_db::KernelDb,
+    row: &approval_ledger::types::ApprovalRow,
+    answerer: PrincipalId,
+    answered_with_user_key: bool,
+) -> Result<(), AskAnswerFailure> {
+    let person = db.is_live_person(answerer).map_err(refused)?;
+    let verb_ask = row.origin == Origin::KjVerb && row.tool.as_deref() == Some(super::person::PERSON_TOOL);
+    let holds_verb = || row.exec_source.as_deref().is_some_and(super::person::plans_a_gated_verb);
+    let allowed = if verb_ask {
+        person && answered_with_user_key
+    } else {
+        !person || answered_with_user_key || !holds_verb()
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(failure(AskAnswerFailureKind::NotReviewer, format!(
+        "ask {} changes kaijutsu itself; only a person allows it, with their `user` key", row.request_id
+    )))
 }
 
 /// A held console drift is released or dismissed only by its owner's verified
@@ -1975,6 +2011,9 @@ fn decide_ask_with_reason(
             Err(e) => return Err(refused(e)),
         };
         record_ask_identity(&span, &row.principal_id, row.actor_id.as_deref(), row.reviewer_id.as_deref(), &row.context_id);
+        if allow {
+            person_answer_refusal(&db, &row, answerer_id, answered_with_user_key)?;
+        }
         if drift_needs_user_key(row.origin, answered_with_user_key) {
             // Reads as an ask that is not there, and names only the reason class.
             tracing::warn!(reason = "held_drift_needs_user_key", "a held drift answer was refused");

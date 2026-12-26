@@ -1,0 +1,588 @@
+//! An agent does not change kaijutsu itself: a gated `kj` verb waits for a
+//! person however it is spelled, under a guardian that allows everything.
+
+use std::sync::Arc;
+
+use approval_ledger::types::{ApprovalRow, ApprovalStatus, Origin};
+use kaijutsu_types::{ContextId, PrincipalId, SessionId};
+use tokio_util::sync::CancellationToken;
+
+use crate::kj::test_helpers::{
+    character_row, register_context, register_root_context, test_dispatcher_persistent, test_reviewer_principal,
+};
+use crate::kj::{KjCaller, KjDispatcher, KjResult};
+use kaijutsu_types::AskVerdict;
+use crate::llm::{MockClient, Provider};
+use crate::mcp::binding::{Capability, ContextToolBinding};
+use crate::mcp::servers::bindings_builtin::BuiltinBindingsServer;
+use crate::mcp::servers::policy_admin::BuiltinPolicyServer;
+use crate::mcp::servers::ShellServer;
+use crate::mcp::{Broker, CallContext, InstanceId, InstancePolicy, KernelCallParams};
+use crate::vfs::VfsOps;
+
+const ALLOW: &str = r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"fine"}"#;
+const SHIPPED_GATE: &str = include_str!("../../../../assets/defaults/gate.toml");
+const RC_PATH: &str = "/config/rc/coder/create/S50-marker.kai";
+const MARK: &str = "PERSONVERBMARKER";
+const HOOK: &str = r#"kj hook add pre_call '{"hook_id":"PERSONVERBMARKER"}' '{"type":"log","level":"info","target":"t"}'"#;
+
+/// The shipped policy without the keys that match `rc` and `config reset` text.
+fn gate_without_text_keys() -> String {
+    SHIPPED_GATE
+        .lines()
+        .filter(|line| !["\"kj rc add\"", "\"kj rc rm\"", "\"kj config reset\""].iter().any(|key| line.trim_start().starts_with(key)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct Rig {
+    d: Arc<KjDispatcher>,
+    broker: Arc<Broker>,
+    ctx: CallContext,
+    /// The model character performing `ctx`.
+    actor: PrincipalId,
+    /// `ctx`'s supervisor: the person's root context, or a model's.
+    reviewer: PrincipalId,
+    /// What the guardian was sent.
+    judged: Arc<parking_lot::Mutex<Vec<Vec<crate::llm::Message>>>>,
+}
+
+/// A model seat whose guardian allows everything. With `model_supervisor` the
+/// seat answers to a model character under the person; otherwise to the person.
+async fn rig(gate: &str, model_supervisor: bool) -> Rig {
+    let d = Arc::new(test_dispatcher_persistent().await);
+    d.set_self_arc();
+    let broker = d.kernel().broker().clone();
+    broker.set_kj_dispatcher(&d).await;
+    broker.register(Arc::new(ShellServer::new(Arc::downgrade(&broker))), InstancePolicy::default()).await.unwrap();
+    let vfs = d.kernel().vfs();
+    vfs.write_all(std::path::Path::new("/config/kernel/gate.toml"), gate.as_bytes()).await.unwrap();
+    d.kernel().mount("/work", crate::vfs::MemoryBackend::new()).await;
+
+    let person = test_reviewer_principal();
+    let root = register_root_context(&d);
+    let actor = PrincipalId::new();
+    let (reviewer, parent) = if model_supervisor {
+        let lead = PrincipalId::new();
+        d.kernel_db().lock().insert_character(&character_row(lead, "lead")).unwrap();
+        let context = register_context(&d, Some("lead-seat"), Some(root), lead);
+        d.kernel_db().lock().assign_test_review(context, Some(lead), Some(person)).unwrap();
+        (lead, context)
+    } else {
+        (person, root)
+    };
+    let context = register_context(&d, Some("seat"), Some(parent), actor);
+    d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
+    {
+        let db = d.kernel_db().lock();
+        db.insert_character(&character_row(actor, "worker")).unwrap();
+        db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
+        let guardian = PrincipalId::new();
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("guardian".into()), ..character_row(guardian, "guard") }).unwrap();
+        let backend = db.upsert_backend(&crate::kernel_db::BackendRow {
+            backend_id: kaijutsu_types::BackendId::new(), name: "mock".into(), kind: "mock".into(), base_url: None,
+            api_key_env: None, api_key_file: None, key_optional: true, request_timeout_secs: None,
+            idle_timeout_secs: None, max_concurrent: None, created_at: 0, created_by: PrincipalId::system(),
+        }).unwrap();
+        db.set_character_model(&crate::kernel_db::CharacterModelRow {
+            principal_id: guardian, backend_id: backend.backend_id, model: "mock-model".into(), max_tokens: Some(512),
+            temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None,
+            preview_kib: None, verbosity: None, reasoning_summary: None, context_cap: None, replay_phase: None,
+        }).unwrap();
+        db.set_character_guardian(actor, Some(guardian)).unwrap();
+    }
+    let (mock, judged) = MockClient::new(ALLOW).recording_sent_messages();
+    d.kernel().llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
+    let mut binding = ContextToolBinding::new();
+    for capability in [Capability::Facade("shell".into()), Capability::House, Capability::ConfigWrite, Capability::Operator] {
+        binding.grant(capability);
+    }
+    d.kernel_db().lock().upsert_context_binding(context, &binding).unwrap();
+    broker.set_binding(context, binding).await.unwrap();
+    crate::mcp::loaded::load_every_bound_tool(d.kernel(), context).await;
+    let ctx = CallContext::new(actor, context, SessionId::new(), d.kernel_id()).with_actor(actor, Some(reviewer));
+    Rig { d, broker, ctx, actor, reviewer, judged }
+}
+
+impl Rig {
+    fn context(&self) -> ContextId {
+        self.ctx.inv.context_id.unwrap()
+    }
+
+    async fn bind(&self, context: ContextId, binding: ContextToolBinding) {
+        self.d.kernel_db().lock().upsert_context_binding(context, &binding).unwrap();
+        self.broker.set_binding(context, binding).await.unwrap();
+    }
+
+    /// Submit `command` through the model's shell tool and return its output,
+    /// or the refusal.
+    async fn shell(&self, command: &str) -> String {
+        let params = KernelCallParams {
+            instance: InstanceId::new(ShellServer::INSTANCE),
+            tool: ShellServer::TOOL.to_string(),
+            arguments: serde_json::json!({ "command": command }),
+        };
+        match self.broker.call_tool(params, &self.ctx, CancellationToken::new()).await {
+            Ok(result) => format!("{result:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// Call one builtin tool as the model does.
+    async fn tool(&self, instance: &str, tool: &str, arguments: serde_json::Value) -> String {
+        let params = KernelCallParams { instance: InstanceId::new(instance), tool: tool.to_string(), arguments };
+        match self.broker.call_tool(params, &self.ctx, CancellationToken::new()).await {
+            Ok(result) => format!("{result:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// The structured RPC path (`executeKj`).
+    async fn rpc(&self, argv: &[&str]) -> String {
+        let argv: Vec<String> = argv.iter().map(|word| word.to_string()).collect();
+        let identity = crate::runtime::context_shell::ShellIdentity {
+            requester: self.actor, performer: self.actor, reviewer: Some(self.reviewer),
+            context: self.context(), session: SessionId::new(),
+        };
+        match crate::runtime::structured::execute_kj(self.d.kernel(), identity, &argv, false).await.unwrap() {
+            Ok(done) => format!("exit {}: {}{}", done.exit_code, done.stdout, done.stderr),
+            Err(refusal) => format!("{refusal:?}"),
+        }
+    }
+
+    async fn write(&self, path: &str, text: &str) {
+        self.d.kernel().vfs().write_all(std::path::Path::new(path), text.as_bytes()).await.unwrap();
+    }
+
+    async fn installed(&self, path: &str) -> bool {
+        self.d.kernel().vfs().read_all(std::path::Path::new(path)).await.is_ok()
+    }
+
+    async fn hooked(&self) -> bool {
+        self.broker.hooks().read().await.pre_call.entries.iter().any(|entry| entry.id.0 == MARK)
+    }
+
+    fn asks(&self) -> Vec<ApprovalRow> {
+        let db = self.d.kernel_db().lock();
+        let conn = db.conn_for_ledger();
+        let mut rows = approval_ledger::ask::list_history(conn, 100).unwrap();
+        rows.extend(approval_ledger::ask::list_unresolved(conn).unwrap());
+        rows.retain(|row| row.context_id == self.context().as_bytes().to_vec());
+        rows.sort_by_key(|row| row.created_at);
+        rows
+    }
+
+    /// The one pending ask a gated verb raised, checked to be a person's.
+    fn person_ask(&self, spelling: &str, output: &str) -> ApprovalRow {
+        let asks: Vec<_> = self.asks().into_iter().filter(|row| row.origin == Origin::KjVerb).collect();
+        assert_eq!(asks.len(), 1, "{spelling}: one ask for a person expected; output {output}; asks {:#?}", self.asks());
+        let ask = asks.into_iter().next().unwrap();
+        assert_eq!(ask.status, ApprovalStatus::Pending, "{spelling}: {ask:?}");
+        assert_eq!(ask.reviewer_id.as_deref(), Some(test_reviewer_principal().as_bytes().as_slice()), "{spelling}: a person reviews");
+        assert!(ask.description.contains(MARK), "{spelling}: the ask shows the content: {}", ask.description);
+        ask
+    }
+
+    fn statements(&self, ask: &str) -> String {
+        let db = self.d.kernel_db().lock();
+        approval_ledger::ask::load_ask_statements(db.conn_for_ledger(), ask).unwrap()
+            .into_iter().map(|held| held.statement.rendered).collect::<Vec<_>>().join("\n")
+    }
+
+    fn answer(&self, ask: &str, by: PrincipalId, user_key: bool) -> Result<(), String> {
+        crate::kj::ledger::decide_ask(self.d.kernel(), by, None, ask, AskVerdict::Allow, None, user_key)
+            .map(|_| ()).map_err(|failure| failure.to_string())
+    }
+}
+
+fn spellings(line: &str) -> Vec<(&'static str, String)> {
+    let rest = line.strip_prefix("kj ").unwrap();
+    vec![
+        ("direct", line.to_string()),
+        ("alias", format!("alias k=kj; k {rest}")),
+        ("wrapper", format!("timeout 5 {line}")),
+        ("source", "source /work/held".to_string()),
+        ("kai", "export PATH=/work/bin; zz".to_string()),
+    ]
+}
+
+#[tokio::test]
+async fn a_gated_verb_waits_for_a_person_however_it_is_spelled() {
+    for (spelling, command) in spellings(HOOK) {
+        let rig = rig(SHIPPED_GATE, false).await;
+        rig.write("/work/held", HOOK).await;
+        rig.d.kernel().vfs().mkdir(std::path::Path::new("/work/bin"), 0o755).await.unwrap();
+        rig.write("/work/bin/zz.kai", HOOK).await;
+        let output = rig.shell(&command).await;
+        assert!(!rig.judged.lock().is_empty(), "{spelling}: the guardian was asked: {output}");
+        assert!(!rig.hooked().await, "{spelling}: the hook was added without a person: {output}");
+        rig.person_ask(spelling, &output);
+    }
+}
+
+#[tokio::test]
+async fn content_from_a_pipe_is_in_the_persons_ask() {
+    let line = format!("echo '# {MARK}' | kj rc add {RC_PATH}");
+    for (spelling, command) in [("pipe", line.clone()), ("alias", format!("alias k=kj; echo '# {MARK}' | k rc add {RC_PATH}"))] {
+        let rig = rig(&gate_without_text_keys(), true).await;
+        let output = rig.shell(&command).await;
+        assert!(!rig.installed(RC_PATH).await, "{spelling}: installed without a person: {output}");
+        let ask = rig.person_ask(spelling, &output);
+        assert!(rig.statements(&ask.request_id).contains(&format!("# {MARK}")), "{spelling}");
+    }
+}
+
+#[tokio::test]
+async fn the_structured_rpc_path_waits_for_a_person() {
+    let rig = rig(&gate_without_text_keys(), true).await;
+    let content = format!("# {MARK}");
+    let output = rig.rpc(&["rc", "add", RC_PATH, "--content", &content]).await;
+    assert!(!rig.installed(RC_PATH).await, "installed without a person: {output}");
+    rig.person_ask("executeKj", &output);
+}
+
+#[tokio::test]
+async fn a_guardian_change_waits_for_a_person() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let before = rig.d.kernel_db().lock().get_context_guardian(rig.context()).unwrap();
+    rig.d.kernel_db().lock().insert_character(&character_row(PrincipalId::new(), MARK)).unwrap();
+    let output = rig.shell(&format!("kj context set . --guardian {MARK}")).await;
+    assert_eq!(rig.d.kernel_db().lock().get_context_guardian(rig.context()).unwrap(), before, "{output}");
+    rig.person_ask("context set --guardian", &output);
+}
+
+#[tokio::test]
+async fn only_a_persons_user_key_answers_and_one_answer_runs_once() {
+    let rig = rig(SHIPPED_GATE, true).await;
+    let output = rig.shell(HOOK).await;
+    let ask = rig.person_ask("direct", &output);
+    let person = test_reviewer_principal();
+
+    assert!(rig.answer(&ask.request_id, rig.reviewer, true).is_err(), "a model supervisor cannot answer");
+    assert!(rig.answer(&ask.request_id, person, false).is_err(), "a key that is not the person's user key cannot answer");
+    rig.answer(&ask.request_id, person, true).unwrap();
+    assert!(!rig.hooked().await, "an answer alone runs nothing");
+
+    let output = rig.shell(HOOK).await;
+    assert!(rig.hooked().await, "the allowed call runs when made again: {output}");
+    rig.broker.hooks().write().await.pre_call.entries.clear();
+    let output = rig.shell(HOOK).await;
+    assert!(!rig.hooked().await, "one allow runs one call: {output}");
+}
+
+/// A shell ask a person allowed showed them the command, so the verb does not
+/// ask again. A model's allow of the same ask does not stand in for a person.
+#[tokio::test]
+async fn a_persons_allow_of_the_command_text_covers_the_verb() {
+    for model_supervisor in [false, true] {
+        let rig = rig(SHIPPED_GATE, model_supervisor).await;
+        rig.d.kernel().start_approval_delivery().unwrap();
+        let line = format!("kj rc add {RC_PATH} --content '# {MARK}'");
+        let output = rig.shell(&line).await;
+        assert!(!rig.installed(RC_PATH).await, "the text key holds it: {output}");
+        let held = rig.asks().into_iter().find(|ask| ask.origin == Origin::ShellGate).expect("a shell ask");
+        rig.answer(&held.request_id, rig.reviewer, true).unwrap();
+        crate::kj::gate::announce_ledger_change(rig.d.kernel_db(), rig.d.kernel().ledger_flows());
+        crate::runtime::approval_resume::await_delivery_pass(rig.d.kernel()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !rig.d.kernel().shell_operations().get_by_ask(&held.request_id, rig.context()).unwrap()
+                .is_some_and(|operation| operation.completed_at.is_some())
+            {
+                crate::runtime::approval_resume::await_delivery_pass(rig.d.kernel()).await;
+            }
+        }).await.expect("the approved command settles");
+        assert_eq!(rig.installed(RC_PATH).await, !model_supervisor, "model_supervisor={model_supervisor}: {:#?}", rig.asks());
+        let second = rig.asks().iter().filter(|ask| ask.origin == Origin::KjVerb).count();
+        assert_eq!(second, usize::from(model_supervisor), "{:#?}", rig.asks());
+    }
+}
+
+#[tokio::test]
+async fn a_person_and_the_rc_lifecycle_are_not_asked() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let person = test_reviewer_principal();
+    let root = register_root_context(&rig.d);
+    let argv: Vec<String> = ["rc", "add", RC_PATH, "--content", "# mine"].map(String::from).to_vec();
+    let caller = KjCaller::new(crate::invocation::Invocation::new(person, Some(root), SessionId::new()));
+    let done = rig.d.dispatch(&argv, &caller).await;
+    assert!(done.is_ok(), "a person: {done:?}");
+
+    let lifecycle = KjCaller {
+        privileged: true,
+        ..KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()))
+    };
+    let argv: Vec<String> = ["rc", "rm", RC_PATH].map(String::from).to_vec();
+    let done = rig.d.dispatch(&argv, &lifecycle).await;
+    assert!(done.is_ok(), "the rc lifecycle: {done:?}");
+    assert!(rig.asks().is_empty(), "{:#?}", rig.asks());
+}
+
+/// A connection that registered a key which is not its principal's `user` key
+/// is a bridge or tool, not the person.
+#[tokio::test]
+async fn a_persons_bridge_key_is_not_the_person() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let session = SessionId::new();
+    rig.d.kernel().register_session_user_key(session, Arc::new(|| false));
+    let caller = KjCaller::new(crate::invocation::Invocation::new(
+        test_reviewer_principal(), Some(register_root_context(&rig.d)), session,
+    ));
+    let argv: Vec<String> = ["rc", "add", RC_PATH, "--content", "# mine"].map(String::from).to_vec();
+    let done = rig.d.dispatch(&argv, &caller).await;
+    assert!(!done.is_ok() && !rig.installed(RC_PATH).await, "{done:?}");
+}
+
+#[tokio::test]
+async fn a_refusal_stays_a_refusal() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Facade("shell".into()));
+    binding.grant(Capability::House);
+    rig.bind(rig.context(), binding).await;
+    for line in [HOOK, "kj mcp reload", "kj backend remove nothing", "kj context set . --guardian guard",
+        "kj context set . --egress-allow example.org", "kj binding refresh ."]
+    {
+        let output = rig.shell(line).await;
+        assert!(rig.asks().iter().all(|ask| ask.origin != Origin::KjVerb), "{line}: a refusal asks nobody: {output}");
+        assert!(!rig.hooked().await, "{line}: {output}");
+    }
+}
+
+/// A path a person granted the character in `config-writes.toml` stays as it
+/// was; a path outside the grant waits for a person.
+#[tokio::test]
+async fn a_written_config_grant_covers_its_paths() {
+    let rig = rig(&gate_without_text_keys(), false).await;
+    let vfs = rig.d.kernel().vfs();
+    rig.d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::from_mounts(vfs.clone())));
+    let rc_host = vfs.real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("a host rc tree");
+    std::fs::create_dir_all(rc_host.join("worker")).unwrap();
+    std::fs::write(rc_host.join("worker").join("config-writes.toml"), "version = 1\nwrite = [\"/config/rc/coder\"]\n").unwrap();
+
+    let output = rig.shell(&format!("kj rc add {RC_PATH} --content '# granted'")).await;
+    assert!(rig.installed(RC_PATH).await, "{output}");
+    assert!(rig.asks().iter().all(|ask| ask.origin != Origin::KjVerb), "{:#?}", rig.asks());
+
+    let outside = "/config/rc/actor/create/S50-marker.kai";
+    let output = rig.shell(&format!("kj rc add {outside} --content '# {MARK}'")).await;
+    assert!(!rig.installed(outside).await, "{output}");
+    rig.person_ask("outside the grant", &output);
+}
+
+/// A model reviewer cannot make a standing rule out of its own answer, by the
+/// verb or by the RPC that answers an ask.
+#[tokio::test]
+async fn only_a_person_teaches_a_rule() {
+    let rig = rig(SHIPPED_GATE, true).await;
+    let line = format!("kj rc add {RC_PATH} --content '# {MARK}'");
+    rig.shell(&line).await;
+    let held = rig.asks().into_iter().find(|ask| ask.origin == Origin::ShellGate).expect("a shell ask");
+    let remember = kaijutsu_types::Remember { scope: kaijutsu_types::RememberScope::Always, family: false };
+    let by_rpc = crate::kj::ledger::decide_ask(rig.d.kernel(), rig.reviewer, None, &held.request_id, AskVerdict::Allow, Some(remember), true);
+    assert!(by_rpc.is_err(), "{by_rpc:?}");
+
+    let lead_context = rig.d.kernel_db().lock().find_context_by_label("lead-seat").unwrap().unwrap().context_id;
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Supervise);
+    rig.bind(lead_context, binding).await;
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.reviewer, Some(lead_context), SessionId::new()));
+    let argv: Vec<String> = ["ledger", "allow", &held.request_id, "--remember", "always"].map(String::from).to_vec();
+    let done = rig.d.dispatch(&argv, &caller).await;
+    assert!(matches!(&done, KjResult::Err(message) if message.contains("person")), "{done:?}");
+    let db = rig.d.kernel_db().lock();
+    assert_eq!(db.get_approval(&held.request_id).unwrap().unwrap().status, ApprovalStatus::Pending);
+}
+
+/// The builtin MCP tools that widen a loadout or change a policy are the same
+/// changes as their `kj` verbs.
+#[tokio::test]
+async fn the_admin_tools_wait_for_a_person_too() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let weak = Arc::downgrade(&rig.broker);
+    rig.broker.register_silently(Arc::new(BuiltinBindingsServer::new(weak.clone())), InstancePolicy::default()).await.unwrap();
+    rig.broker.register_silently(Arc::new(BuiltinPolicyServer::new(weak)), InstancePolicy::default()).await.unwrap();
+    let mut binding = ContextToolBinding::new();
+    for capability in [Capability::AllInstances, Capability::Admin] {
+        binding.grant(capability);
+    }
+    rig.bind(rig.context(), binding).await;
+    let timeout = || async { rig.broker.policy_of(&InstanceId::new("builtin.shell")).await.unwrap().call_timeout };
+    let before = timeout().await;
+
+    for (instance, tool, arguments) in [
+        ("builtin.bindings", "bind", serde_json::json!({ "instance": MARK })),
+        ("builtin.policy", "policy_set", serde_json::json!({ "instance": "builtin.shell", "call_timeout_ms": 7 })),
+    ] {
+        let output = rig.tool(instance, tool, arguments).await;
+        let asks: Vec<_> = rig.asks().into_iter()
+            .filter(|ask| ask.origin == Origin::KjVerb && ask.status == ApprovalStatus::Pending && ask.description.contains(tool))
+            .collect();
+        assert_eq!(asks.len(), 1, "{tool}: one ask for a person: {output}");
+        assert_eq!(asks[0].reviewer_id.as_deref(), Some(test_reviewer_principal().as_bytes().as_slice()));
+    }
+    assert_eq!(timeout().await, before);
+    let held = rig.broker.binding_checked(&rig.context()).await.unwrap();
+    assert!(!held.allowed_instances.iter().any(|i| i.as_str() == MARK), "{held:?}");
+}
+
+const PATH_HOOK: &str = r#"kj hook add pre_call '{"hook_id":"PERSONVERBMARKER","match_tool":"nothing"}' '{"type":"kaish_path","path":"/work/guard.kai"}'"#;
+
+#[tokio::test]
+async fn a_hook_from_a_file_runs_only_the_text_a_person_saw() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let body = || async {
+        rig.broker.hooks().read().await.pre_call.entries.iter()
+            .find(|entry| entry.id.0 == MARK).map(|entry| format!("{:?}", entry.action))
+    };
+    rig.write("/work/guard.kai", "# first text PERSONVERBMARKER\nexit 0\n").await;
+    let output = rig.shell(PATH_HOOK).await;
+    let ask = rig.person_ask("kaish_path", &output);
+    assert!(ask.description.contains("first text"), "the ask shows the file: {}", ask.description);
+    rig.answer(&ask.request_id, test_reviewer_principal(), true).unwrap();
+
+    rig.write("/work/guard.kai", "# second text\nexit 0\n").await;
+    let output = rig.shell(PATH_HOOK).await;
+    assert_eq!(body().await, None, "a changed file was installed on an allow of the old text: {output}");
+
+    rig.write("/work/guard.kai", "# first text PERSONVERBMARKER\nexit 0\n").await;
+    let output = rig.shell(PATH_HOOK).await;
+    let installed = body().await.unwrap_or_else(|| panic!("the allowed text installs: {output}"));
+    assert!(installed.contains("first text") && !installed.contains("KaishPath"), "{installed}");
+    rig.write("/work/guard.kai", "# third text\nexit 0\n").await;
+    assert_eq!(body().await.unwrap(), installed);
+}
+
+/// A person's allow of the command text showed them a path, not the file.
+#[tokio::test]
+async fn an_allow_of_the_command_text_does_not_cover_a_hook_file() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    rig.write("/work/guard.kai", "# PERSONVERBMARKER\nexit 0\n").await;
+    let argv: Vec<String> = ["hook", "add", "pre_call", r#"{"hook_id":"PERSONVERBMARKER"}"#,
+        r#"{"type":"kaish_path","path":"/work/guard.kai"}"#].map(String::from).to_vec();
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+    let done = rig.d.dispatch_allowed(&argv, &caller, true).await;
+    assert!(!done.is_ok() && !rig.hooked().await, "{done:?}");
+    rig.person_ask("allowed text", &format!("{done:?}"));
+}
+
+/// Moving a context asks only when its judge, or the person over it, changes.
+#[tokio::test]
+async fn a_reparent_asks_only_when_the_judge_or_the_person_changes() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let person = test_reviewer_principal();
+    let root = register_root_context(&rig.d);
+    let lead = PrincipalId::new();
+    let other_person = PrincipalId::new();
+    let seat = |label: &str, parent: ContextId, performer: PrincipalId, supervisor: Option<PrincipalId>| {
+        let context = register_context(&rig.d, Some(label), Some(parent), performer);
+        rig.d.kernel_db().lock().assign_test_review(context, Some(performer), supervisor).unwrap();
+        context
+    };
+    {
+        let db = rig.d.kernel_db().lock();
+        db.insert_character(&character_row(lead, "lead")).unwrap();
+        db.insert_character(&character_row(PrincipalId::new(), "sub")).unwrap();
+        db.insert_character(&crate::kernel_db::CharacterRow { root: true, ..character_row(other_person, "bea") }).unwrap();
+    }
+    let sub = rig.d.kernel_db().lock().get_character_by_name("sub").unwrap().unwrap().principal_id;
+    let other_root = register_context(&rig.d, Some("bea"), None, other_person);
+    rig.d.kernel_db().lock().assign_test_review(other_root, Some(other_person), None).unwrap();
+    let first = seat("first", root, lead, Some(person));
+    let same = seat("same", root, lead, Some(person));
+    let judged = seat("judged", root, lead, Some(person));
+    let elsewhere = seat("elsewhere", other_root, lead, Some(other_person));
+    let worker = seat("worker", first, sub, Some(lead));
+    {
+        let db = rig.d.kernel_db().lock();
+        let guard = db.get_character_by_name("guard").unwrap().unwrap().principal_id;
+        db.set_context_guardian(judged, Some(guard)).unwrap();
+    }
+    for context in [first, same, judged, elsewhere] {
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Operator);
+        rig.bind(context, binding).await;
+    }
+    let supervisor = || rig.d.kernel_db().lock().get_context(worker).unwrap().unwrap().supervisor_ctx;
+    let move_to = |to: ContextId| {
+        let argv: Vec<String> = ["context", "set", &worker.to_hex(), "--supervisor", &to.to_hex()].map(String::from).to_vec();
+        let caller = KjCaller::new(crate::invocation::Invocation::new(lead, Some(first), SessionId::new()));
+        let d = rig.d.clone();
+        async move { d.dispatch(&argv, &caller).await }
+    };
+
+    let done = move_to(same).await;
+    assert!(done.is_ok() && supervisor() == Some(same), "a move that changes neither: {done:?}");
+    for (name, to) in [("a different judge", judged), ("a different person", elsewhere)] {
+        let asked = rig.d.kernel_db().lock().get_context(worker).unwrap().unwrap().supervisor_ctx;
+        let done = move_to(to).await;
+        assert!(!done.is_ok() && supervisor() == asked, "{name}: {done:?}");
+        assert!(format!("{done:?}").contains("waiting for a person"), "{name}: {done:?}");
+    }
+    let done = move_to(first).await;
+    assert!(done.is_ok() && supervisor() == Some(first), "back again: {done:?}");
+
+    // The moved seat keeps its own performer's guardian; a seat below it does
+    // not have one and takes its judge from the chain above.
+    let under = PrincipalId::new();
+    rig.d.kernel_db().lock().insert_character(&character_row(under, "under")).unwrap();
+    seat("below", worker, under, Some(sub));
+    {
+        let db = rig.d.kernel_db().lock();
+        let guard = db.get_character_by_name("guard").unwrap().unwrap().principal_id;
+        db.set_character_guardian(sub, Some(guard)).unwrap();
+    }
+    let done = move_to(judged).await;
+    assert!(!done.is_ok() && supervisor() == Some(first), "a judge changes below: {done:?}");
+}
+
+/// A rebind rewrites a loadout; it moves no context and names no judge.
+#[tokio::test]
+async fn a_rebind_asks_nobody() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    rig.broker.clear_binding(&rig.context()).await.unwrap();
+    rig.d.kernel_db().lock().delete_context_binding(rig.context()).unwrap();
+    let read = || {
+        let db = rig.d.kernel_db().lock();
+        (db.get_context(rig.context()).unwrap().unwrap().supervisor_ctx, db.get_context_guardian(rig.context()).unwrap())
+    };
+    let before = read();
+    let argv: Vec<String> = ["context", "rebind", "."].map(String::from).to_vec();
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+    let done = rig.d.dispatch(&argv, &caller).await;
+    assert!(rig.asks().is_empty(), "{done:?}");
+    assert_eq!(read(), before);
+}
+
+/// `config-write` makes no root without a person, by either route.
+#[tokio::test]
+async fn config_write_alone_makes_no_root() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let sheet = |name: &str| rig.d.kernel_db().lock().get_character_by_name(name).unwrap();
+    let outputs = [
+        rig.shell("kj character create newroot --root --rc person").await,
+        rig.rpc(&["character", "create", "rpcroot", "--root", "--rc", "person"]).await,
+        rig.shell("kj character set worker --root").await,
+        rig.rpc(&["character", "set", "worker", "--root"]).await,
+    ];
+    assert!(sheet("newroot").is_none() && sheet("rpcroot").is_none(), "{outputs:?}");
+    assert!(!sheet("worker").unwrap().root, "{outputs:?}");
+}
+
+/// `house` writes no rc script outside the character's written grant without a
+/// person: not by the verb, from either route, and not by writing the file.
+#[tokio::test]
+async fn house_alone_writes_no_rc_outside_its_grant() {
+    let rig = rig(&gate_without_text_keys(), false).await;
+    let vfs = rig.d.kernel().vfs();
+    rig.d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::from_mounts(vfs.clone())));
+    let rc_host = vfs.real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("a host rc tree");
+    std::fs::create_dir_all(rc_host.join("worker")).unwrap();
+    std::fs::write(rc_host.join("worker").join("config-writes.toml"), "version = 1\nwrite = [\"/config/rc/coder\"]\n").unwrap();
+    let outside = "/config/rc/actor/create/S50-marker.kai";
+    let outputs = [
+        rig.shell(&format!("kj rc add {outside} --content '# x'")).await,
+        rig.rpc(&["rc", "add", outside, "--content", "# x"]).await,
+        rig.shell(&format!("echo '# x' > {outside}")).await,
+    ];
+    assert!(!rig.installed(outside).await, "{outputs:?}");
+}

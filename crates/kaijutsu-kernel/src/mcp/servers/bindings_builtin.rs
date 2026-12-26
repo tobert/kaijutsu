@@ -203,7 +203,7 @@ impl McpServerLike for BuiltinBindingsServer {
         &self,
         params: KernelCallParams,
         ctx: &CallContext,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
         let context = ctx.require_context()?;
         let broker = self.broker()?;
@@ -224,6 +224,10 @@ impl McpServerLike for BuiltinBindingsServer {
                         instance: self.instance_id.clone(),
                         tool: "bind".to_string(),
                     });
+                }
+                let argv = vec!["binding".to_string(), "allow".to_string(), p.instance.clone()];
+                if let Some(held) = broker.hold_for_person("builtin.bindings:bind", argv, ctx, cancel).await {
+                    return Ok(KernelToolResult { is_error: true, content: vec![ToolContent::Text(held)], structured: None });
                 }
                 let instance = InstanceId::new(p.instance.clone());
                 broker.bind(context, instance).await?;
@@ -496,7 +500,9 @@ mod tests {
                 },
             )
             .await.unwrap();
-        let call_ctx = call_ctx_for(ctx_id);
+        // A bare broker has nobody to ask, so only the kernel itself may bind.
+        let mut call_ctx = call_ctx_for(ctx_id);
+        call_ctx.inv.actor_id = kaijutsu_types::PrincipalId::system();
 
         // Initially empty.
         let show0 = broker

@@ -1430,3 +1430,12 @@ Three cross-family reviewed tracks landed cleanly on `main`:
   `z` pane zoom/restore (moving pause/resume to `Z`), frozen-while-open fluid
   ordering + 5m dwell stickiness, explicit `s` sort, `P` + digit slot pinning,
   and `m` mirror-session folding.
+
+## A person changes kaijutsu; agents ask (December 26)
+
+The gate keys that protected `kj rc add` and `kj config reset` matched command
+text. The protection moved to where the verb runs: `kj/person.rs` reads the
+final argv, and a caller who is not a person gets an ask only a person answers.
+One table holds every writing verb's decision, and a test fails when a new one
+has none. A person's allow of a shell ask still covers the literal calls in its
+text, so the old keys do not ask twice.

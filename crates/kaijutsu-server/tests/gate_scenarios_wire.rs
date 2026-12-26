@@ -237,6 +237,23 @@ impl Seat {
         asks.into_iter().map(|row| row.request_id).collect()
     }
 
+    /// `allow --remember always`. Only a person makes a standing allow rule,
+    /// so the reviewer is one for the length of the answer.
+    async fn allow_always_as_a_person(&self, request_id: &str) {
+        let reviewer = {
+            let db = self.server.kernel_db.lock();
+            let row = db.get_approval(request_id).unwrap().expect("the ask");
+            kaijutsu_types::PrincipalId::try_from_slice(&row.reviewer_id.expect("a reviewer")).unwrap()
+        };
+        self.server.kernel_db.lock().update_character_root(reviewer, true).unwrap();
+        let answered = kaijutsu_kernel::kj::ledger::decide_ask(
+            &self.server.kernel, reviewer, None, request_id, kaijutsu_types::AskVerdict::Allow,
+            Some(kaijutsu_types::Remember { scope: kaijutsu_types::RememberScope::Always, family: false }), true,
+        );
+        self.server.kernel_db.lock().update_character_root(reviewer, false).unwrap();
+        answered.expect("the person's answer");
+    }
+
     /// Answer with `verb` and any flags, e.g. `deny --remember always`, from
     /// the reviewer's own seat, and wait for the ledger to take it up.
     async fn answer_with(&self, request_id: &str, verb: &str) {
@@ -308,7 +325,7 @@ fn a_learned_allow_beats_a_config_deny_added_later() {
             reply("noted"),
         ]).await;
         let asks = h.wait_for_asks(1).await;
-        h.answer_with(&asks[0], "allow --remember always").await;
+        h.allow_always_as_a_person(&asks[0]).await;
         assert!(matches!(turn_end(&mut events, h.context).await, ServerEvent::TurnCompleted { .. }));
         assert_eq!(read(&h.path("runs.txt")), "ran\n");
 
