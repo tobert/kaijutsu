@@ -12,15 +12,16 @@ reader and given the next free number. This works in ORDINAL order and keeps
 every surviving declaration's relative position, so the only ordinals that move
 are the ones after a hole.
 
-`World` is never touched. It carries `bindKernel`, which checks the wire
-version, so a client built from any older schema must still reach it by the
-same ordinal.
+The handshake is never touched: `World`, which carries `bindKernel` and its
+wire version check, and the `TraceContext` and `Identity` structs its methods
+pass. A client built from any older schema must still reach them by the same
+ordinals.
 
 Usage:
     compact-capnp-ordinals.py <file.capnp> --all [--check] [--drop-retired]
     compact-capnp-ordinals.py <file.capnp> <Name> [--check] [--drop-retired]
 
---all            every top-level interface and struct except `World`
+--all            every top-level interface and struct outside the handshake
 --check          report and exit 1 if anything would change
 --drop-retired   also delete `retiredNN @NN ();` stubs and the comment on them
 
@@ -31,8 +32,8 @@ import re
 import sys
 
 
-# Interfaces whose ordinals are part of the handshake and never move.
-FROZEN = {"World"}
+# Declarations whose ordinals are part of the handshake and never move.
+FROZEN = {"World", "TraceContext", "Identity"}
 
 
 def find_body(text: str, name: str) -> tuple[int, int]:
