@@ -208,6 +208,23 @@ mod tests {
         assert_eq!(AudioFormatHint::from_path_extension("noext"), None);
     }
 
+    /// A sink picks what to do with a cue by its mime, so two directives that
+    /// share one would be read as each other.
+    #[test]
+    fn prepare_flush_abc_and_clip_mimes_all_differ() {
+        let mimes = [PREPARE_MIME, RENDER_FLUSH_MIME, ABC_MIME, CLIP_MIME];
+        for (i, mime) in mimes.iter().enumerate() {
+            assert!(!mimes[i + 1..].contains(mime), "{mime} names two directives");
+        }
+    }
+
+    #[test]
+    fn a_play_now_cue_has_no_lead() {
+        let cue = RenderCue::now_inline("audio/wav", vec![1, 2, 3]);
+        assert_eq!(cue.lead, Duration::ZERO);
+        assert_eq!(cue.payload, CuePayload::Inline(vec![1, 2, 3]));
+    }
+
     #[test]
     fn debug_elides_inline_payload_bytes() {
         // A directive's Debug must never dump the raw payload buffer (a stray

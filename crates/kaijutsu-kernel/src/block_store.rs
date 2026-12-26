@@ -4769,6 +4769,14 @@ mod actor_reminders;
 mod tests {
     use super::*;
 
+    #[test]
+    fn svg_validation_accepts_a_document_and_refuses_a_broken_one() {
+        let good = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#;
+        assert!(validate_svg(good).is_empty(), "{:?}", validate_svg(good));
+        let errors = validate_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect"#);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
     fn test_agent() -> PrincipalId {
         PrincipalId::new()
     }
