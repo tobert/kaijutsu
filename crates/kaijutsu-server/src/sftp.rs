@@ -1315,4 +1315,52 @@ mod tests {
         let link = to_attributes(&FileAttr::symlink(7));
         assert!(link.is_symlink());
     }
+
+    /// A character's SFTP session may not turn a `/config` file it cannot
+    /// write into a second name it can, however it spells the source.
+    #[tokio::test]
+    async fn a_hard_link_through_a_symlink_cannot_name_a_config_file() {
+        use kaijutsu_kernel::vfs::{ConfigWrites, ScopedVfs};
+        use kaijutsu_kernel::{AuthorityGuard, LocalBackend};
+        // A config tree kept inside a writable work directory.
+        let host = tempfile::tempdir().unwrap();
+        let src = host.path().canonicalize().unwrap();
+        let rc = src.join("dotfiles/rc");
+        std::fs::create_dir_all(rc.join("kohai/create")).unwrap();
+        std::fs::write(rc.join("kohai/create/S00.kai"), "original\n").unwrap();
+        std::fs::write(rc.join("kohai/authority.toml"), "secret\n").unwrap();
+        let table = Arc::new(MountTable::new());
+        let guarded = |b: LocalBackend| AuthorityGuard::new(b, &rc);
+        table.mount("/", guarded(LocalBackend::read_only("/"))).await;
+        table.mount(&src, guarded(LocalBackend::new(&src).workspace())).await;
+        table.mount("/config/rc", guarded(LocalBackend::new(&rc))).await;
+        let reach = ConfigWrites::Character { name: "kohai".into(), paths: Vec::new() };
+        let vfs = Arc::new(ScopedVfs::new(table.clone(), reach));
+        let mut s = SftpSession::new(PrincipalId::new(), vfs, test_db());
+        let at = |p: &str| src.join(p).to_str().unwrap().to_string();
+        let hardlink = |from: &str, to: &str| -> Vec<u8> {
+            HardlinkExtension { oldpath: from.into(), newpath: to.into() }.try_into().unwrap()
+        };
+
+        // By its own name the file is refused.
+        let direct = Handler::extended(&mut s, 1, extensions::HARDLINK.into(),
+            hardlink(&at("dotfiles/rc/kohai/create/S00.kai"), &at("direct"))).await;
+        assert!(direct.is_err(), "linked by name");
+
+        for (name, target) in [("alias", "dotfiles/rc/kohai/create/S00.kai"), ("auth", "dotfiles/rc/kohai/authority.toml")] {
+            Handler::symlink(&mut s, 2, at(name), target.into()).await.expect("a link outside the tree");
+            let _ = Handler::extended(&mut s, 3, extensions::HARDLINK.into(), hardlink(&at(name), &at(&format!("{name}-hard")))).await;
+            let hard = at(&format!("{name}-hard"));
+            if let Ok(open) = Handler::open(&mut s, 4, hard.clone(), OpenFlags::WRITE, FileAttributes::empty()).await {
+                let _ = Handler::write(&mut s, 5, open.handle, 0, b"changed!\n".to_vec()).await;
+            }
+        }
+        // An ordinary file is still linked.
+        std::fs::write(src.join("plain"), "plain").unwrap();
+        Handler::extended(&mut s, 6, extensions::HARDLINK.into(), hardlink(&at("plain"), &at("plain-hard")))
+            .await
+            .expect("link an ordinary file");
+        assert_eq!(std::fs::read_to_string(rc.join("kohai/create/S00.kai")).unwrap(), "original\n");
+        assert_eq!(std::fs::read_to_string(rc.join("kohai/authority.toml")).unwrap(), "secret\n");
+    }
 }
