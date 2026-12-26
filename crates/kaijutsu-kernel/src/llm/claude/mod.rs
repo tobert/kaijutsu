@@ -284,6 +284,10 @@ impl Decoder for StateMachine {
         StateMachine::end_of_stream(self)
     }
 
+    fn hosted_call_open(&self) -> bool {
+        StateMachine::hosted_call_open(self)
+    }
+
     fn spent(&self) -> Option<SpentUsage> {
         StateMachine::spent(self)
     }
@@ -677,6 +681,53 @@ data: {\"type\":\"message_stop\"}
             assert_eq!(error.kind.retry_disposition() == crate::llm::RetryDisposition::Transient, !clean, "{error:?}");
             assert_eq!(error.usage.as_ref().and_then(|u| u.input_tokens), Some(12), "clean={clean}: {error:?}");
         }
+    }
+
+
+    /// A close while a hosted call has started and not been delivered is not
+    /// marked for resending: no block records the call, and the provider may
+    /// already have run and billed it. Both a clean close and a body cut
+    /// short of its framing.
+    ///
+    /// Falsified by an error the runtime would resend.
+    #[tokio::test]
+    async fn a_close_with_a_hosted_call_open_is_not_resendable() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let payload = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{}}}\n\n",
+        );
+        let mut broken = sse(payload);
+        broken.headers.push(("content-length", "100000".into()));
+        let (base, _) = serve(vec![sse(payload), broken]).await;
+        let client = Client::new("k").unwrap().with_base_url(&base);
+        for close in ["clean", "short body"] {
+            let mut stream = client.stream(BuildOpts::new("claude-sonnet-4-6", 1024), vec![Message::user("hi")]).await.unwrap();
+            let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("{close}: expected an error") };
+            assert!(!error.transport_eof, "{close}: {error:?}");
+            assert_eq!(error.kind.retry_disposition(), crate::llm::RetryDisposition::Permanent, "{close}: {error:?}");
+            assert!(error.usage.is_some(), "{close}: {error:?}");
+        }
+    }
+
+
+    /// Anthropic names a full context only in the message of a 400.
+    ///
+    /// Falsified by `InvalidRequest` for that message, or `ContextFull` for
+    /// another 400.
+    #[tokio::test]
+    async fn a_full_context_is_told_from_an_invalid_request() {
+        use kaijutsu_council::test_server::{reply, serve};
+        let refused = |message: &str| {
+            reply(400, format!(r#"{{"type": "error", "error": {{"type": "invalid_request_error", "message": "{message}"}}}}"#))
+        };
+        let (base, _) = serve(vec![refused("prompt is too long: 250000 tokens > 200000 maximum"), refused("bad tool schema")]).await;
+        let client = Client::new("k").unwrap().with_base_url(&base);
+        let open = || client.stream(BuildOpts::new("claude-sonnet-4-6", 1024), vec![Message::user("hi")]);
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::ContextFull(m) if m.contains("250000")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::InvalidRequest(_)), "{err:?}");
     }
 
 }

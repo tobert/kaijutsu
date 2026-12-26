@@ -210,12 +210,24 @@ impl StateMachine {
         let mut error = StreamError::new(
             StreamErrorKind::Truncated("no_message_stop".into()),
             "the stream ended before message_stop",
-        )
-        .with_transport_eof();
+        );
+        // `transport_eof` asks the runtime to send the step again, which it
+        // does when the attempt wrote no block. A hosted call that started
+        // and was not delivered wrote none, yet the provider may have run and
+        // billed it, so such a close is not marked.
+        if !self.hosted_call_open() {
+            error = error.with_transport_eof();
+        }
         if let Some(spent) = self.spent() {
             error = error.with_usage(spent);
         }
         vec![StreamEvent::Error(error)]
+    }
+
+    /// Whether a `server_tool_use` block has started and not stopped. Its
+    /// `HostedCall` is delivered at the stop.
+    pub(crate) fn hosted_call_open(&self) -> bool {
+        self.blocks.values().any(|block| matches!(block, BlockState::ServerToolUse { .. }))
     }
 
     /// What the call has spent so far, as the provider reported it; `None`

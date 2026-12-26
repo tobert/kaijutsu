@@ -4039,3 +4039,17 @@ async fn a_cancelled_turn_is_not_resent_after_an_early_close() {
     kernel.shutdown_runtime_worker().await.unwrap();
     assert_eq!(sent.lock().len(), 1, "the cancelled turn sent one request");
 }
+
+/// A cut inside a hosted call that has not been delivered fails the turn: the
+/// provider may have run the search, and sending the step again would run it
+/// twice.
+///
+/// Falsified by a second request.
+#[tokio::test]
+async fn an_early_close_inside_a_hosted_call_is_not_resent() {
+    let [(provider, start, _, whole), ..] = early_close_bodies();
+    let open = format!("{start}event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{{}}}}}}\n\n");
+    let (requests, event, _) = turn_against_server(provider, vec![open, whole]).await;
+    assert!(matches!(event, TurnFlow::Failed { .. }), "{event:?}");
+    assert_eq!(requests, 1);
+}

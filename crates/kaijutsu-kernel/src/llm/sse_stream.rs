@@ -25,6 +25,12 @@ pub trait Decoder {
     /// `transport_eof` when nothing said how it finished.
     fn end_of_stream(&mut self) -> Vec<StreamEvent>;
 
+    /// Whether the provider has started a hosted call that no event has
+    /// delivered yet. A provider whose hosted calls arrive whole has none.
+    fn hosted_call_open(&self) -> bool {
+        false
+    }
+
     /// What the call has spent so far, as the provider reported it.
     fn spent(&self) -> Option<SpentUsage>;
 }
@@ -122,7 +128,17 @@ impl<D: Decoder + Default> SseStream<D> {
                         Ok(events) => self.take(events),
                         Err(e) => self.fail(StreamErrorKind::Protocol, format!("SSE decode: {e}")),
                     },
-                    Some(Err(e)) => self.fail(StreamErrorKind::Transport, format!("SSE transport: {e}")),
+                    Some(Err(e)) => {
+                        // A `Transport` failure is resent. With a hosted
+                        // call open it must not be, for the reason
+                        // `end_of_stream` leaves such a close unmarked.
+                        let kind = if self.decoder.hosted_call_open() {
+                            StreamErrorKind::Truncated("hosted_call_open".into())
+                        } else {
+                            StreamErrorKind::Transport
+                        };
+                        self.fail(kind, format!("SSE transport: {e}"));
+                    }
                     None => {
                         self.inner = None;
                         let tail = self.decoder.end_of_stream();

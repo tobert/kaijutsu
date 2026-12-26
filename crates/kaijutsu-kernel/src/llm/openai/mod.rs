@@ -38,7 +38,7 @@ const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub struct Client {
     http: reqwest::Client,
     base_url: String,
-    api_key: Option<String>,
+    api_key: Option<Secret>,
     provider_name: String,
     dialect: Dialect,
     /// Fixed headers sent on every request, beside auth and content type.
@@ -115,7 +115,7 @@ impl Client {
     /// Attach a bearer API key. Validity is checked at send time (an
     /// invalid key surfaces as an auth error, not a panic).
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
-        self.api_key = Some(api_key.into());
+        self.api_key = Some(Secret::new(&api_key.into()));
         self
     }
 
@@ -164,7 +164,7 @@ impl Client {
     /// Attach the bearer header to a request builder when a key is set.
     fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.api_key {
-            Some(key) => rb.bearer_auth(key),
+            Some(key) => rb.bearer_auth(key.expose()),
             None => rb,
         }
     }
@@ -264,7 +264,7 @@ impl Client {
         } else {
             responses::build::api_request(&opts, &messages, &self.provider_name).map_err(OpenError::Other)?
         };
-        let bearer = plan_token.or(self.api_key.as_deref()).unwrap_or_default();
+        let bearer = plan_token.or(self.api_key.as_ref().map(Secret::expose)).unwrap_or_default();
         let slot = crate::llm::endpoint::take_for_request(self.endpoint.as_ref(), self.slot_wait())
             .await
             .map_err(OpenError::Other)?;
@@ -316,7 +316,7 @@ impl Client {
 
     /// The key as error text must not show it.
     fn secret(&self) -> Secret {
-        self.api_key.as_deref().map(Secret::new).unwrap_or_default()
+        self.api_key.clone().unwrap_or_default()
     }
 }
 
@@ -1157,6 +1157,47 @@ data: [DONE]
         assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("insufficient_quota")), "{err:?}");
         let err = open().await.err().expect("refused");
         assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
+    }
+
+    /// Debug output of the client, its presets and the provider that holds
+    /// them does not show the API key.
+    ///
+    /// Falsified by the key in any of those.
+    #[test]
+    fn debug_output_does_not_show_the_api_key() {
+        use crate::llm::{Provider, alibaba, deepseek};
+        const KEY: &str = "sk-debug-4411";
+        for provider in [
+            Provider::OpenAi(Client::new("local").with_api_key(KEY)),
+            Provider::DeepSeek(deepseek::Client::new(KEY)),
+            Provider::Alibaba(alibaba::Client::new("ali", "http://example.invalid", KEY)),
+        ] {
+            let shown = format!("{provider:?}");
+            assert!(!shown.contains(KEY) && shown.contains("[redacted]"), "{shown}");
+        }
+    }
+
+
+    /// A reply that named its `finish_reason` is whole, though the connection
+    /// closes without `[DONE]`.
+    ///
+    /// Falsified by an error, or a missing `Done`.
+    #[tokio::test]
+    async fn a_finished_reply_that_closes_without_done_ends_whole() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        let (base, _) = serve(vec![sse(body)]).await;
+        let client = Client::new("local").with_base_url(&base);
+        let mut stream = client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next_event().await {
+            events.push(ev);
+        }
+        assert!(matches!(events.last(), Some(StreamEvent::Done { stop_reason: Some(r), .. }) if r == "stop"), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::Error(_))), "{events:?}");
     }
 
 }

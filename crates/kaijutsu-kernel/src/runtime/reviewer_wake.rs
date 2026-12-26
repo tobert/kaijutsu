@@ -45,6 +45,48 @@ pub(crate) struct Tracker {
     pending: HashMap<(ContextId, PrincipalId), (Vec<String>, BlockId)>,
     /// Admitted wakes awaiting proof that their turn started.
     accepted: HashMap<TurnId, AcceptedWake>,
+    faults: Faults,
+}
+
+/// What a scan could not read or write.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Fault {
+    Quiesce,
+    Generation,
+    Asks,
+    Ask(String),
+    Turn(TurnId),
+    Seat(ContextId, &'static str),
+}
+
+/// The faults already logged, by their error. A scan runs about once a
+/// second, so a fault that persists is logged once, and again only when its
+/// error changes or after it cleared.
+#[derive(Default)]
+struct Faults(HashMap<Fault, String>);
+
+impl Faults {
+    fn report(&mut self, fault: Fault, what: &str, error: impl std::fmt::Display) {
+        let error = error.to_string();
+        if self.0.get(&fault) != Some(&error) {
+            tracing::error!(%error, subject = ?fault, "reviewer wake: {what}");
+            self.0.insert(fault, error);
+        }
+    }
+
+    /// The value of `result`, reporting its error or clearing the fault.
+    fn check<T, E: std::fmt::Display>(&mut self, fault: Fault, what: &str, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => {
+                self.0.remove(&fault);
+                Some(value)
+            }
+            Err(error) => {
+                self.report(fault, what, error);
+                None
+            }
+        }
+    }
 }
 
 /// Never select a context by character alone. Multiple seats can share a
@@ -94,14 +136,7 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
     let mut live = HashSet::new();
     let generation = {
         let db = kernel.kernel_db().lock();
-        match db.quiesce_state() {
-            Ok(None) => {}
-            Ok(Some(_)) => return,
-            Err(error) => {
-                tracing::error!(%error, "reviewer wake: the quiesce flag was not read");
-                return;
-            }
-        }
+        let Some(None) = tracker.faults.check(Fault::Quiesce, "the quiesce flag was not read", db.quiesce_state()) else { return };
         // Admission only queued startup. A turn that wrote its durable record
         // started; one whose lease is gone without a record (or with the
         // `not_started` close) failed before running and must retry.
@@ -111,11 +146,10 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
             // An open row can still close as not_started. Wait for the lease
             // to drop before treating the persisted outcome as final.
             if kernel.turn_in_flight(wake.context) { continue; }
-            match db.get_turn(*turn_id) {
-                Ok(Some(row)) if row.stop_reason.as_deref() != Some("not_started") => started.push(*turn_id),
-                Ok(_) if !kernel.turn_in_flight(wake.context) => retry.push(*turn_id),
-                Err(error) => tracing::error!(%error, context_id = %wake.context, "reviewer wake: the turn record was not read"),
-                Ok(_) => {}
+            match tracker.faults.check(Fault::Turn(*turn_id), "the turn record was not read", db.get_turn(*turn_id)) {
+                Some(Some(row)) if row.stop_reason.as_deref() != Some("not_started") => started.push(*turn_id),
+                Some(_) if !kernel.turn_in_flight(wake.context) => retry.push(*turn_id),
+                _ => {}
             }
         }
         for turn_id in started {
@@ -138,34 +172,29 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
                 }
             }
         }
-        let generation = match approval_ledger::generation::current(db.conn_for_ledger()) {
-            Ok(generation) => generation,
-            Err(error) => {
-                tracing::error!(%error, "reviewer wake: the ledger generation was not read");
-                return;
-            }
-        };
-        let asks = match db.list_pending_asks() {
-            Ok(asks) => asks,
-            Err(error) => {
-                tracing::error!(%error, "reviewer wake: pending asks were not listed");
-                return;
-            }
-        };
+        let current = approval_ledger::generation::current(db.conn_for_ledger());
+        let Some(generation) = tracker.faults.check(Fault::Generation, "the ledger generation was not read", current) else { return };
+        let Some(asks) = tracker.faults.check(Fault::Asks, "pending asks were not listed", db.list_pending_asks()) else { return };
         for ask in asks {
             let Some(reviewer) = ask.reviewer_id.as_deref().and_then(PrincipalId::try_from_slice) else { continue };
             let key = (reviewer, ask.request_id.clone());
             if !tracker.notified.contains(&key) {
-                match target(&db, &ask) {
-                    Ok(Some(ctx)) => groups.entry((ctx, reviewer)).or_default().push(ask.request_id),
-                    Ok(None) => {}
-                    Err(error) => tracing::error!(%error, ask = %ask.request_id, "reviewer wake: no seat was chosen"),
+                let seat = target(&db, &ask);
+                let fault = Fault::Ask(ask.request_id.clone());
+                if let Some(Some(ctx)) = tracker.faults.check(fault, "no seat was chosen", seat) {
+                    groups.entry((ctx, reviewer)).or_default().push(ask.request_id);
                 }
             }
             live.insert(key);
         }
         generation
     };
+    tracker.faults.0.retain(|fault, _| match fault {
+        Fault::Ask(id) => live.iter().any(|(_, ask)| ask == id),
+        Fault::Turn(turn) => tracker.accepted.contains_key(turn),
+        Fault::Seat(context, _) => groups.keys().any(|(seat, _)| seat == context),
+        Fault::Quiesce | Fault::Generation | Fault::Asks => true,
+    });
     tracker.notified.retain(|key| live.contains(key));
     tracker.failures.retain(|key, _| live.contains(key));
     let held: HashSet<(ContextId, PrincipalId, BlockId)> = tracker.accepted.values()
@@ -174,45 +203,44 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
         groups.get(seat) == Some(ids) || held.contains(&(seat.0, seat.1, *block))
     });
     for (seat @ (ctx, reviewer), ids) in groups {
-        if kernel.turn_in_flight(ctx) || kernel.client_placement_hold(ctx).is_err()
-            || super::console_assist::assist_hold(kernel, ctx).is_err() || kernel.refusal_hold(ctx).is_err()
-        { continue; }
+        if kernel.turn_in_flight(ctx) { continue; }
+        // A hold answers `Err` both when it holds and when it could not read,
+        // so a held seat is read again to tell which. The assist hold's first
+        // read is the context row, which `target` has already read.
+        if kernel.client_placement_hold(ctx).is_err() {
+            let read = kernel.kernel_db().lock().context_placement(ctx);
+            tracker.faults.check(Fault::Seat(ctx, "placement"), "the context's placement was not read", read);
+            continue;
+        }
+        if super::console_assist::assist_hold(kernel, ctx).is_err() { continue; }
+        if kernel.refusal_hold(ctx).is_err() {
+            let read = kernel.kernel_db().lock().last_turn_was_refused(ctx);
+            tracker.faults.check(Fault::Seat(ctx, "refusal"), "the last turn was not read", read);
+            continue;
+        }
         let Ok(slot) = kernel.reserve_runtime_slot() else { break };
         let Ok(admission) = kernel.admit_context(ctx) else { continue };
-        if !kernel.blocks().contains(ctx) && let Err(error) = kernel.blocks().load_one_from_db(ctx) {
-            tracing::error!(%error, context_id = %ctx, "reviewer wake: the context did not load");
+        if !kernel.blocks().contains(ctx)
+            && tracker.faults.check(Fault::Seat(ctx, "load"), "the context did not load", kernel.blocks().load_one_from_db(ctx)).is_none()
+        {
             continue;
         }
         let Some(tail) = kernel.blocks().last_block_id(ctx) else { continue };
         {
             let db = kernel.kernel_db().lock();
-            match (db.quiesce_state(), approval_ledger::generation::current(db.conn_for_ledger())) {
-                (Ok(None), Ok(now)) if now == generation => {}
-                (Err(error), _) => {
-                    tracing::error!(%error, "reviewer wake: the quiesce flag was not read");
-                    break;
-                }
-                (_, Err(error)) => {
-                    tracing::error!(%error, "reviewer wake: the ledger generation was not read");
-                    break;
-                }
-                _ => break,
-            }
+            let quiesce = tracker.faults.check(Fault::Quiesce, "the quiesce flag was not read", db.quiesce_state());
+            let current = approval_ledger::generation::current(db.conn_for_ledger());
+            let current = tracker.faults.check(Fault::Generation, "the ledger generation was not read", current);
+            if !matches!(quiesce, Some(None)) || current != Some(generation) { break; }
         }
         let message = format!("Pending approval asks: {}. Inspect each with `kj ledger show '<id>'` before deciding.", ids.join(", "));
         let block = match tracker.pending.get(&seat) {
             Some((_, block)) => *block,
             None => {
-                let block = match kernel.blocks().insert_block_as(ctx, None, Some(&tail), Role::System,
+                let written = kernel.blocks().insert_block_as(ctx, None, Some(&tail), Role::System,
                     BlockKind::Notification, message.clone(), Status::Done, ContentType::Plain,
-                    Some(PrincipalId::system()))
-                {
-                    Ok(block) => block,
-                    Err(error) => {
-                        tracing::error!(%error, context_id = %ctx, "reviewer wake: the notice was not written");
-                        continue;
-                    }
-                };
+                    Some(PrincipalId::system()));
+                let Some(block) = tracker.faults.check(Fault::Seat(ctx, "notice"), "the notice was not written", written) else { continue };
                 kernel.turns().conversations().evict(ctx);
                 tracker.pending.insert(seat, (ids.clone(), block));
                 block
@@ -220,15 +248,14 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
         };
         let request = TurnRequest { context_id: ctx, after_block_id: block, content: message,
             principal_id: PrincipalId::system(), continuation_epoch: None, score: None };
-        match kernel.request_turn_if_idle_admitted(request, slot, admission) {
-            Ok(TurnAdmission::Accepted { turn_id, .. }) => {
-                tracker.notified.extend(ids.iter().cloned().map(|id| (reviewer, id)));
-                tracker.accepted.insert(turn_id, AcceptedWake {
-                    context: ctx, reviewer, ids, notice: block,
-                });
-            }
-            Ok(_) => {}
-            Err(error) => tracing::error!(%error, context_id = %ctx, "reviewer wake: the turn was not requested"),
+        let requested = kernel.request_turn_if_idle_admitted(request, slot, admission);
+        if let Some(TurnAdmission::Accepted { turn_id, .. }) =
+            tracker.faults.check(Fault::Seat(ctx, "request"), "the turn was not requested", requested)
+        {
+            tracker.notified.extend(ids.iter().cloned().map(|id| (reviewer, id)));
+            tracker.accepted.insert(turn_id, AcceptedWake {
+                context: ctx, reviewer, ids, notice: block,
+            });
         }
     }
 }
@@ -390,6 +417,65 @@ mod tests {
         drop(guard);
         let logs = logs.text();
         assert!(logs.contains("reviewer wake") && logs.contains(&request_id), "{logs}");
+        assert!(wake_notices(&h.d, h.reviewer_ctx).is_empty());
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// A fault that persists is logged once per ask, not on every scan, and
+    /// again when the error changes.
+    ///
+    /// Falsified by a second line for the same error, or none for a new one.
+    #[tokio::test]
+    async fn a_persistent_fault_is_logged_once_until_it_changes() {
+        let h = rig().await;
+        let kernel = h.d.kernel();
+        add_ask(&h, h.reviewer, Origin::ShellGate, "ask");
+        let sql = |sql: &str| h.d.kernel_db().lock().conn_for_ledger().execute_batch(sql).unwrap();
+        sql("ALTER TABLE context_slots RENAME TO unreadable_slots");
+        crate::test_logs::pin_interest();
+        let (logs, guard) = crate::test_logs::capture_logs();
+        let mut tracker = Tracker::default();
+        scan(kernel, &mut tracker);
+        scan(kernel, &mut tracker);
+        let lines = |needle: &str| logs.text().lines().filter(|line| line.contains(needle)).count();
+        assert_eq!(lines("no seat was chosen"), 1, "{}", logs.text());
+
+        sql("ALTER TABLE unreadable_slots RENAME TO context_slots");
+        {
+            let mut db = h.d.kernel_db().lock();
+            db.set_character_console_ctx(test_reviewer_principal(), Some(h.reviewer_ctx)).unwrap();
+            db.conn_for_test_mut().execute(
+                "UPDATE characters SET console_ctx = ?1 WHERE principal_id = ?2",
+                rusqlite::params![h.reviewer_ctx.as_bytes().to_vec(), h.actor.as_bytes().to_vec()],
+            ).unwrap();
+        }
+        scan(kernel, &mut tracker);
+        scan(kernel, &mut tracker);
+        drop(guard);
+        assert_eq!(lines("no seat was chosen"), 2, "{}", logs.text());
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// A refusal hold that could not be read is told from one that holds: the
+    /// scan logs it, once.
+    ///
+    /// Falsified by no line, or one per scan.
+    #[tokio::test]
+    async fn an_unreadable_hold_is_logged_once() {
+        let h = rig().await;
+        let kernel = h.d.kernel();
+        add_ask(&h, h.reviewer, Origin::ShellGate, "ask");
+        h.d.kernel_db().lock().conn_for_ledger()
+            .execute_batch("ALTER TABLE turns RENAME TO unreadable_turns")
+            .unwrap();
+        crate::test_logs::pin_interest();
+        let (logs, guard) = crate::test_logs::capture_logs();
+        let mut tracker = Tracker::default();
+        scan(kernel, &mut tracker);
+        scan(kernel, &mut tracker);
+        drop(guard);
+        let logs = logs.text();
+        assert_eq!(logs.lines().filter(|line| line.contains("the last turn was not read")).count(), 1, "{logs}");
         assert!(wake_notices(&h.d, h.reviewer_ctx).is_empty());
         kernel.shutdown_runtime_worker().await.unwrap();
     }
