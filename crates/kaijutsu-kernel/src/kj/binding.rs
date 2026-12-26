@@ -392,7 +392,17 @@ impl KjDispatcher {
         }
 
         let broker = self.kernel().broker();
-        let mut binding = broker.binding(&ctx_id).await.unwrap_or_default();
+        // The whole binding is written back, so a failed read must not stand in
+        // for an empty one.
+        let mut binding = match broker.binding_checked(&ctx_id).await {
+            Ok(binding) => binding,
+            Err(e) => {
+                return KjResult::Err(format!(
+                    "kj binding: nothing changed. The binding of context {} could not be read: {e}",
+                    ctx_id.short()
+                ));
+            }
+        };
         let mut revocation_undo = None;
         if allow {
             binding.grant(cap.clone());
@@ -540,7 +550,10 @@ impl KjDispatcher {
                 Ok(b) => b,
                 Err(e) => return KjResult::Err(format!("kj binding refresh: {e}")),
             };
-            let old = db.get_context_binding(ctx_id).ok().flatten().unwrap_or_default();
+            let old = match db.get_context_binding(ctx_id) {
+                Ok(old) => old.unwrap_or_default(),
+                Err(e) => return KjResult::Err(format!("kj binding refresh: nothing changed. The stored binding could not be read: {e}")),
+            };
             (ctx_id, new, db.context_name(ctx_id), old, table.grants)
         };
         let labels = |b: &crate::mcp::ContextToolBinding| -> Vec<String> { b.capabilities().iter().map(cap_label).collect() };
@@ -824,6 +837,32 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A binding that cannot be read is not an empty one: `allow` and `revoke`
+    /// write the whole loadout back, so both refuse and leave it alone.
+    #[tokio::test]
+    async fn allow_and_revoke_refuse_an_unreadable_binding() {
+        for verb in ["allow", "revoke"] {
+            let d = test_dispatcher().await;
+            let broker = d.kernel().broker();
+            broker.set_db(d.kernel_db().clone()).await;
+            let ctx = register_context(&d, Some("unreadable"), None, PrincipalId::system());
+            let caller = KjCaller { privileged: true, ..caller_with_context(ctx) };
+            let file = Capability::Instance(crate::mcp::InstanceId::new("builtin.file"));
+            let mut binding = crate::mcp::ContextToolBinding::new();
+            binding.grant(file.clone());
+            broker.set_binding(ctx, binding).await.unwrap();
+
+            broker.fail_next_binding_read_for_test();
+            let out = d.dispatch(&argv(&["binding", verb, "builtin.tasks"]), &caller).await;
+            assert!(
+                matches!(&out, KjResult::Err(message) if message.contains("could not be read")),
+                "{verb}: {out:?}"
+            );
+            let stored = d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap();
+            assert_eq!(stored.capabilities(), vec![file], "{verb} must not rewrite the stored binding");
+        }
     }
 
     /// Revoking under a broad `*` refuses instead of reporting a change it

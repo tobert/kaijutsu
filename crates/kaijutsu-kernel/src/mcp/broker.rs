@@ -267,6 +267,9 @@ pub struct Broker {
     resource_parents: Mutex<HashMap<(ContextId, InstanceId, String), BlockId>>,
     /// Builtin hook registry looked up by name (wire omits `Arc<dyn Hook>`).
     builtin_hooks: BuiltinHookRegistry,
+    /// Fails the next binding read once, as a transient database error would.
+    #[cfg(test)]
+    fail_next_binding_read: std::sync::atomic::AtomicBool,
     /// Kernel DB handle for persisting bindings and hooks (`None` = in-memory only).
     db: RwLock<Option<DbHandle>>,
     /// Weak handle to owning kernel (`Weak` breaks `Kernel -> Broker -> Kernel` cycle).
@@ -412,6 +415,8 @@ impl Broker {
             uri_locks: std::sync::Mutex::new(HashMap::new()),
             resource_parents: Mutex::new(HashMap::new()),
             builtin_hooks: BuiltinHookRegistry::new(),
+            #[cfg(test)]
+            fail_next_binding_read: Default::default(),
             db: RwLock::new(None),
             kernel: RwLock::new(None),
             kj_dispatcher: RwLock::new(None),
@@ -1362,6 +1367,11 @@ impl Broker {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_binding_read_for_test(&self) {
+        self.fail_next_binding_read.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Forget every cached binding, so the next read comes from the database.
     #[cfg(test)]
     pub(crate) async fn forget_cached_bindings_for_test(&self) {
@@ -1468,6 +1478,10 @@ impl Broker {
     /// The binding with its checks attached and the generation it is current
     /// at. Never older than a committed prune or binding write.
     async fn binding_with_generation(&self, context_id: &ContextId) -> McpResult<Option<(ContextToolBinding, u64)>> {
+        #[cfg(test)]
+        if self.fail_next_binding_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(McpError::BindingUnavailable { context: *context_id, reason: "injected read failure".into() });
+        }
         if let Some(found) = self.cached_binding(context_id).await? {
             return Ok(Some(found));
         }
@@ -6206,6 +6220,7 @@ mod tests {
                 uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
+                fail_next_binding_read: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
@@ -6487,6 +6502,7 @@ mod tests {
                 uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
+                fail_next_binding_read: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
@@ -8971,6 +8987,7 @@ mod tests {
                 uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
+                fail_next_binding_read: Default::default(),
                 kernel: RwLock::new(None),
                 kj_dispatcher: RwLock::new(None),
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
