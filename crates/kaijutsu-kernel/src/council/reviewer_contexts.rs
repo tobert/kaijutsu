@@ -119,7 +119,7 @@ pub(crate) fn reviewer_context_chain(
         next = match db.route_review(crate::kernel_db::ReviewQuery::ask(context, actor).above(principal)) {
             Ok(routed) => Some(routed.reviewer()),
             Err(KernelDbError::NoReviewerAbove(_)) => None,
-            Err(e) => return Err(format!("the reviewer contexts could not climb the senpai chain: {e}")),
+            Err(e) => return Err(format!("the reviewer contexts could not climb the supervisor chain: {e}")),
         };
     }
     Ok(chain)
