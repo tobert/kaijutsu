@@ -183,6 +183,16 @@ pub struct DocumentEntry {
     activity_stamped_at: AtomicI64,
 }
 
+/// What `replay_document` read for one document.
+struct Replayed {
+    document: BlockDocument,
+    version: u64,
+    last_seq: i64,
+    entries: u64,
+    bytes: u64,
+    has_snapshot: bool,
+}
+
 impl DocumentEntry {
     /// Create a new document entry.
     fn new(
@@ -3605,6 +3615,92 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Build one document from its latest snapshot and the oplog after it.
+    /// Every error is about this document: its rows stay on disk, and nothing
+    /// partial comes back, so a later compaction cannot truncate an op that
+    /// did not apply.
+    fn replay_document(
+        db: &KernelDb,
+        context_id: ContextId,
+        principal_id: PrincipalId,
+    ) -> BlockStoreResult<Replayed> {
+        let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
+        // The snapshot's version is the context version it was taken at.
+        let (mut document, base_seq, base_version) = match db
+            .load_latest_snapshot(context_id)
+            .map_err(db_error)?
+        {
+            Some(row) => {
+                let corrupt = |reason: String| BlockStoreError::CorruptSnapshot { context: context_id, reason };
+                let snapshot = codec::decode::<StoreSnapshot>(&row.state).map_err(|e| corrupt(e.to_string()))?;
+                tracing::debug!(
+                    document_id = %context_id.to_hex(),
+                    blocks = snapshot.blocks.len(),
+                    snap_seq = row.seq,
+                    snap_version = row.version,
+                    "Restored document from snapshot"
+                );
+                let document = BlockDocument::from_snapshot(snapshot, principal_id)
+                    .map_err(|e| corrupt(e.to_string()))?;
+                (document, row.seq, Some(row.version.max(0) as u64))
+            }
+            None => (BlockDocument::new(context_id, principal_id), 0, None),
+        };
+
+        let oplog = db.load_oplog_since(context_id, base_seq).map_err(db_error)?;
+        let mut last_seq = base_seq;
+        let mut bytes = 0;
+        for (seq, payload) in &oplog {
+            let corrupt = |reason: String| BlockStoreError::CorruptOplog { context: context_id, seq: *seq, reason };
+            let ops = codec::decode::<SyncPayload>(payload).map_err(|e| corrupt(e.to_string()))?;
+            document.apply_ops(ops).map_err(|e| corrupt(e.to_string()))?;
+            last_seq = last_seq.max(*seq);
+            bytes += payload.len() as u64;
+        }
+        let entries = oplog.len() as u64;
+        if entries > 0 {
+            tracing::debug!(document_id = %context_id.to_hex(), replayed = entries, last_seq, "Replayed oplog entries");
+        }
+
+        Ok(Replayed {
+            document,
+            // Resume from the snapshot's version plus one per replayed op;
+            // `document.version()` would rewind it.
+            version: base_version.unwrap_or(0) + entries,
+            last_seq,
+            entries,
+            bytes,
+            has_snapshot: base_version.is_some(),
+        })
+    }
+
+    /// The resident entry for a replayed document, with its block rows brought
+    /// in line. An error here is about the database, not the document.
+    fn hydrated_entry(
+        db: &KernelDb,
+        row: &DocumentRow,
+        replayed: Replayed,
+        principal_id: PrincipalId,
+    ) -> BlockStoreResult<DocumentEntry> {
+        let Replayed { document, version, last_seq, entries, bytes, .. } = replayed;
+        if row.doc_kind != DocKind::File {
+            Self::reconcile_block_rows(db, row.document_id, &document, version)?;
+        }
+        Ok(DocumentEntry {
+            doc: document,
+            poisoned: false,
+            kind: row.doc_kind,
+            language: row.language.clone(),
+            version: AtomicU64::new(version),
+            last_agent: RwLock::new(principal_id),
+            sync_generation: AtomicU64::new(0),
+            next_journal_seq: AtomicU64::new(last_seq as u64),
+            uncompacted_count: AtomicU64::new(entries),
+            uncompacted_bytes: AtomicU64::new(bytes),
+            activity_stamped_at: AtomicI64::new(0),
+        })
+    }
+
     /// Load documents from database on startup.
     ///
     /// For each document, loads the latest compaction snapshot (if any) then
@@ -3632,55 +3728,17 @@ impl BlockStore {
 
         for doc in docs {
             let context_id = doc.document_id;
-
-            // Load base snapshot if available. `snap_row.version` is the
-            // context version the snapshot was taken AT — the durable half of
-            // the version this document resumes from (see `base_version`
-            // below).
-            let mut had_snapshot = true;
-            let (mut document, base_seq, base_version) = match db_guard.load_latest_snapshot(context_id) {
-                Ok(Some(snap_row)) => {
-                    match codec::decode::<StoreSnapshot>(&snap_row.state) {
-                        Ok(store_snapshot) => {
-                            tracing::debug!(
-                                document_id = %context_id.to_hex(),
-                                blocks = store_snapshot.blocks.len(),
-                                snap_seq = snap_row.seq,
-                                snap_version = snap_row.version,
-                                "Restored document from snapshot"
-                            );
-                            match BlockDocument::from_snapshot(store_snapshot, principal_id) {
-                                Ok(store) => (store, snap_row.seq, snap_row.version.max(0) as u64),
-                                Err(e) => {
-                                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Failed to restore snapshot, skipping");
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(document_id = %context_id.to_hex(), error = %e, "Failed to deserialize snapshot, skipping");
-                            continue;
-                        }
-                    }
-                }
-                Ok(None) => {
-                    had_snapshot = false;
-                    (BlockDocument::new(context_id, principal_id), 0, 0)
-                }
+            let replayed = match Self::replay_document(&db_guard, context_id, principal_id) {
+                Ok(replayed) => replayed,
                 Err(e) => {
-                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Failed to load snapshot, skipping");
+                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Skipping a document that cannot be loaded; its rows stay on disk");
                     continue;
                 }
             };
 
-            // Replay oplog entries since the snapshot
-            let oplog_entries = db_guard
-                .load_oplog_since(context_id, base_seq)
-                .map_err(|e| BlockStoreError::Db(e.to_string()))?;
-
             // Boot repair: delete empty File documents with no snapshot or oplog, unless
             // a dirty swap marker or referencing context row depends on them.
-            if doc.doc_kind == DocKind::File && !had_snapshot && oplog_entries.is_empty() {
+            if doc.doc_kind == DocKind::File && !replayed.has_snapshot && replayed.entries == 0 {
                 // Two reasons to keep the row anyway, both louder than the
                 // deletion itself: something durable points at this document,
                 // and the sweep must not be what takes it away.
@@ -3719,94 +3777,22 @@ impl BlockStore {
                 }
             }
 
-            let mut max_seq = base_seq;
-            let mut total_bytes: u64 = 0;
-            let mut replayed: u64 = 0;
-            let mut poisoned = false;
-            for (seq, payload_bytes) in &oplog_entries {
-                match codec::decode::<SyncPayload>(payload_bytes) {
-                    Ok(payload) => {
-                        if let Err(e) = document.apply_ops(payload) {
-                            tracing::error!(
-                                document_id = %context_id.to_hex(),
-                                seq = seq,
-                                error = %e,
-                                "Failed to replay oplog entry; skipping document so partial state is not served and unreplayed ops are not truncated"
-                            );
-                            poisoned = true;
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            document_id = %context_id.to_hex(),
-                            seq = seq,
-                            error = %e,
-                            "Failed to deserialize oplog entry; skipping document so partial state is not served and unreplayed ops are not truncated"
-                        );
-                        poisoned = true;
-                        break;
-                    }
-                }
-                // Advance bookkeeping only for entries that actually applied, so
-                // `next_journal_seq` never points past an unreplayed entry — a
-                // later compaction truncates the oplog up to `next_journal_seq`
-                // and would otherwise permanently drop the ops we couldn't replay.
-                max_seq = max_seq.max(*seq);
-                total_bytes += payload_bytes.len() as u64;
-                replayed += 1;
-            }
 
-            // A document whose oplog could not be fully replayed is left out of
-            // the in-memory store entirely (matching the snapshot-failure paths
-            // above) rather than served as coherent-but-partial. Its oplog rows
-            // stay intact on disk for recovery.
-            if poisoned {
-                continue;
-            }
-
-            if !oplog_entries.is_empty() {
-                tracing::debug!(
-                    document_id = %context_id.to_hex(),
-                    replayed = replayed,
-                    max_seq = max_seq,
-                    "Replayed oplog entries"
-                );
-            }
-
-            // Resume version from snapshot version + replayed ops (don't rewind to `document.version()`).
-            let version = base_version + replayed;
-            if doc.doc_kind != DocKind::File {
-                Self::reconcile_block_rows(&db_guard, context_id, &document, version)?;
-            }
-            let entry = DocumentEntry {
-                doc: document,
-                poisoned: false,
-                kind: doc.doc_kind,
-                language: doc.language.clone(),
-                version: AtomicU64::new(version),
-                last_agent: RwLock::new(principal_id),
-                sync_generation: AtomicU64::new(0),
-                next_journal_seq: AtomicU64::new(max_seq as u64),
-                uncompacted_count: AtomicU64::new(replayed),
-                uncompacted_bytes: AtomicU64::new(total_bytes),
-                activity_stamped_at: AtomicI64::new(0),
-            };
-
+            let entry = Self::hydrated_entry(&db_guard, &doc, replayed, principal_id)?;
             self.documents.insert(context_id, entry);
         }
 
         Ok(())
     }
 
-    /// Hydrate one document from the DB. Returns `false` if already loaded or missing;
-    /// errors on corrupt snapshots or oplog entries (leaving DB rows untouched).
     /// Drop a loaded document from memory so a test can exercise the lazy load.
     #[cfg(test)]
     pub(crate) fn evict_for_test(&self, context_id: ContextId) {
         self.documents.remove(&context_id);
     }
 
+    /// Hydrate one document from the DB. Returns `false` if already loaded or missing;
+    /// errors on corrupt snapshots or oplog entries (leaving DB rows untouched).
     pub fn load_one_from_db(&self, context_id: ContextId) -> BlockStoreResult<bool> {
         use dashmap::mapref::entry::Entry;
 
@@ -3832,85 +3818,9 @@ impl BlockStore {
         };
 
         let principal_id = self.principal_id();
-
-        // Load base snapshot if available. `snap_row.version` is the context
-        // version it was taken at — see the version note in `load_from_db`.
-        let (mut document, base_seq, base_version) = match db_guard
-            .load_latest_snapshot(context_id)
-            .map_err(|e| BlockStoreError::Db(e.to_string()))?
-        {
-            Some(snap_row) => {
-                let store_snapshot = codec::decode::<StoreSnapshot>(&snap_row.state).map_err(|e| {
-                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Refusing to load context: snapshot failed to decode");
-                    BlockStoreError::CorruptSnapshot { context: context_id, reason: e.to_string() }
-                })?;
-                tracing::debug!(
-                    document_id = %context_id.to_hex(),
-                    blocks = store_snapshot.blocks.len(),
-                    snap_seq = snap_row.seq,
-                    snap_version = snap_row.version,
-                    "Hydrated document from snapshot"
-                );
-                let store = BlockDocument::from_snapshot(store_snapshot, principal_id).map_err(|e| {
-                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Refusing to load context: snapshot failed to restore");
-                    BlockStoreError::CorruptSnapshot { context: context_id, reason: e.to_string() }
-                })?;
-                (store, snap_row.seq, snap_row.version.max(0) as u64)
-            }
-            None => (BlockDocument::new(context_id, principal_id), 0, 0),
-        };
-
-        // Replay oplog entries since the snapshot
-        let oplog_entries = db_guard
-            .load_oplog_since(context_id, base_seq)
-            .map_err(|e| BlockStoreError::Db(e.to_string()))?;
-
-        let mut max_seq = base_seq;
-        let mut total_bytes: u64 = 0;
-        for (seq, payload_bytes) in &oplog_entries {
-            max_seq = max_seq.max(*seq);
-            total_bytes += payload_bytes.len() as u64;
-            let payload = codec::decode::<SyncPayload>(payload_bytes).map_err(|e| {
-                tracing::error!(document_id = %context_id.to_hex(), seq = seq, error = %e, "Refusing to load context: oplog entry failed to decode");
-                BlockStoreError::CorruptOplog { context: context_id, seq: *seq, reason: e.to_string() }
-            })?;
-            document.apply_ops(payload).map_err(|e| {
-                tracing::error!(document_id = %context_id.to_hex(), seq = seq, error = %e, "Refusing to load context: oplog entry failed to replay");
-                BlockStoreError::CorruptOplog { context: context_id, seq: *seq, reason: e.to_string() }
-            })?;
-        }
-
-        if !oplog_entries.is_empty() {
-            tracing::debug!(
-                document_id = %context_id.to_hex(),
-                replayed = oplog_entries.len(),
-                max_seq = max_seq,
-                "Replayed oplog entries"
-            );
-        }
-
-        // Resume the version rather than restarting it — see `load_from_db`.
-        // Every replayed entry applied (any failure returned above), so the
-        // entry count is the number of mutations since the snapshot.
-        let version = base_version + oplog_entries.len() as u64;
-        if doc.doc_kind != DocKind::File {
-            Self::reconcile_block_rows(&db_guard, context_id, &document, version)?;
-        }
-        let entry = DocumentEntry {
-            doc: document,
-            poisoned: false,
-            kind: doc.doc_kind,
-            language: doc.language.clone(),
-            version: AtomicU64::new(version),
-            last_agent: RwLock::new(principal_id),
-            sync_generation: AtomicU64::new(0),
-            next_journal_seq: AtomicU64::new(max_seq as u64),
-            uncompacted_count: AtomicU64::new(oplog_entries.len() as u64),
-            uncompacted_bytes: AtomicU64::new(total_bytes),
-            activity_stamped_at: AtomicI64::new(0),
-        };
-
-        vacant.insert(entry);
+        let replayed = Self::replay_document(&db_guard, context_id, principal_id)
+            .inspect_err(|e| tracing::error!(document_id = %context_id.to_hex(), error = %e, "Refusing to load context"))?;
+        vacant.insert(Self::hydrated_entry(&db_guard, &doc, replayed, principal_id)?);
         Ok(true)
     }
 
@@ -9271,6 +9181,45 @@ mod tests {
             reloaded.load_one_from_db(healthy).unwrap(),
             "a healthy context in the same database must still load"
         );
+    }
+
+    /// An oplog row SQLite cannot hand back (the wrong column type) is one
+    /// document's corruption: boot skips that document and loads the rest.
+    #[test]
+    fn load_from_db_skips_a_document_with_an_unreadable_oplog_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store, ctx, ws) = fresh_db_store(dir.path());
+        store
+            .insert_block(
+                ctx, None, None, Role::User, BlockKind::Text,
+                "hello", Status::Done, ContentType::Plain,
+            )
+            .unwrap();
+
+        let healthy = ContextId::new();
+        store.create_document(healthy, DocumentKind::Conversation, None).unwrap();
+        store
+            .insert_block(
+                healthy, None, None, Role::User, BlockKind::Text,
+                "fine", Status::Done, ContentType::Plain,
+            )
+            .unwrap();
+        drop(store);
+
+        let raw = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let changed = raw
+            .execute(
+                "UPDATE oplog SET payload = 'not a blob' WHERE document_id = ?1",
+                [ctx.as_bytes().as_slice()],
+            )
+            .unwrap();
+        assert!(changed > 0, "the fixture must damage a row");
+        drop(raw);
+
+        let reloaded = BlockStore::with_db(db, ws, PrincipalId::system());
+        reloaded.load_from_db().expect("one unreadable document must not stop boot");
+        assert!(!reloaded.contains(ctx), "the damaged document stays out of the store");
+        assert!(reloaded.contains(healthy), "the other document loads");
     }
 
     /// The version rides on the event, not on the delivery, so a subscriber can
