@@ -512,6 +512,10 @@ impl RunCheck {
             .map_err(|e| format!("the context's settings could not be read to check what was judged, so nothing ran: {e}"))?;
         let env = inputs.environment();
         for (name, value) in &self.values {
+            // These follow the working directory, which an approval pins.
+            if self.approved && matches!(name.as_str(), "PWD" | "OLDPWD") {
+                continue;
+            }
             if env.get(name) != value.as_ref() {
                 return Err(self.changed(name));
             }

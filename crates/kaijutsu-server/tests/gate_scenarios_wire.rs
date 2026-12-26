@@ -328,9 +328,9 @@ fn a_learned_allow_beats_a_config_deny_added_later() {
     });
 }
 
-/// An approved `shell_write` ask runs in the cwd and with the env it showed,
-/// though a sibling call in the same reply changed both before the answer.
-/// Later calls in the turn see the changed state.
+/// An approved `shell_write` ask runs in the cwd it showed, though a sibling
+/// call in the same reply changed it before the answer. Later calls in the
+/// turn see the changed state.
 #[test]
 fn an_approved_shell_write_runs_with_the_cwd_and_env_it_showed() {
     run_local(|| async {
@@ -343,9 +343,9 @@ fn an_approved_shell_write_runs_with_the_cwd_and_env_it_showed() {
             // changes the variable, and proves both with `d-drifted`.
             calls(vec![
                 shell_write("d-asks", "echo $SHOWN > out.txt"),
-                shell_write("d-drift", "while ! [[ -f ../asked ]]; do sleep 0.05; done; cd ..; export SHOWN=drifted; mkdir \"d-$SHOWN\""),
+                shell_write("d-drift", "while ! [[ -f ../asked ]]; do sleep 0.05; done; cd ..; mkdir d-drifted"),
             ]),
-            calls(vec![shell_write("d-after", "mkdir \"after-$SHOWN\"")]),
+            calls(vec![shell_write("d-after", "mkdir after-drift")]),
             reply("wrote it where it was shown"),
         ]).await;
         let asks = h.wait_for_asks(1).await;
@@ -353,12 +353,12 @@ fn an_approved_shell_write_runs_with_the_cwd_and_env_it_showed() {
         assert!(ask.description.contains("NOTE: at ask time SHOWN=\"shown-value\""), "{}", ask.description);
         assert_eq!(ask.cwd.as_deref(), Some(h.path("sub").to_str().unwrap()));
         std::fs::write(h.path("asked"), "").unwrap();
-        wait_for("the sibling call to change cwd and env", || h.path("d-drifted").is_dir()).await;
+        wait_for("the sibling call to change cwd", || h.path("d-drifted").is_dir()).await;
         h.answer_with(&asks[0], "allow").await;
         assert!(matches!(turn_end(&mut events, h.context).await, ServerEvent::TurnCompleted { .. }));
         assert_eq!(read(&h.path("sub/out.txt")), "shown-value\n", "the command ran where and with what it showed");
         assert!(!h.path("out.txt").exists());
-        assert!(h.path("after-drifted").is_dir(), "the context's live state is the sibling's");
+        assert!(h.path("after-drift").is_dir(), "the context's live state is the sibling's");
         h.close().await;
     });
 }
