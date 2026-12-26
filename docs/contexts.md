@@ -234,9 +234,10 @@ the default performer once with `kj character create 'kjc' --rc 'mcp'` in
 kaish. In `gate.toml`, its rules go under `[character.kjc]`.
 
 - `kjc kj context info 'release notes'` passes the verb and its arguments
-  separately. Quote each literal for the host shell. Use `--help` for usage:
-  `kjc kj context info 'help'` looks up the label `help`. Put `--` before
-  flag-shaped operands, as in `kjc kj context info -- '--confirm'`.
+  separately. Quote each literal for the host shell. For usage, run
+  `kjc kj context info --help`. The command `kjc kj context info 'help'`
+  looks up a context labeled `help`. Put `--` before flag-shaped operands,
+  as in `kjc kj context info -- '--confirm'`.
 - `kjc --context 'console' kj --json character list` prints the RPC result's
   `.data` (here, ids). A flag after the verb goes to that command:
   `kjc --context 'console' kj --json character list --json` asks for rows

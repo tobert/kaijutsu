@@ -79,15 +79,14 @@ pub fn extract_all_named_args(argv: &[String], names: &[&str]) -> Vec<String> {
     values
 }
 
-/// Keep `kj context help` and an extra `help` after a complete command as
-/// shortcuts. Give clap first choice: a positional, flag value or trailing
-/// message that accepts `help` must reach its handler unchanged.
+/// Keep `kj help`, `kj context help` and an extra `help` after a complete
+/// command as shortcuts. Give clap first choice: a positional, flag value
+/// or trailing message that accepts `help` must reach its handler unchanged.
 pub fn normalize_trailing_help(argv: &[String]) -> Vec<String> {
     use clap::error::ErrorKind;
     let mut out = argv.to_vec();
     if let Some(last) = out.last_mut()
         && last == "help"
-        && argv.len() > 1
         && !argv.iter().any(|word| word == "--")
         && let Err(error) = super::kj_command().try_get_matches_from(argv)
         && matches!(error.kind(), ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument)

@@ -233,10 +233,9 @@ pub enum ClassifyError {
 
 /// The effect of running `kj <argv>`, from the verb's own declaration.
 ///
-/// `argv` is the kj argv without the leading `kj`, with or without the root
-/// `--confirm`/`--json` flags (both are stripped before the parse, the way
-/// the builtin strips them before dispatch). Runs no handler and touches no
-/// kernel state.
+/// `argv` omits the leading `kj`. Strip root `--confirm` and `--json` flags
+/// up to `--` before normalizing trailing `help` and parsing with clap.
+/// Runs no handler and touches no kernel state.
 pub fn classify(argv: &[String]) -> Result<Effect, ClassifyError> {
     let matches = cached_kj_args_command().try_get_matches_from(parser_argv(argv))?;
     let parsed = KjArgs::from_arg_matches(&matches)?;
@@ -284,10 +283,9 @@ const QUIET_READS: &[(&str, &[&str])] = &[
 
 /// Whether `argv` only asks for help: the dispatcher's own `help` text, which
 /// names no work, or a verb's own `--help` / `-h` / trailing `help`, which the
-/// verb's parser answers before any handler runs. The test is the same parse
-/// the verbs use ([`super::parse::normalize_trailing_help`], then clap), so an
-/// argv that the parser would not stop at is not a help request: a value that
-/// spells `help` (`--name help`) runs as the command it is.
+/// verb's parser answers before any handler runs. As in [`classify`], strip
+/// root flags only before `--`, then normalize trailing `help`. A `help`
+/// that clap accepts as a value or operand is not a help request.
 pub fn is_help_request(argv: &[String]) -> bool {
     // The dispatcher answers these before it looks at any verb, ignoring the rest.
     let argv = parser_argv(argv);

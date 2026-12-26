@@ -817,6 +817,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_only_shell_renders_the_kj_command_map() {
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let dir = tempfile::tempdir().unwrap();
+        let shell = read_only_shell_rooted_at(&d, "readonly-help", dir.path()).await;
+        let help = shell.execute_with_options("kj help", ExecuteOptions::default()).await.unwrap();
+        assert!(help.ok(), "{help:?}");
+        assert!(help.text_out().contains("kj whoami"), "{help:?}");
+    }
+
+    #[tokio::test]
     async fn read_only_model_shell_refuses_mutating_tools_and_editor_keys() {
         use crate::mcp::{CallContext, KernelCallParams, InstanceId};
         use crate::vfs::VfsOps;
@@ -833,6 +844,7 @@ mod tests {
         let call_context = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
         let mut wrong = Vec::new();
         for command in [
+            "kj context create 'help'".to_string(),
             "kj block create --role user --kind text --content readonly-must-not-write".to_string(),
             "kj block $(echo create) --role user --kind text --content readonly-must-not-write".to_string(),
             "kj block create --confirm --role user --kind text --content readonly-must-not-write".to_string(),
@@ -860,7 +872,7 @@ mod tests {
         assert_eq!(d.kernel().editor_list().len(), 1, "refused vi must not allocate sessions");
         let mut failed_reads = Vec::new();
         for command in ["kj context list", "kj block list", "kj vi open --help", "cat /config/kernel/readonly-editor.txt",
-            "kj help", "kj context create help", "kj synth status", "kj synth help", "kj synth --help"] {
+            "kj help", "kj context create --help", "kj synth status", "kj synth help", "kj synth --help"] {
             let result = d.kernel().broker().call_tool(KernelCallParams {
                 instance: InstanceId::new(crate::mcp::servers::shell::ShellServer::INSTANCE_READONLY), tool: "shell_readonly".into(),
                 arguments: serde_json::json!({"command": command, "run_in_background": false}),
