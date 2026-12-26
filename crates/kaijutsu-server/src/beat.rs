@@ -1866,11 +1866,16 @@ impl BeatScheduler {
                 };
                 attachments
                     .into_iter()
-                    .filter(|att| {
-                        db.get_context(att.context_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|ctx| !ctx.is_archived() && ctx.concluded_at.is_none())
+                    .filter(|att| match db.get_context(att.context_id) {
+                        Ok(ctx) => ctx.is_some_and(|ctx| !ctx.is_archived() && ctx.concluded_at.is_none()),
+                        Err(e) => {
+                            log::error!(
+                                "beat: autostart track '{}' cannot read context {}: {e}; not attached",
+                                row.track_id,
+                                att.context_id.short()
+                            );
+                            false
+                        }
                     })
                     .collect::<Vec<_>>()
             };
@@ -5865,5 +5870,55 @@ mod tests {
         assert!(snap[0].playing);
         assert_eq!(snap[0].attached, vec![ctx_watch]);
         assert!(sched.next_wake().is_some(), "resumed watch is scheduled to beat");
+    }
+
+    /// Records this thread's `log` messages.
+    struct ThreadLog;
+
+    thread_local! {
+        static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    impl log::Log for ThreadLog {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            LOGGED.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+        }
+        fn flush(&self) {}
+    }
+
+    #[tokio::test]
+    async fn restore_autostart_tracks_reports_a_context_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        let (kernel, documents, db, ctx) =
+            db_backed_kernel_and_docs_in(kaijutsu_kernel::kernel_db::KernelDb::open(&path).unwrap()).await;
+        let watch = TrackId::new("banto-watch").unwrap();
+        {
+            let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+            sched.attach(watch.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+            sched.play(&watch, Instant::now());
+        }
+        assert!(db.lock().set_track_autostart("banto-watch", true).unwrap());
+        let changed = rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE contexts SET created_at = 'not a time'", [])
+            .unwrap();
+        assert!(changed > 0);
+        assert!(db.lock().get_context(ctx).is_err(), "the row is unreadable");
+
+        log::set_logger(&ThreadLog).expect("no other logger in this test binary");
+        log::set_max_level(log::LevelFilter::Trace);
+        let mut sched = BeatScheduler::new(kernel.clone(), documents);
+        let resumed = sched.restore_autostart_tracks(Instant::now());
+
+        assert!(resumed.is_empty(), "an unreadable context is not attached");
+        let logged = LOGGED.with_borrow(|lines| lines.join("\n"));
+        assert!(
+            logged.contains(&ctx.short().to_string()) && logged.contains("banto-watch"),
+            "the read error was dropped; logged: {logged}"
+        );
     }
 }
