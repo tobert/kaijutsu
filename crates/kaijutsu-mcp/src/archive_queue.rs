@@ -17,7 +17,9 @@ use kaijutsu_types::{ContextId, RefusalKind};
 use tokio::task::JoinSet;
 
 /// Where a queued archive goes: the kernel, or a test's stand-in.
-pub(crate) trait ArchiveSink: Send + Sync + 'static {
+pub trait ArchiveSink: Send + Sync + 'static {
+    /// Whether nothing is left to archive: the context is archived, or the
+    /// kernel no longer lists it. A restarted kernel lists no archived context.
     fn is_archived(&self, id: ContextId) -> impl Future<Output = Result<bool, ArchiveError>> + Send;
     fn archive(&self, id: ContextId) -> impl Future<Output = Result<(), ArchiveError>> + Send;
 }
@@ -25,7 +27,7 @@ pub(crate) trait ArchiveSink: Send + Sync + 'static {
 impl ArchiveSink for ActorHandle {
     async fn is_archived(&self, id: ContextId) -> Result<bool, ArchiveError> {
         let contexts = self.list_contexts().await.map_err(ArchiveError::List)?;
-        Ok(contexts.iter().any(|context| context.id == id && context.archived))
+        Ok(contexts.iter().find(|context| context.id == id).is_none_or(|context| context.archived))
     }
 
     async fn archive(&self, id: ContextId) -> Result<(), ArchiveError> {

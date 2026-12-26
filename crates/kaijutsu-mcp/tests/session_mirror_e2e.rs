@@ -425,6 +425,48 @@ fn after_a_kernel_restart_the_next_event_reattaches_to_the_same_context() {
     });
 }
 
+/// A restarted kernel leaves archived contexts out of its list, so a queued
+/// archive reads an absent context as finished.
+#[test]
+fn a_restarted_kernel_still_reads_an_archived_context_as_archived() {
+    use kaijutsu_mcp::archive_queue::ArchiveSink;
+    run_local(async {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let config = kaijutsu_server::SshServerConfig::ephemeral(addr.port());
+        seed_mcp_character(&config);
+        let key = kaijutsu_client::KeySource::InMemory(config.root_key());
+        let first_server = spawn_server(socket, config.clone());
+        tokio::task::yield_now().await;
+
+        let mcp = connect_with(addr, key, None, Some(MCP_CHARACTER));
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "delegate")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-gone0001", "Explore")).await);
+        let child = remote(&mcp).bound_subagent("claude-code", SID, "agent-gone0001").await.unwrap().context_id;
+        let actor = &remote(&mcp).actor;
+        assert!(!actor.is_archived(child).await.unwrap(), "a live context is not archived");
+        actor.archive_context_from_parent(child).await.unwrap();
+        assert!(actor.is_archived(child).await.unwrap());
+
+        let epoch_before = actor.connection_epoch();
+        first_server.abort();
+        let _ = first_server.await;
+        let rebound = tokio::net::TcpListener::bind(addr).await.expect("rebind the kernel's port");
+        let _second_server = spawn_server(rebound, config.clone());
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while actor.connection_epoch() == epoch_before || actor.list_contexts().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the actor reconnects");
+
+        assert!(actor.is_archived(child).await.unwrap(), "an archived context reads as archived after a restart");
+    });
+}
+
 /// The context is created from this process's cwd on this machine's host.
 #[test]
 fn a_new_context_records_this_hosts_name_and_directory() {
