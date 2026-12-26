@@ -287,14 +287,15 @@ fn measure_block_rows(
 ) -> usize {
     let palette = app.palette;
     if !item.collapsed && app.kitty.enabled && is_settled(block) {
-        let ver = crate::present::block_version(block, item.collapsed);
+        let ver = crate::present::block_version(block, app.revision_for(block), item.collapsed);
         if let Some(entry) = app.inline_scores.measure(block, ver, width, app.kitty.cell_px, &palette) {
             return usize::from(item.show_divider) + entry.total_rows;
         }
     }
     let view = block_view(item, performer, block);
     let lineage = app.lineage_for(block);
-    let view = crate::present::BlockView { lineage, ..view };
+    let revision = app.revision_for(block);
+    let view = crate::present::BlockView { lineage, revision, ..view };
     app.wrap.lines(block, &view, width, &palette).len()
 }
 
@@ -314,9 +315,10 @@ fn render_block_window_slice(
     let palette = app.palette;
     let view = block_view(item, performer, block);
     let lineage = app.lineage_for(block);
-    let view = crate::present::BlockView { lineage, ..view };
+    let revision = app.revision_for(block);
+    let view = crate::present::BlockView { lineage, revision, ..view };
     if !item.collapsed && app.kitty.enabled && is_settled(block) {
-        let ver = crate::present::block_version(block, item.collapsed);
+        let ver = crate::present::block_version(block, view.revision, item.collapsed);
         let entry = app
             .inline_scores
             .measure(block, ver, width, app.kitty.cell_px, &palette)
@@ -369,9 +371,10 @@ fn render_block_plain_lines(
     let palette = app.palette;
     let view = block_view(item, performer, block);
     let lineage = app.lineage_for(block);
-    let view = crate::present::BlockView { lineage, ..view };
+    let revision = app.revision_for(block);
+    let view = crate::present::BlockView { lineage, revision, ..view };
     if !item.collapsed && app.kitty.enabled && is_settled(block) {
-        let ver = crate::present::block_version(block, item.collapsed);
+        let ver = crate::present::block_version(block, view.revision, item.collapsed);
         if let Some(entry) = app.inline_scores.measure(block, ver, width, app.kitty.cell_px, &palette) {
             let mut lines = entry.render_plain_lines();
             if item.show_divider {
@@ -559,9 +562,9 @@ pub fn transcript_height(app: &mut App, width: u16) -> usize {
     usize::from(split_rows(app.screen_rows, band, overlay).0).max(1)
 }
 
-/// The view a planned block renders through, lineage left empty for the
-/// caller to fill — it needs `app` immutably, and the wrap cache is a
-/// mutable borrow that cannot overlap it.
+/// The view a planned block renders through, lineage and revision left empty
+/// for the caller to fill — they need `app` immutably, and the wrap cache is
+/// a mutable borrow that cannot overlap it.
 fn block_view<'a>(
     item: &'a BlockPlan,
     performer: &'a str,
@@ -580,6 +583,7 @@ fn block_view<'a>(
         show_divider: item.show_divider,
         tool,
         lineage: Vec::new(),
+        revision: 0,
         collapsed: item.collapsed,
         local_ctx: Some(block.id.context_id),
     }
@@ -1081,6 +1085,60 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    fn feed(app: &mut App, id: ContextId, version: u64, change: kaijutsu_client::ContextChange) {
+        let delivery = kaijutsu_client::ContextDelivery {
+            context_id: id,
+            events: vec![kaijutsu_client::context_feed::VersionedChange { version, change }],
+            version,
+        };
+        app.views.get_mut(&id).expect("a view").mirror.receive(delivery).expect("delivery applies");
+    }
+
+    /// A replacement of the same length still redraws the block.
+    #[test]
+    fn a_same_length_replacement_redraws_the_block() {
+        let (mut app, id) = fixture();
+        let target = app.views[&id].mirror.blocks()[1].id;
+        let drawn = text_of(&transcript_window(&mut app, 80, 20)).join("\n");
+        assert!(drawn.contains("rename and getattr share the cause."), "{drawn}");
+
+        feed(&mut app, id, 2, kaijutsu_client::ContextChange::TextReplaced {
+            block_id: target,
+            content: "rename and getattr share the CAUSE.".into(),
+        });
+        let drawn = text_of(&transcript_window(&mut app, 80, 20)).join("\n");
+        assert!(drawn.contains("share the CAUSE."), "stale wrap: {drawn}");
+    }
+
+    /// Stderr, which arrives as metadata, redraws the same way.
+    #[test]
+    fn a_same_length_stderr_change_redraws_the_block() {
+        let (mut app, id) = fixture();
+        let mut result = block(id, 3, BlockKind::ToolResult, Role::Tool, Status::Done, "out");
+        result.stderr = Some("first".into());
+        let target = result.id;
+        snapshot(&mut app, id, vec![result.clone()]);
+        let drawn = text_of(&transcript_window(&mut app, 80, 20)).join("\n");
+        assert!(drawn.contains("first"), "{drawn}");
+
+        let metadata = kaijutsu_types::BlockMetadata {
+            exit_code: result.exit_code,
+            is_error: result.is_error,
+            content_type: result.content_type,
+            ephemeral: result.ephemeral,
+            tool_use_id: result.tool_use_id.clone(),
+            stderr: Some("other".into()),
+            task_status: result.task_status,
+            summary: result.summary.clone(),
+        };
+        feed(&mut app, id, 2, kaijutsu_client::ContextChange::MetadataChanged {
+            block_id: target,
+            metadata: Box::new(metadata),
+        });
+        let drawn = text_of(&transcript_window(&mut app, 80, 20)).join("\n");
+        assert!(drawn.contains("other"), "stale wrap: {drawn}");
     }
 
     /// The whole transcript at `width`, as plain text: a window taller than

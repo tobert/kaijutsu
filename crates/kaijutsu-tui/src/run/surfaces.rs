@@ -1,5 +1,6 @@
 //! The full-screen surfaces: the editor pushes and the diff viewer.
 
+use kaijutsu_present::diff::{OpenAs, openable_diff};
 use anyhow::{Context, Result};
 use kaijutsu_client::ServerEvent;
 use kaijutsu_types::ContextId;
@@ -127,15 +128,14 @@ pub(super) fn act_open_diff(app: &mut App, width: u16) {
 /// is, so closing the viewer returns the reader to the line they left.
 ///
 /// Nothing on the wire opens a diff view: `kj diff` authors a
-/// `ContentType::Diff` block and the client decides. The rule is the app's
-/// [`crate::diff::openable_diff`], so the two clients never disagree about
-/// what is a diff.
+/// `ContentType::Diff` block and the client decides, by the rule in
+/// [`kaijutsu_present::diff`].
 fn open_diff(app: &mut App, width: u16) -> Option<crate::diff::DiffScreen> {
     let target = render::reader_target(app, width, |_, b| {
-        crate::diff::openable_diff(b.content_type, &b.content).is_some()
+        openable_diff(b.kind, b.content_type, &b.content).is_some()
     })?;
     let block = app.current_view()?.mirror.block(&target)?;
-    let how = crate::diff::openable_diff(block.content_type, &block.content)?;
+    let how = openable_diff(block.kind, block.content_type, &block.content)?;
     let title = format!("block #{}", block.id.seq);
     Some(match crate::diff::parse_open(&how, &block.content) {
         Ok(model) => crate::diff::DiffScreen::new(title, &model, &app.palette),
@@ -193,7 +193,7 @@ pub(super) async fn open_kj_diff(
             result.stderr.trim()
         );
     }
-    let how = crate::diff::OpenAs::Declared;
+    let how = OpenAs::Declared;
     app.screen = ScreenMode::Diff(match crate::diff::parse_open(&how, &result.stdout) {
         Ok(model) => crate::diff::DiffScreen::new(title, &model, &app.palette),
         Err(e) => {
@@ -331,6 +331,46 @@ mod tests {
         act_open_diff(&mut app, 80);
         assert!(matches!(app.screen, ScreenMode::Conversation), "nothing opened");
         assert_eq!(app.notice(), Some("no diff block at or above this line"));
+    }
+
+    /// The app's rule for what is a diff, through `Ctrl+A v`.
+    #[test]
+    fn the_diff_viewer_opens_on_the_blocks_the_app_calls_diffs() {
+        use kaijutsu_types::{BlockKind, BlockSnapshotBuilder, ContentType, Role, Status};
+        const PATCH: &str = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let fenced = format!("```diff\n{PATCH}```\n");
+        let shell = format!("{PATCH}[exit 1]");
+        let preamble = format!("here is the change\n{PATCH}");
+        let cases = [
+            ("a fenced diff in markdown", BlockKind::Text, ContentType::Markdown, &fenced, true),
+            ("a shell result with an exit marker", BlockKind::ToolResult, ContentType::Plain, &shell, true),
+            ("prose ahead of a patch", BlockKind::Text, ContentType::Plain, &preamble, false),
+        ];
+        for (case, kind, content_type, text, opens) in cases {
+            let id = ContextId::new();
+            let mut block = BlockSnapshotBuilder::new(BlockId::new(id, PrincipalId::new(), 1), kind)
+                .role(Role::Model)
+                .status(Status::Done)
+                .content(text.as_str())
+                .build();
+            block.content_type = content_type;
+            let mut app = App::new("amy");
+            app.screen_rows = 12;
+            let mut mirror = ContextMirror::new(id);
+            mirror.apply_snapshot(vec![block], 1).expect("snapshot applies");
+            app.views.insert(id, ContextView::new(mirror));
+            app.switch_to(id);
+            act_open_diff(&mut app, 80);
+            assert_eq!(diff_title(&app).is_some(), opens, "{case}: {:?}", app.notice());
+            if let ScreenMode::Diff(screen) = &mut app.screen {
+                let drawn = screen
+                    .frame(10, &app.palette)
+                    .iter()
+                    .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+                    .collect::<String>();
+                assert!(!drawn.contains("does not parse") && !drawn.contains("[exit 1]"), "{case}: {drawn}");
+            }
+        }
     }
 
     /// A context with no diff block says so on the tail.

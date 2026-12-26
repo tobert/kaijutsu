@@ -18,6 +18,7 @@ kaish = ["dep:kaish-kernel", "dep:kaish-types"]
 
 [dependencies]
 kaijutsu-types.workspace = true
+kaijutsu-diff.workspace = true
 kaijutsu-audio.workspace = true
 kaijutsu-hyoushigi.workspace = true
 pulldown-cmark.workspace = true

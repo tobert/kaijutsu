@@ -4355,6 +4355,7 @@ name = "kaijutsu-present"
 version = "0.1.0"
 dependencies = [
  "kaijutsu-audio",
+ "kaijutsu-diff",
  "kaijutsu-hyoushigi",
  "kaijutsu-types",
  "kaish-kernel",

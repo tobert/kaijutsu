@@ -8,6 +8,7 @@ pub mod asks;
 pub mod beats;
 pub mod board;
 pub mod context;
+pub mod diff;
 pub mod fold;
 pub mod format;
 #[cfg(feature = "kaish")]

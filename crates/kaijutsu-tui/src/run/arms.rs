@@ -97,11 +97,7 @@ pub(super) async fn on_input(
                     }
                     crate::repl::ReplKeyOutcome::Interrupt => {
                         if let Some(ref repl) = app.repl {
-                            let repl_id = repl.repl_id;
-                            let actor = bridge.actor().clone();
-                            tokio::task::spawn_local(async move {
-                                let _ = actor.repl_interrupt(repl_id).await;
-                            });
+                            spawn_repl_interrupt(bridge.actor().clone(), repl.repl_id, ls.repl.tx.clone());
                         }
                     }
                     crate::repl::ReplKeyOutcome::ResumeClient => {
@@ -199,6 +195,26 @@ pub(super) async fn on_input(
     Ok(())
 }
 
+/// Ask the kernel to interrupt the REPL's command without blocking the loop;
+/// the answer lands as [`super::ReplLanded::Interrupted`].
+fn spawn_repl_interrupt(
+    actor: kaijutsu_client::ActorHandle,
+    repl_id: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<super::ReplLanded>,
+) {
+    tokio::task::spawn_local(async move {
+        let result = actor.repl_interrupt(repl_id).await.map_err(|e| e.to_string());
+        let _ = tx.send(super::ReplLanded::Interrupted { result });
+    });
+}
+
+/// Show an interrupt that did not reach the kernel.
+pub(super) fn land_repl_interrupt(app: &mut App, result: std::result::Result<bool, String>) {
+    if let Err(err) = result {
+        app.note(format!("repl interrupt failed: {err}"));
+    }
+}
+
 /// One kernel event off the actor's broadcast, or the lag or close that
 /// stands in for it.
 pub(super) async fn on_server_event(
@@ -218,10 +234,16 @@ pub(super) async fn on_server_event(
             app.forget_turn_liveness();
             refresh.wanted = true;
             refresh.interval.reset_immediately();
-            if let Ok(cells) = bridge.actor().registers_get().await {
-                let _ = app.compose.replace_registers(&cells);
-            }
-            app.note(format!("{n} kernel events lost; refreshing turn activity and registers"));
+            let registers = match bridge.actor().registers_get().await {
+                Ok(cells) => app.compose.replace_registers(&cells),
+                Err(err) => Err(err.to_string()),
+            };
+            app.note(match registers {
+                Ok(()) => format!("{n} kernel events lost; refreshing turn activity and registers"),
+                Err(err) => format!(
+                    "{n} kernel events lost; refreshing turn activity; registers not refreshed: {err}"
+                ),
+            });
             frame.dirty = true;
             return;
         }
@@ -500,6 +522,36 @@ mod tests {
 
     fn refresh_state() -> super::super::Refresh {
         super::super::Refresh { interval: tokio::time::interval(Duration::from_secs(5)), task: None, wanted: false }
+    }
+
+    /// A person who pressed the interrupt key is told when it did not arrive.
+    #[test]
+    fn a_failed_repl_interrupt_is_shown() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let (actor, commands) = kaijutsu_client::ActorHandle::never_answers_for_test();
+            drop(commands);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            spawn_repl_interrupt(actor, 7, tx);
+            let Some(super::super::ReplLanded::Interrupted { result }) = rx.recv().await else {
+                panic!("the interrupt's answer lands");
+            };
+            let mut app = App::new("amy");
+            land_repl_interrupt(&mut app, result);
+            let note = app.notice().unwrap_or_default();
+            assert!(note.starts_with("repl interrupt failed"), "{note:?}");
+        });
+    }
+
+    #[tokio::test]
+    async fn a_failed_register_refresh_after_lost_events_is_shown() {
+        let bridge = KernelBridge::never_answers_for_test();
+        let mut app = App::new("player");
+        let (mut frame, mut refresh) = (frame(), refresh_state());
+        let lag = Err(tokio::sync::broadcast::error::RecvError::Lagged(3));
+        on_server_event(&bridge, &mut app, &mut frame, &mut refresh, lag).await;
+        let note = app.notice().unwrap_or_default();
+        assert!(note.contains("registers not refreshed"), "{note:?}");
     }
 
     #[tokio::test]

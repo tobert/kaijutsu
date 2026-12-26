@@ -5,6 +5,7 @@
 //! `Ctrl+A` seat chords live. Pure state + rendering + key handling; RPC calls
 //! live in `run/`.
 
+use kaijutsu_present::kaish::compact_path;
 use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -182,16 +183,7 @@ impl ReplState {
         let home = HOME.get_or_init(|| {
             dirs::home_dir().and_then(|p| p.into_os_string().into_string().ok())
         });
-        if let Some(home) = home.as_deref()
-            && let Some(rest) = self.cwd.strip_prefix(home)
-        {
-            return if rest.is_empty() {
-                "~".to_string()
-            } else {
-                format!("~{rest}")
-            };
-        }
-        self.cwd.clone()
+        compact_path(&self.cwd, home.as_deref(), usize::MAX)
     }
 
     /// Toggle fold on the most recent entry with output (expanded by default,
@@ -700,7 +692,7 @@ impl ReplState {
         }
         let cwd_cap = (w / 2).clamp(12, 40);
         let short = self.short_cwd();
-        let cwd = compact_path(&short, cwd_cap);
+        let cwd = compact_path(&short, None, cwd_cap);
         let bg = self.running_bg_jobs();
 
         let mut spans: Vec<Span<'static>> = Vec::new();
@@ -743,36 +735,6 @@ impl ReplState {
 
 fn has_output(entry: &ReplEntry) -> bool {
     !entry.stdout.is_empty() || !entry.stderr.is_empty()
-}
-
-/// Shorten a path from the middle when wider than `max_cols`, keeping a leading
-/// `~/` or `/` anchor and the trailing leaf components (`~/…/crates/kaijutsu-tui`).
-fn compact_path(path: &str, max_cols: usize) -> String {
-    if display_width(path) <= max_cols {
-        return path.to_string();
-    }
-    let (prefix, rest) = if let Some(r) = path.strip_prefix("~/") {
-        ("~/", r)
-    } else if let Some(r) = path.strip_prefix('/') {
-        ("/", r)
-    } else {
-        ("", path)
-    };
-    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() >= 2 {
-        for keep in (1..parts.len()).rev() {
-            let tail = parts[parts.len() - keep..].join("/");
-            let candidate = if prefix.is_empty() {
-                format!("…/{tail}")
-            } else {
-                format!("{prefix}…/{tail}")
-            };
-            if display_width(&candidate) <= max_cols {
-                return candidate;
-            }
-        }
-    }
-    ellipsize(path, max_cols)
 }
 
 /// Hard-wrap a single line to at most `max_cols` display columns.
@@ -880,6 +842,24 @@ mod tests {
 
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    /// `$HOME` collapses to `~` at a path boundary only, and a path of wide
+    /// glyphs is shortened by columns.
+    #[test]
+    fn the_cwd_collapses_home_at_a_path_boundary_and_fits_its_columns() {
+        let home = dirs::home_dir().expect("a home directory").display().to_string();
+        let home = home.trim_end_matches('/');
+        let mut repl = ReplState::from_snapshot(snap(), "kaijutsu-tui".into());
+        repl.cwd = format!("{home}/src");
+        assert_eq!(repl.short_cwd(), "~/src");
+        repl.cwd = format!("{home}x/src");
+        assert_eq!(repl.short_cwd(), format!("{home}x/src"), "a sibling of home is not under it");
+
+        repl.cwd = "/work/漢字漢字/crates/漢字".into();
+        let drawn = repl.render_separator(30, &Palette::builtin());
+        let text = drawn.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert!(display_width(&text) <= 30 && text.contains("…/"), "{text:?}");
     }
 
     #[test]

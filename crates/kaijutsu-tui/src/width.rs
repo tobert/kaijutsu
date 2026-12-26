@@ -7,6 +7,9 @@
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// The shared cut: to `width` columns, with `…` when anything was lost.
+pub(crate) use kaijutsu_present::kaish::ellipsize_cols as ellipsize;
+
 /// The display column width of a string.
 pub(crate) fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
@@ -25,19 +28,6 @@ pub(crate) fn clip_cols(s: &str, max_cols: usize) -> String {
         out.push(ch);
         cols += w;
     }
-    out
-}
-
-/// Cut to `width` columns, marking the cut with `…` when anything was lost.
-pub(crate) fn ellipsize(s: &str, width: usize) -> String {
-    if display_width(s) <= width {
-        return s.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut out = clip_cols(s, width - 1);
-    out.push('…');
     out
 }
 
