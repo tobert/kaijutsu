@@ -13,6 +13,11 @@
 //! (`binding::is_context_scoped`), so no other context sees its tools, and a
 //! fork does not inherit the grant.
 //!
+//! [`declare`](ContextMcpServers::declare) starts the programs it is given.
+//! The caller decides who may ask; the server's `declareContextMcpServers`
+//! takes the context owner's `user` key, or a performer of the context that
+//! holds `exec`.
+//!
 //! An owner is the connection that declared the server. A declaration
 //! replaces that owner's whole set for the context: a name it no longer
 //! lists loses this owner. A server stops when its last owner withdraws it
@@ -197,6 +202,14 @@ impl ContextMcpServers {
             ));
         }
         let entries = &mut state.entries;
+
+        // Ask for every grant before anything starts.
+        for spec in &specs {
+            broker
+                .check_bind(context, &context_instance_id(context, &spec.name))
+                .await
+                .map_err(|e| ContextMcpError::Broker { name: spec.name.clone(), reason: e.to_string() })?;
+        }
 
         // Start what is new or changed, before touching any state.
         let mut started: Vec<(ContextMcpServerSpec, ExternalMcpServer)> = Vec::new();
