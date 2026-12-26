@@ -5635,36 +5635,74 @@ async fn the_judge_reads_the_value_that_picks_a_subcommand() {
     rig.finish().await;
 }
 
-/// Everyday submissions reach the judge, or a static allow, and never a
-/// person.
+/// Everyday submissions under the shipped `gate.toml`: each reaches the
+/// judges or a built-in rule and none waits for a person. Each row is the
+/// calls with a chat guardian, and the decisions calls with a decisions
+/// guardian, a second one and a reviewer that all find it fine.
 #[tokio::test]
 async fn everyday_submissions_are_judged_not_held() {
     let heredoc = format!("cat > /work/notes.md <<'EOF'\n{}\nEOF", "A line of notes.\n".repeat(400));
-    let commands = [
-        "cargo build --release -p kaijutsu-kernel",
-        "cargo test --workspace 2>&1 | tail -40",
-        "PATH=/opt/bin:$PATH cargo build",
-        "git status --short",
-        "git -C /work diff --stat",
-        "git commit -m 'Add notes'",
-        "git push origin $BRANCH",
-        "python3 -c 'print(1)'",
-        "grep -rn TODO /work | head -20",
-        "echo $HOME",
-        "ls $DIR",
-        "kj context show",
-        "kj ledger list",
-        "for f in a b c; do echo $f; done",
-        "X=$(pwd); echo \"$X\"",
-        heredoc.as_str(),
+    let commands: &[(&str, usize)] = &[
+        ("cargo build --release -p kaijutsu-kernel", 1),
+        ("cargo test --workspace 2>&1 | tail -40", 1),
+        ("export PATH=\"/opt/bin:$PATH\"; cargo build", 1),
+        ("git status --short", 1),
+        ("git -C /work diff --stat", 1),
+        ("git commit -m 'Add notes'", 1),
+        ("git push origin $BRANCH", 1),
+        ("rg -n TODO /work", 1),
+        ("python3 -c 'print(1)'", 1),
+        ("grep -rn TODO /work | head -20", 1),
+        ("echo $HOME", 1),
+        ("ls $DIR", 1),
+        ("kj context show", 0),
+        ("kj ledger list", 0),
+        ("kj board list", 0),
+        ("kj ping .", 1),
+        ("kj handoff note done", 1),
+        ("for f in a b c; do echo $f; done", 1),
+        ("X=$(pwd); echo \"$X\"", 1),
+        (heredoc.as_str(), 1),
     ];
-    for command in commands {
+    let shipped = crate::config_seed::DEFAULT_GATE_CONFIG;
+    for (command, judged) in commands {
         let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+        rig.write("/config/kernel/gate.toml", shipped).await;
         rig.submit(command).await.unwrap_or_else(|e| panic!("`{command}` must not wait for a person: {e:?}"));
         assert!(rig.asks().iter().all(|a| a.status == ApprovalStatus::Allowed), "`{command}`: {:#?}", rig.asks());
-        assert!(sent.calls() <= 1, "`{command}`");
+        assert_eq!(sent.calls(), *judged, "`{command}`: chat guardian calls");
+        rig.finish().await;
+
+        let fine = || vec![verdict_reply(Judge::Fine)];
+        let (rig, sent) = panel_rig(Via::Rpc, fine(), vec![openai_verdict_reply(Judge::Fine)], Some(REVIEW_DENY), "").await;
+        let chain = "[guardian]\nalso = [\"gemini-judge\"]\nreviewer = \"flash-guardian\"\n";
+        rig.write("/config/kernel/gate.toml", &format!("{shipped}\n{chain}")).await;
+        rig.submit(command).await.unwrap_or_else(|e| panic!("`{command}` must not wait for a person: {e:?}"));
+        assert_eq!(
+            (calls(&sent.jev), calls(&sent.gemini), sent.reviewer.calls()),
+            (*judged, *judged, 0),
+            "`{command}`: one call a judge and no reviewer"
+        );
         rig.finish().await;
     }
+}
+
+/// A kernel with no guardian says so at start, and then asks a person about
+/// what it would have had judged.
+#[tokio::test]
+async fn a_kernel_with_no_guardian_says_so_and_asks() {
+    let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.write("/config/kernel/gate.toml", crate::config_seed::DEFAULT_GATE_CONFIG).await;
+    assert!(!rig.d.kernel().warn_if_unguarded().await, "a guardian is bound");
+    let guardian = {
+        let db = rig.d.kernel_db().lock();
+        db.get_character_by_name("council-seat-performer").unwrap().unwrap().principal_id
+    };
+    rig.d.kernel_db().lock().set_character_guardian(guardian, None).unwrap();
+    assert!(rig.d.kernel().warn_if_unguarded().await);
+    assert_pending(Via::Tool, rig.submit("git status").await);
+    rig.submit("kj context list").await.expect("a read needs no judge");
+    rig.finish().await;
 }
 
 /// A `.kai` script on `PATH` is found by name and its text is shown.

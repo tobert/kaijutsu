@@ -613,6 +613,7 @@ impl SshServer {
 
         // Subscribe before publishing the kernel so startup fails rather than leaving approved work undelivered.
         shared_kernel.kernel.start_approval_delivery().map_err(std::io::Error::other)?;
+        shared_kernel.kernel.warn_if_unguarded().await;
 
         // The kernel asks the keyring whether an agent is enrolled to a person
         // each time an enrolled key's own-seat bootstrap is used, so it is

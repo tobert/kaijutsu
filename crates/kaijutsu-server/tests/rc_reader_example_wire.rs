@@ -152,8 +152,9 @@ fn opt_in_reader_and_overlay_match_create_and_reject_a_duplicate_alias() {
             assert!(server.kernel_db.lock().get_character_by_name(dir).unwrap().is_none(), "unexpected default character {dir}");
         }
 
-        // Shipped gate.toml holds `kj rc add` on an ask even for a root caller;
+        // An operator's `ask` key holds `kj rc add` even for a root caller;
         // execute_kj_quiet returns Refused(Pending) without writing anything.
+        server.kernel.vfs().write_all(Path::new("/config/kernel/gate.toml"), b"[global]\nask = [\"kj rc add\"]\n").await.unwrap();
         let stance = example("reader", "00-stance.md");
         let gated = kernel.execute_kj_quiet(
             root,

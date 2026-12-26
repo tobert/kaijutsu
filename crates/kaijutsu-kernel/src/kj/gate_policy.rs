@@ -5,7 +5,8 @@
 //! 2. Performer config in `/config/kernel/gate.toml`, narrowest first:
 //!    `[character.<name>]`, `[root]` (if root), `[rc.<dir>]`.
 //! 3. Global config (`[global]` in `gate.toml`).
-//! 4. Builtin (`Effect::Read`, `kj ledger`, `kj ... --help`, or supervisor-edge / MCP-hub exemptions).
+//! 4. Builtin (`Effect::Read`, `kj ledger`, `kj ... --help`, the MCP bridge's
+//!    `kj session attach`, or supervisor-edge / MCP-hub exemptions).
 //! 5. Uncovered tier (`uncovered = "allow"` in `gate.toml`, else `ask`).
 //!
 //! Structural vetoes (redirects, background, heredocs, opaque args) block `Allow` (except
@@ -1836,8 +1837,10 @@ pub(crate) fn evaluate_planned(
     statements: &[PlannedStatement],
     layers: Layers<'_>,
 ) -> PolicyEvaluation {
+    let sole = sole_command(statements);
+    let edge = |cmd: &PlannedCommand| bridge_session_attach(cmd, layers).filter(|_| sole);
     PolicyEvaluation {
-        per_statement: statements.iter().map(|s| statement_verdict(s, layers, &|_| None)).collect(),
+        per_statement: statements.iter().map(|s| statement_verdict(s, layers, &edge)).collect(),
     }
 }
 
@@ -1914,6 +1917,7 @@ pub(super) fn evaluate_with_reply(
         supervisor_edge_drift(db, cmd, &caller, ignore_inert, reply)
             .or_else(|| supervisor_edge_archive(db, cmd, &caller, ignore_inert))
             .or_else(|| mcp_session_attach(db, cmd, &caller, ignore_inert))
+            .or_else(|| bridge_session_attach(cmd, layers).filter(|_| sole_command(&spec.planned)))
     };
     let lower = lower_layers_per_gated_statement(spec, layers, &edge);
     // The acts that always ask, per gated statement: decided over every
@@ -2508,6 +2512,35 @@ fn keyed_command_verdict(cmd: &PlannedCommand, layers: Layers<'_>) -> PolicyVerd
         }]);
     }
     PolicyVerdict::Uncovered
+}
+
+/// Whether `cmd` is the MCP bridge recording a session or a subagent of one:
+/// `kj session attach` from a seat on the `mcp` rc directory, with literal
+/// arguments and a plain shape. Callers ask only when the command is all the
+/// submission does.
+fn bridge_session_attach(cmd: &PlannedCommand, layers: Layers<'_>) -> Option<Decision> {
+    if layers.performer?.rc_dir.as_deref() != Some("mcp")
+        || cmd.name != "kj"
+        || !redirects_ok(cmd, layers.config.ignore_inert_redirects)
+        || cmd.background
+        || !cmd.heredocs.is_empty()
+    {
+        return None;
+    }
+    let mut args = literal_args(cmd)?;
+    if args.iter().any(|a| a == "--") {
+        return None;
+    }
+    super::parse::strip_flag(&mut args, &["--confirm", "--json"]);
+    let matches = super::effect::cached_kj_args_command().try_get_matches_from(&args).ok()?;
+    let ("session", session) = matches.subcommand()? else { return None };
+    let ("attach", _) = session.subcommand()? else { return None };
+    Some(Decision { layer: Layer::Builtin, key: "kj session attach by the MCP bridge".to_string() })
+}
+
+/// Whether `statements` are one statement of one command.
+fn sole_command(statements: &[PlannedStatement]) -> bool {
+    matches!(statements, [one] if one.plan.commands.len() == 1)
 }
 
 /// A command's config keys, most specific first, and whether an allow may
@@ -3363,16 +3396,135 @@ deny = ["dd"]
 deny = ["kj context create"]
 "#;
 
+    /// The shipped file holds one tier key: what runs is judged by what it
+    /// does, and a yield, which no judge is asked about, needs the key.
     #[test]
-    fn the_shipped_default_parses_and_carries_the_handoff_note_allow() {
+    fn the_shipped_default_s_only_tier_key_is_a_yield() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        assert!(
-            cfg.entries()
-                .iter()
-                .any(|(s, k, v)| s == "[global]" && k == "kj handoff note" && *v == "allow"),
-            "{:?}",
-            cfg.entries()
-        );
+        let keys: Vec<_> = cfg.entries().into_iter().map(|(section, key, verdict)| (section, key, verdict.to_string())).collect();
+        assert_eq!(keys, [("[global]".to_string(), "kj yield".to_string(), "allow".to_string())]);
+    }
+
+    /// A file an earlier kernel seeded, and one that uses every key, still
+    /// load: a file that does not load refuses every shell command.
+    #[test]
+    fn earlier_and_complete_files_still_load() {
+        let previous = config(include_str!("gate_policy_previous.toml"));
+        assert!(!previous.entries().is_empty(), "the earlier keys keep working");
+        assert!(matches!(first_verdict("git push", &previous, Some("coder")), PolicyVerdict::Ask(_)));
+        let every = r#"
+ignore_inert_redirects = false
+[global]
+allow = ["rg"]
+ask = ["git push"]
+deny = ["dd"]
+uncovered = "ask"
+[rc.coder]
+allow = ["git status"]
+[rc.coder.guardian]
+character = "judge"
+profile = "coder"
+allow_at = 0.75
+[rc.coder.council]
+enabled = true
+contexts = ["council-coder"]
+judge = "judge"
+[character.ann]
+deny = ["git"]
+[character.ann.guardian]
+enabled = false
+[root]
+allow = ["wc"]
+[guardian]
+character = "judge"
+profile = "coder"
+deadline_ms = 1000
+max_attempts = 2
+transcript_tokens = 100
+house_rules_tokens = 100
+allow_at = 0.9
+likely_at = 0.8
+unlikely_at = 0.2
+harm_low = 1
+harm_alarm = 4
+vibe = false
+also = ["second"]
+reviewer = "third"
+[judge]
+mode = "bumper"
+bump_limit = 2
+escalate = { bumps = 2, minutes = 5 }
+[council]
+contexts = ["council-system"]
+pool = { method = "loglinear", weights = "mass" }
+deadline_ms = 700
+require_agree = true
+reviewer_contexts = false
+house_rules = false
+house_rules_tokens = 2000
+[[council.spec]]
+name = "shell-gate"
+case = "shell"
+contexts = ["extra"]
+require_agree = false
+[[council.threshold]]
+spec = "shell-gate"
+allow_at = 0.98
+mass_floor = -0.05
+"#;
+        config(every);
+    }
+
+    /// What is not a read or a yield asks the judge, and `dd`,
+    /// `rg` and `git push` are no different.
+    #[test]
+    fn the_shipped_default_leaves_commands_to_the_guardian() {
+        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        let person = GatePerformer { name: "ann".into(), rc_dir: Some("person".into()), root: true };
+        for performer in [None, Some(dir("actor")), Some(dir("coder")), Some(dir("supervisor")), Some(dir("mcp")), Some(person)] {
+            assert_eq!(cfg.uncovered_for(performer.as_ref()), (UncoveredTier::Ask, Section::Global));
+            for source in [
+                "git push origin main", "git status", "rg TODO", "wc -l file", "dd if=/dev/zero of=/dev/sda",
+                "python3 build.py", "kj rc add x", "kj ping lane", "kj board post alice/notes --title Hi body",
+                "kj handoff note hi", "kj context create coder --name x", "kj drive lane", "shell 'ls'",
+            ] {
+                assert_eq!(first_verdict_for(source, &cfg, performer.as_ref()), PolicyVerdict::Uncovered, "{performer:?}: {source}");
+            }
+        }
+    }
+
+    /// What stays with the kernel's own rules: `kj` calls that only read,
+    /// and the MCP bridge recording a session.
+    #[test]
+    fn the_built_in_rules_cover_reads_and_the_bridge_s_attach() {
+        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        for source in ["kj context list", "kj ledger list", "kj board list", "kj rc add --help"] {
+            let v = first_verdict(source, &cfg, Some("coder"));
+            assert_eq!(allow_keys(&v)[0].0, Layer::Builtin, "{source}");
+        }
+        let attach = "kj session attach --agent claude-code --session s1 --subagent a1";
+        assert_eq!(allow_keys(&first_verdict(attach, &cfg, Some("mcp")))[0].0, Layer::Builtin);
+        assert_eq!(first_verdict(attach, &cfg, Some("coder")), PolicyVerdict::Uncovered);
+        // Only when the attach is all the submission does.
+        for source in [
+            "kj session attach --agent claude-code --session s1; echo more",
+            "kj session attach --agent claude-code --session s1 | tee log",
+            "kj session attach --agent claude-code --session s1 > log",
+            "kj session attach --agent claude-code --session $(cat id)",
+            "kj context list > contexts.txt",
+        ] {
+            let v = evaluate_planned(&plan(source), Layers { config: &cfg, performer: Some(&dir("mcp")) });
+            assert_eq!(v.verdict(), AskVerdict::Escalate, "{source}: {v:?}");
+        }
+    }
+
+    /// A key an operator writes still decides, over the built-in rules too.
+    #[test]
+    fn an_operator_s_key_outranks_a_built_in_rule() {
+        let cfg = config("[global]\ndeny = [\"kj session\", \"kj context\"]\n");
+        for source in ["kj session attach --agent claude-code --session s1", "kj context list"] {
+            assert!(matches!(first_verdict(source, &cfg, Some("mcp")), PolicyVerdict::Deny(_)), "{source}");
+        }
     }
 
     #[test]
@@ -3765,57 +3917,11 @@ uncovered = "allow"
         assert_eq!(first_verdict("python3 build.py", &cfg, None), PolicyVerdict::Uncovered);
     }
 
-    #[test]
-    fn the_shipped_banto_can_drive_but_asks_before_creating_lanes() {
-        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        let v = first_verdict("kj drive lane --if-idle", &cfg, Some("banto"));
-        assert_eq!(allow_keys(&v)[0].0, Layer::Config(Section::Rc("banto".into())));
-        for source in ["kj context create kohai --name lane", "kj fork --name lane",
-                       "kj context set lane --cwd /tmp", "kj price set model"] {
-            assert_eq!(first_verdict(source, &cfg, Some("banto")), PolicyVerdict::Uncovered, "{source}");
-        }
-    }
 
-    /// The shipped `[rc.coder]` allows read-only git inspection without an
-    /// ask; a commit still reaches the commit guard and gate, and a push asks
-    /// through `[global]`.
-    #[test]
-    fn the_shipped_coder_inspects_git_but_does_not_commit_or_push() {
-        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        let coder = dir("coder");
-        for (source, key) in [
-            ("git status", "git status"),
-            ("git diff HEAD", "git diff"),
-            ("git log", "git log"),
-            ("git rev-parse HEAD", "git rev-parse"),
-            ("git show HEAD", "git show"),
-            ("git branch", "git branch"),
-            ("kj drift push .reply-to 'done'", "kj drift push"),
-        ] {
-            let v = first_verdict_for(source, &cfg, Some(&coder));
-            assert_eq!(
-                allow_keys(&v),
-                vec![(Layer::Config(Section::Rc("coder".into())), key.to_string())],
-                "{source}"
-            );
-        }
-        assert_eq!(
-            first_verdict_for("git commit -m 'a change'", &cfg, Some(&coder)),
-            PolicyVerdict::Uncovered,
-            "a commit is left to the commit guard and gate"
-        );
-        assert!(
-            matches!(first_verdict_for("git push origin main", &cfg, Some(&coder)), PolicyVerdict::Ask(_)),
-            "a push keeps its global ask"
-        );
-    }
 
-    /// The shipped reviewer configuration adds no static tier keys: gate keys
-    /// read only the first argument, so git, cargo, and other uncovered
-    /// commands go to the reviewer guardian (or a person) instead of a static
-    /// allow. Inherited [global] read-only allows still apply; these cases
-    /// are all uncovered. The guardian profile and threshold are wired for
-    /// the reviewer rc.
+    /// The shipped reviewer configuration adds no static tier keys: git,
+    /// cargo and every other command goes to the reviewer guardian (or a
+    /// person), and the profile is wired for the reviewer rc.
     #[test]
     fn reviewer_git_cargo_and_unrelated_drift_stay_uncovered() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
@@ -3933,45 +4039,6 @@ uncovered = "allow"
         }
     }
 
-    /// The shipped default's `kj` allow keys, seat by seat: board writes and
-    /// `kj ping` are global; rotate, board archive, and board set belong to
-    /// the seats that moderate; context archive belongs to the mcp seat, which
-    /// the uncovered tier would also let through. A
-    /// widened or dropped key turns one of these cells.
-    #[test]
-    fn the_shipped_default_grants_each_kj_key_to_exactly_its_seats() {
-        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        let person = GatePerformer { name: "ann".into(), rc_dir: Some("person".into()), root: true };
-        let seat = |name: &str| -> Option<GatePerformer> { Some(if name == "root" { person.clone() } else { dir(name) }) };
-        // (statement, seats that may run it, seats that ask)
-        let table: &[(&str, &[&str], &[&str])] = &[
-            ("kj board post alice/notes --title Hi body", &["actor", "supervisor", "banto", "coder", "root"], &[]),
-            ("kj board reply alice/notes/hi text", &["actor", "supervisor", "banto", "coder", "root"], &[]),
-            ("kj board edit alice/notes/hi#1 text", &["actor", "supervisor", "banto", "coder", "root"], &[]),
-            ("kj board resolve alice/notes/hi", &["actor", "supervisor", "banto", "coder", "root"], &[]),
-            ("kj board reopen alice/notes/hi", &["actor", "supervisor", "banto", "coder", "root"], &[]),
-            ("kj ping lane", &["actor", "supervisor", "banto", "coder", "root"], &[]),
-            ("kj context rotate", &["supervisor", "astra", "banto"], &["actor", "coder", "root"]),
-            ("kj board archive alice/notes/hi", &["supervisor", "root"], &["banto", "actor", "coder"]),
-            ("kj board set alice/notes --policy locked", &["root"], &["banto", "supervisor", "astra", "actor", "coder"]),
-            ("kj context archive lane", &["mcp"], &["supervisor", "banto", "actor", "coder", "root"]),
-            ("kj session attach --agent claude-code --session s1 --subagent a1", &["mcp"], &["supervisor", "actor", "coder"]),
-        ];
-        for (source, may, may_not) in table {
-            for name in *may {
-                let v = first_verdict_for(source, &cfg, seat(name).as_ref());
-                assert!(!allow_keys(&v).is_empty(), "{name} should run `{source}`: {v:?}");
-                assert!(
-                    allow_keys(&v).iter().all(|(layer, _)| !matches!(layer, Layer::UncoveredAllow(_))),
-                    "{name} runs `{source}` by an allow key, not the uncovered tier: {v:?}"
-                );
-            }
-            for name in *may_not {
-                let v = first_verdict_for(source, &cfg, seat(name).as_ref());
-                assert_eq!(v, PolicyVerdict::Uncovered, "{name} should ask for `{source}`: {v:?}");
-            }
-        }
-    }
 
     /// The shipped default leaves a model's `shell_write` statement to ask,
     /// and ships the allow that removes that first ask as a commented
@@ -3995,30 +4062,6 @@ uncovered = "allow"
         );
     }
 
-    /// The shipped default leaves the uncovered tier at ask for every seat, so
-    /// a statement no key covers reaches the guardian or a person.
-    #[test]
-    fn the_shipped_default_opens_the_uncovered_tier_for_nobody() {
-        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        let person = GatePerformer { name: "ann".into(), rc_dir: Some("person".into()), root: true };
-        let asking = [None, Some(dir("coder")), Some(dir("banto")), Some(dir("mcp")), Some(person)];
-        for performer in &asking {
-            assert_eq!(
-                cfg.uncovered_for(performer.as_ref()),
-                (UncoveredTier::Ask, Section::Global),
-                "{performer:?}"
-            );
-            assert_eq!(
-                first_verdict_for("python3 build.py", &cfg, performer.as_ref()),
-                PolicyVerdict::Uncovered,
-                "{performer:?}"
-            );
-        }
-        // Ask and deny keys still decide before the tier is reached.
-        assert!(matches!(first_verdict("git push", &cfg, Some("mcp")), PolicyVerdict::Ask(..)));
-        assert!(matches!(first_verdict("dd if=/dev/zero of=/dev/sda", &cfg, Some("mcp")), PolicyVerdict::Deny(..)));
-        assert_eq!(config(EXAMPLE).uncovered_for(Some(&dir("coder"))), (UncoveredTier::Ask, Section::Global));
-    }
 
     /// Ask stays firm and deny stays deny: both are decided before the
     /// tier is reached.
@@ -4383,7 +4426,6 @@ uncovered = "allow"
         let loaded = load_config(&vfs, &sheet(&[], &[])).await;
         let cfg = loaded.unwrap_or_else(|e| panic!("{e}"));
         assert!(cfg.applies_to_nobody().is_empty(), "{:?}", cfg.applies_to_nobody());
-        assert!(cfg.has_section(&Section::Root), "the shipped root tier");
     }
 
     #[tokio::test]

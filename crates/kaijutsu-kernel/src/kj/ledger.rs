@@ -4656,6 +4656,12 @@ mod tests {
         // The rc-shaped dispatcher mounts /config/kernel with the seeded
         // gate.toml; the plain one has no config tree at all.
         let d = crate::kj::test_helpers::test_dispatcher_rc().await;
+        use crate::vfs::VfsOps;
+        d.kernel()
+            .vfs()
+            .write_all(std::path::Path::new("/config/kernel/gate.toml"), b"[global]\nallow = [\"kj handoff note\"]\n")
+            .await
+            .unwrap();
         let result = d.dispatch(&[s("ledger"), s("rules")], &registered_caller(&d)).await;
         assert!(result.is_ok(), "{result:?}");
         let text = result.message();

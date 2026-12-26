@@ -308,6 +308,15 @@ mod tests {
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
+    /// This test is about how a call runs, not whether it may.
+    async fn allow_block_create(kernel: &Arc<crate::Kernel>) {
+        use crate::vfs::VfsOps;
+        kernel.vfs()
+            .write_all(std::path::Path::new("/config/kernel/gate.toml"), b"[global]\nallow = [\"kj block create\"]\n")
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn structured_execution_preserves_literal_arguments_and_distinct_identities() {
         let dispatcher = Arc::new(crate::kj::test_helpers::test_dispatcher_persistent().await);
@@ -319,6 +328,7 @@ mod tests {
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("structured"), None, requester);
         dispatcher.kernel_db().lock().update_performer(context, Some(performer)).unwrap();
         kernel.blocks().create_document(context, crate::block_store::DocumentKind::Conversation, None).unwrap();
+        allow_block_create(kernel).await;
         let content = "literal $(echo unexpected); $HOME `echo unexpected` \"quotes\" \\ end";
         let argv: Vec<String> = ["block", "create", "--role", "user", "--kind", "text", "--content", content]
             .into_iter().map(str::to_owned).collect();

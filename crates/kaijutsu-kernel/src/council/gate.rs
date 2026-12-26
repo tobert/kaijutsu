@@ -2392,6 +2392,49 @@ async fn consult_model_judge(
     model_judge_verdict(caller, case, judged, policy, held)
 }
 
+impl crate::Kernel {
+    /// Warn when no guardian is configured anywhere: every command the gate's
+    /// rules leave uncovered then asks a person. Returns whether it warned.
+    /// Call it at start; it decides nothing.
+    pub async fn warn_if_unguarded(&self) -> bool {
+        let named = match crate::kj::gate_policy::load_config(self.vfs(), self.kernel_db()).await {
+            Ok(config) => !config.referenced_guardian_characters().is_empty(),
+            // A file that does not load refuses every command and says so.
+            Err(_) => return false,
+        };
+        let bound = {
+            let db = self.kernel_db().lock();
+            db.list_characters(false).and_then(|characters| {
+                for character in characters {
+                    if !db.list_characters_using_guardian(character.principal_id)?.is_empty()
+                        || !db.list_contexts_using_guardian(character.principal_id)?.is_empty()
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+        };
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                tracing::warn!(target: "kaijutsu::gate", %error, "could not read whether a guardian is bound");
+                return false;
+            }
+        };
+        if named || bound {
+            return false;
+        }
+        tracing::warn!(
+            target: "kaijutsu::gate",
+            "no guardian is configured: every shell command that is not a read-only kj call asks a person. \
+             Bind one with `kj character set '<character>' --guardian '<guardian>'`, or set [guardian] character \
+             in /config/kernel/gate.toml"
+        );
+        true
+    }
+}
+
 /// Consult the council for one gate ask, or return `None` and leave the gate
 /// as it is without one. `Err` is a fault reading the gate's own state, and
 /// the caller refuses the submission as gate unavailable.

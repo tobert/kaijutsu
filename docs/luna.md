@@ -67,7 +67,8 @@ kj backend decide openai-decisions gpt-6-luna --state 'The lamp is on.' --questi
 
 ## Choose how to handle uncertainty
 
-The shipped gate uses bumper mode for model judges. A first uncertain
+The shipped gate has no allow list: every command but a read reaches the
+guardian. It uses bumper mode for model judges. A first uncertain
 submission can stop with no ask. To send uncertainty directly to the
 reviewer as on Zorak, merge this table into `/config/kernel/gate.toml`.
 It affects **all judges**. Replace an existing judge table in place and

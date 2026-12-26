@@ -215,15 +215,12 @@ async fn boot() -> Scenario {
         .principal_id;
     bootstrap_mock(&config, "mock-model").await;
 
-    // `gate.toml`'s shipped default (`assets/defaults/gate.toml`) allow-lists
-    // "kj handoff note" globally. Banto's own `context set`/`wait`/`handoff signoff`
-    // /`drift push` tool calls would each raise their own ask (`Uncovered`
-    // falls to `ask`, `crates/kaijutsu-kernel/src/kj/gate_policy.rs`'s
-    // module doc) — the "static allow tiers pass the routine ones" step of
-    // `docs/character.md`, "A session, inside kaijutsu" step 3. This widens
-    // that tier so the orchestration itself runs unattended. The plain `echo`
-    // statement later in the script names no `kj` verb and so is never
-    // covered by any tier, staying the one statement this scenario gates.
+    // The shipped gate.toml has no static allow keys, and no guardian runs
+    // here, so each of Banto's own `context create`/`set`/`wait`/`handoff`
+    // and `drift push` calls would raise its own ask. An operator's keys let
+    // the orchestration run unattended. The plain `echo` statement later in
+    // the script names no `kj` verb and so is never covered, staying the one
+    // statement this scenario gates.
     let gate_toml_path = config
         .config_mounts
         .host_dir(kaijutsu_types::paths::CONFIG_ROOT)
@@ -235,14 +232,11 @@ async fn boot() -> Scenario {
         "/../../assets/defaults/gate.toml"
     ))
     .expect("read shipped gate.toml");
-    let banto_tier = "[rc.banto]\nallow = [\n";
-    assert_eq!(shipped.matches(banto_tier).count(), 1, "the shipped gate.toml carries one banto allow tier");
     std::fs::write(
         &gate_toml_path,
-        shipped.replacen(
-            banto_tier,
-            "[rc.banto]\nallow = [\n  \"kj context create\",\n  \"kj context set\",\n  \"kj wait\",\n  \"kj handoff signoff\",\n  \"kj drift push\",\n",
-            1,
+        format!(
+            "{shipped}\n[rc.banto]\nallow = [\"kj handoff note\", \"kj context create\", \"kj context set\", \
+             \"kj context rotate\", \"kj drive\", \"kj wait\", \"kj handoff signoff\", \"kj drift push\"]\n"
         ),
     )
     .expect("write scenario gate.toml");

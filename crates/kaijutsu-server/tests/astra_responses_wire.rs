@@ -252,7 +252,7 @@ fn an_effort_span_holds_until_it_is_reset() {
     });
 }
 
-/// Delegation runs through the shipped Astra gate. The child's reviewer
+/// Delegation runs through an operator's Astra keys. The child's reviewer
 /// follows a rotated supervisor even when the reviewer reconnects from scratch.
 #[test]
 fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
@@ -272,7 +272,15 @@ fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
             };
             response(&[json!({"type":"response.output_text.delta","delta":answer})])
         }).await;
-        let addr = start_server().await;
+        let (addr, server) = start_server_with_kernel_handle().await;
+        // No guardian runs here, so an operator's keys let Astra direct.
+        use kaijutsu_kernel::vfs::VfsOps as _;
+        server.kernel.vfs().write_all(
+            std::path::Path::new("/config/kernel/gate.toml"),
+            b"[rc.astra]\nallow = [\"kj context create\", \"kj context rotate\", \"kj fork\", \"kj drive\", \"kj drift push\", \"kj wait\"]\n",
+        )
+        .await
+        .unwrap();
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
         let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;

@@ -706,21 +706,6 @@ mod tests {
         }
     }
 
-    /// The shipped gate defaults let the operator seats set a tool price as
-    /// they set a model price.
-    #[test]
-    fn the_shipped_gate_allows_set_tool_wherever_it_allows_set() {
-        let gate: toml::Table = crate::config_seed::DEFAULT_GATE_CONFIG.parse().unwrap();
-        let allow = |section: &toml::Value| -> Vec<String> {
-            section["allow"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
-        };
-        for (name, section) in [("rc.banto", &gate["rc"]["banto"]), ("root", &gate["root"])] {
-            let allowed = allow(section);
-            assert_eq!(allowed.contains(&"kj price set".to_string()), name == "root", "{name}");
-            assert_eq!(allowed.contains(&"kj price set-tool".to_string()), name == "root", "{name}");
-        }
-    }
-
     /// A tool price is dollars per call stored exactly, appends, lists beside
     /// the model prices, and `--free` is a price of zero.
     #[tokio::test]

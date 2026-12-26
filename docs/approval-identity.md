@@ -27,12 +27,24 @@ Every context that does work answers to one other context: its **supervisor**. T
 `gate_policy::evaluate(planned_statements, ctx)` returns per-statement verdicts: Allow, Deny, or Uncovered.
 
 ### Layers, bottom to top
-1. **Builtin**: Verb's declared `Effect` (`Read`, `Write`, `Destroy`).
+1. **Builtin**: `kj` calls that only read, `kj ledger`, `--help`, a drift along the supervisor edge, the archive of a direct actor, and the MCP bridge's own `kj session attach` when it is all the submission does.
 2. **Global config**: `/config/kernel/gate.toml`, `[global]`.
 3. **Performer config**: `[rc.<dir>]`, `[root]`, `[character.<name>]`. Narrowest decides.
 4. **User explicit**: Learned rules (`approval_rules` and `approval_rule_families`) via `kj ledger allow --remember`.
 
 Top wins. A learned person allow overrides config deny. Structural conditions (redirects, background flags, heredocs) drop family-keyed allows to Uncovered, whereas exact digest-keyed rules override them. Verbs decided by their target check literal arguments against the database (e.g., `kj drift push`, `kj context archive`, `kj context demote`, `kj character set --no-root`, and character retirement).
+
+The shipped file has one tier key, `kj yield` in `[global]`: no judge is asked
+about a yield, so without it every yield is refused. It has no other `allow`,
+`ask` or `deny` key, so whatever the built-in rules and learned rules do not
+decide goes to the judge, which reads what the command will do. The keys keep
+working for an operator who writes them. A file an earlier kernel seeded keeps
+its keys until it is reset (`kj config reset gate.toml`).
+
+**A kernel with no guardian asks a person about every shell command that the
+built-in rules, a learned rule or an operator's key does not decide**, which is
+everything but reads. The kernel warns at start. In a context bound to a remote
+workspace such a command is refused rather than asked about.
 
 ## Changes to kaijutsu itself
 

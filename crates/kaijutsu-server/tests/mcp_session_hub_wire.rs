@@ -53,7 +53,7 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "ann");
-        common::allow_in_shipped_gate(&config, &[]);
+        common::allow_in_shipped_gate(&config, &["kj context archive"]);
         let auth_path = config.auth_db_path.clone().unwrap();
         let auth = kaijutsu_server::AuthDb::open(&auth_path).unwrap();
         let mut keys = Vec::new();

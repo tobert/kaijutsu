@@ -40,8 +40,8 @@ allow = ["kj yield"]
 ```
 
 A section with `uncovered = "allow"` also covers it. A `deny` entry for the key
-wins over both in the same section. The shipped policy does not list the key,
-and the key covers no other command.
+wins over both in the same section. The shipped policy lists the key, the one
+tier key it has, and the key covers no other command.
 
 A yield never waits for approval. If the policy or a hook would ask about it,
 the call is rejected, no ask is opened, and the turn continues. Correct the

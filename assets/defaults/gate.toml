@@ -1,17 +1,25 @@
-# Gate policy — the tuned allow/ask/deny tiers beneath the ledger's
-# per-decision rules (docs/gate-policy-tuning.md). Read from disk at every
-# shell submission; an edit lands with no rebuild and no reseed.
+# Gate policy (docs/gate-policy-tuning.md). Read from disk at every shell
+# submission; an edit lands with no rebuild and no reseed.
 #
-# Keys: "kj <verb> [<subcommand>]" (canonical names; an unknown verb fails
-# the load) or "<command> [<first argument>]". Verdicts: allow, ask, deny.
-# A more specific key wins; at equal specificity deny beats ask beats allow.
-# Layers compose for the context's performer: [global], then [rc.<dir>] for
-# its rc directory, then [root] when a root character performs it, then
-# [character.<name>] for the character. Each later layer reads over the
-# earlier ones, so the narrowest decides; a context with no performer reads
-# [global] alone. A learned ledger
-# rule outranks everything here; a verb's declared Read effect and the whole
-# `kj ledger` verb are allowed beneath it.
+# This file ships no allow, ask or deny keys but one, `kj yield` (below): a
+# command is judged by what it will do. A guardian judges what a learned ledger rule does not cover
+# (below); with no guardian it asks a person. The kernel's own rules run
+# these without a judge: `kj` calls that only read, `kj ledger`, `--help`,
+# a drift along the supervisor edge, the archive of a direct
+# actor, and the MCP bridge's own `kj session attach`.
+#
+# You may add keys. "kj <verb> [<subcommand>]" (canonical names; an unknown
+# verb fails the load) or "<command> [<first argument>]". Verdicts: allow,
+# ask, deny. A more specific key wins; at equal specificity deny beats ask
+# beats allow. Layers compose for the context's performer: [global], then
+# [rc.<dir>] for its rc directory, then [root] when a root character performs
+# it, then [character.<name>]; the narrowest decides, and a context with no
+# performer reads [global] alone. A learned ledger rule outranks every key.
+#
+#   [global]
+#   allow = ["rg"]
+#   ask = ["git push"]
+#   deny = ["dd"]
 #
 # A [rc.<dir>] naming no rc directory, or a [character.<name>] naming no
 # character, applies to nobody: `kj ledger rules` lists it, the kernel logs a
@@ -19,7 +27,7 @@
 #
 # allow covers a key, never arguments: a redirect, a background flag, a
 # heredoc or a substituted argument drops the statement back to the
-# pre_call hooks and the gate. ask is firm — no lower layer can allow it.
+# pre_call hooks and the gate. ask is firm: no lower layer can allow it.
 # deny refuses at broker PreCall and inside the shell gate.
 #
 # A file that does not parse refuses every gated shell submission until it
@@ -28,14 +36,14 @@
 # `uncovered` decides what happens to a statement no key covers: "ask" (the
 # default, and what this file ships) or "allow". Set "allow" only on a
 # sandboxed or throwaway kernel — a benchmark container, a kernel whose
-# work you are ready to discard. It removes the human from the loop for
-# that section: every statement no key covers runs, redirects, heredocs and
-# substituted arguments included. In the kernel's own shells, no PreCall
-# hook sees a program the tier allows outright, so the shell-escape guard
-# never runs on one; a mixed program, where one statement is ask-tier or
-# deny-tier, still meets the hooks. Explicit ask and deny keys still fire, and a learned
-# ledger rule still outranks it. `kj ledger rules` states the posture when
-# it is on.
+# work you are ready to discard. It removes the guardian and the human from
+# the loop for that section: every statement no key covers runs, redirects,
+# heredocs and substituted arguments included. In the kernel's own shells, no
+# PreCall hook sees a program the tier allows outright, so the shell-escape
+# guard never runs on one; a mixed program, where one statement is ask-tier or
+# deny-tier, still meets the hooks. Explicit ask and deny keys still fire, and
+# a learned ledger rule still outranks it. `kj ledger rules` states the
+# posture when it is on.
 #
 #   [rc.actor]
 #   uncovered = "allow"   # sandboxed benchmark kernels only
@@ -48,8 +56,8 @@
 #   [rc.actor]
 #   allow = ["shell"]
 
-# Council: a System 1 model check that may allow a statement the tiers
-# above leave to the human. It is off. To turn it on, uncomment the
+# Council: a System 1 model check that may allow a statement no rule
+# covers. It is off. To turn it on, uncomment the
 # sections below and enable it per rc directory or per character. A council
 # block reads over the blocks before it key by key, in the order the layers
 # compose, and the last block's `enabled` decides. The file refuses to load
@@ -99,7 +107,7 @@
 #   escalate = { bumps = 2, minutes = 30 }   # omit to disable streak escalation
 
 # Guardian: a guardian character whose model is a chat or `decisions` backend
-# judges what the tiers above escalate, by the policy in
+# judges what no rule covers, a chat model by the policy in
 # /config/kernel/council/guardian.md (plus any optional profile at
 # /config/kernel/council/guardians/<name>.md). Create a guardian character
 # (`kj character create oss-guardian --rc guardian --model chatgpt/<model>`)
@@ -141,137 +149,12 @@
 # `/dev/null` do not disqualify an `allow` entry. Set `false` for strict mode.
 # ignore_inert_redirects = true
 
-[global]
-allow = [
-  "kj handoff note",     # recoverable by construction
-  "kj board post",       # board write policy (open/curated/locked) still governs publish vs ledger review
-  "kj board reply",
-  "kj board edit",
-  "kj board resolve",
-  "kj board reopen",
-  "kj ping",             # opaque wake signal; consoles and opted-out characters still refuse
-  "kj yield",            # explicit turn yield; must be allowed outright (no approval prompt)
-  "kj block create",
-  "kj block append",
-  "kj stage include",
-  "kj stage exclude",
-  "rg",                  # non-kj entries: one-level key
-  "wc",
-]
-ask = [
-  "kj rc add",           # rc reaches every future context — a human sees each change
-  "kj rc rm",
-  "kj config reset",
-  "git push",            # non-kj entry: two-level key
-]
-deny = [
-  "dd",                  # no kaijutsu seat has a reason; uniform loud refusal
-]
-
-[rc.toolie]
-deny = [
-  "kj context create",     # a toolie uses tools; lifecycle belongs to its parent
-]
-
-# An agent or program outside the kernel (`kjc`, a coding agent over MCP)
-# performs as a character on `mcp`. A statement no key covers goes to that
-# character's guardian, else to the `[guardian]` default, else to a person.
-[rc.mcp]
-allow = [
-  "kj session attach",     # the MCP bridge records a session and its subagents by itself
-  "kj context create",     # an mcp seat spins up coders; recoverable: archive it
-  "kj drive",            # runs a turn on a context this seat can already reach
-  "kj context archive",  # a session ends itself; recoverable: `kj context promote`
-]
-
-# Peer messages need not follow the supervisor tree. Console delivery still
-# requires the person's approval at the destination.
-[rc.claude]
-allow = ["kj drift push"]
-
-[rc.gemini]
-allow = ["kj drift push"]
-
-# Replies to explicit assignments (.reply-to) and --assign dispatches need a
-# standing allow. Console destinations still hold for the person's approval.
-[rc.actor]
-allow = ["kj drift push"]
-
-# A coder inspects a checkout without asking; git commit still passes through
-# the commit guard and gate, and git push asks in [global].
-[rc.coder]
-allow = [
-  "kj drift push",
-  "git status",
-  "git diff",
-  "git log",
-  "git rev-parse",
-  "git show",
-  "git branch",
-]
-
-# A reviewer is a cooperative read-only role. [rc.reviewer] adds no extra
-# static allows: a gate key reads only the first argument, so `git diff`
-# would cover `--output`/`--ext-diff`, `cargo test` could run side effects,
-# and `cargo clippy` would cover `--fix`. Git, cargo, and other uncovered
-# commands go to the reviewer guardian below (or a person); inherited
-# [global] read-only allows and the supervisor-edge `kj drift push` rule
-# still apply.
+# A reviewer is a cooperative read-only role: its guardian reads the reviewer
+# profile.
 [rc.reviewer.guardian]
 profile = "reviewer"
 
-[rc.banto]
-allow = [
-  "kj context rotate",
-  "kj drive",
-  "kj drift push",
-]
-
-[rc.supervisor]
-allow = [
-  "kj context create",     # supervisor creates its lanes, `kj context create actor --name <lane>`
-  "kj context rotate",     # supervisor rotates itself and its lanes cleanly
-  "kj fork",               # a fork copies this context's own performer
-  "kj drive",              # runs a turn on a lane supervisor directs
-  "kj drift push",         # supervisor messages banto and its actors
-  "kj board create",       # supervisor manages its boards and promotes topics
-  "kj board archive",
-  "kj board promote",
-  "kj board pin",
-  "kj board unpin",
-]
-
-[rc.astra]
-allow = [
-  "kj context create",
-  "kj context rotate",
-  "kj fork",
-  "kj drive",
-  "kj drift push",
-  "kj board create",
-  "kj board archive",
-  "kj board promote",
-  "kj board pin",
-  "kj board unpin",
-]
-
-[root]
-allow = [
-  "kj board create",       # console / root manages boards directly
-  "kj board archive",
-  "kj board promote",
-  "kj board pin",
-  "kj board unpin",
-  "kj board set",
-  "kj price set",          # appends a price row; a correction is a later row
-  "kj price set-tool",     # appends a tool price row; a correction is a later row
-]
-
-# The main seat of a companion has a writable shell while the person is
-# present (docs/companion.md). The statement is quiet; the tool's own gate
-# still judges the command it carries, and anything no key covers asks. A
-# check-in has the read-only shell and needs no key.
-[rc.companion]
-allow = [
-  "shell",
-]
+# A yield ends the agent's own turn. No judge is asked about one and it never
+# waits for a person, so without this key every yield is refused.
+[global]
+allow = ["kj yield"]

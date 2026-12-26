@@ -77,13 +77,14 @@ impl Fixture {
                 HostKeyPolicy::AcceptAny,
             )
         };
-        // Ship the real default gate.toml unmodified: Wave 2 read-only inspection
-        // must NOT expand `[global].allow`.
+        // The shipped gate.toml and one operator key, `wc`, for the unbound
+        // control and the bound builder. Read-only inspection needs no key.
         let kernel_config = config.config_mounts.host_dir(kaijutsu_types::paths::CONFIG_ROOT);
         std::fs::create_dir_all(&kernel_config).unwrap();
         std::fs::write(
             kernel_config.join("gate.toml"),
-            include_str!("../../../assets/defaults/gate.toml"),
+            include_str!("../../../assets/defaults/gate.toml")
+                .replace("allow = [\"kj yield\"]", "allow = [\"kj yield\", \"wc\"]"),
         )
         .unwrap();
 
@@ -721,7 +722,7 @@ fn bound_shell_routes_readonly_kaish_ast_and_never_falls_back() {
             info_out.contains(&format!("Execution: {} workspace: checkout (unavailable)", f.fingerprint)),
             "{info_out}"
         );
-        // Unbound control context still reads local file untouched (`wc` is a kaish builtin in shipped `[global].allow`).
+        // Unbound control context still reads local file untouched (`wc` is a kaish builtin with an allow key).
         let ctrl_env = shell_env(&f.server, control, "wc -c .kaishd-sentinel", None, false).await;
         assert_eq!(ctrl_env["status"], "done", "{ctrl_env}");
         assert!(ctrl_env["stdout"].as_str().unwrap().contains("11"), "{ctrl_env}");
@@ -1374,7 +1375,7 @@ fn real_daemon_exec_and_file_tools_loopback() {
             "pub const OK: bool = true;\n"
         );
 
-        // 5. Durable background shell op (`wc -l src/app.rs`, allowed in shipped gate.toml) settles receipt!
+        // 5. Durable background shell op (`wc -l src/app.rs`, allowed by the key above) settles receipt!
         let bg = shell_env(&f.server, builder, "wc -l src/app.rs", None, true).await;
         assert_eq!(bg["status"], "running", "{bg}");
         let op_id = bg["operation_id"].as_str().unwrap().to_string();

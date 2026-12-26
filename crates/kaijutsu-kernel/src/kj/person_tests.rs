@@ -22,18 +22,11 @@ use crate::vfs::VfsOps;
 
 const ALLOW: &str = r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"fine"}"#;
 const SHIPPED_GATE: &str = include_str!("../../../../assets/defaults/gate.toml");
+/// An operator's file with text keys that hold `rc` and `config reset`.
+const KEYED_GATE: &str = include_str!("gate_policy_previous.toml");
 const RC_PATH: &str = "/config/rc/coder/create/S50-marker.kai";
 const MARK: &str = "PERSONVERBMARKER";
 const HOOK: &str = r#"kj hook add pre_call '{"hook_id":"PERSONVERBMARKER"}' '{"type":"log","level":"info","target":"t"}'"#;
-
-/// The shipped policy without the keys that match `rc` and `config reset` text.
-fn gate_without_text_keys() -> String {
-    SHIPPED_GATE
-        .lines()
-        .filter(|line| !["\"kj rc add\"", "\"kj rc rm\"", "\"kj config reset\""].iter().any(|key| line.trim_start().starts_with(key)))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 struct Rig {
     d: Arc<KjDispatcher>,
@@ -224,7 +217,7 @@ async fn a_gated_verb_waits_for_a_person_however_it_is_spelled() {
 async fn content_from_a_pipe_is_in_the_persons_ask() {
     let line = format!("echo '# {MARK}' | kj rc add {RC_PATH}");
     for (spelling, command) in [("pipe", line.clone()), ("alias", format!("alias k=kj; echo '# {MARK}' | k rc add {RC_PATH}"))] {
-        let rig = rig(&gate_without_text_keys(), true).await;
+        let rig = rig(SHIPPED_GATE, true).await;
         let output = rig.shell(&command).await;
         assert!(!rig.installed(RC_PATH).await, "{spelling}: installed without a person: {output}");
         let ask = rig.person_ask(spelling, &output);
@@ -234,7 +227,7 @@ async fn content_from_a_pipe_is_in_the_persons_ask() {
 
 #[tokio::test]
 async fn the_structured_rpc_path_waits_for_a_person() {
-    let rig = rig(&gate_without_text_keys(), true).await;
+    let rig = rig(SHIPPED_GATE, true).await;
     let content = format!("# {MARK}");
     let output = rig.rpc(&["rc", "add", RC_PATH, "--content", &content]).await;
     assert!(!rig.installed(RC_PATH).await, "installed without a person: {output}");
@@ -275,7 +268,7 @@ async fn only_a_persons_user_key_answers_and_one_answer_runs_once() {
 #[tokio::test]
 async fn a_persons_allow_of_the_command_text_covers_the_verb() {
     for model_supervisor in [false, true] {
-        let rig = rig(SHIPPED_GATE, model_supervisor).await;
+        let rig = rig(KEYED_GATE, model_supervisor).await;
         rig.d.kernel().start_approval_delivery().unwrap();
         let line = format!("kj rc add {RC_PATH} --content '# {MARK}'");
         let output = rig.shell(&line).await;
@@ -352,7 +345,7 @@ async fn a_refusal_stays_a_refusal() {
 /// was; a path outside the grant waits for a person.
 #[tokio::test]
 async fn a_written_config_grant_covers_its_paths() {
-    let rig = rig(&gate_without_text_keys(), false).await;
+    let rig = rig(SHIPPED_GATE, false).await;
     let vfs = rig.d.kernel().vfs();
     rig.d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::from_mounts(vfs.clone())));
     let rc_host = vfs.real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("a host rc tree");
@@ -373,7 +366,7 @@ async fn a_written_config_grant_covers_its_paths() {
 /// verb or by the RPC that answers an ask.
 #[tokio::test]
 async fn only_a_person_teaches_a_rule() {
-    let rig = rig(SHIPPED_GATE, true).await;
+    let rig = rig(KEYED_GATE, true).await;
     let line = format!("kj rc add {RC_PATH} --content '# {MARK}'");
     rig.shell(&line).await;
     let held = rig.asks().into_iter().find(|ask| ask.origin == Origin::ShellGate).expect("a shell ask");
@@ -572,7 +565,7 @@ async fn config_write_alone_makes_no_root() {
 /// person: not by the verb, from either route, and not by writing the file.
 #[tokio::test]
 async fn house_alone_writes_no_rc_outside_its_grant() {
-    let rig = rig(&gate_without_text_keys(), false).await;
+    let rig = rig(SHIPPED_GATE, false).await;
     let vfs = rig.d.kernel().vfs();
     rig.d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::from_mounts(vfs.clone())));
     let rc_host = vfs.real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("a host rc tree");

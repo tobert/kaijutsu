@@ -57,13 +57,11 @@ of inventing a second authority or mediation schema.
     bounded by `authority.toml`, loadout, and `gate.toml`.
   - Even on its own context, an enrolled key is denied `authorBlock` (except
     `agent_session`-shaped mirrors), `submit`, `prompt`, `edit`, and `repl*`.
-- **`gate.toml` baseline reality:** in `assets/defaults/gate.toml`,
-  `kj drift push` is `uncovered = "ask"` (unless a default-on model guardian
-  allows it), while `[global].allow` **actively allows** `kj board post`,
-  `kj board reply`, `kj board edit`, `kj board resolve`, `kj board reopen`,
-  `kj ping`, `kj handoff note`, `rg`, and `wc`. Any `[rc.xr-helper]` policy
-  must explicitly override unwanted `[global].allow` entries with `ask`/`deny`
-  and set `[rc.xr-helper.guardian] enabled = false`.
+- **`gate.toml` baseline reality:** the shipped file has no allow keys but
+  `kj yield`. `kj drift push` along the supervisor edge is a built-in allow;
+  `kj board post`, `kj ping` and `kj handoff note` go to the guardian, or to a
+  person without one. An `[rc.xr-helper]` policy sets its own `ask` and `deny`
+  keys and `[rc.xr-helper.guardian] enabled = false`.
 - **Scope of `drive`:** `drive` alone targets only self and `.senpai`, and the
   root console unconditionally refuses `kj drive`. Driving siblings requires a
   `senpai` edge (helper owns direct kohai) or `operator` (never granted to
