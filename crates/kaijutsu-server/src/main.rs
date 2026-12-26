@@ -283,23 +283,13 @@ enum Command {
 #[derive(Subcommand)]
 enum RcCommand {
     /// Install the embedded rc scripts into the rc tree. Installs anything
-    /// absent, and names files that differ from their default and retired
-    /// defaults still installed, files and whole directories, leaving both
-    /// alone. --force overwrites the first, removes a retired file, and moves
-    /// a retired directory, with the files inside it, to <dir>.retired-<UTC
-    /// timestamp> beside it; it deletes no directory. A retired directory
-    /// that is a symlink moves as the link, and its target stays; a move
-    /// that fails is named with its error, the rest finishes, and the exit
-    /// status is a failure. A path with a
-    /// <path>.keep file beside it is left as it is, present, edited, or
-    /// absent, even with --force. --diff only reads: it prints how the
-    /// installed tree differs from the embedded defaults and changes nothing.
+    /// absent, and names files that differ from their default, leaving them
+    /// alone. --force overwrites those. A path with a <path>.keep file beside
+    /// it is left as it is, present, edited, or absent, even with --force.
+    /// --diff only reads: it prints how the installed tree differs from the
+    /// embedded defaults and changes nothing.
     Reseed {
-        /// Also overwrite files that differ from their embedded default,
-        /// remove retired default files, and move retired directories aside
-        /// to <dir>.retired-<UTC timestamp>. Refuses, naming the characters,
-        /// while one still names a retired directory as its rc dir (the check
-        /// is skipped with --dir).
+        /// Also overwrite files that differ from their embedded default.
         #[arg(long, short = 'f', conflicts_with = "diff")]
         force: bool,
         /// Print how the installed tree differs from the embedded defaults
@@ -578,9 +568,9 @@ fn render_rc_diff(root: &std::path::Path, r: &kaijutsu_kernel::seed_scripts::RcD
     );
     let _ = writeln!(
         out,
-        "summary: {} missing, {} absent on purpose, {} differ, {} kept differ, {} type change(s), {} retired, {} local-only, {} protected, {} unchanged",
+        "summary: {} missing, {} absent on purpose, {} differ, {} kept differ, {} type change(s), {} local-only, {} protected, {} unchanged",
         r.missing.len(), r.absent_kept.len(), r.differs.len(), r.kept_differs.len(),
-        r.type_changes.len(), r.retired.len(), r.local_only.len(), r.protected.len(), r.unchanged
+        r.type_changes.len(), r.local_only.len(), r.protected.len(), r.unchanged
     );
     let files = |out: &mut String, title: &str, list: &[kaijutsu_kernel::seed_scripts::RcDiffFile]| {
         if list.is_empty() {
@@ -612,13 +602,12 @@ fn render_rc_diff(root: &std::path::Path, r: &kaijutsu_kernel::seed_scripts::RcD
             let _ = writeln!(out, "  {}{kept}\n    shipped:   {}\n    installed: {}", t.path, t.shipped, t.installed);
         }
     }
-    names(&mut out, "retired defaults still installed (a plain reseed reports them and leaves them)", &r.retired);
     names(&mut out, "local-only (retained; reseed never touches these)", &r.local_only);
     names(&mut out, "character authority (status only; contents never shown)", &r.protected);
     let _ = writeln!(
         out,
-        "\nFor reference, `rc reseed --force` would overwrite the differing files, restore the missing ones and \
-         remove or move aside the retired ones; paths with a .keep file are skipped."
+        "\nFor reference, `rc reseed --force` would overwrite the differing files and restore the missing ones; \
+         paths with a .keep file are skipped."
     );
     out
 }
@@ -630,7 +619,6 @@ fn cmd_rc_reseed(
     config_root: Option<PathBuf>,
     mount: &[String],
 ) -> ExitCode {
-    let dir_given = dir.is_some();
     // Without `--dir`, reseed the rc tree resolved from `--config-root`/`--mount`.
     let root = match dir {
         Some(dir) => dir,
@@ -642,32 +630,6 @@ fn cmd_rc_reseed(
             }
         },
     };
-    // A forced reseed moves retired directories aside; refuse while a character
-    // still names one. The characters live in the default kernel.db, which
-    // pairs with the default rc tree only, so `--dir` skips the check.
-    if force && dir_given {
-        eprintln!("note: --dir names its own tree; not checking the default kernel.db for characters that run its retired directories");
-    } else if force {
-        let db_path = default_kernel_db_path();
-        if db_path.exists() {
-            let characters = match KernelDb::character_rc_dirs(&db_path) {
-                Ok(rows) => rows,
-                Err(e) => {
-                    eprintln!(
-                        "cannot check which rc directories characters run: {}: {e}\n\
-                         (after an unclean shutdown the server must open the database once to recover it; \
-                         a read-only connection cannot. Start the server, then reseed.)",
-                        db_path.display()
-                    );
-                    return ExitCode::FAILURE;
-                }
-            };
-            if let Err(msg) = kaijutsu_kernel::seed_scripts::check_retired_dirs_unused(&root, &characters) {
-                eprintln!("{msg}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
     match kaijutsu_kernel::seed_scripts::reseed_rc_files(&root, force) {
         Ok(r) => {
             println!(
@@ -699,61 +661,6 @@ fn cmd_rc_reseed(
                 for path in &r.kept {
                     println!("  {path}");
                 }
-            }
-            if !r.retired.is_empty() {
-                println!(
-                    "\n{} retired default(s) are still installed and were left alone:",
-                    r.retired.len()
-                );
-                for path in &r.retired {
-                    println!("  {path}");
-                }
-                if !r.unshipped.is_empty() {
-                    println!(
-                        "\n{} file(s) in those directories are not links to the shared lib scripts; \
-                         they may be yours:",
-                        r.unshipped.len()
-                    );
-                    for path in &r.unshipped {
-                        println!("  {path}");
-                    }
-                }
-                println!(
-                    "\nPass --force to remove retired files and move retired directories, with the \
-                     files inside them, to <dir>.retired-<UTC timestamp> beside them; nothing in \
-                     a directory is deleted, and a retired directory that is a link moves as the \
-                     link. A name ending in / is a directory. Create <path>.keep \
-                     beside one to keep it where it is."
-                );
-            }
-            if !r.removed.is_empty() {
-                println!("\n{} retired default(s) removed:", r.removed.len());
-                for path in &r.removed {
-                    println!("  {path}");
-                }
-            }
-            if !r.linked.is_empty() {
-                if force {
-                    println!("\n{} retired directory(ies) are symlinks; --force moved the link and left its target where it is:", r.linked.len());
-                } else {
-                    println!("\n{} retired directory(ies) are symlinks; --force moves the link aside and leaves its target where it is:", r.linked.len());
-                }
-                for (dir, target) in &r.linked {
-                    println!("  {dir} -> {target}");
-                }
-            }
-            if !r.moved.is_empty() {
-                println!("\n{} retired directory(ies) moved aside, nothing deleted:", r.moved.len());
-                for (from, to) in &r.moved {
-                    println!("  {from} -> {to}/");
-                }
-            }
-            if !r.failed.is_empty() {
-                eprintln!("\n{} retired directory(ies) could not be moved and stay where they are:", r.failed.len());
-                for (dir, err) in &r.failed {
-                    eprintln!("  {dir}: {err}");
-                }
-                return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }

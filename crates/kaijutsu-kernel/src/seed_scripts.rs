@@ -175,81 +175,10 @@ pub struct RcSeedReport {
     /// which is exactly the question worth answering when an rc root is
     /// pointed somewhere other than its default.
     pub diverged: Vec<String>,
-    /// Retired seed paths ([`RETIRED_RC_SEEDS`]) and retired directories
-    /// ([`RETIRED_RC_DIRS`], named with a trailing `/`) still present and
-    /// left alone. Always empty with `force`, which removes retired seed
-    /// paths and moves retired directories aside instead.
-    pub retired: Vec<String>,
-    /// Paths, relative to the rc root, inside the retired directories named
-    /// in `retired` that are not links to the shared `lib/` seeds: files a
-    /// player may have written, which `force` moves aside with the rest of
-    /// the directory. Always empty with `force`.
-    pub unshipped: Vec<String>,
-    /// Retired seed paths this reseed removed. Always empty without `force`.
-    pub removed: Vec<String>,
-    /// Retired directories this reseed moved aside with `force`, as
-    /// `(directory with a trailing "/", new name beside it)`. Nothing in
-    /// them is deleted.
-    pub moved: Vec<(String, String)>,
-    /// Retired directories that are symlinks, as `(directory with a trailing
-    /// "/", link target as written)`. A reseed never follows the link: the
-    /// target's files are not listed in `unshipped`, and `force` moves the
-    /// link itself and leaves the target where it is.
-    pub linked: Vec<(String, String)>,
-    /// Retired directories `force` could not move, as `(directory with a
-    /// trailing "/", the error)`. Each stays where it is; the rest of the
-    /// reseed finished.
-    pub failed: Vec<(String, String)>,
-    /// Seed and retired paths with a `<path>.keep` file beside them, left as
+    /// Seed paths with a `<path>.keep` file beside them, left as
     /// they are (present, edited, or absent), even with `force`.
     pub kept: Vec<String>,
 }
-
-/// Paths, relative to the rc root, that earlier seeds installed and the
-/// embedded set no longer carries. Install-if-absent cannot see them, so
-/// [`reseed_rc_files`] names each one still present and removes it under
-/// `force`. The lfm2d entries installed the retired risk-classifier pre_call
-/// hook (`docs/gate-policy-tuning.md`). The kaish primer moved into the shell
-/// tools' descriptions, one statement for every seat; the coder's `done` grant
-/// moved into its own binding. The toolie holds no exec, so it ships no shell
-/// guard. Each context type now owns its whole stance, so the shared base and
-/// its links are gone; the mcp stance went because an outside agent's own
-/// system prompt is the only one its model reads. Astra's `S02-astra`
-/// instructions gave way to her own `S00-stance.md`. The interactive
-/// collaborator seats (`gemini`, `claude`) dropped their `done` hook, which
-/// belongs on driven seats.
-pub const RETIRED_RC_SEEDS: &[&str] = &[
-    "lib/create/S00-base.kai",
-    "lib/create/S00-base.md",
-    "mcp/create/S00-stance.kai",
-    "mcp/create/S00-stance.md",
-    "lib/create/S05-kaish.kai",
-    "mcp/create/S05-kaish.kai",
-    "toolie/create/S05-kaish.kai",
-    "lib/create/S08-model-tuning.kai",
-    "banto/create/S06-kj-help.kai",
-    "banto/create/S06-kj-help.md",
-    "lib/create/S50-lfm2d.kai",
-    "lib/hooks/lfm2d.kai",
-    "mcp/create/S50-lfm2d.kai",
-    "toolie/create/S50-lfm2d.kai",
-    "toolie/create/S45-shell-guard.kai",
-    "musician/create/S05-chair.md",
-    "astra/create/S02-astra.kai",
-    "astra/create/S02-astra.md",
-    "claude/done/S10-notify.kai",
-    "claude/done/10-notify.kai",
-    "gemini/done/S10-notify.kai",
-    "gemini/done/10-notify.kai",
-];
-
-/// Directories, relative to the rc root, that earlier seeds installed and the
-/// embedded set no longer carries: `person/` took `root/` and `shell/`,
-/// `banto/` took `director/` and `console/`, `actor/` took `kohai/` and
-/// `default/`, and `supervisor/` took `senpai/`. [`reseed_rc_files`] names
-/// each one still present, with a trailing `/`, and moves it aside under
-/// `force`. Sorted.
-pub const RETIRED_RC_DIRS: &[&str] = &["console", "default", "director", "kohai", "root", "senpai", "shell", "sol"];
 
 /// Write the embedded seed tree into `root` (the host directory mounted at
 /// `/config/rc`).
@@ -268,20 +197,7 @@ pub const RETIRED_RC_DIRS: &[&str] = &["console", "default", "director", "kohai"
 /// removed and recreated rather than written through, because writing through
 /// a link would edit the shared body instead of restoring the link.
 ///
-/// A retired seed ([`RETIRED_RC_SEEDS`]) or retired directory
-/// ([`RETIRED_RC_DIRS`]) still present is named in [`RcSeedReport::retired`]
-/// and left alone. With `force` a retired seed is removed and named in
-/// [`RcSeedReport::removed`]; a retired directory is renamed to
-/// `<dir>.retired-<UTC timestamp>` beside it, with the files inside it, and
-/// named in [`RcSeedReport::moved`]. A retired directory that is a symlink
-/// moves as the link: its target is not followed, listed, or moved, and the
-/// link is named in [`RcSeedReport::linked`]. A move that fails (another
-/// filesystem, a busy mount) is named in [`RcSeedReport::failed`] with its
-/// error and the reseed finishes. The move never replaces an existing name. `force` deletes no directory and nothing
-/// you added, so a script of yours under a retired name survives at the new
-/// path, and a script under any other path is never touched.
-///
-/// A seed or retired path with a `<path>.keep` file beside it is left exactly
+/// A seed path with a `<path>.keep` file beside it is left exactly
 /// as it is, present, edited, or absent, with or without `force`, and named in
 /// [`RcSeedReport::kept`]. That is how a local edit survives a routine forced
 /// reseed, and how a removed stock script stays removed.
@@ -291,16 +207,6 @@ pub const RETIRED_RC_DIRS: &[&str] = &["console", "default", "director", "kohai"
 pub fn reseed_rc_files(
     root: &std::path::Path,
     force: bool,
-) -> std::io::Result<RcSeedReport> {
-    reseed_rc_files_with(root, force, &rename_noreplace)
-}
-
-/// [`reseed_rc_files`] with the directory mover chosen by the caller, so a
-/// test can make a move fail. `mover(from, to)` must not replace `to`.
-fn reseed_rc_files_with(
-    root: &std::path::Path,
-    force: bool,
-    mover: &dyn Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
 ) -> std::io::Result<RcSeedReport> {
     let seeds = seed_files();
     let known: std::collections::HashSet<String> =
@@ -360,173 +266,8 @@ fn reseed_rc_files_with(
             None => std::fs::write(&dest, content)?,
         }
     }
-    for rel in RETIRED_RC_SEEDS {
-        let dest = root.join(rel);
-        if std::fs::symlink_metadata(&dest).is_err() {
-            continue;
-        }
-        if is_kept(root, rel) {
-            report.kept.push(rel.to_string());
-            continue;
-        }
-        if force {
-            std::fs::remove_file(&dest)?;
-            report.removed.push(rel.to_string());
-        } else {
-            report.retired.push(rel.to_string());
-        }
-    }
-    for dir in RETIRED_RC_DIRS {
-        let dest = root.join(dir);
-        if std::fs::symlink_metadata(&dest).is_err() {
-            continue;
-        }
-        let named = format!("{dir}/");
-        if is_kept(root, dir) {
-            report.kept.push(named);
-            continue;
-        }
-        if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
-            let link = std::fs::read_link(&dest).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
-            report.linked.push((named.clone(), link));
-        }
-        if force {
-            let stamp = crate::llm::request_dump::utc_stamp(now_ms());
-            // A failed move is a reported skip, not an abort: this loop runs
-            // after the seed writes, so stopping here would leave a partly
-            // reseeded tree with no report. The directory stays where it is.
-            match move_aside(root, dir, &stamp, mover) {
-                Ok(target) => {
-                    let moved_to = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    report.moved.push((named, moved_to));
-                }
-                Err(e) => report.failed.push((named, e.to_string())),
-            }
-        } else {
-            if !report.linked.iter().any(|(n, _)| *n == named) {
-                report.unshipped.extend(unshipped_files(root, dir));
-            }
-            report.retired.push(named);
-        }
-    }
-    report.retired.sort();
-    report.unshipped.sort();
-    report.removed.sort();
-    report.moved.sort();
     report.kept.sort();
     Ok(report)
-}
-
-/// Refuse a forced reseed that would move aside a retired directory some
-/// character still names as its rc dir: the character's next `kj context
-/// create` would refuse. `characters` is `(name, rc_dir)`. A directory with a
-/// `.keep` file stays put and is not a problem. The error names each
-/// directory and character, and how to repoint them.
-pub fn check_retired_dirs_unused(
-    root: &std::path::Path,
-    characters: &[(String, Option<String>)],
-) -> Result<(), String> {
-    let mut lines = Vec::new();
-    for dir in RETIRED_RC_DIRS {
-        if std::fs::symlink_metadata(root.join(dir)).is_err() || is_kept(root, dir) {
-            continue;
-        }
-        let users: Vec<&str> = characters
-            .iter()
-            .filter(|(_, rc)| rc.as_deref() == Some(*dir))
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if !users.is_empty() {
-            lines.push(format!("  {dir}/ is the rc directory of: {}", users.join(", ")));
-        }
-    }
-    if lines.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "refusing to move retired rc directories that characters still run:\n{}\n\
-         Repoint each character with `kj character set '<name>' --rc '<dir>'`, or create \
-         <dir>.keep beside the directory to leave it where it is, then reseed again.",
-        lines.join("\n")
-    ))
-}
-
-/// Move retired directory `dir` aside to a name nothing holds. A name taken
-/// between choosing it and moving makes the mover fail with `AlreadyExists`;
-/// the next name is tried.
-fn move_aside(
-    root: &std::path::Path,
-    dir: &str,
-    stamp: &str,
-    mover: &dyn Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
-) -> std::io::Result<std::path::PathBuf> {
-    let from = root.join(dir);
-    let mut last = None;
-    for _ in 0..16 {
-        let target = aside_target(root, dir, stamp);
-        match mover(&from, &target) {
-            Ok(()) => return Ok(target),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last.expect("the loop ran"))
-}
-
-/// `rename(2)` that fails with `AlreadyExists` instead of replacing `to`
-/// (`renameat2` with `RENAME_NOREPLACE` on Linux, `renameatx_np` with
-/// `RENAME_EXCL` on macOS, through `rustix`). A plain rename
-/// would replace an empty directory or a file that appeared after the name
-/// was chosen.
-fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    rustix::fs::renameat_with(rustix::fs::CWD, from, rustix::fs::CWD, to, rustix::fs::RenameFlags::NOREPLACE)
-        .map_err(std::io::Error::from)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-/// `<dir>.retired-<stamp>` under `root`; with that name taken, `-2`, `-3`, ...
-/// after it. A move never lands on an earlier one.
-fn aside_target(root: &std::path::Path, dir: &str, stamp: &str) -> std::path::PathBuf {
-    let base = format!("{dir}.retired-{stamp}");
-    let mut candidate = root.join(&base);
-    let mut n = 2;
-    while std::fs::symlink_metadata(&candidate).is_ok() {
-        candidate = root.join(format!("{base}-{n}"));
-        n += 1;
-    }
-    candidate
-}
-
-/// Every file under the retired directory `dir` (paths relative to `root`)
-/// except a symlink whose target runs through `lib/`, which is how seeds
-/// installed shared scripts. A file an old seed wrote as a regular file is
-/// named too: the walk cannot tell it from a player's, and naming too much is
-/// the safe side.
-fn unshipped_files(root: &std::path::Path, dir: &str) -> Vec<String> {
-    fn walk(root: &std::path::Path, rel: &str, out: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
-        for entry in entries.flatten() {
-            let child = format!("{rel}/{}", entry.file_name().to_string_lossy());
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-            if meta.is_dir() {
-                walk(root, &child, out);
-            } else if meta.file_type().is_symlink()
-                && std::fs::read_link(entry.path()).is_ok_and(|t| t.components().any(|c| c.as_os_str() == "lib"))
-            {
-                continue;
-            } else {
-                out.push(child);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, dir, &mut out);
-    out
 }
 
 /// Retain the installed script spelling even on a forced refresh. A marker
@@ -697,9 +438,7 @@ pub struct RcDiffReport {
     pub kept_differs: Vec<RcDiffFile>,
     /// Kind or link-target differences.
     pub type_changes: Vec<RcTypeChange>,
-    /// Retired seed files and directories (trailing `/`) still installed.
-    pub retired: Vec<String>,
-    /// Installed paths that are neither shipped nor retired. A symlink whose
+    /// Installed paths that are not shipped. A symlink whose
     /// target runs out of the rc root says so.
     pub local_only: Vec<String>,
     /// Character authority files (`<dir>/authority.toml`), by path and status
@@ -875,22 +614,7 @@ pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
         }
     }
 
-    for rel in RETIRED_RC_SEEDS {
-        claimed.insert(rel.to_string());
-        if std::fs::symlink_metadata(root.join(rel)).is_ok() {
-            let note = if is_kept(root, rel) { " (.keep present)" } else { "" };
-            report.retired.push(format!("{rel}{note}"));
-        }
-    }
-    for dir in RETIRED_RC_DIRS {
-        if std::fs::symlink_metadata(root.join(dir)).is_ok() {
-            let note = if is_kept(root, dir) { " (.keep present)" } else { "" };
-            report.retired.push(format!("{dir}/{note}"));
-        }
-    }
-
-    // Local-only: walk the install without following symlinks; retired
-    // directories are already named above and are not entered.
+    // Local-only: walk the install without following symlinks.
     fn walk(
         root: &std::path::Path,
         rel: &str,
@@ -904,9 +628,6 @@ pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
         names.sort();
         for name in names {
             let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            if rel.is_empty() && RETIRED_RC_DIRS.contains(&child.as_str()) {
-                continue;
-            }
             let meta = std::fs::symlink_metadata(root.join(&child))?;
             if is_authority_path(&child) {
                 if !claimed.contains(&child) {
@@ -914,10 +635,7 @@ pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
                 }
             } else if meta.is_dir() {
                 walk(root, &child, claimed, out, protected)?;
-            } else if claimed.contains(&child)
-                || child.strip_suffix(".keep").is_some_and(|base| {
-                    claimed.contains(base) || RETIRED_RC_DIRS.contains(&base)
-                })
+            } else if claimed.contains(&child) || child.strip_suffix(".keep").is_some_and(|base| claimed.contains(base))
             {
                 continue;
             } else if meta.file_type().is_symlink() {
@@ -1466,79 +1184,6 @@ mod tests {
         assert!(std::fs::symlink_metadata(&script).is_err(), "still removed");
     }
 
-    /// The retired `gemini` and `claude` `done` hooks match both the legacy
-    /// `S10-notify.kai` spelling and the bare `10-notify.kai` alias, and each
-    /// spelling's `.keep` protects it from forced removal.
-    #[test]
-    fn retired_done_hooks_match_both_spellings_with_keep_protection() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        ensure_rc_seed_files(root).expect("seed");
-        let paths = [
-            "gemini/done/S10-notify.kai",
-            "gemini/done/10-notify.kai",
-            "claude/done/S10-notify.kai",
-            "claude/done/10-notify.kai",
-        ];
-        for rel in paths {
-            let path = root.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "#!/bin/sh\n").unwrap();
-        }
-        let plain = reseed_rc_files(root, false).unwrap();
-        let mut want: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-        want.sort();
-        assert_eq!(plain.retired, want, "{plain:?}");
-        assert!(plain.removed.is_empty(), "{plain:?}");
-        for rel in paths {
-            assert!(root.join(rel).is_file(), "{rel} was removed without force");
-        }
-
-        let force = reseed_rc_files(root, true).unwrap();
-        let mut removed = force.removed.clone();
-        removed.sort();
-        assert_eq!(removed, want, "{force:?}");
-        for rel in paths {
-            assert!(std::fs::symlink_metadata(root.join(rel)).is_err(), "{rel} survived force");
-        }
-
-        for rel in paths {
-            let path = root.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "# owned\n").unwrap();
-            std::fs::write(root.join(format!("{rel}.keep")), "").unwrap();
-        }
-        let kept = reseed_rc_files(root, true).unwrap();
-        assert!(kept.removed.is_empty(), "{kept:?}");
-        let mut kept_got = kept.kept.clone();
-        kept_got.sort();
-        assert_eq!(kept_got, want, "{kept:?}");
-        for rel in paths {
-            assert!(root.join(rel).is_file(), "{rel} was removed despite .keep");
-        }
-    }
-
-    /// A retired seed with a `.keep` is the player's now: force does not
-    /// remove it.
-    #[test]
-    fn reseed_force_leaves_a_kept_retired_seed() {
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let root = dir.path();
-        ensure_rc_seed_files(root).expect("seed");
-
-        let rel = RETIRED_RC_SEEDS[0];
-        let retired = root.join(rel);
-        std::fs::create_dir_all(retired.parent().unwrap()).expect("mkdir");
-        std::fs::write(&retired, "# still mine\n").expect("write");
-        std::fs::write(root.join(format!("{rel}.keep")), "").expect("keep");
-
-        let report = reseed_rc_files(root, true).expect("reseed --force");
-        assert!(report.removed.is_empty(), "{report:?}");
-        assert!(report.retired.is_empty(), "{report:?}");
-        assert_eq!(report.kept, vec![rel.to_string()]);
-        assert!(retired.exists());
-    }
-
     #[test]
     fn reseed_force_restores_a_removed_script() {
         let dir = tempfile::tempdir().expect("tmpdir");
@@ -1738,10 +1383,6 @@ mod tests {
         for ty in ["sol", "default", "mcp", "director", "banto", "toolie", "musician", "lib"] {
             let rel = format!("{ty}/create/S05-kaish.kai");
             assert!(seed_body(&format!("/config/rc/{rel}")).is_none(), "{rel} is still seeded");
-            let retired = RETIRED_RC_SEEDS.contains(&rel.as_str()) || RETIRED_RC_DIRS.contains(&ty);
-            if !["musician", "banto"].contains(&ty) {
-                assert!(retired, "{rel} is not retired");
-            }
         }
     }
 
@@ -1955,16 +1596,9 @@ mod tests {
         }
     }
 
-    /// The retired directories ship nothing; the person and banto directories
-    /// that absorbed earlier roles carry their bindings.
+    /// The person and banto directories carry their bindings.
     #[test]
-    fn the_retired_directories_ship_nothing_and_their_successors_bind() {
-        assert_eq!(RETIRED_RC_DIRS, ["console", "default", "director", "kohai", "root", "senpai", "shell", "sol"]);
-        for (path, _) in seed_files() {
-            let rel = rc_relpath(&path).unwrap();
-            let dir = rel.split('/').next().unwrap();
-            assert!(!RETIRED_RC_DIRS.contains(&dir), "{path} ships under a retired directory");
-        }
+    fn the_person_and_banto_directories_bind() {
         let person = seed_body("/config/rc/person/create/S10-binding.kai").expect("person binding");
         let banto = seed_body("/config/rc/banto/create/S10-binding.kai").expect("banto binding");
         for grant in ["admin", "house", "operator", "system", "exec", "facade:shell"] {
@@ -1990,263 +1624,6 @@ mod tests {
             assert!(seed_body(&format!("/config/rc/banto/create/{script}")).is_some(), "banto/create/{script}");
         }
         assert!(seed_body("/config/rc/person/create/S45-shell-guard.kai").is_some());
-    }
-
-    /// Plant `director/` as an older seed left it, with a script of the
-    /// person's own inside it.
-    fn plant_retired_dir(root: &std::path::Path) {
-        std::fs::create_dir_all(root.join("director/create")).unwrap();
-        std::os::unix::fs::symlink("../../lib/create/S20-cache.kai", root.join("director/create/S20-cache.kai")).unwrap();
-        std::fs::write(root.join("director/create/S60-mine.kai"), "kj context set . --env MINE=1\n").unwrap();
-    }
-
-    #[test]
-    fn retired_dir_a_character_runs_blocks_the_forced_reseed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::create_dir(root.join("sol")).unwrap();
-        let chars = vec![
-            ("kohai".to_string(), Some("sol".to_string())),
-            ("amy".to_string(), Some("person".to_string())),
-            ("bare".to_string(), None),
-        ];
-        let err = check_retired_dirs_unused(root, &chars).unwrap_err();
-        assert!(err.contains("sol/") && err.contains("kohai") && !err.contains("amy"), "{err}");
-        assert!(err.contains("kj character set '<name>' --rc '<dir>'"), "{err}");
-        // Nobody runs it, or it is kept, or it is absent: no complaint.
-        check_retired_dirs_unused(root, &chars[1..]).unwrap();
-        std::fs::write(root.join("sol.keep"), "").unwrap();
-        check_retired_dirs_unused(root, &chars).unwrap();
-        std::fs::remove_dir(root.join("sol")).unwrap();
-        std::fs::remove_file(root.join("sol.keep")).unwrap();
-        check_retired_dirs_unused(root, &chars).unwrap();
-    }
-
-    /// The one directory beside `root` that moved aside from `dir`.
-    fn aside(root: &std::path::Path, dir: &str) -> Vec<std::path::PathBuf> {
-        let prefix = format!("{dir}.retired-");
-        let mut found: Vec<_> = std::fs::read_dir(root)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&prefix))
-            .collect();
-        found.sort();
-        found
-    }
-
-    /// A directory the seed no longer has is named, with a trailing `/`, and
-    /// left alone, and the files in it that are not links to the shared lib
-    /// are named; `--force` moves it to `<dir>.retired-<UTC timestamp>` beside
-    /// it with the files inside it and names the new path, deleting nothing; a
-    /// `.keep` beside it keeps it through `--force`. A directory the seed
-    /// never named is never touched.
-    #[test]
-    fn reseed_names_a_retired_directory_and_force_moves_it_aside() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        ensure_rc_seed_files(root).unwrap();
-        plant_retired_dir(root);
-        std::fs::create_dir_all(root.join("bassist/create")).unwrap();
-        std::fs::write(root.join("bassist/create/S00-stance.kai"), "kj block create --content bass\n").unwrap();
-
-        let report = reseed_rc_files(root, false).unwrap();
-        assert_eq!(report.retired, vec!["director/".to_string()], "{report:?}");
-        assert_eq!(report.unshipped, vec!["director/create/S60-mine.kai".to_string()], "only the person's own file is named: {report:?}");
-        assert!(root.join("director/create/S60-mine.kai").exists(), "left alone without --force");
-
-        let forced = reseed_rc_files(root, true).unwrap();
-        assert!(forced.removed.is_empty(), "nothing is deleted: {forced:?}");
-        let moved = aside(root, "director");
-        assert_eq!(moved.len(), 1, "{moved:?}");
-        assert_eq!(forced.moved.len(), 1, "{forced:?}");
-        assert_eq!(forced.moved[0].0, "director/");
-        assert_eq!(forced.moved[0].1, moved[0].file_name().unwrap().to_string_lossy());
-        assert!(std::fs::symlink_metadata(root.join("director")).is_err(), "the name is free");
-        assert_eq!(
-            std::fs::read_to_string(moved[0].join("create/S60-mine.kai")).unwrap(),
-            "kj context set . --env MINE=1\n",
-            "the person's file survives at the new path"
-        );
-        assert!(root.join("bassist/create/S00-stance.kai").exists(), "a directory the seed never named stays");
-        assert!(reseed_rc_files(root, false).unwrap().retired.is_empty());
-
-        plant_retired_dir(root);
-        std::fs::write(root.join("director.keep"), "").unwrap();
-        let kept = reseed_rc_files(root, true).unwrap();
-        assert!(kept.moved.is_empty() && kept.removed.is_empty() && kept.retired.is_empty(), "{kept:?}");
-        assert_eq!(kept.kept, vec!["director/".to_string()]);
-        assert!(root.join("director/create/S60-mine.kai").exists());
-        assert_eq!(aside(root, "director").len(), 1, "no second copy");
-    }
-
-    /// A person's own directory that shares a retired name is moved, not
-    /// deleted, and a name already taken by an earlier move is not reused.
-    #[test]
-    fn reseed_force_moves_a_users_own_retired_name_without_overwriting_an_earlier_move() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join("shell/create")).unwrap();
-        std::fs::write(root.join("shell/create/S10-mine.kai"), "mine\n").unwrap();
-        reseed_rc_files(root, true).unwrap();
-        std::fs::create_dir_all(root.join("shell/create")).unwrap();
-        std::fs::write(root.join("shell/create/S10-again.kai"), "again\n").unwrap();
-        reseed_rc_files(root, true).unwrap();
-        let moved = aside(root, "shell");
-        assert_eq!(moved.len(), 2, "{moved:?}");
-        let mut names: Vec<_> = moved.iter().flat_map(|m| std::fs::read_dir(m.join("create")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned())).collect();
-        names.sort();
-        assert_eq!(names, ["S10-again.kai", "S10-mine.kai"]);
-    }
-
-    /// A retired directory that is itself a symlink moves as the link; its
-    /// target is neither listed as the person's files nor touched, and the
-    /// report names the link and where it points.
-    #[test]
-    fn reseed_does_not_follow_a_symlinked_retired_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        ensure_rc_seed_files(root).unwrap();
-        std::fs::create_dir_all(root.join("elsewhere/create")).unwrap();
-        std::fs::write(root.join("elsewhere/create/S10-theirs.kai"), "theirs\n").unwrap();
-        std::os::unix::fs::symlink("elsewhere", root.join("shell")).unwrap();
-
-        let report = reseed_rc_files(root, false).unwrap();
-        assert_eq!(report.retired, vec!["shell/".to_string()], "{report:?}");
-        assert!(report.unshipped.is_empty(), "the link target's files are not listed: {report:?}");
-        assert_eq!(report.linked, vec![("shell/".to_string(), "elsewhere".to_string())], "{report:?}");
-
-        let forced = reseed_rc_files(root, true).unwrap();
-        assert_eq!(forced.linked, vec![("shell/".to_string(), "elsewhere".to_string())], "{forced:?}");
-        let moved = aside(root, "shell");
-        assert_eq!(moved.len(), 1, "{moved:?}");
-        assert!(std::fs::symlink_metadata(&moved[0]).unwrap().file_type().is_symlink(), "the link itself moved");
-        assert!(root.join("elsewhere/create/S10-theirs.kai").exists(), "the target stays");
-    }
-
-    /// A move that fails is a reported skip, named with its error; the rest of
-    /// the reseed finishes, so no run stops half-written without a report.
-    #[test]
-    fn a_failed_directory_move_is_reported_and_the_reseed_finishes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join("shell/create")).unwrap();
-        std::fs::write(root.join("shell/create/S10-mine.kai"), "mine\n").unwrap();
-        std::fs::create_dir_all(root.join("director/create")).unwrap();
-
-        let refuse = |from: &std::path::Path, _to: &std::path::Path| -> std::io::Result<()> {
-            if from.ends_with("shell") {
-                Err(std::io::Error::from_raw_os_error(18))
-            } else {
-                rename_noreplace(from, _to)
-            }
-        };
-        let report = reseed_rc_files_with(root, true, &refuse).unwrap();
-        assert_eq!(report.failed.len(), 1, "{report:?}");
-        assert_eq!(report.failed[0].0, "shell/");
-        assert!(report.failed[0].1.contains("os error 18"), "{report:?}");
-        assert!(root.join("shell/create/S10-mine.kai").exists(), "the directory stays where it was");
-        assert_eq!(report.moved.len(), 1, "the other directory still moved: {report:?}");
-        assert!(report.written > 0, "the seed loop ran: {report:?}");
-    }
-
-    /// The move never replaces what is already at the target, even a name
-    /// taken after the name was chosen.
-    #[test]
-    fn the_directory_move_does_not_replace_its_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir(root.join("from")).unwrap();
-        std::fs::create_dir(root.join("to")).unwrap();
-        std::fs::write(root.join("to/theirs"), "x").unwrap();
-        let err = rename_noreplace(&root.join("from"), &root.join("to")).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert!(root.join("to/theirs").exists() && root.join("from").exists());
-    }
-
-    /// A name taken in the gap between choosing and moving makes the move pick
-    /// the next name; the taker's entry is untouched.
-    #[test]
-    fn a_name_taken_in_the_gap_is_not_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join("shell/create")).unwrap();
-        let first = std::cell::Cell::new(true);
-        let racer = |from: &std::path::Path, to: &std::path::Path| -> std::io::Result<()> {
-            if first.replace(false) {
-                std::fs::create_dir(to).unwrap();
-                std::fs::write(to.join("racer"), "x").unwrap();
-            }
-            rename_noreplace(from, to)
-        };
-        let report = reseed_rc_files_with(root, true, &racer).unwrap();
-        assert!(report.failed.is_empty(), "{report:?}");
-        let moved = aside(root, "shell");
-        assert_eq!(moved.len(), 2, "{moved:?}");
-        assert!(moved.iter().any(|m| m.join("racer").exists()), "the racer's entry survives");
-        assert!(moved.iter().any(|m| m.join("create").exists()), "the directory moved to the next name");
-    }
-
-    /// A name already taken is never reused: the move gets a numeric suffix.
-    #[test]
-    fn the_aside_name_is_never_one_that_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(aside_target(root, "shell", "S"), root.join("shell.retired-S"));
-        std::fs::create_dir(root.join("shell.retired-S")).unwrap();
-        assert_eq!(aside_target(root, "shell", "S"), root.join("shell.retired-S-2"));
-        std::fs::create_dir(root.join("shell.retired-S-2")).unwrap();
-        assert_eq!(aside_target(root, "shell", "S"), root.join("shell.retired-S-3"));
-    }
-
-    /// Plant every retired seed path: a link where the seed shipped one, a
-    /// file otherwise.
-    fn plant_retired(root: &std::path::Path) {
-        for rel in RETIRED_RC_SEEDS {
-            let path = root.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            if rel.starts_with("lib/") || rel.contains("/S51-") {
-                std::fs::write(&path, "kj context set . --env RETIRED=1\n").unwrap();
-            } else {
-                std::os::unix::fs::symlink("../../lib/create/retired.kai", &path).unwrap();
-            }
-        }
-    }
-
-    /// A retired seed is no longer embedded, so install-if-absent never
-    /// sees it. Without `force` a reseed names every retired entry still
-    /// present and leaves it alone.
-    #[test]
-    fn reseed_names_retired_seeds_still_present() {
-        let dir = tempfile::tempdir().unwrap();
-        ensure_rc_seed_files(dir.path()).unwrap();
-        plant_retired(dir.path());
-        let report = reseed_rc_files(dir.path(), false).unwrap();
-        let mut want: Vec<String> = RETIRED_RC_SEEDS.iter().map(|p| p.to_string()).collect();
-        want.sort();
-        assert_eq!(report.retired, want);
-        assert!(report.removed.is_empty());
-        for rel in RETIRED_RC_SEEDS {
-            assert!(std::fs::symlink_metadata(dir.path().join(rel)).is_ok(), "{rel} was left alone");
-        }
-    }
-
-    /// With `force` a reseed removes every retired entry, links and files
-    /// alike, and names what it removed. Nothing else is touched.
-    #[test]
-    fn reseed_force_removes_retired_seeds() {
-        let dir = tempfile::tempdir().unwrap();
-        ensure_rc_seed_files(dir.path()).unwrap();
-        plant_retired(dir.path());
-        let mine = dir.path().join("actor/create/S60-mine.kai");
-        std::fs::write(&mine, "kj context set . --env MINE=1\n").unwrap();
-        let report = reseed_rc_files(dir.path(), true).unwrap();
-        assert_eq!(report.removed.len(), RETIRED_RC_SEEDS.len(), "{report:?}");
-        assert!(report.retired.is_empty());
-        for rel in RETIRED_RC_SEEDS {
-            assert!(std::fs::symlink_metadata(dir.path().join(rel)).is_err(), "{rel} was removed");
-        }
-        assert!(mine.exists(), "a script the seed never named stays");
-        assert_eq!(reseed_rc_files(dir.path(), false).unwrap().retired, Vec::<String>::new());
     }
 
     // --- diff_rc_tree ---
@@ -2291,7 +1668,7 @@ mod tests {
         let r = diff_rc_tree(dir.path()).unwrap();
         assert!(r.root_exists);
         assert!(r.missing.is_empty() && r.differs.is_empty() && r.type_changes.is_empty());
-        assert!(r.retired.is_empty() && r.local_only.is_empty() && r.kept_differs.is_empty());
+        assert!(r.local_only.is_empty() && r.kept_differs.is_empty());
         assert_eq!(r.unchanged, seed_files().len());
         assert_eq!(before, snapshot(dir.path()));
     }
@@ -2423,19 +1800,6 @@ mod tests {
     }
 
     #[test]
-    fn diff_separates_retired_from_local_only() {
-        let dir = tempfile::tempdir().unwrap();
-        ensure_rc_seed_files(dir.path()).unwrap();
-        plant_retired(dir.path());
-        plant_retired_dir(dir.path());
-        std::fs::write(dir.path().join("actor/create/S99-mine.kai"), "echo hi\n").unwrap();
-        let r = diff_rc_tree(dir.path()).unwrap();
-        assert!(r.retired.iter().any(|p| p == "director/"), "{:?}", r.retired);
-        assert!(r.retired.iter().any(|p| p == RETIRED_RC_SEEDS[0]), "{:?}", r.retired);
-        assert_eq!(r.local_only, vec!["actor/create/S99-mine.kai".to_string()]);
-    }
-
-    #[test]
     fn diff_names_authority_files_without_reading_them() {
         let dir = tempfile::tempdir().unwrap();
         ensure_rc_seed_files(dir.path()).unwrap();
@@ -2452,16 +1816,6 @@ mod tests {
         assert!(!r.local_only.iter().any(|p| p.contains("authority.toml (") || p.starts_with("claude/")), "{:?}", r.local_only);
         assert!(!format!("{r:?}").contains("GRANT-MARKER"), "authority contents leaked: {r:?}");
         assert_eq!(snapshot(dir.path()), before);
-    }
-
-    /// A retired path is never also a live seed; reseed would remove what
-    /// it just installed.
-    #[test]
-    fn no_retired_seed_is_embedded() {
-        let seeds: Vec<String> = seed_files().into_iter().filter_map(|(p, _)| rc_relpath(&p).map(str::to_string)).collect();
-        for rel in RETIRED_RC_SEEDS {
-            assert!(!seeds.iter().any(|s| s == rel), "{rel} is both retired and embedded");
-        }
     }
 
     #[test]
