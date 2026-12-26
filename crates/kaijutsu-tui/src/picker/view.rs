@@ -327,12 +327,14 @@ fn summary(model: &PickerModel, detail: Option<&ContextInfo>) -> String {
 
 fn hints(m: &PickerModel, width: usize) -> String {
     if m.pin_target.is_some() { return "0-9 pin · Esc cancel".into(); }
-    if m.filter_editing && !m.zoomed { return "Type to filter · Enter apply · Esc clear".into(); }
+    if m.filter_editing {
+        let escape = if m.zoomed { "Esc restore" } else { "Esc clear" };
+        return format!("Type to filter · Enter apply · {escape}");
+    }
     let close = if m.zoomed { "z restore · Esc restore" }
     else if !m.filter.is_empty() { "Esc clear filter" }
     else if m.horizon_open { "h/Esc back" }
     else { "q/Esc close" };
-    if m.filter_editing { return format!("Enter apply · {close}"); }
     let options = match m.focus {
         Focus::Boards => "Tab pane · j/k move · Enter topic · / filter",
         Focus::Roster if m.horizon_open => "j/k move · Enter switch · p/P pin · d demote · Z pause/resume · a archive · c conclude · / filter",

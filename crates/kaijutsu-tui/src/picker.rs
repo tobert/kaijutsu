@@ -1232,6 +1232,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_zoomed_filter_footer_only_offers_escape_to_restore() {
+        let mut model = built(&[], &[], 0);
+        key(&mut model, KeyCode::Char('z'));
+        key(&mut model, KeyCode::Char('/'));
+        let screen = drawn(&model, None, None, 96, 16);
+        assert!(screen[15].contains("Esc restore"), "{screen:?}");
+        assert!(!screen[15].contains("z restore"), "{screen:?}");
+        key(&mut model, KeyCode::Char('z'));
+        assert_eq!(model.filter, "z");
+        assert!(model.zoomed);
+        assert_eq!(key(&mut model, KeyCode::Esc), Outcome::None);
+        assert!(!model.zoomed && model.filter_editing() && model.filter == "z");
+    }
+
+    #[test]
     fn zoom_restores_before_filter_or_horizon_and_preview_can_expand_or_hide() {
         let (mut model, ..) = with_one_in_the_horizon();
         key(&mut model, KeyCode::Char('h'));
