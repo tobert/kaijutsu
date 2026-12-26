@@ -636,6 +636,18 @@ impl KjDispatcher {
         if let Ok(effect::Effect::Destroy) = effect::classify(argv)
             && !caller.confirmed
         {
+            // A caller who may not remove is told so, not asked to confirm.
+            // The handlers check the same capability on the confirmed run.
+            let operator_verb = match cmd {
+                "preset" => Some("preset"),
+                "workspace" | "ws" => Some("workspace"),
+                _ => None,
+            };
+            if let Some(verb) = operator_verb
+                && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, verb)
+            {
+                return denied;
+            }
             let (command, target) = match effect::leaf_path(argv) {
                 Some((path, target)) => (format!("kj {path}"), target.unwrap_or_default()),
                 None => (format!("kj {cmd}"), String::new()),
