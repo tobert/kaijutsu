@@ -1112,7 +1112,7 @@ impl Kernel {
         kernel_db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
     ) -> crate::mcp::McpResult<()> {
         use crate::mcp::servers::{
-            BlockToolsServer, BuiltinBindingsServer, BuiltinHooksServer, BuiltinResourcesServer,
+            BlockToolsServer, BuiltinBindingsServer, BuiltinResourcesServer,
             BuiltinConsoleServer, BuiltinTasksServer, BuiltinTurnServer, FileToolsServer, KernelInfoServer,
             notes::BuiltinNotesServer,
         };
@@ -1180,13 +1180,6 @@ impl Kernel {
         self.broker
             .register_silently(
                 Arc::new(BuiltinResourcesServer::new(Arc::downgrade(&self.broker))),
-                InstancePolicy::for_kernel(self),
-            )
-            .await?;
-
-        self.broker
-            .register_silently(
-                Arc::new(BuiltinHooksServer::new(Arc::downgrade(&self.broker))),
                 InstancePolicy::for_kernel(self),
             )
             .await?;

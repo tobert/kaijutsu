@@ -28,8 +28,7 @@ impl BuiltinHookRegistry {
         Self { factories }
     }
 
-    /// Sorted list of registered builtin names. `hook_list` uses this for
-    /// admin introspection.
+    /// Sorted list of registered builtin names.
     pub fn known_names(&self) -> Vec<&'static str> {
         let mut v: Vec<&'static str> = self.factories.keys().copied().collect();
         v.sort_unstable();
@@ -37,7 +36,7 @@ impl BuiltinHookRegistry {
     }
 
     /// Build a fresh `Arc<dyn Hook>` by name. Returns `None` when the name
-    /// is not registered — admin server converts to `McpError::ToolNotFound`.
+    /// is not registered.
     pub fn build(&self, name: &str) -> Option<Arc<dyn Hook>> {
         self.factories.get(name).map(|f| f())
     }

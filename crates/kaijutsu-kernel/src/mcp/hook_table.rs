@@ -36,7 +36,7 @@ pub enum McpHookPhase {
     /// Filter the per-context tool list returned by
     /// `Broker::list_visible_tools`. `Deny` strips matching tools; `Log`
     /// observes and continues. `ShortCircuit` / `Invoke` have no coherent
-    /// list-filter semantics and are rejected at `hook_add` time.
+    /// list-filter semantics and are rejected at `kj hook add` time.
     ListTools,
 }
 

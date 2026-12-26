@@ -557,11 +557,15 @@ async fn tool_search_no_match_returns_empty() {
 
 #[tokio::test]
 async fn tool_search_tiebreak_is_alphabetical() {
-    // When multiple tools share a score, results sort by resolved name
-    // ascending. Query "hook_" matches the four hook_* tools by name
-    // only (their descriptions say "hook entry", not "hook_"), so all
-    // four score 3 — a clean four-way tie.
+    // Tools that match by name only share a score and sort by resolved name.
     let fx = setup().await;
+    let mut server = LocalMock::new("svc.tie");
+    server.tool_names = vec!["tie_delta", "tie_alpha", "tie_charlie", "tie_bravo"];
+    fx.kernel
+        .broker()
+        .register_silently(Arc::new(server), InstancePolicy::for_kernel(&fx.kernel))
+        .await
+        .unwrap();
     let _ = fx
         .kernel
         .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
@@ -572,7 +576,7 @@ async fn tool_search_tiebreak_is_alphabetical() {
         .kernel
         .dispatch_tool_via_broker_with_cancel(
             "tool_search",
-            &serde_json::json!({"query": "hook_"}).to_string(),
+            &serde_json::json!({"query": "tie_"}).to_string(),
             &fx.exec_ctx,
             tokio_util::sync::CancellationToken::new(),
         )
@@ -582,44 +586,11 @@ async fn tool_search_tiebreak_is_alphabetical() {
 
     let payload: serde_json::Value =
         serde_json::from_str(&exec.stdout).expect("structured output is JSON");
-    let matches = payload
-        .get("matches")
-        .and_then(|m| m.as_array())
-        .expect("matches array");
-
-    // Pull out the four single-segment hook_* names (the family the
-    // tiebreak was originally about). `hook_script_*` tools share the
-    // prefix but their descriptions can score them higher/lower than the
-    // base four; this assertion is only about the four-way tie.
-    let hook_names: Vec<&str> = matches
-        .iter()
-        .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
-        .filter(|n| n.starts_with("hook_") && !n.starts_with("hook_script_"))
-        .collect();
-    assert_eq!(
-        hook_names,
-        vec!["hook_add", "hook_inspect", "hook_list", "hook_remove"],
-        "tied scores should sort alphabetically by resolved name"
-    );
-
-    // And every single-segment hook_* entry should have the same score
-    // (3 — name match, no description match), confirming the tie is real.
-    // hook_script_* tools have richer descriptions and can score higher,
-    // which is fine — they're not part of this tiebreak set.
-    let hook_scores: Vec<u64> = matches
-        .iter()
-        .filter(|m| {
-            m.get("name")
-                .and_then(|n| n.as_str())
-                .map(|n| n.starts_with("hook_") && !n.starts_with("hook_script_"))
-                .unwrap_or(false)
-        })
-        .filter_map(|m| m.get("score").and_then(|s| s.as_u64()))
-        .collect();
-    assert!(
-        hook_scores.iter().all(|&s| s == 3),
-        "expected all hook_* matches to score 3 (name only), got: {hook_scores:?}"
-    );
+    let matches = payload["matches"].as_array().expect("matches array");
+    let names: Vec<&str> = matches.iter().filter_map(|m| m["name"].as_str()).collect();
+    assert_eq!(names, vec!["tie_alpha", "tie_bravo", "tie_charlie", "tie_delta"]);
+    let scores: Vec<u64> = matches.iter().filter_map(|m| m["score"].as_u64()).collect();
+    assert_eq!(scores, vec![3; 4]);
 }
 
 #[tokio::test]
@@ -984,6 +955,7 @@ async fn a_failing_tool_with_no_text_still_reports_through_stderr() {
 
 struct LocalMock {
     id: InstanceId,
+    tool_names: Vec<&'static str>,
     on_call: Arc<
         dyn Fn(KernelCallParams) -> BoxFuture<'static, McpResult<KernelToolResult>> + Send + Sync,
     >,
@@ -1001,6 +973,7 @@ impl LocalMock {
         let (notif_tx, _) = broadcast::channel(64);
         Self {
             id: InstanceId::new(id),
+            tool_names: vec!["fail"],
             on_call: Arc::new(|_p| Box::pin(async { Ok(KernelToolResult::text("ok")) })),
             notif_tx,
             resources: std::sync::Mutex::new(Vec::new()),
@@ -1054,12 +1027,16 @@ impl McpServerLike for LocalMock {
     }
 
     async fn list_tools(&self, _ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
-        Ok(vec![KernelTool {
-            instance: self.id.clone(),
-            name: "fail".to_string(),
-            description: None,
-            input_schema: serde_json::json!({ "type": "object" }),
-        }])
+        Ok(self
+            .tool_names
+            .iter()
+            .map(|name| KernelTool {
+                instance: self.id.clone(),
+                name: name.to_string(),
+                description: None,
+                input_schema: serde_json::json!({ "type": "object" }),
+            })
+            .collect())
     }
 
     async fn call_tool(
@@ -1700,7 +1677,6 @@ async fn kernel_tools_resource_end_to_end() {
         "builtin.file",
         "builtin.kernel_info",
         "builtin.resources",
-        "builtin.hooks",
         "builtin.bindings",
     ] {
         assert!(
@@ -1734,12 +1710,12 @@ async fn kernel_tools_resource_end_to_end() {
 }
 
 /// Hook persistence end-to-end. Proves the full path:
-///   admin `hook_add` → `broker.persist_hook_insert` → SQLite
+///   `kj hook add` → SQLite
 ///   → drop kernel → new kernel `set_db` → `hydrate_hooks_from_db`
 ///   → `evaluate_phase` → `Denied { by_hook }`.
 ///
-/// Uses a real admin call (not direct `HookTables` poke) on the first
-/// kernel so the entire M3 persist path is exercised; uses a real tool
+/// Uses a real `kj hook add` (not a direct `HookTables` poke) on the first
+/// kernel so the whole persist path is exercised; uses a real tool
 /// call on `builtin.block` on the second kernel so the entire M2
 /// hydrate path is exercised. No code-level shortcuts through the
 /// in-memory table.
@@ -1779,27 +1755,29 @@ async fn hooks_persist_across_kernel_restart() {
         )
         .await.unwrap();
 
-    // --- Kernel A: install a PreCall Deny on builtin.block via admin. ---
-    let add = fx
-        .kernel
-        .broker()
-        .call_tool(
-            KernelCallParams {
-                instance: InstanceId::new("builtin.hooks"),
-                tool: "hook_add".into(),
-                arguments: serde_json::json!({
-                    "phase": "pre_call",
-                    "match_instance": "builtin.block",
-                    "hook_id": "no-block-tools",
-                    "action": { "type": "deny", "reason": "persisted across restart" },
-                }),
-            },
-            &sys,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("hook_add admin call must succeed in kernel A");
-    assert!(!add.is_error);
+    // --- Kernel A: install a PreCall Deny on builtin.block. ---
+    let dispatcher = kaijutsu_kernel::KjDispatcher::new(
+        kaijutsu_kernel::drift::shared_drift_router(),
+        fx.store.clone(),
+        db.clone(),
+        fx.kernel.clone(),
+    );
+    let caller = kaijutsu_kernel::KjCaller {
+        privileged: true,
+        ..kaijutsu_kernel::KjCaller::new(sys.inv.clone())
+    };
+    let argv: Vec<String> = [
+        "hook",
+        "add",
+        "pre_call",
+        r#"{"match_instance":"builtin.block","hook_id":"no-block-tools"}"#,
+        r#"{"type":"deny","reason":"persisted across restart"}"#,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let add = dispatcher.dispatch(&argv, &caller).await;
+    assert!(!matches!(add, kaijutsu_kernel::KjResult::Err(_)), "kj hook add failed: {add:?}");
 
     // Kernel A: the hook is live — a builtin.block call is Denied.
     let err_a = fx
@@ -1828,6 +1806,7 @@ async fn hooks_persist_across_kernel_restart() {
     assert_eq!(rows_pre[0].action_kind, "deny");
 
     // --- Drop kernel A. Hooks are in-memory; only the DB survives. ---
+    drop(dispatcher);
     drop(fx);
 
     // --- Kernel B: fresh kernel, same DB. ---
@@ -1864,7 +1843,7 @@ async fn hooks_persist_across_kernel_restart() {
         )
         .await.unwrap();
 
-    // Kernel B: same Deny fires on the same instance. No new hook_add
+    // Kernel B: same Deny fires on the same instance. No new add
     // was issued — if this passes, the hook came back from the DB.
     let err_b = kernel2
         .broker()
@@ -1890,4 +1869,82 @@ async fn hooks_persist_across_kernel_restart() {
     let hooks = kernel2.broker().hooks().read().await;
     assert_eq!(hooks.pre_call.entries.len(), 1);
     assert_eq!(hooks.pre_call.entries[0].id.0, "no-block-tools");
+}
+
+/// Hook tables are administered by `kj hook`, which requires `config-write`.
+/// A context bound to `*` without it has no MCP route to the same tables.
+#[tokio::test]
+async fn star_binding_without_config_write_cannot_change_hooks_by_mcp() {
+    use kaijutsu_kernel::mcp::{Capability, GlobPattern, HookAction, HookEntry, HookId};
+
+    let fx = setup().await;
+    let binding = fx.kernel.broker().binding(&fx.ctx_id).await.unwrap();
+    assert!(binding.all_instances);
+    assert!(!binding.allows(&Capability::ConfigWrite));
+
+    fx.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
+        id: HookId("guard".into()),
+        match_instance: Some(GlobPattern("builtin.file".into())),
+        match_tool: None,
+        match_context: None,
+        match_principal: None,
+        action: HookAction::Deny("guarded".into()),
+        priority: 0,
+        kaish_script_id: None,
+    });
+
+    for (tool, arguments) in [
+        ("hook_remove", serde_json::json!({ "hook_id": "guard" })),
+        (
+            "hook_add",
+            serde_json::json!({
+                "phase": "pre_call",
+                "hook_id": "planted",
+                "action": { "type": "deny", "reason": "planted" },
+            }),
+        ),
+    ] {
+        let result = fx
+            .kernel
+            .broker()
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new("builtin.hooks"),
+                    tool: tool.into(),
+                    arguments,
+                },
+                &fx.exec_ctx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(result.is_err(), "{tool} reached the hook tables: {result:?}");
+    }
+
+    let hooks = fx.kernel.broker().hooks().read().await;
+    let ids: Vec<&str> = hooks.pre_call.entries.iter().map(|e| e.id.0.as_str()).collect();
+    assert_eq!(ids, vec!["guard"]);
+}
+
+/// A stored grant naming an instance this kernel does not register leaves the
+/// rest of the loadout usable.
+#[tokio::test]
+async fn binding_naming_an_unregistered_instance_still_lists_and_calls() {
+    let (fx, db) = setup_with_db().await;
+    let mut binding =
+        ContextToolBinding::with_instances(vec![InstanceId::new("builtin.hooks"), InstanceId::new("builtin.file")]);
+    binding.allowed_tools.push((InstanceId::new("builtin.hooks"), "hook_add".to_string()));
+    fx.kernel.broker().set_binding(fx.ctx_id, binding).await.unwrap();
+
+    let broker = Arc::new(kaijutsu_kernel::mcp::Broker::new());
+    broker.set_db(db.clone()).await;
+    assert!(broker.binding(&fx.ctx_id).await.is_some(), "stored binding must load");
+
+    let tools = fx
+        .kernel
+        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
+        .await
+        .unwrap();
+    let names: Vec<&str> = tools.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert!(names.contains(&"read"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("hook_")), "{names:?}");
 }
