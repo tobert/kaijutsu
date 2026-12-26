@@ -206,6 +206,7 @@ enum MirrorEvent {
 struct ClaimedTurnInfo {
     turn_id: String,
     after_block_id: BlockId,
+    last_settled_block_id: Option<BlockId>,
     effort: Option<String>,
     reset_effort: bool,
 }
@@ -304,6 +305,18 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
         "sidecar driver attached"
     );
 
+    let mut prompt_builder = PromptBuilder::new(session_principal);
+    let mut needs_reattach_seed = !attached.created;
+    let prior_tail = if !attached.created {
+        let existing = actor
+            .get_blocks_query(attached.context_id, BlockQuery::All)
+            .await
+            .context("read existing context blocks on reattach")?;
+        PromptBuilder::build_prior_context_tail(&existing, session_principal)
+    } else {
+        None
+    };
+
     let seat_card = seat_orientation_card(
         attached.context_id,
         &attached.label,
@@ -311,6 +324,7 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
         host.as_deref(),
         &cwd,
         &backend,
+        prior_tail.as_deref(),
     );
 
     // Spawn child ACP agent process.
@@ -517,7 +531,6 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
 
         let mut mirror = TurnMirror::new(context_id, session_principal);
         let mut mirror_rx = mirror_rx;
-        let mut prompt_builder = PromptBuilder::new(session_principal);
         let mut events_rx = actor_for_loop.subscribe_events();
         let mut status_rx = actor_for_loop.watch_status();
 
@@ -581,6 +594,10 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
                 .get_blocks_query(context_id, BlockQuery::All)
                 .await
                 .context("read context blocks for turn")?;
+            if needs_reattach_seed {
+                prompt_builder.seed_reattached(&blocks, claimed.last_settled_block_id);
+                needs_reattach_seed = false;
+            }
             let prompt_text = prompt_builder
                 .build_turn_prompt(&blocks, claimed.after_block_id)
                 .unwrap_or_else(|| "[turn requested with no new input blocks]".to_string());
@@ -611,8 +628,8 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
                         Ok(Some(InterruptResult::Interrupted { immediate })) => {
                             tracing::info!(turn = %wait_turn_id, immediate, "forwarding kernel interrupt to ACP agent");
                             let _ = wait_cx.send_notification(CancelNotification::new(wait_session_id.clone()));
-                            wait_cancel.cancel();
                             let _ = int_tx.send(InterruptResult::Interrupted { immediate });
+                            wait_cancel.cancel();
                             break;
                         }
                         Ok(Some(InterruptResult::Settled)) => {
@@ -703,7 +720,9 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
                     }
                     Err(err) => {
                         let msg = err.to_string();
-                        if msg.contains("has no active turn") {
+                        if msg.contains("has no active sidecar turn")
+                            || msg.contains("has no attached sidecar driver")
+                        {
                             tracing::warn!(
                                 turn = %claimed.turn_id,
                                 error = %msg,
@@ -797,6 +816,10 @@ async fn claim_turn(actor: &ActorHandle, context_id: ContextId) -> Result<Option
         .context("claim-turn missing after_block_key")?;
     let after_block_id = BlockId::from_key(after_key)
         .with_context(|| format!("claim-turn invalid after_block_key '{after_key}'"))?;
+    let last_settled_block_id = data
+        .get("last_settled_block_key")
+        .and_then(Value::as_str)
+        .and_then(BlockId::from_key);
     let effort = data.get("effort").and_then(Value::as_str).map(str::to_owned);
     let reset_effort = data
         .get("reset_effort")
@@ -805,6 +828,7 @@ async fn claim_turn(actor: &ActorHandle, context_id: ContextId) -> Result<Option
     Ok(Some(ClaimedTurnInfo {
         turn_id,
         after_block_id,
+        last_settled_block_id,
         effort,
         reset_effort,
     }))

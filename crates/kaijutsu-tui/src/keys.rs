@@ -58,6 +58,8 @@ pub enum Intent {
     ToggleBoards,
     /// `Ctrl+A m` — open or close the full-screen live music / stage surface.
     ToggleStage,
+    /// `Ctrl+A t` — open or close the full-screen Context Diagnostics / trace log.
+    ToggleDiagnostics,
     /// `Ctrl+A [` — enter copy mode without moving the view.
     CopyMode,
     /// `Ctrl+O` — toggle the fold at or above the reader's line without snapping.
@@ -141,6 +143,7 @@ impl Keys {
                 KeyCode::Char('"') | KeyCode::Char('w') => Intent::TogglePicker,
                 KeyCode::Char('b') => Intent::ToggleBoards,
                 KeyCode::Char('m') => Intent::ToggleStage,
+                KeyCode::Char('t') => Intent::ToggleDiagnostics,
                 KeyCode::Char('l') => Intent::OpenLedger,
                 KeyCode::Char('v') => Intent::OpenDiff,
                 KeyCode::Char('s') => Intent::OpenScore,
@@ -233,6 +236,14 @@ mod tests {
         let mut keys = Keys::new();
         keys.interpret(ctrl('a'));
         assert_eq!(keys.interpret(press(KeyCode::Char('m'))), Intent::ToggleStage);
+    }
+
+    #[test]
+    fn ctrl_a_t_toggles_diagnostics() {
+        let mut keys = Keys::new();
+        keys.interpret(ctrl('a'));
+        assert_eq!(keys.interpret(press(KeyCode::Char('t'))), Intent::ToggleDiagnostics);
+        assert!(!keys.armed());
     }
 
     #[test]

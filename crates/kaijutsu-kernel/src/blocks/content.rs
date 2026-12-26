@@ -674,10 +674,17 @@ impl BlockContent {
     }
 
     pub(super) fn mark_insert(&mut self, mark: super::InsertMark) {
-        match mark {
-            super::InsertMark::TurnScoped => self.turn_scoped = true,
-            super::InsertMark::Drive(source) => self.source_context = Some(source),
-            super::InsertMark::InputSource(source) => self.input_source = Some(source),
+        if mark.turn_scoped {
+            self.turn_scoped = true;
+        }
+        if mark.ephemeral {
+            self.header.ephemeral = true;
+        }
+        if let Some(source) = mark.drive {
+            self.source_context = Some(source);
+        }
+        if let Some(source) = mark.input_source {
+            self.input_source = Some(source);
         }
     }
 

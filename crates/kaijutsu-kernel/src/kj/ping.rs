@@ -66,7 +66,7 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
         match self.resolve_ping_target(&parsed.target, caller) {
-            Ok(target) => self.ping_context(target, caller),
+            Ok(target) => self.ping_context(target, caller).await,
             Err(answer) => answer,
         }
     }
@@ -84,8 +84,11 @@ impl KjDispatcher {
 
     // Pin the ID before the write. Check again at delivery: the recipient may
     // have opted out, or the post may have created its first working board.
-    pub(super) fn prepare_board_ping(&self, query: &str, caller: &KjCaller) -> Result<ContextId, KjResult> {
+    pub(super) async fn prepare_board_ping(&self, query: &str, caller: &KjCaller) -> Result<ContextId, KjResult> {
         let target = self.resolve_ping_target(query, caller)?;
+        if let Err(why) = self.check_context_input(target, caller.inv.actor_id, caller).await {
+            return Err(KjResult::Err(format!("kj ping: {why}")));
+        }
         self.ping_recipient(target)?;
         Ok(target)
     }
@@ -123,7 +126,10 @@ impl KjDispatcher {
         Ok(PingRecipient { row, name, disposition })
     }
 
-    pub(super) fn ping_context(&self, target: ContextId, caller: &KjCaller) -> KjResult {
+    pub(super) async fn ping_context(&self, target: ContextId, caller: &KjCaller) -> KjResult {
+        if let Err(why) = self.check_context_input(target, caller.inv.actor_id, caller).await {
+            return KjResult::Err(format!("kj ping: {why}"));
+        }
         let PingRecipient { row: target_row, name: target_name, disposition } = match self.ping_recipient(target) {
             Ok(recipient) => recipient,
             Err(answer) => return answer,

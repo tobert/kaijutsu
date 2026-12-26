@@ -112,7 +112,7 @@
 #
 #   [guardian]                              # optional; these are the defaults
 #   character = "guardian"                  # optional default guardian character for all non-console contexts
-#   # profile = "assistant"                 # unset by default (falls back to <guardian_name>.md); shipped shared profiles: supervisor, coder, assistant, reviewer
+#   # profile = "assistant"                 # unset by default (falls back to <guardian_name>.md); shipped shared profiles: supervisor, coder, assistant, reviewer, steward
 #   deadline_ms = 30000                     # integer > 0; bounds all model attempts and waits together
 #   max_attempts = 3                        # 1..=3 including the first call; 1 disables retries
 #   transcript_tokens = 8000                # the transcript tail it reads, at four bytes a token
@@ -217,6 +217,12 @@ allow = [
 [rc.reviewer.guardian]
 profile = "reviewer"
 allow_at = 0.75
+
+# Price and model edits depend on the requested values and target.
+# Leave them uncovered so a guardian or a person checks the full command.
+[rc.steward.guardian]
+profile = "steward"
+allow_at = 0.80
 
 [rc.banto]
 allow = [

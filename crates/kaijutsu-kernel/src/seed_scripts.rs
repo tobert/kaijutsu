@@ -15,7 +15,8 @@
 //!   any per-client CLAUDE.md), a binding loadout, and the prompt-cache recipe
 //!   (`kj cache --help`).
 //! - `/config/rc/lib/**` — the shared bodies those directories link to, the
-//!   hook bodies, and `lib/recipes/`, scripts a player runs on demand.
+//!   hook bodies, `lib/recipes/`, scripts a player runs on demand, and
+//!   `lib/attach/`, opt-in per-attach hooks (`S20-cold-cache.kai`).
 //!
 //! ## Storage
 //!
@@ -816,7 +817,7 @@ mod tests {
     #[test]
     fn each_character_directory_ships_a_character() {
         let shipped = shipped_characters();
-        for name in ["astra", "supervisor", "actor", "coder", "reviewer", "banto", "judge", "toolie"] {
+        for name in ["astra", "supervisor", "actor", "coder", "reviewer", "steward", "banto", "judge", "toolie"] {
             assert!(shipped.contains(&name), "{name} ships: {shipped:?}");
         }
         assert!(!shipped.contains(&"sol"), "sol is retired: {shipped:?}");
@@ -882,6 +883,23 @@ mod tests {
                 assert!(!flat.contains(coding), "{path} stays general-purpose, found {coding:?}");
             }
         }
+    }
+
+    #[test]
+    fn steward_ships_on_demand_without_a_catalog_grant_in_rc() {
+        assert!(shipped_characters().contains(&"steward"));
+        let binding = seed_body("/config/rc/steward/create/S10-binding.kai").unwrap();
+        assert_eq!(binding.lines().filter_map(|line| line.strip_prefix("kj binding allow ")).collect::<Vec<_>>(),
+            ["\"facade:shell\"", "\"builtin.tool_search\"", "\"builtin.turn\""]);
+        for script in ["S11-person-input", "S16-handoff", "S18-arrival", "S20-cache", "S25-datetime",
+            "S35-orient", "S36-house-rules", "S45-shell-guard", "S46-commit-guard", "S50-council-seats"] {
+            let link = seed_body(&format!("/config/rc/steward/create/{script}.kai")).unwrap();
+            assert_eq!(link.trim(), format!("/config/rc/lib/create/{script}.kai"));
+        }
+        for (path, _) in seed_files().into_iter().filter(|(p, _)| p.starts_with("/config/rc/steward/")) {
+            assert!(!path.contains("/tick/") && !path.contains("/S30-") && !path.contains("/S31-"), "{path}");
+        }
+        assert!(seed_body("/config/rc/steward/authority.toml").is_none());
     }
 
     /// `reviewer/` ships as the read-only review specialization: its own
@@ -1417,6 +1435,23 @@ mod tests {
             paths.iter().all(|p| p.ends_with(".kai") || p.ends_with(".md") || p.ends_with(".json") || p.ends_with("/rc.toml")),
             "non-script file embedded as a seed: {paths:?}"
         );
+    }
+
+    /// The cold-cache attach tooltip ships under `lib/attach/` and stays
+    /// opt-in: no shipped character links it into its `attach/` verb.
+    #[test]
+    fn cold_cache_attach_tooltip_is_an_opt_in_lib_seed() {
+        let path = "/config/rc/lib/attach/S20-cold-cache.kai";
+        let seeds = seed_files();
+        assert!(seeds.iter().any(|(p, _)| p == path), "missing seed: {path}");
+        let body = seed_body(path).expect("cold-cache tooltip seed resolves");
+        assert!(body.contains("kj block create --role system --kind notification --ephemeral"), "{body}");
+        assert!(body.ends_with("exit 0\n"), "the script ends with a literal exit 0: {body}");
+        let linked: Vec<&str> = seeds.iter()
+            .map(|(p, _)| p.as_str())
+            .filter(|p| p.ends_with("/attach/S20-cold-cache.kai") && *p != path)
+            .collect();
+        assert!(linked.is_empty(), "the tooltip stays opt-in, not linked into shipped characters: {linked:?}");
     }
 
     #[test]

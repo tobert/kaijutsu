@@ -149,8 +149,7 @@ impl KjDispatcher {
         let inv = &caller.inv;
         let reason = "run this command directly from the owning root console with its user key";
         let here = inv.context_id.ok_or(reason)?;
-        if caller.privileged || inv.principal_id != inv.actor_id || inv.turn.is_some() || inv.tool_call.is_some()
-            || inv.rc_depth != 0 || inv.shell_origin.is_some() || inv.continuation.is_some()
+        if !caller.is_direct_request()
             || !self.kernel().session_holds_user_key(inv.session_id)
             || db.get_character(inv.actor_id).map_err(db_error)?.is_none_or(|c| !c.is_live_root() || c.root_ctx != Some(here))
             || db.get_context(here).map_err(db_error)?.is_none_or(|r| r.is_archived() || r.performer != Some(inv.actor_id))

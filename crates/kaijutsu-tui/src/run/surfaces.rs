@@ -373,6 +373,42 @@ mod tests {
         }
     }
 
+    /// The workbench authors its live diff as `Role::Asset, BlockKind::Trace,
+    /// ContentType::Diff`: `Ctrl+A v` still finds and opens it after traces
+    /// are hidden from the default transcript.
+    #[test]
+    fn a_workbench_trace_diff_stays_openable_with_ctrl_a_v() {
+        use kaijutsu_types::{BlockKind, BlockSnapshotBuilder, ContentType, Role, Status};
+        const PATCH: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let id = ContextId::new();
+        let mut block = BlockSnapshotBuilder::new(BlockId::new(id, PrincipalId::new(), 1), BlockKind::Trace)
+            .role(Role::Asset)
+            .status(Status::Done)
+            .content(PATCH)
+            .build();
+        block.content_type = ContentType::Diff;
+        let mut app = App::new("ann");
+        app.screen_rows = 12;
+        let mut mirror = ContextMirror::new(id);
+        mirror.apply_snapshot(vec![block.clone()], 1).expect("snapshot applies");
+        app.views.insert(id, ContextView::new(mirror));
+        app.switch_to(id);
+
+        let drawn = render::transcript_all_lines(&mut app, 80)
+            .iter()
+            .map(copy::line_text)
+            .collect::<Vec<_>>();
+        assert!(drawn.iter().any(|row| row.contains("+new")), "the typed diff stays inline: {drawn:?}");
+
+        act_open_diff(&mut app, 80);
+        assert_eq!(
+            diff_title(&app),
+            Some(format!("block #{}", block.id.seq)),
+            "Ctrl+A v opens the workbench trace diff: {:?}",
+            app.notice()
+        );
+    }
+
     /// A context with no diff block says so on the tail.
     #[test]
     fn the_diff_viewer_on_a_tail_with_no_diff_says_so() {

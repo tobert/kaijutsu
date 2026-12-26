@@ -115,6 +115,20 @@ pub fn seed_body(canonical_path: &str) -> Option<&'static str> {
     SKILLS_SEED_DIR.get_file(rel).and_then(|f| f.contents_utf8())
 }
 
+#[test]
+fn steward_tuning_examples_parse_as_literal_kj_commands() {
+    let guide = seed_body("/config/skills/steward-tuning/SKILL.md").unwrap();
+    let mut examples = Vec::new();
+    for line in guide.lines().filter(|line| line.starts_with("kj ")) {
+        let args = crate::kj::yield_intent::standalone_kj(line).expect(line);
+        crate::kj::kj_command().try_get_matches_from(args).unwrap_or_else(|e| panic!("{line}: {e}"));
+        examples.push(line);
+    }
+    for command in ["kj price set ", "kj price set-tool ", "kj price import ", "kj backend model set ", "kj gate check"] {
+        assert!(examples.iter().any(|line| line.starts_with(command)), "missing recipe: {command}");
+    }
+}
+
 /// Open the skills root itself as a real directory: a symlinked root is
 /// refused, never followed. `Ok(None)` only when the root is absent.
 fn open_root_nofollow(root: &Path) -> std::io::Result<Option<OwnedFd>> {

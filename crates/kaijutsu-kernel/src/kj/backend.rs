@@ -20,7 +20,7 @@
 use clap::{Parser, Subcommand};
 use kaijutsu_types::BackendId;
 
-use crate::kernel_db::{BackendModelRow, BackendRow};
+use crate::kernel_db::{BackendModelRow, BackendRow, KernelDb};
 use crate::llm::BackendKind;
 
 use super::{KjCaller, KjDispatcher, KjResult};
@@ -320,6 +320,40 @@ impl TunableFlags {
     }
 }
 
+impl BackendCommand {
+    // Spell out every field so adding a new flag requires a catalog decision.
+    fn catalog_update(&self) -> bool {
+        let Self::Model(BackendModelCommand::Set {
+            backend: _, model: _, context_window, extra: None,
+            tunables: TunableFlags {
+                max_tokens, effort, thinking_budget, thinking_style, clear,
+                temperature: None, top_p: None, embedding_profile: None,
+            },
+        }) = self else { return false };
+        (context_window.is_some() || max_tokens.is_some() || effort.is_some()
+            || thinking_budget.is_some() || thinking_style.is_some() || !clear.is_empty())
+            && clear.iter().all(|field| matches!(field.as_str(), "max-tokens" | "effort" | "thinking-budget" | "thinking-style"))
+    }
+}
+
+/// Whether `catalog` may edit this model's row: it exists, and no guardian or
+/// council judge uses the model.
+fn catalog_target(db: &KernelDb, backend: &BackendRow, model: &str, exists: bool, judges: &[String]) -> Result<(), KjResult> {
+    let name = &backend.name;
+    if !exists {
+        return Err(KjResult::Err(format!(
+            "kj backend model set: catalog only updates existing model rows; {name}/{model} has none"
+        )));
+    }
+    match db.judge_using_model(backend.backend_id, model, judges) {
+        Ok(Some(judge)) => Err(KjResult::Err(format!(
+            "kj backend model set: catalog cannot change {name}/{model}, used by guardian or council judge '{judge}'"
+        ))),
+        Ok(None) => Ok(()),
+        Err(e) => Err(KjResult::Err(format!("kj backend model set: cannot check judging models: {e}"))),
+    }
+}
+
 /// One model row for a person: its window, then each tunable it sets. An
 /// unset tunable is not listed.
 fn model_summary(m: &BackendModelRow) -> String {
@@ -351,20 +385,15 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
 
-        // Which model runs every turn is exactly what `config-write` exists to
-        // protect (it used to gate `kj config set models.toml`); list/show stay
-        // ungated, discovery is not escalation.
         let mutating =
             !matches!(parsed.command, BackendCommand::List | BackendCommand::Show { .. } | BackendCommand::Decide { .. });
         // A sign-in changes no backend row, so it reloads nothing.
         let reloads = mutating
             && !matches!(parsed.command, BackendCommand::Login { .. } | BackendCommand::Logout { .. });
-        if mutating
-            && let Err(denied) =
-                self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "backend")
-        {
-            return denied;
-        }
+        let catalog_judges = match self.backend_access(&parsed.command, mutating, caller).await {
+            Ok(judges) => judges,
+            Err(denied) => return denied,
+        };
 
         // Set aside so the post-reload registration check below (the
         // clear-on-omit sharp edge fix) knows which backend name to look up
@@ -433,7 +462,7 @@ impl KjDispatcher {
                 .await
             }
             BackendCommand::Remove { name } => self.backend_remove(&name).await,
-            BackendCommand::Model(cmd) => self.backend_model(cmd),
+            BackendCommand::Model(cmd) => self.backend_model(cmd, catalog_judges.as_deref()),
         };
 
         if reloads && matches!(result, KjResult::Ok { .. }) {
@@ -980,7 +1009,46 @@ impl KjDispatcher {
         }
     }
 
-    fn backend_model(&self, cmd: BackendModelCommand) -> KjResult {
+    /// Whether the caller may run `command`. `Ok(Some)` when only `catalog`
+    /// lets it, with the characters `gate.toml` names as judges.
+    async fn backend_access(
+        &self, command: &BackendCommand, mutating: bool, caller: &KjCaller,
+    ) -> Result<Option<Vec<String>>, KjResult> {
+        use crate::mcp::Capability;
+        if matches!(command, BackendCommand::List) {
+            return Ok(None);
+        }
+        let ordinary = self.require_non_catalog_entry(caller, "backend").and_then(|()| {
+            if mutating { self.require_cap(caller, Capability::ConfigWrite, "backend") } else { Ok(()) }
+        });
+        let Err(denied) = ordinary else { return Ok(None) };
+        if !command.catalog_update() || self.require_cap(caller, Capability::Catalog, "backend").is_err() {
+            return Err(denied);
+        }
+        let config = super::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await
+            .map_err(|e| KjResult::Err(format!("kj backend model set: cannot check judging models in gate.toml: {e}")))?;
+        self.require_cap(caller, Capability::Catalog, "backend")?;
+        // A council shadow's judge can be named by another seat's gate
+        // layers without appearing in any guardian binding.
+        let guardians = config.referenced_guardian_characters().into_iter().map(|(_, name)| name);
+        let judges = config.councils().into_iter().filter_map(|council| council.judge);
+        Ok(Some(guardians.chain(judges).collect()))
+    }
+
+    /// The refusal a `kj backend` write would give this caller, found without
+    /// running it.
+    pub(super) async fn backend_write_refusal(&self, argv: &[String], caller: &KjCaller) -> Result<(), KjResult> {
+        let command = super::parse_or_help::<BackendArgs>("backend", argv)?.command;
+        let Some(judges) = self.backend_access(&command, true, caller).await? else { return Ok(()) };
+        let BackendCommand::Model(BackendModelCommand::Set { backend, model, .. }) = command else { return Ok(()) };
+        let db = self.kernel_db().lock();
+        let unread = |e| KjResult::Err(format!("kj backend model set: {e}"));
+        let Some(row) = db.get_backend_by_name(&backend).map_err(unread)? else { return Ok(()) };
+        let exists = db.list_backend_models(row.backend_id).map_err(unread)?.iter().any(|row| row.model_id == model);
+        catalog_target(&db, &row, &model, exists, &judges)
+    }
+
+    fn backend_model(&self, cmd: BackendModelCommand, catalog_judges: Option<&[String]>) -> KjResult {
         let db = self.kernel_db().lock();
         match cmd {
             BackendModelCommand::Set {
@@ -1010,6 +1078,13 @@ impl KjDispatcher {
                     Ok(rows) => rows.into_iter().find(|r| r.model_id == model),
                     Err(e) => return KjResult::Err(format!("kj backend model set: {e}")),
                 };
+                // Keep the existence and live judge checks under the same
+                // database lock as the upsert, even with no gate-file defaults.
+                if let Some(configured) = catalog_judges
+                    && let Err(denied) = catalog_target(&db, &b, &model, existing.is_some(), configured)
+                {
+                    return denied;
+                }
                 let mut row = existing.unwrap_or_else(|| BackendModelRow {
                     backend_id: b.backend_id,
                     model_id: model.clone(),

@@ -7,11 +7,13 @@
 //!
 //! [supervise]
 //! spawnable = true
+//!
+//! [input]
+//! human_only = true
 //! ```
 //!
-//! The file is optional. Only `[sessions] placement = "client"` and
-//! `[supervise] spawnable = true|false` are known; anything else refuses,
-//! naming the file and the key, so a typo never reads as a default.
+//! The file and each table are optional. Unknown keys refuse, naming the
+//! file and the key, so a typo never reads as a default.
 
 use crate::kj::KjDispatcher;
 
@@ -35,11 +37,13 @@ pub struct RcDeclaration {
     pub session_placement: SessionPlacement,
     /// `[supervise] spawnable`, when the table is present.
     pub supervise_spawnable: Option<bool>,
+    /// Require a person's own input for drift, ping and drive.
+    pub human_only: bool,
 }
 
 impl Default for RcDeclaration {
     fn default() -> Self {
-        Self { session_placement: SessionPlacement::Kernel, supervise_spawnable: None }
+        Self { session_placement: SessionPlacement::Kernel, supervise_spawnable: None, human_only: false }
     }
 }
 
@@ -75,29 +79,28 @@ pub fn parse_rc_toml(path: &str, text: &str) -> Result<RcDeclaration, String> {
                     )),
                 };
             }
-            "supervise" => {
-                let Some(supervise) = value.as_table() else {
-                    return Err(format!("{path}: `supervise` must be a table, `[supervise]`"));
-                };
-                if let Some(stray) = supervise.keys().find(|k| k.as_str() != "spawnable") {
-                    return Err(format!("{path}: unknown key `supervise.{stray}`; [supervise] accepts only `spawnable`"));
-                }
-                declaration.supervise_spawnable = match supervise.get("spawnable") {
-                    Some(toml::Value::Boolean(value)) => Some(*value),
-                    Some(other) => return Err(format!(
-                        "{path}: `supervise.spawnable` is {other}, and must be `true` or `false`"
-                    )),
-                    None => return Err(format!(
-                        "{path}: [supervise] has no `spawnable`; write `spawnable = true` or `spawnable = false`"
-                    )),
-                };
-            }
+            "supervise" => declaration.supervise_spawnable = Some(boolean_setting(path, key, value, "spawnable")?),
+            "input" => declaration.human_only = boolean_setting(path, key, value, "human_only")?,
             _ => return Err(format!(
-                "{path}: unknown key `{key}`; rc.toml accepts only the [sessions] and [supervise] tables"
+                "{path}: unknown key `{key}`; rc.toml accepts only the [sessions], [supervise] and [input] tables"
             )),
         }
     }
     Ok(declaration)
+}
+
+fn boolean_setting(path: &str, section: &str, value: &toml::Value, key: &str) -> Result<bool, String> {
+    let Some(table) = value.as_table() else {
+        return Err(format!("{path}: `{section}` must be a table, `[{section}]`"));
+    };
+    if let Some(stray) = table.keys().find(|k| k.as_str() != key) {
+        return Err(format!("{path}: unknown key `{section}.{stray}`; [{section}] accepts only `{key}`"));
+    }
+    match table.get(key) {
+        Some(toml::Value::Boolean(value)) => Ok(*value),
+        Some(other) => Err(format!("{path}: `{section}.{key}` is {other}, and must be `true` or `false`")),
+        None => Err(format!("{path}: [{section}] has no `{key}`; write `{key} = true` or `{key} = false`")),
+    }
 }
 
 /// The session placement `text`, the contents of `path`, declares.
@@ -109,15 +112,19 @@ pub fn parse_session_placement(path: &str, text: &str) -> Result<SessionPlacemen
 /// live rc tree. A missing file is [`SessionPlacement::Kernel`]; any other
 /// read failure refuses, never read as a missing file.
 pub async fn session_placement(dispatcher: &KjDispatcher, rc_dir: &str) -> Result<SessionPlacement, String> {
+    Ok(declaration(dispatcher, rc_dir).await?.session_placement)
+}
+
+pub(crate) async fn declaration(dispatcher: &KjDispatcher, rc_dir: &str) -> Result<RcDeclaration, String> {
     use crate::vfs::{VfsError, VfsOps};
     let path = rc_toml_path(rc_dir);
     let bytes = match dispatcher.kernel().vfs().read_all(std::path::Path::new(&path)).await {
         Ok(bytes) => bytes,
-        Err(VfsError::NotFound(_)) => return Ok(SessionPlacement::Kernel),
+        Err(VfsError::NotFound(_)) => return Ok(RcDeclaration::default()),
         Err(e) => return Err(format!("could not read {path}: {e}")),
     };
     let text = String::from_utf8(bytes).map_err(|e| format!("{path} is not valid UTF-8: {e}"))?;
-    parse_session_placement(&path, &text)
+    parse_rc_toml(&path, &text)
 }
 
 /// Whether an operator-less supervisor seat may create a character whose
@@ -127,15 +134,7 @@ pub async fn session_placement(dispatcher: &KjDispatcher, rc_dir: &str) -> Resul
 /// worker rule: only `actor` is spawnable. A `[supervise]` table decides
 /// explicitly. Any read or parse error refuses (fails closed).
 pub async fn supervise_spawnable(dispatcher: &KjDispatcher, rc_dir: &str) -> Result<bool, String> {
-    use crate::vfs::{VfsError, VfsOps};
-    let path = rc_toml_path(rc_dir);
-    let bytes = match dispatcher.kernel().vfs().read_all(std::path::Path::new(&path)).await {
-        Ok(bytes) => bytes,
-        Err(VfsError::NotFound(_)) => return Ok(rc_dir == "actor"),
-        Err(e) => return Err(format!("could not read {path}: {e}")),
-    };
-    let text = String::from_utf8(bytes).map_err(|e| format!("{path} is not valid UTF-8: {e}"))?;
-    let declaration = parse_rc_toml(&path, &text)?;
+    let declaration = declaration(dispatcher, rc_dir).await?;
     Ok(declaration.supervise_spawnable.unwrap_or(rc_dir == "actor"))
 }
 
@@ -180,22 +179,38 @@ mod tests {
     fn supervise_declarations_parse_true_false_and_coexist_with_sessions() {
         assert_eq!(
             parse_rc_toml(PATH, "[supervise]\nspawnable = true\n"),
-            Ok(RcDeclaration { session_placement: SessionPlacement::Kernel, supervise_spawnable: Some(true) })
+            Ok(RcDeclaration { session_placement: SessionPlacement::Kernel, supervise_spawnable: Some(true), human_only: false })
         );
         assert_eq!(
             parse_rc_toml(PATH, "[supervise]\nspawnable = false\n"),
-            Ok(RcDeclaration { session_placement: SessionPlacement::Kernel, supervise_spawnable: Some(false) })
+            Ok(RcDeclaration { session_placement: SessionPlacement::Kernel, supervise_spawnable: Some(false), human_only: false })
         );
         let both = "[sessions]\nplacement = \"client\"\n[supervise]\nspawnable = true\n";
         assert_eq!(
             parse_rc_toml(PATH, both),
-            Ok(RcDeclaration { session_placement: SessionPlacement::Client, supervise_spawnable: Some(true) })
+            Ok(RcDeclaration { session_placement: SessionPlacement::Client, supervise_spawnable: Some(true), human_only: false })
         );
         assert_eq!(parse_session_placement(PATH, both), Ok(SessionPlacement::Client));
         assert_eq!(
             parse_session_placement(PATH, "[supervise]\nspawnable = true\n"),
             Ok(SessionPlacement::Kernel)
         );
+    }
+
+    #[test]
+    fn human_only_accepts_only_an_explicit_boolean() {
+        for value in ["true", "false"] {
+            let text = format!("[input]\nhuman_only = {value}\n[supervise]\nspawnable = false\n");
+            assert_eq!(parse_rc_toml(PATH, &text).unwrap().human_only, value == "true", "{text}");
+        }
+        for (text, key) in [
+            ("input = true", "`input`"), ("[input]", "`human_only`"),
+            ("[input]\nhuman_only = 'true'", "`input.human_only`"),
+            ("[input]\nhuman_only = false\nother = true", "`input.other`"),
+        ] {
+            let error = parse_rc_toml(PATH, text).expect_err(text);
+            assert!(error.contains(key) && error.contains(PATH), "{error}");
+        }
     }
 
     #[test]

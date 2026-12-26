@@ -6,12 +6,12 @@
 //! `TurnLease`, and `ContextAdmission`, while releasing the runtime worker
 //! slot immediately so waiting on the external ACP agent never pins a worker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use kaijutsu_types::{ContextId, PrincipalId, TurnId, now_millis};
+use kaijutsu_types::{BlockId, ContextId, PrincipalId, TurnId, now_millis};
 use tokio_util::sync::CancellationToken;
 
 use crate::Kernel;
@@ -136,13 +136,14 @@ struct DriverEntry {
     peer_key: String,
     attach_id: u64,
     principal: PrincipalId,
-    active_turn: Option<ActiveSidecarTurn>,
+    turns: VecDeque<ActiveSidecarTurn>,
     pending_effort: Option<SidecarEffort>,
 }
 
 #[derive(Default)]
 struct SidecarInner {
     drivers: HashMap<ContextId, DriverEntry>,
+    settled_anchors: HashMap<ContextId, BlockId>,
 }
 
 /// Sync-locked registry of attached `driver/<ctx>` sidecars.
@@ -204,7 +205,7 @@ impl SidecarRegistry {
                 peer_key,
                 attach_id,
                 principal,
-                active_turn: None,
+                turns: VecDeque::new(),
                 pending_effort: None,
             },
         );
@@ -213,30 +214,40 @@ impl SidecarRegistry {
 
     /// Handle peer removal matching `(peer_key, attach_id)`.
     ///
-    /// Removes the driver entry and cancels `settled` on any active turn,
-    /// returning the turn so the caller can drop its locks before reporting the
-    /// disconnect failure.
+    /// Removes the driver entry and cancels `settled` on every active/queued
+    /// turn, returning them so the caller can drop its locks before reporting
+    /// the disconnect failures.
     pub(crate) fn on_peer_detached(
         &self,
         peer_key: &str,
         attach_id: u64,
-    ) -> Option<OrphanedSidecarTurn> {
+    ) -> Vec<OrphanedSidecarTurn> {
         let mut inner = self.inner.lock();
-        let ctx = inner
+        let Some(ctx) = inner
             .drivers
             .iter()
             .find(|(_, entry)| entry.peer_key == peer_key && entry.attach_id == attach_id)
-            .map(|(ctx, _)| *ctx)?;
-        let entry = inner.drivers.remove(&ctx)?;
-        let active = entry.active_turn?;
-        active.settled.cancel();
-        Some(OrphanedSidecarTurn {
-            lease: active.lease,
-            admission: active.admission,
-            request: active.request,
-            origin: active.origin,
-            kernel: active.kernel,
-        })
+            .map(|(ctx, _)| *ctx)
+        else {
+            return Vec::new();
+        };
+        let Some(entry) = inner.drivers.remove(&ctx) else {
+            return Vec::new();
+        };
+        entry
+            .turns
+            .into_iter()
+            .map(|active| {
+                active.settled.cancel();
+                OrphanedSidecarTurn {
+                    lease: active.lease,
+                    admission: active.admission,
+                    request: active.request,
+                    origin: active.origin,
+                    kernel: active.kernel,
+                }
+            })
+            .collect()
     }
 
     /// Whether a sidecar driver is currently attached to `context_id`.
@@ -296,9 +307,22 @@ impl SidecarRegistry {
         Ok(std::mem::replace(&mut entry.pending_effort, effort))
     }
 
-    /// Hold an admitted turn's lease and admission until the sidecar settles
-    /// or disconnects. Consumes a one-turn effort override or reads an
-    /// unexpired `--for` span.
+    /// Record the trigger block ID of the most recently settled (non-failed) turn.
+    pub fn record_settled_anchor(&self, context_id: ContextId, after_block_id: BlockId) {
+        self.inner.lock().settled_anchors.insert(context_id, after_block_id);
+    }
+
+    /// Return the trigger block ID of the most recently settled (non-failed) turn, if any.
+    pub fn last_settled_after_block(&self, context_id: ContextId) -> Option<BlockId> {
+        self.inner.lock().settled_anchors.get(&context_id).copied()
+    }
+
+    /// Park an admitted turn in the FIFO queue for `context_id`.
+    ///
+    /// The runtime worker slot can be released immediately while the lease and
+    /// admission remain held until the sidecar claims and settles the turn,
+    /// an unclaimed turn is pre-interrupted, or the driver disconnects.
+    /// Consumes a one-turn effort override or reads an unexpired `--for` span.
     pub(crate) fn admit_turn(
         &self,
         kernel: &Arc<Kernel>,
@@ -314,15 +338,9 @@ impl SidecarRegistry {
                 request.context_id.short()
             )
         })?;
-        if entry.active_turn.is_some() {
-            return Err(format!(
-                "context '{}' already has a sidecar turn in flight; wait for it to settle or disconnect the sidecar driver",
-                request.context_id.short()
-            ));
-        }
         let now_ms = now_millis() as i64;
         let (effort, reset_effort) = take_effort_for_turn(&mut entry.pending_effort, now_ms);
-        entry.active_turn = Some(ActiveSidecarTurn {
+        entry.turns.push_back(ActiveSidecarTurn {
             lease,
             admission,
             request,
@@ -336,35 +354,47 @@ impl SidecarRegistry {
         Ok(())
     }
 
-    /// Claim the active unclaimed turn for `context_id`, if any. Once claimed,
-    /// subsequent calls return `None` until the turn settles or faults.
+    /// Claim the front unclaimed turn for `context_id`, if any. Any unclaimed
+    /// queued turns that were already interrupted are cancelled and settled
+    /// first. Once claimed, subsequent calls return `None` until the front
+    /// turn settles or faults.
     pub fn claim_turn(&self, context_id: ContextId) -> Option<ClaimedTurn> {
-        let mut inner = self.inner.lock();
-        let turn = inner.drivers.get_mut(&context_id)?.active_turn.as_mut()?;
-        if turn.claimed {
-            return None;
-        }
-        turn.claimed = true;
-        Some(ClaimedTurn {
-            turn_id: turn.lease.id(),
-            after_block_key: turn.request.after_block_id.to_key(),
-            origin: turn.origin,
-            effort: turn.effort.clone(),
-            reset_effort: turn.reset_effort,
-        })
+        let (claimed, cancelled) = {
+            let mut inner = self.inner.lock();
+            let entry = inner.drivers.get_mut(&context_id)?;
+            let cancelled = drain_interrupted_unclaimed_front(&mut entry.turns);
+            let claimed = match entry.turns.front_mut() {
+                Some(turn) if !turn.claimed => {
+                    turn.claimed = true;
+                    Some(ClaimedTurn {
+                        turn_id: turn.lease.id(),
+                        after_block_key: turn.request.after_block_id.to_key(),
+                        origin: turn.origin,
+                        effort: turn.effort.clone(),
+                        reset_effort: turn.reset_effort,
+                    })
+                }
+                _ => None,
+            };
+            (claimed, cancelled)
+        };
+        finish_pre_interrupted_turns(cancelled);
+        claimed
     }
 
-    /// Fetch the interrupt state and settled token for an active turn.
+    /// Fetch the interrupt state and settled token for an active or queued turn.
     pub(crate) fn active_turn_for_wait(
         &self,
         context_id: ContextId,
         turn_id: TurnId,
     ) -> Option<(Arc<ContextInterruptState>, CancellationToken)> {
         let inner = self.inner.lock();
-        let turn = inner.drivers.get(&context_id)?.active_turn.as_ref()?;
-        if turn.lease.id() != turn_id {
-            return None;
-        }
+        let turn = inner
+            .drivers
+            .get(&context_id)?
+            .turns
+            .iter()
+            .find(|t| t.lease.id() == turn_id)?;
         Some((turn.lease.interrupt(), turn.settled.clone()))
     }
 
@@ -456,36 +486,84 @@ impl SidecarRegistry {
         context_id: ContextId,
         turn_id: TurnId,
     ) -> Result<SettledTurn, String> {
-        let mut inner = self.inner.lock();
-        let entry = inner.drivers.get_mut(&context_id).ok_or_else(|| {
-            format!(
-                "context '{}' has no attached sidecar driver",
-                context_id.short()
-            )
-        })?;
-        match entry.active_turn.as_ref() {
-            Some(turn) if turn.lease.id() == turn_id => {}
-            Some(turn) => {
-                return Err(format!(
-                    "turn '{turn_id}' does not match active turn '{}'",
-                    turn.lease.id()
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "context '{}' has no active sidecar turn to settle",
+        let (active, cancelled) = {
+            let mut inner = self.inner.lock();
+            let entry = inner.drivers.get_mut(&context_id).ok_or_else(|| {
+                format!(
+                    "context '{}' has no attached sidecar driver",
                     context_id.short()
-                ));
+                )
+            })?;
+            match entry.turns.front() {
+                Some(turn) if turn.lease.id() == turn_id => {}
+                Some(turn) => {
+                    return Err(format!(
+                        "turn '{turn_id}' does not match active turn '{}'",
+                        turn.lease.id()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "context '{}' has no active sidecar turn to settle",
+                        context_id.short()
+                    ));
+                }
             }
-        }
-        let active = entry.active_turn.take().expect("checked active_turn above");
-        active.settled.cancel();
+            let active = entry.turns.pop_front().expect("checked front above");
+            active.settled.cancel();
+            let cancelled = drain_interrupted_unclaimed_front(&mut entry.turns);
+            (active, cancelled)
+        };
+        finish_pre_interrupted_turns(cancelled);
         Ok(SettledTurn {
             lease: active.lease,
             admission: active.admission,
             request: active.request,
             origin: active.origin,
         })
+    }
+}
+
+fn drain_interrupted_unclaimed_front(
+    turns: &mut VecDeque<ActiveSidecarTurn>,
+) -> Vec<(ActiveSidecarTurn, bool)> {
+    let mut cancelled = Vec::new();
+    while turns.front().is_some_and(|t| !t.claimed) {
+        let immediate = {
+            let interrupt = turns.front().expect("checked front").lease.interrupt();
+            if interrupt.cancel.is_cancelled() {
+                Some(true)
+            } else if interrupt.stop_after_turn.load(Ordering::Relaxed) {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        let Some(imm) = immediate else { break };
+        let turn = turns.pop_front().expect("checked front");
+        turn.settled.cancel();
+        cancelled.push((turn, imm));
+    }
+    cancelled
+}
+
+fn finish_pre_interrupted_turns(cancelled: Vec<(ActiveSidecarTurn, bool)>) {
+    for (turn, immediate) in cancelled {
+        let ActiveSidecarTurn { lease, admission, request, origin, settled, kernel, .. } = turn;
+        let turn_id = lease.id();
+        settled.cancel();
+        drop(admission);
+        drop(lease);
+        if let Some(kernel) = kernel.upgrade() {
+            kernel.turn_flows().publish(crate::flows::TurnFlow::Completed {
+                turn_id,
+                context_id: request.context_id,
+                principal_id: request.principal_id,
+                output_block_id: None,
+                reason: crate::flows::TurnStopReason::Cancelled { immediate },
+                origin,
+            });
+        }
     }
 }
 
@@ -750,5 +828,74 @@ mod tests {
         assert_eq!(st_data[0]["activity"], "client-driven");
         assert_eq!(st_data[0]["turn_in_flight"], false);
         kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_turns_claim_fifo_and_auto_cancel_when_interrupted_before_claim() {
+        let d = test_dispatcher().await;
+        let kernel = d.kernel();
+        let (ctx, _ann, agent, seed) = setup_client_ctx(&d, "sidecar-fifo");
+        kernel.attach_peer(driver_cfg(ctx, "sidecar-q", Some(agent))).await.unwrap();
+
+        let admit = |content: &str| {
+            let admission = {
+                let db = kernel.kernel_db().lock();
+                ContextAdmission::acquire(&db, ctx).unwrap()
+            };
+            let lease = kernel.turns().begin(ctx);
+            let tid = lease.id();
+            kernel
+                .sidecars()
+                .admit_turn(
+                    kernel,
+                    lease,
+                    admission,
+                    TurnRequest {
+                        context_id: ctx,
+                        after_block_id: seed,
+                        content: content.into(),
+                        principal_id: agent,
+                        continuation_epoch: None,
+                        score: None,
+                    },
+                    TurnOrigin::Autonomous,
+                )
+                .unwrap();
+            tid
+        };
+
+        let t1 = admit("first");
+        let t2 = admit("second");
+        let t3 = admit("third");
+
+        // First claim gets t1 only; second claim returns None until t1 settles.
+        assert_eq!(kernel.sidecars().claim_turn(ctx).unwrap().turn_id, t1);
+        assert!(kernel.sidecars().claim_turn(ctx).is_none());
+
+        // Interrupting while t1 is running marks t1, t2, t3; settling t1 drains
+        // pre-interrupted unclaimed t2 and t3 automatically.
+        let mut completed = kernel.turn_flows().subscribe("turn.completed");
+        assert!(kernel.turns().interrupt(ctx, true));
+        let settled = kernel.sidecars().take_turn_for_settle(ctx, t1).unwrap();
+        drop(settled);
+
+        let mut cancelled_ids = Vec::new();
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), completed.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let TurnFlow::Completed {
+                turn_id,
+                reason: crate::flows::TurnStopReason::Cancelled { immediate: true },
+                ..
+            } = ev.payload
+            {
+                cancelled_ids.push(turn_id);
+            }
+        }
+        assert_eq!(cancelled_ids, vec![t2, t3]);
+        assert!(kernel.sidecars().claim_turn(ctx).is_none());
+        assert!(!kernel.turn_in_flight(ctx));
     }
 }

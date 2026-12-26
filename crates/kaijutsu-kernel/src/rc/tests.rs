@@ -5879,6 +5879,61 @@ esac
         crate::on_rc_thread(|| assert_create_loads_stance_and_env("coder"));
     }
 
+    #[tokio::test]
+    async fn steward_declares_human_only_input_and_no_supervisor_spawn() {
+        let d = test_dispatcher_rc().await;
+        let declaration = rc_toml::declaration(&d, "steward").await.unwrap();
+        assert!(declaration.human_only);
+        assert_eq!(declaration.supervise_spawnable, Some(false));
+        assert_eq!(rc_toml::supervise_spawnable(&d, "steward").await, Ok(false));
+    }
+
+    #[test]
+    fn steward_create_loads_stance_and_env() {
+        crate::on_rc_thread(|| assert_create_loads_stance_and_env("steward"));
+    }
+
+    #[test]
+    fn steward_gets_catalog_only_from_its_character_authority_file() {
+        crate::on_rc_thread(|| async {
+            use std::sync::Arc;
+            let d = Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            d.kernel().broker().set_db(d.kernel_db().clone()).await;
+            let root = tempfile::tempdir().unwrap();
+            d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+            let caller = console_caller(&d);
+            let performer = rc_performer(&d, "steward");
+            let file = root.path().join(&performer).join("authority.toml");
+            let grants = ["builtin.tool_search", "builtin.turn", "catalog", "facade:commit_capture", "facade:edit_input", "facade:shell", "facade:submit_input"];
+            for (name, converted) in [("unconverted", false), ("converted", true)] {
+                if converted {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(&file, format!("version = 1\n[native]\ngrants = {grants:?}\n")).unwrap();
+                }
+                let r = d.dispatch(&argv(&["context", "create", &performer, "--name", name]), &caller).await;
+                assert!(r.is_ok(), "{r:?}");
+                let ctx = lookup_context_id(&d, name);
+                assert!(rc_errors(&d, ctx).is_empty(), "{name}: {:?}", rc_errors(&d, ctx));
+                let binding = d.kernel().broker().binding(&ctx).await.unwrap();
+                let mut held: Vec<_> = binding.capabilities().iter().map(crate::kj::binding::cap_label).collect();
+                held.sort();
+                let expected: Vec<_> = grants.into_iter().filter(|g| converted || *g != "catalog").collect();
+                assert_eq!(held, expected, "{name}");
+                let loaded = crate::mcp::loaded::loaded_set(&d.block_store().block_snapshots(ctx).unwrap());
+                let loaded: Vec<_> = loaded.iter().map(|(i, t)| format!("{}:{t}", i.as_str())).collect();
+                assert_eq!(loaded, ["builtin.shell:shell", "builtin.tool_search:tool_search", "builtin.turn:done"]);
+                let seat = performer_caller(&d, ctx);
+                let price = argv(&["price", "list"]);
+                assert_eq!(d.dispatch(&price, &seat).await.is_ok(), converted);
+                if converted {
+                    std::fs::remove_file(&file).unwrap();
+                    assert!(!d.dispatch(&price, &seat).await.is_ok(), "the missing latched file grants nothing");
+                }
+            }
+        });
+    }
+
     #[test]
     fn reviewer_create_loads_stance_and_env() {
         crate::on_rc_thread(|| assert_create_loads_stance_and_env("reviewer"));
@@ -6518,5 +6573,218 @@ esac
             assert!(out.contains("board=1") && out.contains("turn started"), "same topic, new post: {out}");
 
             f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    // ── Cold-cache attach tooltip (lib/attach/S20-cold-cache.kai) ─────────
+
+    const COLD_CACHE_SCRIPT: &str = "/config/rc/lib/attach/S20-cold-cache.kai";
+
+    async fn install_cold_cache_attach(d: &std::sync::Arc<KjDispatcher>) {
+        let script = crate::seed_scripts::seed_body(COLD_CACHE_SCRIPT)
+            .expect("the cold-cache tooltip ships under lib/attach");
+        install_rc_script_file(d, "/config/rc/coldtest/attach/S20-cold-cache.kai", script).await;
+    }
+
+    fn cold_cache_context_models(
+        d: &KjDispatcher, label: &str, idle_secs: i64, input_tokens: i64, cache_read: i64,
+        slots: &[(&str, &str, &str)],
+    ) -> ContextId {
+        let ctx = register_context_with_models(d, Some(label), None, PrincipalId::new(), slots);
+        perform_with_rc_dir(d, ctx, "coldtest");
+        let now = kaijutsu_types::now_millis() as i64;
+        d.kernel_db().lock().set_context_usage(&crate::kernel_db::ContextUsageRow {
+            context_id: ctx,
+            provider: "mock".into(),
+            model: "mock-model".into(),
+            input_tokens,
+            output_tokens: 0,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            cache_ttl_secs: 0,
+            updated_at: now - idle_secs * 1000,
+        }).unwrap();
+        ctx
+    }
+
+    fn cold_cache_context(
+        d: &KjDispatcher, label: &str, idle_secs: i64, input_tokens: i64, cache_read: i64,
+    ) -> ContextId {
+        cold_cache_context_models(
+            d, label, idle_secs, input_tokens, cache_read, &[("model", "mock", "mock-model")],
+        )
+    }
+
+    async fn run_attach_lifecycle(d: &std::sync::Arc<KjDispatcher>, ctx: ContextId) {
+        let caller = caller_with_context(ctx);
+        let admission = admit(d, ctx);
+        crate::rc::run(d, test_invocation("attach", &admission), &caller).await.unwrap();
+    }
+
+    fn cold_cache_cards(d: &KjDispatcher, ctx: ContextId) -> Vec<kaijutsu_types::BlockSnapshot> {
+        d.block_store().block_snapshots(ctx).unwrap().into_iter()
+            .filter(|b| b.kind == BlockKind::Notification && b.content.starts_with("Cold cache ·"))
+            .collect()
+    }
+
+    /// Idle past two hours, the shipped attach tooltip lands as one ephemeral
+    /// system notification: it names the idle age, token fill, last cache hit
+    /// (no price row), and the copy/pasteable rotation/fork options. It stays
+    /// out of model history and the script exits cleanly.
+    #[test]
+    fn the_cold_cache_attach_tooltip_fires_after_two_hours_and_stays_ephemeral() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            install_cold_cache_attach(&d).await;
+            let ctx = cold_cache_context(&d, "cold-idle", 8000, 1000, 900);
+            run_attach_lifecycle(&d, ctx).await;
+
+            assert!(rc_errors(&d, ctx).is_empty(), "{:?}", rc_errors(&d, ctx));
+            let cards = cold_cache_cards(&d, ctx);
+            assert_eq!(cards.len(), 1, "one tooltip card: {cards:#?}");
+            let card = &cards[0];
+            assert_eq!(card.role, Role::System);
+            assert_eq!(card.kind, BlockKind::Notification);
+            assert!(card.ephemeral, "the tooltip renders on screen and stays out of model history");
+            let text = &card.content;
+            assert!(text.starts_with("Cold cache · 1000 tokens · idle 2h 13m\n"), "{text}");
+            assert!(text.contains("Last cache hit: 90% (no price configured)"), "{text}");
+            for option in [
+                ":kj context rotate",
+                ":kj context rotate --migrate --drop images,tool_results",
+                ":kj context rotate --compact --keep 6",
+                ":kj fork --drop tool_results --switch",
+            ] {
+                assert!(text.contains(option), "missing {option:?} in:\n{text}");
+            }
+            assert!(!crate::llm::hydrate::is_history_eligible(card), "an ephemeral tooltip never enters hydration");
+            let run = find_run_for_context(&d, ctx, "attach").expect("attach run row");
+            assert_eq!(run.outcome, Some(RcOutcome::Ok));
+        });
+    }
+
+    /// Below both thresholds the tooltip stays silent. A heavy context
+    /// (>= 150k tokens) fires after the 300 s cache window with the cold
+    /// continue estimate, and both thresholds follow the context's
+    /// KJ_COLD_CACHE_* env vars.
+    #[test]
+    fn the_cold_cache_attach_tooltip_honors_its_idle_and_heavy_thresholds() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            install_cold_cache_attach(&d).await;
+
+            // 400 s idle with a small context: silent by default.
+            let light = cold_cache_context(&d, "cold-light", 400, 1000, 0);
+            run_attach_lifecycle(&d, light).await;
+            assert!(cold_cache_cards(&d, light).is_empty(), "a small context inside 2h stays quiet");
+
+            // 200k tokens at 400 s idle: the heavy branch fires. Price the
+            // model at $3.00/M so the card carries the cold-continue estimate.
+            let heavy = cold_cache_context(&d, "cold-heavy", 400, 200_000, 150_000);
+            d.kernel_db().lock().insert_model_price(&crate::kernel_db::NewModelPrice {
+                provider: "mock".into(), model: "mock-model".into(), effective_from: 0,
+                input: 3_000_000, output: 0, cache_read: None, cache_write_5m: None, cache_write_1h: None,
+                source: "test".into(), set_by: None,
+            }).unwrap();
+            run_attach_lifecycle(&d, heavy).await;
+            let cards = cold_cache_cards(&d, heavy);
+            assert_eq!(cards.len(), 1, "a heavy context past the cache window fires: {cards:#?}");
+            let text = &cards[0].content;
+            assert!(text.starts_with("Cold cache · 200000 tokens · idle 6m\n"), "{text}");
+            assert!(text.contains("Continue cold: ~$0.60"), "{text}");
+            assert!(text.contains("Distill rate (same tokens, input-only): ~$0.60"), "{text}");
+            assert!(text.contains("Migrate: $0.00"), "{text}");
+
+            // Raising the heavy threshold above this context's fill silences it.
+            d.kernel_db().lock().set_context_env(heavy, "KJ_COLD_CACHE_HEAVY_TOKENS", "300000").unwrap();
+            run_attach_lifecycle(&d, heavy).await;
+            assert_eq!(cold_cache_cards(&d, heavy).len(), 1, "the env override raises the heavy threshold");
+
+            // Lowering the idle threshold fires even a small context at 400 s.
+            d.kernel_db().lock().set_context_env(light, "KJ_COLD_CACHE_IDLE_SECS", "300").unwrap();
+            run_attach_lifecycle(&d, light).await;
+            assert_eq!(cold_cache_cards(&d, light).len(), 1, "the env override lowers the idle threshold");
+        });
+    }
+
+    /// Chat and distill estimates render independently: a priced distill slot
+    /// is shown even when the chat model has no price, and the same-token
+    /// distill estimate is labelled input-only. A context whose normalized
+    /// gauge is absent has no last-call tokens, so its card says that instead
+    /// of claiming no price is configured.
+    #[test]
+    fn the_cold_cache_attach_tooltip_renders_known_estimates_independently() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            install_cold_cache_attach(&d).await;
+
+            // Distill priced, chat unpriced: show the distill input-rate
+            // comparison and the $0 migrate, with no "no price configured".
+            let distill_only = cold_cache_context_models(
+                &d, "cold-distill-only", 8000, 200_000, 150_000,
+                &[("model", "mock", "chat-unpriced"), ("distill", "mock", "distill-priced")],
+            );
+            d.kernel_db().lock().insert_model_price(&crate::kernel_db::NewModelPrice {
+                provider: "mock".into(), model: "distill-priced".into(), effective_from: 0,
+                input: 400_000, output: 0, cache_read: None, cache_write_5m: None, cache_write_1h: None,
+                source: "test".into(), set_by: None,
+            }).unwrap();
+            run_attach_lifecycle(&d, distill_only).await;
+            let cards = cold_cache_cards(&d, distill_only);
+            assert_eq!(cards.len(), 1, "{cards:#?}");
+            let text = &cards[0].content;
+            assert!(text.contains("Distill rate (same tokens, input-only): ~$0.08"), "{text}");
+            assert!(text.contains("Migrate: $0.00"), "{text}");
+            assert!(!text.contains("Continue cold:"), "the chat model has no price: {text}");
+            assert!(!text.contains("(no price configured)"), "a known estimate is shown: {text}");
+
+            // Chat priced, distill unpriced: keep the chat estimate and omit
+            // the unknown distill one.
+            let chat_only = cold_cache_context_models(
+                &d, "cold-chat-only", 8000, 200_000, 150_000,
+                &[("model", "mock", "chat-priced"), ("distill", "mock", "distill-unpriced")],
+            );
+            d.kernel_db().lock().insert_model_price(&crate::kernel_db::NewModelPrice {
+                provider: "mock".into(), model: "chat-priced".into(), effective_from: 0,
+                input: 3_000_000, output: 0, cache_read: None, cache_write_5m: None, cache_write_1h: None,
+                source: "test".into(), set_by: None,
+            }).unwrap();
+            run_attach_lifecycle(&d, chat_only).await;
+            let cards = cold_cache_cards(&d, chat_only);
+            assert_eq!(cards.len(), 1, "{cards:#?}");
+            let text = &cards[0].content;
+            assert!(text.contains("Continue cold: ~$0.60"), "{text}");
+            assert!(!text.contains("Distill rate"), "the distill slot has no price: {text}");
+            assert!(text.contains("Migrate: $0.00"), "{text}");
+            assert!(!text.contains("(no price configured)"), "{text}");
+
+            // Old chat turn, no normalized gauge: idle still fires, tokens are
+            // unknown, and the card does not claim no price is configured.
+            let no_gauge = register_context_with_model(
+                &d, Some("cold-no-gauge"), None, PrincipalId::new(), &["model"],
+            );
+            perform_with_rc_dir(&d, no_gauge, "coldtest");
+            let now = kaijutsu_types::now_millis() as i64;
+            {
+                let db = d.kernel_db().lock();
+                let turn_id = kaijutsu_types::TurnId::new();
+                db.begin_turn(&crate::kernel_db::TurnStart {
+                    turn_id, context_id: no_gauge, performer: PrincipalId::new(), role: "model".into(),
+                    provider: "mock".into(), model: "mock-model".into(), started_at: now - 8_000_000,
+                }).unwrap();
+                db.add_turn_usage(turn_id, crate::kernel_db::RawUsage { input: 1000, ..Default::default() }).unwrap();
+                db.finish_turn(turn_id, now - 7_999_900, "end_turn").unwrap();
+            }
+            run_attach_lifecycle(&d, no_gauge).await;
+            let cards = cold_cache_cards(&d, no_gauge);
+            assert_eq!(cards.len(), 1, "{cards:#?}");
+            let text = &cards[0].content;
+            assert!(text.starts_with("Cold cache · tokens unknown · idle 2h 13m\n"), "{text}");
+            assert!(text.contains("Cost estimate unavailable"), "{text}");
+            assert!(!text.contains("no price configured"), "missing tokens are not a missing price: {text}");
         });
     }

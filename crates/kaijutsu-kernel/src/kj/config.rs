@@ -123,6 +123,11 @@ impl KjDispatcher {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
         };
+        if !matches!(parsed.command, ConfigCommand::List | ConfigCommand::Show { .. })
+            && let Err(denied) = self.require_non_catalog_entry(caller, "config")
+        {
+            return denied;
+        }
         // A `reset` meets the caller's `/config` reach (`vfs::config_writes`)
         // like any other write: a person's, a granted path or the rc
         // lifecycle.
@@ -560,8 +565,8 @@ mod tests {
 
     /// `kj config reset` writes `/config` within the caller's reach: a
     /// character with no grant is refused and the file is kept; a person
-    /// resets; a character granted the path resets it and only it. Called
-    /// below the verb gate, which a test context has no binding for.
+    /// resets; a character granted the path resets it and only it. Give the
+    /// character `house` to distinguish verb access from path access.
     ///
     /// Falsified by dropping the reach check from `config_reset`.
     #[tokio::test]
@@ -569,7 +574,11 @@ mod tests {
         use crate::vfs::VfsOps;
         let d = test_dispatcher_rc().await;
         let actor = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
-        let character = KjCaller { privileged: false, ..test_caller().with_actor(actor, Some(test_reviewer_principal())) };
+        let ctx = register_context(&d, None, None, actor);
+        let character = performer_caller_as(&d, ctx, actor);
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::House);
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
             rc_dir: Some("person".into()),
             root: true,
@@ -580,7 +589,7 @@ mod tests {
             d.write_config_content(path, "# clobbered").await.unwrap();
         }
 
-        let refused = d.dispatch_config(&[s("reset"), s("theme.toml")], &character).await;
+        let refused = d.dispatch(&[s("config"), s("reset"), s("theme.toml")], &character).await;
         let KjResult::Err(message) = refused else { panic!("a character's reset: {refused:?}") };
         assert!(message.contains(&format!("read-only for {TEST_PERFORMER}")), "{message}");
         assert!(message.contains("config-writes.toml"), "names the grant: {message}");
@@ -592,14 +601,14 @@ mod tests {
         std::fs::create_dir_all(rc_host.join(TEST_PERFORMER)).unwrap();
         std::fs::write(rc_host.join(TEST_PERFORMER).join("config-writes.toml"),
             "version = 1\nwrite = [\"/config/kernel/theme.toml\"]\n").unwrap();
-        let granted = d.dispatch_config(&[s("reset"), s("theme.toml")], &character).await;
+        let granted = d.dispatch(&[s("config"), s("reset"), s("theme.toml")], &character).await;
         assert!(granted.is_ok(), "the granted path: {granted:?}");
         assert_eq!(d.read_config_content("/config/kernel/theme.toml").await.unwrap().as_deref(), Some(crate::config_seed::DEFAULT_THEME));
-        let outside = d.dispatch_config(&[s("reset"), s("gate.toml")], &character).await;
+        let outside = d.dispatch(&[s("config"), s("reset"), s("gate.toml")], &character).await;
         assert!(!outside.is_ok(), "outside the grant: {outside:?}");
         assert_eq!(d.read_config_content("/config/kernel/gate.toml").await.unwrap().as_deref(), Some("# clobbered"));
 
-        let reset = d.dispatch_config(&[s("reset"), s("gate.toml")], &person).await;
+        let reset = d.dispatch(&[s("config"), s("reset"), s("gate.toml")], &person).await;
         assert!(reset.is_ok(), "the person's reset: {reset:?}");
         assert_ne!(d.read_config_content("/config/kernel/gate.toml").await.unwrap().as_deref(), Some("# clobbered"));
     }

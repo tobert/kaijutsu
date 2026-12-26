@@ -31,6 +31,10 @@ placement without a table is unsupported: the kernel refuses to create a
 context there. Nothing falls back from one table to the other, and nothing is
 implied: `*` still does not imply authorities such as `drive` or `house`.
 
+`catalog` permits configuration inspection, price history updates and limited
+changes to existing non-guardian model settings. It grants neither `house`
+nor `config-write`. See the [steward setup and command list](character.md#configuration-steward).
+
 For a musician who needs observation and offline rendering, add `"listen"`
 and `"render"` to the existing placement's `optional` array. Keep the other
 entries intact. The operator can activate either independently for one context;

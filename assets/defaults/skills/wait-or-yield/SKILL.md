@@ -49,6 +49,15 @@ For a short follow-up, request `run_in_background: true` and `wake_on_completion
 
 If the connection breaks after submission, mark the outcome unknown. Check the original operation, the receiving worker's acknowledgment and the resulting state before authorizing a retry. If a side effect cannot be ruled out, hand the decision to its owner. A new turn, reconnect or stale cursor does not start a new attempt.
 
+## Token-efficient waiting and overnight runs
+
+Prefer the cheapest wake mechanism that can still fire:
+
+1. **Yield idle (0 tokens):** Once independent work is running and an event wake is armed (`done`, pending ask, `wake_on_completion: true`, or `kj drive .supervisor --if-idle`), end the turn cleanly instead of waiting in-turn.
+2. **Delta-filtered wait (bounded, inside cache TTL):** When monitoring several contexts in-turn, prefer `kj context status --supervisor . --delta --wait --timeout 180 --min-change attention` over full status polls; for peer/board replies, prefer `--adaptive` (1/1/4/4/40m backoff). Never loop short `sleep` or repeated full reads.
+3. **Zero-LLM `tick` guard (>30m / overnight):** Beyond the 30-minute continuation window, pair a slow autostart watch track (`kj transport autostart on --track '<track>'`) with a kaish `tick` script that checks delta status / asks / fill thresholds and calls `kj drive '<ctx>' --if-idle` only on real state changes (0 tokens when nothing changed).
+4. **Slim before sleeping and fence the run:** Rotate high-fill contexts with `--migrate --drop images,tool_results,thinking` before a long quiet stretch so cold wakes stay cheap. State a stop condition, a max-wake budget, and any no-push/no-deploy fence before leaving an autonomous loop running.
+
 ## End a turn deliberately
 
 When available, `kj yield` runs alone in a foreground shell call. Inert keeps responsibility without scheduling a wake. Reporting needs `builtin.turn:done`. Both a successful report and an inert yield end automatic resumes for the current continuation chain, including work started by earlier turns. Jobs keep running. If you rely on their wake, end the turn normally instead. The gate must allow yield outright; it does not wait for approval.
