@@ -40,36 +40,6 @@ fn test_shell_switch_updates_rpc() {
         let (_, output, status) = shell_exec_wait(&kernel, "kj context switch beta", ctx_a).await;
         assert_eq!(status, Status::Done, "kj context switch failed: {output}");
         assert_eq!(kernel.get_context_id().await.unwrap().0, ctx_b, "the connection follows the switch");
-
-        // 4. A context-dependent RPC with no context argument now targets beta:
-        // set_shell_var writes to the connection's current context.
-        kernel
-            .set_shell_var(
-                "SWITCH_MARK",
-                &kaijutsu_client::ShellValue::String("beta".into()),
-            )
-            .await
-            .unwrap();
-
-        // A fresh connection that joins beta explicitly sees the var...
-        let verifier = connect_client(addr).await;
-        let (vkernel, _) = verifier.bind_kernel().await.unwrap();
-        vkernel.join_context(ctx_b, "verify-beta").await.unwrap();
-        let (beta_val, beta_found) = vkernel.get_shell_var("SWITCH_MARK").await.unwrap();
-        assert!(beta_found, "var set after switch must land in beta");
-        assert_eq!(
-            beta_val,
-            Some(kaijutsu_client::ShellValue::String("beta".into()))
-        );
-
-        // ...and the same verifier, rejoined to alpha, does NOT — proving the
-        // write resolved to beta, not the stale pre-switch context.
-        vkernel.join_context(ctx_a, "verify-alpha").await.unwrap();
-        let (_, alpha_found) = vkernel.get_shell_var("SWITCH_MARK").await.unwrap();
-        assert!(
-            !alpha_found,
-            "var must be absent in alpha — require_context() resolved to beta"
-        );
     });
 }
 

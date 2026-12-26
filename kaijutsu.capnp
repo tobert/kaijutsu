@@ -949,23 +949,6 @@ interface ContextObserver {
   onTerminated @1 (reason :SubscriptionEndReason, deliveredVersion :UInt64);
 }
 
-# Snapshot of a context version for timeline navigation
-struct VersionSnapshot {
-  version @0 :UInt64;         # Context version number
-  timestamp @1 :UInt64;       # Unix millis when this version was created
-  blockCount @2 :UInt32;      # Number of blocks at this version
-  changeKind @3 :ChangeKind;
-  changedBlockId @4 :BlockId; # The block that changed (if applicable)
-}
-
-# What changed at a given version
-enum ChangeKind {
-  blockAdded @0;
-  blockDeleted @1;
-  edit @2;
-  statusChange @3;
-}
-
 # Why a push subscription ended. Additive: an unknown enumerant decodes as the
 # default, which is the honest "we don't know" answer.
 enum SubscriptionEndReason {
@@ -1428,25 +1411,6 @@ struct ContextHandleInfo {
   sideCosts @61 :List(RoleCost);  # Cost outside the context's turns, by role; not part of `costMicros`. Empty = no such calls.
 }
 
-struct PresetInfo {
-  id @0 :Data;                    # 16-byte PresetId (UUIDv7)
-  label @1 :Text;
-  description @2 :Text;
-
-  # A preset holds fork filters and names no model. capnp ordinals are dense
-  # and never renumbered, so the fields that once named one stay DECLARED but
-  # UNUSED (the server never sets them; always empty on the wire).
-  provider @3 :Text;  # UNUSED — always empty; do not repurpose
-  model @4 :Text;     # UNUSED — always empty; do not repurpose
-  castLabel @5 :Text; # UNUSED — always empty; do not repurpose
-}
-
-struct SimilarContext {
-  contextId @0 :Data;   # 16-byte ContextId
-  score @1 :Float32;    # Cosine similarity, clamped to [0.0, 1.0]
-  label @2 :Text;       # Optional context label
-}
-
 struct ContextCluster {
   clusterId @0 :UInt32;
   contextIds @1 :List(Data);  # List of 16-byte ContextIds
@@ -1797,26 +1761,6 @@ struct OutputData {
   richJson @3 :Text;   # kj / builtin structured payload (JSON-encoded); empty = none. See OutputData::rich_json.
 }
 
-# Shell variable value (mirrors kaish ast::Value)
-struct ShellValue {
-  union {
-    null @0 :Void;
-    bool @1 :Bool;
-    int @2 :Int64;
-    float @3 :Float64;
-    string @4 :Text;
-    json @5 :Text;       # serde_json::Value serialized
-    blob @6 :Text;       # LEGACY: kaish dropped Value::Blob in 0.9; never produced now
-    bytes @7 :Data;      # inline binary (kaish Value::Bytes) — raw bytes on wire
-  }
-}
-
-# Shell variable name + value pair
-struct ShellVar {
-  name @0 :Text;
-  value @1 :ShellValue;
-}
-
 # ── Kernel-hosted kaish REPL sessions (Ctrl+Z) ──────────────────────────────
 
 enum ReplJobKind {
@@ -1951,8 +1895,7 @@ interface World {
   # Identity
   whoami @0 () -> (identity :Identity);
 
-  # Kernel management
-  listKernels @1 () -> (kernels :List(KernelInfo));
+  retired1 @1 ();
   # `wireVersion` is the client's `kaijutsu_types::WIRE_VERSION`. An old
   # client that predates this field sends capnp's struct default (0), which
   # is below any real version and is refused — this is what makes the
@@ -2128,12 +2071,11 @@ interface Kernel {
 
   retired10 @10 ();
 
-  # Shell variable introspection (kaish scope)
-  getShellVar @11 (name :Text) -> (value :ShellValue, found :Bool);
+  retired11 @11 ();
 
-  setShellVar @12 (name :Text, value :ShellValue) -> (success :Bool, error :Text);
+  retired12 @12 ();
 
-  listShellVars @13 () -> (vars :List(ShellVar));
+  retired13 @13 ();
 
   # The durable context cwd, by context id. Neither call reads or changes the
   # connection's joined context.
@@ -2196,8 +2138,7 @@ interface Kernel {
   # Get this kernel's context ID and label
   getContextId @28 (trace :TraceContext) -> (id :Data, label :Text);
 
-  # Rename a context's label
-  renameContext @29 (contextId :Data, label :Text);
+  retired29 @29 ();
 
   retired30 @30 ();
 
@@ -2207,8 +2148,7 @@ interface Kernel {
 
   retired32 @32 ();
 
-  # List all presets for this kernel
-  listPresets @33 (trace :TraceContext) -> (presets :List(PresetInfo));
+  retired33 @33 ();
 
   # ── Label resolution (DB-driven — deliberately NOT `listContexts`) ──
 
@@ -2257,8 +2197,7 @@ interface Kernel {
   setLastContext @80 (clientId :Text, contextId :Text);
 
   # Read back the last-viewed context for `clientId`. `found = false` when no
-  # view is on record for this client (matches `kvGet`/`getShellVar`'s
-  # value+found shape rather than an empty-string sentinel).
+  # view is on record for this client.
   getClientView @81 (clientId :Text) -> (contextId :Text, found :Bool);
 
   # ==========================================================================
@@ -2290,25 +2229,21 @@ interface Kernel {
   # inferring liveness from block state.
   turnInFlight @102 (contextId :Data, trace :TraceContext) -> (inFlight :Bool);
 
-  # Compact a context's oplog, bumping sync generation. Server-side
-  # maintenance only (docs/change-feed.md "Deleted by this change") — a
-  # client holding materialized block state (via `ContextObserver` /
-  # `getBlocks`) is unaffected and is not notified.
-  compactContext @36 (contextId :Data, trace :TraceContext) -> (newSize :UInt64, generation :UInt64);
+  retired36 @36 ();
 
   # ==========================================================================
   # Blocks: subscriptions
   # ==========================================================================
 
-  subscribeBlocks @37 (callback :BlockEvents);
+  retired37 @37 ();
 
   # Subscribe to block events with server-side filtering.
-  # Like subscribeBlocks but the server applies the filter before sending,
-  # reducing bandwidth and client CPU during high-throughput streaming.
+  # The server applies the filter before sending, reducing bandwidth and client
+  # CPU during high-throughput streaming.
   subscribeBlocksFiltered @38 (callback :BlockEvents, filter :BlockEventFilter, instance :Text);
 
   # Subscribe to ONE context's change feed (docs/change-feed.md). The
-  # replacement for the two methods above, and for the raw-operation events
+  # replacement for the method above, and for the raw-operation events
   # they carry; they remain only until the in-repo clients migrate.
   #
   # Ordering with the snapshot matters and is the client's job: subscribe
@@ -2343,8 +2278,7 @@ interface Kernel {
 
   retired47 @47 ();
 
-  # Get context version history for timeline scrubber
-  getContextHistory @48 (contextId :Data, limit :UInt32, trace :TraceContext) -> (snapshots :List(VersionSnapshot));
+  retired48 @48 ();
 
   # ── RPC authoring (docs/change-feed.md, "The feed is read-only, and that
   # is the whole client contract") ────────────────────────────────────────
@@ -2455,19 +2389,15 @@ interface Kernel {
   # never guesses one.
   submitInput @45 (contextId :Data, mode :InputMode, trace :TraceContext, edge :InputEdge) -> (outcome :SubmitInputOutcome);
 
-  # Clear the input document for a context (discard draft).
-  # Emits InputCleared so all clients can reset their compose state.
-  clearInput @46 (contextId :Data, trace :TraceContext) -> ();
+  retired46 @46 ();
 
   # ==========================================================================
   # Semantic search & clustering
   # ==========================================================================
 
-  # Semantic search: find contexts similar to a text query
-  searchSimilar @49 (query :Text, k :UInt32, trace :TraceContext) -> (results :List(SimilarContext));
+  retired49 @49 ();
 
-  # Context neighbors: find contexts similar to a given context
-  getNeighbors @50 (contextId :Data, k :UInt32, trace :TraceContext) -> (results :List(SimilarContext));
+  retired50 @50 ();
 
   # Clustering: group contexts by semantic similarity
   getClusters @51 (minClusterSize :UInt32, trace :TraceContext) -> (clusters :List(ContextCluster));

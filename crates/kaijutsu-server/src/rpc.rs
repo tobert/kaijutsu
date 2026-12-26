@@ -1718,21 +1718,6 @@ impl world::Server for WorldImpl {
         Promise::ok(())
     }
 
-    fn list_kernels(
-        self: Rc<Self>,
-        _params: world::ListKernelsParams,
-        mut results: world::ListKernelsResults,
-    ) -> Promise<(), capnp::Error> {
-        let kernel = &self.registry.kernel;
-        let mut kernels = results.get().init_kernels(1);
-        let mut k = kernels.reborrow().get(0);
-        k.set_id(kernel.id.as_bytes());
-        k.set_name(&kernel.name);
-        k.set_user_count(1);
-        k.set_agent_count(0);
-        Promise::ok(())
-    }
-
     fn bind_kernel(
         self: Rc<Self>,
         params: world::BindKernelParams,
@@ -2027,55 +2012,6 @@ impl kernel::Server for KernelImpl {
     }
 
     // --- Block-based operations ---
-
-    fn subscribe_blocks(
-        self: Rc<Self>,
-        params: kernel::SubscribeBlocksParams,
-        _results: kernel::SubscribeBlocksResults,
-    ) -> Promise<(), capnp::Error> {
-        let _span = tracing::info_span!("rpc", method = "subscribe_blocks").entered();
-        let callback = pry!(pry!(params.get()).get_callback());
-
-        // Register this callback for kernel-initiated MIDI SysEx exchanges.
-        {
-            let registry = self.kernel.kernel.midi_exchange().clone();
-            let connection = {
-                let mut conn = self.connection.borrow_mut();
-                conn.attach_midi_exchange(registry.clone());
-                conn.session_id
-            };
-            let conn_cancel = self.connection.borrow().cancel_token();
-            spawn_midi_exchange_bridge(registry, connection, callback.clone(), conn_cancel);
-        }
-
-        {
-            let block_flows = self.kernel.kernel.block_flows().clone();
-            let kernel_id = self.kernel.id;
-            let (conn_cancel, disconnect) = {
-                let conn = self.connection.borrow();
-                (conn.cancel_token(), conn.disconnect_token())
-            };
-
-            let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
-            let kernel = self.kernel.kernel.clone();
-            // Cap'n Proto callbacks are not Send, so spawn_local.
-            tokio::task::spawn_local(async move {
-                let block_sub = block_flows.subscribe("block.*");
-                run_block_bridge(
-                    callback,
-                    block_sub,
-                    None,
-                    kernel_id,
-                    conn_cancel,
-                    disconnect,
-                    "FlowBus",
-                    BridgeReader { reader, kernel },
-                )
-                .await;
-            });
-        }
-        Promise::ok(())
-    }
 
     /// Subscribe to one context's ordered change feed.
     fn subscribe_context(
@@ -4141,65 +4077,6 @@ impl kernel::Server for KernelImpl {
 
     // --- Timeline Navigation ---
 
-    fn get_context_history(
-        self: Rc<Self>,
-        params: kernel::GetContextHistoryParams,
-        mut results: kernel::GetContextHistoryResults,
-    ) -> Promise<(), capnp::Error> {
-        let params_reader = pry!(params.get());
-        let _span = extract_rpc_trace(params_reader.get_trace(), "get_context_history").entered();
-        let context_id_bytes = pry!(params_reader.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
-        let limit = params_reader.get_limit() as usize;
-        if crate::console_assist_wire::Reader::of(&self.connection.borrow()).may_read(&self.kernel.kernel, context_id).is_err() {
-            return Promise::err(capnp::Error::failed("Document not found".into()));
-        }
-
-        let _ctx_span = if let Some(drift) = self.kernel.kernel.drift().try_read() {
-            let trace_id = drift.trace_id_for_context(context_id).unwrap_or([0u8; 16]);
-            Some(kaijutsu_telemetry::context_root_span(&trace_id, "get_context_history").entered())
-        } else {
-            None
-        };
-
-        // Get the document (DashMap access is sync)
-        let doc_entry = self.kernel.documents.get(context_id);
-        let doc_entry = match doc_entry {
-            Some(entry) => entry,
-            None => return Promise::err(capnp::Error::failed("Document not found".into())),
-        };
-
-        // Get blocks ordered by creation time to build version history
-        let blocks = doc_entry.doc.blocks_ordered();
-        let current_version = doc_entry.version();
-
-        // For now, each block addition is a "version snapshot"
-        // In the future, this could be more granular (edits, etc.)
-        let snapshot_count = blocks.len().min(limit);
-        let mut snapshots = results.get().init_snapshots(snapshot_count as u32);
-
-        for (i, block) in blocks.iter().take(limit).enumerate() {
-            let mut snapshot = snapshots.reborrow().get(i as u32);
-            snapshot.set_version(i as u64 + 1);
-            snapshot.set_timestamp(block.created_at);
-            snapshot.set_block_count((i + 1) as u32);
-            snapshot.set_change_kind(crate::kaijutsu_capnp::ChangeKind::BlockAdded);
-
-            let mut block_id_builder = snapshot.init_changed_block_id();
-            set_block_id_builder(&mut block_id_builder, &block.id);
-        }
-
-        log::debug!(
-            "Document history: {} snapshots (current version: {})",
-            snapshot_count,
-            current_version
-        );
-        Promise::ok(())
-    }
-
     // --- Config Methods ---
 
     fn get_config(
@@ -4328,132 +4205,6 @@ impl kernel::Server for KernelImpl {
 
     // --- Shell Variable Introspection ---
 
-    fn get_shell_var(
-        self: Rc<Self>,
-        params: kernel::GetShellVarParams,
-        mut results: kernel::GetShellVarResults,
-    ) -> Promise<(), capnp::Error> {
-        let name = match params.get().and_then(|p| p.get_name()) {
-            Ok(n) => match n.to_str() {
-                Ok(s) => s.to_owned(),
-                Err(e) => {
-                    return Promise::err(capnp::Error::failed(format!("invalid name: {}", e)));
-                }
-            },
-            Err(e) => return Promise::err(capnp::Error::failed(format!("missing name: {}", e))),
-        };
-
-        let connection = self.connection.clone();
-        let kernel = self.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "get_shell_var");
-        Promise::from_future(
-            async move {
-                // Shell vars are durable, context-scoped env (L1 `context_env`,
-                // string-only). A var set here is equivalent to
-                // `kj context set --env` and visible to every materialized shell.
-                let context_id = connection.borrow().require_context()?;
-                let value = kernel
-                    .kernel_db
-                    .lock()
-                    .get_context_env(context_id)
-                    .map_err(|e| {
-                        capnp::Error::failed(format!("failed to read context env: {}", e))
-                    })?
-                    .into_iter()
-                    .find(|row| row.key == name)
-                    .map(|row| row.value);
-
-                let mut builder = results.get();
-                if let Some(val) = value {
-                    builder.set_found(true);
-                    value_to_shell_value(builder.init_value(), &kaish_kernel::ast::Value::String(val));
-                } else {
-                    builder.set_found(false);
-                }
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
-    fn set_shell_var(
-        self: Rc<Self>,
-        params: kernel::SetShellVarParams,
-        mut results: kernel::SetShellVarResults,
-    ) -> Promise<(), capnp::Error> {
-        let reader = pry!(params.get());
-        let name = pry!(pry!(reader.get_name()).to_str()).to_owned();
-        let value_reader = pry!(reader.get_value());
-        let value = match shell_value_to_value(value_reader) {
-            Ok(v) => v,
-            Err(e) => {
-                results.get().set_success(false);
-                results.get().set_error(format!("invalid value: {}", e));
-                return Promise::ok(());
-            }
-        };
-
-        let connection = self.connection.clone();
-        let kernel = self.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "set_shell_var");
-        Promise::from_future(
-            async move {
-                // Env is string-only; structured values collapse to string here.
-                let context_id = connection.borrow().require_context()?;
-                kernel
-                    .kernel_db
-                    .lock()
-                    .set_context_env(context_id, &name, &value_to_env_string(&value))
-                    .map_err(|e| {
-                        capnp::Error::failed(format!("failed to persist context env: {}", e))
-                    })?;
-                results.get().set_success(true);
-                results.get().set_error("");
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
-    fn list_shell_vars(
-        self: Rc<Self>,
-        _params: kernel::ListShellVarsParams,
-        mut results: kernel::ListShellVarsResults,
-    ) -> Promise<(), capnp::Error> {
-        let connection = self.connection.clone();
-        let kernel = self.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "list_shell_vars");
-        Promise::from_future(
-            async move {
-                // List the context's durable env (L1) as shell vars.
-                let context_id = connection.borrow().require_context()?;
-                let rows = kernel
-                    .kernel_db
-                    .lock()
-                    .get_context_env(context_id)
-                    .map_err(|e| {
-                        capnp::Error::failed(format!("failed to list context env: {}", e))
-                    })?;
-
-                let mut list_builder = results.get().init_vars(rows.len() as u32);
-                for (i, row) in rows.iter().enumerate() {
-                    let mut entry = list_builder.reborrow().get(i as u32);
-                    entry.set_name(&row.key);
-                    value_to_shell_value(
-                        entry.init_value(),
-                        &kaish_kernel::ast::Value::String(row.value.clone()),
-                    );
-                }
-
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
     // --- Per-client durable view state ---
 
     fn set_last_context(
@@ -4543,33 +4294,6 @@ impl kernel::Server for KernelImpl {
             }
             .instrument(span),
         )
-    }
-
-    fn compact_context(
-        self: Rc<Self>,
-        params: kernel::CompactContextParams,
-        mut results: kernel::CompactContextResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = extract_rpc_trace(p.get_trace(), "compact_context").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
-
-        let _ctx_span = if let Some(drift) = self.kernel.kernel.drift().try_read() {
-            let trace_id = drift.trace_id_for_context(context_id).unwrap_or([0u8; 16]);
-            Some(kaijutsu_telemetry::context_root_span(&trace_id, "compact_context").entered())
-        } else {
-            None
-        };
-
-        // Per-block DTE stores are already minimal; no-op.
-        let mut r = results.get();
-        r.set_new_size(0);
-        r.set_generation(0);
-        Promise::ok(())
     }
 
     // --- Input document operations (compose scratchpad) ---
@@ -4814,122 +4538,6 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    fn clear_input(
-        self: Rc<Self>,
-        params: kernel::ClearInputParams,
-        _results: kernel::ClearInputResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _trace_guard = extract_rpc_trace(p.get_trace(), "clear_input").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
-
-        log::info!("clear_input: context={}", context_id);
-
-        // Draft ownership always comes from the authenticated connection.
-        let principal_id = self.connection.borrow().principal;
-
-        match self.kernel.documents.clear_draft(context_id, principal_id) {
-            Ok(_discarded) => Promise::ok(()),
-            Err(e) => Promise::err(capnp::Error::failed(format!("clear_input failed: {}", e))),
-        }
-    }
-
-    fn search_similar(
-        self: Rc<Self>,
-        params: kernel::SearchSimilarParams,
-        mut results: kernel::SearchSimilarResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let span = extract_rpc_trace(p.get_trace(), "search_similar");
-        let query = pry!(pry!(p.get_query()).to_str()).to_string();
-        let k = p.get_k() as usize;
-        let kernel = self.kernel.clone();
-        let hidden = pry!(self.hidden_contexts());
-
-        Promise::from_future(
-            async move {
-                let search_results = match &kernel.kj_dispatcher.semantic_index() {
-                    Some(idx) => {
-                        idx.search_excluding(&query, k, &hidden).await
-                            .map_err(|e| capnp::Error::failed(format!("search: {}", e)))?
-                    }
-                    None => return Err(capnp::Error::failed(
-                        "semantic index unavailable; `kj embedding show` says why".into(),
-                    )),
-                };
-
-                // Populate labels from drift router
-                let drift = kernel.kernel.drift().read();
-
-                let mut list = results.get().init_results(search_results.len() as u32);
-                for (i, r) in search_results.iter().enumerate() {
-                    let mut entry = list.reborrow().get(i as u32);
-                    entry.set_context_id(r.context_id.as_bytes());
-                    entry.set_score(r.score);
-                    if let Some(handle) = drift.get(r.context_id)
-                        && let Some(ref label) = handle.label
-                    {
-                        entry.set_label(label);
-                    }
-                }
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
-    fn get_neighbors(
-        self: Rc<Self>,
-        params: kernel::GetNeighborsParams,
-        mut results: kernel::GetNeighborsResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let span = extract_rpc_trace(p.get_trace(), "get_neighbors");
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
-        let k = p.get_k() as usize;
-        let kernel = self.kernel.clone();
-        let hidden = pry!(self.hidden_contexts());
-
-        Promise::from_future(
-            async move {
-                let search_results = match &kernel.kj_dispatcher.semantic_index() {
-                    Some(idx) => {
-                        let idx = idx.clone();
-                        tokio::task::spawn_blocking(move || idx.neighbors_excluding(context_id, k, &hidden))
-                            .await
-                            .map_err(|e| capnp::Error::failed(format!("spawn_blocking: {}", e)))?
-                            .map_err(|e| capnp::Error::failed(format!("neighbors: {}", e)))?
-                    }
-                    None => vec![],
-                };
-
-                let drift = kernel.kernel.drift().read();
-
-                let mut list = results.get().init_results(search_results.len() as u32);
-                for (i, r) in search_results.iter().enumerate() {
-                    let mut entry = list.reborrow().get(i as u32);
-                    entry.set_context_id(r.context_id.as_bytes());
-                    entry.set_score(r.score);
-                    if let Some(handle) = drift.get(r.context_id)
-                        && let Some(ref label) = handle.label
-                    {
-                        entry.set_label(label);
-                    }
-                }
-                Ok(())
-            }
-            .instrument(span),
-        )
-    }
-
     fn get_clusters(
         self: Rc<Self>,
         params: kernel::GetClustersParams,
@@ -5110,7 +4718,7 @@ impl kernel::Server for KernelImpl {
 
         let subscribe_pattern = filtered_subscribe_pattern(&filter.event_types);
 
-        // Reverse direction on the same callback: see `subscribe_blocks`.
+        // The same callback carries kernel-initiated MIDI SysEx exchanges.
         {
             let registry = self.kernel.kernel.midi_exchange().clone();
             let connection = {
@@ -5243,58 +4851,6 @@ impl kernel::Server for KernelImpl {
             results.get().set_success(success);
             Ok(())
         })
-    }
-
-    fn list_presets(
-        self: Rc<Self>,
-        params: kernel::ListPresetsParams,
-        mut results: kernel::ListPresetsResults,
-    ) -> Promise<(), capnp::Error> {
-        let _span = extract_rpc_trace(pry!(params.get()).get_trace(), "list_presets");
-        let _kernel_id = self.kernel.id;
-
-        let presets = self.kernel.kernel_db.lock().list_presets().unwrap_or_default();
-
-        let mut list = results.get().init_presets(presets.len() as u32);
-        for (i, preset) in presets.iter().enumerate() {
-            let mut p = list.reborrow().get(i as u32);
-            p.set_id(preset.preset_id.as_bytes());
-            p.set_label(&preset.label);
-            p.set_description(preset.description.as_deref().unwrap_or(""));
-            // provider, model and castLabel are UNUSED: a preset names no model.
-        }
-
-        Promise::ok(())
-    }
-
-    fn rename_context(
-        self: Rc<Self>,
-        params: kernel::RenameContextParams,
-        _results: kernel::RenameContextResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
-        let label = pry!(pry!(p.get_label()).to_str()).to_owned();
-
-        // DB is authoritative; a taken label fails with UNIQUE rather than stealing it.
-        {
-            let db = self.kernel.kernel_db.lock();
-            if let Err(e) = db.update_label(context_id, Some(&label)) {
-                return Promise::err(capnp::Error::failed(format!("rename_context: {e}")));
-            }
-        }
-
-        // Keep the live label index in step with the DB.
-        if let Err(e) = self.kernel.kernel.drift().write().rename(context_id, Some(&label)) {
-            log::error!("rename_context: drift rename failed: {e}");
-        }
-
-        log::info!("rename_context: context={} label={label}", context_id.short());
-        Promise::ok(())
     }
 
     /// Author one block on behalf of a client that never sequences blocks
@@ -5817,45 +5373,6 @@ impl kernel::Server for KernelImpl {
 
 // --- Shell Value Conversion Helpers ---
 
-/// Convert kaish `ast::Value` → Cap'n Proto `ShellValue` builder.
-fn value_to_shell_value(mut builder: shell_value::Builder<'_>, value: &kaish_kernel::ast::Value) {
-    use kaish_kernel::ast::Value;
-    match value {
-        Value::Null => builder.set_null(()),
-        Value::Bool(b) => builder.set_bool(*b),
-        Value::Int(i) => builder.set_int(*i),
-        Value::Float(f) => builder.set_float(*f),
-        Value::String(s) => builder.set_string(s),
-        Value::Json(j) => builder.set_json(serde_json::to_string(j).unwrap_or_default()),
-        Value::Bytes(b) => builder.set_bytes(b),
-    }
-}
-
-/// Convert Cap'n Proto `ShellValue` reader → kaish `ast::Value`.
-fn shell_value_to_value(
-    reader: shell_value::Reader<'_>,
-) -> Result<kaish_kernel::ast::Value, capnp::Error> {
-    use kaish_kernel::ast::Value;
-    match reader.which()? {
-        shell_value::Null(()) => Ok(Value::Null),
-        shell_value::Bool(b) => Ok(Value::Bool(b)),
-        shell_value::Int(i) => Ok(Value::Int(i)),
-        shell_value::Float(f) => Ok(Value::Float(f)),
-        shell_value::String(s) => Ok(Value::String(s?.to_str()?.to_owned())),
-        shell_value::Json(j) => {
-            let json_str = j?.to_str()?;
-            let parsed: serde_json::Value = serde_json::from_str(json_str)
-                .map_err(|e| capnp::Error::failed(format!("invalid JSON: {}", e)))?;
-            Ok(Value::Json(parsed))
-        }
-        shell_value::Bytes(b) => Ok(Value::Bytes(b?.to_vec())),
-        // LEGACY: kaish 0.9 dropped Value::Blob, so this only arrives from an
-        // older peer. The payload is a path string, not bytes — surface it as a
-        // String rather than mis-decoding it as binary.
-        shell_value::Blob(b) => Ok(Value::String(b?.to_str()?.to_owned())),
-    }
-}
-
 // --- OutputData Build Helpers ---
 
 fn entry_type_to_capnp(et: kaijutsu_types::OutputEntryType) -> crate::kaijutsu_capnp::EntryType {
@@ -6149,20 +5666,6 @@ fn set_peer_info(builder: &mut peer_info::Builder, info: &PeerInfo) {
 }
 
 // --- Shell Execution Dispatch ---
-
-/// Render a kaish value as a string for `context_env` (lossy for structured values).
-fn value_to_env_string(value: &kaish_kernel::ast::Value) -> String {
-    use kaish_kernel::ast::Value;
-    match value {
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
-        Value::Int(i) => i.to_string(),
-        Value::Float(f) => f.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Json(j) => serde_json::to_string(j).unwrap_or_default(),
-        Value::Bytes(_) => kaish_kernel::interpreter::value_to_json(value).to_string(),
-    }
-}
 
 /// Resolve the approval reviewer for `actor` in `context_id` (`docs/approval-identity.md`).
 async fn context_reviewer_for(
@@ -7579,7 +7082,7 @@ struct BridgeReader {
     kernel: Arc<Kernel>,
 }
 
-/// Shared FlowBus -> BlockEvents bridge loop (`filter` is None for `subscribe_blocks`).
+/// FlowBus -> BlockEvents bridge loop.
 #[allow(clippy::too_many_arguments)]
 async fn run_block_bridge(
     callback: block_events::Client,
@@ -7732,8 +7235,8 @@ async fn run_block_bridge(
 }
 
 /// Await an editor-callback round-trip with the shared callback timeout,
-/// returning `true` on success (mirrors the per-event Ok/timeout/err handling
-/// in `subscribe_blocks`). Generic over the callback's response type since the
+/// returning `true` on success (the block bridge handles each event's
+/// Ok/timeout/err the same way). Generic over the callback's response type since the
 /// bridge only cares whether the peer accepted the push.
 async fn await_editor_callback<T>(
     promise: impl std::future::Future<Output = Result<T, capnp::Error>>,
@@ -8791,59 +8294,6 @@ mod subscriber_health_tests {
 }
 
 #[cfg(test)]
-mod shell_value_conversion_tests {
-    use super::{shell_value_to_value, value_to_shell_value};
-    use crate::kaijutsu_capnp::shell_value;
-    use kaish_kernel::ast::Value;
-
-    fn round_trip(value: &Value) -> Value {
-        let mut msg = capnp::message::Builder::new_default();
-        value_to_shell_value(msg.init_root::<shell_value::Builder>(), value);
-        let reader = msg
-            .get_root_as_reader::<shell_value::Reader>()
-            .expect("read back shell_value");
-        shell_value_to_value(reader).expect("decode shell_value")
-    }
-
-    #[test]
-    fn bytes_round_trip_is_byte_exact() {
-        // Includes a NUL and a non-UTF-8 byte (0xFF) — exactly the payloads a
-        // base64-into-Text shortcut or a lossy String decode would corrupt.
-        let original = Value::Bytes(vec![0x00, 0x01, 0xFF, 0xFE, b'h', b'i']);
-        assert_eq!(round_trip(&original), original);
-    }
-
-    #[test]
-    fn empty_bytes_survive() {
-        assert_eq!(round_trip(&Value::Bytes(vec![])), Value::Bytes(vec![]));
-    }
-
-    #[test]
-    fn scalars_round_trip() {
-        for v in [
-            Value::Null,
-            Value::Bool(true),
-            Value::Int(-7),
-            Value::String("こんにちは".into()),
-        ] {
-            assert_eq!(round_trip(&v), v);
-        }
-    }
-
-    #[test]
-    fn legacy_blob_decodes_to_string_path() {
-        let mut msg = capnp::message::Builder::new_default();
-        msg.init_root::<shell_value::Builder>()
-            .set_blob("/v/cas/deadbeef");
-        let reader = msg.get_root_as_reader::<shell_value::Reader>().unwrap();
-        assert_eq!(
-            shell_value_to_value(reader).unwrap(),
-            Value::String("/v/cas/deadbeef".into())
-        );
-    }
-}
-
-#[cfg(test)]
 mod connection_state_tests {
     //! Connection teardown cancels subscription tasks, removes
     //! session bindings, and withdraws connection-owned registrations.
@@ -9677,42 +9127,6 @@ mod semantic_search_tests {
         assert!(known.iter().all(|c| counts.get(c) == Some(&1)), "every known context is reported exactly once");
         assert!(counts.values().all(|n| *n == 1), "a second overflow rescanned contexts again: {counts:?}");
         assert_eq!(counts.len(), known.len() + live as usize, "live events during the rescan are not lost");
-    }
-
-    #[tokio::test]
-    async fn unavailable_index_is_an_rpc_error_not_empty_search_results() {
-        tokio::task::LocalSet::new().run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let db = KernelDb::open(dir.path().join("kernel.db")).unwrap();
-            // Seed a root character directly (`create_shared_kernel` requires one).
-            db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(),
-                name: "tester".to_string(),
-                created_at: kaijutsu_types::now_millis() as i64,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                root: true,
-            }).unwrap();
-            drop(db);
-            let shared = create_shared_kernel(None,
-                &crate::config_mounts::ConfigMounts::new(dir.path().join("config")),
-                Some(dir.path()),
-                &[],
-                &[],
-            ).await.unwrap();
-            let connection = Rc::new(RefCell::new(ConnectionState::new(
-                PrincipalId::system(), None, shared.session_contexts.clone(),
-            )));
-            let client: kernel::Client = capnp_rpc::new_client(KernelImpl::new(shared, connection));
-            let mut request = client.search_similar_request();
-            request.get().set_query("find relevant contexts");
-            request.get().set_k(5);
-            match request.send().promise.await {
-                Ok(_) => panic!("unavailable index must not look like a successful empty search"),
-                Err(error) => assert!(error.to_string().contains("semantic index unavailable"), "{error}"),
-            }
-        }).await;
     }
 }
 

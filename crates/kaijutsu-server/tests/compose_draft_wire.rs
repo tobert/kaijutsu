@@ -859,7 +859,7 @@ async fn edit_during_shell_submit(replace: bool, restore_text: bool) {
     tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()).await
         .expect("submission reaches the hook after reading its draft");
     if replace {
-        kernel.clear_input(context_id).await.unwrap();
+        live_kernel.documents.clear_draft(context_id, before.id.principal_id).unwrap();
         kernel.edit_input(context_id, 0, "echo hi", 0).await.unwrap();
     } else {
         kernel.edit_input(context_id, 7, " later", 0).await.unwrap();
@@ -970,28 +970,6 @@ fn a_chat_submit_with_nobody_above_the_performer_is_refused() {
         };
         assert!(refusal.reason.contains("context not found"), "{refusal:?}");
         assert!(draft(&kernel, context_id).await.is_some(), "refusal preserves the draft");
-    });
-}
-
-/// `clearInput` discards the caller's draft.
-#[test]
-fn clearing_removes_the_draft_block() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let client = connect_client(addr).await;
-        let kernel = bind(&client).await;
-        let context_id = open_context(&kernel, "draft-clear").await;
-
-        kernel.edit_input(context_id, 0, "nevermind", 0).await.unwrap();
-        assert!(draft(&kernel, context_id).await.is_some());
-
-        kernel.clear_input(context_id).await.unwrap();
-        assert!(
-            draft(&kernel, context_id).await.is_none(),
-            "clear removes the draft block itself"
-        );
-        // Clearing a draft that is not there is not an error.
-        kernel.clear_input(context_id).await.unwrap();
     });
 }
 

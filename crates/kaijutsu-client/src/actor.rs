@@ -37,8 +37,8 @@ const CONTEXT_FEED_QUEUE: usize = 256;
 
 use crate::rpc::{
     ContextCluster, ContextInfo, EditorKeysReply, EditorState, Identity, InputState,
-    KernelInfo, PeerInfo, ShellValue, SimilarContext,
-    StagedDriftInfo, SubmitResult, ToolSchema, VersionSnapshot,
+    KernelInfo, PeerInfo,
+    StagedDriftInfo, SubmitResult, ToolSchema,
 };
 use crate::subscriptions::{
     BlockEventsForwarder, ConnectionStatus, EditorEventsForwarder, LedgerEventsForwarder,
@@ -309,11 +309,6 @@ enum RpcCommand {
         max_entries: u32,
         reply: oneshot::Sender<Result<crate::rpc::SnapshotResult, CallError>>,
     },
-    RenameContext {
-        context_id: ContextId,
-        label: String,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
     /// Author one block over RPC — `authorBlock @106`, the path that lets a
     /// client write blocks without authoring or decoding storage-engine
     /// operations.
@@ -328,16 +323,6 @@ enum RpcCommand {
         is_error: bool,
         exit_code: Option<i32>,
         reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    SearchSimilar {
-        query: String,
-        k: u32,
-        reply: oneshot::Sender<Result<Vec<SimilarContext>, CallError>>,
-    },
-    GetNeighbors {
-        context_id: ContextId,
-        k: u32,
-        reply: oneshot::Sender<Result<Vec<SimilarContext>, CallError>>,
     },
     GetClusters {
         min_cluster_size: u32,
@@ -376,10 +361,6 @@ enum RpcCommand {
     TurnInFlight {
         context_id: ContextId,
         reply: oneshot::Sender<Result<bool, CallError>>,
-    },
-    CompactContext {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<(u64, u64), CallError>>,
     },
 
     ShellExecute {
@@ -486,20 +467,6 @@ enum RpcCommand {
         reply: oneshot::Sender<Result<crate::rpc::ReplSnapshot, CallError>>,
     },
 
-    // ── Shell Variables ──────────────────────────────────────────────────
-    GetShellVar {
-        name: String,
-        reply: oneshot::Sender<Result<(Option<ShellValue>, bool), CallError>>,
-    },
-    SetShellVar {
-        name: String,
-        value: ShellValue,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    ListShellVars {
-        reply: oneshot::Sender<Result<Vec<(String, ShellValue)>, CallError>>,
-    },
-
     // ── Per-client durable view state ──
     SetLastContext {
         client_id: String,
@@ -528,10 +495,6 @@ enum RpcCommand {
         is_shell: bool,
         edge: Option<InputEdge>,
         reply: oneshot::Sender<Result<SubmitResult, CallError>>,
-    },
-    ClearInput {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<(), CallError>>,
     },
     CommitCapture {
         context_id: ContextId,
@@ -605,13 +568,6 @@ enum RpcCommand {
         reply: oneshot::Sender<Result<String, CallError>>,
     },
 
-    // ── Timeline ─────────────────────────────────────────────────────────
-    GetContextHistory {
-        context_id: ContextId,
-        limit: u32,
-        reply: oneshot::Sender<Result<Vec<VersionSnapshot>, CallError>>,
-    },
-
     // ── Kernel Info ──────────────────────────────────────────────────────
     GetInfo {
         reply: oneshot::Sender<Result<KernelInfo, CallError>>,
@@ -623,16 +579,10 @@ enum RpcCommand {
         immediate: bool,
         reply: oneshot::Sender<Result<bool, CallError>>,
     },
-    ListPresets {
-        reply: oneshot::Sender<Result<Vec<crate::PresetInfo>, CallError>>,
-    },
 
     // ── World-level (handled inline) ─────────────────────────────────────
     Whoami {
         reply: oneshot::Sender<Result<Identity, CallError>>,
-    },
-    ListKernels {
-        reply: oneshot::Sender<Result<Vec<KernelInfo>, CallError>>,
     },
 
     // ── Join Context (inline — updates actor state) ─────────────────────
@@ -722,11 +672,8 @@ impl RpcCommand {
             Self::ListSkills { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReadSkill { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::VfsSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::RenameContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::AuthorBlock { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::CompleteBlock { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SearchSimilar { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetNeighbors { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetClusters { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ResolveContextLabel { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -735,7 +682,6 @@ impl RpcCommand {
             Self::UnsubscribeContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetContextVersion { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::TurnInFlight { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::CompactContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ShellExecute { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SetBlockExcluded { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetContextCwd { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -756,15 +702,11 @@ impl RpcCommand {
             Self::ReplExec { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReplInterrupt { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReplReset { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetShellVar { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SetShellVar { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListShellVars { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SetLastContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetClientView { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::EditInput { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetInputState { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SubmitInput { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ClearInput { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::CommitCapture { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReportClockEstimate { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReportMidiPresence { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -777,12 +719,9 @@ impl RpcCommand {
             Self::GetToolSchemas { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Prompt { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetConfig { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetContextHistory { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetInfo { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::InterruptContext { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListPresets { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Whoami { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListKernels { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::JoinContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ResubscribeBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::WatchContexts { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -904,12 +843,6 @@ impl ActorHandle {
     /// Current wallclock in the kernel's domain (identity until the first ping lands).
     pub fn kernel_now_ns(&self) -> u64 {
         self.clock.now_ns()
-    }
-
-    /// The current state of the clock model — offset, uncertainty, sample
-    /// count — for status output and for artifact provenance.
-    pub fn kernel_clock(&self) -> kaijutsu_audio::ClockSnapshot {
-        self.clock.snapshot()
     }
 
     /// The shared handle itself, for a thread that stamps without an
@@ -1049,13 +982,6 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::VfsSnapshot { path, depth, max_entries, reply }).await
     }
 
-    /// Rename a context's human-friendly label.
-    #[tracing::instrument(skip(self))]
-    pub async fn rename_context(&self, context_id: ContextId, label: &str) -> Result<(), CallError> {
-        let label = label.to_string();
-        self.send(|reply| RpcCommand::RenameContext { context_id, label, reply }).await
-    }
-
     /// Author one block over RPC. See `crate::rpc::AuthorBlock` for the
     /// field meanings and `docs/change-feed.md`, "The feed is read-only, and
     /// that is the whole client contract", for why this exists.
@@ -1088,27 +1014,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    /// Semantic search: contexts similar to a free-text query (top `k`).
-    #[tracing::instrument(skip(self, query))]
-    pub async fn search_similar(
-        &self,
-        query: &str,
-        k: u32,
-    ) -> Result<Vec<SimilarContext>, CallError> {
-        let query = query.to_string();
-        self.send(|reply| RpcCommand::SearchSimilar { query, k, reply }).await
-    }
-
-    /// Contexts semantically similar to a given context (top `k` neighbors).
-    #[tracing::instrument(skip(self))]
-    pub async fn get_neighbors(
-        &self,
-        context_id: ContextId,
-        k: u32,
-    ) -> Result<Vec<SimilarContext>, CallError> {
-        self.send(|reply| RpcCommand::GetNeighbors { context_id, k, reply }).await
     }
 
     /// Semantic clusters of contexts (only clusters with ≥ `min_cluster_size`
@@ -1301,12 +1206,6 @@ impl ActorHandle {
     #[tracing::instrument(skip(self))]
     pub async fn turn_in_flight(&self, context_id: ContextId) -> Result<bool, CallError> {
         self.send(|reply| RpcCommand::TurnInFlight { context_id, reply })
-            .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn compact_context(&self, context_id: ContextId) -> Result<(u64, u64), CallError> {
-        self.send(|reply| RpcCommand::CompactContext { context_id, reply })
             .await
     }
 
@@ -1521,33 +1420,6 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::ReplReset { repl_id, reply }).await
     }
 
-    #[tracing::instrument(skip(self))]
-    pub async fn get_shell_var(
-        &self,
-        name: &str,
-    ) -> Result<(Option<ShellValue>, bool), CallError> {
-        self.send(|reply| RpcCommand::GetShellVar {
-            name: name.into(),
-            reply,
-        })
-        .await
-    }
-
-    #[tracing::instrument(skip(self, value))]
-    pub async fn set_shell_var(&self, name: &str, value: ShellValue) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::SetShellVar {
-            name: name.into(),
-            value,
-            reply,
-        })
-        .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn list_shell_vars(&self) -> Result<Vec<(String, ShellValue)>, CallError> {
-        self.send(|reply| RpcCommand::ListShellVars { reply }).await
-    }
-
     // ── Per-client durable view state ──
 
     #[tracing::instrument(skip(self))]
@@ -1627,12 +1499,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn clear_input(&self, context_id: ContextId) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::ClearInput { context_id, reply })
-            .await
     }
 
     /// Commit a captured-MIDI batch onto the capture context's track; returns the score block id.
@@ -1819,20 +1685,6 @@ impl ActorHandle {
 
     // ── Timeline ─────────────────────────────────────────────────────────
 
-    #[tracing::instrument(skip(self))]
-    pub async fn get_context_history(
-        &self,
-        context_id: ContextId,
-        limit: u32,
-    ) -> Result<Vec<VersionSnapshot>, CallError> {
-        self.send(|reply| RpcCommand::GetContextHistory {
-            context_id,
-            limit,
-            reply,
-        })
-        .await
-    }
-
     // ── Kernel Info ──────────────────────────────────────────────────────
 
     #[tracing::instrument(skip(self))]
@@ -1867,10 +1719,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    pub async fn list_presets(&self) -> Result<Vec<crate::PresetInfo>, CallError> {
-        self.send(|reply| RpcCommand::ListPresets { reply }).await
     }
 
     // ── Join Context ─────────────────────────────────────────────────────
@@ -1920,11 +1768,6 @@ impl ActorHandle {
     #[tracing::instrument(skip(self))]
     pub async fn whoami(&self) -> Result<Identity, CallError> {
         self.send(|reply| RpcCommand::Whoami { reply }).await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn list_kernels(&self) -> Result<Vec<KernelInfo>, CallError> {
-        self.send(|reply| RpcCommand::ListKernels { reply }).await
     }
 
     // ── Peers ────────────────────────────────────────────────────────────
@@ -3584,9 +3427,6 @@ async fn dispatch_kernel_command(
         RpcCommand::VfsSnapshot { path, depth, max_entries, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.vfs_snapshot(&path, depth, max_entries));
         }
-        RpcCommand::RenameContext { context_id, label, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.rename_context(context_id, &label));
-        }
         RpcCommand::AuthorBlock { req, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.author_block(&req));
         }
@@ -3598,12 +3438,6 @@ async fn dispatch_kernel_command(
                 k,
                 k.complete_block(context_id, &block_id, status, is_error, exit_code)
             );
-        }
-        RpcCommand::SearchSimilar { query, k: topk, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.search_similar(&query, topk));
-        }
-        RpcCommand::GetNeighbors { context_id, k: topk, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_neighbors(context_id, topk));
         }
         RpcCommand::GetClusters { min_cluster_size, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.get_clusters(min_cluster_size));
@@ -3638,9 +3472,6 @@ async fn dispatch_kernel_command(
         }
         RpcCommand::TurnInFlight { context_id, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.turn_in_flight(context_id));
-        }
-        RpcCommand::CompactContext { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.compact_context(context_id));
         }
 
         RpcCommand::ShellExecute {
@@ -3746,16 +3577,6 @@ async fn dispatch_kernel_command(
         RpcCommand::GetKjCommandCatalog { context_id, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.get_kj_command_catalog(context_id));
         }
-        // ── Shell Variables ──
-        RpcCommand::GetShellVar { name, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_shell_var(&name));
-        }
-        RpcCommand::SetShellVar { name, value, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.set_shell_var(&name, &value));
-        }
-        RpcCommand::ListShellVars { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_shell_vars());
-        }
 
         // ── Per-client durable view state ──
         RpcCommand::SetLastContext { client_id, context_id, reply } => {
@@ -3791,9 +3612,6 @@ async fn dispatch_kernel_command(
                 kernel, reply, close_tx, k,
                 k.submit_input_with_edge(context_id, is_shell, edge)
             );
-        }
-        RpcCommand::ClearInput { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.clear_input(context_id));
         }
         RpcCommand::CommitCapture { context_id, mime, payload, reply } => {
             dispatch!(
@@ -3857,16 +3675,6 @@ async fn dispatch_kernel_command(
             dispatch!(kernel, reply, close_tx, k, k.get_config(&path));
         }
 
-        // ── Timeline ──
-        RpcCommand::GetContextHistory {
-            context_id, limit, reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.get_context_history(context_id, limit)
-            );
-        }
-
         // ── Kernel Info ──
         RpcCommand::GetInfo { reply } => {
             dispatch!(kernel, reply, close_tx, k, k.get_info());
@@ -3881,17 +3689,10 @@ async fn dispatch_kernel_command(
                 k.interrupt_context(context_id, immediate)
             );
         }
-        RpcCommand::ListPresets { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_presets());
-        }
 
         // ── World-level (use client, not kernel) ──
         RpcCommand::Whoami { reply } => {
             let result = run_rpc_call(client.whoami(), &close_tx).await;
-            let _ = reply.send(result);
-        }
-        RpcCommand::ListKernels { reply } => {
-            let result = run_rpc_call(client.list_kernels(), &close_tx).await;
             let _ = reply.send(result);
         }
         // ── JoinContext handled inline by RpcActor::dispatch ──
@@ -4497,7 +4298,7 @@ mod tests {
     fn a_ping_sample_lands_in_the_clock_the_handle_reads() {
         let (handle, _cmds) = ActorHandle::never_answers_for_test();
         let local = crate::local_epoch_ns();
-        assert_eq!(handle.kernel_clock().samples, 0, "unsampled at construction");
+        assert_eq!(handle.clock_handle().snapshot().samples, 0, "unsampled at construction");
         assert!(
             handle.kernel_now_ns().abs_diff(local) < Duration::from_secs(1).as_nanos() as u64,
             "identity before any ping"
@@ -4516,7 +4317,7 @@ mod tests {
             },
         );
 
-        let snapshot = handle.kernel_clock();
+        let snapshot = handle.clock_handle().snapshot();
         assert_eq!(snapshot.samples, 1, "the sample landed");
         let offset = snapshot.offset_ns.expect("an offset was learned");
         assert!(
@@ -4551,7 +4352,7 @@ mod tests {
                 received_epoch_ns: local + 2_000_000,
             },
         );
-        assert_eq!(handle.kernel_clock().samples, 0, "no sample from a stampless reply");
+        assert_eq!(handle.clock_handle().snapshot().samples, 0, "no sample from a stampless reply");
         assert!(
             handle.kernel_now_ns().abs_diff(crate::local_epoch_ns())
                 < Duration::from_secs(1).as_nanos() as u64,

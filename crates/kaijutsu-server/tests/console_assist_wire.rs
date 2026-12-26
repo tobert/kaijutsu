@@ -661,9 +661,6 @@ mod read_gate {
         let refused = handle.get_context_version(assist).await.expect_err(&format!("{who}: version"));
         let absent = handle.get_context_version(ghost).await.expect_err("absent");
         assert_eq!(wording(&refused, assist), wording(&absent, ghost), "{who}: version");
-        let refused = handle.get_context_history(assist, 10).await.expect_err(&format!("{who}: history"));
-        let absent = handle.get_context_history(ghost, 10).await.expect_err("absent");
-        assert_eq!(wording(&refused, assist), wording(&absent, ghost), "{who}: history");
     }
 
     async fn subscribe_sees_nothing(rig: &Rig, handle: &KernelHandle, assist: ContextId, who: &str) {
@@ -731,7 +728,6 @@ mod read_gate {
             let blocks = owner.get_blocks(assist, &BlockQuery::All).await.unwrap();
             assert!(blocks.iter().any(|b| b.content == SECRET));
             assert!(owner.get_context_version(assist).await.unwrap() > 0);
-            assert!(!owner.get_context_history(assist, 10).await.unwrap().is_empty());
             assert!(owner.list_contexts().await.unwrap().iter().any(|c| c.id == assist), "the owner's list shows the assist");
 
             let (observer, mut rx) = context_feed_channel(64);
@@ -850,18 +846,16 @@ mod read_gate {
             let mut taps = Vec::new();
             for who in ["user", "bob", "unknown", "mcp"] {
                 let handle = rig.session(who).await;
-                let (all_cb, all_rx) = block_events_channel(256, MidiExchangeSlot::new());
-                handle.subscribe_blocks(all_cb).await.unwrap();
                 let (filtered_cb, filtered_rx) = block_events_channel(256, MidiExchangeSlot::new());
                 handle.subscribe_blocks_filtered(filtered_cb, &filter, &format!("tap-{who}")).await.unwrap();
-                taps.push((who, all_rx, filtered_rx));
+                taps.push((who, filtered_rx));
             }
             rig.plant(assist, SECRET);
             rig.plant(plain, ORDINARY);
             rig.plant(assist, "second secret");
             rig.plant(plain, "second ordinary");
-            for (who, mut all_rx, mut filtered_rx) in taps {
-                for (which, rx) in [("subscribe_blocks", &mut all_rx), ("subscribe_blocks_filtered", &mut filtered_rx)] {
+            for (who, mut filtered_rx) in taps {
+                for (which, rx) in [("subscribe_blocks_filtered", &mut filtered_rx)] {
                     let seen = drain_blocks(rx).await;
                     assert!(seen.iter().any(|(c, t)| *c == plain && t == "second ordinary"), "{who} {which}: the stream stopped flowing: {seen:?}");
                     if who == "user" {
@@ -884,9 +878,9 @@ mod read_gate {
             let bob = rig.session("bob").await;
             let owner = rig.session("user").await;
             let (cb, mut bob_rx) = block_events_channel(256, MidiExchangeSlot::new());
-            bob.subscribe_blocks(cb).await.unwrap();
+            bob.subscribe_blocks_filtered(cb, &Default::default(), "all-bob").await.unwrap();
             let (cb, mut owner_rx) = block_events_channel(256, MidiExchangeSlot::new());
-            owner.subscribe_blocks(cb).await.unwrap();
+            owner.subscribe_blocks_filtered(cb, &Default::default(), "all-owner").await.unwrap();
             let (turn_cb, mut turns) = turn_events_channel(64);
             bob.subscribe_turn_events(turn_cb).await.unwrap();
 
@@ -1013,7 +1007,6 @@ mod read_gate {
                 rig.plant(plain, &format!("{ORDINARY}-{who}"));
                 assert!(handle.get_blocks(plain, &BlockQuery::All).await.unwrap().iter().any(|b| b.content == format!("{ORDINARY}-{who}")), "{who}");
                 assert!(handle.get_context_version(plain).await.unwrap() > 0);
-                assert!(!handle.get_context_history(plain, 10).await.unwrap().is_empty());
                 let (observer, mut rx) = context_feed_channel(64);
                 handle.subscribe_context(plain, observer).await.unwrap();
                 rig.plant(plain, &format!("live-{who}"));
@@ -2930,13 +2923,13 @@ mod wake_combined {
             for who in strangers {
                 let handle = rig.session(who).await;
                 let (cb, rx) = block_events_channel(256, MidiExchangeSlot::new());
-                handle.subscribe_blocks(cb).await.unwrap();
+                handle.subscribe_blocks_filtered(cb, &Default::default(), &format!("all-{who}")).await.unwrap();
                 let (feed, feed_rx) = context_feed_channel(64);
                 handle.subscribe_context(assist, feed).await.expect("a refused subscribe looks like any other");
                 taps.push((who, handle, rx, feed_rx));
             }
             let (cb, mut owner_rx) = block_events_channel(256, MidiExchangeSlot::new());
-            owner.subscribe_blocks(cb).await.unwrap();
+            owner.subscribe_blocks_filtered(cb, &Default::default(), "all-owner").await.unwrap();
 
             let before = [rig.w_state(assist), rig.w_state(copy), rig.w_state(sender)];
             let known: Vec<BlockId> = [assist, copy].iter().flat_map(|c| rig.w_snapshots(*c)).map(|b| b.id).collect();
@@ -2974,7 +2967,6 @@ mod wake_combined {
             for (who, handle, rx, feed_rx) in &mut taps {
                 for target in [assist, copy] {
                     assert!(handle.get_blocks(target, &BlockQuery::All).await.is_err(), "{who}: get_blocks {target}");
-                    assert!(handle.get_context_history(target, 10).await.is_err(), "{who}: history {target}");
                     assert!(!handle.list_contexts().await.unwrap().iter().any(|c| c.id == target), "{who}: listed {target}");
                     for id in [secret, copy_secret] {
                         let (code, said) = kj(handle, sender, &["block", "read", &id.to_key()]).await;
@@ -2990,10 +2982,6 @@ mod wake_combined {
                 let asks = handle.list_asks(&AskFilter::default()).await.unwrap().asks;
                 assert!(asks.iter().all(|a| !a.description.contains(AMBER) && !(a.origin == AskOrigin::Drift && (a.context_id == Some(assist) || a.context_id == Some(copy)))),
                     "{who}: an ask exposes the assist or a held drift into it: {asks:?}");
-                // Semantic search, where an index exists, names neither context nor its text.
-                if let Ok(found) = handle.search_similar(AMBER, 10).await {
-                    assert!(found.iter().all(|f| f.context_id != assist && f.context_id != copy), "{who}: search found the assist");
-                }
             }
             // Control: the owner's user key reads all of it and it sees the live feed.
             let blocks = owner.get_blocks(assist, &BlockQuery::All).await.unwrap();
@@ -3322,11 +3310,8 @@ mod wake_combined {
                 out += &seen(&handle.get_blocks(console, &query).await);
             }
             out += &seen(&handle.get_blocks_versioned(console, &BlockQuery::All).await);
-            out += &seen(&handle.get_context_history(console, 100).await);
             out += &seen(&handle.get_context_version(console).await);
             out += &seen(&handle.list_contexts().await);
-            out += &seen(&handle.search_similar("HP-PENDING", 10).await);
-            out += &seen(&handle.get_neighbors(console, 10).await);
             for view in [kaijutsu_types::AskView::Queue, kaijutsu_types::AskView::History] {
                 out += &seen(&handle.list_asks(&AskFilter { view, ..Default::default() }).await);
             }
@@ -3441,7 +3426,7 @@ mod wake_combined {
             handle.subscribe_context(w.rig.console, observer).await.unwrap();
             said += &drain_feed(&mut feed).await;
             let (cb, mut rx) = block_events_channel(256, MidiExchangeSlot::new());
-            handle.subscribe_blocks(cb).await.unwrap();
+            handle.subscribe_blocks_filtered(cb, &Default::default(), &format!("all-{who}")).await.unwrap();
             said += &format!("{:?}", drain_firehose(&mut rx).await);
             said
         }
@@ -3565,23 +3550,20 @@ mod wake_combined {
                     let handle = w.rig.session(who).await;
                     let (observer, feed) = context_feed_channel(256);
                     handle.subscribe_context(w.rig.console, observer).await.unwrap();
-                    let (all_cb, all_rx) = block_events_channel(256, MidiExchangeSlot::new());
-                    handle.subscribe_blocks(all_cb).await.unwrap();
                     let (filtered_cb, filtered_rx) = block_events_channel(256, MidiExchangeSlot::new());
                     handle.subscribe_blocks_filtered(filtered_cb, &filter, &format!("held-tap-{who}")).await.unwrap();
-                    taps.push((who, feed, all_rx, filtered_rx));
+                    taps.push((who, feed, filtered_rx));
                 }
                 let mut requested = w.rig.kernel.kernel.turn_flows().subscribe("turn.requested");
                 let console_hex = w.rig.console.to_hex();
                 let (code, said) = kj(&w.agent, w.sender, &["drift", "push", &console_hex, LIVE]).await;
                 assert_eq!(code, 0, "{said}");
-                for (who, mut feed, mut all_rx, mut filtered_rx) in taps {
+                for (who, mut feed, mut filtered_rx) in taps {
                     let feed = drain_feed(&mut feed).await;
                     // The sender's own command block holds what it typed; the console's events are the question.
                     let console = w.rig.console;
-                    let all: Vec<_> = drain_firehose(&mut all_rx).await.into_iter().filter(|(c, _)| *c == console).collect();
                     let filtered: Vec<_> = drain_firehose(&mut filtered_rx).await.into_iter().filter(|(c, _)| *c == console).collect();
-                    let firehose = format!("{all:?}{filtered:?}");
+                    let firehose = format!("{filtered:?}");
                     if who == "user" {
                         assert!(feed.contains(LIVE), "the owner's feed carries the body: {feed}");
                         assert!(firehose.contains(LIVE), "the owner's firehoses carry the body: {firehose}");
@@ -3623,11 +3605,9 @@ mod wake_combined {
                     let handle = w.rig.session(who).await;
                     let (observer, feed) = context_feed_channel(256);
                     handle.subscribe_context(w.rig.console, observer).await.unwrap();
-                    let (all_cb, all_rx) = block_events_channel(256, MidiExchangeSlot::new());
-                    handle.subscribe_blocks(all_cb).await.unwrap();
                     let (filtered_cb, filtered_rx) = block_events_channel(256, MidiExchangeSlot::new());
                     handle.subscribe_blocks_filtered(filtered_cb, &filter, &format!("suffix-tap-{who}")).await.unwrap();
-                    taps.push((who, feed, all_rx, filtered_rx));
+                    taps.push((who, feed, filtered_rx));
                 }
                 let bus = w.rig.kernel.kernel.block_flows();
                 // A feed expects the context's versions in order.
@@ -3643,10 +3623,10 @@ mod wake_combined {
                         version, source: Default::default(),
                     });
                 }
-                for (who, mut feed, mut all_rx, mut filtered_rx) in taps {
+                for (who, mut feed, mut filtered_rx) in taps {
                     let feed = drain_feed(&mut feed).await;
                     let mut firehose = String::new();
-                    for rx in [&mut all_rx, &mut filtered_rx] {
+                    for rx in [&mut filtered_rx] {
                         while let Ok(Ok(event)) = tokio::time::timeout(QUIET, rx.recv()).await {
                             firehose += &format!("{event:?}");
                         }

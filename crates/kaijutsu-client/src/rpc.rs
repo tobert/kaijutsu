@@ -272,20 +272,6 @@ impl RpcClient {
         })
     }
 
-    /// List available kernels
-    #[tracing::instrument(skip(self), name = "rpc_client.list_kernels")]
-    pub async fn list_kernels(&self) -> Result<Vec<KernelInfo>, RpcError> {
-        let request = self.world.list_kernels_request();
-        let response = request.send().promise.await?;
-        let kernels = response.get()?.get_kernels()?;
-
-        let mut result = Vec::with_capacity(kernels.len() as usize);
-        for kernel in kernels.iter() {
-            result.push(parse_kernel_info(&kernel)?);
-        }
-        Ok(result)
-    }
-
     /// Bind to the server's kernel, returning the shared kernel capability and ID.
     /// No per-client state is attached; attach lifecycle lives at `kj attach` and `attach_peer`.
     #[tracing::instrument(skip(self), name = "rpc_client.bind_kernel")]
@@ -523,17 +509,6 @@ pub struct SkillMetadata {
     pub uri: String,
 }
 
-/// A context returned by semantic search (`search_similar`) or neighbor lookup
-/// (`get_neighbors`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SimilarContext {
-    pub context_id: ContextId,
-    /// Cosine similarity in `[0.0, 1.0]`.
-    pub score: f32,
-    /// Context label, or empty string if the kernel had none.
-    pub label: String,
-}
-
 /// A semantic cluster of contexts (`get_clusters`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextCluster {
@@ -541,15 +516,6 @@ pub struct ContextCluster {
     pub context_ids: Vec<ContextId>,
     /// Kernel-synthesized label (top shared keyword), or empty string if none.
     pub label: String,
-}
-
-/// Preset template info from the server. A preset holds fork filters and
-/// names no model.
-#[derive(Debug, Clone)]
-pub struct PresetInfo {
-    pub id: Vec<u8>,
-    pub label: String,
-    pub description: String,
 }
 
 #[derive(Debug, Clone)]
@@ -705,62 +671,6 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         Ok(response.get()?.get_content()?.to_string()?)
-    }
-
-    /// Semantic search: find contexts similar to a free-text query.
-    ///
-    /// Returns up to `k` results ranked by cosine similarity. Returns an error
-    /// when the kernel's semantic index is unavailable.
-    #[tracing::instrument(skip(self, query), name = "rpc_client.search_similar")]
-    pub async fn search_similar(
-        &self,
-        query: &str,
-        k: u32,
-    ) -> Result<Vec<SimilarContext>, RpcError> {
-        let mut request = self.kernel.search_similar_request();
-        request.get().set_query(query);
-        request.get().set_k(k);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let results = response.get()?.get_results()?;
-        let mut out = Vec::with_capacity(results.len() as usize);
-        for r in results.iter() {
-            out.push(parse_similar_context(&r)?);
-        }
-        Ok(out)
-    }
-
-    /// Find contexts semantically similar to a given context.
-    ///
-    /// Returns up to `k` neighbors ranked by cosine similarity. Empty when the
-    /// kernel has no semantic index.
-    #[tracing::instrument(skip(self), name = "rpc_client.get_neighbors")]
-    pub async fn get_neighbors(
-        &self,
-        context_id: ContextId,
-        k: u32,
-    ) -> Result<Vec<SimilarContext>, RpcError> {
-        let mut request = self.kernel.get_neighbors_request();
-        request.get().set_context_id(context_id.as_bytes());
-        request.get().set_k(k);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let results = response.get()?.get_results()?;
-        let mut out = Vec::with_capacity(results.len() as usize);
-        for r in results.iter() {
-            out.push(parse_similar_context(&r)?);
-        }
-        Ok(out)
     }
 
     /// Group contexts into semantic clusters.
@@ -961,22 +871,6 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// No-op kept for wire compatibility; returns `(0, 0)`.
-    #[tracing::instrument(skip(self), name = "rpc_client.compact_context")]
-    pub async fn compact_context(&self, context_id: ContextId) -> Result<(u64, u64), RpcError> {
-        let mut request = self.kernel.compact_context_request();
-        request.get().set_context_id(context_id.as_bytes());
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let r = response.get()?;
-        Ok((r.get_new_size(), r.get_generation()))
-    }
-
     /// Fetch blocks by query, dropping the context version.
     /// Callers joining a snapshot to a live subscription must use [`Self::get_blocks_versioned`].
     #[tracing::instrument(skip(self), name = "rpc_client.get_blocks")]
@@ -1091,20 +985,6 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         Ok(response.get()?.get_prompt_id()?.to_string()?)
-    }
-
-    /// Subscribe to block events (for LLM streaming updates)
-    ///
-    /// The callback will receive block insertions, edits, and other events.
-    #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_blocks")]
-    pub async fn subscribe_blocks(
-        &self,
-        callback: crate::kaijutsu_capnp::block_events::Client,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_blocks_request();
-        request.get().set_callback(callback);
-        request.send().promise.await?;
-        Ok(())
     }
 
     /// Subscribe to one context's change feed.
@@ -1597,47 +1477,6 @@ impl KernelHandle {
     // Timeline / Fork operations
     // =========================================================================
 
-    /// Get document history (version snapshots).
-    ///
-    /// Returns a list of version snapshots for timeline navigation.
-    #[tracing::instrument(skip(self), name = "rpc_client.get_context_history")]
-    pub async fn get_context_history(
-        &self,
-        context_id: ContextId,
-        limit: u32,
-    ) -> Result<Vec<VersionSnapshot>, RpcError> {
-        let mut request = self.kernel.get_context_history_request();
-        {
-            let mut params = request.get();
-            params.set_context_id(context_id.as_bytes());
-            params.set_limit(limit);
-        }
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let snapshots = response.get()?.get_snapshots()?;
-
-        let mut result = Vec::with_capacity(snapshots.len() as usize);
-        for snap in snapshots.iter() {
-            result.push(VersionSnapshot {
-                version: snap.get_version(),
-                timestamp: snap.get_timestamp(),
-                block_count: snap.get_block_count(),
-                change_kind: match snap.get_change_kind()? {
-                    crate::kaijutsu_capnp::ChangeKind::BlockAdded => "block_added".to_string(),
-                    crate::kaijutsu_capnp::ChangeKind::BlockDeleted => "block_deleted".to_string(),
-                    crate::kaijutsu_capnp::ChangeKind::Edit => "edit".to_string(),
-                    crate::kaijutsu_capnp::ChangeKind::StatusChange => "status_change".to_string(),
-                },
-            });
-        }
-        Ok(result)
-    }
-
     // ========================================================================
     // Drift: Cross-Context Communication
     // ========================================================================
@@ -1696,16 +1535,6 @@ impl KernelHandle {
         request.get().set_staged_id(staged_id);
         let response = request.send().promise.await?;
         Ok(response.get()?.get_success())
-    }
-
-    /// Rename a context's human-friendly label.
-    #[tracing::instrument(skip(self), name = "rpc_client.rename_context")]
-    pub async fn rename_context(&self, context_id: ContextId, label: &str) -> Result<(), RpcError> {
-        let mut request = self.kernel.rename_context_request();
-        request.get().set_context_id(context_id.as_bytes());
-        request.get().set_label(label);
-        request.send().promise.await?;
-        Ok(())
     }
 
     /// Author one block over RPC — no separate replication step required.
@@ -1855,29 +1684,6 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         Ok(response.get()?.get_success())
-    }
-
-    /// List all presets for this kernel.
-    pub async fn list_presets(&self) -> Result<Vec<PresetInfo>, RpcError> {
-        let mut request = self.kernel.list_presets_request();
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let presets = response.get()?.get_presets()?;
-
-        let mut result = Vec::with_capacity(presets.len() as usize);
-        for p in presets.iter() {
-            result.push(PresetInfo {
-                id: p.get_id()?.to_vec(),
-                label: p.get_label()?.to_string()?,
-                description: p.get_description()?.to_string()?,
-            });
-        }
-        Ok(result)
     }
 
     // =========================================================================
@@ -2180,55 +1986,6 @@ impl KernelHandle {
         }).collect()
     }
 
-    /// Get a shell variable by name.
-    #[tracing::instrument(skip(self), name = "rpc_client.get_shell_var")]
-    pub async fn get_shell_var(&self, name: &str) -> Result<(Option<ShellValue>, bool), RpcError> {
-        let mut request = self.kernel.get_shell_var_request();
-        request.get().set_name(name);
-        let response = request.send().promise.await?;
-        let result = response.get()?;
-        let found = result.get_found();
-        if found {
-            let value = read_shell_value(result.get_value()?)?;
-            Ok((Some(value), true))
-        } else {
-            Ok((None, false))
-        }
-    }
-
-    /// Set a shell variable.
-    #[tracing::instrument(skip(self, value), name = "rpc_client.set_shell_var")]
-    pub async fn set_shell_var(&self, name: &str, value: &ShellValue) -> Result<(), RpcError> {
-        let mut request = self.kernel.set_shell_var_request();
-        request.get().set_name(name);
-        write_shell_value(request.get().init_value(), value);
-        let response = request.send().promise.await?;
-        let result = response.get()?;
-        if !result.get_success() {
-            let error = result.get_error()?.to_str()?;
-            if !error.is_empty() {
-                return Err(RpcError::ServerError(error.to_string()));
-            }
-        }
-        Ok(())
-    }
-
-    /// List all shell variables with their values.
-    #[tracing::instrument(skip(self), name = "rpc_client.list_shell_vars")]
-    pub async fn list_shell_vars(&self) -> Result<Vec<(String, ShellValue)>, RpcError> {
-        let request = self.kernel.list_shell_vars_request();
-        let response = request.send().promise.await?;
-        let vars = response.get()?.get_vars()?;
-
-        let mut result = Vec::with_capacity(vars.len() as usize);
-        for var in vars.iter() {
-            let name = var.get_name()?.to_string()?;
-            let value = read_shell_value(var.get_value()?)?;
-            result.push((name, value));
-        }
-        Ok(result)
-    }
-
     // Per-client durable view state
 
     /// Record `context_id` as the last-viewed context for `client_id` (upsert).
@@ -2499,26 +2256,6 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Clear the input document for a context (discard draft).
-    ///
-    /// The server clears the draft block; there is no dedicated clear event —
-    /// the change rides the ordinary block-event / change-feed stream like
-    /// any other block deletion. Use this for Escape×3 (discard draft) —
-    /// `submit_input` already clears internally.
-    #[tracing::instrument(skip(self), name = "rpc_client.clear_input")]
-    pub async fn clear_input(&self, context_id: ContextId) -> Result<(), RpcError> {
-        let mut request = self.kernel.clear_input_request();
-        request.get().set_context_id(context_id.as_bytes());
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
-
     // VFS
 
     /// Recursive snapshot listing with kernel-clamped depth/cap and generation stamps.
@@ -2733,46 +2470,6 @@ fn parse_snapshot_node(
         truncated_here: reader.get_truncated_here(),
         denied: reader.get_denied(),
     })
-}
-
-/// Read a `ShellValue` from a Cap'n Proto reader.
-fn read_shell_value(
-    reader: crate::kaijutsu_capnp::shell_value::Reader<'_>,
-) -> Result<ShellValue, RpcError> {
-    use crate::kaijutsu_capnp::shell_value;
-    match reader.which().map_err(|e| RpcError::Capnp(e.into()))? {
-        shell_value::Null(()) => Ok(ShellValue::Null),
-        shell_value::Bool(b) => Ok(ShellValue::Bool(b)),
-        shell_value::Int(i) => Ok(ShellValue::Int(i)),
-        shell_value::Float(f) => Ok(ShellValue::Float(f)),
-        shell_value::String(s) => Ok(ShellValue::String(s?.to_string()?)),
-        shell_value::Json(j) => {
-            let json_str = j?.to_str()?;
-            let parsed: serde_json::Value = serde_json::from_str(json_str)
-                .map_err(|e| RpcError::ServerError(format!("invalid JSON: {}", e)))?;
-            Ok(ShellValue::Json(parsed))
-        }
-        shell_value::Bytes(b) => Ok(ShellValue::Bytes(b?.to_vec())),
-        // LEGACY: kaish 0.9 dropped Value::Blob; a `blob` only arrives from an
-        // older peer and carries a path string, so surface it as a String.
-        shell_value::Blob(b) => Ok(ShellValue::String(b?.to_string()?)),
-    }
-}
-
-/// Write a `ShellValue` into a Cap'n Proto builder.
-fn write_shell_value(
-    mut builder: crate::kaijutsu_capnp::shell_value::Builder<'_>,
-    value: &ShellValue,
-) {
-    match value {
-        ShellValue::Null => builder.set_null(()),
-        ShellValue::Bool(b) => builder.set_bool(*b),
-        ShellValue::Int(i) => builder.set_int(*i),
-        ShellValue::Float(f) => builder.set_float(*f),
-        ShellValue::String(s) => builder.set_string(s),
-        ShellValue::Json(j) => builder.set_json(serde_json::to_string(j).unwrap_or_default()),
-        ShellValue::Bytes(b) => builder.set_bytes(b),
-    }
 }
 
 // Block query builders
@@ -3121,17 +2818,6 @@ fn parse_kernel_id(data: &[u8]) -> Result<KernelId, RpcError> {
             "invalid kernel ID: expected 16 bytes, got {}",
             data.len()
         ))
-    })
-}
-
-/// Parse a `SimilarContext` from the wire (search/neighbor results).
-fn parse_similar_context(
-    reader: &crate::kaijutsu_capnp::similar_context::Reader<'_>,
-) -> Result<SimilarContext, RpcError> {
-    Ok(SimilarContext {
-        context_id: parse_context_id(reader.get_context_id()?)?,
-        score: reader.get_score(),
-        label: reader.get_label()?.to_string()?,
     })
 }
 
@@ -3970,16 +3656,6 @@ pub(crate) fn parse_block_snapshot(
     Ok(builder.build())
 }
 
-/// A version snapshot in document history.
-#[derive(Debug, Clone)]
-pub struct VersionSnapshot {
-    pub version: u64,
-    /// Unix timestamp (ms) when this version was created.
-    pub timestamp: u64,
-    pub block_count: u32,
-    pub change_kind: String,
-}
-
 /// Info about a staged drift operation.
 #[derive(Debug, Clone)]
 pub struct StagedDriftInfo {
@@ -4100,18 +3776,6 @@ fn read_repl_snapshot(
         history,
         jobs: read_repl_jobs(r.get_jobs()?)?,
     })
-}
-
-/// Shell variable value (mirrors kaish `ast::Value`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum ShellValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    String(String),
-    Json(serde_json::Value),
-    Bytes(Vec<u8>),
 }
 
 /// Result from submitting the input document (`submitInput @78`).
@@ -4482,19 +4146,6 @@ mod tests {
     use super::*;
     use capnp::message::Builder as MessageBuilder;
 
-    /// `write_shell_value` -> `read_shell_value` round-trip.
-    fn roundtrip_shell_value(value: &ShellValue) -> ShellValue {
-        let mut message = MessageBuilder::new_default();
-        write_shell_value(
-            message.init_root::<crate::kaijutsu_capnp::shell_value::Builder>(),
-            value,
-        );
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::shell_value::Reader>()
-            .expect("read back shell_value");
-        read_shell_value(reader).expect("decode shell_value")
-    }
-
     /// A kernel that implements no method, as a kernel from before console
     /// assist: every call answers `Unimplemented`.
     struct EmptyKernel;
@@ -4559,32 +4210,6 @@ mod tests {
             let error = kernel.console_assist_status(kaijutsu_types::ContextId::new()).await.unwrap_err();
             assert!(matches!(error, AssistCallError::Unavailable(Unavailable::Unknown)), "got {error:?}");
         });
-    }
-
-    #[test]
-    fn shell_value_bytes_round_trip_is_byte_exact() {
-        // NUL + non-UTF-8 byte: exactly what a String-decode or base64 fudge corrupts.
-        let original = ShellValue::Bytes(vec![0x00, 0x01, 0xFF, 0xFE, b'h', b'i']);
-        assert_eq!(roundtrip_shell_value(&original), original);
-        assert_eq!(
-            roundtrip_shell_value(&ShellValue::Bytes(vec![])),
-            ShellValue::Bytes(vec![])
-        );
-    }
-
-    #[test]
-    fn shell_value_legacy_blob_decodes_to_string() {
-        let mut message = MessageBuilder::new_default();
-        message
-            .init_root::<crate::kaijutsu_capnp::shell_value::Builder>()
-            .set_blob("/v/cas/deadbeef");
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::shell_value::Reader>()
-            .unwrap();
-        assert_eq!(
-            read_shell_value(reader).unwrap(),
-            ShellValue::String("/v/cas/deadbeef".into())
-        );
     }
 
     #[test]

@@ -45,11 +45,11 @@ pub use rpc::{
     AskAnswer, AskListing, AuthorBlock, ContextCluster, ContextCost, ContextHud, ContextInfo, ContextMcpRefusal,
     ContextMcpServerDecl, ContextMembership,
     EditorKeysReply, EditorState, EditorYank, FileAttr, Identity, InputState, KernelConfig, KernelHandle, KernelInfo,
-    MountSpec, PeerInfo, PresetInfo,
+    MountSpec, PeerInfo, 
     ReplEntry, ReplExecReply, ReplJobInfo, ReplJobKind, ReplSnapshot,
-    RpcClient, RpcError, ShellSubmission, ShellValue, SimilarContext, SkillMetadata,
+    RpcClient, RpcError, ShellSubmission, SkillMetadata,
     SnapshotNode, SnapshotResult, StagedDriftInfo, SubmitResult, ToolSchema, TrackInfo,
-    VersionSnapshot, VfsFileType,
+    VfsFileType,
 };
 pub use context_feed::{
     ContextChange, ContextDelivery, ContextMirror, FeedEvent, HydrateError, MAX_BUFFERED_DELIVERIES, MirrorError,
