@@ -37,6 +37,30 @@ fn revoked_reason(cap: &Capability, revoked: &Capability) -> String {
     )
 }
 
+/// Refuse a write that would add `cap` to `context_id`'s binding when the
+/// character's ceiling does not allow it or a revocation covers it.
+fn refuse_addition(
+    db: &crate::kernel_db::KernelDb,
+    context_id: ContextId,
+    checks: &ContextToolBinding,
+    cap: &Capability,
+) -> McpResult<()> {
+    if !checks.ceiling_allows(cap) {
+        let origin = db.authority_origin(context_id).ok().flatten().unwrap_or_default();
+        return Err(McpError::BindingNotPersisted {
+            context: context_id,
+            reason: format!(
+                "'{}' is above what the character's authority file allows ({origin}); grants come from that file",
+                crate::kj::binding::cap_label(cap)
+            ),
+        });
+    }
+    if let Some(revoked) = checks.revoked.iter().find(|r| r.covers_in(cap, Some(context_id))) {
+        return Err(McpError::BindingNotPersisted { context: context_id, reason: revoked_reason(cap, revoked) });
+    }
+    Ok(())
+}
+
 /// Coerce a visible tool name to Anthropic's `[a-zA-Z0-9_-]{1,128}` alphabet
 /// so `name_map` stays canonical across providers.
 fn clean_visible_tool_name(raw: &str) -> String {
@@ -498,6 +522,19 @@ impl Broker {
             None if ctx.inv.actor_id == kaijutsu_types::PrincipalId::system() => None,
             None => Some(format!("{tool}: no kj dispatcher is wired, so a person cannot be asked; nothing changed")),
         }
+    }
+
+    /// Every running external server by its `mcp.toml` name, with what it was
+    /// started from when the server records it.
+    pub(crate) async fn external_configs(
+        &self,
+    ) -> HashMap<String, Option<crate::mcp::servers::external::McpServerConfig>> {
+        self.instances.read().await.iter()
+            .filter_map(|(id, server)| {
+                let name = id.as_str().strip_prefix("external.")?;
+                Some((name.to_string(), server.started_from().cloned()))
+            })
+            .collect()
     }
 
     /// Upgrade the stashed `Weak<KjDispatcher>` (`None` in bare-broker tests or after drop).
@@ -1082,6 +1119,18 @@ impl Broker {
         }
     }
 
+    /// Whether [`Self::bind`] would be refused for `instance` now, by the
+    /// context's ceiling or a standing revocation. Writes nothing, so a caller
+    /// can ask before it starts what the grant is for.
+    pub async fn check_bind(&self, context_id: ContextId, instance: &InstanceId) -> McpResult<()> {
+        let Some(db) = self.db.read().await.clone() else { return Ok(()) };
+        let guard = db.lock();
+        let read = guard
+            .binding_read(context_id)
+            .map_err(|e| McpError::BindingUnavailable { context: context_id, reason: e.to_string() })?;
+        refuse_addition(&guard, context_id, &read.checks, &Capability::Instance(instance.clone()))
+    }
+
     /// Add an instance to a context's binding (idempotent).
     pub async fn bind(self: &Arc<Self>, context_id: ContextId, instance: InstanceId) -> McpResult<()> {
         for _ in 0..BINDING_WRITE_ATTEMPTS {
@@ -1362,22 +1411,7 @@ impl Broker {
         }
         let old = read.binding.as_ref().map(|b| b.capabilities()).unwrap_or_default();
         for cap in binding.capabilities().into_iter().filter(|c| !old.contains(c)) {
-            if !read.checks.ceiling_allows(&cap) {
-                let origin = guard.authority_origin(context_id).ok().flatten().unwrap_or_default();
-                return Err(McpError::BindingNotPersisted {
-                    context: context_id,
-                    reason: format!(
-                        "'{}' is above what the character's authority file allows ({origin}); grants come from that file",
-                        crate::kj::binding::cap_label(&cap)
-                    ),
-                });
-            }
-            if let Some(revoked) = read.checks.revoked.iter().find(|r| r.covers_in(&cap, Some(context_id))) {
-                return Err(McpError::BindingNotPersisted {
-                    context: context_id,
-                    reason: revoked_reason(&cap, revoked),
-                });
-            }
+            refuse_addition(&guard, context_id, &read.checks, &cap)?;
         }
         match basis {
             Some(basis) => guard.upsert_context_binding_and_basis(context_id, binding, basis),
@@ -2629,7 +2663,7 @@ impl Broker {
                 requester: ctx.inv.principal_id, performer: ctx.inv.actor_id, reviewer: ctx.inv.reviewer_id,
                 context: context, session: ctx.inv.session_id,
             },
-            ShellPolicy::Internal, ShellCwd::Context,
+            ShellPolicy::Hook, ShellCwd::Context,
             None,
             Arc::new(crate::runtime::synthesis::NoopBlockSource),
         );

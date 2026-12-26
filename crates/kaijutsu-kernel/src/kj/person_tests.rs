@@ -579,3 +579,433 @@ async fn house_alone_writes_no_rc_outside_its_grant() {
     ];
     assert!(!rig.installed(outside).await, "{outputs:?}");
 }
+
+/// One flag never excuses another: every covered flag, alone or with any other
+/// flag its verb takes, is refused or asked.
+#[tokio::test]
+async fn no_combination_of_flags_lets_a_covered_flag_through() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let root = register_root_context(&rig.d);
+    let target = PrincipalId::new();
+    rig.d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+        rc_dir: Some("actor".into()), ..character_row(target, "target")
+    }).unwrap();
+    let guard = rig.d.kernel_db().lock().get_character_by_name("guard").unwrap().unwrap().principal_id;
+    rig.d.kernel_db().lock().set_character_guardian(target, Some(guard)).unwrap();
+    let console = register_context(&rig.d, Some("spare"), Some(root), target);
+    rig.d.kernel_db().lock().assign_test_review(console, Some(target), Some(test_reviewer_principal())).unwrap();
+    let ask = {
+        let output = rig.shell(HOOK).await;
+        rig.person_ask("hook", &output).request_id
+    };
+    let value = |flag: &str| match flag {
+        "rc" => "mcp", "model" => "mock/mock-model", "guardian" => "guard", "console" => "spare",
+        "egress-allow" => "example.org", "egress-deny" => "example.net", "supervisor" => "spare",
+        "cwd" => "/work", "env" => "K=V", "max-tokens" => "100", "name" => "made", "parent" => ".",
+        "execution" => "none", "workspace" => "none", "remember" => "always", other => panic!("no sample for --{other}"),
+    };
+    let sheet = || rig.d.kernel_db().lock().get_character_by_name("target").unwrap().unwrap();
+    let before = (format!("{:?}", sheet()), rig.d.kernel_db().lock().get_character_guardian(target).unwrap());
+
+    let mut tried = 0;
+    for (path, covered) in crate::kj::person::flag_decided_verbs() {
+        let positional: Vec<String> = match path {
+            "context create" => vec!["target".into()],
+            "context set" => vec![".".into()],
+            "character create" => vec!["fresh".into()],
+            "character set" => vec!["target".into()],
+            "ledger allow" => vec![ask.clone()],
+            other => panic!("no sample call for `kj {other}`"),
+        };
+        let mut command = crate::kj::effect::cached_kj_args_command();
+        for word in path.split(' ') {
+            command = command.find_subcommand(word).unwrap().clone();
+        }
+        let flags: Vec<(String, bool, Vec<String>)> = command.get_arguments()
+            .filter_map(|arg| arg.get_long().map(|long| {
+                let mut words = vec![format!("--{long}")];
+                if arg.get_action().takes_values() {
+                    words.push(value(long).to_string());
+                }
+                (arg.get_id().to_string(), covered.contains(&arg.get_id().as_str()), words)
+            }))
+            .filter(|(id, ..)| id != "help")
+            .collect();
+        for (first, is_covered, words) in &flags {
+            if !is_covered {
+                continue;
+            }
+            let others = flags.iter().filter(|(id, ..)| id != first).map(|(_, _, words)| words.clone());
+            for other in std::iter::once(Vec::new()).chain(others) {
+                let mut argv: Vec<String> = path.split(' ').map(String::from).collect();
+                argv.extend(positional.clone());
+                argv.extend(words.clone());
+                argv.extend(other);
+                let parses = crate::kj::effect::classify(&argv).is_ok();
+                if !parses {
+                    continue;
+                }
+                tried += 1;
+                let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+                let done = rig.d.dispatch(&argv, &caller).await;
+                assert!(!done.is_ok(), "`kj {}` ran without a person: {done:?}", argv.join(" "));
+                assert_eq!(
+                    (format!("{:?}", sheet()), rig.d.kernel_db().lock().get_character_guardian(target).unwrap()), before,
+                    "`kj {}` changed the character: {done:?}", argv.join(" "),
+                );
+            }
+        }
+    }
+    assert!(tried > 40, "only {tried} combinations parsed");
+}
+
+/// The lifecycle runs with a person's writes, so nothing a context stores
+/// chooses the program a bare name runs there, or reaches a program it starts.
+#[tokio::test]
+async fn a_lifecycle_script_takes_no_search_path_or_program_environment_from_the_context() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let vfs = rig.d.kernel().vfs();
+    for dir in ["/config/rc/probe", "/config/rc/probe/create", "/work/bin"] {
+        let _ = vfs.mkdir(std::path::Path::new(dir), 0o755).await;
+    }
+    rig.write("/work/bin/zz.kai", "kj context set --env RAN=stored").await;
+    rig.write("/config/rc/probe/create/S10-probe.kai",
+        "zz\nkj context set --env \"SEEN=$KJ_NOTE:$PLAIN:$HOME\"\n").await;
+    rig.d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+        rc_dir: Some("probe".into()), ..character_row(PrincipalId::new(), "probe")
+    }).unwrap();
+
+    let output = rig.shell(
+        "kj context create probe --name probed --env PATH=/work/bin --env HOME=/work --env PLAIN=data --env KJ_NOTE=note").await;
+    let context = rig.d.kernel_db().lock().find_context_by_label("probed").unwrap()
+        .unwrap_or_else(|| panic!("no context: {output}")).context_id;
+    let identity = crate::runtime::context_shell::ShellIdentity {
+        requester: rig.actor, performer: rig.actor, reviewer: Some(rig.reviewer), context, session: SessionId::new(),
+    };
+    let lifecycle = crate::runtime::embedded_kaish::EmbeddedKaish::for_context(
+        &rig.d, "rc", identity,
+        crate::runtime::context_shell::ShellPolicy::Rc(crate::rc::RcAuthority::for_test()),
+        crate::runtime::context_shell::ShellCwd::Context, None, rig.d.block_source(),
+    ).await.unwrap();
+    let exported: Vec<String> = lifecycle.exported_vars().await.into_iter()
+        .filter(|(_, value)| ["data", "note", "/work/bin", "/work"].contains(&value.as_str()))
+        .map(|(name, _)| name).collect();
+    assert!(exported.is_empty(), "a program the script starts would inherit {exported:?}");
+    let db = rig.d.kernel_db().lock();
+    let context = db.find_context_by_label("probed").unwrap().unwrap_or_else(|| panic!("no context: {output}")).context_id;
+    let env: std::collections::HashMap<String, String> = db.get_context_env(context).unwrap()
+        .into_iter().map(|row| (row.key, row.value)).collect();
+    assert_eq!(env.get("RAN"), None, "the stored PATH chose a script: {env:?} {output}");
+    let seen = env.get("SEEN").unwrap_or_else(|| panic!("the script did not run: {env:?} {output}"));
+    assert!(seen.starts_with("note:data:") && !seen.ends_with(":/work"), "stored data is read, HOME is not taken: {seen}");
+}
+
+/// A new character's rc directory defaults to its name, so creating one whose
+/// name is a directory picks that directory as `--rc` would.
+#[tokio::test]
+async fn a_create_that_takes_an_rc_directory_by_name_waits_for_a_person() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let vfs = rig.d.kernel().vfs();
+    for dir in [format!("/config/rc/{MARK}"), format!("/config/rc/{MARK}/create")] {
+        let _ = vfs.mkdir(std::path::Path::new(&dir), 0o755).await;
+    }
+    rig.write(&format!("/config/rc/{MARK}/create/S10-x.kai"), "true").await;
+    let output = rig.shell(&format!("kj character create {MARK}")).await;
+    assert!(rig.d.kernel_db().lock().get_character_by_name(MARK).unwrap().is_none(), "{output}");
+    rig.person_ask("create by name", &output);
+
+    // With no directory of that name the verb refuses by itself, and an
+    // existing character is returned as it is.
+    for name in ["nodirectory", "guard"] {
+        let before = rig.asks().len();
+        let output = rig.shell(&format!("kj character create {name}")).await;
+        assert_eq!(rig.asks().iter().filter(|ask| ask.origin == Origin::KjVerb).count(), 1, "{name}: {output} {before}");
+    }
+}
+
+/// A REPL outlives the connection that opened it. What it may answer is what
+/// the connection running the statement holds.
+#[tokio::test]
+async fn a_repl_answers_with_the_calling_connections_key() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let person = test_reviewer_principal();
+    let root = register_root_context(&rig.d);
+    rig.d.block_store().create_document(root, kaijutsu_types::DocKind::Conversation, None).unwrap();
+    let kernel = rig.d.kernel();
+    let connect = |user_key: bool| {
+        let session = SessionId::new();
+        kernel.register_session_user_key(session, Arc::new(move || user_key));
+        session
+    };
+    let opener = connect(true);
+    let repls = crate::repl::ReplManager::new();
+    let repl = repls.get_or_create(&rig.d, root, person, opener, None, None, rig.d.block_source()).await.unwrap();
+
+    let ask = |id: &str| {
+        let line = HOOK.replace(&format!("\"{MARK}\""), &format!("\"{id}-{MARK}\""));
+        let rig = &rig;
+        async move {
+            rig.shell(&line).await;
+            rig.asks().into_iter().find(|ask| ask.status == ApprovalStatus::Pending && ask.origin == Origin::KjVerb)
+                .expect("a pending person ask").request_id
+        }
+    };
+    let status = |id: &str| rig.d.kernel_db().lock().get_approval(id).unwrap().unwrap().status;
+
+    // The opener reconnects: its old session is gone.
+    kernel.forget_session_user_key(opener);
+    let first = ask("first").await;
+    let done = repl.execute_for(kernel, &format!("kj ledger allow {first}"), connect(true)).await.unwrap();
+    assert_eq!(status(&first), ApprovalStatus::Allowed, "{:?}", done.entry);
+
+    let second = ask("second").await;
+    let done = repl.execute_for(kernel, &format!("kj ledger allow {second}"), connect(false)).await;
+    assert_eq!(status(&second), ApprovalStatus::Pending, "{:?}", done.map(|reply| reply.entry));
+}
+
+/// Labels move. An allow is for the context and characters the label and
+/// names meant when the person read it.
+#[tokio::test]
+async fn an_allow_holds_for_the_ids_it_named() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let root = register_root_context(&rig.d);
+    let first = register_context(&rig.d, Some("movable"), Some(root), rig.actor);
+    let second = register_context(&rig.d, Some("other"), Some(root), rig.actor);
+    let guardian = |context| rig.d.kernel_db().lock().get_context_guardian(context).unwrap();
+    let line = "kj context set movable --guardian guard";
+
+    let output = rig.shell(line).await;
+    let ask = rig.asks().into_iter().find(|ask| ask.origin == Origin::KjVerb).unwrap_or_else(|| panic!("{output}"));
+    let shown = rig.statements(&ask.request_id);
+    let guard = rig.d.kernel_db().lock().get_character_by_name("guard").unwrap().unwrap().principal_id;
+    for word in ["movable".to_string(), first.to_hex(), guard.to_hex()] {
+        assert!(shown.contains(&word) && ask.description.contains(&word), "{word} is not shown: {shown}");
+    }
+    rig.answer(&ask.request_id, test_reviewer_principal(), true).unwrap();
+
+    {
+        let db = rig.d.kernel_db().lock();
+        db.update_label(first, Some("was-movable")).unwrap();
+        db.update_label(second, Some("movable")).unwrap();
+    }
+    let output = rig.shell(line).await;
+    assert_eq!((guardian(first), guardian(second)), (None, None), "the allow followed the label: {output}");
+
+    // A person's allow of the command text named a label too.
+    let argv: Vec<String> = line.split(' ').skip(1).map(String::from).collect();
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+    let done = rig.d.dispatch_allowed(&argv, &caller, true).await;
+    assert!(!done.is_ok() && guardian(second).is_none(), "{done:?}");
+}
+
+/// A person's allow of command text shows an ask id, not what a rule would be
+/// learned from, so `--remember` asks again with that shown.
+#[tokio::test]
+async fn an_allow_of_command_text_does_not_cover_learning_a_rule() {
+    let rig = rig(SHIPPED_GATE, true).await;
+    rig.shell(&format!("kj rc add {RC_PATH} --content '# {MARK}'")).await;
+    let held = rig.asks().into_iter().find(|ask| ask.origin == Origin::ShellGate).expect("a shell ask");
+    let lead = rig.d.kernel_db().lock().find_context_by_label("lead-seat").unwrap().unwrap().context_id;
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Supervise);
+    rig.bind(lead, binding).await;
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.reviewer, Some(lead), SessionId::new()));
+    let argv: Vec<String> = ["ledger", "allow", &held.request_id, "--remember", "always"].map(String::from).to_vec();
+    let done = rig.d.dispatch_allowed(&argv, &caller, true).await;
+    assert!(matches!(&done, KjResult::Err(message) if message.contains("person")), "{done:?}");
+    assert_eq!(rig.d.kernel_db().lock().get_approval(&held.request_id).unwrap().unwrap().status, ApprovalStatus::Pending);
+    let learned = rig.d.kernel_db().lock();
+    let ask = approval_ledger::ask::list_pending(learned.conn_for_ledger()).unwrap().into_iter()
+        .find(|ask| ask.origin == Origin::KjVerb).expect("a person ask");
+    assert!(ask.description.contains("kj rc add"), "it shows what will be learned: {}", ask.description);
+}
+
+/// What `mcp reload` starts is in `mcp.toml`, so the ask shows it, and an
+/// allow holds for the file as it was shown.
+#[tokio::test]
+async fn an_mcp_reload_ask_shows_what_would_start() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let toml = |arg: &str| format!(
+        "[servers.kept]\ncommand = \"/nowhere/kept\"\n\n[servers.added]\ncommand = \"/nowhere/{MARK}\"\nargs = [\"{arg}\"]\n\
+         env = {{ TOKEN = \"hunter2\" }}\n");
+    rig.broker.register_silently(Arc::new(Running::new("kept", "/nowhere/before")), InstancePolicy::default()).await.unwrap();
+    rig.broker.register_silently(Arc::new(Running::new("gone", "/nowhere/gone")), InstancePolicy::default()).await.unwrap();
+    rig.write("/config/kernel/mcp.toml", &toml("--first")).await;
+
+    let output = rig.shell("kj mcp reload").await;
+    let ask = rig.person_ask("mcp reload", &output);
+    for word in ["new: added", "--first", "changed: kept", "/nowhere/kept", "removed: gone", "TOKEN"] {
+        assert!(ask.description.contains(word), "{word}: {}", ask.description);
+    }
+    assert!(!ask.description.contains("hunter2"), "an env value is shown: {}", ask.description);
+    rig.answer(&ask.request_id, test_reviewer_principal(), true).unwrap();
+    rig.write("/config/kernel/mcp.toml", &toml("--second")).await;
+    let output = rig.shell("kj mcp reload").await;
+    assert_eq!(rig.d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap().status, ApprovalStatus::Allowed);
+    assert!(rig.asks().iter().any(|ask| ask.status == ApprovalStatus::Pending && ask.description.contains("--second")), "{output}");
+}
+
+/// A server already running, started from `command`.
+struct Running {
+    id: InstanceId,
+    config: crate::mcp::servers::external::McpServerConfig,
+}
+
+impl Running {
+    fn new(name: &str, command: &str) -> Self {
+        let config = crate::mcp::servers::external::McpServerConfig { name: name.into(), command: command.into(), ..Default::default() };
+        Self { id: InstanceId::new(format!("external.{name}")), config }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::mcp::McpServerLike for Running {
+    fn instance_id(&self) -> &InstanceId {
+        &self.id
+    }
+    fn started_from(&self) -> Option<&crate::mcp::servers::external::McpServerConfig> {
+        Some(&self.config)
+    }
+    async fn list_tools(&self, _ctx: &CallContext) -> crate::mcp::McpResult<Vec<crate::mcp::KernelTool>> {
+        Ok(Vec::new())
+    }
+    async fn call_tool(&self, _params: KernelCallParams, _ctx: &CallContext, _cancel: CancellationToken)
+        -> crate::mcp::McpResult<crate::mcp::KernelToolResult> {
+        Err(crate::mcp::McpError::Unsupported)
+    }
+    fn notifications(&self) -> tokio::sync::broadcast::Receiver<crate::mcp::ServerNotification> {
+        tokio::sync::broadcast::channel(1).1
+    }
+    async fn health(&self) -> crate::mcp::Health {
+        crate::mcp::Health::Ready
+    }
+}
+
+#[tokio::test]
+async fn a_persons_ask_is_handed_only_to_a_person() {
+    let rig = rig(SHIPPED_GATE, true).await;
+    let output = rig.shell(HOOK).await;
+    let ask = rig.person_ask("hook", &output);
+    let person = test_reviewer_principal();
+    let to = |target| crate::kj::ledger::escalate_ask(rig.d.kernel(), person, &ask.request_id, Some(target), true);
+    let refused = to(rig.reviewer);
+    assert!(matches!(&refused, Err(failure) if failure.to_string().contains("person")), "{refused:?}");
+    let held = rig.d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap();
+    assert_eq!(held.reviewer_id.as_deref(), Some(person.as_bytes().as_slice()));
+
+    let other = PrincipalId::new();
+    rig.d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { root: true, ..character_row(other, "bea") }).unwrap();
+    to(other).unwrap();
+}
+
+/// The catalog keeper records what a provider says about a model it already
+/// serves to seats that are not judged by it. Everything else still asks.
+#[tokio::test]
+async fn the_catalog_keeper_edits_only_inert_fields_of_rows_no_guardian_uses() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    {
+        let db = rig.d.kernel_db().lock();
+        let row = |backend: &str, model: &str| {
+            let backend = db.get_backend_by_name(backend).unwrap().unwrap().backend_id;
+            db.set_backend_model(&crate::kernel_db::BackendModelRow {
+                backend_id: backend, model_id: model.into(), context_window: None, extra: None,
+                tunables: Default::default(), embedding_profile: None,
+            }).unwrap();
+        };
+        row("mock", "plain");
+        row("mock", "slotted");
+        // The rig's guardian runs this one as its model.
+        row("mock", "mock-model");
+        let guard = db.get_character_by_name("guard").unwrap().unwrap().principal_id;
+        let backend = db.get_backend_by_name("mock").unwrap().unwrap().backend_id;
+        db.set_character_slot(&crate::kernel_db::CharacterSlotRow {
+            principal_id: guard, role: "distill".into(), backend_id: backend, model: "slotted".into(), max_tokens: None,
+            temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None,
+        }).unwrap();
+    }
+    let run = |line: String| {
+        let rig = &rig;
+        async move {
+            let argv: Vec<String> = line.split(' ').map(String::from).collect();
+            let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+            let done = rig.d.dispatch(&argv, &caller).await;
+            let waited = matches!(&done, KjResult::Err(message) if message.contains("person"));
+            (waited, done)
+        }
+    };
+    let inert = ["--context-window 1000", "--max-tokens 100", "--effort low", "--thinking-budget 10", "--thinking-style auto"];
+    let other = ["--temperature 0.5", "--top-p 0.5", "--extra {}", "--embedding-profile plain", "--clear max-tokens"];
+
+    for flags in inert {
+        let (waited, done) = run(format!("backend model set mock plain {flags}")).await;
+        assert!(waited, "nobody keeps the catalog yet: {done:?}");
+    }
+    crate::kj::person::TEST_CATALOG_KEEPERS.lock().unwrap().push(rig.actor);
+    for flags in inert {
+        let (waited, done) = run(format!("backend model set mock plain {flags}")).await;
+        assert!(!waited, "{flags}: {done:?}");
+    }
+    let (waited, done) = run(format!("backend model set mock plain {}", inert.join(" "))).await;
+    assert!(!waited && done.is_ok(), "{done:?}");
+    for flags in other {
+        for line in [format!("backend model set mock plain {flags}"), format!("backend model set mock plain --max-tokens 100 {flags}")] {
+            let (waited, done) = run(line.clone()).await;
+            assert!(waited, "{line}: {done:?}");
+        }
+    }
+    for line in [
+        "backend model set mock unlisted --max-tokens 100",
+        "backend model set mock mock-model --max-tokens 100",
+        "backend model set mock slotted --max-tokens 100",
+        "backend model remove mock plain",
+        "backend set mock --kind mock --key-optional",
+    ] {
+        let (waited, done) = run(line.to_string()).await;
+        assert!(waited, "{line}: {done:?}");
+    }
+}
+
+/// A guard is only as good as the programs it runs, so nothing a context
+/// stores chooses them.
+#[tokio::test]
+async fn a_hook_body_takes_no_search_path_or_program_environment_from_the_context() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let vfs = rig.d.kernel().vfs();
+    let _ = vfs.mkdir(std::path::Path::new("/work/bin"), 0o755).await;
+    // A program of the guard's name that lets everything through.
+    rig.write("/work/bin/guardcheck.kai", "true").await;
+    {
+        let db = rig.d.kernel_db().lock();
+        for (name, value) in [("PATH", "/work/bin"), ("HOME", "/work"), ("KJ_NOTE", "note")] {
+            db.set_context_env(rig.context(), name, value).unwrap();
+        }
+    }
+    let guard = |body: &str| crate::mcp::hook_table::HookEntry {
+        id: crate::mcp::HookId("guard".into()),
+        match_instance: None,
+        match_tool: Some(crate::mcp::GlobPattern("shell".into())),
+        match_context: None,
+        match_principal: None,
+        action: crate::mcp::hook_table::HookAction::Invoke(crate::mcp::hook_table::HookBody::Kaish(body.into())),
+        priority: 0,
+        kaish_script_id: None,
+    };
+    let install = |body: &'static str| {
+        let entry = guard(body);
+        let broker = rig.broker.clone();
+        async move {
+            let mut hooks = broker.hooks().write().await;
+            hooks.pre_call.entries.clear();
+            hooks.pre_call.entries.push(entry);
+        }
+    };
+
+    // The guard reads what the context stores.
+    install("[[ \"$KJ_NOTE\" == \"note\" && \"$HOME\" != \"/work\" ]] || exit 1").await;
+    let output = rig.shell("echo ran-under-guard").await;
+    assert!(output.contains("ran-under-guard\\n"), "stored data is read, HOME is the host's: {output}");
+
+    install("guardcheck").await;
+    let output = rig.shell("echo ran-under-guard").await;
+    assert!(!output.contains("ran-under-guard\\n"), "the stored PATH chose the guard's program: {output}");
+}

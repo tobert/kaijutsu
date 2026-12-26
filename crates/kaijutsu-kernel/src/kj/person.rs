@@ -252,6 +252,31 @@ const VERBS: &[(&str, Rule)] = &[
     ("kaish primer", Rule::Open),
 ];
 
+/// Each verb decided by its arguments, with the ones that are covered.
+#[cfg(test)]
+pub(super) fn flag_decided_verbs() -> Vec<(&'static str, &'static [&'static str])> {
+    VERBS.iter().filter_map(|(path, rule)| match rule {
+        Rule::Flags { person, .. } => Some((*path, *person)),
+        _ => None,
+    }).collect()
+}
+
+/// The one edit the catalog keeper makes without a person: what a provider
+/// says about a model, on a row that exists and that no guardian runs. Every
+/// argument on the command line is in one of these lists, or the call asks.
+struct CatalogEdit {
+    leaf: &'static str,
+    /// Which row is edited.
+    row: [&'static str; 2],
+    inert: &'static [&'static str],
+}
+
+const CATALOG_EDIT: CatalogEdit = CatalogEdit {
+    leaf: "backend model set",
+    row: ["backend", "model"],
+    inert: &["context_window", "max_tokens", "effort", "thinking_budget", "thinking_style"],
+};
+
 /// A parsed invocation of a verb this rule covers.
 struct Gated {
     leaf: String,
@@ -301,7 +326,9 @@ fn gated(argv: &[String]) -> Result<Option<Gated>, clap::Error> {
     let covered = match rule {
         Some(Rule::Open) => false,
         Some(Rule::Person) => true,
-        Some(Rule::Flags { person, .. }) => person.iter().any(|flag| gated.given(flag)),
+        // A create with no flag can still pick an rc directory by its name,
+        // which only the run-time check can see.
+        Some(Rule::Flags { person, .. }) => gated.leaf == "character create" || person.iter().any(|flag| gated.given(flag)),
         None => !matches!(effect::classify(&argv), Ok(effect::Effect::Read)),
     };
     Ok(covered.then_some(gated))
@@ -323,6 +350,28 @@ pub(crate) fn plans_a_gated_verb(source: &str) -> bool {
                 .collect();
             matches!(gated(&words), Ok(Some(_)))
         })
+}
+
+/// The arguments of a call that name a context, with the word given.
+/// `None` is the context the caller is in.
+fn context_words(gated: &Gated) -> Vec<(&'static str, Option<&str>)> {
+    let (target, others): (Option<&'static str>, &[&'static str]) = match gated.leaf.as_str() {
+        "context set" => (Some("context"), &["supervisor"]),
+        "context create" => (Some("parent"), &["supervisor"]),
+        "binding allow" | "binding refresh" => (Some("ctx"), &[]),
+        "character set" => (None, &["console"]),
+        _ => (None, &[]),
+    };
+    target.map(|arg| (arg, gated.value(arg))).into_iter()
+        .chain(others.iter().filter_map(|arg| gated.value(arg).map(|word| (*arg, Some(word)))))
+        .collect()
+}
+
+/// Whether a call names a context by a word that can come to mean another one.
+fn moves_with_a_label(gated: &Gated) -> bool {
+    context_words(gated).iter().any(|(_, word)| {
+        word.is_some_and(|word| word != "." && kaijutsu_types::ContextId::parse(word).is_err())
+    })
 }
 
 /// The action word and path of a `hook add` whose body is a file.
@@ -357,7 +406,22 @@ fn rendered(argv: &[String]) -> String {
     std::iter::once("kj".to_string()).chain(words).collect::<Vec<_>>().join(" ")
 }
 
+/// Principals a test treats as the catalog keeper.
+#[cfg(test)]
+pub(super) static TEST_CATALOG_KEEPERS: std::sync::Mutex<Vec<PrincipalId>> = std::sync::Mutex::new(Vec::new());
+
 impl KjDispatcher {
+    /// Whether the caller keeps the model catalog. Nobody does yet: this waits
+    /// for the capability of the human-only config agent, and is where that
+    /// capability is asked for.
+    fn is_catalog_keeper(&self, _caller: &KjCaller) -> bool {
+        #[cfg(test)]
+        if TEST_CATALOG_KEEPERS.lock().unwrap().contains(&_caller.inv.actor_id) {
+            return true;
+        }
+        false
+    }
+
     /// Whether a person is the caller. The rc lifecycle, the kernel itself and
     /// the host's offline `kj` count. A connection holding a key that is not
     /// its principal's `user` key is a bridge or tool, not the person.
@@ -410,8 +474,10 @@ impl KjDispatcher {
             Err(error) => return Hold::Held(KjResult::Err(format!("{name}: could not read who is calling: {error}"))),
         }
         let file = hook_file(&gated);
-        // A person who allowed the command text saw a path, not the file.
-        if person_allowed && file.is_none() {
+        // A person who allowed the command text saw a path, not the file; a
+        // label, not the context it names when the command runs; and an ask
+        // id, not what a rule would be learned from.
+        if person_allowed && file.is_none() && !moves_with_a_label(&gated) && gated.leaf != "ledger allow" {
             return Hold::Run;
         }
         match self.refusal_before_the_ask(&gated, argv, caller).await {
@@ -422,7 +488,11 @@ impl KjDispatcher {
         // What the ask shows is what runs: a body named by path is read now and
         // installed as text.
         let mut run_as = None;
-        let mut shown = None;
+        // An allow is matched against these, so it holds for the ids it showed.
+        let mut shown = match self.named(&gated, caller) {
+            Ok(lines) => lines,
+            Err(refusal) => return Hold::Held(refusal),
+        };
         if let Some((action, path)) = file {
             let body = match self.kernel().broker().read_kaish_hook_body(&path).await {
                 Ok(body) => body,
@@ -433,12 +503,105 @@ impl KjDispatcher {
                 *word = serde_json::json!({ "type": "kaish", "body": body }).to_string();
             }
             run_as = Some(pinned);
-            shown = Some(format!("The text of {path}, which is what the hook will run:\n{body}"));
+            shown.push(format!("The text of {path}, which is what the hook will run:\n{body}"));
         }
+        if matches!(gated.leaf.as_str(), "mcp reload" | "mcp restart" | "mcp login") {
+            match crate::mcp::external_registry::pending_changes(self.kernel(), gated.value("name")).await {
+                Ok(changes) => shown.push(changes),
+                Err(error) => return Hold::Held(KjResult::Err(format!("{name}: {error}"))),
+            }
+        }
+        let shown = (!shown.is_empty()).then(|| shown.join("\n"));
         match self.ask_a_person(&gated, argv, caller, tool, shown.as_deref()).await {
             Some(held) => Hold::Held(held),
             None => run_as.map_or(Hold::Run, Hold::RunAs),
         }
+    }
+
+    /// Whether `gated` is [`CATALOG_EDIT`]'s edit.
+    async fn is_catalog_edit(&self, gated: &Gated) -> Result<bool, KjResult> {
+        if gated.leaf != CATALOG_EDIT.leaf {
+            return Ok(false);
+        }
+        // The verb's arguments, not the matched ids: those include clap's
+        // groups.
+        let mut command = effect::cached_kj_args_command();
+        for word in CATALOG_EDIT.leaf.split(' ') {
+            let Some(below) = command.find_subcommand(word) else { return Ok(false) };
+            command = below.clone();
+        }
+        let only_inert = command.get_arguments().map(|arg| arg.get_id().as_str()).all(|id| {
+            !gated.given(id) || CATALOG_EDIT.row.contains(&id) || CATALOG_EDIT.inert.contains(&id)
+        });
+        let [backend, model] = CATALOG_EDIT.row.map(|arg| gated.value(arg));
+        let (true, Some(backend), Some(model)) = (only_inert, backend, model) else { return Ok(false) };
+        // Unreadable policy names nobody, so nothing is known to be unjudged.
+        let Ok(config) = super::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await else {
+            return Ok(false);
+        };
+        self.row_exists_and_judges_nothing(&config, backend, model)
+            .map_err(|e| KjResult::Err(format!("kj {}: {e}", gated.leaf)))
+    }
+
+    /// Whether `backend`/`model` has a row and no guardian or judge runs it.
+    fn row_exists_and_judges_nothing(
+        &self, config: &super::gate_policy::GateConfig, backend: &str, model: &str,
+    ) -> crate::kernel_db::KernelDbResult<bool> {
+        let db = self.kernel_db().lock();
+        let Some(backend) = db.get_backend_by_name(backend)? else { return Ok(false) };
+        if !db.list_backend_models(backend.backend_id)?.iter().any(|row| row.model_id == model) {
+            return Ok(false);
+        }
+        let mut bound = Vec::new();
+        for context in db.list_active_contexts()? {
+            bound.extend(db.get_context_guardian(context.context_id)?);
+        }
+        let named = config.referenced_guardian_characters();
+        for sheet in db.list_characters(false)? {
+            let judges = matches!(sheet.rc_dir.as_deref(), Some("guardian" | "judge"))
+                || bound.contains(&sheet.principal_id)
+                || named.iter().any(|(_, name)| *name == sheet.name)
+                || !db.list_characters_using_guardian(sheet.principal_id)?.is_empty();
+            if !judges {
+                continue;
+            }
+            let runs_it = db.get_character_model(sheet.principal_id)?
+                .is_some_and(|row| row.backend_id == backend.backend_id && row.model == model)
+                || db.list_character_slots(sheet.principal_id)?
+                    .iter().any(|row| row.backend_id == backend.backend_id && row.model == model);
+            if runs_it {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The contexts and characters a call names, one line each with the id the
+    /// word means now. An omitted target is the context the caller is in.
+    fn named(&self, gated: &Gated, caller: &KjCaller) -> Result<Vec<String>, KjResult> {
+        let name = format!("kj {}", gated.leaf);
+        let db = self.kernel_db().lock();
+        let mut lines = Vec::new();
+        for (arg, word) in context_words(gated) {
+            let id = super::refs::resolve_context_arg(word, caller, &db)
+                .map_err(|e| KjResult::Err(format!("{name}: {e}")))?;
+            lines.push(format!("{arg}: context {} = {}", db.context_name(id), id.to_hex()));
+        }
+        let characters: &[&str] = match gated.leaf.as_str() {
+            "context create" => &["character", "guardian"],
+            "context set" | "character create" => &["guardian"],
+            "character set" => &["name", "guardian"],
+            leaf if leaf.starts_with("character ") => &["character"],
+            _ => &[],
+        };
+        for arg in characters {
+            let Some(word) = gated.value(arg) else { continue };
+            // A name with no character yet is left to the verb.
+            if let Some(sheet) = db.get_character_by_name(word).map_err(|e| KjResult::Err(format!("{name}: {e}")))? {
+                lines.push(format!("{arg}: character {word} = {}", sheet.principal_id.to_hex()));
+            }
+        }
+        Ok(lines)
     }
 
     /// The verb's own checks, in the order the handler makes them, so that a
@@ -476,7 +639,12 @@ impl KjDispatcher {
             }
             "hook add" | "hook remove" => cap(Capability::ConfigWrite, "hook")?,
             "backend set" | "backend remove" | "backend model set" | "backend model remove"
-            | "backend login" | "backend logout" => cap(Capability::ConfigWrite, "backend")?,
+            | "backend login" | "backend logout" => {
+                cap(Capability::ConfigWrite, "backend")?;
+                if self.is_catalog_keeper(caller) && self.is_catalog_edit(gated).await? {
+                    return Ok(Before::Run);
+                }
+            }
             "alias set" | "alias remove" => cap(Capability::ConfigWrite, "alias")?,
             "embedding set" | "embedding off" => cap(Capability::ConfigWrite, "embedding")?,
             "mcp reload" | "mcp restart" => cap(Capability::ConfigWrite, "mcp reload")?,
@@ -488,9 +656,41 @@ impl KjDispatcher {
             )?,
             "character set" => {
                 cap(Capability::ConfigWrite, "character")?;
-                // The handler keeps these for a person.
-                if (gated.given("no_root") || gated.given("cas") || gated.given("no_cas")) && !live_person()? {
-                    return Ok(Before::Run);
+                // The handler refuses these whole calls to a non-person. They
+                // are refused here, so no flag beside them is excused.
+                if !live_person()? {
+                    if gated.given("cas") || gated.given("no_cas") {
+                        return Err(KjResult::Err(
+                            "kj character set: only a person turns a character's CAS reads on or off; nothing changed".to_string(),
+                        ));
+                    }
+                    let name = gated.value("name").unwrap_or_default();
+                    let sheet = self.kernel_db().lock().get_character_by_name(name)
+                        .map_err(|e| KjResult::Err(format!("kj character set: {e}")))?;
+                    if gated.given("no_root")
+                        && let Some(sheet) = sheet.filter(|sheet| sheet.root)
+                    {
+                        let why = self.kernel_db().lock().demote_refusal(&sheet, caller.inv.actor_id)
+                            .map_err(|e| KjResult::Err(format!("kj character set: {e}")))?;
+                        return Err(KjResult::Err(match why {
+                            Some(why) => format!("kj character set: refused — {why}"),
+                            None => format!("kj character set: only a person takes the root flag from {name}; nothing changed"),
+                        }));
+                    }
+                }
+            }
+            "character create" => {
+                cap(Capability::ConfigWrite, "character")?;
+                if !["root", "model", "rc_dir", "guardian"].iter().any(|flag| gated.given(flag)) {
+                    // The directory defaults to the name, so that name picks
+                    // it as `--rc` would. An existing character is returned
+                    // unchanged, and a name with no directory is refused.
+                    let name = gated.value("name").unwrap_or_default();
+                    let exists = self.kernel_db().lock().get_character_by_name(name)
+                        .map_err(|e| KjResult::Err(format!("kj character create: {e}")))?.is_some();
+                    if exists || self.check_rc_dir(name, false).await.is_err() {
+                        return Ok(Before::Run);
+                    }
                 }
             }
             leaf if leaf.starts_with("character ") => cap(Capability::ConfigWrite, "character")?,
@@ -664,6 +864,49 @@ mod tests {
             .filter(|path| !matches!(path.as_str(), "synth" | "kaish primer")).collect();
         assert!(gone.is_empty(), "VERBS names verbs that do not write: {gone:?}");
     }
+
+    /// An argument that is covered on one verb, on a verb listed as open, is
+    /// either a new way to the same change or an exception to record here.
+    #[test]
+    fn an_open_verb_takes_no_covered_argument_unrecorded() {
+        let covered: BTreeSet<&str> = VERBS.iter()
+            .filter_map(|(_, rule)| match rule {
+                Rule::Flags { person, .. } => Some(person.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut found = BTreeSet::new();
+        for (path, _) in VERBS.iter().filter(|(_, rule)| matches!(rule, Rule::Open)) {
+            let mut command = effect::cached_kj_args_command();
+            for word in path.split(' ') {
+                command = command.find_subcommand(word).unwrap_or_else(|| panic!("no verb `kj {path}`")).clone();
+            }
+            for arg in command.get_arguments().map(|arg| arg.get_id().as_str()) {
+                if covered.contains(arg) {
+                    found.insert((path.to_string(), arg.to_string()));
+                }
+            }
+        }
+        let excepted: BTreeSet<(String, String)> = OPEN_EXCEPTIONS.iter()
+            .map(|(path, arg)| (path.to_string(), arg.to_string())).collect();
+        assert_eq!(found, excepted, "decide the new argument in VERBS, or record why it is open");
+    }
+
+    /// Open verbs that take an argument named like a covered one.
+    const OPEN_EXCEPTIONS: &[(&str, &str)] = &[
+        // Names the model or judge that one call asks; nothing is bound.
+        ("backend decide", "model"),
+        ("decide ask", "model"),
+        ("gate replay", "guardian"),
+        ("gate replay", "model"),
+        // Names the model a price is recorded for.
+        ("price set", "model"),
+        // A standing deny only narrows.
+        ("ledger deny", "remember"),
+        // A stored object to play, not a character's CAS reads.
+        ("play", "cas"),
+    ];
 
     #[test]
     fn a_covered_verb_is_found_by_any_of_its_names_and_help_is_not_covered() {

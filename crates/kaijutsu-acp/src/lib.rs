@@ -416,8 +416,25 @@ async fn declare_mcp_servers(
             Ok(())
         }
         Ok(Err(refusal)) if refusal.invalid => Err(invalid_mcp(refusal.message)),
-        Ok(Err(refusal)) => Err(Error::internal_error().data(serde_json::json!({ "reason": refusal.message }))),
+        // The kernel's words are the error's message too: an editor may show
+        // nothing else, and a refusal names what the connection lacks.
+        Ok(Err(refusal)) => {
+            let mut error = Error::internal_error().data(serde_json::json!({ "reason": refusal.message }));
+            error.message = refusal.message;
+            Err(error)
+        }
         Err(e) => Err(internal(e)),
+    }
+}
+
+/// Withdraw a session's servers as it closes. The kernel takes a withdrawal
+/// from the same callers as a declaration, so one that may no longer declare
+/// (its context archived, or `exec` revoked) is refused. The session still
+/// closes, and the kernel stops the servers when this connection ends.
+async fn withdraw_mcp_servers(bridge: &AcpBridge, context_id: ContextId) {
+    if let Err(e) = declare_mcp_servers(bridge, context_id, Vec::new()).await {
+        tracing::warn!(context = %context_id.short(), error = %e.message, "could not withdraw the session's MCP servers");
+        bridge.mcp_declared.lock().remove(&context_id);
     }
 }
 
@@ -615,9 +632,7 @@ async fn handle_delete_session(
         bridge.sessions.unbind(&req.session_id);
         return responder.respond(DeleteSessionResponse::new());
     }
-    if let Err(e) = declare_mcp_servers(&bridge, context_id, Vec::new()).await {
-        return responder.respond_with_error(e);
-    }
+    withdraw_mcp_servers(&bridge, context_id).await;
     match bridge.kernel.archive_context(context_id).await {
         Ok(()) => {
             bridge.sessions.unbind(&req.session_id);
@@ -647,9 +662,7 @@ async fn handle_close_session(
     if let Err(e) = bridge.kernel.interrupt(session.context_id, false).await {
         return responder.respond_with_error(internal(e));
     }
-    if let Err(e) = declare_mcp_servers(&bridge, session.context_id, Vec::new()).await {
-        return responder.respond_with_error(e);
-    }
+    withdraw_mcp_servers(&bridge, session.context_id).await;
     bridge.sessions.unbind(&req.session_id);
     responder.respond(CloseSessionResponse::new())
 }

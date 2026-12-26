@@ -61,7 +61,8 @@ reload`, `restart`, `login` and `logout`; `policy set`; `binding allow` and
 `--guardian`, `--no-guardian` or `--egress-allow`; `context set --supervisor`
 when the move changes which guardian is bound over that context or one below
 it, or which person is at the top of its chain; `context create --guardian`;
-`character create` with `--root`, `--rc`, `--model` or `--guardian`; `character
+`character create` with `--root`, `--rc`, `--model` or `--guardian`, or a name
+that is an rc directory and so picks it; `character
 set` with `--root`, `--no-root`, `--rc`, `--console`, `--no-console`,
 `--guardian`, `--no-guardian`, `--cas` or `--no-cas`; and `character model` and
 `character slot` changes. `config reset` is covered by the caller's `/config`
@@ -75,8 +76,15 @@ set`; an ask for a tool call allows that tool call only.
 - **Who is asked.** The person at the top of the context's supervisor chain.
   The ask records the exact argv and content. No rule, gate key, uncovered
   tier, guardian or model supervisor answers it, and the answer needs the
-  person's `user` key.
-- **What an allow does.** The same call, made again, runs once.
+  person's `user` key, and it can be handed only to another person.
+- **What an allow does.** The same call, made again, runs once. The ask records the id of
+  each context and character the call names, so a moved label asks again. An
+  allow of command text does not cover a call that names a context by label. It does
+  not cover `ledger allow --remember` either, whose ask shows what is learned.
+- **What MCP would start.** The ask for `mcp reload`, `restart` or `login`
+  lists the servers `mcp.toml` would add, change or remove, with their commands
+  and the names of their `env` and `headers`, and the file's digest. A changed
+  file asks again.
 - **A hook body in a file.** For a `hook add` whose body is a `kaish_path`, the
   ask shows the file's text, the allow holds for that text only, and the hook
   is installed with that text as its body. A person's own `hook add` still
@@ -87,6 +95,10 @@ set`; an ask for a tool call allows that tool call only.
   reviewer's allow does not stand in for a person.
 - **Refusals stay refusals.** The verb's capability checks run first. A caller
   who may not run the verb is told so and no ask opens.
+- **The catalog keeper.** Prepared, and nobody holds it yet: `backend model
+  set` that changes only `context_window`, `max_tokens`, `effort`,
+  `thinking_budget` or `thinking_style` on an existing row no guardian or judge
+  runs would open no ask for the human-only config agent.
 - **Written grants.** `kj rc add` and `rm` under a path the character's
   `config-writes.toml` lists open no ask.
 - **Standing rules.** By the RPC that answers asks, only a person with a `user`

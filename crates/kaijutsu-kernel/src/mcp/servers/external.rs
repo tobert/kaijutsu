@@ -72,7 +72,7 @@ pub enum McpTransport {
 
 /// Connection config for an external MCP server. Superset of what
 /// `rmcp::serve_client` needs; broker config loading populates this.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct McpServerConfig {
     pub name: String,
     pub command: String,
@@ -770,6 +770,8 @@ fn kernel_tools(instance: &InstanceId, tools: Vec<rmcp::model::Tool>) -> Vec<Ker
 
 pub struct ExternalMcpServer {
     instance_id: InstanceId,
+    /// What this server was started from, for saying what a reload changes.
+    config: McpServerConfig,
     service: PlRwLock<Option<RunningService<RoleClient, BrokerClientHandler>>>,
     tools_cache: PlRwLock<Vec<KernelTool>>,
     notif_tx: broadcast::Sender<ServerNotification>,
@@ -858,6 +860,7 @@ impl ExternalMcpServer {
 
         Ok(Self {
             instance_id,
+            config,
             service: PlRwLock::new(Some(service)),
             tools_cache: PlRwLock::new(kernel_tools),
             notif_tx,
@@ -896,6 +899,7 @@ impl ExternalMcpServer {
         let server = Self {
             tools_cache: PlRwLock::new(kernel_tools(&instance_id, tools)),
             instance_id,
+            config: McpServerConfig::default(),
             service: PlRwLock::new(Some(service)),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
@@ -1486,6 +1490,10 @@ impl ExternalMcpServer {
 impl McpServerLike for ExternalMcpServer {
     fn instance_id(&self) -> &InstanceId {
         &self.instance_id
+    }
+
+    fn started_from(&self) -> Option<&McpServerConfig> {
+        Some(&self.config)
     }
 
     async fn list_tools(&self, _ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
@@ -2272,6 +2280,7 @@ mod tests {
     fn fake_server(instance: &str) -> ExternalMcpServer {
         let (tx, _) = broadcast::channel(16);
         ExternalMcpServer {
+            config: McpServerConfig::default(),
             instance_id: InstanceId::new(instance),
             service: PlRwLock::new(None),
             tools_cache: PlRwLock::new(Vec::new()),
@@ -2796,6 +2805,7 @@ mod tests {
             .expect("serve_with_lifecycle");
 
         let external = ExternalMcpServer {
+            config: McpServerConfig::default(),
             instance_id: InstanceId::new("test.sub"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
@@ -2907,6 +2917,7 @@ mod tests {
             .expect("legacy initialize");
 
         let external = ExternalMcpServer {
+            config: McpServerConfig::default(),
             instance_id: InstanceId::new("test.legacy_sub"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
@@ -3539,6 +3550,7 @@ mod tests {
             .expect("serve_with_lifecycle");
 
         let external = ExternalMcpServer {
+            config: McpServerConfig::default(),
             instance_id: InstanceId::new("test.mrtr"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
@@ -3778,6 +3790,7 @@ mod tests {
             input_schema: serde_json::json!({ "type": "object" }),
         };
         let external = Arc::new(ExternalMcpServer {
+            config: McpServerConfig::default(),
             instance_id: InstanceId::new(instance),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(vec![tool]),
@@ -4041,6 +4054,7 @@ mod tests {
             .await
             .expect("serve_with_lifecycle");
         let external = ExternalMcpServer {
+            config: McpServerConfig::default(),
             instance_id: InstanceId::new(instance),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
@@ -4101,6 +4115,7 @@ mod tests {
             .await
             .expect("serve_with_lifecycle");
         let external = ExternalMcpServer {
+            config: McpServerConfig::default(),
             service: PlRwLock::new(Some(running_client)),
             notif_tx,
             ..fake_server("test.stuck-close")
@@ -4206,6 +4221,7 @@ mod tests {
             .expect("serve_with_lifecycle");
 
         let external = ExternalMcpServer {
+            config: McpServerConfig::default(),
             instance_id: InstanceId::new("test.task"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
@@ -4284,6 +4300,7 @@ mod tests {
             .expect("serve_with_lifecycle");
 
         let external = Arc::new(ExternalMcpServer {
+            config: McpServerConfig::default(),
             instance_id: InstanceId::new("test.cancel"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
