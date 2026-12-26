@@ -102,6 +102,17 @@ struct BlockPlan {
     collapsed: bool,
 }
 
+/// Whether a block stays out of the default conversation transcript.
+///
+/// Ordinary `BlockKind::Trace` blocks (rc lifecycle runs, drift diagnostics)
+/// live in the Context Diagnostics view (`Ctrl+A t`). A typed diff authored as
+/// a Trace — the workbench's `Role::Asset, ContentType::Diff` block — stays in
+/// the transcript so it remains visible inline and `Ctrl+A v` can open it.
+pub fn is_hidden_in_transcript(block: &BlockSnapshot) -> bool {
+    block.kind == kaijutsu_types::BlockKind::Trace
+        && block.content_type != kaijutsu_types::ContentType::Diff
+}
+
 /// Find a telemetry summary on a contiguous non-tool `Text` block sharing
 /// `speaker`, so a `Thinking -> Text` run surfaces the reply's summary on the
 /// run's single divider without overwriting the folded thinking stub.
@@ -113,7 +124,7 @@ fn run_text_summary<'a>(
     speaker: &str,
 ) -> Option<&'a str> {
     for next in tail {
-        if next.status == Status::Draft {
+        if next.status == Status::Draft || is_hidden_in_transcript(next) {
             continue;
         }
         if next.kind == kaijutsu_types::BlockKind::ToolCall
@@ -159,9 +170,9 @@ fn transcript_plan(app: &App) -> Vec<(usize, BlockPlan)> {
             continue;
         }
         // RC lifecycle traces are operator-facing diagnostics, not chat: the
-        // Context Diagnostics view (`Ctrl+A t`) renders them unfolded. Errors
-        // stay inline so a failed rc script surfaces immediately.
-        if block.kind == kaijutsu_types::BlockKind::Trace {
+        // Context Diagnostics view (`Ctrl+A t`) renders them unfolded. Typed
+        // workbench diffs and Errors stay inline (`is_hidden_in_transcript`).
+        if is_hidden_in_transcript(block) {
             continue;
         }
         let speaker = app.speaker_for(block, info);
@@ -1434,6 +1445,45 @@ mod tests {
             !text_of(&transcript_all_lines(&mut app, 80)).iter().any(|r| r.contains("unfolded-trace-body")),
             "search/yank see the same transcript"
         );
+    }
+
+    /// A workbench diff is authored as `Role::Asset, BlockKind::Trace,
+    /// ContentType::Diff`: it stays in the transcript so `Ctrl+A v` can find
+    /// and open it, while ordinary rc traces stay hidden.
+    #[test]
+    fn a_typed_diff_trace_stays_in_the_transcript_for_ctrl_a_v() {
+        let (mut app, id) = fixture();
+        let diff_text = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut diff = block(id, 1, BlockKind::Trace, Role::Asset, Status::Done, diff_text);
+        diff.content_type = kaijutsu_types::ContentType::Diff;
+        let rc_trace = block(id, 2, BlockKind::Trace, Role::System, Status::Done, "rc hidden");
+        snapshot(&mut app, id, vec![diff.clone(), rc_trace]);
+        let all = transcript_text(&mut app, 80).join("\n");
+        assert!(all.contains("+new"), "typed diff trace stays visible inline: {all}");
+        assert!(!all.contains("rc hidden"), "ordinary trace still hidden: {all}");
+        let target = reader_target(&mut app, 80, |_, b| {
+            kaijutsu_present::diff::openable_diff(b.kind, b.content_type, &b.content).is_some()
+        });
+        assert_eq!(target, Some(diff.id), "Ctrl+A v's reader_target finds the diff trace");
+    }
+
+    /// A hidden `System` trace between a model `Thinking` block and its
+    /// summarized `Text` answer must not break the divider summary lookahead.
+    #[test]
+    fn a_hidden_trace_between_thinking_and_text_keeps_the_summary_lookahead() {
+        let (mut app, id) = fixture();
+        let thinking = reasoning(id, 1, Status::Done, 3);
+        let trace = block(id, 2, BlockKind::Trace, Role::System, Status::Done, "* S40-cache.kai [ ok ]\nloaded");
+        let mut answer = block(id, 3, BlockKind::Text, Role::Model, Status::Done, "All set.");
+        answer.summary = Some("🌊 · 31.4t/s · H ▂▃▅".to_string());
+        snapshot(&mut app, id, vec![thinking, trace, answer]);
+        let drawn = text_of(&transcript_all_lines(&mut app, 96));
+        assert!(
+            drawn[0].starts_with("─ coder ─")
+                && drawn[0].contains("deepseek-v4 · 🌊 · 31.4t/s · H ▂▃▅ · "),
+            "hidden trace must not stop the Thinking->Text summary lookahead: {drawn:?}"
+        );
+        assert!(!drawn.iter().any(|r| r.contains("S40-cache.kai")), "{drawn:?}");
     }
 
     /// A run of blocks by one speaker carries one divider.

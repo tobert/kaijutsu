@@ -24,6 +24,14 @@ use crate::present::{Palette, WrapCache};
 use kaijutsu_present::fold::{AutoFold, collapses_by_default};
 use crate::status::{BounceCell, CacheHealth, HereCell, StatusModel, cache_health};
 
+/// Whether a block folds by default in a transcript view. Ordinary `Trace`
+/// diagnostics fold to a stub; a typed workbench diff authored as a `Trace`
+/// stays open so live diffs remain readable inline (`Ctrl+A v` opens it too).
+fn collapses_by_default_block(block: &BlockSnapshot) -> bool {
+    collapses_by_default(block.kind)
+        && !(block.kind == BlockKind::Trace && block.content_type == kaijutsu_types::ContentType::Diff)
+}
+
 /// The double-tap window, shared by `Ctrl+C Ctrl+C` and the prefix's
 /// `Ctrl+A Ctrl+A` (`docs/input.md`, the app's `Esc Esc` pattern).
 pub const DOUBLE_TAP: Duration = Duration::from_millis(500);
@@ -95,7 +103,7 @@ impl ContextView {
         for block in self.mirror.blocks() {
             self.collapsed
                 .entry(block.id)
-                .or_insert_with(|| block.collapsed || collapses_by_default(block.kind));
+                .or_insert_with(|| block.collapsed || collapses_by_default_block(block));
         }
         let held = self.transcript.scrolled.as_ref().and_then(crate::copy::Scrolled::reader_block);
         let fold = self.folds.sweep(self.mirror.blocks(), held);
@@ -132,7 +140,7 @@ impl ContextView {
         self.collapsed
             .get(&block.id)
             .copied()
-            .unwrap_or_else(|| block.collapsed || collapses_by_default(block.kind))
+            .unwrap_or_else(|| block.collapsed || collapses_by_default_block(block))
     }
 
     /// Player's edge of context as of the last drawn frame (`None` if nothing shown yet).

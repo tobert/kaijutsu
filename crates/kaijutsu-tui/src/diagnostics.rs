@@ -9,8 +9,8 @@
 use std::time::Duration;
 
 use kaijutsu_client::ContextInfo;
-use kaijutsu_types::{BlockKind, BlockSnapshot, ContextId, Status};
-use ratatui::layout::{Constraint, Layout};
+use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContextId, Status};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -34,6 +34,15 @@ pub enum DiagnosticsOutcome {
     Dismiss,
 }
 
+/// One rendered log line's stable identity: which block it came from and its
+/// offset inside that entry's rendered lines. Used to keep the reader on the
+/// same text when new diagnostics land above the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineAnchor {
+    block: BlockId,
+    line: usize,
+}
+
 /// Pure state for the full-screen Context Diagnostics aspect.
 #[derive(Debug, Default)]
 pub struct DiagnosticsModel {
@@ -47,11 +56,27 @@ pub struct DiagnosticsModel {
     pub max_scroll: usize,
     /// Page step for `PageUp`/`PageDown`; the last drawn body height.
     pub page: usize,
+    /// Pinned to the bottom so newly appended diagnostics stay in view (`G`).
+    pub follow_bottom: bool,
+    /// What `scroll` was at the last draw; distinguishes a user move from
+    /// content shifting underneath a held reading position.
+    last_scroll: usize,
+    /// The top visible log line at the last draw, so blocks inserted above it
+    /// leave the reader on the same text.
+    anchor: Option<LineAnchor>,
 }
 
 impl DiagnosticsModel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reset the viewport to the top after a filter change.
+    fn reset_view(&mut self) {
+        self.scroll = 0;
+        self.last_scroll = 0;
+        self.follow_bottom = false;
+        self.anchor = None;
     }
 
     /// Interpret one key event for the overlay. Keys with Ctrl/Alt are
@@ -75,14 +100,34 @@ impl DiagnosticsModel {
             KeyCode::Char('/') => {
                 self.filter.clear();
                 self.filtering = true;
+                self.reset_view();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !self.follow_bottom {
+                    self.scroll = (self.scroll + 1).min(self.max_scroll);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.follow_bottom = false;
+                self.scroll = self.scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                if !self.follow_bottom {
+                    self.scroll = self.scroll.saturating_add(self.page.max(1)).min(self.max_scroll);
+                }
+            }
+            KeyCode::PageUp => {
+                self.follow_bottom = false;
+                self.scroll = self.scroll.saturating_sub(self.page.max(1));
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.follow_bottom = false;
                 self.scroll = 0;
             }
-            KeyCode::Char('j') | KeyCode::Down => self.scroll = (self.scroll + 1).min(self.max_scroll),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(self.page.max(1)).min(self.max_scroll),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(self.page.max(1)),
-            KeyCode::Char('g') | KeyCode::Home => self.scroll = 0,
-            KeyCode::Char('G') | KeyCode::End => self.scroll = self.max_scroll,
+            KeyCode::Char('G') | KeyCode::End => {
+                self.follow_bottom = true;
+                self.scroll = self.max_scroll;
+            }
             _ => {}
         }
         DiagnosticsOutcome::None
@@ -96,17 +141,20 @@ impl DiagnosticsModel {
             KeyCode::Esc => {
                 self.filtering = false;
                 self.filter.clear();
-                self.scroll = 0;
+                self.reset_view();
             }
             KeyCode::Enter => self.filtering = false,
             KeyCode::Backspace if !chord => {
                 self.filter.pop();
-                self.scroll = 0;
+                self.reset_view();
             }
-            KeyCode::Char('u') if ctrl_only => self.filter.clear(),
+            KeyCode::Char('u') if ctrl_only => {
+                self.filter.clear();
+                self.reset_view();
+            }
             KeyCode::Char(c) if !chord => {
                 self.filter.push(c);
-                self.scroll = 0;
+                self.reset_view();
             }
             _ => {}
         }
@@ -278,23 +326,67 @@ fn health_lines(info: Option<&ContextInfo>, now_millis: u64) -> Vec<String> {
     vec![line1, line2, line3]
 }
 
-/// Hard-wrap one line at `width` display columns, never splitting a wide
-/// glyph across the edge.
+fn is_regional_indicator(ch: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
+}
+
+/// Split a line into user-perceived grapheme clusters: combining marks,
+/// variation selectors, regional-indicator pairs and ZWJ-joined sequences
+/// stay attached to their base glyph so wrapping never splits a wide glyph or
+/// an emoji across rows.
+fn grapheme_clusters(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut first = true;
+    let mut prev_zwj = false;
+    let mut single_regional = false;
+    for (i, ch) in line.char_indices() {
+        let regional = is_regional_indicator(ch);
+        let zwj = ch == '\u{200D}';
+        if first {
+            first = false;
+            single_regional = regional;
+            prev_zwj = zwj;
+            continue;
+        }
+        // Zero-width marks, the char after a ZWJ, and the second half of a
+        // flag pair all attach to the cluster already open.
+        let attach = prev_zwj || char_width(ch) == 0 || (regional && single_regional);
+        if !attach {
+            out.push(&line[start..i]);
+            start = i;
+            single_regional = regional;
+        } else if regional && single_regional {
+            single_regional = false;
+        }
+        prev_zwj = zwj;
+    }
+    if start < line.len() {
+        out.push(&line[start..]);
+    }
+    out
+}
+
+/// Hard-wrap one line at `width` display columns, keeping grapheme clusters
+/// whole and never splitting a wide glyph across the edge.
 fn hard_wrap(line: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
+    if line.is_empty() {
+        return vec![String::new()];
+    }
     if display_width(line) <= width {
         return vec![line.to_string()];
     }
     let mut out = Vec::new();
     let mut current = String::new();
     let mut columns = 0usize;
-    for ch in line.chars() {
-        let w = char_width(ch);
+    for cluster in grapheme_clusters(line) {
+        let w = display_width(cluster);
         if columns + w > width && !current.is_empty() {
             out.push(std::mem::take(&mut current));
             columns = 0;
         }
-        current.push(ch);
+        current.push_str(cluster);
         columns += w;
     }
     if !current.is_empty() {
@@ -331,6 +423,12 @@ fn entry_body_lines(content: &str, width: usize, palette: &Palette, style: ratat
     out
 }
 
+/// The rendered log lines plus each line's stable anchor.
+struct AnchoredLog {
+    lines: Vec<Line<'static>>,
+    anchors: Vec<LineAnchor>,
+}
+
 /// The rendered log lines for the entries matching `filter`.
 fn log_lines(
     blocks: &[BlockSnapshot],
@@ -338,9 +436,9 @@ fn log_lines(
     width: usize,
     now_millis: u64,
     palette: &Palette,
-) -> Vec<Line<'static>> {
+) -> AnchoredLog {
     let needle = filter.trim().to_lowercase();
-    let mut out = Vec::new();
+    let mut out = AnchoredLog { lines: Vec::new(), anchors: Vec::new() };
     for block in diagnostic_blocks(blocks) {
         if !needle.is_empty() && !block.content.to_lowercase().contains(&needle) {
             continue;
@@ -348,23 +446,62 @@ fn log_lines(
         let is_error = block.kind == BlockKind::Error;
         let kind = if is_error { "error" } else { "trace" };
         let age = Duration::from_millis(now_millis.saturating_sub(block.created_at));
+        // Kind and short key lead so they stay readable at narrow widths.
         let header = format!(
-            "  {} · {} · {} · {}#{}",
-            crate::render::wallclock(block.created_at),
-            crate::status::format_age(age),
-            kind,
+            "  {kind} · {}#{} · {} · {}",
             block.id.principal_id.short(),
             block.id.seq,
+            crate::render::wallclock(block.created_at),
+            crate::status::format_age(age),
         );
         let (header_style, body_style) = if is_error {
             (palette.alarm().add_modifier(Modifier::BOLD), palette.alarm())
         } else {
             (palette.status_active().add_modifier(Modifier::BOLD), palette.status())
         };
-        out.push(Line::from(Span::styled(ellipsize(&header, width), header_style)));
-        out.extend(entry_body_lines(&block.content, width, palette, body_style));
+        let mut entry = Vec::new();
+        for piece in hard_wrap(&header, width) {
+            entry.push(Line::from(Span::styled(piece, header_style)));
+        }
+        entry.extend(entry_body_lines(&block.content, width, palette, body_style));
+        for (offset, line) in entry.into_iter().enumerate() {
+            out.lines.push(line);
+            out.anchors.push(LineAnchor { block: block.id, line: offset });
+        }
     }
     out
+}
+
+fn log_heading_line(blocks: &[BlockSnapshot], filter: &str, width: usize, palette: &Palette) -> Line<'static> {
+    let total = diagnostic_blocks(blocks).count();
+    let needle = filter.trim().to_lowercase();
+    let shown = diagnostic_blocks(blocks)
+        .filter(|block| needle.is_empty() || block.content.to_lowercase().contains(&needle))
+        .count();
+    let filter_part = if filter.is_empty() {
+        String::new()
+    } else {
+        format!(" · filter: {filter}")
+    };
+    styled_line(
+        &format!(" TRACES & RC LIFECYCLE · {shown}/{total}{filter_part}"),
+        width,
+        palette.status_active(),
+    )
+}
+
+fn empty_note_line(blocks: &[BlockSnapshot], width: usize, palette: &Palette) -> Line<'static> {
+    let note = if diagnostic_blocks(blocks).next().is_none() {
+        "No rc traces or diagnostics recorded in this context yet."
+    } else {
+        "No traces match this filter."
+    };
+    let fitted = ellipsize(note, width);
+    let pad = width.saturating_sub(display_width(&fitted)) / 2;
+    Line::from(Span::styled(
+        format!("{}{fitted}", " ".repeat(pad)),
+        palette.divider(),
+    ))
 }
 
 fn rule_line(width: usize, palette: &Palette) -> Line<'static> {
@@ -373,6 +510,123 @@ fn rule_line(width: usize, palette: &Palette) -> Line<'static> {
 
 fn styled_line(text: &str, width: usize, style: ratatui::style::Style) -> Line<'static> {
     Line::from(Span::styled(ellipsize(text, width), style))
+}
+
+fn render_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    header_h: usize,
+    same_row: bool,
+    title: &str,
+    width: usize,
+    palette: &Palette,
+) {
+    if area.height == 0 {
+        return;
+    }
+    if header_h == 1 && same_row {
+        let title_w = display_width(title);
+        let hint_w = display_width(HINT);
+        let gap = width.saturating_sub(title_w + hint_w);
+        let header = Line::from(vec![
+            Span::styled(title.to_string(), palette.status_active()),
+            Span::styled(" ".repeat(gap), palette.status_bar()),
+            Span::styled(HINT.to_string(), palette.status_bar()),
+        ]);
+        frame.render_widget(Paragraph::new(header), area);
+    } else if header_h == 2 {
+        let lines = vec![
+            styled_line(title, width, palette.status_active()),
+            styled_line(&format!(" {HINT}"), width, palette.status_bar()),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+    } else {
+        frame.render_widget(
+            Paragraph::new(styled_line(title, width, palette.status_active())),
+            area,
+        );
+    }
+}
+
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &DiagnosticsModel,
+    notice: Option<&str>,
+    armed: bool,
+    width: usize,
+    palette: &Palette,
+) {
+    if area.height == 0 {
+        return;
+    }
+    if armed {
+        frame.render_widget(
+            Paragraph::new(crate::status::legend_line(area.width, palette)),
+            area,
+        );
+    } else if model.filtering {
+        let prompt = format!("/ {}", model.filter);
+        frame.render_widget(
+            Paragraph::new(styled_line(&prompt, width, palette.status_warning())),
+            area,
+        );
+        let cursor_x = display_width(&prompt).min(width.saturating_sub(1));
+        frame.set_cursor_position((
+            area.x + u16::try_from(cursor_x).unwrap_or(u16::MAX),
+            area.y,
+        ));
+    } else if let Some(notice) = notice {
+        let safe = crate::terminal_safe::terminal_safe(&notice.replace('\n', " "));
+        frame.render_widget(
+            Paragraph::new(styled_line(&safe, width, palette.status_warning())),
+            area,
+        );
+    } else {
+        let hint = if model.filter.is_empty() {
+            format!(" {FOOTER_HINT}")
+        } else {
+            format!(" {FOOTER_HINT} · filter: {}", model.filter)
+        };
+        frame.render_widget(
+            Paragraph::new(styled_line(&hint, width, palette.status_bar())),
+            area,
+        );
+    }
+}
+
+fn render_scroll_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    model: &mut DiagnosticsModel,
+    lines: Vec<Line<'static>>,
+    anchors: &[Option<LineAnchor>],
+) {
+    let view_h = usize::from(area.height);
+    if view_h == 0 {
+        return;
+    }
+    let max_scroll = lines.len().saturating_sub(view_h);
+    model.page = view_h.max(1);
+    model.max_scroll = max_scroll;
+    let user_moved = model.scroll != model.last_scroll;
+    let next = if model.follow_bottom {
+        max_scroll
+    } else if user_moved {
+        model.scroll.min(max_scroll)
+    } else if let Some(anchor) = model.anchor {
+        anchors
+            .iter()
+            .position(|candidate| *candidate == Some(anchor))
+            .unwrap_or_else(|| model.scroll.min(max_scroll))
+    } else {
+        model.scroll.min(max_scroll)
+    };
+    model.scroll = next;
+    model.last_scroll = next;
+    model.anchor = anchors.get(next).copied().flatten();
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(next).take(view_h).collect();
+    frame.render_widget(Paragraph::new(visible), area);
 }
 
 /// Draw the full-screen Context Diagnostics view onto `frame`.
@@ -410,6 +664,55 @@ pub fn draw_fullscreen(
     let same_row = display_width(&title) + 1 + display_width(HINT) <= width;
     let header_h = if same_row || height < 8 { 1 } else { 2 };
     let footer_h = usize::from(height >= 2);
+
+    let wrapped_health: Vec<String> = health_lines(info, now_millis)
+        .into_iter()
+        .flat_map(|line| hard_wrap(&line, width))
+        .collect();
+    let has_entries = diagnostic_blocks(blocks).next().is_some();
+    let log = log_lines(blocks, &model.filter, width, now_millis, palette);
+
+    // When the full health summary cannot fit the fixed band (narrow or tiny
+    // terminals), fold the summary and the log into one scrollable body so no
+    // field is permanently clipped.
+    let band_capacity = height.saturating_sub(header_h + footer_h + 3);
+    let unified = has_entries && (height < 8 || wrapped_health.len() > band_capacity);
+
+    if unified {
+        let body_h = height.saturating_sub(header_h + footer_h);
+        let [header_area, body_area, footer_area] = Layout::vertical([
+            Constraint::Length(u16::try_from(header_h).unwrap_or(u16::MAX)),
+            Constraint::Length(u16::try_from(body_h).unwrap_or(u16::MAX)),
+            Constraint::Length(u16::try_from(footer_h).unwrap_or(u16::MAX)),
+        ])
+        .areas(area);
+        render_header(frame, header_area, header_h, same_row, &title, width, palette);
+        if body_area.height > 0 {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            let mut anchors: Vec<Option<LineAnchor>> = Vec::new();
+            for line in &wrapped_health {
+                lines.push(styled_line(line, width, palette.status()));
+                anchors.push(None);
+            }
+            lines.push(rule_line(width, palette));
+            anchors.push(None);
+            lines.push(log_heading_line(blocks, &model.filter, width, palette));
+            anchors.push(None);
+            if log.lines.is_empty() {
+                lines.push(empty_note_line(blocks, width, palette));
+                anchors.push(None);
+            } else {
+                for (line, anchor) in log.lines.into_iter().zip(log.anchors) {
+                    lines.push(line);
+                    anchors.push(Some(anchor));
+                }
+            }
+            render_scroll_body(frame, body_area, model, lines, &anchors);
+        }
+        render_footer(frame, footer_area, model, notice, armed, width, palette);
+        return;
+    }
+
     let after_chrome = height.saturating_sub(header_h + footer_h);
     let (rule_h, loghead_h) = match after_chrome {
         0 => (0, 0),
@@ -417,7 +720,7 @@ pub fn draw_fullscreen(
         _ => (1, 1),
     };
     let remaining = after_chrome.saturating_sub(rule_h + loghead_h);
-    let health_h = 3.min(remaining.saturating_sub(1));
+    let health_h = wrapped_health.len().min(remaining.saturating_sub(1));
     let body_h = remaining.saturating_sub(health_h);
 
     let [header_area, health_area, rule_area, loghead_area, body_area, footer_area] = Layout::vertical([
@@ -430,134 +733,46 @@ pub fn draw_fullscreen(
     ])
     .areas(area);
 
-    // 1. Header
-    if header_area.height > 0 {
-        if header_h == 1 && same_row {
-            let title_w = display_width(&title);
-            let hint_w = display_width(HINT);
-            let gap = width.saturating_sub(title_w + hint_w);
-            let header = Line::from(vec![
-                Span::styled(title, palette.status_active()),
-                Span::styled(" ".repeat(gap), palette.status_bar()),
-                Span::styled(HINT.to_string(), palette.status_bar()),
-            ]);
-            frame.render_widget(Paragraph::new(header), header_area);
-        } else if header_h == 2 {
-            let lines = vec![
-                styled_line(&title, width, palette.status_active()),
-                styled_line(&format!(" {HINT}"), width, palette.status_bar()),
-            ];
-            frame.render_widget(Paragraph::new(lines), header_area);
-        } else {
-            frame.render_widget(
-                Paragraph::new(styled_line(&title, width, palette.status_active())),
-                header_area,
-            );
-        }
-    }
+    render_header(frame, header_area, header_h, same_row, &title, width, palette);
 
-    // 2. Context health summary
     if health_area.height > 0 {
-        let lines: Vec<Line<'static>> = health_lines(info, now_millis)
-            .into_iter()
+        let lines: Vec<Line<'static>> = wrapped_health
+            .iter()
             .take(usize::from(health_area.height))
-            .map(|line| styled_line(&line, width, palette.status()))
+            .map(|line| styled_line(line, width, palette.status()))
             .collect();
         frame.render_widget(Paragraph::new(lines), health_area);
     }
 
-    // 3. Hairline separator
     if rule_area.height > 0 {
         frame.render_widget(Paragraph::new(rule_line(width, palette)), rule_area);
     }
 
-    // 4. Log band heading
     if loghead_area.height > 0 {
-        let total = diagnostic_blocks(blocks).count();
-        let shown = diagnostic_blocks(blocks)
-            .filter(|block| {
-                model.filter.trim().is_empty()
-                    || block.content.to_lowercase().contains(&model.filter.trim().to_lowercase())
-            })
-            .count();
-        let filter_part = if model.filter.is_empty() {
-            String::new()
-        } else {
-            format!(" · filter: {}", model.filter)
-        };
-        let heading = format!(" TRACES & RC LIFECYCLE · {shown}/{total}{filter_part}");
         frame.render_widget(
-            Paragraph::new(styled_line(&heading, width, palette.status_active())),
+            Paragraph::new(log_heading_line(blocks, &model.filter, width, palette)),
             loghead_area,
         );
     }
 
-    // 5. Trace log viewport (scrollable, unfolded)
     if body_area.height > 0 {
-        let view_h = usize::from(body_area.height);
-        let lines = log_lines(blocks, &model.filter, width, now_millis, palette);
-        model.page = view_h.max(1);
-        if lines.is_empty() {
+        if log.lines.is_empty() {
+            let view_h = usize::from(body_area.height);
+            model.page = view_h.max(1);
             model.max_scroll = 0;
             model.scroll = 0;
-            let note = if diagnostic_blocks(blocks).next().is_none() {
-                "No rc traces or diagnostics recorded in this context yet."
-            } else {
-                "No traces match this filter."
-            };
-            let fitted = ellipsize(note, width);
-            let pad = width.saturating_sub(display_width(&fitted)) / 2;
-            let note_line = Line::from(Span::styled(
-                format!("{}{fitted}", " ".repeat(pad)),
-                palette.divider(),
-            ));
+            model.last_scroll = 0;
+            model.anchor = None;
             let mut rows = vec![Line::default(); view_h];
-            rows[view_h / 2] = note_line;
+            rows[view_h / 2] = empty_note_line(blocks, width, palette);
             frame.render_widget(Paragraph::new(rows), body_area);
         } else {
-            model.max_scroll = lines.len().saturating_sub(view_h);
-            model.scroll = model.scroll.min(model.max_scroll);
-            let visible: Vec<Line<'static>> = lines.into_iter().skip(model.scroll).take(view_h).collect();
-            frame.render_widget(Paragraph::new(visible), body_area);
+            let anchors: Vec<Option<LineAnchor>> = log.anchors.into_iter().map(Some).collect();
+            render_scroll_body(frame, body_area, model, log.lines, &anchors);
         }
     }
 
-    // 6. Footer: filter prompt, notice, or key hints; the armed prefix legend
-    //    replaces the row as on every other surface.
-    if footer_area.height > 0 {
-        if armed {
-            frame.render_widget(
-                Paragraph::new(crate::status::legend_line(area.width, palette)),
-                footer_area,
-            );
-        } else if model.filtering {
-            let prompt = format!("/ {}", model.filter);
-            frame.render_widget(
-                Paragraph::new(styled_line(&prompt, width, palette.status_warning())),
-                footer_area,
-            );
-            let cursor_x = display_width(&prompt).min(width.saturating_sub(1));
-            frame.set_cursor_position((
-                footer_area.x + u16::try_from(cursor_x).unwrap_or(u16::MAX),
-                footer_area.y,
-            ));
-        } else if let Some(notice) = notice {
-            frame.render_widget(
-                Paragraph::new(styled_line(&crate::terminal_safe::terminal_safe(&notice.replace('\n', " ")), width, palette.status_warning())),
-                footer_area,
-            );
-        } else {
-            let hint = if model.filter.is_empty() {
-                format!(" {FOOTER_HINT}")
-            } else {
-                format!(" {FOOTER_HINT} · filter: {}", model.filter)
-            };
-            frame.render_widget(
-                Paragraph::new(styled_line(&hint, width, palette.status_bar())),
-                footer_area,
-            );
-        }
-    }
+    render_footer(frame, footer_area, model, notice, armed, width, palette);
 }
 
 #[cfg(test)]
@@ -758,12 +973,82 @@ mod tests {
         assert_eq!(empty.len(), 10);
         assert!(empty[0].contains("DIAGNOSTICS"), "{empty:?}");
 
-        // A long trace on a very short, narrow screen wraps/clips without panicking.
-        let long = block(id, 1, BlockKind::Trace, 0, &"word ".repeat(80));
-        let tiny = render(&mut model, Some(&info), Some(id), &[long], 1_000_000, 20, 4);
-        assert_eq!(tiny.len(), 4);
+        // Non-empty log with multibyte and ZWJ emoji on tiny screens: the
+        // scrollable body holds the full wrapping health summary plus the log,
+        // and kind + short key stay readable at 20 columns.
+        let body = format!(
+            "漢字 e\u{301} {} {}\n{}",
+            "👨‍👩‍👧‍👦",
+            "word ".repeat(20),
+            "👨‍👩‍👧‍👦".repeat(2),
+        );
+        let rich = block(id, 1, BlockKind::Trace, 0, &body);
+        model.handle_key(press(crossterm::event::KeyCode::Char('g')));
+        let mut seen = String::new();
+        loop {
+            let tiny = render(&mut model, Some(&info), Some(id), &[rich.clone()], 1_000_000, 20, 6);
+            assert_eq!(tiny.len(), 6);
+            seen.push_str(&tiny.join("\n"));
+            seen.push('\n');
+            let before = model.scroll;
+            model.handle_key(press(crossterm::event::KeyCode::PageDown));
+            if model.scroll == before {
+                break;
+            }
+        }
+        assert!(seen.contains("performer:"), "health summary is scrollable, not clipped: {seen}");
+        assert!(seen.contains("model:"), "health summary is scrollable, not clipped: {seen}");
+        assert!(seen.contains("guardian:"), "health summary is scrollable, not clipped: {seen}");
+        assert!(seen.contains("trace"), "log kind stays readable: {seen}");
+        assert!(
+            seen.contains(&format!("{}#1", rich.id.principal_id.short())),
+            "log short key stays readable: {seen}"
+        );
+
+        // A very short screen still draws without panicking.
+        let tiny4 = render(&mut model, Some(&info), Some(id), &[rich], 1_000_000, 20, 4);
+        assert_eq!(tiny4.len(), 4);
         let short = render(&mut model, None, Some(id), &[], 1_000_000, 8, 2);
         assert_eq!(short.len(), 2);
+    }
+
+    #[test]
+    fn hard_wrap_keeps_grapheme_clusters_whole() {
+        let family = "👨‍👩‍👧‍👦";
+        let line = family.repeat(3);
+        let pieces = hard_wrap(&line, 4);
+        assert!(pieces.len() > 1);
+        for piece in &pieces {
+            let count = piece.matches(family).count();
+            assert!(count >= 1);
+            assert_eq!(
+                *piece,
+                family.repeat(count),
+                "a ZWJ emoji must not split across rows: {piece:?}"
+            );
+        }
+
+        let combined = "e\u{301}".repeat(4);
+        for piece in hard_wrap(&combined, 3) {
+            let mut prev = None;
+            for ch in piece.chars() {
+                if ch == '\u{301}' {
+                    assert_eq!(prev, Some('e'), "combining mark detached: {piece:?}");
+                }
+                prev = Some(ch);
+            }
+            assert_eq!(
+                piece.chars().filter(|&ch| ch == 'e').count() * 2,
+                piece.chars().count(),
+                "a base letter was cut from its combining mark: {piece:?}"
+            );
+        }
+
+        let flags = "🇯🇵🇺🇸";
+        for piece in hard_wrap(flags, 2) {
+            let regional = piece.chars().filter(|ch| is_regional_indicator(*ch)).count();
+            assert_eq!(regional % 2, 0, "a flag pair must stay together: {piece:?}");
+        }
     }
 
     #[test]
@@ -854,6 +1139,51 @@ mod tests {
         assert!(model.filter.is_empty());
         let cleared = render(&mut model, None, Some(id), &blocks, 1_000, 80, 16);
         assert!(screen_has(&cleared, "bound key"), "{cleared:?}");
+    }
+
+    #[test]
+    fn bottom_pin_follows_new_traces_and_insertion_above_keeps_the_reader_anchored() {
+        let id = ContextId::new();
+        let lines = (0..20).map(|i| format!("line-{i:02}")).collect::<Vec<_>>().join("\n");
+        let first = vec![block(id, 1, BlockKind::Trace, 0, &lines)];
+        let mut model = DiagnosticsModel::new();
+        render(&mut model, None, Some(id), &first, 10_000, 80, 14);
+        model.handle_key(press(crossterm::event::KeyCode::Char('G')));
+        let bottom = render(&mut model, None, Some(id), &first, 10_000, 80, 14);
+        assert!(screen_has(&bottom, "line-19"), "{bottom:?}");
+
+        let mut appended = first.clone();
+        appended.push(block(id, 2, BlockKind::Trace, 0, "newest-tail"));
+        let follow = render(&mut model, None, Some(id), &appended, 10_000, 80, 14);
+        assert!(screen_has(&follow, "newest-tail"), "bottom pin follows appended traces: {follow:?}");
+        assert!(model.follow_bottom);
+
+        // Leave the bottom, hold a mid-log line, then insert a new trace above it.
+        model.handle_key(press(crossterm::event::KeyCode::Char('g')));
+        render(&mut model, None, Some(id), &appended, 10_000, 80, 14);
+        model.handle_key(press(crossterm::event::KeyCode::Char('j')));
+        model.handle_key(press(crossterm::event::KeyCode::Char('j')));
+        let held = render(&mut model, None, Some(id), &appended, 10_000, 80, 14);
+        assert!(!model.follow_bottom);
+        let held_scroll = model.scroll;
+        let before_row = held
+            .iter()
+            .position(|row| row.contains("line-02"))
+            .unwrap_or_else(|| panic!("line-02 is visible: {held:?}"));
+
+        let mut inserted = vec![block(id, 9, BlockKind::Trace, 0, "inserted-a\ninserted-b")];
+        inserted.extend(appended.clone());
+        let after = render(&mut model, None, Some(id), &inserted, 10_000, 80, 14);
+        assert_eq!(
+            model.scroll,
+            held_scroll + 3,
+            "scroll shifted by the inserted header + two body lines: {after:?}"
+        );
+        let after_row = after
+            .iter()
+            .position(|row| row.contains("line-02"))
+            .unwrap_or_else(|| panic!("line-02 is still visible: {after:?}"));
+        assert_eq!(after_row, before_row, "the reader stayed on the same text: {after:?}");
     }
 
     #[test]

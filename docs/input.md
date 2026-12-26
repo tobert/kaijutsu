@@ -46,7 +46,7 @@ operator-facing diagnostics) stay out of the conversation transcript; failed
 RC runs land as `BlockKind::Error` and still show inline. `Ctrl+A t` opens the
 current context's full-screen Diagnostics view: the health summary
 (performer, model, cwd, placement, state, tokens, cache, costs and guardian
-state) above every `Trace` and `Error` block in chronological order, unfolded.
+state) above every `Trace` and `Error` block in document order, unfolded.
 `j`/`k` and the arrows scroll, `PageUp`/`PageDown` page, `g`/`G` jump to the
 top or bottom, `/` filters the trace text, and `Esc`, `q`, or `Ctrl+A t`
 closes it.
