@@ -3918,6 +3918,7 @@ dependencies = [
  "kaijutsu-telemetry",
  "kaijutsu-types",
  "parking_lot",
+ "rand 0.10.4",
  "russh",
  "serde_json",
  "shell-words",

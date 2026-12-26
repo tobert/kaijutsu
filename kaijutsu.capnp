@@ -2258,6 +2258,12 @@ interface Kernel {
   # declaring connection closes. Redeclaring an unchanged server keeps its
   # running process. Returns each server's broker instance id, in order.
   #
+  # The servers run on the kernel host. The call takes the `user` key of the
+  # person at the top of the context's supervisor chain, or a connection that
+  # performs the context while its effective permissions include `exec`. A
+  # refusal for that, or for the grant, comes back in `error` before any
+  # server starts.
+  #
   # On failure nothing changes and `error` names the server. `invalid` is
   # true when the declaration itself must change (a duplicate name, an
   # empty name or command, a name an mcp.toml server already holds) and
