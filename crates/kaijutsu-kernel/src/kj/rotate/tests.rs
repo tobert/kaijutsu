@@ -148,14 +148,25 @@ async fn rotate_migrate_carries_the_conversation_without_the_bulk_body() {
         BlockId::new(f.seat, system, 1), call, ToolKind::Shell, &stdout, false, Some(0), Some(s("toolu_1")),
     );
     result.model_content = Some(serde_json::json!({"stdout": stdout, "exit_code": 0}).to_string());
+    use kaijutsu_cas::ContentStore;
+    let mut media = Vec::new();
+    for (i, mime) in ["image/png", "audio/wav", "video/mp4"].into_iter().enumerate() {
+        let hash = f.d.kernel().cas().store(&vec![0; 2400 + i], mime).unwrap();
+        let mut asset = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 1 + i as u64), None, Role::Asset, hash.to_string());
+        asset.content_type = ContentType::Media;
+        asset.summary = [Some(s("A diagram with two nodes")), Some(s("  ")), None][i].clone();
+        media.push(put(asset));
+    }
     let result = put(result);
-    let mut image = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 1), None, Role::Asset, "cafebeef");
-    image.content_type = ContentType::Media;
-    put(image);
-    let answer = put(BlockSnapshot::text(BlockId::new(f.seat, f.banto, 2), None, Role::Model, "the log is all Ls"));
+    let answer = put(BlockSnapshot::text(BlockId::new(f.seat, f.banto, 4), None, Role::Model, "the log is all Ls"));
 
+    let estimate = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--dry-run"), s("--drop"), s("media,tool_results")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    let KjResult::Ok { data: Some(preview), .. } = estimate else { panic!("missing migration estimate: {estimate:?}") };
     let rotated = f.d.dispatch(
-        &[s("context"), s("rotate"), s("--migrate"), s("--drop"), s("images,tool_results")],
+        &[s("context"), s("rotate"), s("--drop"), s("media,tool_results")],
         &rotation_caller(f.seat, f.banto),
     ).await;
     assert!(rotated.is_ok(), "{}", rotated.message());
@@ -169,7 +180,16 @@ async fn rotate_migrate_carries_the_conversation_without_the_bulk_body() {
     assert_eq!(carried(answer).map(|b| b.content).as_deref(), Some("the log is all Ls"));
     assert!(carried(call).is_some(), "the call is carried");
     assert!(!blocks.iter().any(|b| b.content == "OLD STANCE"), "the old instructions stay behind");
-    assert!(!blocks.iter().any(|b| b.content_type == ContentType::Media), "the image is dropped");
+    assert!(!blocks.iter().any(|b| b.content_type == ContentType::Media));
+    assert!(carried(media[1]).is_none() && carried(media[2]).is_none());
+    let stub = carried(media[0]).expect("the cached media summary is carried");
+    assert_eq!(stub.content, format!("[dropped image/png (2400 bytes, block {}): \"A diagram with two nodes\"]", media[0].to_key()));
+    assert_eq!(preview["breakdown"]["media"], serde_json::json!({"blocks": 3, "bytes": 7203 - stub.content.len()}));
+    let hydrated = serde_json::to_string(&crate::llm::hydrate_from_blocks(&blocks)).unwrap();
+    assert!(hydrated.contains("A diagram with two nodes") && !hydrated.contains("\"Media\""), "{hydrated}");
+    assert_eq!(hydrated.matches("\"ToolUse\"").count(), 1, "{hydrated}");
+    assert_eq!(hydrated.matches("\"ToolResult\"").count(), 1, "{hydrated}");
+    assert!(hydrated.find("\"ToolResult\"").unwrap() < hydrated.find("A diagram with two nodes").unwrap(), "{hydrated}");
     assert!(
         blocks.iter().any(|b| b.role == Role::System && b.kind == BlockKind::Text && b.status == Status::Done),
         "the create lifecycle wrote fresh instructions"
@@ -192,7 +212,7 @@ async fn rotate_migrate_carries_the_conversation_without_the_bulk_body() {
         .iter()
         .find(|b| b.kind == BlockKind::Notification && b.content.contains("migrated"))
         .expect("a note says the conversation was migrated");
-    assert!(note.content.contains("1 tool result bodies") && note.content.contains("1 images"), "{}", note.content);
+    assert!(note.content.contains("1 tool result bodies") && note.content.contains("3 media blocks"), "{}", note.content);
     assert_receipt(&blocks, note);
     let env: std::collections::HashMap<_, _> =
         f.d.kernel_db().lock().get_context_env(successor).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
@@ -278,6 +298,34 @@ fn rotate_migrate_drop_none_keeps_everything() {
     crate::on_rc_thread(rotate_migrate_drop_none_keeps_everything_body);
 }
 
+#[test]
+fn create_repeats_handoff_notes_except_on_migration() {
+    crate::on_rc_thread(|| async {
+        let f = rotation_fixture().await;
+        f.d.block_store().create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+        let noted = f.d.dispatch(&[s("handoff"), s("note"), s("Check the next sample")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(noted.is_ok(), "{}", noted.message());
+        let notes_in = |context| f.d.block_store().block_snapshots(context).unwrap().into_iter()
+            .filter(|b| b.content.starts_with("=== Handoff: the last 12 notes") && b.content.contains("Check the next sample"))
+            .count();
+        let created = f.d.dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("another")], &rotation_caller(f.root, f.ann)).await;
+        assert!(created.is_ok(), "{}", created.message());
+        let another = f.d.kernel_db().lock().resolve_context("another").unwrap();
+        assert_eq!(notes_in(another), 1);
+
+        let compacted = f.d.dispatch(&[s("context"), s("rotate"), s("--compact")], &rotation_caller(f.seat, f.banto)).await;
+        let compact = successor_of(&compacted);
+        assert_eq!(notes_in(compact), 1);
+
+        let migrated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(compact, f.banto)).await;
+        let successor = successor_of(&migrated);
+        assert_eq!(notes_in(successor), 1, "migration carries the old recap without injecting a second one");
+
+        let fresh = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(successor, f.banto)).await;
+        assert_eq!(notes_in(successor_of(&fresh)), 1);
+    });
+}
+
 /// A plain rotation after a migrating one carries no history, so its
 /// successor does not inherit `ROTATED_MIGRATED` with the env.
 async fn a_plain_rotation_after_a_migration_is_not_marked_migrated_body() {
@@ -340,24 +388,95 @@ fn rotate_handoff_writes_brief_sets_env_and_does_not_leak() {
     crate::on_rc_thread(rotate_handoff_writes_brief_sets_env_and_does_not_leak_body);
 }
 
-/// Without `--migrate`, `--drop` has nothing to act on and is refused.
-async fn rotate_drop_needs_migrate_body() {
+#[tokio::test]
+async fn rotate_dry_run_reports_without_writing() {
     let f = rotation_fixture().await;
-    let rotated = f.d.dispatch(
-        &[s("context"), s("rotate"), s("--drop"), s("images")],
-        &rotation_caller(f.seat, f.banto),
-    ).await;
-    assert!(!rotated.is_ok() && rotated.message().contains("--migrate"), "{}", rotated.message());
+    use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, Role, Status};
+    let result = seed_bulk(&f);
+    let store = f.d.block_store();
+    let mut thinking = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 9), None, Role::Model, "retain");
+    thinking.kind = BlockKind::Thinking;
+    thinking.signature = Some(s("sig"));
+    let last = store.insert_from_snapshot_as(f.seat, thinking, store.last_block_id(f.seat).as_ref(), Some(f.banto)).unwrap();
+    let mut draft = BlockSnapshot::text(BlockId::new(f.seat, f.ann, 9), None, Role::User, "unsent draft");
+    draft.status = Status::Draft;
+    store.insert_from_snapshot_as(f.seat, draft, Some(&last), Some(f.ann)).unwrap();
+    let docs = store.len();
+    let version = store.get(f.seat).unwrap().doc.version();
+    let db_changes = || f.d.kernel_db().lock().conn_for_ledger().total_changes();
+    let before = db_changes();
+    let caller = rotation_caller(f.seat, f.banto);
+    for flag in ["--dry-run", "--estimate"] {
+        let argv = [s("context"), s("rotate"), s(flag), s("--drop"), s("media,tool_results,thinking")];
+        let estimate = f.d.dispatch(&argv, &caller).await;
+        assert!(estimate.is_ok(), "{}", estimate.message());
+        assert_eq!(crate::kj::effect::classify(&argv).unwrap(), crate::kj::effect::Effect::Read);
+        assert!(estimate.message().contains("bytes / 4"));
+        let KjResult::Ok { data: Some(data), .. } = estimate else { panic!("missing estimate data") };
+        assert_eq!(data["source"]["context_id"], f.seat.to_hex());
+        assert_eq!(data["source"]["label"], "banto");
+        assert_eq!(data["mode"], "migrate");
+        assert_eq!(data["drop"], serde_json::json!(["media", "tool_results", "thinking"]));
+        let stub_bytes = format!("[dropped: 4000 bytes; read with: kj block read '{}']", result.to_key()).len();
+        let saved = 4015 - stub_bytes;
+        assert_eq!(data["total"], serde_json::json!({"blocks": 7, "bytes": 4031}));
+        assert_eq!(data["carried"], serde_json::json!({"blocks": 5, "bytes": 16 + stub_bytes}));
+        assert_eq!(data["dropped_or_slimmed"], serde_json::json!({"blocks": 3, "bytes": saved}));
+        assert_eq!(data["breakdown"], serde_json::json!({
+            "media": {"blocks": 1, "bytes": 8}, "thinking": {"blocks": 1, "bytes": 7},
+            "mcp": {"blocks": 1, "bytes": 4000 - stub_bytes},
+            "tool_results": {"blocks": 0, "bytes": 0}, "other": {"blocks": 0, "bytes": 0},
+        }));
+        assert_eq!(data["thinking_preserved"], serde_json::json!({"blocks": 1, "bytes": 6}));
+        assert_eq!(data["estimated_tokens_saved"], saved as f64 / 4.0);
+    }
+    assert_eq!(db_changes(), before);
+    assert_eq!(store.len(), docs);
+    assert_eq!(store.get(f.seat).unwrap().doc.version(), version);
+    let db = f.d.kernel_db().lock();
+    assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived());
+    assert_eq!(db.pending_rotation_successor(f.seat).unwrap(), None);
+    assert_eq!(db.find_context_by_label("banto").unwrap().unwrap().context_id, f.seat);
+}
+
+#[tokio::test]
+async fn rotate_estimate_shell_json_and_text_cover_fresh_and_compact() {
+    use crate::runtime::context_shell::{ShellCwd, ShellIdentity, ShellPolicy};
+    use crate::runtime::embedded_kaish::EmbeddedKaish;
+    use kaish_kernel::ExecuteOptions;
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 2);
+    let calls = recording_mock(&f).await;
+    let shell = EmbeddedKaish::for_context(
+        &f.d, "estimate-test", ShellIdentity {
+            requester: f.ann, performer: f.ann, reviewer: None, context: f.root, session: kaijutsu_types::SessionId::new(),
+        }, ShellPolicy::ReadOnly, ShellCwd::Context, None,
+        std::sync::Arc::new(crate::runtime::synthesis::NoopBlockSource),
+    ).await.unwrap();
+    let changes = f.d.kernel_db().lock().conn_for_ledger().total_changes();
+    let text = shell.execute_with_options("kj context rotate 'banto' --dry-run", ExecuteOptions::default()).await.unwrap();
+    assert!(text.ok() && text.text_out().contains(": fresh; drop: none"), "{text:?}");
+    assert!(text.text_out().contains("Carried: 0 blocks, 0 bytes"));
+
+    let json = shell.execute_with_options("kj context rotate 'banto' --estimate --compact --keep 1 --json", ExecuteOptions::default()).await.unwrap();
+    assert!(json.ok(), "{json:?}");
+    let data: serde_json::Value = serde_json::from_str(&json.text_out()).unwrap();
+    assert_eq!(data["mode"], "compact");
+    assert_eq!(data["carried"], serde_json::json!({"blocks": 2, "bytes": 4}));
+    assert_eq!(data["summary_required"], true);
+    assert!(calls.lock().is_empty());
+    assert_eq!(f.d.kernel_db().lock().conn_for_ledger().total_changes(), changes);
+
+    for (command, flag) in [("kj context rotate --help", "--estimate"), ("kj fork --help", "media")] {
+        let help = shell.execute_with_options(command, ExecuteOptions::default()).await.unwrap();
+        let output = help.text_out();
+        assert!(help.ok() && output.contains(flag) && output.contains("audio") && output.contains("video"), "{help:?}");
+    }
 }
 
 #[test]
 fn rotate_migrate_carries_the_conversation_without_the_bulk() {
     crate::on_rc_thread(rotate_migrate_carries_the_conversation_without_the_bulk_body);
-}
-
-#[test]
-fn rotate_drop_needs_migrate() {
-    crate::on_rc_thread(rotate_drop_needs_migrate_body);
 }
 
 /// Seed the seat with `turns` turns: a user line `U<i>`, thinking, a

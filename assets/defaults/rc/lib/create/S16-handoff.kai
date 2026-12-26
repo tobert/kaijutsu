@@ -40,6 +40,11 @@
 # later success. The fallback text is a separate `test -z` statement.
 set -e
 
+# Migration already carries the predecessor's conversation and its recap.
+if test "$KJ_ROTATE_MODE" = migrate; then
+  exit 0
+fi
+
 window=12
 
 who="$(kj context info --json | jq -r '.performer_name // empty')"

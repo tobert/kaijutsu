@@ -42,9 +42,12 @@ Three distinct edges connect contexts:
   the parent context.
 - `--include` and `--exclude` filter block ranges (`0:5`, `end-10:`) or block
   keys; `--preset <name>` applies a stored fork filter preset.
-- `--drop images|thinking|tool_results|mcp:<server>` replaces heavy older blocks
-  in the child with compact stubs naming the source block ID for
-  `kj block read`, while keeping the last turn's thinking intact.
+- `kj fork --drop 'media,tool_results'` drops image, audio, and video blocks
+  (`images` is an alias) and replaces large tool results with stubs. Dropped
+  media with cached summaries leave text stubs; the originals stay readable
+  by source block key with `kj block read`. `thinking` drops older reasoning
+  but keeps the last turn's thinking. `mcp:<server>` slims only that server's
+  tool results.
 - `--compact` summarizes earlier turns on the context's `distill` model slot,
   retaining system instructions and the latest complete turn.
 - `--stage` creates a staged fork whose block exclusions can be refined before
@@ -81,10 +84,21 @@ separate batch before using relative paths in that directory.
   played by the same character under the same supervisor, with fresh `context_slots`
   copied from the character, copied environment, working directory, file
   watches, and `context_controls` with their `context_control_layers`, and `ROTATED_FROM` set to the
-  predecessor's ID. Runs `create` rc (`S16-handoff.kai` injects recent notes
-  from `kj handoff tail`; `S17-predecessor.kai` injects the predecessor tail
-  unless `--migrate` is passed). Moves `root_ctx`, `console_ctx`, or
-  `handoff_ctx` pointers atomically and archives the predecessor. When a
+  predecessor's ID. `kj context rotate --drop 'media,tool_results'` implies
+  `--migrate`: carry the conversation without the old instructions or selected
+  bulk. With no `--drop`, migration drops `media,tool_results,thinking`.
+  Use `--drop 'none'` to migrate without thinning. `--compact` instead carries a
+  summary and recent user/model text. The successor's `create` rc writes fresh
+  instructions; `S16-handoff.kai` injects recent handoff notes except on
+  migration, which carries the existing recap. `S17-predecessor.kai` skips the
+  predecessor tail when history or an explicit handoff brief comes along.
+  `kj context rotate --dry-run --drop 'media,tool_results'` (alias `--estimate`)
+  reports carried and dropped source payload in text or `--json`, without
+  running scripts, changing contexts, or calling a model. The estimate divides
+  net bytes saved by four; it is not a provider token count and excludes new
+  output such as the compact summary and lifecycle notes.
+  Rotation moves `root_ctx`, `console_ctx`, or `handoff_ctx` pointers
+  atomically and archives the predecessor. When a
   context rotates itself from its running turn, it gets one final model call
   with only `done` available. The archive lifecycle runs after that call ends,
   whether or not the model calls `done`. An idle rotation does not call the
