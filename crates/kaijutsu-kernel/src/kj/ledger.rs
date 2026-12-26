@@ -2510,6 +2510,7 @@ pub(crate) fn filter_subject(db: &crate::kernel_db::KernelDb, caller: &KjCaller)
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::SpanCapture;
     use super::*;
     use crate::kj::gate::{run_gate, GateSpec};
     use crate::kj::test_helpers::{register_context, registered_caller, test_caller, test_dispatcher};
@@ -2669,39 +2670,10 @@ mod tests {
 
     #[tokio::test]
     async fn decision_span_keeps_the_ask_and_deciding_actor_separate() {
-        use std::sync::{Arc, Mutex};
         use tracing::instrument::WithSubscriber;
-        use tracing::field::{Field, Visit};
-        use tracing::span::{Attributes, Id, Record};
         use tracing_subscriber::layer::SubscriberExt;
 
-        #[derive(Clone, Default)]
-        struct Spans(Arc<Mutex<std::collections::HashMap<u64, std::collections::HashMap<String, String>>>>);
-        struct Fields(std::collections::HashMap<String, String>);
-        impl Visit for Fields {
-            fn record_str(&mut self, field: &Field, value: &str) { self.0.insert(field.name().to_string(), value.to_string()); }
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) { self.0.insert(field.name().to_string(), format!("{value:?}")); }
-        }
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Spans {
-            fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-                tracing::subscriber::Interest::sometimes()
-            }
-            fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                if attrs.metadata().name() != "approval.decision" { return; }
-                let mut fields = Fields(std::collections::HashMap::new());
-                attrs.record(&mut fields);
-                self.0.lock().unwrap().insert(id.into_u64(), fields.0);
-            }
-            fn on_record(&self, id: &Id, values: &Record<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let mut spans = self.0.lock().unwrap();
-                let Some(fields) = spans.get_mut(&id.into_u64()) else { return };
-                let mut recorded = Fields(std::collections::HashMap::new());
-                values.record(&mut recorded);
-                fields.extend(recorded.0);
-            }
-        }
-
-        let spans = Spans::default();
+        let spans = SpanCapture::named("approval.decision");
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
         // While tracing knows one dispatcher it reads a callsite's interest
         // from the registering thread's default alone, so a callsite another
@@ -2733,8 +2705,8 @@ mod tests {
         let decision = d.dispatch(&[s("ledger"), s("allow"), s(&request_id)], &director).with_subscriber(dispatch).await;
         assert!(decision.is_ok(), "{decision:?}");
 
-        let spans = spans.0.lock().unwrap();
-        let fields = spans.values().find(|fields| fields.get("ask.id") == Some(&request_id)).expect("decision span");
+        let spans = spans.fields();
+        let fields = spans.iter().find(|fields| fields.get("ask.id") == Some(&request_id)).expect("decision span");
         assert_eq!(fields.get("decision.actor.id"), Some(&reviewer.to_string()));
         assert_eq!(fields.get("principal.id"), Some(&requester.to_string()));
         assert_eq!(fields.get("actor.id"), Some(&actor.to_string()));

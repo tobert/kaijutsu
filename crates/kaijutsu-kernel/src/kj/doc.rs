@@ -539,29 +539,13 @@ fn summarize(content: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::{insert_text_block, register_context_with_doc};
     use crate::kj::test_helpers::*;
     use crate::kj::KjResult;
     use kaijutsu_types::{
-        BlockKind as TypesBlockKind, ContentType as TypesContentType, ContextId, DocKind,
-        PrincipalId, Role as TypesRole, Status as TypesStatus,
+        ContextId, DocKind,
+        PrincipalId,
     };
-
-    /// Register a context AND its document — matches production
-    /// `kj context create` behavior. `register_context` already writes
-    /// the documents + contexts rows to KernelDb (the storage of record
-    /// `kj doc list` reads from); `block_store.create_document` adds the
-    /// in-memory store entry that backs block_count + block snapshots.
-    fn register_context_with_doc(
-        d: &crate::kj::KjDispatcher,
-        label: Option<&str>,
-        principal: PrincipalId,
-    ) -> ContextId {
-        let ctx = register_context(d, label, None, principal);
-        d.block_store()
-            .create_document(ctx, DocKind::Conversation, None)
-            .expect("create_document");
-        ctx
-    }
 
     /// Insert a non-conversation document directly into KernelDb (matching
     /// what `block_store.create_document` would do when wired to a DB,
@@ -593,26 +577,6 @@ mod tests {
         d.block_store()
             .create_document(id, kind, language.map(|s| s.to_string()))
             .expect("create_document in store");
-    }
-
-    fn insert_text_block(
-        d: &crate::kj::KjDispatcher,
-        ctx: ContextId,
-        content: &str,
-    ) -> kaijutsu_types::BlockId {
-        d.block_store()
-            .insert_block_as(
-                ctx,
-                None,
-                None,
-                TypesRole::User,
-                TypesBlockKind::Text,
-                content,
-                TypesStatus::Done,
-                TypesContentType::Plain,
-                None,
-            )
-            .expect("insert_block_as")
     }
 
     // ── doc list ───────────────────────────────────────────────────

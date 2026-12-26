@@ -1174,6 +1174,121 @@ pub(crate) mod test_helpers {
         }
     }
 
+    /// A hook ask for one `test` statement, described and labelled "pending".
+    pub fn pending_spec() -> crate::kj::gate::GateSpec {
+        crate::kj::gate::GateSpec {
+            publishes_pair: false,
+            tool_call: None,
+            origin: approval_ledger::types::Origin::Hook,
+            instance: "test".into(),
+            tool: "test".into(),
+            hook_id: None,
+            description: "pending".into(),
+            authorized_label: "pending".into(),
+            statements: vec![crate::kj::gate::GatedStatement {
+                rendered: "pending".into(),
+                statement_kind: "test".into(),
+                vars: vec![],
+                source_index: None,
+            }],
+            exec_source: None,
+            exec_stdin: None,
+            planned: vec![],
+        }
+    }
+
+    /// [`register_context`] with an empty conversation document.
+    pub fn register_context_with_doc(dispatcher: &KjDispatcher, label: Option<&str>, principal: PrincipalId) -> ContextId {
+        let ctx = register_context(dispatcher, label, None, principal);
+        dispatcher
+            .block_store()
+            .create_document(ctx, kaijutsu_types::DocKind::Conversation, None)
+            .expect("create_document");
+        ctx
+    }
+
+    /// Append a finished user text block to `ctx`.
+    pub fn insert_text_block(dispatcher: &KjDispatcher, ctx: ContextId, content: &str) -> kaijutsu_types::BlockId {
+        dispatcher
+            .block_store()
+            .insert_block_as(
+                ctx,
+                None,
+                None,
+                kaijutsu_types::Role::User,
+                kaijutsu_types::BlockKind::Text,
+                content,
+                kaijutsu_types::Status::Done,
+                kaijutsu_types::ContentType::Plain,
+                None,
+            )
+            .expect("insert_block_as")
+    }
+
+    /// A tracing layer that keeps the fields of every span of one name, as
+    /// they are created and recorded.
+    #[derive(Clone)]
+    pub struct SpanCapture {
+        name: &'static str,
+        spans: Arc<std::sync::Mutex<std::collections::HashMap<u64, SpanFields>>>,
+    }
+
+    #[derive(Default)]
+    pub struct SpanFields(std::collections::HashMap<String, String>);
+
+    impl SpanCapture {
+        pub fn named(name: &'static str) -> Self {
+            Self { name, spans: Arc::default() }
+        }
+
+        pub fn clear(&self) {
+            self.spans.lock().unwrap().clear();
+        }
+
+        /// The fields of each captured span.
+        pub fn fields(&self) -> Vec<std::collections::HashMap<String, String>> {
+            self.spans.lock().unwrap().values().map(|fields| fields.0.clone()).collect()
+        }
+    }
+
+    impl tracing::field::Visit for SpanFields {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanCapture {
+        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if attrs.metadata().name() != self.name {
+                return;
+            }
+            let mut fields = SpanFields::default();
+            attrs.record(&mut fields);
+            self.spans.lock().unwrap().insert(id.into_u64(), fields);
+        }
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if let Some(fields) = self.spans.lock().unwrap().get_mut(&id.into_u64()) {
+                values.record(fields);
+            }
+        }
+    }
+
     /// Create a KjDispatcher with a temporary database and journaled blocks.
     ///
     /// Must be called from an async context (e.g., `#[tokio::test]`).

@@ -1954,47 +1954,11 @@ impl Classify for EditOp {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::{insert_text_block, register_context_with_doc};
     use super::*;
     use clap::CommandFactory;
     use crate::kj::test_helpers::*;
-    use kaijutsu_types::{BlockKind, ContentType, DocKind, PrincipalId, Role as TypesRole, Status};
-
-    /// `test_helpers::register_context` only registers in KernelDb. Production
-    /// `create_context` (server/src/rpc.rs) also calls
-    /// `BlockStore::create_document` — block ops need that. Wrap both.
-    fn register_context_with_doc(
-        d: &crate::kj::KjDispatcher,
-        label: Option<&str>,
-        principal: PrincipalId,
-    ) -> kaijutsu_types::ContextId {
-        let ctx = register_context(d, label, None, principal);
-        d.block_store()
-            .create_document(ctx, DocKind::Conversation, None)
-            .expect("create_document");
-        ctx
-    }
-
-    /// Insert a Text block directly via BlockStore so block_read tests have
-    /// real content to slice. Returns the inserted block id.
-    fn insert_text_block(
-        d: &crate::kj::KjDispatcher,
-        ctx: kaijutsu_types::ContextId,
-        content: &str,
-    ) -> kaijutsu_types::BlockId {
-        d.block_store()
-            .insert_block_as(
-                ctx,
-                None,
-                None,
-                TypesRole::User,
-                BlockKind::Text,
-                content,
-                Status::Done,
-                ContentType::Plain,
-                None,
-            )
-            .expect("insert_block_as")
-    }
+    use kaijutsu_types::{BlockKind, ContentType, PrincipalId, Role as TypesRole, Status};
 
     /// Held drifts, planted as the console does: pending, awaiting the person.
     fn plant_held(d: &crate::kj::KjDispatcher, ctx: kaijutsu_types::ContextId, text: &str) {

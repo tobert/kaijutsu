@@ -1032,6 +1032,7 @@ fn answer_is_held(
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::SpanCapture;
     use crate::kj::test_helpers::character_row;
 
     /// `AskStatus` mirrors `ApprovalStatus` across a crate boundary, so the
@@ -1200,45 +1201,10 @@ mod tests {
 
     #[tokio::test]
     async fn gate_and_replay_spans_use_durable_distinct_identities() {
-        use std::sync::Mutex;
         use tracing::instrument::WithSubscriber;
-        use tracing::field::{Field, Visit};
-        use tracing::span::{Attributes, Id, Record};
         use tracing_subscriber::layer::SubscriberExt;
 
-        #[derive(Clone, Default)]
-        struct Spans(Arc<Mutex<std::collections::HashMap<u64, std::collections::HashMap<String, String>>>>);
-        struct Fields(std::collections::HashMap<String, String>);
-        impl Visit for Fields {
-            fn record_str(&mut self, field: &Field, value: &str) {
-                self.0.insert(field.name().to_string(), value.to_string());
-            }
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.0.insert(field.name().to_string(), format!("{value:?}"));
-            }
-        }
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Spans {
-            fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-                tracing::subscriber::Interest::sometimes()
-            }
-            fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                if attrs.metadata().name() != "approval.gate" {
-                    return;
-                }
-                let mut fields = Fields(std::collections::HashMap::new());
-                attrs.record(&mut fields);
-                self.0.lock().unwrap().insert(id.into_u64(), fields.0);
-            }
-            fn on_record(&self, id: &Id, values: &Record<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let mut spans = self.0.lock().unwrap();
-                let Some(fields) = spans.get_mut(&id.into_u64()) else { return };
-                let mut recorded = Fields(std::collections::HashMap::new());
-                values.record(&mut recorded);
-                fields.extend(recorded.0);
-            }
-        }
-
-        let spans = Spans::default();
+        let spans = SpanCapture::named("approval.gate");
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(spans.clone()));
         let d = gate_dispatcher().await;
         let requester = PrincipalId::new();
@@ -1262,7 +1228,7 @@ mod tests {
             run_gate(d.kernel(), &caller, cc_spec("trace"), d.kernel.ledger_flows(), &crate::kj::gate_policy::no_config()).await
         }.with_subscriber(dispatch.clone()).await;
         let request_id = pending.ask.expect("gate asks").request_id;
-        spans.0.lock().unwrap().clear();
+        spans.clear();
         answer(&d, &request_id, true);
 
         let mut changed = caller.clone();
@@ -1274,9 +1240,9 @@ mod tests {
         assert!(replay.allowed());
 
         {
-            let spans = spans.0.lock().unwrap();
+            let spans = spans.fields();
             assert_eq!(spans.len(), 1, "only the replay gate span remains captured");
-            let replay = spans.values().next().expect("replay gate span");
+            let replay = spans.first().expect("replay gate span");
             assert_eq!(replay.get("principal.id"), Some(&requester.to_string()));
             assert_eq!(replay.get("actor.id"), Some(&actor.to_string()));
             assert_eq!(replay.get("reviewer.id"), Some(&reviewer.to_string()));
@@ -1284,7 +1250,7 @@ mod tests {
             assert!(!replay.contains_key("actor.name"));
             assert!(!replay.contains_key("reviewer.name"));
         }
-        spans.0.lock().unwrap().clear();
+        spans.clear();
         let mut unassigned = caller;
         unassigned.inv.reviewer_id = None;
         let unavailable = async {
@@ -1299,8 +1265,8 @@ mod tests {
         .with_subscriber(dispatch)
         .await;
         assert_eq!(unavailable.verdict, GateVerdict::Unavailable);
-        let spans = spans.0.lock().unwrap();
-        let fields = spans.values().next().expect("fault gate span");
+        let spans = spans.fields();
+        let fields = spans.first().expect("fault gate span");
         assert!(!fields.contains_key("reviewer.id"), "unassigned reviewer stays unset");
     }
 

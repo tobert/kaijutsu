@@ -266,23 +266,12 @@ impl Classify for SearchArgs {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::register_context_with_doc;
     use crate::kj::test_helpers::*;
     use kaijutsu_types::{
-        BlockKind as TypesBlockKind, ContentType as TypesContentType, ContextId, DocKind,
+        BlockKind as TypesBlockKind, ContentType as TypesContentType, ContextId,
         PrincipalId, Role as TypesRole, Status as TypesStatus,
     };
-
-    fn register_context_with_doc(
-        d: &crate::kj::KjDispatcher,
-        label: Option<&str>,
-        principal: PrincipalId,
-    ) -> ContextId {
-        let ctx = register_context(d, label, None, principal);
-        d.block_store()
-            .create_document(ctx, DocKind::Conversation, None)
-            .expect("create_document");
-        ctx
-    }
 
     fn insert_text_block(
         d: &crate::kj::KjDispatcher,
