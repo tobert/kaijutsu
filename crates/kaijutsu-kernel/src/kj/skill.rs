@@ -32,12 +32,9 @@ impl Classify for SkillArgs {
 
 impl KjDispatcher {
     pub(super) async fn dispatch_skill(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let args = match super::try_parse_cached::<SkillArgs, _, _>(argv) {
+        let args = match super::parse_args::<SkillArgs>("skill", argv) {
             Ok(args) => args,
-            Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => {
-                return KjResult::ok_ephemeral(e.to_string(), ContentType::Plain);
-            }
-            Err(e) => return KjResult::Err(format!("kj skill: {e}")),
+            Err(answer) => return answer,
         };
         let ctx = CallContext::of(caller.inv.clone(), self.kernel().id());
         let result = match args.command {

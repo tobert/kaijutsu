@@ -3163,7 +3163,7 @@ mod verb_help_table_tests {
 
     /// Bare `kj <verb>` does something other than print help.
     const BARE_ACTS: &[&str] = &[
-        "binding", "decide", "drive", "fork", "interrupt", "models", "ping", "skill", "stage",
+        "binding", "decide", "drive", "fork", "interrupt", "models", "ping", "stage",
         "synth", "transport", "wait", "whoami",
     ];
     /// `kj <verb> --help` is refused in a shell that has joined no context.
