@@ -765,6 +765,49 @@ mod tests {
         assert!(gone.is_empty(), "VERBS names verbs that do not write: {gone:?}");
     }
 
+    /// An argument that is covered on one verb, on a verb listed as open, is
+    /// either a new way to the same change or an exception to record here.
+    #[test]
+    fn an_open_verb_takes_no_covered_argument_unrecorded() {
+        let covered: BTreeSet<&str> = VERBS.iter()
+            .filter_map(|(_, rule)| match rule {
+                Rule::Flags { person, .. } => Some(person.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let mut found = BTreeSet::new();
+        for (path, _) in VERBS.iter().filter(|(_, rule)| matches!(rule, Rule::Open)) {
+            let mut command = effect::cached_kj_args_command();
+            for word in path.split(' ') {
+                command = command.find_subcommand(word).unwrap_or_else(|| panic!("no verb `kj {path}`")).clone();
+            }
+            for arg in command.get_arguments().map(|arg| arg.get_id().as_str()) {
+                if covered.contains(arg) {
+                    found.insert((path.to_string(), arg.to_string()));
+                }
+            }
+        }
+        let excepted: BTreeSet<(String, String)> = OPEN_EXCEPTIONS.iter()
+            .map(|(path, arg)| (path.to_string(), arg.to_string())).collect();
+        assert_eq!(found, excepted, "decide the new argument in VERBS, or record why it is open");
+    }
+
+    /// Open verbs that take an argument named like a covered one.
+    const OPEN_EXCEPTIONS: &[(&str, &str)] = &[
+        // Names the model or judge that one call asks; nothing is bound.
+        ("backend decide", "model"),
+        ("decide ask", "model"),
+        ("gate replay", "guardian"),
+        ("gate replay", "model"),
+        // Names the model a price is recorded for.
+        ("price set", "model"),
+        // A standing deny only narrows.
+        ("ledger deny", "remember"),
+        // A stored object to play, not a character's CAS reads.
+        ("play", "cas"),
+    ];
+
     #[test]
     fn a_covered_verb_is_found_by_any_of_its_names_and_help_is_not_covered() {
         let covers = |line: &str| matches!(gated(&clause_argv(line)), Ok(Some(_)));
