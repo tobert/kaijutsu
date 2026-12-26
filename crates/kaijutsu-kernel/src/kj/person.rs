@@ -261,6 +261,22 @@ pub(super) fn flag_decided_verbs() -> Vec<(&'static str, &'static [&'static str]
     }).collect()
 }
 
+/// The one edit the catalog keeper makes without a person: what a provider
+/// says about a model, on a row that exists and that no guardian runs. Every
+/// argument on the command line is in one of these lists, or the call asks.
+struct CatalogEdit {
+    leaf: &'static str,
+    /// Which row is edited.
+    row: [&'static str; 2],
+    inert: &'static [&'static str],
+}
+
+const CATALOG_EDIT: CatalogEdit = CatalogEdit {
+    leaf: "backend model set",
+    row: ["backend", "model"],
+    inert: &["context_window", "max_tokens", "effort", "thinking_budget", "thinking_style"],
+};
+
 /// A parsed invocation of a verb this rule covers.
 struct Gated {
     leaf: String,
@@ -390,7 +406,22 @@ fn rendered(argv: &[String]) -> String {
     std::iter::once("kj".to_string()).chain(words).collect::<Vec<_>>().join(" ")
 }
 
+/// Principals a test treats as the catalog keeper.
+#[cfg(test)]
+pub(super) static TEST_CATALOG_KEEPERS: std::sync::Mutex<Vec<PrincipalId>> = std::sync::Mutex::new(Vec::new());
+
 impl KjDispatcher {
+    /// Whether the caller keeps the model catalog. Nobody does yet: this waits
+    /// for the capability of the human-only config agent, and is where that
+    /// capability is asked for.
+    fn is_catalog_keeper(&self, _caller: &KjCaller) -> bool {
+        #[cfg(test)]
+        if TEST_CATALOG_KEEPERS.lock().unwrap().contains(&_caller.inv.actor_id) {
+            return true;
+        }
+        false
+    }
+
     /// Whether a person is the caller. The rc lifecycle, the kernel itself and
     /// the host's offline `kj` count. A connection holding a key that is not
     /// its principal's `user` key is a bridge or tool, not the person.
@@ -487,6 +518,64 @@ impl KjDispatcher {
         }
     }
 
+    /// Whether `gated` is [`CATALOG_EDIT`]'s edit.
+    async fn is_catalog_edit(&self, gated: &Gated) -> Result<bool, KjResult> {
+        if gated.leaf != CATALOG_EDIT.leaf {
+            return Ok(false);
+        }
+        // The verb's arguments, not the matched ids: those include clap's
+        // groups.
+        let mut command = effect::cached_kj_args_command();
+        for word in CATALOG_EDIT.leaf.split(' ') {
+            let Some(below) = command.find_subcommand(word) else { return Ok(false) };
+            command = below.clone();
+        }
+        let only_inert = command.get_arguments().map(|arg| arg.get_id().as_str()).all(|id| {
+            !gated.given(id) || CATALOG_EDIT.row.contains(&id) || CATALOG_EDIT.inert.contains(&id)
+        });
+        let [backend, model] = CATALOG_EDIT.row.map(|arg| gated.value(arg));
+        let (true, Some(backend), Some(model)) = (only_inert, backend, model) else { return Ok(false) };
+        // Unreadable policy names nobody, so nothing is known to be unjudged.
+        let Ok(config) = super::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await else {
+            return Ok(false);
+        };
+        self.row_exists_and_judges_nothing(&config, backend, model)
+            .map_err(|e| KjResult::Err(format!("kj {}: {e}", gated.leaf)))
+    }
+
+    /// Whether `backend`/`model` has a row and no guardian or judge runs it.
+    fn row_exists_and_judges_nothing(
+        &self, config: &super::gate_policy::GateConfig, backend: &str, model: &str,
+    ) -> crate::kernel_db::KernelDbResult<bool> {
+        let db = self.kernel_db().lock();
+        let Some(backend) = db.get_backend_by_name(backend)? else { return Ok(false) };
+        if !db.list_backend_models(backend.backend_id)?.iter().any(|row| row.model_id == model) {
+            return Ok(false);
+        }
+        let mut bound = Vec::new();
+        for context in db.list_active_contexts()? {
+            bound.extend(db.get_context_guardian(context.context_id)?);
+        }
+        let named = config.referenced_guardian_characters();
+        for sheet in db.list_characters(false)? {
+            let judges = matches!(sheet.rc_dir.as_deref(), Some("guardian" | "judge"))
+                || bound.contains(&sheet.principal_id)
+                || named.iter().any(|(_, name)| *name == sheet.name)
+                || !db.list_characters_using_guardian(sheet.principal_id)?.is_empty();
+            if !judges {
+                continue;
+            }
+            let runs_it = db.get_character_model(sheet.principal_id)?
+                .is_some_and(|row| row.backend_id == backend.backend_id && row.model == model)
+                || db.list_character_slots(sheet.principal_id)?
+                    .iter().any(|row| row.backend_id == backend.backend_id && row.model == model);
+            if runs_it {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The contexts and characters a call names, one line each with the id the
     /// word means now. An omitted target is the context the caller is in.
     fn named(&self, gated: &Gated, caller: &KjCaller) -> Result<Vec<String>, KjResult> {
@@ -550,7 +639,12 @@ impl KjDispatcher {
             }
             "hook add" | "hook remove" => cap(Capability::ConfigWrite, "hook")?,
             "backend set" | "backend remove" | "backend model set" | "backend model remove"
-            | "backend login" | "backend logout" => cap(Capability::ConfigWrite, "backend")?,
+            | "backend login" | "backend logout" => {
+                cap(Capability::ConfigWrite, "backend")?;
+                if self.is_catalog_keeper(caller) && self.is_catalog_edit(gated).await? {
+                    return Ok(Before::Run);
+                }
+            }
             "alias set" | "alias remove" => cap(Capability::ConfigWrite, "alias")?,
             "embedding set" | "embedding off" => cap(Capability::ConfigWrite, "embedding")?,
             "mcp reload" | "mcp restart" => cap(Capability::ConfigWrite, "mcp reload")?,

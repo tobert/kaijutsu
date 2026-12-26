@@ -83,6 +83,10 @@ set`; an ask for a tool call allows that tool call only.
   reviewer's allow does not stand in for a person.
 - **Refusals stay refusals.** The verb's capability checks run first. A caller
   who may not run the verb is told so and no ask opens.
+- **The catalog keeper.** Prepared, and nobody holds it yet: `backend model
+  set` that changes only `context_window`, `max_tokens`, `effort`,
+  `thinking_budget` or `thinking_style` on an existing row no guardian or judge
+  runs would open no ask for the human-only config agent.
 - **Written grants.** `kj rc add` and `rm` under a path the character's
   `config-writes.toml` lists open no ask.
 - **Standing rules.** By the RPC that answers asks, only a person with a `user`

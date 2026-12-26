@@ -904,3 +904,70 @@ async fn a_persons_ask_is_handed_only_to_a_person() {
     rig.d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { root: true, ..character_row(other, "bea") }).unwrap();
     to(other).unwrap();
 }
+
+/// The catalog keeper records what a provider says about a model it already
+/// serves to seats that are not judged by it. Everything else still asks.
+#[tokio::test]
+async fn the_catalog_keeper_edits_only_inert_fields_of_rows_no_guardian_uses() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    {
+        let db = rig.d.kernel_db().lock();
+        let row = |backend: &str, model: &str| {
+            let backend = db.get_backend_by_name(backend).unwrap().unwrap().backend_id;
+            db.set_backend_model(&crate::kernel_db::BackendModelRow {
+                backend_id: backend, model_id: model.into(), context_window: None, extra: None,
+                tunables: Default::default(), embedding_profile: None,
+            }).unwrap();
+        };
+        row("mock", "plain");
+        row("mock", "slotted");
+        // The rig's guardian runs this one as its model.
+        row("mock", "mock-model");
+        let guard = db.get_character_by_name("guard").unwrap().unwrap().principal_id;
+        let backend = db.get_backend_by_name("mock").unwrap().unwrap().backend_id;
+        db.set_character_slot(&crate::kernel_db::CharacterSlotRow {
+            principal_id: guard, role: "distill".into(), backend_id: backend, model: "slotted".into(), max_tokens: None,
+            temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None,
+        }).unwrap();
+    }
+    let run = |line: String| {
+        let rig = &rig;
+        async move {
+            let argv: Vec<String> = line.split(' ').map(String::from).collect();
+            let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+            let done = rig.d.dispatch(&argv, &caller).await;
+            let waited = matches!(&done, KjResult::Err(message) if message.contains("person"));
+            (waited, done)
+        }
+    };
+    let inert = ["--context-window 1000", "--max-tokens 100", "--effort low", "--thinking-budget 10", "--thinking-style auto"];
+    let other = ["--temperature 0.5", "--top-p 0.5", "--extra {}", "--embedding-profile plain", "--clear max-tokens"];
+
+    for flags in inert {
+        let (waited, done) = run(format!("backend model set mock plain {flags}")).await;
+        assert!(waited, "nobody keeps the catalog yet: {done:?}");
+    }
+    crate::kj::person::TEST_CATALOG_KEEPERS.lock().unwrap().push(rig.actor);
+    for flags in inert {
+        let (waited, done) = run(format!("backend model set mock plain {flags}")).await;
+        assert!(!waited, "{flags}: {done:?}");
+    }
+    let (waited, done) = run(format!("backend model set mock plain {}", inert.join(" "))).await;
+    assert!(!waited && done.is_ok(), "{done:?}");
+    for flags in other {
+        for line in [format!("backend model set mock plain {flags}"), format!("backend model set mock plain --max-tokens 100 {flags}")] {
+            let (waited, done) = run(line.clone()).await;
+            assert!(waited, "{line}: {done:?}");
+        }
+    }
+    for line in [
+        "backend model set mock unlisted --max-tokens 100",
+        "backend model set mock mock-model --max-tokens 100",
+        "backend model set mock slotted --max-tokens 100",
+        "backend model remove mock plain",
+        "backend set mock --kind mock --key-optional",
+    ] {
+        let (waited, done) = run(line.to_string()).await;
+        assert!(waited, "{line}: {done:?}");
+    }
+}
