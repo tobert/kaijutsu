@@ -148,7 +148,8 @@ pub enum ClockKind {
 }
 
 /// Outcome of a [`BeatCommand`]: `Ok(Some(detail))` carries a command-specific
-/// detail (e.g. `Delete`'s tombstone name).
+/// detail: `Delete`'s tombstone name, or why a `Detach` that happened could not
+/// save its track.
 pub type BeatAck = Result<Option<String>, String>;
 
 /// Live in-memory snapshot of a track from the beat scheduler.

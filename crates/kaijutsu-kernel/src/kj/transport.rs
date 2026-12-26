@@ -578,6 +578,8 @@ impl KjDispatcher {
                 }
             };
 
+        let detaches = matches!(cmd, BeatCommand::Detach { .. });
+
         // Send and AWAIT the scheduler's verdict so the report reflects what
         // actually happened — not a blind "playing" after a fire-and-forget send
         // that the scheduler silently dropped on an un-attached context.
@@ -588,6 +590,8 @@ impl KjDispatcher {
             );
         };
         match ack_rx.await {
+            // The context is detached, but the track's row was not written.
+            Ok(Ok(Some(reason))) if detaches => KjResult::Err(format!("kj transport: {reason}")),
             // `detail` is `Some(..)` only for a command that carries extra
             // success info the caller couldn't otherwise learn — today,
             // `Delete`'s tombstone name (the scheduler computed it inside the

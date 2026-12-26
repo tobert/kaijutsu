@@ -271,6 +271,10 @@ pub struct BeatScheduler {
     /// there again. An attach never rewinds `KJ_PULSE`, and a page turn that
     /// cannot run puts its context back with the attachment it left with.
     departed: HashMap<(TrackId, ContextId), Attachment>,
+    /// The first write that failed since the last command began.
+    /// [`Self::apply_command`] reports it to the command's caller; a beat path
+    /// has no caller and leaves the log as the report.
+    unsaved: Option<String>,
 }
 
 impl BeatScheduler {
@@ -284,6 +288,7 @@ impl BeatScheduler {
             context_track: HashMap::new(),
             derivers: DeriverRegistry::production(),
             departed: HashMap::new(),
+            unsaved: None,
         }
     }
 
@@ -356,8 +361,15 @@ impl BeatScheduler {
     /// Rebuild committed `ContentType::Abc` cells from the score context for `UseLastGood`
     /// rehydration on restart (derived MIDI siblings are re-derived at the barrier).
     fn reconstruct_score_cells(&self, score_ctx: ContextId, track_id: &TrackId) -> Vec<Cell> {
-        let Ok(blocks) = self.documents.block_snapshots(score_ctx) else {
-            return Vec::new();
+        let blocks = match self.documents.block_snapshots(score_ctx) {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                log::error!(
+                    "beat: track {} starts with no committed phrases: reading its score context {score_ctx} failed: {e}",
+                    track_id.as_str()
+                );
+                return Vec::new();
+            }
         };
         blocks
             .into_iter()
@@ -494,7 +506,13 @@ impl BeatScheduler {
         {
             self.detach(&old, context_id);
             if let Some(db) = self.documents.db() {
-                let _ = db.lock().delete_attachment(old.as_str(), context_id);
+                let deleted = db.lock().delete_attachment(old.as_str(), context_id);
+                if let Err(e) = deleted {
+                    self.note_unsaved(format!(
+                        "beat: failed to delete the attachment {} / {context_id} the context moved from: {e}",
+                        old.as_str()
+                    ));
+                }
             }
         }
         // Register/update the binding (re-attach refreshes the announced attachment).
@@ -511,8 +529,8 @@ impl BeatScheduler {
             })
             .or_insert_with(|| AttachedContext::new(Attachment { pulse: attachment.pulse.max(departed_pulse), ..attachment }));
         self.context_track.insert(context_id, track_id.clone());
-        let _ = self.persist_track(&track_id);
-        let _ = self.persist_attachment(&track_id, context_id);
+        self.persist_track(&track_id);
+        self.persist_attachment(&track_id, context_id);
 
         Ok(())
     }
@@ -549,13 +567,19 @@ impl BeatScheduler {
         Ok(())
     }
 
+    /// Log a failed write and keep it for the command that caused it.
+    fn note_unsaved(&mut self, message: String) {
+        log::error!("{message}");
+        self.unsaved.get_or_insert(message);
+    }
+
     /// Mirror a track's clock state into the `tracks` row.
-    fn persist_track(&self, track_id: &TrackId) -> Result<(), String> {
+    fn persist_track(&mut self, track_id: &TrackId) {
         let Some(track) = self.tracks.get(track_id) else {
-            return Ok(()); // unknown track: nothing to mirror
+            return; // unknown track: nothing to mirror
         };
         let Some(db) = self.documents.db() else {
-            return Ok(()); // db-less store (embedded/test): nothing to persist to.
+            return; // db-less store (embedded/test): nothing to persist to.
         };
         // Playhead is forward-only from `Tick::ZERO`, so the i64 coordinate is
         // non-negative; `Some(..)` once the track exists (it has a real playhead).
@@ -568,24 +592,23 @@ impl BeatScheduler {
             score_context_id: Some(track.score_context),
             clock_kind: track.clock.kind_str().to_string(),
         };
-        db.lock().upsert_track(&row).map_err(|e| {
-            let msg = format!("beat: failed to persist track {}: {e}", track_id.as_str());
-            log::error!("{msg}");
-            msg
-        })
+        let saved = db.lock().upsert_track(&row);
+        if let Err(e) = saved {
+            self.note_unsaved(format!("beat: failed to persist track {}: {e}", track_id.as_str()));
+        }
     }
 
     /// Mirror one context's binding into the `attachments` row — the durable copy a
-    /// fork or rotation successor inherits and a restart re-announces. db-less = no-op; write failure loud-but-tolerable.
-    fn persist_attachment(&self, track_id: &TrackId, context_id: ContextId) -> Result<(), String> {
+    /// fork or rotation successor inherits and a restart re-announces. db-less = no-op.
+    fn persist_attachment(&mut self, track_id: &TrackId, context_id: ContextId) {
         let Some(track) = self.tracks.get(track_id) else {
-            return Ok(());
+            return;
         };
         let Some(ac) = track.attached.get(&context_id) else {
-            return Ok(()); // not attached: nothing to mirror
+            return; // not attached: nothing to mirror
         };
         let Some(db) = self.documents.db() else {
-            return Ok(());
+            return;
         };
         let row = PersistedAttachment {
             track_id: track_id.as_str().to_string(),
@@ -594,14 +617,13 @@ impl BeatScheduler {
             rotate_every_phrases: ac.attachment.rotate.map(|c| c.every),
             ooda_armed: ac.attachment.ooda_armed,
         };
-        db.lock().upsert_attachment(&row).map_err(|e| {
-            let msg = format!(
+        let saved = db.lock().upsert_attachment(&row);
+        if let Err(e) = saved {
+            self.note_unsaved(format!(
                 "beat: failed to persist attachment {} / {context_id}: {e}",
                 track_id.as_str()
-            );
-            log::error!("{msg}");
-            msg
-        })
+            ));
+        }
     }
 
     /// Start or resume a track's clock (`generation` bump invalidates stale heap entries).
@@ -611,6 +633,8 @@ impl BeatScheduler {
             return;
         };
         if track.playing {
+            // A retry after a failed save must not report success unsaved.
+            self.persist_track(track_id);
             return;
         }
         track.playing = true;
@@ -621,7 +645,7 @@ impl BeatScheduler {
         let last = track.last_fire_scheduled;
         let next = track.clock.next_fire(last, now);
         self.heap.push(Reverse((next, track_id.clone(), generation)));
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
     }
 
     /// Publish a contentless `RENDER_FLUSH_MIME` cue to drop buffered speculation-lead
@@ -650,7 +674,7 @@ impl BeatScheduler {
         if let Some(ctx) = flush_ctx {
             self.publish_render_flush(ctx);
         }
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
     }
 
     /// `kj transport pause` — see [`Self::hold`].
@@ -679,7 +703,7 @@ impl BeatScheduler {
                 ),
             }
         }
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
     }
 
     /// Switch the track's beat driver, carrying over the current period.
@@ -703,7 +727,7 @@ impl BeatScheduler {
                 );
             }
         }
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
     }
 
     /// Apply an observer clock reference to the sender's track (drops stale >5s stamps).
@@ -776,7 +800,7 @@ impl BeatScheduler {
         {
             ac.attachment.ooda_armed = armed;
         }
-        let _ = self.persist_attachment(track_id, context_id);
+        self.persist_attachment(track_id, context_id);
     }
 
     /// Set (or clear) an attached context's rotate cadence in phrases (`0` -> `None`).
@@ -791,7 +815,7 @@ impl BeatScheduler {
         {
             ac.attachment.rotate = every.filter(|c| c.every > 0);
         }
-        let _ = self.persist_attachment(track_id, context_id);
+        self.persist_attachment(track_id, context_id);
     }
 
     /// Unbind a context from a track in memory only.
@@ -804,7 +828,7 @@ impl BeatScheduler {
             self.departed.insert((track_id.clone(), context_id), left.attachment);
         }
         // Persist playhead on detach so a rotation gap crash doesn't re-seed stale.
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
         let other = self
             .tracks
             .iter()
@@ -1677,6 +1701,27 @@ impl BeatScheduler {
 
     /// Apply one transport command synchronously (nonblocking; rc runs on the kernel runtime).
     fn apply_command(&mut self, command: BeatCommand) -> BeatAck {
+        self.unsaved = None;
+        // Delete reports its own write failures; the saves it makes on the
+        // way are of a track it then removes.
+        let deletes = matches!(command, BeatCommand::Delete { .. });
+        let detaches = matches!(command, BeatCommand::Detach { .. });
+        let ack = self.run_command(command);
+        let Some(failure) = self.unsaved.take().filter(|_| !deletes) else {
+            return ack;
+        };
+        let report = format!(
+            "the change is in effect but was not saved, so a kernel restart would lose it: {failure}"
+        );
+        match ack {
+            // A rotation detaches too, and must see the detach that happened.
+            Ok(_) if detaches => Ok(Some(report)),
+            Ok(_) => Err(report),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
+    fn run_command(&mut self, command: BeatCommand) -> BeatAck {
         match command {
             BeatCommand::Attach { track, context_id, attachment, policy } => {
                 self.attach(track, context_id, attachment, policy).map(|()| None)
@@ -3729,13 +3774,23 @@ mod tests {
         kaijutsu_kernel::block_store::DbHandle,
         ContextId,
     ) {
+        db_backed_kernel_and_docs_in(kaijutsu_kernel::kernel_db::KernelDb::temporary().unwrap()).await
+    }
+
+    async fn db_backed_kernel_and_docs_in(
+        db: kaijutsu_kernel::kernel_db::KernelDb,
+    ) -> (
+        Arc<Kernel>,
+        SharedBlockStore,
+        kaijutsu_kernel::block_store::DbHandle,
+        ContextId,
+    ) {
         use kaijutsu_kernel::block_store::shared_block_store_with_db;
-        use kaijutsu_kernel::kernel_db::{ContextRow, KernelDb};
+        use kaijutsu_kernel::kernel_db::ContextRow;
         use kaijutsu_types::ContextState;
 
         let kernel = Arc::new(Kernel::new_ephemeral("test").await);
-        let db: kaijutsu_kernel::block_store::DbHandle =
-            Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()));
+        let db: kaijutsu_kernel::block_store::DbHandle = Arc::new(parking_lot::Mutex::new(db));
         let principal = PrincipalId::new();
         let ctx = ContextId::new();
         let ws_id = {
@@ -4494,6 +4549,97 @@ mod tests {
         db.lock().archive_context(ctx).unwrap();
         sched.fire_rotate(&track_id, ctx);
         assert!(sched.track_of(ctx).is_none(), "an archived context is not attached again");
+    }
+
+    /// Make every write to the tracks and attachments tables of the database at
+    /// `path` fail, as a full disk would. Reads keep working.
+    fn refuse_saves(path: &std::path::Path) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        for table in ["tracks", "attachments"] {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER refuse_{table}_{op} BEFORE {op} ON {table}
+                     BEGIN SELECT RAISE(ABORT, 'save refused'); END;"
+                ))
+                .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kj_transport_reports_a_track_it_could_not_save() {
+        use kaijutsu_kernel::kj::KjCaller;
+        use kaijutsu_kernel::invocation::Invocation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        let (kernel, documents, db, ctx) =
+            db_backed_kernel_and_docs_in(kaijutsu_kernel::kernel_db::KernelDb::open(&path).unwrap()).await;
+        let dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new(
+            kernel.drift().clone(),
+            documents.clone(),
+            db.clone(),
+            kernel.clone(),
+        ));
+        dispatcher.set_self_arc();
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let track = TrackId::new("bass").unwrap();
+        sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        kernel.set_beat_ingress(tx);
+        refuse_saves(&path);
+
+        let principal = PrincipalId::new();
+        let mut caller = KjCaller::new(Invocation::new(principal, Some(ctx), kaijutsu_types::SessionId::new()));
+        caller.privileged = true;
+        let commands = async {
+            for line in [
+                "play --track bass",
+                // Already playing: the retry must not claim the save worked.
+                "play --track bass",
+                "tempo 90 --track bass",
+                "pause --track bass",
+                "stop --track bass",
+                "clock modeled --track bass",
+                "ooda off --track bass",
+                "rotate --every 4 --track bass",
+                "attach --track bass",
+                "detach --track bass",
+            ] {
+                let argv: Vec<String> = std::iter::once("transport")
+                    .chain(line.split(' '))
+                    .map(str::to_string)
+                    .collect();
+                let result = dispatcher.dispatch(&argv, &caller).await;
+                assert!(!result.is_ok(), "{line} claimed success: {}", result.message());
+                assert!(
+                    result.message().contains("not saved") && result.message().contains("save refused"),
+                    "{line}: {}",
+                    result.message()
+                );
+            }
+        };
+        tokio::select! {
+            _ = sched.run(rx) => panic!("the scheduler stopped"),
+            _ = commands => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_does_not_stop_the_beat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        let (kernel, documents, _db, ctx) =
+            db_backed_kernel_and_docs_in(kaijutsu_kernel::kernel_db::KernelDb::open(&path).unwrap()).await;
+        let mut sched = BeatScheduler::new(kernel, documents);
+        let track = TrackId::new("bass").unwrap();
+        sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+        refuse_saves(&path);
+        let now = Instant::now();
+        sched.play(&track, now);
+        sched.fire_due(now + Duration::from_secs(1));
+        assert!(sched.snapshot_tracks()[0].playing);
+        assert_eq!(sched.snapshot_tracks()[0].beat_count, 1);
     }
 
     /// A move to a new track that fails leaves the context on its old track,
