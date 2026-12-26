@@ -26,15 +26,20 @@ use super::{KjCaller, KjDispatcher, KjResult};
 /// Maximum interval between state reads while no turn event arrives.
 const QUIET: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Parse `--timeout <duration>` into whole seconds: a bare integer (`120`)
-/// or an explicit `s` suffix (`90s`) for compatibility, or `kj ledger list
-/// --since`'s own integer+unit grammar (`20m`, `2h`, `7d`) reused rather than
-/// duplicated — see [`super::ledger::parse_since_duration_ms`].
+/// How much of an enclosing shell call's `timeout_ms` budget `kj wait` leaves
+/// for the shell to turn its status into a result before the shell's own
+/// timer cancels the command.
+const SHELL_DEADLINE_MARGIN: Duration = Duration::from_millis(100);
+
+/// Parse `--timeout <duration>` into whole seconds: a bare integer (`120`, or
+/// `0` for an instant poll) or an explicit `s` suffix (`90s`, `0s`), or
+/// `kj ledger list --since`'s own integer+unit grammar (`20m`, `2h`, `7d`)
+/// reused rather than duplicated — see [`super::ledger::parse_since_duration_ms`].
 fn parse_timeout_seconds(s: &str) -> Result<u64, String> {
     let bad = || {
         format!(
             "kj wait: invalid --timeout {s:?} — use an integer number of seconds, an integer \
-             followed by s, or by m/h/d, e.g. 90, 90s, 20m, 2h, 7d"
+             followed by s, or by m/h/d, e.g. 0, 90, 90s, 20m, 2h, 7d"
         )
     };
     if s.is_empty() {
@@ -44,12 +49,23 @@ fn parse_timeout_seconds(s: &str) -> Result<u64, String> {
         return s.parse::<u64>().map_err(|_| bad());
     }
     if let Some(digits) = s.strip_suffix('s') {
-        return digits.parse::<u64>().map_err(|_| bad()).and_then(|n| {
-            if n == 0 { Err(bad()) } else { Ok(n) }
-        });
+        return digits.parse::<u64>().map_err(|_| bad());
     }
     let ms = super::ledger::parse_since_duration_ms(s).map_err(|_| bad())?;
     Ok((ms / 1000) as u64)
+}
+
+/// The longest `kj wait` may park for a requested timeout of `seconds`,
+/// clamped below the enclosing shell call's kill deadline when there is one.
+/// Without a shell deadline (a person's own shell, rc, tests) the request is
+/// honored exactly.
+fn wait_budget(seconds: u64, caller: &KjCaller) -> Duration {
+    let requested = Duration::from_secs(seconds);
+    let Some(deadline) = caller.inv.shell_deadline else {
+        return requested;
+    };
+    let available = deadline.saturating_duration_since(Instant::now());
+    requested.min(available.saturating_sub(SHELL_DEADLINE_MARGIN))
 }
 
 /// What a tail entry may carry.
@@ -113,7 +129,7 @@ pub(crate) struct WaitArgs {
     /// Report only blocks after this block ID, or resume `--from` from its returned cursor.
     #[arg(long)]
     since: Option<String>,
-    /// Stop waiting after this long and report status `running` with current observations (`120`, `90s`, `20m`, `2h`, `7d`).
+    /// Stop waiting after this long and report status `running` with current observations (`120`, `90s`, `20m`, `2h`, `7d`). `0` polls once and returns at once.
     #[arg(long, default_value_t = 120, value_parser = parse_timeout_seconds)]
     timeout: u64,
     /// Keep at most this many blocks in the tail, newest kept.
@@ -298,18 +314,28 @@ impl KjDispatcher {
         };
 
         if let Some(seconds) = parsed.timer {
+            let budget = wait_budget(seconds, caller);
+            let clamped = budget < Duration::from_secs(seconds);
             return tokio::select! {
                 biased;
                 _ = caller.cancel.cancelled() => KjResult::Err("kj wait: cancelled".into()),
-                _ = tokio::time::sleep(Duration::from_secs(seconds)) => KjResult::ok_ephemeral_with_data(
-                    format!("Timer elapsed after {seconds}s"), ContentType::Plain,
-                    serde_json::json!({"kind":"timer", "status":"elapsed", "seconds":seconds}),
-                ),
+                _ = tokio::time::sleep(budget) => if clamped {
+                    KjResult::ok_ephemeral_with_data(
+                        "Timeout reached.".to_string(), ContentType::Plain,
+                        serde_json::json!({"kind":"timer", "status":"timeout", "seconds":seconds,
+                            "elapsed_ms": budget.as_millis() as u64}),
+                    )
+                } else {
+                    KjResult::ok_ephemeral_with_data(
+                        format!("Timer elapsed after {seconds}s"), ContentType::Plain,
+                        serde_json::json!({"kind":"timer", "status":"elapsed", "seconds":seconds}),
+                    )
+                },
             };
         }
 
         if parsed.from.is_some() || parsed.topic.is_some() {
-            let Some(deadline) = Instant::now().checked_add(Duration::from_secs(parsed.timeout)) else {
+            let Some(deadline) = Instant::now().checked_add(wait_budget(parsed.timeout, caller)) else {
                 return KjResult::Err("kj wait: --timeout is too large".into());
             };
             let schedule = super::wait_schedule::Schedule::new(Instant::now(), deadline, parsed.adaptive);
@@ -334,14 +360,14 @@ impl KjDispatcher {
         if let Some(operation) = parsed.operation.as_deref() {
             let home = self.kernel_db().lock().actor_check_home(&caller.inv, operation);
             match home {
-                Ok(Some(home)) if Some(target) == caller.inv.context_id => return self.wait_for_work(home, &parsed).await,
+                Ok(Some(home)) if Some(target) == caller.inv.context_id => return self.wait_for_work(home, &parsed, caller).await,
                 Ok(Some(_)) => return KjResult::Err("kj wait: read actor checks from the current context, without a target".into()),
                 Err(e) => return KjResult::Err(format!("kj wait: {e}")),
                 Ok(None) => {}
             }
         }
         if parsed.operation.is_some() || parsed.ask.is_some() || parsed.job.is_some() {
-            return self.wait_for_work(target, &parsed).await;
+            return self.wait_for_work(target, &parsed, caller).await;
         }
 
         // Subscribe BEFORE the first read of the log. A turn can finish between
@@ -356,7 +382,7 @@ impl KjDispatcher {
 
         let since_key = parsed.since.clone();
         let started = std::time::Instant::now();
-        let deadline = started + std::time::Duration::from_secs(parsed.timeout);
+        let deadline = started + wait_budget(parsed.timeout, caller);
         let mut terminal: Option<(&str, String, Option<String>)> = None;
         let mut bus_open = true;
 
@@ -494,8 +520,11 @@ impl KjDispatcher {
         let mut sub = subscribe();
         let timeout = |after| {
             let cursor = cursor(after);
-            KjResult::ok_ephemeral_with_data(format!("No drift from {sender_name}; cursor: {cursor}"), ContentType::Plain,
-                serde_json::json!({"kind":"drift", "status":"timeout", "sender":sender_name, "cursor":cursor}))
+            KjResult::ok_ephemeral_with_data(
+                format!("No drift from {sender_name}; cursor: {cursor}\nTimeout reached."),
+                ContentType::Plain,
+                serde_json::json!({"kind":"drift", "status":"timeout", "sender":sender_name, "cursor":cursor}),
+            )
         };
         let cancelled = || KjResult::Err("kj wait: cancelled".into());
         loop {
@@ -561,9 +590,9 @@ impl KjDispatcher {
 
     /// Render the outcome: a compact human line plus the structured payload a
     /// delegating player reads.
-    async fn wait_for_work(&self, context_id: kaijutsu_types::ContextId, args: &WaitArgs) -> KjResult {
+    async fn wait_for_work(&self, context_id: kaijutsu_types::ContextId, args: &WaitArgs, caller: &KjCaller) -> KjResult {
         let started = std::time::Instant::now();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(args.timeout);
+        let deadline = tokio::time::Instant::now() + wait_budget(args.timeout, caller);
         let mut ledger = self.kernel().ledger_flows().subscribe("ledger.changed");
         loop {
             let mut outcome = None;
@@ -614,6 +643,9 @@ impl KjDispatcher {
                 let mut message = format!("{kind} {id}: {status}");
                 if settled && let Some(outcome) = outcome {
                     message.push_str(&outcome);
+                }
+                if timed_out {
+                    message.push_str("\nTimeout reached.");
                 }
                 return KjResult::ok_with_data(
                     message,
@@ -720,6 +752,9 @@ impl KjDispatcher {
                 elapsed_ms as f64 / 1000.0
             ),
         }];
+        if resolved_by == "timeout" {
+            lines.push("Timeout reached.".into());
+        }
         if let Some((status, feedback)) = &verdict {
             lines.push(format!("done: {status} — {feedback}"));
         }
@@ -771,6 +806,8 @@ mod tests {
 
     #[test]
     fn timeout_accepts_bare_seconds_explicit_s_and_the_ledger_since_grammar() {
+        assert_eq!(parse_timeout_seconds("0"), Ok(0));
+        assert_eq!(parse_timeout_seconds("0s"), Ok(0));
         assert_eq!(parse_timeout_seconds("120"), Ok(120));
         assert_eq!(parse_timeout_seconds("90s"), Ok(90));
         assert_eq!(parse_timeout_seconds("20m"), Ok(1200));
@@ -781,7 +818,6 @@ mod tests {
     #[test]
     fn timeout_rejects_garbage_loudly() {
         assert!(parse_timeout_seconds("").is_err());
-        assert!(parse_timeout_seconds("0s").is_err());
         assert!(parse_timeout_seconds("5x").is_err());
         assert!(parse_timeout_seconds("-1").is_err());
     }

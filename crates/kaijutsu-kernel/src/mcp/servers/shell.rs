@@ -45,7 +45,8 @@ pub struct ShellParams {
     pub stdin: Option<String>,
     /// Return immediately with an operation ID instead of waiting. Default
     /// `false` (waits for completion). Use `true` for long-running work, then
-    /// collect results with `kj wait --operation '<id>'`. `read_shell_operation`
+    /// collect results with `kj wait --operation '<id>'` (add `--timeout <secs>`
+    /// for a short peek; `--timeout 0` polls once). `read_shell_operation`
     /// is not loaded by default: load it with
     /// `kj tool load 'read_shell_operation'` to page stdout and stderr.
     #[serde(default)]
@@ -552,7 +553,9 @@ fn result_contract(limit: PreviewLimit) -> String {
          step:\n\
          - `[exit N]`: the command failed.\n\
          - `[rejected: the program did not run]`: kaish refused it.\n\
-         - `[running in the background: operation ID]`\n\
+         - `[running in the background: operation ID]`: \
+          `kj wait --operation '<id>' --timeout <secs>` (`0` polls once); \
+          a timeout reports `running`, exit 0.\n\
          - `[cwd now DIR]`\n\
          - `[warning: …]`: fix it first.\n\
          - `[output truncated: …]`: output over {} KiB keeps its first {} KiB \
@@ -921,14 +924,20 @@ impl McpServerLike for ShellServer {
         };
         let shell_name = if self.read_only { "model-shell-ro" } else { "model-shell" };
         let shell_policy = if self.read_only { ShellPolicy::ReadOnly } else { ShellPolicy::Agent };
+        let timeout = resolve_command_timeout(parsed.timeout_ms, dispatcher.kernel().timeouts())
+            .map_err(|message| McpError::InvalidParams(serde::de::Error::custom(message)))?;
+        // A foreground shell call is cancelled at `timeout`; `kj wait` ends
+        // just before that so a wait that exhausts the budget reports its
+        // status cleanly. A background call is not bound by `timeout`.
+        let shell_deadline = (!parsed.run_in_background)
+            .then(|| tokio::time::Instant::now() + timeout);
         let built = EmbeddedKaish::for_context_with_origin(
-            &dispatcher, shell_name, identity, shell_policy, cwd_source, semantic_index, block_source, shell_origin,
+            &dispatcher, shell_name, identity, shell_policy, cwd_source, semantic_index, block_source,
+            shell_origin, shell_deadline,
         )
         .await;
         let kaish = built.map_err(|e| McpError::Protocol(format!("materialize context shell: {e}")))?;
 
-        let timeout = resolve_command_timeout(parsed.timeout_ms, dispatcher.kernel().timeouts())
-            .map_err(|message| McpError::InvalidParams(serde::de::Error::custom(message)))?;
         crate::runtime::tool_command::ToolCommand {
             slot, admission,
             kernel: dispatcher.kernel().clone(), broker, kaish, params, call: ctx.clone(),
@@ -1508,7 +1517,7 @@ mod tests {
         assert!(body["stdout"].as_str().unwrap_or_default().contains("before-the-limit"), "{body}");
         assert!(!body["stdout"].as_str().unwrap_or_default().contains("after-the-limit"), "{body}");
         let stderr = body["stderr"].as_str().unwrap_or_default();
-        assert!(stderr.contains("timeout_ms") && stderr.contains("500"), "names the limit: {body}");
+        assert!(stderr.contains("killed after timeout_ms 500:"), "names the limit: {body}");
     }
 
     /// A timeout above the kernel's maximum is refused with the maximum, not
@@ -3653,6 +3662,87 @@ mod tests {
         assert!(streams_of(&result).contains("default-run-in-background"));
         assert!(body_of(&result)["operation_id"].is_null(),
             "a call that omits run_in_background must not mint an operation receipt");
+    }
+
+    /// A running operation receipt in `context` that occupies no runtime worker
+    /// thread, so the `shell` call under test gets one immediately.
+    fn running_operation(
+        d: &Arc<crate::kj::KjDispatcher>,
+        context: ContextId,
+        principal: PrincipalId,
+    ) -> String {
+        d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
+        let call = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        crate::runtime::tool_command::create_operation(d.kernel(), &call, "sleep 30", None)
+            .expect("register a running operation")
+            .operation_id
+    }
+
+    /// A `kj wait` inside a shell call with a short `timeout_ms` must return
+    /// its status cleanly, not be killed by the shell harness. The outer shell
+    /// timeout is a budget for the wait to finish inside, not a failure.
+    ///
+    /// Falsified before the fix: `kj wait`'s default 120s deadline outlived
+    /// `timeout_ms: 250`, so the shell killed it as an error with
+    /// `killed after timeout_ms 250: pass a larger timeout_ms ...`.
+    #[tokio::test]
+    async fn wait_inside_a_short_shell_timeout_returns_status_not_a_kill() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("wait-budget"), None, principal);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(context, binding).await.unwrap();
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        let operation_id = running_operation(&d, context, principal);
+
+        let mut params = call(&format!("kj wait --operation '{operation_id}'"));
+        params.arguments["timeout_ms"] = serde_json::json!(250);
+        let started = std::time::Instant::now();
+        let result = broker
+            .call_tool(params, &cc, CancellationToken::new())
+            .await
+            .expect("a wait that reaches its budget is a result, not a fault");
+        let body = body_of(&result);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "the wait obeyed its budget: {:?}", started.elapsed());
+        assert!(!result.is_error, "a wait timeout is clean, not an error: {body}");
+        assert_eq!(body["status"], serde_json::json!("done"), "the kj wait command itself succeeded: {body}");
+        assert_eq!(body["exit_code"], serde_json::json!(0), "{body}");
+        let stdout = body["stdout"].as_str().unwrap_or_default();
+        assert!(stdout.contains(&format!("operation {operation_id}: running")), "status readout missing: {body}");
+        assert!(stdout.contains("Timeout reached."), "a crisp timeout note, not an error trace: {body}");
+        let stderr = body["stderr"].as_str().unwrap_or_default();
+        assert!(!stderr.contains("killed after timeout_ms"), "must not be killed as an error: {body}");
+        assert!(!stderr.contains("pass a larger timeout_ms"), "{body}");
+    }
+
+    /// `--timeout 0` is an instant poll: it reports a running operation with
+    /// exit 0 and no error envelope.
+    #[tokio::test]
+    async fn wait_timeout_zero_polls_without_blocking_or_error() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("wait-zero"), None, principal);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(context, binding).await.unwrap();
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        let operation_id = running_operation(&d, context, principal);
+
+        let started = std::time::Instant::now();
+        let result = broker
+            .call_tool(call(&format!("kj wait --operation '{operation_id}' --timeout 0")), &cc, CancellationToken::new())
+            .await
+            .unwrap();
+        let body = body_of(&result);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "zero timeout must not block: {:?}", started.elapsed());
+        assert!(!result.is_error, "{body}");
+        assert_eq!(body["status"], serde_json::json!("done"), "{body}");
+        assert_eq!(body["exit_code"], serde_json::json!(0), "{body}");
+        let stdout = body["stdout"].as_str().unwrap_or_default();
+        assert!(stdout.contains(&format!("operation {operation_id}: running")), "{body}");
+        assert!(stdout.contains("Timeout reached."), "{body}");
+        assert_eq!(body["stderr"], serde_json::json!(""), "a normal timeout writes no stderr block: {body}");
     }
 
     #[test]

@@ -119,6 +119,12 @@ pub struct Invocation {
     /// Recursion depth from rc lifecycle dispatch (capped at `MAX_RC_DEPTH`
     /// in `rc/mod.rs`).
     pub rc_depth: u8,
+    /// When this command runs inside a kernel shell call with a finite outer
+    /// timeout, the instant that call's harness will cancel it. `kj wait`
+    /// ends its own wait just before this, so a wait that exhausts the shell
+    /// budget returns its status instead of being killed. Never derived from
+    /// shell variables.
+    pub(crate) shell_deadline: Option<tokio::time::Instant>,
 }
 
 impl Invocation {
@@ -136,7 +142,15 @@ impl Invocation {
             shell_origin: None,
             trace: TraceContext::empty(),
             rc_depth: 0,
+            shell_deadline: None,
         }
+    }
+
+    /// Attach the enclosing shell call's kill deadline. Only the real shell
+    /// builder supplies one; it is not read back from shell variables.
+    pub(crate) fn with_shell_deadline(mut self, deadline: Option<tokio::time::Instant>) -> Self {
+        self.shell_deadline = deadline;
+        self
     }
 
     pub(crate) fn bind_turn(&mut self, turn: TurnId, epoch: Option<i64>) {
