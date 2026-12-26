@@ -169,7 +169,17 @@ async fn error_for_status(response: reqwest::Response, key: &Secret) -> LlmResul
     Err(map_status(status, key.redact(detail)))
 }
 
+/// Map a failing HTTP status onto [`LlmError`]. Gemini has no code for a full
+/// context: it is a 400 whose message says "The input token count (N) exceeds
+/// the maximum number of tokens allowed (M)."
 fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
+    let full = || {
+        let said = detail.to_ascii_lowercase();
+        said.contains("input token count") && said.contains("exceeds the maximum number of tokens")
+    };
+    if status.as_u16() == 400 && full() {
+        return LlmError::ContextFull(detail);
+    }
     LlmError::from_http_status(status.as_u16(), detail)
 }
 
@@ -471,6 +481,35 @@ mod tests {
             let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("{what}") };
             assert!(!error.to_string().contains(KEY) && error.message.contains("[redacted]"), "{what}: {error}");
         }
+    }
+
+
+    /// Gemini answers a full context with a 400 whose message says the input
+    /// token count exceeds the maximum.
+    ///
+    /// Falsified by `InvalidRequest` for that message, or `ContextFull` for
+    /// another 400 or for a rate limit that counts tokens.
+    #[tokio::test]
+    async fn a_full_context_is_told_from_an_invalid_request() {
+        use kaijutsu_council::test_server::reply;
+        let message = "The input token count (35868) exceeds the maximum number of tokens allowed (32768).";
+        let refused = |code: u16, status: &str, message: &str| {
+            reply(code, format!(r#"{{"error": {{"code": {code}, "status": "{status}", "message": "{message}"}}}}"#))
+        };
+        let (base, _) = serve(vec![
+            refused(400, "INVALID_ARGUMENT", message),
+            refused(400, "INVALID_ARGUMENT", "bad tool schema"),
+            refused(429, "RESOURCE_EXHAUSTED", message),
+        ])
+        .await;
+        let client = Client::new("gemini", "k").unwrap().with_base_url(&base);
+        let open = || client.stream(BuildOpts::new("gemini-2.5-flash", 1024), vec![Message::user("hi")]);
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::ContextFull(m) if m.contains("35868")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::InvalidRequest(_)), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
     }
 
 }

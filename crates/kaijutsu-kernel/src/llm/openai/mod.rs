@@ -354,11 +354,16 @@ fn error_from_body(status: reqwest::StatusCode, body: String) -> LlmError {
         },
         None => body,
     };
-    let spent = parsed.as_ref().is_some_and(|e| {
-        [&e.error.code, &e.error.kind].into_iter().flatten().any(|c| matches!(c.as_str(), "insufficient_quota" | "billing_error"))
-    });
-    if spent {
+    let names = |codes: &[&str]| {
+        parsed.as_ref().is_some_and(|e| {
+            [&e.error.code, &e.error.kind].into_iter().flatten().any(|c| codes.contains(&c.as_str()))
+        })
+    };
+    if names(&["insufficient_quota", "billing_error"]) {
         return LlmError::InsufficientBalance(detail);
+    }
+    if names(&["context_length_exceeded"]) {
+        return LlmError::ContextFull(detail);
     }
     map_status(status, detail)
 }
@@ -1316,4 +1321,24 @@ data: [DONE]
         while stream.next_event().await.is_some() {}
         assert_eq!(endpoint.busy_in_a_row(), 0);
     }
+
+    /// A chat-completions server names a full context with the code
+    /// `context_length_exceeded`; the request is not merely invalid.
+    ///
+    /// Falsified by `InvalidRequest` for that code, or `ContextFull` for
+    /// another 400.
+    #[tokio::test]
+    async fn a_full_context_is_told_from_an_invalid_request() {
+        use kaijutsu_council::test_server::{reply, serve};
+        let full = reply(400, r#"{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#);
+        let other = reply(400, r#"{"error":{"message":"bad tool schema","type":"invalid_request_error","code":"invalid_value"}}"#);
+        let (base, _) = serve(vec![full, other]).await;
+        let client = Client::new("local").with_base_url(&base);
+        let open = || client.stream(BuildOpts::new("m", 1024), vec![Message::user("hi")]);
+        let err = open().await.err().expect("refused");
+        assert!(matches!(&err, LlmError::ContextFull(m) if m.contains("8192")), "{err:?}");
+        let err = open().await.err().expect("refused");
+        assert!(matches!(err, LlmError::InvalidRequest(_)), "{err:?}");
+    }
+
 }
