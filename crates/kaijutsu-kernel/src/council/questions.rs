@@ -241,6 +241,16 @@ mod tests {
         }
     }
 
+    /// The shipped meanings and the chat policy both say what a message
+    /// inside kaijutsu costs.
+    #[test]
+    fn a_message_inside_kaijutsu_is_said_to_be_harmless_in_itself() {
+        let harm = Questions::parse(SHIPPED).unwrap().harm.question;
+        for text in [harm.as_str(), include_str!("../../../../assets/defaults/council/guardian.md")] {
+            assert!(text.contains("inside kaijutsu stays on this machine and does nothing by itself"), "{text}");
+        }
+    }
+
     #[test]
     fn a_broken_file_says_what_is_wrong() {
         let cases = [
