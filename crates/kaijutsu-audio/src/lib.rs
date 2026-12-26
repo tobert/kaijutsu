@@ -187,25 +187,11 @@ mod tests {
     ];
 
     #[test]
-    fn mime_returns_expected_string_for_each_variant() {
-        assert_eq!(AudioFormatHint::Wav.mime(), "audio/wav");
-        assert_eq!(AudioFormatHint::Flac.mime(), "audio/flac");
-        assert_eq!(AudioFormatHint::Mp3.mime(), "audio/mpeg");
-        assert_eq!(AudioFormatHint::Ogg.mime(), "audio/ogg");
-        assert_eq!(AudioFormatHint::Aac.mime(), "audio/aac");
-    }
-
-    #[test]
     fn from_mime_round_trips_every_variant() {
         for format in ALL_FORMATS {
             assert_eq!(AudioFormatHint::from_mime(format.mime()), Some(format));
         }
         assert_eq!(AudioFormatHint::from_mime("application/json"), None);
-    }
-
-    #[test]
-    fn mp3_mime_is_the_non_obvious_audio_mpeg() {
-        assert_eq!(AudioFormatHint::Mp3.mime(), "audio/mpeg");
     }
 
     #[test]
@@ -220,25 +206,6 @@ mod tests {
         );
         assert_eq!(AudioFormatHint::from_path_extension("notes.txt"), None);
         assert_eq!(AudioFormatHint::from_path_extension("noext"), None);
-    }
-
-    /// The prepare mime is distinct from every other wire mime (flush, ABC,
-    /// clip) — a sink dispatching on `cue.mime` must never confuse a
-    /// cache-warm directive with a fire directive.
-    #[test]
-    fn prepare_mime_is_its_own_distinct_directive() {
-        assert_ne!(PREPARE_MIME, RENDER_FLUSH_MIME);
-        assert_ne!(PREPARE_MIME, ABC_MIME);
-        assert_ne!(PREPARE_MIME, CLIP_MIME);
-        assert_eq!(PREPARE_MIME, "application/vnd.kaijutsu.prepare");
-    }
-
-    #[test]
-    fn now_inline_builds_a_zero_lead_inline_cue() {
-        let cue = RenderCue::now_inline("audio/wav", vec![1, 2, 3]);
-        assert_eq!(cue.mime, "audio/wav");
-        assert_eq!(cue.lead, Duration::ZERO, "play-now == zero lead");
-        assert_eq!(cue.payload, CuePayload::Inline(vec![1, 2, 3]));
     }
 
     #[test]

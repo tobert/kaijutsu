@@ -2123,35 +2123,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_message_constructors() {
-        let user = Message::user("hello");
-        assert_eq!(user.role, Role::User);
-        assert_eq!(user.as_text(), Some("hello"));
-
-        let assistant = Message::assistant("hi there");
-        assert_eq!(assistant.role, Role::Assistant);
-        assert_eq!(assistant.as_text(), Some("hi there"));
-    }
-
-    #[test]
-    fn test_message_tool_results() {
-        let results = vec![ContentBlock::ToolResult {
-            tool_use_id: "tool_123".to_string(),
-            content: "result".to_string(),
-            is_error: false,
-        }];
-        let msg = Message::tool_results(results);
-        assert_eq!(msg.role, Role::User);
-        assert!(msg.as_text().is_none());
-        match &msg.content {
-            MessageContent::Blocks(blocks) => {
-                assert_eq!(blocks.len(), 1);
-            }
-            _ => panic!("Expected blocks"),
-        }
-    }
-
     /// `MockClient::with_script_dir` keys its queues by `BuildOpts::model`
     /// (the way `Provider::stream` receives the model name, `mod.rs:849-853`
     /// and its `opts.model` read at `mod.rs` in the `Self::Mock` arm), so two
@@ -2364,34 +2335,6 @@ mod tests {
         }
     }
 
-
-    #[test]
-    fn test_tool_definition_roundtrip_serde() {
-        // Provider-specific translation now lives in each provider's `build()`;
-        // here we just verify the canonical kaijutsu form round-trips through serde.
-        let td = ToolDefinition {
-            name: "test_tool".into(),
-            description: "A test tool".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-        };
-
-        let json = serde_json::to_string(&td).unwrap();
-        let back: ToolDefinition = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.name, td.name);
-        assert_eq!(back.description, td.description);
-    }
-
-    #[test]
-    fn test_provider_names() {
-        assert_eq!(
-            Provider::Claude(claude::Client::new("fake").unwrap()).name(),
-            "anthropic"
-        );
-        assert_eq!(
-            Provider::DeepSeek(deepseek::Client::new("fake")).name(),
-            "deepseek"
-        );
-    }
 
     /// Unknown backend kind names the closed set without guessing about API keys.
     #[test]

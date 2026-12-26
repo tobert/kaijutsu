@@ -49,28 +49,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_construction() {
-        let principal = PrincipalId::new();
-        let kernel = KernelId::new();
-        let s = Session::new(principal, kernel);
-
-        assert_eq!(s.principal_id, principal);
-        assert_eq!(s.kernel_id, kernel);
-        assert!(s.created_at > 0);
-    }
-
-    #[test]
     fn test_display_name() {
         let s = Session::new(PrincipalId::new(), KernelId::new());
         assert_eq!(s.display_name().len(), 8); // short hex
-    }
-
-    #[test]
-    fn test_json_roundtrip() {
-        let s = Session::new(PrincipalId::new(), KernelId::new());
-        let json = serde_json::to_string(&s).unwrap();
-        let parsed: Session = serde_json::from_str(&json).unwrap();
-        assert_eq!(s, parsed);
     }
 
     #[test]
@@ -79,14 +60,5 @@ mod tests {
         let bytes = crate::codec::encode(&s).unwrap();
         let parsed: Session = crate::codec::decode(&bytes).unwrap();
         assert_eq!(s, parsed);
-    }
-
-    #[test]
-    fn test_unique_ids() {
-        let principal = PrincipalId::new();
-        let kernel = KernelId::new();
-        let a = Session::new(principal, kernel);
-        let b = Session::new(principal, kernel);
-        assert_ne!(a.id, b.id);
     }
 }

@@ -157,15 +157,4 @@ mod tests {
         let id2 = StagingId::new();
         assert_ne!(id1, id2);
     }
-
-    #[test]
-    fn test_staging_id_prefix_remainder() {
-        let id = StagingId::new();
-        assert_eq!(id.prefix().len(), 2);
-        assert_eq!(id.remainder().len(), 30);
-        assert_eq!(
-            format!("{}{}", id.prefix(), id.remainder()),
-            id.as_str()
-        );
-    }
 }

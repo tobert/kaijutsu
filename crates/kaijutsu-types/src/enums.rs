@@ -196,6 +196,25 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
+    /// Serde and `Display` must spell a variant as `as_str` does: rows and
+    /// messages are written with one and read with another.
+    #[test]
+    fn serde_and_display_spell_a_variant_as_as_str_does() {
+        macro_rules! check {
+            ($($value:expr),+ $(,)?) => {$({
+                let value = $value;
+                assert_eq!(value.to_string(), value.as_str());
+                let json = serde_json::to_string(&value).unwrap();
+                assert_eq!(json, format!("\"{}\"", value.as_str()));
+                let back = serde_json::from_str(&json).unwrap();
+                assert_eq!(value, back);
+            })+};
+        }
+        check!(ForkKind::Full, ForkKind::Filtered, ForkKind::Compact);
+        check!(ContextState::Live, ContextState::Staging, ContextState::Concluded, ContextState::Archived);
+        check!(DocKind::Conversation, DocKind::File, DocKind::Symlink, DocKind::Topic);
+    }
+
     // ── ForkKind ────────────────────────────────────────────────────────
 
     #[test]
@@ -225,21 +244,6 @@ mod tests {
         assert!(ForkKind::from_str("shallow").is_err(), "retired variant must not parse");
         assert!(ForkKind::from_str("subtree").is_err(), "retired variant must not parse");
         assert!(ForkKind::from_str("bogus").is_err());
-    }
-
-    #[test]
-    fn fork_kind_display() {
-        assert_eq!(format!("{}", ForkKind::Full), "full");
-        assert_eq!(format!("{}", ForkKind::Compact), "compact");
-    }
-
-    #[test]
-    fn fork_kind_serde_roundtrip() {
-        let kind = ForkKind::Compact;
-        let json = serde_json::to_string(&kind).unwrap();
-        assert_eq!(json, "\"compact\"");
-        let parsed: ForkKind = serde_json::from_str(&json).unwrap();
-        assert_eq!(kind, parsed);
     }
 
     #[test]
@@ -282,23 +286,6 @@ mod tests {
             ContextState::from_str("Staging").unwrap(),
             ContextState::Staging
         );
-    }
-
-    #[test]
-    fn context_state_display() {
-        assert_eq!(format!("{}", ContextState::Live), "live");
-        assert_eq!(format!("{}", ContextState::Staging), "staging");
-        assert_eq!(format!("{}", ContextState::Concluded), "concluded");
-        assert_eq!(format!("{}", ContextState::Archived), "archived");
-    }
-
-    #[test]
-    fn context_state_serde_roundtrip() {
-        let state = ContextState::Staging;
-        let json = serde_json::to_string(&state).unwrap();
-        assert_eq!(json, "\"staging\"");
-        let parsed: ContextState = serde_json::from_str(&json).unwrap();
-        assert_eq!(state, parsed);
     }
 
     #[test]
@@ -371,21 +358,6 @@ mod tests {
             let parsed: DocKind = serde_json::from_str(&format!("\"{tag}\"")).unwrap();
             assert_eq!(parsed, DocKind::File, "serde: {tag}");
         }
-    }
-
-    #[test]
-    fn doc_kind_display() {
-        assert_eq!(format!("{}", DocKind::Conversation), "conversation");
-        assert_eq!(format!("{}", DocKind::File), "file");
-    }
-
-    #[test]
-    fn doc_kind_serde_roundtrip() {
-        let kind = DocKind::File;
-        let json = serde_json::to_string(&kind).unwrap();
-        assert_eq!(json, "\"file\"");
-        let parsed: DocKind = serde_json::from_str(&json).unwrap();
-        assert_eq!(kind, parsed);
     }
 
     #[test]
