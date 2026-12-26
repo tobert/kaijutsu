@@ -56,14 +56,14 @@ pub(crate) struct GateOutcome {
     pub reason: String,
     /// Redeemed approvals carry their captured cwd (including unset pin); rules use current cwd.
     pub cwd: ShellCwd,
-    /// On a council allow, the program files judged by content hash.
-    pub judged: Vec<crate::council::programs::JudgedFile>,
+    /// What an allowed run is held to.
+    pub check: crate::council::programs::RunCheck,
 }
 
 /// Pending reason when `exec_source` is `Some` (kept named for layering tests).
 pub const PENDING_REASON_EXECUTES: &str = "nothing was run. The assigned reviewer answers with `kj ledger \
-     allow '<id>'` and the command runs, in the directory and with the free-variable \
-     values this ask recorded; `kj ledger deny '<id>'` runs nothing.";
+     allow '<id>'` and the command runs in the directory this ask recorded, if PATH, \
+     the variables it names and the scripts it runs are still the same; `kj ledger deny '<id>'` runs nothing.";
 
 /// Pending reason when `exec_source` is `None` (caller must retry once answered).
 pub const PENDING_REASON_RETRY: &str = "nothing was run. The assigned reviewer answers with `kj ledger \
@@ -91,12 +91,12 @@ impl GateOutcome {
     fn yield_not_allowed() -> Self {
         Self {
             verdict: GateVerdict::Denied, ask: None, reason: super::yield_intent::NOT_ALLOWED.into(),
-            cwd: ShellCwd::Context, judged: Vec::new(),
+            cwd: ShellCwd::Context, check: Default::default(),
         }
     }
 
     fn unavailable_without_row(reason: String) -> Self {
-        Self { verdict: GateVerdict::Unavailable, ask: None, reason, cwd: ShellCwd::Context, judged: Vec::new() }
+        Self { verdict: GateVerdict::Unavailable, ask: None, reason, cwd: ShellCwd::Context, check: Default::default() }
     }
 }
 
@@ -167,28 +167,119 @@ fn render_env_note(env: &[AskEnvEntry]) -> String {
     )
 }
 
+/// Take a rule's allow away from each statement of `spec` in `scripted`,
+/// the planned indexes of those that run a script file. A person's own
+/// rules stand.
+pub(crate) fn uncover_script_statements(
+    db: &crate::kernel_db::KernelDb,
+    policy: &mut super::gate_policy::PolicyEvaluation,
+    spec: &GateSpec,
+    actor: kaijutsu_types::PrincipalId,
+    scripted: &std::collections::HashSet<usize>,
+) {
+    if scripted.is_empty() || db.is_live_person(actor).unwrap_or(false) {
+        return;
+    }
+    policy.uncover_scripts(|i| {
+        spec.statements.get(i).and_then(|s| s.source_index).is_some_and(|index| scripted.contains(&index))
+    });
+}
+
+/// The scripts a run nobody read may run: none, except in a person's own
+/// shell and under a sandbox's uncovered-allow posture.
+pub(crate) fn scripts_unread(
+    db: &crate::kernel_db::KernelDb,
+    actor: kaijutsu_types::PrincipalId,
+    layers: super::gate_policy::Layers<'_>,
+) -> Result<Option<Vec<crate::council::programs::JudgedFile>>, String> {
+    let person = db.is_live_person(actor).map_err(|e| format!("the gate could not read the actor's character sheet: {e} (fail-closed)"))?;
+    Ok((!person && !layers.config.allows_uncovered(layers.performer)).then(Vec::new))
+}
+
+/// An ask's `env` rows name variables, and also the script files it was
+/// raised over, by path and hash. These prefixes mark the files: a script the
+/// run reads, and one the command writes before it runs it. Neither is a
+/// shell variable name.
+const SCRIPT_ROW: &str = "kj.script:";
+const WRITTEN_ROW: &str = "kj.written:";
+
+/// Whether an ask's `env` row records a script file and not a variable.
+pub(crate) fn is_script_row(name: &str) -> bool {
+    name.starts_with(SCRIPT_ROW) || name.starts_with(WRITTEN_ROW)
+}
+
+/// The script files recorded for an answered ask, as the run is held to them.
+pub(crate) fn approved_check(
+    db: &crate::kernel_db::KernelDb,
+    request_id: &str,
+) -> Result<crate::council::programs::RunCheck, String> {
+    use crate::council::programs::{JudgedFile, RunCheck};
+    let env = db.ask_env(request_id).map_err(|e| format!("what this ask recorded could not be read: {e}"))?;
+    let mut check = RunCheck { approved: true, ..Default::default() };
+    let mut scripts = Vec::new();
+    for row in env {
+        let (path, written) = match (row.name.strip_prefix(SCRIPT_ROW), row.name.strip_prefix(WRITTEN_ROW)) {
+            (Some(path), _) => (path, false),
+            (_, Some(path)) => (path, true),
+            (None, None) => {
+                check.values.push((row.name, row.value));
+                continue;
+            }
+        };
+        let file = JudgedFile { path: path.to_string(), sha256: row.value.unwrap_or_default() };
+        if !written {
+            check.files.push(file.clone());
+        }
+        scripts.push(file);
+    }
+    check.scripts = Some(scripts);
+    Ok(check)
+}
+
 async fn build_ask(
     kernel: &crate::Kernel,
     caller: &KjCaller,
     spec: &GateSpec,
 ) -> Result<NewAsk, String> {
-    let (cwd, env) = match caller.inv.context_id {
+    let (cwd, mut env, path) = match caller.inv.context_id {
         Some(context) => {
             let inputs = crate::runtime::context_shell::ContextShellInputs::load(
                 kernel, context, spec.tool == "shell_readonly", ShellCwd::Context,
             ).await.map_err(|error| error.to_string())?;
             let env = env_snapshot::values_from_inputs(&inputs, &spec.planned);
-            (inputs.cwd.map(|path| path.to_string_lossy().into_owned()), env)
+            // A name is looked up on PATH whether or not the text reads it, so
+            // an approval runs with the PATH this ask was judged under.
+            let path = (spec.planned.iter().any(|s| !s.plan.commands.is_empty())
+                && !env.iter().any(|entry| entry.name == "PATH"))
+            .then(|| AskEnvEntry { name: "PATH".to_string(), value: inputs.environment().remove("PATH") });
+            (inputs.cwd.map(|path| path.to_string_lossy().into_owned()), env, path)
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), None),
     };
     let description = if env.is_empty() {
         spec.description.clone()
     } else {
         format!("{}\n\n{}", spec.description, render_env_note(&env))
     };
+    env.extend(path);
+    // The reviewer reads what the command will run, and the run is held to it.
+    let mut scripts = Vec::new();
+    let mut description = description;
+    if let (Some(context), Some(command)) = (caller.inv.context_id, spec.exec_source.as_deref()) {
+        let resolve_cwd = cwd.clone().unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());
+        let (text, read) = crate::council::evidence::for_reviewer(kernel, caller, context, command, &spec.planned, &resolve_cwd).await;
+        description.push_str(&text);
+        scripts = read
+            .into_iter()
+            .map(|(path, sha256, written)| AskEnvEntry {
+                name: format!("{}{path}", if written { WRITTEN_ROW } else { SCRIPT_ROW }),
+                value: Some(sha256),
+            })
+            .collect();
+    }
 
-    Ok(NewAsk {
+    env.extend(scripts);
+    let ask = NewAsk {
         context_id: caller_context_bytes(caller),
         actor_id: caller.inv.actor_id.as_bytes().to_vec(),
         reviewer_id: Vec::new(),
@@ -253,7 +344,8 @@ async fn build_ask(
             },
         ],
         signals: vec![],
-    })
+    };
+    Ok(ask)
 }
 
 /// Publish a hint notification after a ledger transaction has committed.
@@ -451,11 +543,15 @@ pub(crate) async fn run_gate_recorded(
     if judge.as_ref().is_some_and(|c| c.submission_bump().is_some())
         && let Ok(gate_config) = config
     {
+        let scripted = match caller.inv.context_id {
+            Some(context) => crate::council::evidence::statements_running_scripts(kernel, context, &spec.planned).await,
+            None => Default::default(),
+        };
         let decided = {
             let db = kernel.kernel_db().lock();
             super::gate_policy::performer_of(&db, caller.inv.context_id).and_then(|performer| {
                 let layers = super::gate_policy::Layers { config: gate_config, performer: performer.as_ref() };
-                crate::council::gate::decided_without_council(&db, &spec, caller, layers)
+                crate::council::gate::decided_without_council(&db, &spec, caller, layers, &scripted)
             })
         };
         match decided {
@@ -487,7 +583,7 @@ pub(crate) async fn run_gate_recorded(
         }
     }
     if outcome.allowed() && judge.allows() {
-        outcome.judged = judge.judged();
+        outcome.check = judge.run_check();
     }
     // A report stops an autonomous seat once its ask exists; the decision
     // is recorded with the ask, so a linked record means the ask exists.
@@ -517,7 +613,7 @@ pub(crate) async fn run_gate_recorded(
                  fault, not a decision)",
                 outcome.reason
             ),
-            judged: Vec::new(),
+            check: Default::default(),
         },
     }
 }
@@ -617,7 +713,7 @@ async fn refuse_bump(
                 ask: None,
                 cwd: ShellCwd::Context,
                 reason: format!("[gate bump] Nothing ran. No ask opened. No report issued.\n{message}"),
-                judged: Vec::new(),
+                check: Default::default(),
             })
         }
         Err(e) => Some(GateOutcome::unavailable_without_row(format!(
@@ -728,6 +824,11 @@ async fn run_gate_once(
         .collect();
     let digest_refs: Vec<&str> = digests.iter().map(String::as_str).collect();
 
+    let scripted = match caller.inv.context_id {
+        Some(context) => crate::council::evidence::statements_running_scripts(kernel, context, &spec.planned).await,
+        None => Default::default(),
+    };
+
     // 1. Gate policy (deny short-circuits; full allow auto-allows; otherwise escalate).
     let policy = {
         let db = db.lock();
@@ -745,6 +846,7 @@ async fn run_gate_once(
                 ));
             }
         };
+        uncover_script_statements(&db, &mut policy, &spec, caller.inv.actor_id, &scripted);
         if let Some(judge) = judge.filter(|c| c.allows()) {
             let held = ask_holding_submission(&db, &spec, caller)
                 .map(|held| held.map(|id| (id, "an earlier ask holds this submission")))
@@ -840,6 +942,10 @@ async fn run_gate_once(
                 // Surfaced only on an allow: a denial runs nothing, so it
                 // has no directory to run in.
                 let cwd = if allowed { ShellCwd::Captured(row.cwd.map(PathBuf::from)) } else { ShellCwd::Context };
+                let check = match approved_check(&db.lock(), &request_id) {
+                    Ok(check) => check,
+                    Err(why) => return GateOutcome::unavailable_without_row(why),
+                };
                 return GateOutcome {
                     verdict: if allowed { GateVerdict::Allowed } else { GateVerdict::Denied },
                     ask: Some(ask_ref(request_id, status)),
@@ -853,7 +959,7 @@ async fn run_gate_once(
                             "this exact request was already denied by its assigned reviewer".into(), reason.as_deref(),
                         )
                     },
-                    judged: Vec::new(),
+                    check,
                 };
             }
             // No answer waiting is the ordinary path — ask the assigned reviewer.
@@ -993,7 +1099,7 @@ async fn run_gate_once(
             ask: Some(ask_ref(request_id, row.status)),
             cwd: ShellCwd::Context,
             reason: auto_reason,
-            judged: Vec::new(),
+            check: Default::default(),
         };
     }
 
@@ -1011,7 +1117,7 @@ async fn run_gate_once(
         } else {
             PENDING_REASON_RETRY.to_string()
         },
-        judged: Vec::new(),
+        check: Default::default(),
     }
 }
 
@@ -2441,7 +2547,8 @@ mod tests {
         let request_id = outcome.ask.expect("an escalated ask has a row").request_id;
 
         let env = d.kernel_db.lock().ask_env(&request_id).unwrap();
-        assert_eq!(env.len(), 1, "exactly one free variable, FOO: {env:?}");
+        assert_eq!(env.len(), 2, "the one free variable, FOO, and the PATH names are looked up on: {env:?}");
+        assert_eq!(env[1].name, "PATH");
         assert_eq!(env[0].name, "FOO");
         assert_eq!(env[0].value.as_deref(), Some("bar"));
 
@@ -2480,7 +2587,8 @@ mod tests {
         let request_id = outcome.ask.expect("an escalated ask has a row").request_id;
 
         let env = d.kernel_db.lock().ask_env(&request_id).unwrap();
-        assert_eq!(env.len(), 1, "FOO is the one free variable: {env:?}");
+        assert_eq!(env.len(), 2, "FOO is the one free variable, and PATH is recorded beside it: {env:?}");
+        assert_eq!(env[1].name, "PATH");
         assert_eq!(env[0].value.as_deref(), Some("bar"));
         let row = {
             let db = d.kernel_db.lock();

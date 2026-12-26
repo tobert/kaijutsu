@@ -325,8 +325,8 @@ impl std::fmt::Debug for Broker {
 enum PermissionAskOutcome {
     /// Durable ask recorded, waiting for an answer; nothing ran.
     Pending { reason: String, ask: Option<AskRef> },
-    /// Gate resolved `Allowed`; call runs while council-judged program files keep these hashes.
-    Proceed { judged: Vec<crate::council::programs::JudgedFile> },
+    /// Gate resolved `Allowed`; the run is held to `check`.
+    Proceed { check: crate::council::programs::RunCheck },
     /// Gate resolved `Denied`.
     Denied { reason: String, ask: Option<AskRef> },
     /// Gate resolved `Unavailable` or no `KjDispatcher` was wired.
@@ -396,8 +396,8 @@ fn add_escalation(escalation: &mut Option<(HookId, String)>, hook_id: &HookId, d
 /// Command hook verdict applied before publishing any terminal outcome.
 #[derive(Debug)]
 pub enum ShellHookVerdict {
-    /// Proceed only while each council-judged program file still holds these hashes.
-    Proceed(Vec<crate::council::programs::JudgedFile>),
+    /// Proceed, holding the run to what was judged.
+    Proceed(crate::council::programs::RunCheck),
     /// Hook produced a synthetic result in lieu of running the command.
     ShortCircuit(KernelToolResult),
     /// Refusal (`Denied` or `GateUnavailable`).
@@ -2500,7 +2500,7 @@ impl Broker {
             };
             return match review.wait_for_review(&ask).await {
                 Ok(()) if cancel.is_cancelled() => Err(McpError::Cancelled),
-                Ok(()) => Ok(PermissionAskOutcome::Proceed { judged: Vec::new() }),
+                Ok(()) => Ok(PermissionAskOutcome::Proceed { check: Default::default() }),
                 Err(error) => match error.as_refusal() {
                     Some(refusal) => Ok(PermissionAskOutcome::Denied { reason: error.to_string(), ask: refusal.ask }),
                     None if matches!(&error, McpError::Cancelled) || cancel.is_cancelled() => Err(McpError::Cancelled),
@@ -2519,7 +2519,7 @@ impl Broker {
                     ask = %outcome.ask_description(),
                     "permission ask allowed",
                 );
-                PermissionAskOutcome::Proceed { judged: outcome.judged.clone() }
+                PermissionAskOutcome::Proceed { check: outcome.check.clone() }
             }
             crate::kj::gate::GateVerdict::Denied => {
                 tracing::debug!(
@@ -2940,7 +2940,7 @@ impl Broker {
         ctx: &CallContext,
         cancel: &CancellationToken,
     ) -> ShellHookVerdict {
-        let mut judged = Vec::new();
+        let mut check = crate::council::programs::RunCheck::default();
         let outcome = match self
             .evaluate_phase(McpHookPhase::PreCall, &params, ctx, PhasePayload::None, cancel)
             .await
@@ -2952,8 +2952,8 @@ impl Broker {
                     "kj yield ends a model's own turn, so only that turn's shell call can use it; nothing was run".into()));
             }
             Ok(PhaseOutcome::Continue) => match self.ask_tier_ask(command, &params, ctx, cancel).await {
-                Ok(Ok(files)) => {
-                    judged = files;
+                Ok(Ok(held)) => {
+                    check = held;
                     Ok(PhaseOutcome::Continue)
                 }
                 Ok(Err(outcome)) => Ok(outcome),
@@ -2961,7 +2961,7 @@ impl Broker {
             },
             other => other,
         };
-        ShellHookVerdict::from_phase(McpHookPhase::PreCall, outcome, judged)
+        ShellHookVerdict::from_phase(McpHookPhase::PreCall, outcome, check)
     }
 
     /// Asking statements in `command` under gate policy (`Ok(None)` when allowed/denied/unparseable).
@@ -2973,11 +2973,15 @@ impl Broker {
         let config = load.as_ref().map_err(|e| e.to_string())?;
         let performer = self.performer_for(ctx).await?;
         let layers = crate::kj::gate_policy::Layers { config, performer: performer.as_ref() };
-        let policy = self.program_policy(command, &statements, ctx, layers).await?;
+        let mut policy = self.program_policy(command, &statements, ctx, layers).await?;
+        let root = self.actor_is_root(ctx).await?;
+        if let (false, Some(dispatcher), Some(context)) = (root, self.kj_dispatcher().await, ctx.inv.context_id) {
+            let scripted = crate::council::evidence::statements_running_scripts(dispatcher.kernel(), context, &statements).await;
+            policy.uncover_scripts(|i| statements.get(i).is_some_and(|s| scripted.contains(&s.index)));
+        }
         if policy.verdict() != approval_ledger::types::AskVerdict::Escalate {
             return Ok(None);
         }
-        let root = self.actor_is_root(ctx).await?;
         let council = !root && self.council_applies(config, ctx, performer.as_ref()).await?;
         Ok(policy.describe_asks_planned(&statements, !root).map(|description| AskTier { description, council }))
     }
@@ -3030,6 +3034,18 @@ impl Broker {
             .map_err(|e| format!("gate policy could not read its rules: {e} (fail-closed — a ledger fault, not a decision)"))
     }
 
+    /// The check for a submission the static rules allowed, which nobody
+    /// read.
+    async fn unread_check(&self, ctx: &CallContext) -> Result<crate::council::programs::RunCheck, String> {
+        let Some(dispatcher) = self.kj_dispatcher().await else { return Ok(Default::default()) };
+        let load = self.gate_config_load().await;
+        let config = load.as_ref().map_err(|e| e.to_string())?;
+        let performer = self.performer_for(ctx).await?;
+        let layers = crate::kj::gate_policy::Layers { config, performer: performer.as_ref() };
+        let scripts = crate::kj::gate::scripts_unread(&dispatcher.kernel_db().lock(), ctx.inv.actor_id, layers)?;
+        Ok(crate::council::programs::RunCheck { scripts, ..Default::default() })
+    }
+
     /// Open the gate-policy ask for RPC shell paths after PreCall hooks pass.
     /// Consults the council first when enabled for `ctx`'s performer and non-root actor.
     async fn ask_tier_ask(
@@ -3038,11 +3054,16 @@ impl Broker {
         params: &KernelCallParams,
         ctx: &CallContext,
         cancel: &CancellationToken,
-    ) -> McpResult<Result<Vec<crate::council::programs::JudgedFile>, PhaseOutcome>> {
+    ) -> McpResult<Result<crate::council::programs::RunCheck, PhaseOutcome>> {
         let hook_id = HookId(GATE_POLICY_SUBJECT.into());
         let tier = match self.ask_tier(command, ctx).await {
             Ok(Some(tier)) => tier,
-            Ok(None) => return Ok(Ok(Vec::new())),
+            Ok(None) => {
+                return Ok(match self.unread_check(ctx).await {
+                    Ok(check) => Ok(check),
+                    Err(reason) => Err(PhaseOutcome::GateUnavailable { hook_id, reason, ask: None }),
+                });
+            }
             Err(reason) => return Ok(Err(PhaseOutcome::GateUnavailable { hook_id, reason, ask: None })),
         };
         let spec = AskSpec { description: Some(tier.description) };
@@ -3052,7 +3073,7 @@ impl Broker {
             )
             .await?
         {
-            PermissionAskOutcome::Proceed { judged } => Ok(judged),
+            PermissionAskOutcome::Proceed { check } => Ok(check),
             PermissionAskOutcome::Denied { reason, ask } => {
                 tracing::info!(hook_id = %format!("hook:{hook_id}"), phase = ?McpHookPhase::PreCall, reason = %reason, "hook.deny");
                 return Err(McpError::submission_denied(&hook_id.0, ask, reason));
@@ -3079,7 +3100,7 @@ impl Broker {
         let outcome = self
             .evaluate_phase(McpHookPhase::PostCall, params, ctx, PhasePayload::Result(result, review), cancel)
             .await;
-        ShellHookVerdict::from_phase(McpHookPhase::PostCall, outcome, Vec::new())
+        ShellHookVerdict::from_phase(McpHookPhase::PostCall, outcome, Default::default())
     }
 
     /// Apply OnError to captured execution failure using its original invocation.
@@ -3095,7 +3116,7 @@ impl Broker {
         let outcome = self
             .evaluate_phase(McpHookPhase::OnError, params, ctx, PhasePayload::Error(err, review), cancel)
             .await;
-        ShellHookVerdict::from_phase(McpHookPhase::OnError, outcome, Vec::new())
+        ShellHookVerdict::from_phase(McpHookPhase::OnError, outcome, Default::default())
     }
 
     // ── Resource dispatch ─────────────────────────────────
@@ -3962,10 +3983,10 @@ impl ShellHookVerdict {
     fn from_phase(
         phase: McpHookPhase,
         outcome: McpResult<PhaseOutcome>,
-        judged: Vec<crate::council::programs::JudgedFile>,
+        check: crate::council::programs::RunCheck,
     ) -> Self {
         match outcome.and_then(|outcome| outcome.settle(phase)) {
-            Ok(None) => ShellHookVerdict::Proceed(judged),
+            Ok(None) => ShellHookVerdict::Proceed(check),
             Ok(Some(result)) => ShellHookVerdict::ShortCircuit(result),
             Err(error) => ShellHookVerdict::Denied(error),
         }
@@ -4752,7 +4773,7 @@ mod tests {
             call: CallContext::new(PrincipalId::system(), context, kaijutsu_types::SessionId::new(), kernel.id()),
             code: "echo never".into(), stdin: None, background: true, read_only: false,
             timeout: kernel.timeouts().shell_command_default,
-            judged: Vec::new(),
+            check: Default::default(),
         }.execute(CancellationToken::new());
         let mut call = Box::pin(call);
         assert!(futures::poll!(&mut call).is_pending());
@@ -4798,7 +4819,7 @@ mod tests {
             call: CallContext::new(PrincipalId::system(), context, kaijutsu_types::SessionId::new(), kernel.id()),
             code: "echo never".into(), stdin: None, background: true, read_only: false,
             timeout: kernel.timeouts().shell_command_default,
-            judged: Vec::new(),
+            check: Default::default(),
         }.execute(CancellationToken::new());
         let mut call = Box::pin(call);
         assert!(futures::poll!(&mut call).is_pending());

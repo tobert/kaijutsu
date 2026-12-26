@@ -75,15 +75,13 @@ pub struct CommandRunOptions<'a> {
     pub job_ready: Option<tokio::sync::oneshot::Sender<()>>,
     pub context_switch: CommandContextSwitch<'a>,
     pub review_notices: Option<tokio::sync::mpsc::UnboundedSender<kaijutsu_types::Refusal>>,
-    /// Program files the council judged. The command runs only while each
-    /// still holds the bytes the council read; otherwise it is rejected
-    /// and nothing runs (`docs/council.md`, "Programs are cases of their own").
-    pub judged: Vec<crate::council::programs::JudgedFile>,
+    /// What the gate's allow holds this run to.
+    pub check: crate::council::programs::RunCheck,
 }
 
 impl Default for CommandRunOptions<'_> {
     fn default() -> Self {
-        Self { stdin: None, hooks: None, state_writeback: ShellStateWriteBack::Persist, job_output: CommandJobOutput::Settled, cancel: None, job_ready: None, context_switch: CommandContextSwitch::Publish(None), review_notices: None, judged: Vec::new() }
+        Self { stdin: None, hooks: None, state_writeback: ShellStateWriteBack::Persist, job_output: CommandJobOutput::Settled, cancel: None, job_ready: None, context_switch: CommandContextSwitch::Publish(None), review_notices: None, check: Default::default() }
     }
 }
 
@@ -463,7 +461,7 @@ async fn capture_and_review(
         });
     let mut captured_outcome = None;
     let captured = std::panic::AssertUnwindSafe(Box::pin(capture_command(kaish, code, options,
-        kernel, context, run.context_switch, run.state_writeback, streams, &run.judged,
+        kernel, context, run.context_switch, run.state_writeback, streams, &run.check,
         write_recorder.as_ref().map(|(_, recorder)| recorder),
         &mut captured_outcome))).catch_unwind().await;
     if let Some((command, recorder)) = write_recorder
@@ -519,7 +517,7 @@ async fn capture_command(
     context_switch: CommandContextSwitch<'_>,
     state_writeback: ShellStateWriteBack,
     streams: Option<kaish_kernel::scheduler::JobStreams>,
-    judged: &[crate::council::programs::JudgedFile],
+    check: &crate::council::programs::RunCheck,
     recorder: Option<&WriteRecorder>,
     captured: &mut Option<CommandOutcome>,
 ) {
@@ -529,7 +527,13 @@ async fn capture_command(
         *captured = Some(outcome);
         return;
     }
-    if let Err(changed) = crate::council::programs::verify_judged(kernel.vfs().as_ref(), judged).await {
+    let held = match crate::council::programs::verify_judged(kernel.vfs().as_ref(), &check.files).await {
+        Ok(()) => check.still_holds(kernel, context_id).await,
+        Err(_) if check.approved => Err(check.changed("a script this command runs")),
+        changed => changed,
+    };
+    kaish.hold_scripts(check.scripts.clone());
+    if let Err(changed) = held {
         *captured = Some(CommandOutcome::new(CommandExecution::Rejected(changed), 0));
         return;
     }

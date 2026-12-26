@@ -78,6 +78,8 @@ pub struct MountBackend {
     /// mutations retain that input actor rather than the cache hydrator.
     actor: PrincipalId,
     pub(crate) workbench_calls: WorkbenchCalls,
+    /// The scripts this run may read, by path and bytes; `None` reads any.
+    scripts: parking_lot::RwLock<Option<Vec<crate::council::programs::JudgedFile>>>,
     /// When true, every mutating op is refused structurally with
     /// `PermissionDenied` *before* it can reach the shared mount table or the
     /// document cache — the invariant for `ShellPolicy::ReadOnly`.
@@ -94,6 +96,11 @@ pub struct MountBackend {
 }
 
 impl MountBackend {
+    /// Hold script reads to `scripts`, or with `None` to nothing.
+    pub(crate) fn hold_scripts(&self, scripts: Option<Vec<crate::council::programs::JudgedFile>>) {
+        *self.scripts.write() = scripts;
+    }
+
     /// Create a new writable MountBackend whose `/config` reach is
     /// `config_writes`.
     pub fn new(
@@ -109,6 +116,7 @@ impl MountBackend {
             docs_tools,
             actor,
             workbench_calls: WorkbenchCalls::new(),
+            scripts: Default::default(),
             read_only: false,
             config_writes,
         }
@@ -130,6 +138,7 @@ impl MountBackend {
             docs_tools,
             actor,
             workbench_calls: WorkbenchCalls::new(),
+            scripts: Default::default(),
             read_only: true,
             // Every write is refused before this is consulted.
             config_writes: ConfigWrites::Open,
@@ -517,6 +526,29 @@ impl KernelBackend for MountBackend {
     // =========================================================================
     // File Operations
     // =========================================================================
+
+    /// A script kaish reads to run it must be one the gate read, byte for
+    /// byte, when the run is held to what was judged.
+    async fn read_with_purpose(
+        &self,
+        path: &Path,
+        range: Option<ReadRange>,
+        purpose: kaish_kernel::backend::ReadPurpose,
+    ) -> BackendResult<Vec<u8>> {
+        let bytes = self.read(path, range).await?;
+        if purpose != kaish_kernel::backend::ReadPurpose::Script {
+            return Ok(bytes);
+        }
+        let Some(read) = self.scripts.read().clone() else { return Ok(bytes) };
+        let name = crate::council::programs::resolve("/", &path.to_string_lossy());
+        let of_path: Vec<_> = read.iter().filter(|script| script.path == name).collect();
+        let why = match of_path.as_slice() {
+            [] => "this script was not read when the command was judged",
+            read if read.iter().any(|script| script.sha256 == crate::council::programs::sha256_of(&bytes)) => return Ok(bytes),
+            _ => "this script changed since the command was judged",
+        };
+        Err(BackendError::PermissionDenied(format!("{name}: {why}, so it did not run. Send the command again to have it judged.")))
+    }
 
     async fn read(&self, path: &Path, range: Option<ReadRange>) -> BackendResult<Vec<u8>> {
         let window = range.as_ref().map(describe_range);

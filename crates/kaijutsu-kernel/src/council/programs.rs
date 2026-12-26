@@ -476,6 +476,59 @@ pub struct JudgedFile {
     pub sha256: String,
 }
 
+/// What a gate's allow holds the run to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunCheck {
+    /// Files that must hold the judged bytes when the run starts.
+    pub files: Vec<JudgedFile>,
+    /// The kaish scripts the run may read, by their bytes. `None` leaves
+    /// every script readable: a person's own shell.
+    pub scripts: Option<Vec<JudgedFile>>,
+    /// The variables whose values were judged or approved; `None` is unset.
+    pub values: Vec<(String, Option<String>)>,
+    /// The working directory the judge resolved paths against.
+    pub cwd: Option<String>,
+    /// A person or a reviewer approved this, rather than a judge allowing it.
+    pub approved: bool,
+}
+
+impl RunCheck {
+    /// Why nothing ran, when `what` is no longer as it was judged.
+    pub(crate) fn changed(&self, what: &str) -> String {
+        match self.approved {
+            true => format!("{what} changed since this was approved, so nothing ran. It needs a new answer: send the command again."),
+            false => format!("{what} changed since this was judged, so nothing ran. Send the command again to have it judged."),
+        }
+    }
+
+    /// `Err` when the context's working directory or a judged value differs.
+    pub(crate) async fn still_holds(&self, kernel: &crate::Kernel, context: kaijutsu_types::ContextId) -> Result<(), String> {
+        use crate::runtime::context_shell::{ContextShellInputs, ShellCwd};
+        if self.values.is_empty() && self.cwd.is_none() {
+            return Ok(());
+        }
+        let inputs = ContextShellInputs::load(kernel, context, false, ShellCwd::Context)
+            .await
+            .map_err(|e| format!("the context's settings could not be read to check what was judged, so nothing ran: {e}"))?;
+        let env = inputs.environment();
+        for (name, value) in &self.values {
+            if env.get(name) != value.as_ref() {
+                return Err(self.changed(name));
+            }
+        }
+        if let Some(judged) = &self.cwd {
+            let now = inputs.cwd.map_or_else(
+                || crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned(),
+                |cwd| cwd.to_string_lossy().into_owned(),
+            );
+            if now != *judged {
+                return Err(self.changed("the working directory"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A program with its text, or the reason the text could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReadProgram {

@@ -109,6 +109,19 @@ the first such result with no prior streak is a bump.
 - **The decisions judge.** One Decisions call on the guardian's model, under the same deadline. Its shared input places `# Guardian policy` (base policy plus any role profile) ahead of `AGENTS.md`, the transcript, and the planned action so providers can prefix-cache the static policy; its `verdict` question carries concise mapping instructions and three mutually exclusive choices (`allow`, `ask`, `report`). It reports when `report` is the most likely verdict (ties included). Otherwise it allows only when the judge chooses `allow` and p(allow) reaches `[guardian] allow_at` (default 0.9, overridable per section). In all other cases it bumps with the three probabilities, or asks if the gate policy requires an ask. A provider error, a timeout, a transport error, or a reply that does not match the question is a miss.
 - **Record.** Each decision is a `council_decisions` row with the spec name in the table. The guardian's answer is a `council_assessments` row beside it; the decisions judge's probabilities are the decision's pooled `verdict` rows. What either judge read (its system text and prompt) and its reply are kept in the CAS, named by a `council_evidence` row. Each judge keeps its raw reply, parsed or not. The decisions judge's system text is every question it sent (the verdict and, when on, the `vibe`), and its row names the model the provider served. `kj cas rm` refuses an object a `council_evidence` row names. A judgment whose evidence cannot be kept in the CAS is a miss.
 
+### What runs is what was judged or approved
+
+An allow from a judge or a person holds the run that follows it.
+
+- **Values.** `PATH` and each variable the command names must still hold what the judge read or the ask recorded, and for a judge's allow the working directory too. An approval runs in the directory the ask recorded. A difference refuses the run before anything runs; no one is asked. The refusal says that sending the command again has it judged, or for an approval that it needs a new answer. A `kj context switch` does not move the running shell's `PATH`, and a REPL takes its context's stored `PATH` before each statement.
+- **Script files.** A file a program runs is checked by hash before the run starts. A kaish script (`source` or `NAME.kai`) is checked again at the moment kaish reads it, and one nobody read does not run, whichever way the command reaches it.
+- **Approvals.** An ask shows the text of each program the command runs, or says why it could not be read, and records each file's hash with its values (`kj.script:<path>` rows of `approval_env`).
+- **Rules.** An allow rule, learned or configured, matches words and not file contents, so for a character other than a person it does not cover a statement that runs a kaish script. The judge or a person reads the script. Where a rule allows a command that nobody read, no script may be read in that run.
+
+Rc scripts, hook bodies, a person's own shells and a sandbox's `uncovered = "allow"` posture are not held to this.
+
+Not covered: a script under a mount only the shell has (`/v/...`) is read by kaish without this check; a script a shell or Python program runs in turn is not read.
+
 ### What a model judge is shown
 
 One user message of named sections, in this order, the ones that change least first. Text the agent wrote or that was read from a file has every line prefixed `| `. The guardian's policy comes before it (the system text of a chat guardian, or `# Guardian policy` at the top of a decisions input).

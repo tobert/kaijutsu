@@ -248,6 +248,85 @@ fn submission(command: &str, stdin: Option<&str>, not_shown: &mut Vec<String>) -
     out
 }
 
+/// `PATH` and each variable `planned` names, in the order they appear.
+fn named(planned: &[PlannedStatement]) -> Vec<&str> {
+    let mut names: Vec<&str> = vec!["PATH"];
+    for statement in planned {
+        let heredocs = statement.plan.commands.iter().flat_map(|c| c.heredocs.iter().flat_map(|h| h.free_variables.iter()));
+        for name in statement.plan.free_variables.iter().chain(heredocs) {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// The values a judge read, which a run it allows is held to.
+pub(crate) fn judged_values(planned: &[PlannedStatement], facts: &Facts) -> Vec<(String, Option<String>)> {
+    named(planned).into_iter().map(|name| (name.to_string(), facts.env.get(name).cloned())).collect()
+}
+
+/// The indexes of the statements that run a kaish script file.
+pub(crate) async fn statements_running_scripts(
+    kernel: &crate::Kernel,
+    context: ContextId,
+    planned: &[PlannedStatement],
+) -> HashSet<usize> {
+    use crate::runtime::context_shell::{ContextShellInputs, ShellCwd};
+    let Ok(inputs) = ContextShellInputs::load(kernel, context, false, ShellCwd::Context).await else {
+        return planned.iter().map(|s| s.index).collect();
+    };
+    let cwd = inputs.cwd.as_ref().map(|c| c.to_string_lossy().into_owned());
+    let mut facts = Facts {
+        cwd: cwd.unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned()),
+        env: inputs.environment(),
+        ..Facts::default()
+    };
+    super::shell_case::add_names(kernel, planned, &mut facts).await;
+    planned
+        .iter()
+        .filter(|statement| {
+            statement.plan.commands.iter().flat_map(super::shell_case::and_wrapped).any(|command| {
+                command.name == "source" || command.name == "." || matches!(facts.runs(&command.name), Runs::KaishScript(_))
+            })
+        })
+        .map(|statement| statement.index)
+        .collect()
+}
+
+/// For the reviewer of an ask: the text of each program the command runs,
+/// and what could not be read. With it, the files the run is held to, each
+/// with its hash and whether the command writes it.
+pub(crate) async fn for_reviewer(
+    kernel: &crate::Kernel,
+    caller: &crate::kj::KjCaller,
+    context: ContextId,
+    command: &str,
+    planned: &[PlannedStatement],
+    cwd: &str,
+) -> (String, Vec<(String, String, bool)>) {
+    let facts = super::shell_case::gather(kernel, caller, context, command, planned, cwd).await;
+    let mut not_shown = Vec::new();
+    let scripts = read_scripts(kernel, planned, &facts, &mut not_shown).await;
+    let mut text = String::new();
+    for program in &scripts.shown {
+        text.push_str(&format!("\n\nProgram text it runs, {}:\n{}", program.name, untrusted(&program.text)));
+    }
+    for item in &not_shown {
+        text.push_str(&format!("\n\nNot shown: {item}"));
+    }
+    let read = scripts
+        .scripts
+        .into_iter()
+        .map(|script| {
+            let written = !scripts.files.contains(&script);
+            (script.path, script.sha256, written)
+        })
+        .collect();
+    (text, read)
+}
+
 /// What each command runs and names, the variables' values, and the
 /// repository facts.
 fn resolved(planned: &[PlannedStatement], facts: &Facts, not_shown: &mut Vec<String>) -> String {
@@ -257,19 +336,9 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, not_shown: &mut Vec<Str
     for view in &views {
         view.describe(&mut out);
     }
-    let mut names: Vec<&str> = vec!["PATH"];
-    let mut set: Vec<&str> = Vec::new();
-    for statement in planned {
-        let heredocs = statement.plan.commands.iter().flat_map(|c| c.heredocs.iter().flat_map(|h| h.free_variables.iter()));
-        for name in statement.plan.free_variables.iter().chain(heredocs) {
-            if !names.contains(&name.as_str()) {
-                names.push(name);
-            }
-        }
-        set.extend(statement.plan.bound_variables.iter().map(String::as_str));
-    }
+    let set: HashSet<&str> = planned.iter().flat_map(|s| s.plan.bound_variables.iter().map(String::as_str)).collect();
     out.push_str("variables, as the shell starts:\n");
-    for name in names {
+    for name in named(planned) {
         let value = match facts.env.get(name) {
             Some(value) => {
                 let value = one_line(&shown_value(name, value));
@@ -283,7 +352,7 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, not_shown: &mut Vec<Str
             }
             None => " is not set".to_string(),
         };
-        let changes = if set.contains(&name) { " (the submission also sets it)" } else { "" };
+        let changes = if set.contains(name) { " (the submission also sets it)" } else { "" };
         out.push_str(&format!("  {}{value}{changes}\n", one_line(name)));
     }
     if let Some(git) = &facts.git {

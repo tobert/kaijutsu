@@ -50,7 +50,7 @@ pub async fn submit(
             }
             Ok((submission, execution)) => {
                 let _ = reply.send(Ok(submission));
-                if let Some((kaish, call_ctx, receipt, code, judged)) = execution {
+                if let Some((kaish, call_ctx, receipt, code, check)) = execution {
                     let record = |context| -> futures::future::LocalBoxFuture<'_, ()> {
                         Box::pin(command::send_context_switch(context, &switches, &stop))
                     };
@@ -58,7 +58,7 @@ pub async fn submit(
                     // they were, as the model's read-only `shell` does.
                     let state_writeback = if read_only { ShellStateWriteBack::Discard } else { ShellStateWriteBack::Persist };
                     if let Err(error) = command::run_into_blocks(&kaish, &code, &receipt, &owner, &call_ctx,
-                        CommandRunOptions { cancel: Some(stop.clone()), state_writeback, judged,
+                        CommandRunOptions { cancel: Some(stop.clone()), state_writeback, check,
                             context_switch: CommandContextSwitch::Publish(Some(&record)), ..Default::default() }).await
                     {
                         tracing::error!("interactive command settlement failed: {error}");
@@ -71,14 +71,13 @@ pub async fn submit(
     Ok((submission, receiver))
 }
 
-/// The shell, the call, its receipt, the source, and the program files the
-/// council judged.
+/// The shell, the call, its receipt, the source, and what the run is held to.
 type PreparedExecution = (
     EmbeddedKaish,
     crate::mcp::CallContext,
     crate::shell_operations::ShellOperationReceipt,
     String,
-    Vec<crate::council::programs::JudgedFile>,
+    crate::council::programs::RunCheck,
 );
 
 async fn prepare(
@@ -130,7 +129,7 @@ async fn prepare(
             kernel.broker().shell_pre_call_hooks(&code, &call_ctx, stop).await
         };
         let execute = match &verdict {
-            crate::mcp::ShellHookVerdict::Proceed(files) => Some(files.clone()),
+            crate::mcp::ShellHookVerdict::Proceed(check) => Some(check.clone()),
             _ => None,
         };
         if execute.is_none() {
@@ -175,7 +174,7 @@ async fn prepare(
             }
         }
     };
-    Ok((submission, execute.map(|judged| (kaish, call_ctx, receipt, code, judged))))
+    Ok((submission, execute.map(|check| (kaish, call_ctx, receipt, code, check))))
 }
 
 #[cfg(test)]

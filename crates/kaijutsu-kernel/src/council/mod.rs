@@ -23,7 +23,7 @@ mod retry;
 pub(crate) mod reviewer_contexts;
 mod seat;
 pub(crate) mod shadow;
-mod evidence;
+pub(crate) mod evidence;
 mod secrets;
 mod shell_case;
 pub(crate) mod sync;

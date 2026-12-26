@@ -250,6 +250,7 @@ async fn seed_ask_env(
         .lock()
         .ask_env(request_id)
         .map_err(|e| format!("could not read the variable values this ask recorded: {e}"))?;
+    let rows: Vec<_> = rows.into_iter().filter(|row| !crate::kj::gate::is_script_row(&row.name)).collect();
     kaish
         .apply_ask_env(&rows)
         .await
@@ -795,7 +796,26 @@ async fn act_on_executable_answer(
 
     // Restore captured inputs before execution. Cancellation after redemption
     // spends the approval but settles its pair without running the source.
-    if let Err(why) = prepare_while_running(stop, seed_ask_env(&kaish, &answer.request_id, kernel)).await {
+    // It is also held to the scripts and values the ask recorded: a change
+    // since then is refused, and takes a new answer.
+    // Bound first: the checks below take the database lock themselves.
+    let recorded = crate::kj::gate::approved_check(&kernel.kernel_db().lock(), &answer.request_id);
+    let restored = match recorded {
+        Ok(check) => match crate::council::programs::verify_judged(kernel.vfs().as_ref(), &check.files).await {
+            Ok(()) => check.still_holds(kernel, context_id).await.map(|()| check),
+            Err(_) => Err(check.changed("a script this command runs")),
+        },
+        Err(why) => Err(why),
+    };
+    let restored = match restored {
+        Ok(check) => prepare_while_running(stop, seed_ask_env(&kaish, &answer.request_id, kernel)).await.map(|_| check),
+        Err(why) => Err(why),
+    };
+    let (check, failed) = match restored {
+        Ok(check) => (check, None),
+        Err(why) => (Default::default(), Some(why)),
+    };
+    if let Some(why) = failed {
         let reason = format!("approved, but not run: {why}");
         if let Err(error) = settle_operation_error(kernel, &receipt, reason.clone(), None) {
             return failure(format!("{reason}. Its result could not be persisted: {error}. Inspect block {}.", output_block_id.to_key()));
@@ -858,7 +878,7 @@ async fn act_on_executable_answer(
             .with_actor(ask.actor, Some(ask.reviewer)),
         // A read-only ask leaves the context's cwd and env unchanged, as the
         // read-only shell it was raised on does.
-        CommandRunOptions { stdin: ask.stdin.clone(), cancel: Some(run_cancel.clone()), job_ready,
+        CommandRunOptions { stdin: ask.stdin.clone(), check, cancel: Some(run_cancel.clone()), job_ready,
             state_writeback: if read_only { crate::runtime::command::ShellStateWriteBack::Discard }
                 else { crate::runtime::command::ShellStateWriteBack::Persist },
             ..Default::default() },

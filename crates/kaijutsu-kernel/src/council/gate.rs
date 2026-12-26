@@ -779,7 +779,7 @@ pub(crate) struct JudgeVerdict {
     /// What a model judge read and said, by CAS hash.
     evidence: Option<super::guardian::JudgeEvidence>,
     /// The files a model judge read, by the hash of the bytes it was shown.
-    pinned: Vec<super::programs::JudgedFile>,
+    held: super::programs::RunCheck,
     /// A guardian allow's key: the guardian and the risk it named.
     allow_by: Option<String>,
     /// Operational weather glyphs from a `decisions` judge.
@@ -1112,8 +1112,12 @@ impl JudgeVerdict {
     /// The files the program decisions or a model judge read, by the hash
     /// of the bytes judged. The submission runs only while each still holds
     /// them.
-    pub(crate) fn judged(&self) -> Vec<super::programs::JudgedFile> {
-        self.programs.iter().filter_map(|p| p.file.clone()).chain(self.pinned.iter().cloned()).collect()
+    pub(crate) fn run_check(&self) -> super::programs::RunCheck {
+        let mut check = self.held.clone();
+        let decided: Vec<_> = self.programs.iter().filter_map(|p| p.file.clone()).collect();
+        check.files.extend(decided.iter().cloned());
+        check.scripts.get_or_insert_default().extend(decided);
+        check
     }
 
     /// The key an allowed statement's decision names.
@@ -1492,7 +1496,7 @@ fn build_verdict(
         assessment: None,
         evidence: None,
         allow_by: None,
-        pinned: Vec::new(),
+        held: Default::default(),
         vibe: None,
     }
 }
@@ -1928,9 +1932,11 @@ pub(crate) fn decided_without_council(
     spec: &GateSpec,
     caller: &KjCaller,
     layers: Layers<'_>,
+    scripted: &std::collections::HashSet<usize>,
 ) -> Result<Option<String>, String> {
-    let policy = crate::kj::gate_policy::evaluate(db, spec, crate::kj::gate_policy::RuleCaller::of(caller), layers)
+    let mut policy = crate::kj::gate_policy::evaluate(db, spec, crate::kj::gate_policy::RuleCaller::of(caller), layers)
         .map_err(|e| format!("the council could not read the gate rules: {e} (fail-closed — a ledger fault, not a decision)"))?;
+    crate::kj::gate::uncover_script_statements(db, &mut policy, spec, caller.inv.actor_id, scripted);
     let undecided = policy
         .per_statement
         .iter()
@@ -1958,14 +1964,14 @@ pub(crate) fn decided_without_council(
 /// model as the server model, its backend as the engine, and the digest of
 /// the instructions it read as the spec id. A decisions judge's
 /// probabilities are recorded as the pooled `verdict`.
-/// `pinned` are the files the judge read, which the submission must still
+/// `held` is what the judge read, which the run must still
 /// hold when it runs.
 pub(crate) fn model_judge_verdict(
     caller: &KjCaller,
     case: CaseInput,
     mut judged: super::guardian::Judged,
     policy: crate::kj::gate_policy::JudgePolicy,
-    pinned: Vec<super::programs::JudgedFile>,
+    held: super::programs::RunCheck,
 ) -> JudgeVerdict {
     use super::guardian::Answer;
     let spec = judged.kind.spec();
@@ -2099,7 +2105,7 @@ pub(crate) fn model_judge_verdict(
         assessment,
         evidence,
         allow_by,
-        pinned,
+        held,
         vibe: judged.vibe,
     }
 }
@@ -2271,7 +2277,13 @@ async fn consult_model_judge(
     let submission = Submission { command, planned, character: performer.map(|p| p.name.as_str()), cwd, stdin, facts: &facts };
     let case = CaseInput { state: case_state(&submission, &[], &[]), text: command.to_string() };
     let gathered = super::evidence::gather(kernel, context_id, performer, command, stdin, planned, &facts).await;
-    let pinned = gathered.files;
+    let held = super::programs::RunCheck {
+        files: gathered.files,
+        scripts: Some(gathered.scripts),
+        values: super::evidence::judged_values(planned, &facts),
+        cwd: Some(facts.cwd.clone()),
+        approved: false,
+    };
     let judged = match kind {
         super::guardian::JudgeKind::Guardian => {
             super::guardian::judge(kernel, resolved, guardian, context_id, &gathered.action).await
@@ -2291,7 +2303,7 @@ async fn consult_model_judge(
         context_id = %context_id,
         "model judge consulted on a submission"
     );
-    model_judge_verdict(caller, case, judged, policy, pinned)
+    model_judge_verdict(caller, case, judged, policy, held)
 }
 
 /// Consult the council for one gate ask, or return `None` and leave the gate
@@ -2313,6 +2325,7 @@ pub(crate) async fn consult(
     if spec.planned.is_empty() {
         return Ok(None);
     }
+    let scripted = super::evidence::statements_running_scripts(kernel, context_id, &spec.planned).await;
     let (performer, judge, cwd) = {
         let db = kernel.kernel_db().lock();
         let performer = crate::kj::gate_policy::performer_of(&db, Some(context_id))?;
@@ -2320,7 +2333,7 @@ pub(crate) async fn consult(
             return Ok(None);
         };
         let layers = Layers { config, performer: performer.as_ref() };
-        if let Some(why) = decided_without_council(&db, spec, caller, layers)? {
+        if let Some(why) = decided_without_council(&db, spec, caller, layers, &scripted)? {
             tracing::info!("the council is not consulted: {why}");
             return Ok(None);
         }
@@ -2357,7 +2370,7 @@ pub(crate) async fn consult(
                 evidence: None,
             };
             let case = CaseInput { state: serde_json::Value::Null, text: command.to_string() };
-            return Ok(Some(model_judge_verdict(caller, case, judged, config.model_judge_policy(), Vec::new())));
+            return Ok(Some(model_judge_verdict(caller, case, judged, config.model_judge_policy(), Default::default())));
         }
     };
     let Some(shell) = shell_spec(&council) else { return Ok(None) };
@@ -2442,6 +2455,12 @@ pub(crate) async fn consult(
     let shell_case = CaseInput { state: case_state(&submission, &judged, &outcomes), text: command.to_string() };
     let mut verdict = decide(kernel, caller, shell_case, council, shell, chain).await;
     verdict.programs = programs;
+    verdict.held = super::programs::RunCheck {
+        scripts: Some(Vec::new()),
+        values: super::evidence::judged_values(&spec.planned, &facts),
+        cwd: Some(facts.cwd.clone()),
+        ..Default::default()
+    };
     tracing::info!(
         target: "kaijutsu::council",
         programs = outcomes.len(),

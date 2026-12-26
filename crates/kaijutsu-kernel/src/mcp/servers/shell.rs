@@ -784,7 +784,7 @@ impl McpServerLike for ShellServer {
         // enforce their policy structurally and do not need execution approval.
         // An approved writable submission carries the directory it authorized.
         let mut cwd_source = ShellCwd::Context;
-        let mut judged = Vec::new();
+        let mut check = crate::council::programs::RunCheck::default();
         let mut shell_origin = self.model_shell_origin(&parsed, &ctx.inv);
         if !self.read_only {
             // A submission that does not parse is refused here, before the
@@ -887,7 +887,7 @@ impl McpServerLike for ShellServer {
             // Preserve the directory attached to the approval; current context
             // state may have changed while its reviewer was deciding.
             cwd_source = outcome.cwd;
-            judged = outcome.judged;
+            check = outcome.check;
         }
 
         if let Some(yielding) = yielding {
@@ -933,7 +933,7 @@ impl McpServerLike for ShellServer {
             slot, admission,
             kernel: dispatcher.kernel().clone(), broker, kaish, params, call: ctx.clone(),
             code: parsed.command, stdin: parsed.stdin, background: parsed.run_in_background, read_only: self.read_only,
-            timeout, judged,
+            timeout, check,
         }.execute(cancel).await
     }
 

@@ -227,6 +227,11 @@ impl ReplSession {
     pub async fn execute(&self, kernel: &crate::Kernel, code: &str) -> Result<ReplExecReply, String> {
         let _guard = self.exec_lock.lock().await;
         kernel.kernel_db().lock().require_local_execution(self.running_context()).map_err(|e| e.to_string())?;
+        // The gate judges names against the running context's stored PATH, and
+        // this shell outlives both a switch and a change to it.
+        let inputs = ContextShellInputs::load(kernel, self.running_context(), false, ShellCwd::Context)
+            .await.map_err(|e| format!("could not read the context's PATH: {e}"))?;
+        self.kaish.set_path(inputs.environment().remove("PATH")).await.map_err(|e| e.to_string())?;
         let trimmed = code.trim();
         if !trimmed.is_empty() {
             let mut st = self.state.lock();
@@ -249,7 +254,13 @@ impl ReplSession {
         // The reply has no refusal arm and no place for a hook's substitute
         // result, so each of those fails the call instead.
         let admitted = match kernel.broker().shell_pre_call_hooks(code, &call, &cancel).await {
-            ShellHookVerdict::Proceed(judged) => crate::council::programs::verify_judged(kernel.vfs().as_ref(), &judged).await,
+            ShellHookVerdict::Proceed(check) => {
+                self.kaish.hold_scripts(check.scripts.clone());
+                match crate::council::programs::verify_judged(kernel.vfs().as_ref(), &check.files).await {
+                    Ok(()) => check.still_holds(kernel, self.running_context()).await,
+                    changed => changed,
+                }
+            }
             ShellHookVerdict::ShortCircuit(_) => Err("nothing was run: a pre-call hook answered in the statement's place, \
                 and the REPL has no reply for a substitute result".to_string()),
             ShellHookVerdict::Denied(refusal) => Err(refusal.to_string()),
@@ -887,6 +898,47 @@ mod tests {
             )
             .await
             .expect("open repl")
+    }
+
+    fn set_cwd(d: &KjDispatcher, context: ContextId, cwd: &std::path::Path) {
+        d.kernel().kernel_db().lock().upsert_context_shell(&crate::kernel_db::ContextShellRow {
+            context_id: context, cwd: Some(cwd.display().to_string()), updated_at: 0,
+        }).unwrap();
+    }
+
+    /// The gate reads the running context's stored PATH, so a statement runs
+    /// with that PATH, whatever the REPL's shell held before.
+    #[tokio::test]
+    async fn repl_runs_the_path_the_gate_judged() {
+        use crate::vfs::VfsOps;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let scripts = root.join("bin");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("zz.kai"), format!("echo ran > {}/ran\n", root.display())).unwrap();
+        let d = Arc::new(test_dispatcher_rc().await);
+        let principal = person(&d).await;
+        d.kernel().mount(&root, crate::vfs::LocalBackend::new(&root)).await;
+        d.kernel().vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"),
+            b"[global]\nallow = [\"zz\", \"kj context switch\"]\n").await.unwrap();
+        let safe = "/nonexistent-bin";
+        for (label, change) in [("switch", true), ("rewrite", false)] {
+            let ctx = make_context(&d, label, principal);
+            d.kernel().kernel_db().lock().set_context_env(ctx, "PATH", &scripts.display().to_string()).unwrap();
+            set_cwd(&d, ctx, &root);
+            let repl = open_repl(&d, ctx, principal, label).await;
+            if change {
+                let other = make_context(&d, "safe-path", principal);
+                set_cwd(&d, other, &root);
+                d.kernel().kernel_db().lock().set_context_env(other, "PATH", safe).unwrap();
+                let switched = repl.execute(d.kernel(), "kj context switch safe-path").await.unwrap();
+                assert!(switched.entry.stdout.contains("safe-path"), "{:?}", switched.entry.stderr);
+            } else {
+                d.kernel().kernel_db().lock().set_context_env(ctx, "PATH", safe).unwrap();
+            }
+            let reply = repl.execute(d.kernel(), "zz").await;
+            assert!(!root.join("ran").exists(), "{label}: {:?}", reply.map(|r| r.entry.stderr));
+        }
     }
 
     #[tokio::test]

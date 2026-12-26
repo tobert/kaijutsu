@@ -858,6 +858,17 @@ impl EmbeddedKaish {
 }
 
 impl EmbeddedKaish {
+    /// Let this shell read only `scripts` to run them, or with `None` any.
+    pub(crate) fn hold_scripts(&self, scripts: Option<Vec<crate::council::programs::JudgedFile>>) {
+        self.mount_backend.hold_scripts(scripts);
+    }
+
+    /// Export `path` as PATH, or unset PATH.
+    pub(crate) async fn set_path(&self, path: Option<String>) -> Result<()> {
+        let value = path.map(kaish_kernel::ast::Value::String);
+        self.restore_env_values(vec![("PATH".to_string(), value)]).await
+    }
+
     /// Restore the values an ask's free variables held when it escalated:
     /// export each recorded value into the root frame the way durable
     /// `context_env` is seeded, and `unset` each name the ask recorded as

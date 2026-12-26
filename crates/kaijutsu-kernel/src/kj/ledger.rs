@@ -3192,7 +3192,8 @@ mod tests {
         // Rows come in the ask's recorded order, which follows kaish's
         // free-variable listing rather than the source; look up by name.
         let env = data["env"].as_array().expect("env is an array");
-        assert_eq!(env.len(), 2, "{data}");
+        // The two free variables, and the PATH names are looked up on.
+        assert_eq!(env.len(), 3, "{data}");
         let by_name = |name: &str| {
             env.iter()
                 .find(|e| e["name"] == name)

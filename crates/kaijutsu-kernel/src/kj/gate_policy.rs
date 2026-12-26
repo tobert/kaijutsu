@@ -213,6 +213,18 @@ impl PolicyEvaluation {
         }
     }
 
+    /// Take away what a rule allows for each statement that runs a script
+    /// file, so someone reads the file. A rule matches the words, not what
+    /// the file holds. A sandbox's uncovered-allow posture stands.
+    pub(crate) fn uncover_scripts(&mut self, runs_a_script: impl Fn(usize) -> bool) {
+        for (i, verdict) in self.per_statement.iter_mut().enumerate() {
+            let ruled = matches!(verdict, PolicyVerdict::Allow(by) if !by.iter().any(|d| matches!(d.layer, Layer::UncoveredAllow(_))));
+            if ruled && runs_a_script(i) {
+                *verdict = PolicyVerdict::Uncovered;
+            }
+        }
+    }
+
     /// The `auto_reason` text for an auto-decision on a gate ask, naming the
     /// winning layer and key per statement. On a deny only the denied
     /// statements are named, by the SOURCE index the caller published

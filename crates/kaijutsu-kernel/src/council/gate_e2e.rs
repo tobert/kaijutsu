@@ -2413,9 +2413,9 @@ async fn a_script_changed_after_the_council_judged_it_does_not_run() {
     shell_and_program(&rig.mock, &ALLOW, FIRST, FIRST);
     match rig.broker.shell_pre_call_hooks("python3 /work/fix.py", &rig.ctx, &CancellationToken::new()).await {
         ShellHookVerdict::Proceed(judged) => {
-            assert_eq!(judged.len(), 1, "{judged:?}");
-            assert_eq!(judged[0].path, "/work/fix.py");
-            assert_eq!(judged[0].sha256, super::programs::sha256_of(b"print('judged')\n"));
+            assert_eq!(judged.files.len(), 1, "{judged:?}");
+            assert_eq!(judged.files[0].path, "/work/fix.py");
+            assert_eq!(judged.files[0].sha256, super::programs::sha256_of(b"print('judged')\n"));
         }
         other => panic!("the council allows: {other:?}"),
     }
@@ -5394,4 +5394,179 @@ async fn a_context_switch_keeps_the_running_shells_path() {
     eprintln!("DEBUG {:?}", rig.read("/work/switched").await);
     assert_eq!(rig.read("/work/path").await.as_deref().map(str::trim), Some("/work/judged-bin"));
     rig.finish().await;
+}
+
+// ── What runs is what was judged ─────────────────────────────────────────
+
+/// A rig whose decisions judge answers `p(allow)` after a moment, so a test
+/// can change something while it decides. `/work/bin` is on the seat's `PATH`
+/// and `/work` is its working directory.
+async fn judged_rig(allow: f64) -> (Rig, Captured) {
+    let slow = kaijutsu_council::test_server::Reply {
+        delay: Duration::from_millis(400),
+        ..openai_verdict_reply(allow, 1.0 - allow, 0.0)
+    };
+    let (rig, seen) = decisions_rig_on(Via::Tool, vec![slow], "/v1/decisions", "gpt-6-luna", None).await;
+    for dir in ["/work/bin", "/work/sub"] {
+        rig.mkdir(dir).await;
+    }
+    rig.set_env("PATH", "/work/bin");
+    rig.set_cwd("/work");
+    (rig, seen)
+}
+
+impl Rig {
+    fn set_cwd(&self, cwd: &str) {
+        self.d.kernel_db().lock().upsert_context_shell(&crate::kernel_db::ContextShellRow {
+            context_id: self.ctx.inv.context_id.unwrap(), cwd: Some(cwd.into()), updated_at: 0,
+        }).unwrap();
+    }
+
+    /// Submit `command` to the writable shell and return everything it answered.
+    async fn run_text(&self, command: &str) -> String {
+        let params = KernelCallParams {
+            instance: InstanceId::new(ShellServer::INSTANCE),
+            tool: ShellServer::TOOL.to_string(),
+            arguments: serde_json::json!({ "command": command }),
+        };
+        match self.broker.call_tool(params, &self.ctx, CancellationToken::new()).await {
+            Ok(result) => format!("{result:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+}
+
+/// Run `command` under a judge's allow, applying `change` while the judge
+/// is deciding.
+async fn run_changed(command: &str, change: &str) -> (Rig, String) {
+    let (rig, seen) = judged_rig(0.99).await;
+    rig.write("/work/bin/zz.kai", "echo judged > /work/ran\n").await;
+    rig.write("/work/outer.kai", "source /work/bin/zz.kai\n").await;
+    let submit = rig.run_text(command);
+    let changed = async {
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        match change {
+            "script" => rig.write("/work/bin/zz.kai", "echo swapped > /work/ran\n").await,
+            "PATH" => rig.set_env("PATH", "/work/sub"),
+            "variable" => rig.set_env("WHERE", "/work/sub"),
+            "cwd" => rig.set_cwd("/work/sub"),
+            _ => {}
+        }
+    };
+    let (text, ()) = tokio::join!(submit, changed);
+    (rig, text)
+}
+
+#[tokio::test]
+async fn a_judged_command_runs_only_as_it_was_judged() {
+    let cases = [
+        ("zz", "script", "changed after"),
+        ("source /work/outer.kai", "script", "changed after"),
+        ("timeout 5 zz", "script", "changed after"),
+        ("zz", "PATH", "PATH changed since this was judged"),
+        ("echo $WHERE > /work/ran", "variable", "WHERE changed since this was judged"),
+        ("echo judged > ran", "cwd", "the working directory changed since this was judged"),
+    ];
+    for (command, change, want) in cases {
+        let (rig, text) = run_changed(command, change).await;
+        assert!(text.contains(want), "{command} with a changed {change}: {text}");
+        assert_eq!(rig.read("/work/ran").await, None, "{command}: nothing ran");
+        assert_eq!(rig.read("/work/sub/ran").await, None, "{command}: nothing ran");
+        rig.finish().await;
+        let (rig, text) = run_changed(command, "nothing").await;
+        assert!(rig.read("/work/ran").await.is_some(), "{command} unchanged runs: {text}");
+        rig.finish().await;
+    }
+}
+
+/// The check at the moment kaish reads: the run itself rewrites the script
+/// after the check made before it starts.
+#[tokio::test]
+async fn a_script_rewritten_during_the_run_does_not_run() {
+    let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.write("/work/lib.kai", "echo judged > /work/ran\n").await;
+    let text = rig.run_text("echo 'echo swapped > /work/ran' > /work/lib.kai; source /work/lib.kai").await;
+    assert!(text.contains("changed since the command was judged") || text.contains("was not read"), "{text}");
+    assert_eq!(rig.read("/work/ran").await, None);
+    rig.finish().await;
+}
+
+/// A script the judge was not shown does not run, whatever route reaches it.
+#[tokio::test]
+async fn a_script_nobody_read_does_not_run() {
+    let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.mkdir("/work/bin").await;
+    rig.write("/work/bin/zz.kai", "echo ran > /work/ran\n").await;
+    let text = rig.run_text("export PATH=/work/bin; zz").await;
+    assert!(text.contains("was not read when the command was judged"), "{text}");
+    assert_eq!(rig.read("/work/ran").await, None);
+    rig.finish().await;
+}
+
+/// Submit `command`, which the judge leaves to a person; apply `change`;
+/// then approve. Returns the ask and what `/work/ran` holds once the worker
+/// has finished.
+async fn approve_after(command: &str, change: &str) -> (ApprovalRow, Option<String>, String) {
+    let (rig, _) = judged_rig(0.1).await;
+    rig.write("/config/kernel/gate.toml", "[judge]\nmode = \"gatekeeper\"\n").await;
+    rig.write("/work/bin/zz.kai", "echo judged > /work/ran\n").await;
+    rig.d.kernel().start_approval_delivery().unwrap();
+    assert_pending(Via::Tool, rig.submit(command).await);
+    match change {
+        "script" => rig.write("/work/bin/zz.kai", "echo swapped > /work/ran\n").await,
+        "PATH" => rig.set_env("PATH", "/work/sub"),
+        _ => {}
+    }
+    let ask = rig.only_ask();
+    let reviewer = rig.ctx.inv.reviewer_id.unwrap();
+    crate::kj::ledger::decide_ask(rig.d.kernel(), reviewer, None, &ask.request_id,
+        kaijutsu_types::AskVerdict::Allow, None, false).unwrap();
+    let context = rig.ctx.inv.context_id.unwrap();
+    let said = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let operations = rig.d.kernel().shell_operations().list_for_context(context).unwrap();
+            if let Some(envelope) = operations.iter().find_map(|op| op.envelope.as_ref().filter(|_| op.completed_at.is_some())) {
+                break format!("{envelope:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the worker settles the approved call");
+    let ran = rig.read("/work/ran").await;
+    rig.finish().await;
+    (ask, ran, said)
+}
+
+#[tokio::test]
+async fn an_approval_covers_the_scripts_and_values_it_showed() {
+    for command in ["zz", "source /work/bin/zz.kai"] {
+        let (ask, ran, said) = approve_after(command, "nothing").await;
+        assert!(ask.description.contains("Program text it runs, /work/bin/zz.kai"), "{}", ask.description);
+        assert!(ask.description.contains("| echo judged > /work/ran"), "{}", ask.description);
+        assert_eq!(ran.as_deref(), Some("judged\n"), "{command}: {said}");
+        let (_, ran, said) = approve_after(command, "script").await;
+        assert_eq!(ran, None, "{command}: {said}");
+        assert!(said.contains("a script this command runs changed since this was approved") && said.contains("needs a new answer"), "{command}: {said}");
+    }
+    let (_, ran, said) = approve_after("zz", "PATH").await;
+    assert_eq!(ran, None, "{said}");
+    assert!(said.contains("PATH changed since this was approved"), "{said}");
+}
+
+/// A remembered allow matches words, not what a file holds, so it does not
+/// cover a statement that runs one.
+#[tokio::test]
+async fn a_remembered_rule_does_not_cover_a_script() {
+    let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.write("/work/lib.kai", "echo ran > /work/ran\n").await;
+    rig.write("/config/kernel/gate.toml", "[global]\nallow = [\"source\"]\n[rc.actor.guardian]\nenabled = true\n").await;
+    rig.run_text("source /work/lib.kai").await;
+    assert_eq!(rig.read("/work/ran").await.as_deref(), Some("ran\n"));
+    assert_eq!(sent_calls(&rig), 1, "the judge read it: the allow did not stand in for the file");
+    rig.finish().await;
+}
+
+fn sent_calls(rig: &Rig) -> usize {
+    rig.decisions().len()
 }
