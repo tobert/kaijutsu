@@ -361,7 +361,7 @@ impl KjResult {
     }
 
     /// Ephemeral result with structured data attached. Used for surfaces
-    /// (e.g. `kj cas ls`) where the human text is for the kj prompt only
+    /// (e.g. `kj cas list`) where the human text is for the kj prompt only
     /// but the data array remains useful for kaish iteration. Hydration
     /// treats it as [`Self::ok_ephemeral`] does.
     pub fn ok_ephemeral_with_data(
