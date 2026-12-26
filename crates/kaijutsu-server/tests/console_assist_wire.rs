@@ -2649,8 +2649,9 @@ mod input_authority {
             });
         }
 
-        /// The kernel REPL runs `kj` as the connection's principal. The ledger
-        /// decision itself must still need the user key there.
+        /// The kernel REPL runs `kj` as the connection's principal, so a key
+        /// that is not the owner's user key is refused at attach and never
+        /// reaches the ledger through it.
         #[test]
         fn the_repl_door_cannot_decide_a_held_drift_without_the_user_key() {
             run_local(|| async {
@@ -2659,14 +2660,11 @@ mod input_authority {
                 let (asks, hers) = held(&rig, &owner, 1).await;
                 for who in ["unknown", "mcp"] {
                     let key = rig.session(who).await;
-                    if let Ok(repl) = key.repl_attach(hers, who).await {
-                        let _ = key.repl_exec(repl.repl_id, &format!("kj ledger deny {}", asks[0])).await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let attach = key.repl_attach(hers, who).await;
+                    assert!(attach.as_ref().is_err_and(|e| e.to_string().contains("context not found")),
+                        "{who}: attach must be refused: {:?}", attach.map(|snapshot| snapshot.repl_id));
                 }
-                for ask in &asks {
-                    assert_eq!(status(&rig, ask), "pending", "{ask} was decided through the REPL door");
-                }
+                assert_eq!(status(&rig, &asks[0]), "pending");
             });
         }
 
