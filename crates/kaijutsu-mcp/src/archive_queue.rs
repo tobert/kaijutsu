@@ -54,9 +54,11 @@ fn may_pass(error: &ArchiveError) -> bool {
         ArchiveError::List(call) | ArchiveError::Call(call) => match call {
             CallError::Refused(refusal) => refusal.kind == RefusalKind::GateUnavailable,
             CallError::PermanentlyFailed(_) | CallError::Shutdown => false,
-            CallError::NotReady(_) | CallError::Rpc(_) | CallError::Vfs { .. } | CallError::Timeout(_) => true,
+            CallError::NotReady(_) | CallError::Rpc(_) | CallError::Timeout(_) => true,
+            CallError::Vfs { .. } => false,
         },
-        ArchiveError::Refused(_) => true,
+        ArchiveError::Unsettled(_) => true,
+        ArchiveError::Refused(_) => false,
     }
 }
 
@@ -210,7 +212,7 @@ mod tests {
     async fn a_failure_that_can_pass_is_retried_until_it_does() {
         let kernel = Kernel::answering([
             Answer::Fail(timed_out()),
-            Answer::Fail(ArchiveError::Refused("lifecycle could not settle".into())),
+            Answer::Fail(ArchiveError::Unsettled("its archive lifecycle could not settle".into())),
             Answer::Fail(refused(RefusalKind::GateUnavailable)),
         ]);
         finish(&kernel).await;
@@ -231,6 +233,15 @@ mod tests {
             finish(&kernel).await;
             assert_eq!(kernel.state(), (1, false), "{kind:?}");
         }
+    }
+
+    /// A held drift, a missing authority and a missing context do not change
+    /// by waiting.
+    #[tokio::test]
+    async fn a_refusal_the_kernel_gave_is_sent_once() {
+        let kernel = Kernel::answering([Answer::Fail(ArchiveError::Refused("kj context archive: refused".into()))]);
+        finish(&kernel).await;
+        assert_eq!(kernel.state(), (1, false));
     }
 
     #[tokio::test]

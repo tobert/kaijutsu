@@ -151,6 +151,11 @@ pub use ask::{
     Remember, RememberResult, RememberScope,
 };
 pub use refusal::{AskRef, AskStatus, Refusal, RefusalKind};
+
+/// How `kj context archive` begins the reason when its archive rc lifecycle
+/// did not run to its end. The context stays live and a later archive may
+/// succeed; every other refusal stands until something else changes.
+pub const ARCHIVE_LIFECYCLE_FAULT: &str = "its archive lifecycle";
 pub use session::Session;
 pub use tick::{Span, Tick, TickDelta};
 pub use timeout::TimeoutPolicy;

@@ -2413,9 +2413,9 @@ impl KjDispatcher {
         ))
         .await;
         if caller.cancel.is_cancelled() {
-            return Err("its archive lifecycle was cancelled".to_string());
+            return Err(format!("{} was cancelled", kaijutsu_types::ARCHIVE_LIFECYCLE_FAULT));
         }
-        lifecycle.map_err(|e| format!("its archive lifecycle could not settle: {e}"))
+        lifecycle.map_err(|e| format!("{} could not settle: {e}", kaijutsu_types::ARCHIVE_LIFECYCLE_FAULT))
     }
 
     /// `kj context archive --children [<parent>] [--performer <character>]`:
