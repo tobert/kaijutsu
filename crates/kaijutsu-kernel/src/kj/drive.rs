@@ -406,10 +406,6 @@ mod tests {
     use crate::kj::KjCaller;
     use kaijutsu_types::PrincipalId;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// Seed a context with a document and one block so `last_block_id` resolves
     /// — a turn needs an anchor.
     fn seed_with_block(

@@ -609,10 +609,7 @@ mod tests {
     use super::super::test_helpers::{performer_caller, register_context, test_caller, test_dispatcher};
     use super::*;
     use kaijutsu_types::PrincipalId;
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|p| p.to_string()).collect()
-    }
+    use crate::kj::test_helpers::argv;
 
     async fn seeded() -> KjDispatcher {
         let d = test_dispatcher().await;

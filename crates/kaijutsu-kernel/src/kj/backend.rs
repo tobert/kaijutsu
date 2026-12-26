@@ -1134,6 +1134,7 @@ fn unaddressable_backend_names<'a>(names: impl IntoIterator<Item = &'a str>) -> 
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::argv;
     #[test]
     fn unaddressable_backend_names_finds_slashes() {
         let found = super::unaddressable_backend_names(["deepseek", "old/name", "ok-2", "a/b/c"]);
@@ -1143,14 +1144,6 @@ mod tests {
 
     use super::super::test_helpers::{test_caller, test_dispatcher};
     use super::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|p| s(p)).collect()
-    }
 
     async fn seeded() -> KjDispatcher {
         let d = test_dispatcher().await;

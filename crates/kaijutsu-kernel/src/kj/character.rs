@@ -1576,10 +1576,7 @@ mod tests {
     use super::super::KjResult;
     use crate::mcp::ContextToolBinding;
     use kaijutsu_types::PrincipalId;
-
-    fn s(x: &str) -> String {
-        x.to_string()
-    }
+    use crate::kj::test_helpers::s;
 
     /// `test_dispatcher()` lacks `self_arc` and the broker's db handle, so
     /// tests needing a root context's rc `create` lifecycle to persist bindings

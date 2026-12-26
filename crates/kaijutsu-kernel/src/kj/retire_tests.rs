@@ -10,10 +10,6 @@ use crate::kernel_db::CharacterRow;
 use crate::kj::test_helpers::*;
 use crate::kj::{KjCaller, KjDispatcher, KjResult};
 
-fn s(v: &str) -> String {
-    v.to_string()
-}
-
 /// Two persons, ann and bob, each with a root console. banto performs ann's
 /// console; ann performs a Ctrl+Z context under her root console; ann's MCP
 /// hub has one session, performed by an MCP connection's character; coder

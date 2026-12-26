@@ -1055,10 +1055,6 @@ mod tests {
         assert!(data_of(&again).get("body").is_none(), "{}", again.message());
     }
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// The structured payload, or a panic naming what came back instead.
     fn data_of(r: &KjResult) -> serde_json::Value {
         match r {

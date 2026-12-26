@@ -759,6 +759,7 @@ impl Classify for CharacterModelCommand {
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::argv;
     #[test]
     fn split_backend_model_trims_both_halves() {
         assert_eq!(super::split_backend_model(" deepseek/x ").unwrap(), ("deepseek".to_string(), "x".to_string()));
@@ -769,10 +770,6 @@ mod tests {
 
     use super::super::test_helpers::{test_caller, test_dispatcher};
     use super::*;
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|p| p.to_string()).collect()
-    }
 
     async fn seeded() -> KjDispatcher {
         let d = test_dispatcher().await;

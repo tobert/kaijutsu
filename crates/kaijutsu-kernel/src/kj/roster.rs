@@ -300,13 +300,10 @@ mod tests {
     use super::super::{KjCaller, KjResult};
     use crate::roster::RosterEntity;
     use kaijutsu_types::{ContextId, PrincipalId, SessionId};
+    use crate::kj::test_helpers::s;
 
     fn caller_with_context(principal: PrincipalId, ctx: Option<ContextId>) -> KjCaller {
         KjCaller::new(crate::invocation::Invocation::new(principal, ctx, SessionId::new()))
-    }
-
-    fn s(x: &str) -> String {
-        x.to_string()
     }
 
     /// A caller with no active context posts under its OWN principal — never

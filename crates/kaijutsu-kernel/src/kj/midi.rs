@@ -929,10 +929,6 @@ mod tests {
     use crate::kj::KjResult;
     use crate::kj::test_helpers::*;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[test]
     fn canonical_accepts_bare_and_full_rejects_nesting() {
         assert_eq!(

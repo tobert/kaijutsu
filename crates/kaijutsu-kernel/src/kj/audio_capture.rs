@@ -1001,6 +1001,7 @@ fn accept_file(cas: &kaijutsu_cas::FileStore, path: &Path, bytes: u64, expected:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kj::test_helpers::argv;
 
     /// Attach a fake audio daemon: `sender` receives the kernel's requests.
     fn attach_node(d: &crate::kj::KjDispatcher, node: &str, instance: &str, sender: Option<tokio::sync::mpsc::Sender<AudioRequest>>) {
@@ -1273,8 +1274,6 @@ mod tests {
                 .with_actor(actor, None),
         )
     }
-
-    fn argv(words: &[&str]) -> Vec<String> { words.iter().map(|w| w.to_string()).collect() }
 
     fn err_text(result: KjResult) -> String {
         match result { KjResult::Err(e) => e, other => panic!("expected a refusal, got {other:?}") }

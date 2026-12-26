@@ -264,10 +264,6 @@ mod tests {
     use crate::kj::KjResult;
     use kaijutsu_types::{BlockKind, ContentType, ContextState, DocKind, PrincipalId, Role, Status};
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// A context with one user text block, in `state`. Returns the context
     /// and the block's short key.
     fn context_with_block(

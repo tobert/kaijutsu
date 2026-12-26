@@ -424,10 +424,7 @@ mod tests {
     use super::super::test_helpers::{register_context, test_dispatcher};
     use super::super::KjResult;
     use kaijutsu_types::{PrincipalId, SessionId};
-
-    fn s(x: &str) -> String {
-        x.to_string()
-    }
+    use crate::kj::test_helpers::s;
 
     /// A caller carrying `principal_id`, no active context — `note`/`tail`
     /// resolve entirely from identity and a target name, never from

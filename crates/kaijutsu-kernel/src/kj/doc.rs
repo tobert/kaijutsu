@@ -546,10 +546,6 @@ mod tests {
         PrincipalId, Role as TypesRole, Status as TypesStatus,
     };
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// Register a context AND its document — matches production
     /// `kj context create` behavior. `register_context` already writes
     /// the documents + contexts rows to KernelDb (the storage of record

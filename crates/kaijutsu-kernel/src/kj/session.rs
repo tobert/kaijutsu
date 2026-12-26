@@ -686,10 +686,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use crate::kj::{KjCaller, KjDispatcher, KjResult};
 
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|p| p.to_string()).collect()
-    }
-
     /// ann's root console (performed by ann, her `root_ctx`) and a caller who
     /// is ann there.
     fn console(d: &KjDispatcher) -> (ContextId, KjCaller) {

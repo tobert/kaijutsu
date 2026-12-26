@@ -857,10 +857,7 @@ mod tests {
     use super::*;
     use crate::kj::test_helpers::{caller_with_context, performer_caller, register_context, test_dispatcher};
     use kaijutsu_types::PrincipalId;
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|s| s.to_string()).collect()
-    }
+    use crate::kj::test_helpers::argv;
 
     /// A binding that cannot be read is not an empty one: `allow` and `revoke`
     /// write the whole loadout back, so both refuse and leave it alone.

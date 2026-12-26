@@ -1035,10 +1035,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::PrincipalId;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// Stand in for the beat scheduler: ack every request with `ack` and forward
     /// the command on the returned channel for inspection. Dispatch now AWAITS
     /// the scheduler's ack, so a test that merely held the ingress receiver would

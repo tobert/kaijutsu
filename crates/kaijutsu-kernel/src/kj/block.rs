@@ -1959,10 +1959,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::{BlockKind, ContentType, DocKind, PrincipalId, Role as TypesRole, Status};
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// `test_helpers::register_context` only registers in KernelDb. Production
     /// `create_context` (server/src/rpc.rs) also calls
     /// `BlockStore::create_document` — block ops need that. Wrap both.

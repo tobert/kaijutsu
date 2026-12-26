@@ -14,10 +14,7 @@ use super::super::{KjCaller, KjDispatcher, KjResult};
 use super::*;
 use crate::kernel_db::ContextRow;
 use crate::mcp::{Capability, ContextToolBinding};
-
-fn s(x: &str) -> String {
-    x.to_string()
-}
+use crate::kj::test_helpers::s;
 
 fn caller_as(principal_id: PrincipalId, context_id: Option<ContextId>) -> KjCaller {
     KjCaller::new(crate::invocation::Invocation::new(principal_id, context_id, SessionId::new()))

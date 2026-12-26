@@ -507,6 +507,7 @@ mod tests {
     use crate::mcp::servers::external::oauth_test_server::OAuthMcpServer;
     use crate::vfs::VfsOps;
     use kaijutsu_types::paths;
+    use crate::kj::test_helpers::s;
 
     /// A dispatcher whose `/config/kernel` is the real host-file backend
     /// (`test_dispatcher_rc` seeds every config file including
@@ -863,9 +864,5 @@ url = "http://127.0.0.1:9/mcp"
         );
         let listed = run(&d, &["list"]).await;
         assert!(listed.contains("[oauth: signed in ("), "{listed}");
-    }
-
-    fn s(x: &str) -> String {
-        x.to_string()
     }
 }

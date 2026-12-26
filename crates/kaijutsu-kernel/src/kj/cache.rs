@@ -213,10 +213,6 @@ mod tests {
     use crate::llm::stream::{CacheTarget, CacheTtl};
     use kaijutsu_types::PrincipalId;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[test]
     fn format_target_tools_ephemeral() {
         assert_eq!(

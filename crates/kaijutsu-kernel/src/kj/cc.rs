@@ -681,10 +681,6 @@ mod tests {
         use crate::kj::KjCaller;
         use crate::kj::test_helpers::*;
 
-        fn s(v: &str) -> String {
-            v.to_string()
-        }
-
         #[tokio::test]
         async fn cc_unknown_subcommand_errors() {
             let d = test_dispatcher().await;

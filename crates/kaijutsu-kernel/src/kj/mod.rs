@@ -1039,6 +1039,7 @@ fn cached_command<T: clap::CommandFactory + 'static>() -> clap::Command {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
+    use crate::kj::test_helpers::argv;
 
     /// Records the thread its `Command` was built on.
     struct StackProbe;
@@ -1081,10 +1082,6 @@ mod parse_tests {
         Go,
     }
 
-    fn argv(words: &[&str]) -> Vec<String> {
-        words.iter().map(|word| word.to_string()).collect()
-    }
-
     fn assert_help<T: std::fmt::Debug>(answer: Result<T, KjResult>) {
         match answer {
             Err(KjResult::Ok { message, ephemeral: true, content_type: ContentType::Plain, .. }) => {
@@ -1122,6 +1119,16 @@ pub(crate) mod test_helpers {
     use crate::drift::shared_drift_router;
     use crate::kernel_db::KernelDb;
     use kaijutsu_types::paths::{CLIENT_ROOT, CONFIG_ROOT, MIDI_ROOT, MIDI_RUN_ROOT, RC_ROOT};
+
+    /// One `kj` argument.
+    pub fn s(v: &str) -> String {
+        v.to_string()
+    }
+
+    /// The argv of one `kj` command.
+    pub fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
 
     /// Create a KjDispatcher with a temporary database and journaled blocks.
     ///
@@ -1746,10 +1753,6 @@ mod unjoined_context_tests {
     use super::test_helpers::*;
     use super::*;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// A caller with no joined context — the state the kernel sees when the
     /// shell dispatches `kj <cmd>` before the user has run `kj context switch`.
     fn unjoined_caller() -> KjCaller {
@@ -1820,10 +1823,6 @@ mod help_footgun_tests {
 
     use super::test_helpers::*;
     use super::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 
     #[tokio::test]
     async fn context_create_help_shows_help_and_creates_nothing() {
@@ -2359,10 +2358,6 @@ mod house_verb_tests {
         b.grant(Capability::House);
         b.grant(Capability::Operator);
         b
-    }
-
-    fn s(v: &str) -> String {
-        v.to_string()
     }
 
     #[test]

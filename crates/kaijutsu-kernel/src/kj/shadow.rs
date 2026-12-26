@@ -625,10 +625,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use crate::llm::{council, Provider};
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     const PICTURE: &[u8] = b"not really a png";
 
     /// A council identity serving two models that read `image/png` and give

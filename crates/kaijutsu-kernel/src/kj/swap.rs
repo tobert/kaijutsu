@@ -598,8 +598,4 @@ mod tests {
             "the ZQ'd-away rollback must be flushable on a config path too"
         );
     }
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
 }

@@ -170,14 +170,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::PrincipalId;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
-    fn argv(words: &[&str]) -> Vec<String> {
-        words.iter().map(|w| s(w)).collect()
-    }
-
     /// Add, list, show, and remove round-trip through the verb, and a
     /// relative path resolves against the context's working directory.
     #[tokio::test]

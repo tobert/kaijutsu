@@ -115,10 +115,6 @@ mod tests {
     use crate::kj::KjCaller;
     use kaijutsu_types::PrincipalId;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[tokio::test]
     async fn interrupt_soft_sets_stop_after_turn_not_cancel() {
         let d = test_dispatcher().await;

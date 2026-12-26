@@ -342,10 +342,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::PrincipalId;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[tokio::test]
     async fn workspace_list_empty() {
         let d = test_dispatcher().await;

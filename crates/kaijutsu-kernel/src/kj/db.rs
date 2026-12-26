@@ -178,10 +178,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use crate::kj::KjResult;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// The person `ann`, a live root, past every capability gate.
     fn person() -> crate::kj::KjCaller {
         test_caller().with_actor(test_reviewer_principal(), Some(test_reviewer_principal()))

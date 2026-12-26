@@ -31,14 +31,7 @@ use crate::mcp::policy::InstancePolicy;
 use crate::mcp::servers::shell::ShellServer;
 use crate::mcp::types::KernelCallParams;
 use crate::mcp::{Capability, ContextToolBinding, InstanceId};
-
-fn s(v: &str) -> String {
-    v.to_string()
-}
-
-fn argv(parts: &[&str]) -> Vec<String> {
-    parts.iter().map(|p| s(p)).collect()
-}
+use crate::kj::test_helpers::{argv, s};
 
 fn house_binding() -> ContextToolBinding {
     let mut b = ContextToolBinding::new();

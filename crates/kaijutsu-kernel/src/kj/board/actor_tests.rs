@@ -2,6 +2,7 @@ use super::*;
 use crate::mcp::{CallContext, InstanceId, KernelCallParams, McpServerLike, servers::BlockToolsServer};
 use kaijutsu_types::TurnId;
 use tokio_util::sync::CancellationToken;
+use crate::kj::test_helpers::s;
 
 async fn siblings() -> (KjDispatcher, KjCaller, KjCaller, String) {
     let d = test_dispatcher().await;

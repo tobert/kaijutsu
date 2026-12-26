@@ -2515,10 +2515,7 @@ mod tests {
     use crate::kj::test_helpers::{register_context, registered_caller, test_caller, test_dispatcher};
     use approval_ledger::types::VarBinding;
     use std::time::Duration;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
+    use crate::kj::test_helpers::s;
 
     fn spec() -> GateSpec {
         GateSpec {
@@ -6046,6 +6043,7 @@ mod tests {
 
     mod dispatch_wiring {
         use super::*;
+        use crate::kj::test_helpers::s;
 
         /// `kj ledger` reads the kernel DB, not a context — it must work
         /// from a shell with no context joined (the place a human goes to

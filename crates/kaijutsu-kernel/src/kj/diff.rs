@@ -409,13 +409,10 @@ mod tests {
     use crate::kj::test_helpers::{test_caller, test_dispatcher};
     use kaijutsu_types::PrincipalId;
     use std::sync::Arc;
+    use crate::kj::test_helpers::argv;
 
     fn args(argv: &[&str]) -> DiffArgs {
         DiffArgs::try_parse_from(argv.iter().map(|s| s.to_string())).expect("parse")
-    }
-
-    fn argv(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
     }
 
     // ── The CLI → descriptor mapping ────────────────────────────────────────

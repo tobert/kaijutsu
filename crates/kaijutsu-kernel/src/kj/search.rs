@@ -272,10 +272,6 @@ mod tests {
         PrincipalId, Role as TypesRole, Status as TypesStatus,
     };
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     fn register_context_with_doc(
         d: &crate::kj::KjDispatcher,
         label: Option<&str>,

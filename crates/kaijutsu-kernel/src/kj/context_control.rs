@@ -229,10 +229,6 @@ mod tests {
 
     use super::*;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     fn id(c: char) -> String {
         format!("blake3:{}", c.to_string().repeat(64))
     }

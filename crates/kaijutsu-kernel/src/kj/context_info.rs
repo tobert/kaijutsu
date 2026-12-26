@@ -955,10 +955,7 @@ mod tests {
     };
     use crate::kj::{KjDispatcher, KjResult};
     use kaijutsu_types::PrincipalId;
-
-    fn s(text: &str) -> String {
-        text.to_string()
-    }
+    use crate::kj::test_helpers::s;
 
     /// Run `build` over `context` with `sections`.
     async fn build_with(d: &KjDispatcher, context: ContextId, sections: &[SectionFn]) -> Result<(String, serde_json::Value), String> {

@@ -1133,10 +1133,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::{ForkKind, PrincipalId};
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[tokio::test]
     async fn fork_basic() {
         let d = test_dispatcher().await;

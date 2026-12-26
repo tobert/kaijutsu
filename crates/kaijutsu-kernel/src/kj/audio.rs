@@ -1134,6 +1134,7 @@ impl Classify for AudioCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kj::test_helpers::argv;
 
     /// `kj audio beats <path>` and `kj audio render --soundfont <path>` read
     /// a caller-named host file; the kernel's own state and grant files are
@@ -1994,10 +1995,6 @@ mod tests {
     use crate::mcp::Capability;
     use kaijutsu_types::{ContextId, PrincipalId, SessionId};
 
-    fn words(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|s| s.to_string()).collect()
-    }
-
     fn bound_audio_caller(
         d: &crate::kj::KjDispatcher,
         label: &str,
@@ -2064,13 +2061,13 @@ mod tests {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let caller = bound_audio_caller(&d, "listener", &[Capability::Listen]);
 
-        let devices = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &caller).await;
+        let devices = d.dispatch_audio(&argv(&["devices", "--node", "audio/test"]), &caller).await;
         assert!(!devices.is_ok(), "{devices:?}");
         assert!(devices.message().contains("connected instances"), "{devices:?}");
 
         let notes = d
             .dispatch_audio(
-                &words(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]),
+                &argv(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]),
                 &caller,
             )
             .await;
@@ -2079,12 +2076,12 @@ mod tests {
 
         let uuid = "00000000-0000-0000-0000-000000000001";
         let house_only = [
-            words(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
-            words(&["snapshot", "--all"]),
-            words(&["keep-status", uuid]),
-            words(&["keep-retry", uuid]),
-            words(&["keep-cancel", uuid]),
-            words(&["beats", "/nonexistent/track.wav"]),
+            argv(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
+            argv(&["snapshot", "--all"]),
+            argv(&["keep-status", uuid]),
+            argv(&["keep-retry", uuid]),
+            argv(&["keep-cancel", uuid]),
+            argv(&["beats", "/nonexistent/track.wav"]),
         ];
         for argv in &house_only {
             let refused = d.dispatch_audio(argv, &caller).await;
@@ -2095,7 +2092,7 @@ mod tests {
             assert!(!refused.message().contains("unknown audio keep"), "{argv:?}: {}", refused.message());
         }
 
-        let render = d.dispatch_audio(&words(&["render", "not-a-hash"]), &caller).await;
+        let render = d.dispatch_audio(&argv(&["render", "not-a-hash"]), &caller).await;
         assert!(!render.is_ok(), "{render:?}");
         assert!(render.message().contains("lacks the 'render' capability"), "{}", render.message());
         assert!(!render.message().contains("invalid hash"), "{}", render.message());
@@ -2107,8 +2104,8 @@ mod tests {
         let caller = bound_audio_caller(&d, "renderer", &[Capability::Render]);
 
         for argv in [
-            words(&["devices", "--node", "audio/test"]),
-            words(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]),
+            argv(&["devices", "--node", "audio/test"]),
+            argv(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]),
         ] {
             let refused = d.dispatch_audio(&argv, &caller).await;
             assert!(!refused.is_ok(), "{argv:?}: {refused:?}");
@@ -2119,12 +2116,12 @@ mod tests {
 
         let uuid = "00000000-0000-0000-0000-000000000001";
         for argv in [
-            words(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
-            words(&["snapshot", "--all"]),
-            words(&["keep-status", uuid]),
-            words(&["keep-retry", uuid]),
-            words(&["keep-cancel", uuid]),
-            words(&["beats", "/nonexistent/track.wav"]),
+            argv(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
+            argv(&["snapshot", "--all"]),
+            argv(&["keep-status", uuid]),
+            argv(&["keep-retry", uuid]),
+            argv(&["keep-cancel", uuid]),
+            argv(&["beats", "/nonexistent/track.wav"]),
         ] {
             let refused = d.dispatch_audio(&argv, &caller).await;
             assert!(!refused.is_ok(), "{argv:?}: {refused:?}");
@@ -2133,7 +2130,7 @@ mod tests {
             assert!(!refused.message().contains("no such file"), "{argv:?}: {}", refused.message());
         }
 
-        let render = d.dispatch_audio(&words(&["render", "not-a-hash"]), &caller).await;
+        let render = d.dispatch_audio(&argv(&["render", "not-a-hash"]), &caller).await;
         assert!(!render.is_ok(), "{render:?}");
         assert!(render.message().contains("invalid hash"), "{}", render.message());
         assert!(!render.message().contains("lacks the 'render' capability"), "{}", render.message());
@@ -2143,7 +2140,7 @@ mod tests {
         std::fs::write(&font, b"not read").unwrap();
         let refused = d
             .dispatch_audio(
-                &words(&["render", "not-a-hash", "--soundfont", &font.display().to_string()]),
+                &argv(&["render", "not-a-hash", "--soundfont", &font.display().to_string()]),
                 &caller,
             )
             .await;
@@ -2158,16 +2155,16 @@ mod tests {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let caller = bound_audio_caller(&d, "both-music", &[Capability::Listen, Capability::Render]);
 
-        let devices = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &caller).await;
+        let devices = d.dispatch_audio(&argv(&["devices", "--node", "audio/test"]), &caller).await;
         assert!(devices.message().contains("connected instances"), "{devices:?}");
-        let render = d.dispatch_audio(&words(&["render", "not-a-hash"]), &caller).await;
+        let render = d.dispatch_audio(&argv(&["render", "not-a-hash"]), &caller).await;
         assert!(render.message().contains("invalid hash"), "{render:?}");
 
-        let beats = d.dispatch_audio(&words(&["beats", "/nonexistent/track.wav"]), &caller).await;
+        let beats = d.dispatch_audio(&argv(&["beats", "/nonexistent/track.wav"]), &caller).await;
         assert!(beats.message().contains("lacks the 'house' capability"), "{}", beats.message());
         let keep = d
             .dispatch_audio(
-                &words(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", "00000000-0000-0000-0000-000000000001", "--seconds", "1"]),
+                &argv(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", "00000000-0000-0000-0000-000000000001", "--seconds", "1"]),
                 &caller,
             )
             .await;
@@ -2180,20 +2177,20 @@ mod tests {
         let caller = bound_audio_caller(&d, "house-audio", &[Capability::House]);
         let abc = d.kernel().cas().store(one_note_abc("C").as_bytes(), ABC_MIME).unwrap().to_string();
 
-        let devices = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &caller).await;
+        let devices = d.dispatch_audio(&argv(&["devices", "--node", "audio/test"]), &caller).await;
         assert!(devices.message().contains("connected instances"), "{devices:?}");
         let notes = d
-            .dispatch_audio(&words(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]), &caller)
+            .dispatch_audio(&argv(&["notes", "--node", "audio/test", "--source", "keystep", "--track", "jam"]), &caller)
             .await;
         assert!(notes.message().contains("kj audio notes"), "{notes:?}");
-        let beats = d.dispatch_audio(&words(&["beats", "/nonexistent/track.wav"]), &caller).await;
+        let beats = d.dispatch_audio(&argv(&["beats", "/nonexistent/track.wav"]), &caller).await;
         assert!(beats.message().contains("no such file"), "{beats:?}");
 
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.sf2");
         let render = d
             .dispatch_audio(
-                &words(&["render", &abc, "--soundfont", &missing.display().to_string()]),
+                &argv(&["render", &abc, "--soundfont", &missing.display().to_string()]),
                 &caller,
             )
             .await;
@@ -2214,21 +2211,21 @@ mod tests {
         ));
         // A bare shell (no joined context) keeps the access the top-level
         // filter already gives it.
-        let devices = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &unjoined).await;
+        let devices = d.dispatch_audio(&argv(&["devices", "--node", "audio/test"]), &unjoined).await;
         assert!(devices.message().contains("connected instances"), "{devices:?}");
-        let render = d.dispatch_audio(&words(&["render", "not-a-hash"]), &unjoined).await;
+        let render = d.dispatch_audio(&argv(&["render", "not-a-hash"]), &unjoined).await;
         assert!(render.message().contains("invalid hash"), "{render:?}");
 
         // A restricted context without a music grant is refused on every
         // parsed route, before any node, file, or CAS is touched.
         let worker = bound_audio_caller(&d, "no-audio-worker", &[Capability::Drive]);
-        let refused = d.dispatch_audio(&words(&["devices", "--node", "audio/test"]), &worker).await;
+        let refused = d.dispatch_audio(&argv(&["devices", "--node", "audio/test"]), &worker).await;
         assert!(refused.message().contains("lacks the 'listen' capability"), "{}", refused.message());
         assert!(!refused.message().contains("connected instances"), "{}", refused.message());
-        let refused = d.dispatch_audio(&words(&["render", "not-a-hash"]), &worker).await;
+        let refused = d.dispatch_audio(&argv(&["render", "not-a-hash"]), &worker).await;
         assert!(refused.message().contains("lacks the 'render' capability"), "{}", refused.message());
         assert!(!refused.message().contains("invalid hash"), "{}", refused.message());
-        let refused = d.dispatch_audio(&words(&["beats", "/nonexistent/track.wav"]), &worker).await;
+        let refused = d.dispatch_audio(&argv(&["beats", "/nonexistent/track.wav"]), &worker).await;
         assert!(refused.message().contains("lacks the 'house' capability"), "{}", refused.message());
         assert!(!refused.message().contains("no such file"), "{}", refused.message());
     }
@@ -2237,7 +2234,7 @@ mod tests {
     async fn restricted_audio_help_lists_only_the_permitted_subcommands() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let listener = bound_audio_caller(&d, "help-listener", &[Capability::Listen]);
-        let help = d.dispatch_audio(&words(&["--help"]), &listener).await;
+        let help = d.dispatch_audio(&argv(&["--help"]), &listener).await;
         assert!(help.is_ok(), "{help:?}");
         let text = help.message();
         for visible in ["devices", "notes"] {
@@ -2253,7 +2250,7 @@ mod tests {
         assert!(!bare.message().contains("\n  render"), "{bare:?}");
 
         let renderer = bound_audio_caller(&d, "help-renderer", &[Capability::Render]);
-        let help = d.dispatch_audio(&words(&["--help"]), &renderer).await;
+        let help = d.dispatch_audio(&argv(&["--help"]), &renderer).await;
         assert!(help.is_ok(), "{help:?}");
         let text = help.message();
         assert!(text.contains("\n  render"), "{text}");
@@ -2262,7 +2259,7 @@ mod tests {
         }
 
         let house = bound_audio_caller(&d, "help-house", &[Capability::House]);
-        let help = d.dispatch_audio(&words(&["--help"]), &house).await;
+        let help = d.dispatch_audio(&argv(&["--help"]), &house).await;
         assert!(help.is_ok(), "{help:?}");
         for visible in ["devices", "notes", "keep", "snapshot", "beats", "render"] {
             assert!(help.message().contains(&format!("\n  {visible}")), "{visible} missing:\n{}", help.message());
@@ -2277,7 +2274,7 @@ mod tests {
         binding.grant(Capability::House);
         d.kernel_db().lock().upsert_context_binding(house_ctx, &binding).unwrap();
         let owner = crate::kj::test_helpers::performer_caller(&d, house_ctx);
-        let allowed = d.dispatch_audio(&words(&["beats", "/nonexistent/track.wav"]), &owner).await;
+        let allowed = d.dispatch_audio(&argv(&["beats", "/nonexistent/track.wav"]), &owner).await;
         assert!(allowed.message().contains("no such file"), "the context's own performer reaches the verb: {allowed:?}");
 
         // Naming the House context's id does not lend its loadout to someone
@@ -2290,11 +2287,11 @@ mod tests {
         ));
         let uuid = "00000000-0000-0000-0000-000000000001";
         for argv in [
-            words(&["beats", "/nonexistent/track.wav"]),
-            words(&["keep-status", uuid]),
-            words(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
-            words(&["devices", "--node", "audio/test"]),
-            words(&["render", "not-a-hash"]),
+            argv(&["beats", "/nonexistent/track.wav"]),
+            argv(&["keep-status", uuid]),
+            argv(&["keep", "--node", "audio/test", "--source", "24:0", "--generation", uuid, "--seconds", "1"]),
+            argv(&["devices", "--node", "audio/test"]),
+            argv(&["render", "not-a-hash"]),
         ] {
             let refused = d.dispatch_audio(&argv, &intruder).await;
             assert!(!refused.is_ok(), "{argv:?}: {refused:?}");
@@ -2341,7 +2338,7 @@ mod tests {
         let caller = crate::kj::test_helpers::test_caller();
         turn_off_cas_reads(&d, &caller);
 
-        let result = d.dispatch_audio(&words(&["render", &abc]), &caller).await;
+        let result = d.dispatch_audio(&argv(&["render", &abc]), &caller).await;
         assert!(!result.is_ok(), "{result:?}");
         assert!(result.message().contains("does not read stored objects"), "{}", result.message());
         assert!(result.message().contains("kj cas log"), "{}", result.message());

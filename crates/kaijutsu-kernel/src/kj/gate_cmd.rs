@@ -907,10 +907,7 @@ fn parse_duration_ms(s: &str) -> Result<i64, String> {
 mod tests {
     use super::*;
     use crate::kj::test_helpers::{register_context, test_dispatcher_rc, test_reviewer_principal};
-
-    fn argv(words: &[&str]) -> Vec<String> {
-        words.iter().map(|s| (*s).to_string()).collect()
-    }
+    use crate::kj::test_helpers::argv;
 
     #[tokio::test]
     async fn guardian_binding_resolves_context_then_performer_then_supervisor_live() {

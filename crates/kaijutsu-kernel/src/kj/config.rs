@@ -334,10 +334,6 @@ mod tests {
     use crate::kj::KjResult;
     use crate::kj::test_helpers::*;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[test]
     fn canonical_accepts_bare_full_and_nested_names_and_rejects_escapes() {
         assert_eq!(

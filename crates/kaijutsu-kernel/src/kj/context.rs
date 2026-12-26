@@ -8453,10 +8453,6 @@ mod rebind_tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::PrincipalId;
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// **The decision this test exists to protect.** `rebind` must not be
     /// Operator-gated: that would put the repair behind a capability the broken
     /// context cannot hold, which is precisely the lockout it undoes. Here the

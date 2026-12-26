@@ -1488,10 +1488,6 @@ mod tests {
     use kaijutsu_types::{DriftKind, PrincipalId};
     use super::{reconcile_root_held_drifts, settle_drift_answer};
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     #[tokio::test]
     async fn drift_push_and_queue() {
         let d = test_dispatcher().await;

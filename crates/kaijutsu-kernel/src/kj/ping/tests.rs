@@ -6,10 +6,7 @@ use super::super::test_helpers::{caller_with_context, register_context, test_dis
 use crate::flows::TurnFlow;
 use crate::kernel_db::CharacterRow;
 use crate::kj::KjCaller;
-
-fn s(x: &str) -> String {
-    x.to_string()
-}
+use crate::kj::test_helpers::s;
 
 fn seed_with_block(d: &crate::kj::KjDispatcher, ctx: ContextId, author: PrincipalId) {
     if !d.block_store().contains(ctx) {

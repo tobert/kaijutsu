@@ -96,10 +96,6 @@ mod tests {
     use crate::kj::test_helpers::*;
     use kaijutsu_types::{ContextId, PrincipalId, SessionId};
 
-    fn s(x: &str) -> String {
-        x.to_string()
-    }
-
     /// Caller with no joined context — kj attach works without one (the user is
     /// attaching FROM nowhere TO something). Non-privileged: attach is ungated,
     /// so this also guards that an unjoined, unprivileged session can attach.

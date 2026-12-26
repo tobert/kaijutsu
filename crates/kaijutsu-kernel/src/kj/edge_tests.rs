@@ -7,10 +7,6 @@ use kaijutsu_types::{ContextId, PrincipalId};
 use crate::kj::test_helpers::*;
 use crate::kj::{KjCaller, KjDispatcher, KjResult};
 
-fn s(v: &str) -> String {
-    v.to_string()
-}
-
 struct House {
     root: ContextId,
     seat: ContextId,

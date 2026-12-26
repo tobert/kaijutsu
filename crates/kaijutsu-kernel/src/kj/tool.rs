@@ -350,10 +350,7 @@ mod tests {
     use crate::kj::test_helpers::{caller_with_context, register_context, test_dispatcher};
     use crate::mcp::{Capability, ContextToolBinding};
     use kaijutsu_types::{DocKind, PrincipalId};
-
-    fn argv(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|s| s.to_string()).collect()
-    }
+    use crate::kj::test_helpers::argv;
 
     async fn dispatcher() -> KjDispatcher {
         let d = test_dispatcher().await;

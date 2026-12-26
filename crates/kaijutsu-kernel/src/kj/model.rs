@@ -147,10 +147,6 @@ mod tests {
     use crate::llm::ModelAlias;
     use crate::llm::{BackendConfig, BackendKind, Provider, claude, deepseek};
 
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
-
     /// Seed the test kernel's registry with two providers and an alias so
     /// the discovery verb has something to report.
     async fn seed_registry(d: &crate::kj::KjDispatcher) {

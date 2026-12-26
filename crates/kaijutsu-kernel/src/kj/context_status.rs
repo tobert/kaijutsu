@@ -1381,10 +1381,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    fn s(v: &str) -> String {
-        v.to_string()
-    }
+    use crate::kj::test_helpers::s;
 
     fn row(activity: &str) -> StatusRow {
         StatusRow {

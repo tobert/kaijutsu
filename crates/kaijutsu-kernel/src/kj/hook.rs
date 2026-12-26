@@ -433,10 +433,7 @@ mod tests {
     use crate::mcp::InstanceId;
     use kaijutsu_types::RefusalKind;
     use tokio_util::sync::CancellationToken;
-
-    fn s(x: &str) -> String {
-        x.to_string()
-    }
+    use crate::kj::test_helpers::s;
 
     async fn dispatcher_with_builtin_servers() -> Arc<crate::kj::KjDispatcher> {
         let d = Arc::new(test_helpers::test_dispatcher().await);
