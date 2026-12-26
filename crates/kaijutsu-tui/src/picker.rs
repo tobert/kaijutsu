@@ -296,11 +296,9 @@ pub enum Outcome {
     Dismiss,
     /// Attach to this context and dismiss.
     Switch(ContextId),
-    /// Run a placement verb: `execute_kj_quiet(context_id, argv)` — against
-    /// the picker's TARGET context (the row acted on), not the attached
-    /// context. It is quiet because a placement key is a UI gesture: a loud
-    /// `kj` run would author a tool-call pair into that transcript and bump
-    /// its `last_activity_at`, tails and activity flag.
+    /// `argv` names the selected row by full id. Run it quietly on the
+    /// attached context: the row may be remote, busy or not materialized.
+    /// With no attachment, `context_id` is the fallback execution context.
     Placement { context_id: ContextId, argv: Vec<String> },
 }
 
