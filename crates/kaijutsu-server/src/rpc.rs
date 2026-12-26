@@ -4952,6 +4952,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let span = extract_rpc_trace(p.get_trace(), "commit_capture");
+        let _entered = span.clone().entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let mime = pry!(pry!(p.get_mime()).to_str()).to_string();
         let cas_hash = pry!(pry!(p.get_cas_hash()).to_str()).to_string();
