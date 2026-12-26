@@ -1377,89 +1377,6 @@ impl KernelHandle {
         Ok(result)
     }
 
-    // =========================================================================
-    // MCP Resource operations (push-first with caching)
-    // =========================================================================
-
-    /// List resources from an MCP server
-    ///
-    /// Returns a list of resources available from the specified server.
-    /// Results may be cached on the server for efficiency.
-    #[tracing::instrument(skip(self), name = "rpc_client.list_mcp_resources")]
-    pub async fn list_mcp_resources(&self, server: &str) -> Result<Vec<McpResource>, RpcError> {
-        let mut request = self.kernel.list_mcp_resources_request();
-        request.get().set_server(server);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let resources = response.get()?.get_resources()?;
-
-        let mut result = Vec::with_capacity(resources.len() as usize);
-        for r in resources.iter() {
-            result.push(McpResource {
-                uri: r.get_uri()?.to_string()?,
-                name: r.get_name()?.to_string()?,
-                description: if r.get_has_description() {
-                    Some(r.get_description()?.to_string()?)
-                } else {
-                    None
-                },
-                mime_type: if r.get_has_mime_type() {
-                    Some(r.get_mime_type()?.to_string()?)
-                } else {
-                    None
-                },
-            });
-        }
-        Ok(result)
-    }
-
-    /// Subscribe to MCP resource events.
-    ///
-    /// `instance` is the client's stable per-session UUID — see
-    /// `subscribe_blocks_filtered` for dedupe semantics.
-    #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_mcp_resources")]
-    pub async fn subscribe_mcp_resources(
-        &self,
-        callback: crate::kaijutsu_capnp::resource_events::Client,
-        instance: &str,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_mcp_resources_request();
-        {
-            let mut params = request.get();
-            params.set_callback(callback);
-            params.set_instance(instance);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
-
-    /// Subscribe to MCP elicitation requests.
-    ///
-    /// `instance` is the client's stable per-session UUID — see
-    /// `subscribe_blocks_filtered` for dedupe semantics. Elicitation
-    /// subscriptions are per-connection on the server today, so dedupe is
-    /// a no-op there; the parameter exists for protocol uniformity.
-    #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_mcp_elicitations")]
-    pub async fn subscribe_mcp_elicitations(
-        &self,
-        callback: crate::kaijutsu_capnp::elicitation_events::Client,
-        instance: &str,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_mcp_elicitations_request();
-        {
-            let mut params = request.get();
-            params.set_callback(callback);
-            params.set_instance(instance);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
-
     /// Subscribe to the kernel-wide ledger push: every ask that changed
     /// after `since_generation`, then each later change. Pass the generation
     /// a [`Self::list_asks`] returned so nothing between the two is lost.
@@ -4413,19 +4330,6 @@ pub struct ToolSchema {
     pub description: String,
     pub category: String,
     pub input_schema: String,
-}
-
-/// Information about an MCP resource
-#[derive(Debug, Clone)]
-pub struct McpResource {
-    /// Resource URI (e.g., "file:///path/to/file")
-    pub uri: String,
-    /// Resource name
-    pub name: String,
-    /// Optional description
-    pub description: Option<String>,
-    /// Optional MIME type
-    pub mime_type: Option<String>,
 }
 
 /// Read a VFS verdict off the wire (`None` means `Ok`). Must be checked before trusting `data`.

@@ -45,7 +45,7 @@ pub use rpc::{
     AskAnswer, AskListing, AuthorBlock, ContextCluster, ContextCost, ContextHud, ContextInfo, ContextMcpRefusal,
     ContextMcpServerDecl, ContextMembership,
     EditorKeysReply, EditorState, EditorYank, FileAttr, Identity, InputState, KernelConfig, KernelHandle, KernelInfo,
-    McpResource, MountSpec, PeerInfo, PresetInfo,
+    MountSpec, PeerInfo, PresetInfo,
     ReplEntry, ReplExecReply, ReplJobInfo, ReplJobKind, ReplSnapshot,
     RpcClient, RpcError, ShellSubmission, ShellValue, SimilarContext, SkillMetadata,
     SnapshotNode, SnapshotResult, StagedDriftInfo, SubmitResult, ToolSchema, TrackInfo,

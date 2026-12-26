@@ -362,8 +362,6 @@ pub struct ConnectionState {
     pub session_id: SessionId,
     /// Global session map for context tracking.
     pub session_contexts: kaijutsu_kernel::runtime::context_engine::SessionContextMap,
-    /// Elicitation subscribers registered via `subscribeMcpElicitations`.
-    elicitation_subscribers: Vec<crate::kaijutsu_capnp::elicitation_events::Client>,
     /// Cancelled when the connection's RPC system tears down.
     conn_cancel: CancellationToken,
     /// Disconnect when a feed overflows or delivery leaves a possible gap.
@@ -402,7 +400,6 @@ impl ConnectionState {
             keyring: None,
             session_id: SessionId::new(),
             session_contexts,
-            elicitation_subscribers: Vec::new(),
             conn_cancel: CancellationToken::new(),
             disconnect: DisconnectToken::default(),
             midi_presence: None,
@@ -482,24 +479,6 @@ impl ConnectionState {
             .ok_or_else(|| {
                 capnp::Error::failed("no context joined — call joinContext first".into())
             })
-    }
-
-    /// Register an MCP elicitation callback (M3-D6).
-    pub fn add_elicitation_subscriber(
-        &mut self,
-        client: crate::kaijutsu_capnp::elicitation_events::Client,
-    ) {
-        self.elicitation_subscribers.push(client);
-    }
-
-    /// Snapshot the current set of elicitation subscribers — caller can
-    /// invoke `onRequest` on each. Returns an empty Vec when nobody has
-    /// subscribed; in that case the broker should fall back to a
-    /// "decline" response so MCP servers don't block forever.
-    pub fn elicitation_subscribers(
-        &self,
-    ) -> Vec<crate::kaijutsu_capnp::elicitation_events::Client> {
-        self.elicitation_subscribers.clone()
     }
 }
 
@@ -3681,41 +3660,6 @@ impl kernel::Server for KernelImpl {
             }
             Ok(())
         }.instrument(trace_span))
-    }
-
-    // --- MCP Resource Operations (legacy) ---
-
-    fn list_mcp_resources(
-        self: Rc<Self>,
-        _params: kernel::ListMcpResourcesParams,
-        mut results: kernel::ListMcpResourcesResults,
-    ) -> Promise<(), capnp::Error> {
-        results.get().init_resources(0);
-        Promise::ok(())
-    }
-
-    fn subscribe_mcp_resources(
-        self: Rc<Self>,
-        params: kernel::SubscribeMcpResourcesParams,
-        _results: kernel::SubscribeMcpResourcesResults,
-    ) -> Promise<(), capnp::Error> {
-        // No-op stub; accepts `instance` for wire compatibility.
-        let _p = pry!(params.get());
-        Promise::ok(())
-    }
-
-    fn subscribe_mcp_elicitations(
-        self: Rc<Self>,
-        params: kernel::SubscribeMcpElicitationsParams,
-        _results: kernel::SubscribeMcpElicitationsResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let callback = pry!(p.get_callback());
-        let _instance = pry!(pry!(p.get_instance()).to_str());
-        self.connection
-            .borrow_mut()
-            .add_elicitation_subscriber(callback);
-        Promise::ok(())
     }
 
     /// Retired: HookAction::Ask now uses the approval ledger (`subscribeLedgerEvents`).

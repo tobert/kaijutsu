@@ -3,7 +3,7 @@
 //! Provides [`ServerEvent`] — a typed enum of all events the server pushes
 //! to the client — and [`ConnectionStatus`] for connection lifecycle tracking.
 //!
-//! The callback forwarder structs (`BlockEventsForwarder`, `ResourceEventsForwarder`)
+//! The callback forwarder structs (`BlockEventsForwarder`, `TurnEventsForwarder`)
 //! implement Cap'n Proto's generated Server traits and bridge incoming RPC callbacks
 //! into tokio broadcast channels that [`ActorHandle`](crate::ActorHandle) consumers
 //! can subscribe to.
@@ -16,7 +16,7 @@ use kaijutsu_types::{BlockId, BlockSnapshot};
 use tokio::sync::broadcast;
 
 use crate::kaijutsu_capnp::{
-    block_events, editor_events, ledger_events, resource_events, turn_events,
+    block_events, editor_events, ledger_events, turn_events,
     vfs_activity_events,
 };
 use crate::rpc::{
@@ -111,10 +111,6 @@ pub enum ServerEvent {
         /// The queue depth that was exceeded.
         capacity: u64,
     },
-    /// An MCP resource's content was updated.
-    ResourceUpdated { server: String, uri: String },
-    /// An MCP server's resource list changed.
-    ResourceListChanged { server: String },
     /// Server-side context switch (fork, context switch command).
     ContextSwitched { context_id: ContextId },
     /// An in-app editor session's state changed (keystroke or save). Carries
@@ -1501,77 +1497,6 @@ fn parse_render_cue(
         }
     };
     Ok(kaijutsu_audio::RenderCue { mime, payload, lead, epoch_ns, onset_beat })
-}
-
-// ============================================================================
-// Resource Events Forwarder
-// ============================================================================
-
-/// Implements the Cap'n Proto `ResourceEvents::Server` trait, forwarding
-/// resource update notifications into a `broadcast::Sender<ServerEvent>`.
-pub(crate) struct ResourceEventsForwarder {
-    pub event_tx: broadcast::Sender<ServerEvent>,
-}
-
-#[allow(refining_impl_trait)]
-impl resource_events::Server for ResourceEventsForwarder {
-    fn on_resource_updated(
-        self: Rc<Self>,
-        params: resource_events::OnResourceUpdatedParams,
-        _results: resource_events::OnResourceUpdatedResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-
-        let server = match params.get_server() {
-            Ok(s) => match read_text(s) {
-                Ok(s) => s,
-                Err(e) => return Promise::err(e),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        let uri = match params.get_uri() {
-            Ok(s) => match read_text(s) {
-                Ok(s) => s,
-                Err(e) => return Promise::err(e),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        let event = ServerEvent::ResourceUpdated { server, uri };
-        if self.event_tx.send(event).is_err() {
-            tracing::warn!("Event channel closed, dropping ResourceUpdated event");
-        }
-        Promise::ok(())
-    }
-
-    fn on_resource_list_changed(
-        self: Rc<Self>,
-        params: resource_events::OnResourceListChangedParams,
-        _results: resource_events::OnResourceListChangedResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-
-        let server = match params.get_server() {
-            Ok(s) => match read_text(s) {
-                Ok(s) => s,
-                Err(e) => return Promise::err(e),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        let event = ServerEvent::ResourceListChanged { server };
-        if self.event_tx.send(event).is_err() {
-            tracing::warn!("Event channel closed, dropping ResourceListChanged event");
-        }
-        Promise::ok(())
-    }
 }
 
 // ============================================================================

@@ -37,12 +37,12 @@ const CONTEXT_FEED_QUEUE: usize = 256;
 
 use crate::rpc::{
     ContextCluster, ContextInfo, EditorKeysReply, EditorState, Identity, InputState,
-    KernelInfo, McpResource, PeerInfo, ShellValue, SimilarContext,
+    KernelInfo, PeerInfo, ShellValue, SimilarContext,
     StagedDriftInfo, SubmitResult, ToolSchema, VersionSnapshot,
 };
 use crate::subscriptions::{
     BlockEventsForwarder, ConnectionStatus, EditorEventsForwarder, LedgerEventsForwarder,
-    ResourceEventsForwarder, ServerEvent, TurnEventsForwarder, VfsActivityEventsForwarder,
+    ServerEvent, TurnEventsForwarder, VfsActivityEventsForwarder,
 };
 use crate::{ConnectError, KernelHandle, RpcClient, SshConfig, connect_ssh};
 
@@ -597,11 +597,6 @@ enum RpcCommand {
     GetToolSchemas {
         reply: oneshot::Sender<Result<Vec<ToolSchema>, CallError>>,
     },
-    // ── MCP Resources ────────────────────────────────────────────────────
-    ListMcpResources {
-        server: String,
-        reply: oneshot::Sender<Result<Vec<McpResource>, CallError>>,
-    },
 
     // ── LLM ──────────────────────────────────────────────────────────────
     Prompt {
@@ -786,7 +781,6 @@ impl RpcCommand {
             Self::RegistersPut { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::RegistersGet { reply } => { let _ = reply.send(Err(err)); }
             Self::GetToolSchemas { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListMcpResources { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Prompt { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetConfig { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetContextHistory { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -1803,17 +1797,6 @@ impl ActorHandle {
     pub async fn get_tool_schemas(&self) -> Result<Vec<ToolSchema>, CallError> {
         self.send(|reply| RpcCommand::GetToolSchemas { reply })
             .await
-    }
-
-    // ── MCP Resources ────────────────────────────────────────────────────
-
-    #[tracing::instrument(skip(self))]
-    pub async fn list_mcp_resources(&self, server: &str) -> Result<Vec<McpResource>, CallError> {
-        self.send(|reply| RpcCommand::ListMcpResources {
-            server: server.into(),
-            reply,
-        })
-        .await
     }
 
     // ── LLM ──────────────────────────────────────────────────────────────
@@ -3450,16 +3433,10 @@ async fn connect_handshake(
         }
     }
 
-    // 4. Subscribe to block, resource, editor, and turn events in parallel.
+    // 4. Subscribe to block, editor, and turn events in parallel.
     //    `watched` is precomputed before the handshake; `JoinedContext` re-scopes if needed.
     let (block_client, filter) =
         block_events_client_and_filter(&event_tx, watched, midi_exchange);
-
-    let resource_fwd = ResourceEventsForwarder {
-        event_tx: event_tx.clone(),
-    };
-    let resource_client: crate::kaijutsu_capnp::resource_events::Client =
-        capnp_rpc::new_client(resource_fwd);
 
     // Editor push events ride the same shared `event_tx` ServerEvent broadcast,
     // so `EditorStateChanged`/`EditorClosed` reach the app via the same stream
@@ -3484,17 +3461,15 @@ async fn connect_handshake(
         capnp_rpc::new_client(turn_fwd);
 
     let subscribe_block = kernel.subscribe_blocks_filtered(block_client, &filter, &instance);
-    let subscribe_resource = kernel.subscribe_mcp_resources(resource_client, &instance);
     let subscribe_editor = kernel.subscribe_editor(editor_client);
     let subscribe_turns = kernel.subscribe_turn_events(turn_client);
 
     // `try_join!` short-circuits: if any subscription fails, the others are
     // cancelled and we return immediately. `futures::future::join` would wait
     // for all, eating budget for nothing.
-    let subscribe_both = async {
+    let subscribe_all = async {
         tokio::try_join!(
             subscribe_block,
-            subscribe_resource,
             subscribe_editor,
             subscribe_turns
         )
@@ -3502,7 +3477,7 @@ async fn connect_handshake(
         .map_err(|e| format!("subscribe: {e}"))
     };
 
-    match tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe_both).await {
+    match tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe_all).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return ConnectOutcome::Transient(e),
         Err(_) => {
@@ -3935,10 +3910,6 @@ async fn dispatch_kernel_command(
         // ── Tool Execution ──
         RpcCommand::GetToolSchemas { reply } => {
             dispatch!(kernel, reply, close_tx, k, k.get_tool_schemas());
-        }
-        // ── MCP Resources ──
-        RpcCommand::ListMcpResources { server, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_mcp_resources(&server));
         }
 
         // ── LLM ──

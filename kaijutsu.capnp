@@ -1766,7 +1766,7 @@ struct LlmRequest {
 # ============================================================================
 # Tools
 # ============================================================================
-# Generic tool-call vocabulary — not MCP-specific; see the MCP section below for that protocol's own types.
+# Generic tool-call vocabulary.
 
 struct ToolInfo {
   name @0 :Text;
@@ -1922,64 +1922,6 @@ interface AudioNodeCommands {
 
   # `params` and `result` are JSON bytes.
   request @0 (action :Text, params :Data) -> (result :Data);
-}
-
-# ============================================================================
-# MCP (Model Context Protocol) Types
-# ============================================================================
-
-struct McpResource {
-  uri @0 :Text;               # Resource URI (e.g., "file:///path/to/file")
-  name @1 :Text;              # Resource name
-  description @2 :Text;       # Optional description
-  mimeType @3 :Text;          # Optional MIME type
-  hasDescription @4 :Bool;    # True if description is set
-  hasMimeType @5 :Bool;       # True if mimeType is set
-}
-
-struct McpResourceContents {
-  uri @0 :Text;               # Resource URI
-  mimeType @1 :Text;          # MIME type of content
-  hasMimeType @2 :Bool;       # True if mimeType is set
-  union {
-    text @3 :Text;            # Text content
-    blob @4 :Data;            # Binary content (base64 on wire)
-  }
-}
-
-# Callback interface for receiving MCP resource events from the server
-interface ResourceEvents {
-  # Next free ordinal: 2. Ordinals are dense and permanent — never
-  # reuse one, and never renumber outside a flag day; retiring a method
-  # leaves a `retiredNN @NN ();` stub instead.
-
-  # Called when a resource's content is updated
-  onResourceUpdated @0 (server :Text, uri :Text, contents :McpResourceContents, hasContents :Bool);
-  # Called when a server's resource list changes (resources added or removed)
-  onResourceListChanged @1 (server :Text, resources :List(McpResource), hasResources :Bool);
-}
-
-# MCP Elicitation — server requests user input
-struct McpElicitationRequest {
-  requestId @0 :Text;        # Unique request ID
-  server @1 :Text;           # Server name
-  message @2 :Text;          # Message to display
-  schema @3 :Text;           # JSON Schema for response validation
-  hasSchema @4 :Bool;
-}
-
-struct McpElicitationResponse {
-  action @0 :Text;           # "accept", "decline", or "cancel"
-  content @1 :Text;          # JSON response data
-  hasContent @2 :Bool;
-}
-
-interface ElicitationEvents {
-  # Next free ordinal: 1. Ordinals are dense and permanent — never
-  # reuse one, and never renumber outside a flag day; retiring a method
-  # leaves a `retiredNN @NN ();` stub instead.
-
-  onRequest @0 (request :McpElicitationRequest) -> (response :McpElicitationResponse);
 }
 
 # ============================================================================
@@ -2586,18 +2528,13 @@ interface Kernel {
   # Get config content
   getConfig @56 (path :Text) -> (content :Text, error :Text);
 
-  # ==========================================================================
-  # MCP (Model Context Protocol) management
-  # ==========================================================================
-
   retired57 @57 ();
 
   retired58 @58 ();
 
-  # MCP Resources (push-first with caching)
-  listMcpResources @59 (server :Text, trace :TraceContext) -> (resources :List(McpResource));
+  retired59 @59 ();
 
-  subscribeMcpResources @60 (callback :ResourceEvents, instance :Text);
+  retired60 @60 ();
 
   retired61 @61 ();
 
@@ -2607,8 +2544,7 @@ interface Kernel {
 
   retired64 @64 ();
 
-  # MCP Elicitation (server-initiated requests for user input)
-  subscribeMcpElicitations @65 (callback :ElicitationEvents, instance :Text);
+  retired65 @65 ();
 
   retired66 @66 ();
 
