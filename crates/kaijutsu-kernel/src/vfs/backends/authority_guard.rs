@@ -37,8 +37,6 @@ fn is_authority_name(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(AUTHORITY_FILE) || n.eq_ignore_ascii_case(CONFIG_WRITES_FILE))
 }
 
-/// Symlink hops chased while resolving a dangling link before failing closed.
-
 /// Wraps a [`LocalBackend`] and refuses character authority files.
 #[derive(Debug)]
 pub struct AuthorityGuard {

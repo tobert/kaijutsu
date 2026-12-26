@@ -50,5 +50,5 @@ and the screen stays as it was.
 
 **Disk is the source of truth.** File buffers are caches, never replacements for disk.
 - **`dirty_file_buffers` swap table:** Unsaved work is persisted in durable file documents as swap files. On reopen, the kernel announces recovered swaps rather than serving them silently.
-- **W12 changed-on-disk guard:** `:w` refuses to overwrite a file when disk generation has advanced past the buffer's load generation, unless overridden with `:w!`.
+- **W12 changed-on-disk guard:** `:w` refuses to overwrite a file that was deleted, or whose text differs from what the buffer was loaded from or last wrote, unless overridden with `:w!`. A new timestamp on the same text is not a change.
 - **`kj swap` management:** Use `kj swap list`, `kj swap ack '<path>'`, and `kj swap discard '<path>'` to inspect and resolve recovered swaps explicitly.
