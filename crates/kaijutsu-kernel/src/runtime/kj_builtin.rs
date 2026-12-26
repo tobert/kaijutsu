@@ -191,7 +191,10 @@ impl KjBuiltin {
         if let Some(path) = persisted_cwd {
             ctx.set_cwd(path);
         }
-        for (key, value) in pairs {
+        // The running shell keeps its own PATH: the gate judged this program's
+        // names against it. The next shell built for the target starts with
+        // the target's, and is judged by that.
+        for (key, value) in pairs.into_iter().filter(|(key, _)| key != "PATH") {
             ctx.scope.set_exported(&key, value);
         }
         self.set_context_id(context_id);

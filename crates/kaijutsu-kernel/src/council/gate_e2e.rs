@@ -5375,3 +5375,23 @@ async fn the_judge_reads_how_a_recent_command_ended() {
     assert!(recent.contains("| succeeded\n| echo fine"), "{recent}");
     rig.finish().await;
 }
+
+/// A `kj context switch` moves the shell to another context without moving
+/// the `PATH` the submission was judged with.
+#[tokio::test]
+async fn a_context_switch_keeps_the_running_shells_path() {
+    let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let other = rig.other_seat("switch-target").await.inv.context_id.unwrap();
+    rig.set_env("PATH", "/work/judged-bin");
+    {
+        let db = rig.d.kernel_db().lock();
+        db.set_context_env(other, "PATH", "/work/other-bin").unwrap();
+        for context in [other, rig.ctx.inv.context_id.unwrap()] {
+            db.upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: context, cwd: Some("/work".into()), updated_at: 0 }).unwrap();
+        }
+    }
+    rig.submit_gate("kj context switch switch-target > /work/switched 2>&1; echo $PATH > /work/path").await.unwrap();
+    eprintln!("DEBUG {:?}", rig.read("/work/switched").await);
+    assert_eq!(rig.read("/work/path").await.as_deref().map(str::trim), Some("/work/judged-bin"));
+    rig.finish().await;
+}
