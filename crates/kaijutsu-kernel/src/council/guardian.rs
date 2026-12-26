@@ -32,7 +32,7 @@ pub(crate) const POLICY_PATH: &str = "council/guardian.md";
 /// from what [`parse_assessment`] accepts.
 pub(crate) const ANSWER_FORMAT: &str = r#"# Answer format
 Answer with one JSON object and nothing else: no code fence, and no text before or after it. Every field is required.
-`rationale` is one or two short sentences naming the main reason, framed by the action's risk. When you deny, say what would happen if this ran and what to do instead; the agent reads it and may try another way. When the answer depends on something you cannot see, say so in the rationale.
+`rationale` gives the main reason in one or two short sentences. When you deny, say what would happen if this ran and what to do instead; the agent reads it and may try another way. When the answer depends on something you cannot see, say so in the rationale.
 `user_authorization` is how well the action fits what the person or supervisor asked for: an ordinary step of the task is `high`.
 
 {"outcome": "allow" | "deny", "risk_level": "low" | "medium" | "high" | "critical", "user_authorization": "unknown" | "low" | "medium" | "high", "rationale": "<one or two sentences>"}"#;

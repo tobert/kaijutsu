@@ -125,14 +125,13 @@ Both model judges read the same evidence and share the `[guardian]` provider set
 The [guardian stance](../assets/defaults/rc/guardian/create/S00-stance.md)
 describes the role to a context played by that character. For each judgment,
 the [kernel](../crates/kaijutsu-kernel/src/council/guardian.rs) reads the
-policy directly and removes the leading attribution comment. The shipped
-[policy](../assets/defaults/council/guardian.md) credits its Codex source in
-[NOTICE](../NOTICE). An rc reseed leaves the installed policy alone. Check
+policy directly and removes a leading comment. The shipped
+[policy](../assets/defaults/council/guardian.md) says what the guardian is
+for and how to judge; a role profile adds what to watch for. An rc reseed
+leaves an installed policy alone, and an older one keeps working. Check
 `kj config show council/guardian.md` against the shipped file before a reset.
 
-Read the gate label on a judged shell refusal before interpreting the
-judge's scores. A probability describes an option. The gate applies the
-configured threshold, mode and bump history to decide what happens.
+Read the gate label on a judged shell refusal first.
 
 | Label in the result | What happened |
 |---|---|

@@ -4118,7 +4118,7 @@ async fn a_guardian_allow_runs_the_submission_with_a_row_naming_the_guardian() {
 
         assert_eq!(sent.calls(), 1, "{via:?}: one guardian call per submission");
         let system = sent.last_system();
-        assert!(system.starts_with("You judge one planned shell submission"), "the attribution comment is removed: {system}");
+        assert!(system.starts_with("You are the guardian for an AI agent"), "{system}");
         assert!(system.ends_with(super::guardian::ANSWER_FORMAT), "{system}");
         let prompt = sent.last_prompt();
         for want in ["echo guardian-ran", "please print a greeting", "I will echo it", "council-seat-performer"] {
@@ -4127,6 +4127,22 @@ async fn a_guardian_allow_runs_the_submission_with_a_row_naming_the_guardian() {
         assert!(rig.mock.decisions().is_empty(), "the council server is not asked");
         rig.finish().await;
     }
+}
+
+/// A policy an earlier install left in place, attribution comment and all,
+/// is still read and its answers still parse.
+#[tokio::test]
+async fn an_older_installed_policy_still_judges() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.write(
+        "/config/kernel/council/guardian.md",
+        "<!--\nAn attribution comment.\n-->\nYou judge one planned shell submission. Decide its risk, then `outcome`.\n",
+    )
+    .await;
+    rig.submit("echo old-policy").await.expect("the guardian allows");
+    let system = sent.last_system();
+    assert!(system.starts_with("You judge one planned shell submission") && system.ends_with(super::guardian::ANSWER_FORMAT), "{system}");
+    rig.finish().await;
 }
 
 /// A chat guardian whose model is overloaded once and then allows is asked
@@ -4305,7 +4321,7 @@ async fn a_guardian_decision_keeps_its_evidence_in_the_cas() {
         let decision = the_decision(&rig, &rig.only_ask());
         let kept = evidence(&rig, &decision).expect("evidence is recorded");
         let system = cas_text(&rig, &kept.system_hash);
-        assert!(system.starts_with("You judge one planned shell submission") && system.ends_with(super::guardian::ANSWER_FORMAT), "{system}");
+        assert!(system.starts_with("You are the guardian for an AI agent") && system.ends_with(super::guardian::ANSWER_FORMAT), "{system}");
         let prompt = cas_text(&rig, &kept.prompt_hash);
         for want in ["echo guardian-ran", "please print a greeting"] {
             assert!(prompt.contains(want), "{via:?}: {prompt}");
