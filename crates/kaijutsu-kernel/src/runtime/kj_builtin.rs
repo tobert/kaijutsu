@@ -2497,8 +2497,10 @@ mod tests {
         dispatcher.set_self_arc();
         let principal = PrincipalId::new();
         let home = register_context(&dispatcher, Some("latch-json-home"), None, principal);
-        let _doomed = register_context(&dispatcher, Some("doomed"), Some(home), principal);
+        let doomed = register_context(&dispatcher, Some("doomed"), Some(home), principal);
         let kaish = embedded_with_kj(dispatcher.clone(), home).await;
+        // The shell may archive it, so the latch has something to ask.
+        dispatcher.kernel_db().lock().assign_stand_in_character(doomed, PrincipalId::new()).unwrap();
 
         let res = kaish
             .execute_with_options(
@@ -2555,9 +2557,10 @@ mod tests {
         dispatcher.set_self_arc();
         let principal = PrincipalId::new();
         let home = register_context(&dispatcher, Some("latch-home"), None, principal);
-        // A child of the shell's context.
-        let _doomed = register_context(&dispatcher, Some("doomed"), Some(home), principal);
+        // A child of the shell's context, which the shell may archive.
+        let doomed = register_context(&dispatcher, Some("doomed"), Some(home), principal);
         let kaish = embedded_with_kj(dispatcher.clone(), home).await;
+        dispatcher.kernel_db().lock().assign_stand_in_character(doomed, PrincipalId::new()).unwrap();
 
         let res = kaish
             .execute_with_options("kj context archive doomed", ExecuteOptions::default())
