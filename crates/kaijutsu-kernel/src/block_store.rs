@@ -69,6 +69,11 @@ pub enum BlockStoreError {
     #[error("context {context} not loaded: snapshot is corrupt ({reason})")]
     CorruptSnapshot { context: ContextId, reason: String },
 
+    /// A stored snapshot or oplog row holds a value that cannot be read as what
+    /// its column holds; context refused intact.
+    #[error("context {context} not loaded: a stored row is unreadable ({reason})")]
+    UnreadableRow { context: ContextId, reason: String },
+
     /// Persisted oplog entry at `seq` could not be decoded or replayed; context refused intact.
     #[error("context {context} not loaded: oplog entry {seq} is corrupt ({reason})")]
     CorruptOplog {
@@ -181,6 +186,16 @@ pub struct DocumentEntry {
     /// Unix millis of the last `last_activity_at` stamp this store wrote
     /// for the context; 0 until the first. See `ACTIVITY_STAMP_INTERVAL_MS`.
     activity_stamped_at: AtomicI64,
+}
+
+/// What `replay_document` read for one document.
+struct Replayed {
+    document: BlockDocument,
+    version: u64,
+    last_seq: i64,
+    entries: u64,
+    bytes: u64,
+    has_snapshot: bool,
 }
 
 impl DocumentEntry {
@@ -541,7 +556,8 @@ impl BlockStore {
     /// Decide whether the row already persisted at `id` is the same document
     /// `row` describes. `Ok(())` is the benign already-in-DB-not-in-memory
     /// recovery; `DocumentDiverged` means a different document is squatting
-    /// this id and must not be written to. Shared by
+    /// this id, and a replay error that its stored history is damaged. Neither
+    /// may be written to. Shared by
     /// `insert_or_reconcile_document` and `create_document_with_block`, which
     /// reach the same conflict from a plain insert and from a transaction.
     fn reconcile_persisted_document(
@@ -595,6 +611,11 @@ impl BlockStore {
                 "Document language differs from persisted row; not treated as divergence"
             );
         }
+        // A row that is not resident may be a document boot could not load.
+        // Starting it fresh would write over its history, and a later
+        // compaction would replace the old snapshot.
+        Self::replay_document(db, id, PrincipalId::system())?;
+
         // The routine case: `kj context create` writes the row, then the
         // document is created here. Divergence returned above; this is not it.
         tracing::debug!(context_id = %id.to_hex(), "Document already in DB but not in memory, recovering");
@@ -3605,6 +3626,102 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Build one document from its latest snapshot and the oplog after it.
+    /// `Db` is a failure of the database; every other error is damage to this
+    /// document's own rows. Its rows stay on disk, and nothing partial comes
+    /// back, so a later compaction cannot truncate an op that did not apply.
+    fn replay_document(
+        db: &KernelDb,
+        context_id: ContextId,
+        principal_id: PrincipalId,
+    ) -> BlockStoreResult<Replayed> {
+        let db_error = |e: KernelDbError| match e {
+            // SQLite handed the row over and its value is wrong. Any other
+            // failure says nothing about this document in particular.
+            KernelDbError::Db(
+                e @ (rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..)
+                | rusqlite::Error::Utf8Error(..)),
+            ) => BlockStoreError::UnreadableRow { context: context_id, reason: e.to_string() },
+            e => BlockStoreError::Db(e.to_string()),
+        };
+        // The snapshot's version is the context version it was taken at.
+        let (mut document, base_seq, base_version) = match db
+            .load_latest_snapshot(context_id)
+            .map_err(db_error)?
+        {
+            Some(row) => {
+                let corrupt = |reason: String| BlockStoreError::CorruptSnapshot { context: context_id, reason };
+                let snapshot = codec::decode::<StoreSnapshot>(&row.state).map_err(|e| corrupt(e.to_string()))?;
+                tracing::debug!(
+                    document_id = %context_id.to_hex(),
+                    blocks = snapshot.blocks.len(),
+                    snap_seq = row.seq,
+                    snap_version = row.version,
+                    "Restored document from snapshot"
+                );
+                let document = BlockDocument::from_snapshot(snapshot, principal_id)
+                    .map_err(|e| corrupt(e.to_string()))?;
+                (document, row.seq, Some(row.version.max(0) as u64))
+            }
+            None => (BlockDocument::new(context_id, principal_id), 0, None),
+        };
+
+        let oplog = db.load_oplog_since(context_id, base_seq).map_err(db_error)?;
+        let mut last_seq = base_seq;
+        let mut bytes = 0;
+        for (seq, payload) in &oplog {
+            let corrupt = |reason: String| BlockStoreError::CorruptOplog { context: context_id, seq: *seq, reason };
+            let ops = codec::decode::<SyncPayload>(payload).map_err(|e| corrupt(e.to_string()))?;
+            document.apply_ops(ops).map_err(|e| corrupt(e.to_string()))?;
+            last_seq = last_seq.max(*seq);
+            bytes += payload.len() as u64;
+        }
+        let entries = oplog.len() as u64;
+        if entries > 0 {
+            tracing::debug!(document_id = %context_id.to_hex(), replayed = entries, last_seq, "Replayed oplog entries");
+        }
+
+        Ok(Replayed {
+            document,
+            // Resume from the snapshot's version plus one per replayed op;
+            // `document.version()` would rewind it.
+            version: base_version.unwrap_or(0) + entries,
+            last_seq,
+            entries,
+            bytes,
+            has_snapshot: base_version.is_some(),
+        })
+    }
+
+    /// The resident entry for a replayed document, with its block rows brought
+    /// in line. An error here is about the database, not the document.
+    fn hydrated_entry(
+        db: &KernelDb,
+        row: &DocumentRow,
+        replayed: Replayed,
+        principal_id: PrincipalId,
+    ) -> BlockStoreResult<DocumentEntry> {
+        let Replayed { document, version, last_seq, entries, bytes, .. } = replayed;
+        if row.doc_kind != DocKind::File {
+            Self::reconcile_block_rows(db, row.document_id, &document, version)?;
+        }
+        Ok(DocumentEntry {
+            doc: document,
+            poisoned: false,
+            kind: row.doc_kind,
+            language: row.language.clone(),
+            version: AtomicU64::new(version),
+            last_agent: RwLock::new(principal_id),
+            sync_generation: AtomicU64::new(0),
+            next_journal_seq: AtomicU64::new(last_seq as u64),
+            uncompacted_count: AtomicU64::new(entries),
+            uncompacted_bytes: AtomicU64::new(bytes),
+            activity_stamped_at: AtomicI64::new(0),
+        })
+    }
+
     /// Load documents from database on startup.
     ///
     /// For each document, loads the latest compaction snapshot (if any) then
@@ -3632,55 +3749,20 @@ impl BlockStore {
 
         for doc in docs {
             let context_id = doc.document_id;
-
-            // Load base snapshot if available. `snap_row.version` is the
-            // context version the snapshot was taken AT — the durable half of
-            // the version this document resumes from (see `base_version`
-            // below).
-            let mut had_snapshot = true;
-            let (mut document, base_seq, base_version) = match db_guard.load_latest_snapshot(context_id) {
-                Ok(Some(snap_row)) => {
-                    match codec::decode::<StoreSnapshot>(&snap_row.state) {
-                        Ok(store_snapshot) => {
-                            tracing::debug!(
-                                document_id = %context_id.to_hex(),
-                                blocks = store_snapshot.blocks.len(),
-                                snap_seq = snap_row.seq,
-                                snap_version = snap_row.version,
-                                "Restored document from snapshot"
-                            );
-                            match BlockDocument::from_snapshot(store_snapshot, principal_id) {
-                                Ok(store) => (store, snap_row.seq, snap_row.version.max(0) as u64),
-                                Err(e) => {
-                                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Failed to restore snapshot, skipping");
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(document_id = %context_id.to_hex(), error = %e, "Failed to deserialize snapshot, skipping");
-                            continue;
-                        }
-                    }
-                }
-                Ok(None) => {
-                    had_snapshot = false;
-                    (BlockDocument::new(context_id, principal_id), 0, 0)
-                }
+            let replayed = match Self::replay_document(&db_guard, context_id, principal_id) {
+                Ok(replayed) => replayed,
+                // A kernel must not start with documents missing because it
+                // could not read them.
+                Err(e @ BlockStoreError::Db(_)) => return Err(e),
                 Err(e) => {
-                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Failed to load snapshot, skipping");
+                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Skipping a document that cannot be loaded; its rows stay on disk");
                     continue;
                 }
             };
 
-            // Replay oplog entries since the snapshot
-            let oplog_entries = db_guard
-                .load_oplog_since(context_id, base_seq)
-                .map_err(|e| BlockStoreError::Db(e.to_string()))?;
-
             // Boot repair: delete empty File documents with no snapshot or oplog, unless
             // a dirty swap marker or referencing context row depends on them.
-            if doc.doc_kind == DocKind::File && !had_snapshot && oplog_entries.is_empty() {
+            if doc.doc_kind == DocKind::File && !replayed.has_snapshot && replayed.entries == 0 {
                 // Two reasons to keep the row anyway, both louder than the
                 // deletion itself: something durable points at this document,
                 // and the sweep must not be what takes it away.
@@ -3719,94 +3801,22 @@ impl BlockStore {
                 }
             }
 
-            let mut max_seq = base_seq;
-            let mut total_bytes: u64 = 0;
-            let mut replayed: u64 = 0;
-            let mut poisoned = false;
-            for (seq, payload_bytes) in &oplog_entries {
-                match codec::decode::<SyncPayload>(payload_bytes) {
-                    Ok(payload) => {
-                        if let Err(e) = document.apply_ops(payload) {
-                            tracing::error!(
-                                document_id = %context_id.to_hex(),
-                                seq = seq,
-                                error = %e,
-                                "Failed to replay oplog entry; skipping document so partial state is not served and unreplayed ops are not truncated"
-                            );
-                            poisoned = true;
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            document_id = %context_id.to_hex(),
-                            seq = seq,
-                            error = %e,
-                            "Failed to deserialize oplog entry; skipping document so partial state is not served and unreplayed ops are not truncated"
-                        );
-                        poisoned = true;
-                        break;
-                    }
-                }
-                // Advance bookkeeping only for entries that actually applied, so
-                // `next_journal_seq` never points past an unreplayed entry — a
-                // later compaction truncates the oplog up to `next_journal_seq`
-                // and would otherwise permanently drop the ops we couldn't replay.
-                max_seq = max_seq.max(*seq);
-                total_bytes += payload_bytes.len() as u64;
-                replayed += 1;
-            }
 
-            // A document whose oplog could not be fully replayed is left out of
-            // the in-memory store entirely (matching the snapshot-failure paths
-            // above) rather than served as coherent-but-partial. Its oplog rows
-            // stay intact on disk for recovery.
-            if poisoned {
-                continue;
-            }
-
-            if !oplog_entries.is_empty() {
-                tracing::debug!(
-                    document_id = %context_id.to_hex(),
-                    replayed = replayed,
-                    max_seq = max_seq,
-                    "Replayed oplog entries"
-                );
-            }
-
-            // Resume version from snapshot version + replayed ops (don't rewind to `document.version()`).
-            let version = base_version + replayed;
-            if doc.doc_kind != DocKind::File {
-                Self::reconcile_block_rows(&db_guard, context_id, &document, version)?;
-            }
-            let entry = DocumentEntry {
-                doc: document,
-                poisoned: false,
-                kind: doc.doc_kind,
-                language: doc.language.clone(),
-                version: AtomicU64::new(version),
-                last_agent: RwLock::new(principal_id),
-                sync_generation: AtomicU64::new(0),
-                next_journal_seq: AtomicU64::new(max_seq as u64),
-                uncompacted_count: AtomicU64::new(replayed),
-                uncompacted_bytes: AtomicU64::new(total_bytes),
-                activity_stamped_at: AtomicI64::new(0),
-            };
-
+            let entry = Self::hydrated_entry(&db_guard, &doc, replayed, principal_id)?;
             self.documents.insert(context_id, entry);
         }
 
         Ok(())
     }
 
-    /// Hydrate one document from the DB. Returns `false` if already loaded or missing;
-    /// errors on corrupt snapshots or oplog entries (leaving DB rows untouched).
     /// Drop a loaded document from memory so a test can exercise the lazy load.
     #[cfg(test)]
     pub(crate) fn evict_for_test(&self, context_id: ContextId) {
         self.documents.remove(&context_id);
     }
 
+    /// Hydrate one document from the DB. Returns `false` if already loaded or missing;
+    /// errors on corrupt snapshots or oplog entries (leaving DB rows untouched).
     pub fn load_one_from_db(&self, context_id: ContextId) -> BlockStoreResult<bool> {
         use dashmap::mapref::entry::Entry;
 
@@ -3832,85 +3842,9 @@ impl BlockStore {
         };
 
         let principal_id = self.principal_id();
-
-        // Load base snapshot if available. `snap_row.version` is the context
-        // version it was taken at — see the version note in `load_from_db`.
-        let (mut document, base_seq, base_version) = match db_guard
-            .load_latest_snapshot(context_id)
-            .map_err(|e| BlockStoreError::Db(e.to_string()))?
-        {
-            Some(snap_row) => {
-                let store_snapshot = codec::decode::<StoreSnapshot>(&snap_row.state).map_err(|e| {
-                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Refusing to load context: snapshot failed to decode");
-                    BlockStoreError::CorruptSnapshot { context: context_id, reason: e.to_string() }
-                })?;
-                tracing::debug!(
-                    document_id = %context_id.to_hex(),
-                    blocks = store_snapshot.blocks.len(),
-                    snap_seq = snap_row.seq,
-                    snap_version = snap_row.version,
-                    "Hydrated document from snapshot"
-                );
-                let store = BlockDocument::from_snapshot(store_snapshot, principal_id).map_err(|e| {
-                    tracing::error!(document_id = %context_id.to_hex(), error = %e, "Refusing to load context: snapshot failed to restore");
-                    BlockStoreError::CorruptSnapshot { context: context_id, reason: e.to_string() }
-                })?;
-                (store, snap_row.seq, snap_row.version.max(0) as u64)
-            }
-            None => (BlockDocument::new(context_id, principal_id), 0, 0),
-        };
-
-        // Replay oplog entries since the snapshot
-        let oplog_entries = db_guard
-            .load_oplog_since(context_id, base_seq)
-            .map_err(|e| BlockStoreError::Db(e.to_string()))?;
-
-        let mut max_seq = base_seq;
-        let mut total_bytes: u64 = 0;
-        for (seq, payload_bytes) in &oplog_entries {
-            max_seq = max_seq.max(*seq);
-            total_bytes += payload_bytes.len() as u64;
-            let payload = codec::decode::<SyncPayload>(payload_bytes).map_err(|e| {
-                tracing::error!(document_id = %context_id.to_hex(), seq = seq, error = %e, "Refusing to load context: oplog entry failed to decode");
-                BlockStoreError::CorruptOplog { context: context_id, seq: *seq, reason: e.to_string() }
-            })?;
-            document.apply_ops(payload).map_err(|e| {
-                tracing::error!(document_id = %context_id.to_hex(), seq = seq, error = %e, "Refusing to load context: oplog entry failed to replay");
-                BlockStoreError::CorruptOplog { context: context_id, seq: *seq, reason: e.to_string() }
-            })?;
-        }
-
-        if !oplog_entries.is_empty() {
-            tracing::debug!(
-                document_id = %context_id.to_hex(),
-                replayed = oplog_entries.len(),
-                max_seq = max_seq,
-                "Replayed oplog entries"
-            );
-        }
-
-        // Resume the version rather than restarting it — see `load_from_db`.
-        // Every replayed entry applied (any failure returned above), so the
-        // entry count is the number of mutations since the snapshot.
-        let version = base_version + oplog_entries.len() as u64;
-        if doc.doc_kind != DocKind::File {
-            Self::reconcile_block_rows(&db_guard, context_id, &document, version)?;
-        }
-        let entry = DocumentEntry {
-            doc: document,
-            poisoned: false,
-            kind: doc.doc_kind,
-            language: doc.language.clone(),
-            version: AtomicU64::new(version),
-            last_agent: RwLock::new(principal_id),
-            sync_generation: AtomicU64::new(0),
-            next_journal_seq: AtomicU64::new(max_seq as u64),
-            uncompacted_count: AtomicU64::new(oplog_entries.len() as u64),
-            uncompacted_bytes: AtomicU64::new(total_bytes),
-            activity_stamped_at: AtomicI64::new(0),
-        };
-
-        vacant.insert(entry);
+        let replayed = Self::replay_document(&db_guard, context_id, principal_id)
+            .inspect_err(|e| tracing::error!(document_id = %context_id.to_hex(), error = %e, "Refusing to load context"))?;
+        vacant.insert(Self::hydrated_entry(&db_guard, &doc, replayed, principal_id)?);
         Ok(true)
     }
 
@@ -5393,181 +5327,6 @@ mod tests {
         assert_eq!(snapshots[0].status, Status::Done);
     }
 
-    #[tokio::test]
-    async fn test_concurrent_document_access() {
-        use std::sync::Arc;
-        use tokio::task::JoinSet;
-
-        let store = Arc::new(BlockStore::new(test_agent()));
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::File, None)
-            .unwrap();
-
-        let mut tasks = JoinSet::new();
-        let num_tasks = 4;
-        let ops_per_task = 10;
-
-        // Spawn multiple tasks that concurrently insert blocks to the same document
-        for i in 0..num_tasks {
-            let store_clone = Arc::clone(&store);
-            tasks.spawn(async move {
-                for j in 0..ops_per_task {
-                    // Each task inserts a uniquely identifiable block
-                    let text = format!("[task-{}-op-{}]", i, j);
-                    let _ = store_clone.insert_block(
-                        ctx,
-                        None,
-                        None,
-                        Role::User,
-                        BlockKind::Text,
-                        &text,
-                        Status::Done,
-                        ContentType::Plain,
-                    );
-                }
-            });
-        }
-
-        // Wait for all tasks to complete
-        while let Some(result) = tasks.join_next().await {
-            result.expect("Task panicked");
-        }
-
-        // Verify the document has content from all tasks
-        let content = store.get_content(ctx).unwrap();
-
-        // Should have at least some content (exact ordering is non-deterministic)
-        assert!(!content.is_empty());
-
-        // Count how many blocks we have - should be num_tasks * ops_per_task
-        let snapshots = store.block_snapshots(ctx).unwrap();
-        assert_eq!(
-            snapshots.len(),
-            num_tasks * ops_per_task,
-            "Expected {} blocks, got {}",
-            num_tasks * ops_per_task,
-            snapshots.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_multi_document_access() {
-        use std::sync::Arc;
-        use tokio::task::JoinSet;
-
-        let store = Arc::new(BlockStore::new(test_agent()));
-
-        // Create multiple documents
-        let num_docs = 3;
-        let doc_ids: Vec<ContextId> = (0..num_docs).map(|_| ContextId::new()).collect();
-        for &ctx in &doc_ids {
-            store
-                .create_document(ctx, DocumentKind::File, None)
-                .unwrap();
-        }
-
-        let mut tasks = JoinSet::new();
-        let num_tasks = 6;
-
-        // Each task works on different documents
-        for i in 0..num_tasks {
-            let store_clone = Arc::clone(&store);
-            let ctx = doc_ids[i % num_docs];
-            tasks.spawn(async move {
-                for j in 0..5 {
-                    let text = format!("task-{}-op-{}", i, j);
-                    let _ = store_clone.insert_block(
-                        ctx,
-                        None,
-                        None,
-                        Role::User,
-                        BlockKind::Text,
-                        &text,
-                        Status::Done,
-                        ContentType::Plain,
-                    );
-                }
-            });
-        }
-
-        // Wait for all tasks
-        while let Some(result) = tasks.join_next().await {
-            result.expect("Task panicked");
-        }
-
-        // Each document should have content
-        for &ctx in &doc_ids {
-            let content = store.get_content(ctx).unwrap();
-            assert!(
-                !content.is_empty(),
-                "Document {} should have content",
-                ctx.to_hex()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_concurrent_read_write() {
-        use std::sync::Arc;
-        use tokio::task::JoinSet;
-
-        let store = Arc::new(BlockStore::new(test_agent()));
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::File, None)
-            .unwrap();
-
-        // Insert initial content
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "initial content",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let mut tasks = JoinSet::new();
-
-        // Spawn writer tasks
-        for i in 0..3 {
-            let store_clone = Arc::clone(&store);
-            let bid = block_id;
-            tasks.spawn(async move {
-                for j in 0..5 {
-                    // Append text
-                    let text = format!(" [w{}:{}]", i, j);
-                    let _ = store_clone.append_text(ctx, &bid, &text);
-                }
-            });
-        }
-
-        // Spawn reader tasks
-        for _ in 0..3 {
-            let store_clone = Arc::clone(&store);
-            tasks.spawn(async move {
-                for _ in 0..10 {
-                    // Read content
-                    let _ = store_clone.get_content(ctx);
-                }
-            });
-        }
-
-        // Wait for all tasks
-        while let Some(result) = tasks.join_next().await {
-            result.expect("Task panicked");
-        }
-
-        // Content should still be valid
-        let content = store.get_content(ctx).unwrap();
-        assert!(content.starts_with("initial content"));
-    }
-
     // SyncPayload sync tests
 
     use crate::flows::{BlockFlow, FlowBus, SharedBlockFlowBus};
@@ -5648,6 +5407,183 @@ mod tests {
                 .unwrap_or_else(|e| panic!("replay oplog {seq}: {e}"));
         }
         client
+    }
+
+    /// One journaled mutation: the block it works on, the call, the oplog
+    /// rows it adds, and what its effect looks like on a replayed document.
+    struct Journaled {
+        name: &'static str,
+        setup: fn(&BlockStore, ContextId) -> BlockId,
+        mutate: fn(&BlockStore, ContextId, BlockId) -> BlockId,
+        rows: usize,
+        check: fn(&BlockSnapshot),
+    }
+
+    fn put(store: &BlockStore, ctx: ContextId, role: Role, kind: BlockKind, text: &str) -> BlockId {
+        let after = store.block_snapshots(ctx).unwrap().last().map(|b| b.id);
+        store
+            .insert_block(ctx, None, after.as_ref(), role, kind, text, Status::Done, ContentType::Plain)
+            .unwrap()
+    }
+
+    const SENT: &str = r#"{"stdout":"hi\n","exit_code":0}"#;
+    const ENVELOPE: &str = r#"{"stdout":"","status":"done","exit_code":0}"#;
+
+    fn running_result(store: &BlockStore, ctx: ContextId) -> BlockId {
+        let call = store.insert_tool_call_as(ctx, None, None, "shell", serde_json::json!({}),
+            None, Some(PrincipalId::new()), Some("sent-1".into()), None).unwrap();
+        store.insert_tool_result_as(ctx, &call, Some(&call), "", Status::Running,
+            None, None, Some(PrincipalId::system()), Some("sent-1".into())).unwrap()
+    }
+
+    fn settle(store: &BlockStore, ctx: ContextId, result: BlockId, content: &str, record: ModelRecord<'_>) {
+        let call = store.get_block_snapshot(ctx, &result).unwrap().unwrap().parent_id.unwrap();
+        store.settle_tool_result_as(ctx, &call, &result, content, record, Status::Done, false,
+            PrincipalId::system(), None, None).unwrap();
+    }
+
+    fn provenance() -> kaijutsu_types::ProvenanceTag {
+        kaijutsu_types::ProvenanceTag { transform: "ansi-strip".to_string(), version: 2 }
+    }
+
+    fn span() -> kaijutsu_types::StyleSpan {
+        kaijutsu_types::StyleSpan {
+            start: 0,
+            end: 6,
+            fg: Some(kaijutsu_types::StyleColor::Rgb(0x12, 0x34, 0x56)),
+            bg: None,
+            attrs: kaijutsu_types::StyleAttrs::ITALIC,
+        }
+    }
+
+    #[test]
+    fn every_journaled_mutation_survives_oplog_replay() {
+        use kaijutsu_types::{OutputData, OutputNode};
+
+        let text: fn(&BlockStore, ContextId) -> BlockId =
+            |s, c| put(s, c, Role::User, BlockKind::Text, "hello");
+        let result: fn(&BlockStore, ContextId) -> BlockId =
+            |s, c| put(s, c, Role::Tool, BlockKind::ToolResult, "stdout");
+        let thinking: fn(&BlockStore, ContextId) -> BlockId =
+            |s, c| put(s, c, Role::Model, BlockKind::Thinking, "reasoning...");
+        let cases = [
+            Journaled { name: "insert", setup: text, rows: 1,
+                mutate: |s, c, _| put(s, c, Role::User, BlockKind::Text, "second"),
+                check: |b| assert_eq!(b.content, "second") },
+            Journaled { name: "append", setup: text, rows: 1,
+                mutate: |s, c, id| { s.append_text(c, &id, " there").unwrap(); id },
+                check: |b| assert_eq!(b.content, "hello there") },
+            Journaled { name: "edit", setup: text, rows: 1,
+                mutate: |s, c, id| { s.edit_text(c, &id, 5, "X", 0).unwrap(); id },
+                check: |b| assert_eq!(b.content, "helloX") },
+            Journaled { name: "status", setup: text, rows: 1,
+                mutate: |s, c, id| { s.set_status(c, &id, Status::Running).unwrap(); id },
+                check: |b| assert_eq!(b.status, Status::Running) },
+            Journaled { name: "stderr", setup: result, rows: 1,
+                mutate: |s, c, id| { s.set_stderr(c, &id, Some("boom".to_string())).unwrap(); id },
+                check: |b| assert_eq!(b.stderr.as_deref(), Some("boom")) },
+            Journaled { name: "style spans", setup: result, rows: 1,
+                mutate: |s, c, id| {
+                    s.set_style_spans(c, &id, vec![span()], Some(provenance())).unwrap();
+                    id
+                },
+                check: |b| {
+                    assert_eq!(b.style_spans, vec![span()]);
+                    assert_eq!(b.provenance, Some(provenance()));
+                } },
+            Journaled { name: "signature", setup: thinking, rows: 1,
+                mutate: |s, c, id| { s.set_signature(c, &id, Some("sig".to_string())).unwrap(); id },
+                check: |b| assert_eq!(b.signature.as_deref(), Some("sig")) },
+            Journaled { name: "summary", setup: thinking, rows: 1,
+                mutate: |s, c, id| { s.set_summary(c, &id, "a gist".to_string()).unwrap(); id },
+                check: |b| assert_eq!(b.summary.as_deref(), Some("a gist")) },
+            Journaled { name: "output", setup: result, rows: 1,
+                mutate: |s, c, id| {
+                    let output = OutputData::nodes(vec![OutputNode::text("row-one")]);
+                    s.set_output(c, &id, Some(&output)).unwrap();
+                    id
+                },
+                check: |b| assert_eq!(b.output, Some(OutputData::nodes(vec![OutputNode::text("row-one")]))) },
+            Journaled { name: "tool use id", setup: |s, c| put(s, c, Role::Model, BlockKind::ToolCall, "{}"), rows: 1,
+                mutate: |s, c, id| { s.set_tool_use_id(c, &id, Some("toolu_1".to_string())).unwrap(); id },
+                check: |b| assert_eq!(b.tool_use_id.as_deref(), Some("toolu_1")) },
+            Journaled { name: "move", rows: 1,
+                setup: |s, c| {
+                    put(s, c, Role::User, BlockKind::Text, "first");
+                    put(s, c, Role::User, BlockKind::Text, "second")
+                },
+                mutate: |s, c, id| {
+                    s.move_block(c, &id, None).unwrap();
+                    assert_eq!(s.block_snapshots(c).unwrap()[0].id, id, "the move must reorder");
+                    id
+                },
+                check: |b| assert_eq!(b.content, "second") },
+            Journaled { name: "settlement", setup: running_result, rows: 1,
+                mutate: |s, c, id| {
+                    settle(s, c, id, "hi\n",
+                        ModelRecord { model_content: Some(SENT), envelope: Some(ENVELOPE), only_for_model_call: false });
+                    id
+                },
+                check: |b| {
+                    assert_eq!(b.model_content.as_deref(), Some(SENT), "what a model was sent");
+                    assert_eq!(b.shell_envelope.as_deref(), Some(ENVELOPE), "the kaish record");
+                    assert_eq!(b.content, "hi\n", "people still read the clean output");
+                } },
+            Journaled { name: "resettlement", rows: 1,
+                setup: |s, c| {
+                    let id = running_result(s, c);
+                    settle(s, c, id, "hi\n",
+                        ModelRecord { model_content: Some(SENT), envelope: Some(ENVELOPE), only_for_model_call: false });
+                    id
+                },
+                mutate: |s, c, id| { settle(s, c, id, "resumed", ModelRecord::default()); id },
+                check: |b| {
+                    assert_eq!(b.model_content, None, "no stale text");
+                    assert_eq!(b.shell_envelope, None, "no stale record");
+                } },
+            Journaled { name: "draft submit",
+                setup: |s, c| {
+                    let earlier = put(s, c, Role::Model, BlockKind::Text, "earlier reply");
+                    s.edit_draft(c, PrincipalId::system(), 0, "reply to that", 0).unwrap();
+                    earlier
+                },
+                mutate: |s, c, earlier| {
+                    let edge = InputEdge { block: earlier, shown: Some(7) };
+                    let (submitted, _) = s.submit_draft(c, PrincipalId::system(), Some(edge)).unwrap();
+                    let block = s.get_block_snapshot(c, &submitted).unwrap().unwrap();
+                    assert_eq!(block.edge_block, Some(earlier), "the edge names the earlier reply");
+                    submitted
+                },
+                rows: 1,
+                check: |b| {
+                    assert!(b.edge_block.is_some());
+                    assert_eq!(b.edge_shown, Some(7));
+                    assert_eq!(b.status, Status::Done);
+                    assert!(!b.ephemeral);
+                } },
+        ];
+
+        for case in cases {
+            let (store, _bus, db, _dir) = store_with_db_and_flows();
+            let ctx = ContextId::new();
+            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            let rows = || db.lock().load_oplog_since(ctx, 0).unwrap().len();
+
+            let base = (case.setup)(&store, ctx);
+            let before = rows();
+            let id = (case.mutate)(&store, ctx, base);
+            assert_eq!(rows() - before, case.rows, "{}: oplog rows", case.name);
+
+            let live = store.get_block_snapshot(ctx, &id).unwrap().unwrap();
+            let replayed = replay_journal(&db, ctx)
+                .get_block_snapshot(&id)
+                .unwrap_or_else(|| panic!("{}: block missing after replay", case.name));
+            (case.check)(&live);
+            (case.check)(&replayed);
+            assert_eq!(replayed.order_key, live.order_key, "{}: order", case.name);
+            assert_eq!(replayed.edge_block, live.edge_block, "{}: edge", case.name);
+            assert!(live.content_eq(&replayed), "{}: live {live:#?} != replay {replayed:#?}", case.name);
+        }
     }
 
     #[test]
@@ -6048,102 +5984,6 @@ mod tests {
         }
     }
 
-    // Five write-once snapshot fields must survive oplog replay without compaction.
-
-    #[tokio::test]
-    async fn test_set_stderr_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Tool,
-                BlockKind::ToolResult,
-                "stdout",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store
-            .set_stderr(ctx, &block_id, Some("boom on stderr".to_string()))
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.stderr.as_deref(),
-            Some("boom on stderr"),
-            "stderr set before the next compaction must survive a restart replay"
-        );
-    }
-
-    /// Spans are snapshot-only fields like `stderr`, so they need the same
-    /// full-snapshot journal payload: a header-only op would replay a block
-    /// whose styling silently vanished at the next restart.
-    #[tokio::test]
-    async fn test_set_style_spans_survives_oplog_replay_without_compaction() {
-        use kaijutsu_types::{ProvenanceTag, StyleAttrs, StyleColor, StyleSpan};
-
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Tool,
-                BlockKind::ToolResult,
-                "stdout",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let spans = vec![StyleSpan {
-            start: 0,
-            end: 6,
-            fg: Some(StyleColor::Rgb(0x12, 0x34, 0x56)),
-            bg: None,
-            attrs: StyleAttrs::ITALIC,
-        }];
-        store
-            .set_style_spans(
-                ctx,
-                &block_id,
-                spans.clone(),
-                Some(ProvenanceTag {
-                    transform: "ansi-strip".to_string(),
-                    version: 2,
-                }),
-            )
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.style_spans, spans,
-            "spans set before the next compaction must survive a restart replay"
-        );
-        assert_eq!(
-            snapshot.provenance.map(|p| p.version),
-            Some(2),
-            "the provenance tag replays with its spans"
-        );
-    }
-
     #[test]
     fn text_mutations_replay_with_live_style_and_provenance() {
         use kaijutsu_types::{ProvenanceTag, StyleAttrs, StyleSpan};
@@ -6181,219 +6021,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_set_signature_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Model,
-                BlockKind::Thinking,
-                "reasoning...",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store
-            .set_signature(ctx, &block_id, Some("sig-continuity-token".to_string()))
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.signature.as_deref(),
-            Some("sig-continuity-token"),
-            "signature set before the next compaction must survive a restart replay"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_output_survives_oplog_replay_without_compaction() {
-        use kaijutsu_types::{OutputData, OutputNode};
-
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Tool,
-                BlockKind::ToolResult,
-                "",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let output = OutputData::nodes(vec![OutputNode::text("row-one")]);
-        store.set_output(ctx, &block_id, Some(&output)).unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.output,
-            Some(output),
-            "output set before the next compaction must survive a restart replay"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_tool_use_id_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Model,
-                BlockKind::ToolCall,
-                "{}",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store
-            .set_tool_use_id(ctx, &block_id, Some("toolu_abc123".to_string()))
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.tool_use_id.as_deref(),
-            Some("toolu_abc123"),
-            "tool_use_id set before the next compaction must survive a restart replay"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_move_block_order_key_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let first = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "first",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let second = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "second",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        // Move `second` to land before `first` (after = None means "at the
-        // beginning").
-        store.move_block(ctx, &second, None).unwrap();
-        let live_order_key = store
-            .block_snapshots(ctx)
-            .unwrap()
-            .into_iter()
-            .find(|b| b.id == second)
-            .unwrap()
-            .order_key;
-
-        let replayed = replay_journal(&db, ctx);
-        let replayed_key = replayed
-            .get_block_snapshot(&second)
-            .expect("block should exist after replay")
-            .order_key;
-        assert_eq!(
-            replayed_key, live_order_key,
-            "order_key set by move_block before the next compaction must survive a restart replay"
-        );
-        // Sanity: the move actually reordered the live document (otherwise
-        // this test would pass trivially even with the pre-fix gap, since
-        // the order_key never changed from its insert-time value).
-        let first_order_key = store
-            .block_snapshots(ctx)
-            .unwrap()
-            .into_iter()
-            .find(|b| b.id == first)
-            .unwrap()
-            .order_key;
-        assert!(
-            live_order_key < first_order_key,
-            "move_block should have placed `second` before `first`"
-        );
-    }
-
-    /// `summary` is a write-once snapshot field like `stderr`/`signature`
-    /// above, not part of `BlockHeader` — `set_summary` must journal the
-    /// full post-mutation snapshot (`SyncPayload::from_updated_snapshot`),
-    /// same as `set_stderr`, or a restart replaying the real oplog loses it.
-    #[tokio::test]
-    async fn test_set_summary_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let block_id = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Model,
-                BlockKind::Thinking,
-                "Hmm. Let me think about this some more.",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store
-            .set_summary(ctx, &block_id, "Let me think about this some more".to_string())
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.summary.as_deref(),
-            Some("Let me think about this some more"),
-            "summary set before the next compaction must survive a restart replay"
-        );
-    }
-
     /// The log tail counts ephemeral blocks the player saw and skips
     /// drafts and the excluded id.
     #[test]
@@ -6415,41 +6042,6 @@ mod tests {
         assert_eq!(store.log_tail(ctx, &draft), Some(marker));
         assert_eq!(store.log_tail(ctx, &marker), Some(older));
         assert_eq!(store.log_tail(ContextId::new(), &draft), None);
-    }
-
-    /// `edge_block`/`edge_shown` are snapshot-only fields like `summary`
-    /// above, not part of `BlockHeader` — `submit_draft` must journal the
-    /// full post-mutation snapshot for the promoted block, or a restart
-    /// replaying the real oplog loses the edge.
-    #[tokio::test]
-    async fn test_settled_model_content_survives_oplog_replay_and_resettlement_clears_it() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
-        let call = store.insert_tool_call_as(ctx, None, None, "shell", serde_json::json!({}),
-            None, Some(PrincipalId::new()), Some("sent-1".into()), None).unwrap();
-        let result = store.insert_tool_result_as(ctx, &call, Some(&call), "", Status::Running,
-            None, None, Some(PrincipalId::system()), Some("sent-1".into())).unwrap();
-        let sent = r#"{"stdout":"hi\n","exit_code":0}"#;
-        let envelope = r#"{"stdout":"","status":"done","exit_code":0}"#;
-        store.settle_tool_result_as(ctx, &call, &result, "hi\n",
-            ModelRecord { model_content: Some(sent), envelope: Some(envelope), only_for_model_call: false }, Status::Done, false,
-            PrincipalId::system(), None, None).unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed.get_block_snapshot(&result).expect("result after replay");
-        assert_eq!(snapshot.model_content.as_deref(), Some(sent),
-            "the text a model was sent must survive a restart replay");
-        assert_eq!(snapshot.shell_envelope.as_deref(), Some(envelope),
-            "the kaish record must survive a restart replay");
-        assert_eq!(snapshot.content, "hi\n", "people still read the clean output");
-
-        store.settle_tool_result_as(ctx, &call, &result, "resumed", ModelRecord::default(), Status::Done, false,
-            PrincipalId::system(), None, None).unwrap();
-        let resettled = store.get_block_snapshot(ctx, &result).unwrap().unwrap();
-        assert_eq!(resettled.model_content, None,
-            "a later settlement no model turn sent must not replay stale text");
-        assert_eq!(resettled.shell_envelope, None, "nor keep a stale record");
     }
 
     /// A client-chosen `pos`/`delete` whose sum overflows `usize` is an
@@ -6479,50 +6071,6 @@ mod tests {
 
         store.edit_draft(ctx, me, 1, "E", 1).expect("document must not be poisoned");
         assert_eq!(text(&store), "hEllo wörld ✨");
-    }
-
-    #[tokio::test]
-    async fn test_submit_draft_edge_survives_oplog_replay_without_compaction() {
-        let (store, _bus, db, _dir) = store_with_db_and_flows();
-        let ctx = ContextId::new();
-        let me = PrincipalId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
-        let edge_target = store
-            .insert_block(
-                ctx,
-                None,
-                None,
-                Role::Model,
-                BlockKind::Text,
-                "earlier reply",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store.edit_draft(ctx, me, 0, "reply to that", 0).unwrap();
-        let (submitted, _) = store
-            .submit_draft(ctx, me, Some(InputEdge { block: edge_target, shown: Some(7) }))
-            .unwrap();
-
-        let replayed = replay_journal(&db, ctx);
-        let snapshot = replayed
-            .get_block_snapshot(&submitted)
-            .expect("block should exist after replay");
-        assert_eq!(
-            snapshot.edge_block,
-            Some(edge_target),
-            "edge_block set before the next compaction must survive a restart replay"
-        );
-        assert_eq!(
-            snapshot.edge_shown,
-            Some(7),
-            "edge_shown set before the next compaction must survive a restart replay"
-        );
-        assert_eq!(snapshot.status, Status::Done, "the promotion itself must also survive");
-        assert!(!snapshot.ephemeral, "the promotion's ephemeral clear must also survive");
     }
 
     /// Streaming append (`append_text`) does two independent things per
@@ -7268,125 +6816,102 @@ mod tests {
         assert!(snap.collapsed, "collapsed must survive drop + reload");
     }
 
-    // ====================================================================
-    // 2. Per-Mutation Journal Verification
-    // ====================================================================
-
     #[test]
-    fn test_journal_row_per_insert_block() {
+    fn concurrent_writers_lose_nothing_and_keep_their_own_order() {
+        const DOCUMENTS: usize = 3;
+        // Two writers a document, so writers meet both within one document and
+        // across documents.
+        const WRITERS: usize = 2 * DOCUMENTS;
+        // Each writer makes two writes a round, so every document passes
+        // `COMPACTION_OP_THRESHOLD` while others are still writing.
+        const ROUNDS: usize = 140;
+
         let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, _ws) = fresh_db_store(dir.path());
+        let (db, store, first, ws) = fresh_db_store(dir.path());
+        let mut documents = vec![first];
+        for _ in 1..DOCUMENTS {
+            let ctx = ContextId::new();
+            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            documents.push(ctx);
+        }
+        let shared: Vec<BlockId> = documents
+            .iter()
+            .map(|&ctx| {
+                store
+                    .insert_block(ctx, None, None, Role::User, BlockKind::Text, "", Status::Done, ContentType::Plain)
+                    .unwrap()
+            })
+            .collect();
 
-        store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "first", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
-        store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "second", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
+        let start = std::sync::Barrier::new(WRITERS + 1);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let (store, start) = (&store, &start);
+                    let (ctx, shared) = (documents[w % DOCUMENTS], shared[w % DOCUMENTS]);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut after = shared;
+                        for n in 0..ROUNDS {
+                            store.append_text(ctx, &shared, &format!("<{w}:{n}>")).unwrap();
+                            after = store
+                                .insert_block(ctx, None, Some(&after), Role::User, BlockKind::Text,
+                                    format!("{w}:{n}"), Status::Done, ContentType::Plain)
+                                .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            scope.spawn(|| {
+                start.wait();
+                let mut seen = [0; DOCUMENTS];
+                while !done.load(Ordering::SeqCst) {
+                    for (ctx, seen) in documents.iter().zip(&mut seen) {
+                        let blocks = store.block_snapshots(*ctx).unwrap();
+                        assert!(blocks.len() >= *seen, "a reader saw a block disappear");
+                        *seen = blocks.len();
+                    }
+                }
+            });
+            let results: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+            done.store(true, Ordering::SeqCst);
+            for result in results {
+                result.unwrap();
+            }
+        });
 
-        let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx, 0).unwrap();
-        assert_eq!(entries.len(), 2, "should have 2 oplog rows for 2 inserts");
-
-        for (i, (_seq, payload_bytes)) in entries.iter().enumerate() {
-            let payload: SyncPayload = codec::decode(payload_bytes)
-                .unwrap_or_else(|e| panic!("deserialize oplog entry {}: {}", i, e));
+        let check = |store: &BlockStore| {
+            for (d, &ctx) in documents.iter().enumerate() {
+                let blocks = store.block_snapshots(ctx).unwrap();
+                assert_eq!(blocks.len(), 1 + 2 * ROUNDS, "document {d}");
+                let text = &blocks.iter().find(|b| b.id == shared[d]).unwrap().content;
+                assert_eq!(text.matches('<').count(), 2 * ROUNDS, "document {d}");
+                for w in [d, d + DOCUMENTS] {
+                    let appended: Vec<usize> = text
+                        .split(['<', '>'])
+                        .filter_map(|token| token.strip_prefix(&format!("{w}:")))
+                        .map(|n| n.parse().unwrap())
+                        .collect();
+                    assert_eq!(appended, (0..ROUNDS).collect::<Vec<_>>(), "writer {w} appends");
+                    let inserted: Vec<usize> = blocks
+                        .iter()
+                        .filter_map(|b| b.content.strip_prefix(&format!("{w}:")))
+                        .map(|n| n.parse().unwrap())
+                        .collect();
+                    assert_eq!(inserted, (0..ROUNDS).collect::<Vec<_>>(), "writer {w} inserts");
+                }
+            }
+        };
+        check(&store);
+        for &ctx in &documents {
             assert!(
-                !payload.new_blocks.is_empty(),
-                "insert oplog entry {} should have new_blocks",
-                i
+                db.lock().load_latest_snapshot(ctx).unwrap().is_some(),
+                "the run is meant to cross a compaction"
             );
         }
-    }
-
-    #[test]
-    fn test_journal_row_per_append() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, _ws) = fresh_db_store(dir.path());
-
-        let block_id = store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
-
-        for i in 0..5 {
-            let ch = (b'a' + i) as char;
-            store.append_text(ctx, &block_id, &ch.to_string()).unwrap();
-        }
-
-        let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx, 0).unwrap();
-        assert_eq!(
-            entries.len(),
-            6,
-            "1 insert + 5 appends = 6 oplog rows, got {}",
-            entries.len()
-        );
-    }
-
-    #[test]
-    fn test_journal_row_per_edit() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, _ws) = fresh_db_store(dir.path());
-
-        let block_id = store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "hello", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
-
-        // Replace "hello" → "helloX" (insert at pos 5, delete 0)
-        store.edit_text(ctx, &block_id, 5, "X", 0).unwrap();
-
-        let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx, 0).unwrap();
-        assert_eq!(
-            entries.len(),
-            2,
-            "1 insert + 1 edit = 2 oplog rows, got {}",
-            entries.len()
-        );
-    }
-
-    #[test]
-    fn test_journal_row_per_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, _ws) = fresh_db_store(dir.path());
-
-        let block_id = store
-            .insert_block(
-                ctx, None, None, Role::Model, BlockKind::Text,
-                "thinking", Status::Running, ContentType::Plain,
-            )
-            .unwrap();
-
-        store.set_status(ctx, &block_id, Status::Done).unwrap();
-
-        let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx, 0).unwrap();
-        assert_eq!(
-            entries.len(),
-            2,
-            "1 insert + 1 set_status = 2 oplog rows, got {}",
-            entries.len()
-        );
-
-        // Decode the second entry and verify it has updated_headers
-        let (_seq, payload_bytes) = &entries[1];
-        let payload: SyncPayload = codec::decode(payload_bytes).unwrap();
-        assert!(
-            !payload.updated_headers.is_empty(),
-            "set_status oplog entry should have updated_headers"
-        );
+        drop(store);
+        check(&drop_and_reload(db, ws));
     }
 
     // ====================================================================
@@ -8181,12 +7706,8 @@ mod tests {
         assert!(store.get(ctx).is_some(), "the kept document must still load");
     }
 
-    /// The recovery above journals the block's op at seq 1, so a persisted
-    /// row that already carries an oplog fails loudly on the oplog primary
-    /// key rather than writing past history the store never replayed. Not
-    /// reachable from the file cache — `load_from_db` makes any document with
-    /// an oplog resident, which the `Occupied` arm refuses first — but this
-    /// pins which way it breaks if it ever is.
+    /// A persisted row whose oplog this store cannot replay is refused before
+    /// anything is written beside it.
     #[test]
     fn create_document_with_block_refuses_a_persisted_row_that_already_has_an_oplog() {
         let (db, ws_id, _store) = store_with_db();
@@ -8209,8 +7730,8 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(err, BlockStoreError::Db(_)),
-            "expected a loud Db failure on the oplog primary key, got: {err}"
+            matches!(err, BlockStoreError::CorruptOplog { seq: 1, .. }),
+            "expected the unreplayable op to be named, got: {err}"
         );
         assert_eq!(
             db.lock().load_oplog_since(ctx, 0).unwrap().len(),
@@ -9271,6 +8792,123 @@ mod tests {
             reloaded.load_one_from_db(healthy).unwrap(),
             "a healthy context in the same database must still load"
         );
+    }
+
+    /// Two documents with one block each, the first then damaged by `damage`.
+    fn damaged_store(
+        dir: &std::path::Path,
+        damage: impl FnOnce(&DbHandle, &rusqlite::Connection, ContextId, BlockId),
+    ) -> (DbHandle, WorkspaceId, ContextId, ContextId) {
+        let (db, store, ctx, ws) = fresh_db_store(dir);
+        let healthy = ContextId::new();
+        store.create_document(healthy, DocumentKind::Conversation, None).unwrap();
+        let block = store
+            .insert_block(ctx, None, None, Role::User, BlockKind::Text, "hi", Status::Done, ContentType::Plain)
+            .unwrap();
+        store
+            .insert_block(healthy, None, None, Role::User, BlockKind::Text, "fine", Status::Done, ContentType::Plain)
+            .unwrap();
+        drop(store);
+        let raw = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+        damage(&db, &raw, ctx, block);
+        (db, ws, ctx, healthy)
+    }
+
+    /// Damage confined to one document's rows skips that document at boot and
+    /// loads the rest.
+    #[test]
+    fn load_from_db_skips_a_document_whose_own_rows_are_damaged() {
+        type Damage = fn(&DbHandle, &rusqlite::Connection, ContextId, BlockId);
+        fn run(raw: &rusqlite::Connection, sql: &str, ctx: ContextId) {
+            assert!(raw.execute(sql, [ctx.as_bytes().as_slice()]).unwrap() > 0, "{sql} damaged no row");
+        }
+        let cases: [(&str, Damage); 5] = [
+            ("an oplog value of the wrong type", |_, raw, ctx, _| {
+                run(raw, "UPDATE oplog SET payload = 'not a blob' WHERE document_id = ?1", ctx)
+            }),
+            ("a snapshot value of the wrong type", |db, raw, ctx, _| {
+                db.lock().write_snapshot_and_truncate(ctx, 1, 1, b"state").unwrap();
+                run(raw, "UPDATE doc_snapshots SET version = 'many' WHERE document_id = ?1", ctx)
+            }),
+            ("an oplog payload that does not decode", |_, raw, ctx, _| {
+                run(raw, "UPDATE oplog SET payload = x'00ff' WHERE document_id = ?1", ctx)
+            }),
+            ("a snapshot that does not decode", |db, _, ctx, _| {
+                db.lock().write_snapshot_and_truncate(ctx, 1, 1, b"not a snapshot").unwrap();
+            }),
+            ("an oplog entry that does not replay", |db, _, ctx, block| {
+                let past_the_end = SyncPayload {
+                    block_ops: vec![(block, TextEdit { pos: Some(9_999), insert: "x".into(), delete: 0 })],
+                    new_blocks: Vec::new(),
+                    updated_headers: Vec::new(),
+                    deleted_blocks: Vec::new(),
+                    updated_snapshots: Vec::new(),
+                };
+                db.lock().append_op(ctx, 999, &codec::encode(&past_the_end).unwrap()).unwrap();
+            }),
+        ];
+        for (case, damage) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, ws, ctx, healthy) = damaged_store(dir.path(), damage);
+            let reloaded = BlockStore::with_db(db, ws, PrincipalId::system());
+            reloaded.load_from_db().unwrap_or_else(|e| panic!("{case} must not stop boot: {e}"));
+            assert!(!reloaded.contains(ctx), "{case}: the damaged document stays out of the store");
+            assert!(reloaded.contains(healthy), "{case}: the other document loads");
+        }
+    }
+
+    /// A database error that is not one document's damage stops boot: a kernel
+    /// must not start with documents missing because it could not read them.
+    #[test]
+    fn load_from_db_stops_on_a_database_error() {
+        for sql in [
+            "ALTER TABLE oplog RENAME COLUMN payload TO moved",
+            "ALTER TABLE doc_snapshots RENAME COLUMN state TO moved",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, ws, ..) = damaged_store(dir.path(), |_, raw, _, _| {
+                raw.execute(sql, []).unwrap();
+            });
+            let reloaded = BlockStore::with_db(db, ws, PrincipalId::system());
+            let err = reloaded.load_from_db().expect_err(sql);
+            assert!(matches!(err, BlockStoreError::Db(_)), "{sql}: {err}");
+        }
+    }
+
+    /// A document boot could not load keeps its history: nothing creates a
+    /// fresh document over it. A compacted one has no oplog row for a new
+    /// first op to collide with.
+    #[tokio::test]
+    async fn a_document_that_cannot_be_replayed_is_not_created_again() {
+        use crate::file_tools::cache::{file_context_id, FileDocumentCache};
+        use crate::vfs::{MemoryBackend, MountTable};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store, _ctx, ws) = fresh_db_store(dir.path());
+        let path = "/tmp/notes.md";
+        let ctx = file_context_id(path);
+        store
+            .create_document_with_block(ctx, PrincipalId::system(), DocumentKind::File, None,
+                Role::System, BlockKind::Text, "years of notes", Status::Done, ContentType::Plain)
+            .unwrap();
+        db.lock().write_snapshot_and_truncate(ctx, 1, 1, b"not a snapshot").unwrap();
+        drop(store);
+
+        let reloaded = Arc::new(BlockStore::with_db(db.clone(), ws, PrincipalId::system()));
+        reloaded.load_from_db().unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        let cache = FileDocumentCache::new(reloaded.clone(), vfs, db.clone());
+
+        let err = cache.create_or_replace(path, "new text", PrincipalId::system()).await.unwrap_err();
+        assert!(err.contains(&ctx.to_string()), "the refusal names the document: {err}");
+        let err = reloaded.create_document(ctx, DocumentKind::File, None).unwrap_err();
+        assert!(matches!(err, BlockStoreError::CorruptSnapshot { .. }), "{err}");
+
+        assert!(!reloaded.contains(ctx));
+        let db = db.lock();
+        assert!(db.load_oplog_since(ctx, 0).unwrap().is_empty(), "no op lands beside the old snapshot");
+        assert_eq!(db.load_latest_snapshot(ctx).unwrap().unwrap().state, b"not a snapshot");
     }
 
     /// The version rides on the event, not on the delivery, so a subscriber can

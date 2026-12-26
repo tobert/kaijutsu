@@ -133,6 +133,19 @@ fn bare_context(kernel: &Kernel, creator: PrincipalId) -> ContextId {
     context
 }
 
+/// An interactive turn as `turn_request` admits it.
+fn admitted(
+    kernel: &Arc<Kernel>, context_id: ContextId, after_block_id: kaijutsu_types::BlockId,
+    call: &crate::mcp::CallContext, turn_lease: TurnLease,
+) -> AdmittedTurn<'static> {
+    AdmittedTurn {
+        context_id, after_block_id, tool_ctx: call.clone(),
+        user_principal_id: call.inv.principal_id, origin: TurnOrigin::Interactive,
+        continuation_epoch: None, turn_lease,
+        context_admission: kernel.admit_context(context_id).unwrap(), human: None,
+    }
+}
+
 fn call_with(
     stop: &str, input: u64, output: u64, extra: Option<crate::llm::UsageExtra>,
 ) -> Vec<crate::llm::StreamEvent> {
@@ -161,8 +174,7 @@ async fn run_recorded_turn(
     let mut ended = kernel.turn_flows().subscribe("turn.*");
     let lease = kernel.turns().begin(context);
     let turn_id = lease.id();
-    spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
-        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap(), None).await.unwrap();
+    spawn_admitted_turn(&kernel, admitted(&kernel, context, after, &call, lease)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match ended.recv().await.unwrap().payload {
@@ -266,8 +278,7 @@ async fn a_turn_whose_record_cannot_start_is_refused() {
         turn_id: lease.id(), context_id: context, performer, role: "default".into(),
         provider: "mock".into(), model: "mock-model".into(), started_at: 1,
     }).unwrap();
-    let error = spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
-        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap(), None).await.unwrap_err();
+    let error = spawn_admitted_turn(&kernel, admitted(&kernel, context, after, &call, lease)).await.unwrap_err();
     assert!(error.contains("turn record"), "{error}");
     assert!(!kernel.turn_in_flight(context));
 }
@@ -283,8 +294,7 @@ async fn a_turn_whose_spend_cannot_be_recorded_fails_loudly() {
     let mut failed = kernel.turn_flows().subscribe("turn.*");
     let lease = kernel.turns().begin(context);
     let turn_id = lease.id();
-    spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
-        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap(), None).await.unwrap();
+    spawn_admitted_turn(&kernel, admitted(&kernel, context, after, &call, lease)).await.unwrap();
     // The row is closed under the running turn, so its first count has nowhere to land.
     kernel.kernel_db().lock().finish_turn(turn_id, 1, "end_turn").unwrap();
     drop(held);
@@ -762,9 +772,7 @@ async fn a_context_without_a_performer_names_the_missing_performer() {
     let context = bare_context(&kernel, call.inv.principal_id);
     let after = kernel.blocks().insert_block_as(context, None, None, Role::User,
         BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(call.inv.principal_id)).unwrap();
-    let error = spawn_admitted_turn(&kernel, context, &after, call.clone(),
-        call.inv.principal_id, TurnOrigin::Interactive, None, kernel.turns().begin(context),
-        kernel.admit_context(context).unwrap(), None).await.unwrap_err();
+    let error = spawn_admitted_turn(&kernel, admitted(&kernel, context, after, &call, kernel.turns().begin(context))).await.unwrap_err();
     assert!(error.contains("No performer assigned"), "{error}");
     assert!(!error.contains("no reviewer"), "{error}");
 
@@ -2303,8 +2311,7 @@ async fn provider_panic_publishes_failure_and_fails_worker() {
         } else {
             let lease = kernel.turns().begin(context);
             let id = lease.id();
-            spawn_admitted_turn(&kernel, context, &after, call.clone(),
-                call.inv.principal_id, TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap(), None).await.unwrap();
+            spawn_admitted_turn(&kernel, admitted(&kernel, context, after, &call, lease)).await.unwrap();
             id
         };
         let event = tokio::time::timeout(Duration::from_secs(3), failed.recv()).await
@@ -3477,11 +3484,12 @@ async fn close_window_at_live_delivery(change: &'static str) {
     let subscriber = tracing_subscriber::registry().with(AtDelivery {
         db: kernel.kernel_db().clone(), context, epoch, change, observed: observed.clone(),
     });
-    let turn = process_llm_stream(Arc::new(Provider::Mock(mock)), kernel.blocks().clone(), context,
-        "mock-model".into(), kernel.clone(), kernel.kernel_db().clone(), vec![], after, "system".into(),
-        Some(1024), None, StreamTimeouts::from_policy(kernel.timeouts()), SlotTunables::default(),
-        Arc::new(ConversationCache::new(8)), call.inv.principal_id, None, call.with_actor(actor, None),
-        interrupt, lease, TurnOrigin::Interactive, Some(epoch), false).with_subscriber(subscriber);
+    let mut params = TurnParams::for_test(&kernel, Provider::Mock(mock), context, after, call.inv.principal_id);
+    params.tool_ctx = call.with_actor(actor, None);
+    params.interrupt = interrupt;
+    params.origin = TurnOrigin::Interactive;
+    params.continuation_epoch = Some(epoch);
+    let turn = process_llm_stream(params, lease).with_subscriber(subscriber);
     let offer = async {
         hold.entered.notified().await;
         let block = complete_in(&kernel, context, "completed while busy", true);

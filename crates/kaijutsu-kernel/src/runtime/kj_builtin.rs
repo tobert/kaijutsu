@@ -930,15 +930,11 @@ mod tests {
                 ));
             };
 
-        EmbeddedKaish::with_identity(
-            "test-kj-data",
-            blocks,
-            kernel,
-            None,
-            crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: ctx, session: session_id },
-            session_contexts,
-            crate::runtime::embedded_kaish::ExternalExec::Deny,
-            crate::runtime::embedded_kaish::OutputProfile::AGENT,
+        EmbeddedKaish::build(
+            crate::runtime::embedded_kaish::ShellSpec {
+                session_contexts,
+                ..crate::runtime::embedded_kaish::ShellSpec::new("test-kj-data", blocks, kernel, crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: ctx, session: session_id })
+            },
             configure_tools,
         )
         .expect("EmbeddedKaish init")

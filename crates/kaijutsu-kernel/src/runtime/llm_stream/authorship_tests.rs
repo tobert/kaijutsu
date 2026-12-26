@@ -2,10 +2,7 @@
 use super::*;
 use crate::block_store::DocumentKind;
 use crate::llm::{MockClient, Provider};
-use kaijutsu_types::SessionId;
 
-use crate::runtime::interrupt::ContextInterruptState;
-use crate::runtime::turn_state::ConversationCache;
 
 /// Drive one turn against a scripted Mock provider that emits a Thinking
 /// block, a Text block, and a tool call against a tool that doesn't
@@ -36,7 +33,7 @@ async fn drive_turn_with_tool_call(kernel: Arc<Kernel>) -> (SharedBlockStore, Co
         )
         .unwrap();
 
-    let provider = Arc::new(Provider::Mock(MockClient::new("unused").with_scripted_stream(
+    let provider = Provider::Mock(MockClient::new("unused").with_scripted_stream(
         vec![
             vec![
                 StreamEvent::ThinkingStart,
@@ -70,46 +67,11 @@ async fn drive_turn_with_tool_call(kernel: Arc<Kernel>) -> (SharedBlockStore, Co
                 },
             ],
         ],
-    )));
+    ));
 
-    let kernel_db = kernel.kernel_db().clone();
-    let conversation_cache = Arc::new(ConversationCache::new(8));
-    let interrupt = ContextInterruptState::new();
-    let tool_ctx = crate::mcp::CallContext::new(
-        player,
-        ctx,
-        SessionId::new(),
-        kernel.id(),
-    )
-    .with_cwd(std::path::PathBuf::from("/"))
-    .with_actor(actor, Some(player));
-
-    let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
-    process_llm_stream(
-        provider,
-        documents.clone(),
-        ctx,
-        "mock-model".to_string(),
-        kernel.clone(),
-        kernel_db,
-        vec![],
-        after,
-        "system".to_string(),
-        Some(1024),
-        None,
-        StreamTimeouts::from_policy(kernel.timeouts()),
-        SlotTunables::default(),
-        conversation_cache,
-        player,
-        None,
-        tool_ctx,
-        interrupt,
-        turn_lease,
-        TurnOrigin::Autonomous,
-        None,
-        false,
-    )
-    .await;
+    let mut turn = TurnParams::for_test(&kernel, provider, ctx, after, player);
+    turn.tool_ctx = turn.tool_ctx.with_actor(actor, Some(player));
+    turn.run().await;
 
     (documents, ctx, actor, player)
 }

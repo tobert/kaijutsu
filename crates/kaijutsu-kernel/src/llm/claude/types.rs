@@ -326,8 +326,7 @@ impl Thinking {
 
     /// Whether the model thinks on every request. Such a model rejects
     /// `thinking: {"type": "disabled"}`: the Fable and Mythos tiers, and
-    /// Sonnet and Opus from 5.5. Parses the id as [`Self::default_for_model`]
-    /// does.
+    /// Sonnet and Opus from 5.5.
     pub fn is_always_on(model: &str) -> bool {
         match family_version(model) {
             Some(("fable" | "mythos", _)) => true,
@@ -352,33 +351,18 @@ impl Thinking {
     /// Adaptive thinking exists on the 4.6+ generation (Opus 4.6/4.7/
     /// 4.8, Sonnet 4.6, Sonnet 5) and the Fable/Mythos tier; sending
     /// `type: "adaptive"` to anything older is a 400, so those return
-    /// `None` (thinking simply off, matching prior behavior). Parses
-    /// `claude-<family>-<major>[-<minor>][-<date>]` rather than
-    /// allowlisting ids so future point releases inherit the right
-    /// default without a table edit.
+    /// `None` (thinking simply off). Reads the version with
+    /// [`family_version`] rather than allowlisting ids, so future point
+    /// releases inherit the right default without a table edit.
     pub fn default_for_model(model: &str) -> Option<Self> {
-        let mut parts = model.split('-');
-        if parts.next() != Some("claude") {
-            return None;
-        }
-        let family = parts.next()?;
-        match family {
+        match family_version(model)? {
             // Always-on thinking tier; adaptive is the only accepted shape.
-            "fable" | "mythos" => Some(Self::adaptive_summarized()),
-            "opus" | "sonnet" | "haiku" => {
-                let major: u32 = parts.next()?.parse().ok()?;
-                // Minor is absent on bare ids like `claude-sonnet-5` and
-                // date-suffixed on pinned ids; a non-numeric next part
-                // (the date) reads as minor 0, which is correct for
-                // `claude-sonnet-5-20260203`-style ids.
-                let minor: u32 = parts
-                    .next()
-                    .and_then(|p| if p.len() <= 2 { p.parse().ok() } else { None })
-                    .unwrap_or(0);
+            ("fable" | "mythos", _) => Some(Self::adaptive_summarized()),
+            (family @ ("opus" | "sonnet" | "haiku"), version) => {
                 // Haiku joined the adaptive tier with 5; haiku-4-5 has only the
                 // budget tier.
                 let first_adaptive = if family == "haiku" { (5, 0) } else { (4, 6) };
-                ((major, minor) >= first_adaptive).then(Self::adaptive_summarized)
+                (version? >= first_adaptive).then(Self::adaptive_summarized)
             }
             // Unknown families: no adaptive support.
             _ => None,
@@ -388,9 +372,9 @@ impl Thinking {
 
 /// A Claude model id's family and `(major, minor)` version:
 /// `claude-<family>-<major>[-<minor>][-<date>]`. A missing or date-shaped minor
-/// reads as 0, and the version is `None` when the major does not parse.
-/// `None` for an id that is not Claude's.
-fn family_version(model: &str) -> Option<(&str, Option<(u32, u32)>)> {
+/// reads as 0, so `claude-sonnet-5-20260203` is `(5, 0)`, and the version is
+/// `None` when the major does not parse. `None` for an id that is not Claude's.
+pub(super) fn family_version(model: &str) -> Option<(&str, Option<(u32, u32)>)> {
     let mut parts = model.split('-');
     if parts.next() != Some("claude") {
         return None;

@@ -666,21 +666,29 @@ async fn signoff_surface(
     })
 }
 
+/// A turn admitted and not yet prepared.
+pub(super) struct AdmittedTurn<'a> {
+    pub context_id: ContextId,
+    pub after_block_id: kaijutsu_types::BlockId,
+    pub tool_ctx: crate::mcp::CallContext,
+    pub user_principal_id: PrincipalId,
+    pub origin: TurnOrigin,
+    pub continuation_epoch: Option<i64>,
+    pub turn_lease: TurnLease,
+    pub context_admission: super::admission::ContextAdmission,
+    pub human: Option<&'a super::console_assist::HumanAdmission>,
+}
+
 /// Prepare an admitted turn and transfer its existing lease to inference.
 /// Startup ownership and cancellation belong to `turn_request::queue_startup`.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn spawn_admitted_turn(
     kernel: &Arc<Kernel>,
-    context_id: ContextId,
-    after_block_id: &kaijutsu_types::BlockId,
-    tool_ctx: crate::mcp::CallContext,
-    user_principal_id: PrincipalId,
-    origin: TurnOrigin,
-    continuation_epoch: Option<i64>,
-    turn_lease: TurnLease,
-    context_admission: super::admission::ContextAdmission,
-    human: Option<&super::console_assist::HumanAdmission>,
+    turn: AdmittedTurn<'_>,
 ) -> Result<(), String> {
+    let AdmittedTurn {
+        context_id, after_block_id, tool_ctx, user_principal_id, origin, continuation_epoch,
+        turn_lease, context_admission, human,
+    } = turn;
     debug_assert_eq!(context_admission.context(), context_id);
     let documents = kernel.blocks().clone();
     let kernel_arc = kernel.clone();
@@ -733,7 +741,7 @@ pub(super) async fn spawn_admitted_turn(
             .insert_block_as(
                 context_id,
                 None,
-                Some(after_block_id),
+                Some(&after_block_id),
                 kaijutsu_types::Role::System,
                 kaijutsu_types::BlockKind::Text,
                 format!(
@@ -766,7 +774,7 @@ pub(super) async fn spawn_admitted_turn(
                 .insert_block_as(
                     context_id,
                     None,
-                    Some(after_block_id),
+                    Some(&after_block_id),
                     kaijutsu_types::Role::System,
                     kaijutsu_types::BlockKind::Text,
                     "Context is in staging mode. Use `kj stage commit` to go live.",
@@ -865,7 +873,6 @@ pub(super) async fn spawn_admitted_turn(
         model_name
     );
 
-    let after_block_id = *after_block_id;
 
     // Automatic continuation claims its epoch before starting inference.
     let continuation_epoch = match continuation_epoch {
@@ -922,12 +929,14 @@ pub(super) async fn spawn_admitted_turn(
     let accepted = kernel.spawn_runtime_task(move |stop| async move {
         let cancel = interrupt.clone();
         let run = process_llm_stream(
-            provider, documents, context_id, model_name, kernel_arc, kernel_db,
-            tools, after_block_id, system_prompt, max_output_tokens, context_window, stream_timeouts,
-            tunables, conversation_cache, user_principal_id,
-            Some(TurnProvenance { performer, reviewer, review_source: review.source }),
-            tool_ctx, interrupt, turn_lease, origin,
-            continuation_epoch, assist,
+            TurnParams {
+                provider, documents, context_id, model_name, kernel: kernel_arc, kernel_db,
+                tools, after_block_id, system_prompt, max_output_tokens, context_window,
+                stream_timeouts, tunables, conversation_cache, user_principal_id,
+                provenance: Some(TurnProvenance { performer, reviewer, review_source: review.source }),
+                tool_ctx, interrupt, origin, continuation_epoch, assist,
+            },
+            turn_lease,
         );
         tokio::pin!(run);
         tokio::select! {
@@ -1151,6 +1160,9 @@ impl CeilingStop {
             && !self.stopping_after_turn
     }
 }
+
+#[cfg(test)]
+mod test_harness;
 
 #[cfg(test)]
 mod ceiling_decision_tests;
@@ -2059,17 +2071,57 @@ fn settle_continuation(
     }
 }
 
-// The full turn context (provider, target block, interrupt/cache/kernel
-// handles) has to reach the stream loop somehow; a params struct would just
-// relocate these 17 fields without changing the shape of the problem.
+/// Everything one model turn is given. The turn's lease is passed beside it,
+/// since `process_llm_stream` keeps it past the stream.
+struct TurnParams {
+    provider: Arc<Provider>,
+    documents: SharedBlockStore,
+    context_id: ContextId,
+    model_name: String,
+    kernel: Arc<Kernel>,
+    kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
+    tools: Vec<ToolDefinition>,
+    /// The block the turn's output is anchored after.
+    after_block_id: kaijutsu_types::BlockId,
+    system_prompt: String,
+    max_output_tokens: Option<u64>,
+    /// The binding's context window; `None` shows as unknown.
+    context_window: Option<u64>,
+    /// This backend's total and idle guards (`StreamTimeouts::resolve`).
+    stream_timeouts: StreamTimeouts,
+    /// The binding slot's optional parameters. An unset one is omitted from
+    /// the request.
+    tunables: SlotTunables,
+    conversation_cache: Arc<ConversationCache>,
+    /// The requester authors the TurnFlow outcome event; provider blocks
+    /// use the performing character carried by tool_ctx.
+    user_principal_id: PrincipalId,
+    /// Resolved once when the turn begins. Tool calls receive IDs in their
+    /// CallContext, but character names belong on the turn span only: no
+    /// per-tool character database reads.
+    provenance: Option<TurnProvenance>,
+    tool_ctx: crate::mcp::CallContext,
+    interrupt: Arc<ContextInterruptState>,
+    /// Who asked for the turn (see `spawn_llm_for_prompt`). Rides onto every
+    /// terminal `TurnFlow` this stream publishes; the publish itself is
+    /// unconditional. It fires at actual stream end with the real output block
+    /// id, not at spawn racing the model.
+    origin: TurnOrigin,
+    continuation_epoch: Option<i64>,
+    /// A console assist turn takes no automatic inference beyond what its
+    /// tool calls need: no retry, no ceiling or pause continuation, no done
+    /// nudge and no follow-up turn. A failure ends the turn with its error.
+    assist: bool,
+}
+
 #[tracing::instrument(
     name = "llm.turn",
     skip_all,
     fields(
-        llm.provider = provider.name(),
-        llm.model = %model_name,
-        context.id = %context_id,
-        principal.id = %user_principal_id,
+        llm.provider = params.provider.name(),
+        llm.model = %params.model_name,
+        context.id = %params.context_id,
+        principal.id = %params.user_principal_id,
         actor.id = tracing::field::Empty,
         reviewer.id = tracing::field::Empty,
         review.source = tracing::field::Empty,
@@ -2087,49 +2139,17 @@ fn settle_continuation(
         turn.origin = tracing::field::Empty,
     )
 )]
-#[allow(clippy::too_many_arguments)]
-async fn process_llm_stream(
-    provider: Arc<Provider>,
-    documents: SharedBlockStore,
-    context_id: ContextId,
-    model_name: String,
-    kernel: Arc<Kernel>,
-    kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
-    tools: Vec<ToolDefinition>,
-    after_block_id: kaijutsu_types::BlockId,
-    system_prompt: String,
-    max_output_tokens: Option<u64>,
-    // The binding's context window; `None` shows as unknown.
-    context_window: Option<u64>,
-    // This backend's total and idle guards (`StreamTimeouts::resolve`).
-    stream_timeouts: StreamTimeouts,
-    // The binding slot's optional parameters. An unset one is omitted from
-    // the request.
-    tunables: SlotTunables,
-    conversation_cache: Arc<ConversationCache>,
-    // The requester authors the TurnFlow outcome event; provider blocks
-    // use the performing character carried by tool_ctx.
-    user_principal_id: PrincipalId,
-    // Resolved once when the turn begins. Tool calls receive IDs in their
-    // CallContext, but character names belong on the turn span only: no
-    // per-tool character database reads.
-    provenance: Option<TurnProvenance>,
-    tool_ctx: crate::mcp::CallContext,
-    interrupt: Arc<ContextInterruptState>,
-    turn_lease: TurnLease,
-    // Who asked for the turn (see `spawn_llm_for_prompt`). Rides onto every
-    // terminal `TurnFlow` this stream publishes; the publish itself is
-    // unconditional. It fires at actual stream end with the real output block
-    // id, not at spawn racing the model.
-    origin: TurnOrigin,
-    continuation_epoch: Option<i64>,
-    // A console assist turn takes no automatic inference beyond what its
-    // tool calls need: no retry, no ceiling or pause continuation, no done
-    // nudge and no follow-up turn. A failure ends the turn with its error.
-    assist: bool,
-) {
+async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
+    let documents = params.documents.clone();
+    let kernel = params.kernel.clone();
+    let kernel_db = params.kernel_db.clone();
+    let conversation_cache = params.conversation_cache.clone();
+    let interrupt = params.interrupt.clone();
+    let TurnParams {
+        context_id, after_block_id, user_principal_id, origin, continuation_epoch, assist, ..
+    } = params;
     let turn_id = turn_lease.id();
-    let records_turn = provenance.is_some();
+    let records_turn = params.provenance.is_some();
     if !assist {
         crate::runtime::summarizer::spawn_user_prompt_gloss(&kernel, context_id, after_block_id);
     }
@@ -2154,10 +2174,7 @@ async fn process_llm_stream(
         // sizes this frame by every local, and a 2 MB thread has little to
         // spare. `a_turn_future_stays_small` pins the size.
         let outcome = std::panic::AssertUnwindSafe(Box::pin(run_llm_stream(
-            provider, documents.clone(), context_id, model_name, kernel.clone(), kernel_db.clone(),
-            tools, after_block_id, system_prompt, max_output_tokens, context_window, stream_timeouts, tunables,
-            conversation_cache, user_principal_id, provenance, tool_ctx, interrupt, origin,
-            continuation_epoch, assist, &mut *mailbox, &turn_lease,
+            params, &mut *mailbox, &turn_lease,
         ))).catch_unwind().await;
         let pending = kernel.turns().close_ingress(context_id, turn_id);
         let stopped = turn_lease.interrupt().cancel.is_cancelled()
@@ -2328,45 +2345,17 @@ async fn process_llm_stream(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_llm_stream(
-    provider: Arc<Provider>,
-    documents: SharedBlockStore,
-    context_id: ContextId,
-    model_name: String,
-    kernel: Arc<Kernel>,
-    kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
-    tools: Vec<ToolDefinition>,
-    mut after_block_id: kaijutsu_types::BlockId,
-    system_prompt: String,
-    max_output_tokens: Option<u64>,
-    // The binding's context window; `None` shows as unknown.
-    context_window: Option<u64>,
-    // This backend's total and idle guards (`StreamTimeouts::resolve`).
-    stream_timeouts: StreamTimeouts,
-    // The binding slot's optional parameters. An unset one is omitted from
-    // the request.
-    tunables: SlotTunables,
-    conversation_cache: Arc<ConversationCache>,
-    // The requester authors the TurnFlow outcome event; provider blocks
-    // use the performing character carried by tool_ctx.
-    user_principal_id: PrincipalId,
-    // Resolved once when the turn begins. Tool calls receive IDs in their
-    // CallContext, but character names belong on the turn span only: no
-    // per-tool character database reads.
-    provenance: Option<TurnProvenance>,
-    mut tool_ctx: crate::mcp::CallContext,
-    interrupt: Arc<ContextInterruptState>,
-    // Who asked for the turn (see `spawn_llm_for_prompt`). Rides onto every
-    // terminal `TurnFlow` this stream publishes; the publish itself is
-    // unconditional. It fires at actual stream end with the real output block
-    // id, not at spawn racing the model.
-    origin: TurnOrigin,
-    continuation_epoch: Option<i64>,
-    assist: bool,
+    params: TurnParams,
     mailbox: &mut crate::ConversationMailbox,
     turn_lease: &TurnLease,
 ) -> Result<TurnFlow, StreamFailure> {
+    let TurnParams {
+        provider, documents, context_id, model_name, kernel, kernel_db, tools, mut after_block_id,
+        system_prompt, max_output_tokens, context_window, stream_timeouts, tunables,
+        conversation_cache, user_principal_id, provenance, mut tool_ctx, interrupt, origin,
+        continuation_epoch, assist,
+    } = params;
     let turn_id = turn_lease.id();
     tool_ctx.inv.bind_turn(turn_id, continuation_epoch);
     // A turn started by `spawn_admitted_turn` has a `turns` row; the

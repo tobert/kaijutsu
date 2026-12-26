@@ -2,10 +2,7 @@
 use super::*;
 use crate::block_store::DocumentKind;
 use crate::llm::{MockClient, Provider};
-use kaijutsu_types::SessionId;
 
-use crate::runtime::interrupt::ContextInterruptState;
-use crate::runtime::turn_state::ConversationCache;
 
 /// Drive one `process_llm_stream` turn against a scripted Mock provider,
 /// same shape as `publish_tests::drive_turn_with` and
@@ -32,44 +29,7 @@ async fn drive_turn_with(provider: Provider, kernel: Arc<Kernel>) -> (SharedBloc
         )
         .unwrap();
 
-    let provider = Arc::new(provider);
-    let kernel_db = kernel.kernel_db().clone();
-    let conversation_cache = Arc::new(ConversationCache::new(8));
-    let interrupt = ContextInterruptState::new();
-    let tool_ctx = crate::mcp::CallContext::new(
-        player,
-        ctx,
-        SessionId::new(),
-        kernel.id(),
-    )
-    .with_cwd(std::path::PathBuf::from("/"));
-
-    let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
-    process_llm_stream(
-        provider,
-        documents.clone(),
-        ctx,
-        "mock-model".to_string(),
-        kernel.clone(),
-        kernel_db,
-        vec![],
-        after,
-        "system".to_string(),
-        Some(1024),
-        None,
-        StreamTimeouts::from_policy(kernel.timeouts()),
-        SlotTunables::default(),
-        conversation_cache,
-        player,
-        None,
-        tool_ctx,
-        interrupt,
-        turn_lease,
-        TurnOrigin::Autonomous,
-        None,
-        false,
-    )
-    .await;
+    TurnParams::for_test(&kernel, provider, ctx, after, player).run().await;
 
     (documents, ctx)
 }

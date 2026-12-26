@@ -699,13 +699,13 @@ mod fill_tests {
             Status::Running, None, None, None, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         assert!(kernel.mount("/workbench-test", crate::vfs::LocalBackend::new(dir.path()).workspace()).await);
-        let kaish = EmbeddedKaish::with_identity("model-write-diff", documents.clone(), kernel.clone(), None,
-            crate::runtime::context_shell::ShellIdentity {
+        let kaish = EmbeddedKaish::build(
+            crate::runtime::embedded_kaish::ShellSpec::new("model-write-diff", documents.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity {
                 requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None,
                 context, session: kaijutsu_types::SessionId::new(),
-            },
-            crate::runtime::context_engine::session_context_map(), super::super::embedded_kaish::ExternalExec::Deny,
-            super::super::embedded_kaish::OutputProfile::AGENT, |_, _, _| {}).unwrap();
+            }),
+            |_, _, _| {},
+        ).unwrap();
         let mut call = crate::mcp::CallContext::new(PrincipalId::system(), context, kaijutsu_types::SessionId::new(), kernel.id());
         call.publishes_pair = true;
         call.inv.tool_call = Some(command);
@@ -756,11 +756,10 @@ mod fill_tests {
             let output = documents.insert_tool_result(ctx, &command, Some(&command), "", false, None, None).unwrap();
             let code = if during_hook { "echo captured" } else { "echo observed; panic-test" };
             let receipt = kernel.shell_operations().register(ctx, PrincipalId::system(), PrincipalId::system(), command, output, code, None).unwrap();
-            let kaish = EmbeddedKaish::with_identity("panic-settlement", documents.clone(), kernel.clone(), None,
-                crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: ctx, session: kaijutsu_types::SessionId::new() },
-                crate::runtime::context_engine::session_context_map(), super::super::embedded_kaish::ExternalExec::Deny,
-                super::super::embedded_kaish::OutputProfile::AGENT,
-                |_, _, tools| { tools.register(PanicBuiltin); }).unwrap();
+            let kaish = EmbeddedKaish::build(
+                crate::runtime::embedded_kaish::ShellSpec::new("panic-settlement", documents.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(), reviewer: None, context: ctx, session: kaijutsu_types::SessionId::new() }),
+                |_, _, tools| { tools.register(PanicBuiltin); },
+            ).unwrap();
             if during_hook {
                 kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
                     id: HookId("panic-test".into()), match_instance: None, match_tool: None,
@@ -1150,11 +1149,14 @@ mod fill_tests {
             command, output, "counted-capture", None).unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = calls.clone();
-        let kaish = EmbeddedKaish::with_identity("result-cleanup", blocks.clone(), kernel.clone(), None,
-            crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
-                reviewer: None, context, session: kaijutsu_types::SessionId::new() },
-            crate::runtime::context_engine::session_context_map(), super::super::embedded_kaish::ExternalExec::Deny,
-            super::super::embedded_kaish::OutputProfile::Internal, move |_, _, tools| { tools.register(CountedCapture(count)); }).unwrap();
+        let kaish = EmbeddedKaish::build(
+            crate::runtime::embedded_kaish::ShellSpec {
+                mode: crate::runtime::embedded_kaish::ShellMode::writable(super::super::embedded_kaish::ExternalExec::Deny, super::super::embedded_kaish::OutputProfile::Internal),
+                ..crate::runtime::embedded_kaish::ShellSpec::new("result-cleanup", blocks.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
+                reviewer: None, context, session: kaijutsu_types::SessionId::new() })
+            },
+            move |_, _, tools| { tools.register(CountedCapture(count)); },
+        ).unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let entered = Arc::new(tokio::sync::Notify::new());
         let cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1289,11 +1291,14 @@ mod fill_tests {
                 "counted-capture", None).unwrap();
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = calls.clone();
-            let kaish = EmbeddedKaish::with_identity("interrupted-storage", documents.clone(), kernel.clone(), None,
-                crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
-                    reviewer: None, context, session: kaijutsu_types::SessionId::new() },
-                crate::runtime::context_engine::session_context_map(), super::super::embedded_kaish::ExternalExec::Deny,
-                super::super::embedded_kaish::OutputProfile::Internal, move |_, _, tools| { tools.register(CountedCapture(count)); }).unwrap();
+            let kaish = EmbeddedKaish::build(
+                crate::runtime::embedded_kaish::ShellSpec {
+                    mode: crate::runtime::embedded_kaish::ShellMode::writable(super::super::embedded_kaish::ExternalExec::Deny, super::super::embedded_kaish::OutputProfile::Internal),
+                    ..crate::runtime::embedded_kaish::ShellSpec::new("interrupted-storage", documents.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
+                    reviewer: None, context, session: kaijutsu_types::SessionId::new() })
+                },
+                move |_, _, tools| { tools.register(CountedCapture(count)); },
+            ).unwrap();
             let cancel = tokio_util::sync::CancellationToken::new();
             kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
                 id: HookId("interrupt-storage".into()), match_instance: None, match_tool: None,
@@ -1337,11 +1342,14 @@ mod fill_tests {
             "counted-capture", None).unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = calls.clone();
-        let kaish = EmbeddedKaish::with_identity("retention-retry", documents.clone(), kernel.clone(), None,
-            crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
-                reviewer: None, context, session: kaijutsu_types::SessionId::new() },
-            crate::runtime::context_engine::session_context_map(), super::super::embedded_kaish::ExternalExec::Deny,
-            super::super::embedded_kaish::OutputProfile::Internal, move |_, _, tools| { tools.register(CountedCapture(count)); }).unwrap();
+        let kaish = EmbeddedKaish::build(
+            crate::runtime::embedded_kaish::ShellSpec {
+                mode: crate::runtime::embedded_kaish::ShellMode::writable(super::super::embedded_kaish::ExternalExec::Deny, super::super::embedded_kaish::OutputProfile::Internal),
+                ..crate::runtime::embedded_kaish::ShellSpec::new("retention-retry", documents.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
+                reviewer: None, context, session: kaijutsu_types::SessionId::new() })
+            },
+            move |_, _, tools| { tools.register(CountedCapture(count)); },
+        ).unwrap();
         kernel.kernel_db().lock().conn_for_ledger().execute_batch(
             "CREATE TRIGGER fail_retention BEFORE INSERT ON shell_operation_outcomes BEGIN SELECT RAISE(ABORT, 'injected retention fault'); END;"
         ).unwrap();
@@ -1380,11 +1388,14 @@ mod fill_tests {
                 "receipt" => "CREATE TRIGGER fail_projection BEFORE UPDATE OF completed_at ON shell_operations BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END;",
                 _ => "CREATE TRIGGER fail_projection BEFORE INSERT ON doc_snapshots BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END;",
             }).unwrap();
-            let kaish = EmbeddedKaish::with_identity("job-projection-fault", documents.clone(), kernel.clone(), None,
-                crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
-                    reviewer: None, context, session: kaijutsu_types::SessionId::new() },
-                crate::runtime::context_engine::session_context_map(), super::super::embedded_kaish::ExternalExec::Deny,
-                super::super::embedded_kaish::OutputProfile::Internal, |_, _, _| {}).unwrap();
+            let kaish = EmbeddedKaish::build(
+                crate::runtime::embedded_kaish::ShellSpec {
+                    mode: crate::runtime::embedded_kaish::ShellMode::writable(super::super::embedded_kaish::ExternalExec::Deny, super::super::embedded_kaish::OutputProfile::Internal),
+                    ..crate::runtime::embedded_kaish::ShellSpec::new("job-projection-fault", documents.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
+                    reviewer: None, context, session: kaijutsu_types::SessionId::new() })
+                },
+                |_, _, _| {},
+            ).unwrap();
             let call = crate::mcp::CallContext::new(PrincipalId::system(), context, kaijutsu_types::SessionId::new(), kernel.id());
             let error = run_into_blocks(&kaish, &code, &receipt, &kernel, &call,
                 CommandRunOptions::default()).await.unwrap_err();

@@ -152,7 +152,8 @@ pub struct BackendConfig {
     /// Unique registry handle (`--model <name>/<model>`).
     pub name: String,
     pub kind: BackendKind,
-    /// Endpoint URL (required for OpenAi/Alibaba/Council/Decisions, optional for Anthropic, ignored for DeepSeek).
+    /// Endpoint URL. Required where [`BackendKind::requires_base_url`] says so,
+    /// an override for Anthropic, DeepSeek and Gemini, unused by ChatGpt.
     pub base_url: Option<String>,
     /// Env-var name holding the API key.
     pub api_key_env: Option<String>,

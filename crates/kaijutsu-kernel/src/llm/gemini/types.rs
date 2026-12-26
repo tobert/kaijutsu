@@ -53,8 +53,7 @@ impl Content {
 /// One part inside a [`Content`].
 ///
 /// Gemini's protobuf-JSON shape uses optional fields on a flat object rather
-/// than a discriminated union tag. Leaving `inline_data` / `file_data` slots
-/// here keeps Phase 2 multimodal straightforward.
+/// than a discriminated union tag.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Part {

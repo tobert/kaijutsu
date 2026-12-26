@@ -27,7 +27,7 @@ use crate::kj::KjDispatcher;
 use crate::mcp::ShellHookVerdict;
 use crate::runtime::context_engine::{session_context_map, SessionContextMap};
 use crate::runtime::context_shell::{ContextShellInputs, ShellCwd, ShellIdentity};
-use crate::runtime::embedded_kaish::{EmbeddedKaish, OutputProfile};
+use crate::runtime::embedded_kaish::{EmbeddedKaish, OutputProfile, ShellMode, ShellSpec};
 
 /// Maximum transcript entries retained per REPL session.
 const MAX_ENTRIES: usize = 200;
@@ -802,16 +802,19 @@ impl ReplManager {
         };
 
         let repl_id = ReplId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let kaish = EmbeddedKaish::with_identity_and_jobs(
-            &format!("repl-{repl_id}"),
-            dispatcher.block_store().clone(),
-            dispatcher.kernel().clone(),
-            inputs.cwd.clone(),
-            identity,
-            session_contexts,
-            inputs.external_exec,
-            OutputProfile::Internal,
-            jobs.clone(),
+        let kaish = EmbeddedKaish::build(
+            ShellSpec {
+                project_root: inputs.cwd.clone(),
+                session_contexts,
+                mode: ShellMode::writable(inputs.external_exec, OutputProfile::Internal),
+                jobs: Some(jobs.clone()),
+                ..ShellSpec::new(
+                    &format!("repl-{repl_id}"),
+                    dispatcher.block_store().clone(),
+                    dispatcher.kernel().clone(),
+                    identity,
+                )
+            },
             configure_tools,
         )?;
         kaish.export_env_vars(&inputs.exports).await?;

@@ -8,7 +8,7 @@ use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, TurnId};
 use crate::Kernel;
 use crate::mcp::CallContext;
 use crate::flows::{TurnFlow, TurnOrigin};
-use super::llm_stream::spawn_admitted_turn;
+use super::llm_stream::{AdmittedTurn, spawn_admitted_turn};
 use super::shell_state::context_cwd;
 
 #[derive(Clone)]
@@ -249,9 +249,12 @@ pub(crate) fn queue_startup(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err("turn cancelled before model startup".into()),
-                    result = spawn_admitted_turn(&host, request.context_id,
-                        &request.after_block_id, tool_ctx, request.principal_id, origin,
-                        request.continuation_epoch, lease, admission, human.as_ref()) => result,
+                    result = spawn_admitted_turn(&host, AdmittedTurn {
+                        context_id: request.context_id, after_block_id: request.after_block_id, tool_ctx,
+                        user_principal_id: request.principal_id, origin,
+                        continuation_epoch: request.continuation_epoch, turn_lease: lease,
+                        context_admission: admission, human: human.as_ref(),
+                    }) => result,
                 }
             }).catch_unwind();
             tokio::pin!(startup);

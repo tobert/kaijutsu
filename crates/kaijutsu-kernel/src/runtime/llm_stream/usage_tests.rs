@@ -5,10 +5,7 @@ use crate::kernel_db::KernelDb;
 use crate::llm::{
     ClaudeUsageExtra, MockClient, OpenAiCompatUsageExtra, Provider, UsageExtra,
 };
-use kaijutsu_types::SessionId;
 
-use crate::runtime::interrupt::ContextInterruptState;
-use crate::runtime::turn_state::ConversationCache;
 
 /// Build-and-drive helper: like `publish_tests::drive_one_turn` but takes
 /// an explicit `Provider` (so a test can script `StreamEvent`s via
@@ -108,7 +105,6 @@ pub(super) async fn drive_turn_seeded(
         )
         .unwrap();
 
-    let provider = Arc::new(provider);
     let kernel_db = kernel.kernel_db().clone();
     // The journal created the document; usage also needs its context row.
     {
@@ -137,58 +133,27 @@ pub(super) async fn drive_turn_seeded(
         .unwrap();
         seed(&mut db, ctx);
     }
-    let conversation_cache = Arc::new(ConversationCache::new(8));
-    let interrupt = ContextInterruptState::new();
-    let tool_ctx = crate::mcp::CallContext::new(
-        player,
-        ctx,
-        SessionId::new(),
-        kernel.id(),
-    )
-    .with_cwd(std::path::PathBuf::from("/"))
-    .with_actor(actor, Some(reviewer));
-
-    let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
+    let mut turn = TurnParams::for_test(&kernel, provider, ctx, after, player);
+    turn.tool_ctx = turn.tool_ctx.with_actor(actor, Some(reviewer));
+    let turn_lease = turn.lease();
     // `Some` provenance means a started turn has a row to add counts to.
     kernel_db.lock().begin_turn(&crate::TurnStart {
         turn_id: turn_lease.id(), context_id: ctx, performer: actor,
         role: "default".into(), provider: "mock".into(), model: "mock-model".into(),
         started_at: kaijutsu_types::now_millis() as i64,
     }).unwrap();
-    process_llm_stream(
-        provider,
-        documents.clone(),
-        ctx,
-        "mock-model".to_string(),
-        kernel.clone(),
-        kernel_db.clone(),
-        vec![],
-        after,
-        "system".to_string(),
-        Some(1024),
-        None,
-        StreamTimeouts::from_policy(kernel.timeouts()),
-        SlotTunables::default(),
-        conversation_cache,
-        player,
-        Some(TurnProvenance {
-            performer: crate::CharacterIdentity {
-                principal_id: actor,
-                name: "Coder".to_string(),
-            },
-            reviewer: crate::CharacterIdentity {
-                principal_id: reviewer,
-                name: "Lead".to_string(),
-            },
-            review_source: crate::approval_identity::ReviewSource::Supervisor,
-        }),
-        tool_ctx,
-        interrupt,
-        turn_lease,
-        TurnOrigin::Autonomous,
-        None,
-        false,
-    )
+    turn.provenance = Some(TurnProvenance {
+        performer: crate::CharacterIdentity {
+            principal_id: actor,
+            name: "Coder".to_string(),
+        },
+        reviewer: crate::CharacterIdentity {
+            principal_id: reviewer,
+            name: "Lead".to_string(),
+        },
+        review_source: crate::approval_identity::ReviewSource::Supervisor,
+    });
+    process_llm_stream(turn, turn_lease)
     .await;
 
     (documents, ctx, player, kernel_db)

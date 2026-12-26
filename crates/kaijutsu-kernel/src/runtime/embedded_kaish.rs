@@ -382,6 +382,65 @@ fn count_lines(text: &str) -> usize {
     text.matches('\n').count() + usize::from(!text.is_empty() && !text.ends_with('\n'))
 }
 
+/// What one shell is built from. [`ShellSpec::new`] gives the shell with the
+/// least reach: no host programs, no project root, the context's job table.
+pub(crate) struct ShellSpec<'a> {
+    pub name: &'a str,
+    pub blocks: SharedBlockStore,
+    pub kernel: Arc<KaijutsuKernel>,
+    /// The starting directory.
+    pub project_root: Option<PathBuf>,
+    pub identity: ShellIdentity,
+    pub session_contexts: SessionContextMap,
+    pub mode: ShellMode,
+    /// A job table of the shell's own, so a persistent REPL session's
+    /// background jobs stay apart from LLM turns and survive rotations.
+    /// `None` shares the context's.
+    pub jobs: Option<Arc<kaish_kernel::scheduler::JobManager>>,
+}
+
+/// Whether a shell can write. A read-only shell takes no execution policy and
+/// no `/config` reach, so it cannot be given either by mistake.
+pub(crate) enum ShellMode {
+    Writable {
+        external_exec: ExternalExec,
+        output: OutputProfile,
+        /// `None` takes the performer's (`KernelDb::config_writes_for`); the
+        /// rc lifecycle passes [`ConfigWrites::Open`].
+        config_writes: Option<ConfigWrites>,
+    },
+    /// Every filesystem mutation and external command is refused, while reads,
+    /// of real files and of `/v/docs`, still work.
+    ReadOnly { preview: PreviewLimit },
+}
+
+impl ShellMode {
+    /// A writable shell with the performer's `/config` reach.
+    pub(crate) fn writable(external_exec: ExternalExec, output: OutputProfile) -> Self {
+        Self::Writable { external_exec, output, config_writes: None }
+    }
+}
+
+impl<'a> ShellSpec<'a> {
+    pub(crate) fn new(
+        name: &'a str,
+        blocks: SharedBlockStore,
+        kernel: Arc<KaijutsuKernel>,
+        identity: ShellIdentity,
+    ) -> Self {
+        Self {
+            name,
+            blocks,
+            kernel,
+            project_root: None,
+            identity,
+            session_contexts: crate::runtime::context_engine::session_context_map(),
+            mode: ShellMode::writable(ExternalExec::Deny, OutputProfile::AGENT),
+            jobs: None,
+        }
+    }
+}
+
 impl EmbeddedKaish {
     /// Create a new embedded kaish executor with default identity.
     ///
@@ -393,164 +452,47 @@ impl EmbeddedKaish {
         kernel: Arc<KaijutsuKernel>,
         project_root: Option<PathBuf>,
     ) -> Result<Self> {
-        Self::with_identity(
-            name,
-            blocks,
-            kernel,
-            project_root,
-            ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
-                reviewer: None, context: ContextId::new(), session: SessionId::new() },
-            crate::runtime::context_engine::session_context_map(),
-            ExternalExec::Deny,
-            OutputProfile::AGENT,
+        Self::build(
+            ShellSpec {
+                project_root: project_root,
+                ..ShellSpec::new(name, blocks, kernel, ShellIdentity { requester: PrincipalId::system(), performer: PrincipalId::system(),
+                reviewer: None, context: ContextId::new(), session: SessionId::new() })
+            },
             |_, _, _| {},
         )
     }
 
-    /// Build the interpreter and adapters with a complete invocation identity.
-    /// Context switches share the supplied session map. The tool callback uses
-    /// the same map; contextual policy and durable scope are applied by
-    /// `for_context` before production execution.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_identity(
-        name: &str,
-        blocks: SharedBlockStore,
-        kernel: Arc<KaijutsuKernel>,
-        project_root: Option<PathBuf>,
-        identity: ShellIdentity,
-        session_contexts: SessionContextMap,
-        external_exec: ExternalExec,
-        output: OutputProfile,
+    /// Build the interpreter and adapters for `spec`, registering
+    /// `configure_tools`'s builtins beside kaish's own. Context switches share
+    /// the spec's session map, and the tool callback gets the same one.
+    /// Contextual policy and durable scope are applied by `for_context` before
+    /// production execution.
+    ///
+    /// A [`ShellMode::ReadOnly`] shell gets three structural levers: the
+    /// `MountBackend` refuses every mutation, the `/v/*` document mounts are
+    /// wrapped read-only, and external commands are never run. This mirrors
+    /// kaibo's read-only sandbox recipe (`sandbox.rs`), adapted to kaijutsu's
+    /// *shared*, kernel-owned mount table.
+    pub(crate) fn build(
+        spec: ShellSpec<'_>,
         configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
     ) -> Result<Self> {
-        Self::with_identity_writes(
-            name, blocks, kernel, project_root, identity, session_contexts, external_exec, output, None,
-            configure_tools,
-        )
-    }
-
-    /// [`Self::with_identity`] with the shell's `/config` reach given: `None`
-    /// takes the performer's (`KernelDb::config_writes_for`), and the rc
-    /// lifecycle passes [`ConfigWrites::Open`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_identity_writes(
-        name: &str,
-        blocks: SharedBlockStore,
-        kernel: Arc<KaijutsuKernel>,
-        project_root: Option<PathBuf>,
-        identity: ShellIdentity,
-        session_contexts: SessionContextMap,
-        external_exec: ExternalExec,
-        output: OutputProfile,
-        config_writes: Option<ConfigWrites>,
-        configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
-    ) -> Result<Self> {
-        Self::with_identity_mode(
-            name,
-            blocks,
-            kernel,
-            project_root,
-            identity,
-            session_contexts,
-            false,
-            external_exec,
-            output,
-            None,
-            config_writes,
-            configure_tools,
-        )
-    }
-
-    /// Like [`Self::with_identity`], but binds a dedicated `JobManager` instead
-    /// of the context's shared one (used by persistent REPL sessions so their
-    /// background jobs stay isolated from LLM turns and survive rotations).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_identity_and_jobs(
-        name: &str,
-        blocks: SharedBlockStore,
-        kernel: Arc<KaijutsuKernel>,
-        project_root: Option<PathBuf>,
-        identity: ShellIdentity,
-        session_contexts: SessionContextMap,
-        external_exec: ExternalExec,
-        output: OutputProfile,
-        jobs: Arc<kaish_kernel::scheduler::JobManager>,
-        configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
-    ) -> Result<Self> {
-        Self::with_identity_mode(
-            name,
-            blocks,
-            kernel,
-            project_root,
-            identity,
-            session_contexts,
-            false,
-            external_exec,
-            output,
-            Some(jobs),
-            None,
-            configure_tools,
-        )
-    }
-
-    /// Like [`Self::with_identity`] but the materialized shell is **read-only**:
-    /// every filesystem mutation and every external command is refused by
-    /// construction, while reads — real files *and* the kernel document views at
-    /// `/v/docs` — still work. Used by the model `shell` tool.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_identity_read_only(
-        name: &str,
-        blocks: SharedBlockStore,
-        kernel: Arc<KaijutsuKernel>,
-        project_root: Option<PathBuf>,
-        identity: ShellIdentity,
-        session_contexts: SessionContextMap,
-        preview: PreviewLimit,
-        configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
-    ) -> Result<Self> {
-        let path = kernel.host_path().map(str::to_string);
-        Self::with_identity_mode(
-            name,
-            blocks,
-            kernel,
-            project_root,
-            identity,
-            session_contexts,
-            true,
-            // Read-only never spawns: external exec is the sandbox's fourth
-            // lever, held off by construction (no caller choice to get wrong).
-            // Lookups still see the writable shell's PATH.
-            ExternalExec::LookupOnly { path },
-            // The read-only shell is always model-facing.
-            OutputProfile::Agent(preview),
-            None,
-            // Every write is refused; the reach is never consulted.
-            Some(ConfigWrites::Open),
-            configure_tools,
-        )
-    }
-
-    /// Shared builder for [`Self::with_identity`] /
-    /// [`Self::with_identity_read_only`]. When `read_only` is set, the
-    /// `MountBackend` refuses every mutation, the `/v/*` document mounts are wrapped
-    /// read-only, and external command execution is disabled — three structural
-    /// levers, mirroring kaibo's read-only sandbox recipe (`sandbox.rs`) adapted
-    /// to kaijutsu's *shared*, kernel-owned mount table.
-    #[allow(clippy::too_many_arguments)]
-    fn with_identity_mode(
-        name: &str,
-        blocks: SharedBlockStore,
-        kernel: Arc<KaijutsuKernel>,
-        project_root: Option<PathBuf>,
-        identity: ShellIdentity,
-        session_contexts: SessionContextMap,
-        read_only: bool,
-        external_exec: ExternalExec,
-        output: OutputProfile,
-        jobs_override: Option<Arc<kaish_kernel::scheduler::JobManager>>,
-        config_writes: Option<ConfigWrites>,
-        configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
-    ) -> Result<Self> {
+        let ShellSpec { name, blocks, kernel, project_root, identity, session_contexts, mode, jobs } = spec;
+        let (read_only, external_exec, output, config_writes) = match mode {
+            ShellMode::Writable { external_exec, output, config_writes } => {
+                (false, external_exec, output, config_writes)
+            }
+            ShellMode::ReadOnly { preview } => (
+                true,
+                // External exec is the sandbox's fourth lever. Lookups still
+                // see the writable shell's PATH.
+                ExternalExec::LookupOnly { path: kernel.host_path().map(str::to_string) },
+                // The read-only shell is always model-facing.
+                OutputProfile::Agent(preview),
+                // Every write is refused; the reach is never consulted.
+                Some(ConfigWrites::Open),
+            ),
+        };
         let ShellIdentity { context: context_id, session: session_id, .. } = identity;
         session_contexts.entry(session_id).or_insert(context_id);
         // The performer's `/config` reach: what a context's shell writes is
@@ -653,7 +595,7 @@ impl EmbeddedKaish {
         // every call retains its own identity, backend, and tool registry.
         // A background program therefore remains observable after this
         // throwaway shell instance drops without crossing context boundaries.
-        let context_jobs = jobs_override.unwrap_or_else(|| kernel.context_job_manager(context_id));
+        let context_jobs = jobs.unwrap_or_else(|| kernel.context_job_manager(context_id));
         config = config.with_job_manager(context_jobs.clone());
 
         config.initial_vars = super::context_shell::initial_environment(&external_exec);
@@ -1068,11 +1010,12 @@ mod tests {
         let session = SessionId::new();
         let kernel = test_kernel("file-trace").await;
         kernel.mount("/tmp", crate::vfs::backends::MemoryBackend::new()).await;
-        let shell = EmbeddedKaish::with_identity(
-            "file-trace", shared_block_store(performer), kernel, Some("/tmp".into()),
-            ShellIdentity { requester: performer, performer, reviewer: None, context, session },
-            crate::runtime::context_engine::session_context_map(), ExternalExec::Deny,
-            OutputProfile::AGENT, |_, _, _| {},
+        let shell = EmbeddedKaish::build(
+            ShellSpec {
+                project_root: Some("/tmp".into()),
+                ..ShellSpec::new("file-trace", shared_block_store(performer), kernel, ShellIdentity { requester: performer, performer, reviewer: None, context, session })
+            },
+            |_, _, _| {},
         ).unwrap();
         let (logs, _guard) = crate::test_logs::capture_logs();
         let result = shell.execute_with_options(
@@ -1111,11 +1054,12 @@ mod tests {
             let command = store.insert_block(context, None, None, Role::User, BlockKind::ToolCall,
                 "append", Status::Running, ContentType::Plain).unwrap();
             let recorder = WriteRecorder::start(store.clone(), command);
-            let shell = EmbeddedKaish::with_identity(
-                name, store.clone(), kernel.clone(), Some("/workspace".into()),
-                ShellIdentity { requester: performer, performer, reviewer: None, context, session: SessionId::new() },
-                crate::runtime::context_engine::session_context_map(), ExternalExec::Deny,
-                OutputProfile::AGENT, |_, _, _| {},
+            let shell = EmbeddedKaish::build(
+                ShellSpec {
+                    project_root: Some("/workspace".into()),
+                    ..ShellSpec::new(name, store.clone(), kernel.clone(), ShellIdentity { requester: performer, performer, reviewer: None, context, session: SessionId::new() })
+                },
+                |_, _, _| {},
             ).unwrap();
             (shell, recorder, context, command)
         };
@@ -1650,15 +1594,12 @@ mod tests {
             .await;
 
         let mk = |name: &str, exec: ExternalExec| {
-            EmbeddedKaish::with_identity(
-                name,
-                blocks.clone(),
-                kernel.clone(),
-                Some(std::env::temp_dir()),
-                crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() },
-                crate::runtime::context_engine::session_context_map(),
-                exec,
-                OutputProfile::AGENT,
+            EmbeddedKaish::build(
+                ShellSpec {
+                    project_root: Some(std::env::temp_dir()),
+                    mode: ShellMode::writable(exec, OutputProfile::AGENT),
+                    ..ShellSpec::new(name, blocks.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() })
+                },
                 |_, _, _| {},
             )
             .unwrap()
@@ -1705,21 +1646,18 @@ mod tests {
             .mount("/", crate::vfs::backends::LocalBackend::read_only("/"))
             .await;
 
-        let shell = EmbeddedKaish::with_identity(
-            "test-exec-refuse",
-            blocks,
-            kernel.clone(),
-            Some(std::env::temp_dir()),
-            crate::runtime::context_shell::ShellIdentity {
+        let shell = EmbeddedKaish::build(
+            ShellSpec {
+                project_root: Some(std::env::temp_dir()),
+                mode: ShellMode::writable(ExternalExec::Allow { path: Some("/usr/bin:/bin".to_string()) }, OutputProfile::AGENT),
+                ..ShellSpec::new("test-exec-refuse", blocks, kernel.clone(), crate::runtime::context_shell::ShellIdentity {
                 requester: principal,
                 performer: principal,
                 reviewer: None,
                 context: ContextId::new(),
                 session: SessionId::new(),
+            })
             },
-            crate::runtime::context_engine::session_context_map(),
-            ExternalExec::Allow { path: Some("/usr/bin:/bin".to_string()) },
-            OutputProfile::AGENT,
             |_, _, _| {},
         )
         .unwrap();
@@ -1776,21 +1714,18 @@ mod tests {
             .await;
 
         let mk = |name: &str| {
-            EmbeddedKaish::with_identity(
-                name,
-                blocks.clone(),
-                kernel.clone(),
-                Some(std::env::temp_dir()),
-                crate::runtime::context_shell::ShellIdentity {
+            EmbeddedKaish::build(
+                ShellSpec {
+                    project_root: Some(std::env::temp_dir()),
+                    mode: ShellMode::writable(ExternalExec::Allow { path: Some("/usr/bin:/bin".to_string()) }, OutputProfile::AGENT),
+                    ..ShellSpec::new(name, blocks.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity {
                     requester: principal,
                     performer: principal,
                     reviewer: None,
                     context: ContextId::new(),
                     session: SessionId::new(),
+                })
                 },
-                crate::runtime::context_engine::session_context_map(),
-                ExternalExec::Allow { path: Some("/usr/bin:/bin".to_string()) },
-                OutputProfile::AGENT,
                 |_, _, _| {},
             )
         };
@@ -1905,15 +1840,12 @@ mod tests {
         kernel.mount(CAS_ROOT, crate::vfs::CasFs::new(kernel.cas().clone())).await;
 
         let mk = |name: &str, profile: OutputProfile| {
-            EmbeddedKaish::with_identity(
-                name,
-                blocks.clone(),
-                kernel.clone(),
-                Some(std::env::temp_dir()),
-                crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() },
-                crate::runtime::context_engine::session_context_map(),
-                ExternalExec::Deny,
-                profile,
+            EmbeddedKaish::build(
+                ShellSpec {
+                    project_root: Some(std::env::temp_dir()),
+                    mode: ShellMode::writable(ExternalExec::Deny, profile),
+                    ..ShellSpec::new(name, blocks.clone(), kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() })
+                },
                 |_, _, _| {},
             )
             .unwrap()
@@ -2246,15 +2178,11 @@ mod tests {
             .await;
         assert!(kernel.vfs().unlist("/proc").await);
 
-        let shell = EmbeddedKaish::with_identity(
-            "test-unlisted-walk",
-            blocks,
-            kernel.clone(),
-            Some(PathBuf::from("/")),
-            crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() },
-            crate::runtime::context_engine::session_context_map(),
-            ExternalExec::Deny,
-            OutputProfile::AGENT,
+        let shell = EmbeddedKaish::build(
+            ShellSpec {
+                project_root: Some(PathBuf::from("/")),
+                ..ShellSpec::new("test-unlisted-walk", blocks, kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() })
+            },
             |_, _, _| {},
         )
         .unwrap();
@@ -2307,15 +2235,11 @@ mod tests {
         kernel.mount("/config/rc", crate::vfs::backends::LocalBackend::new(rc.path())).await;
         kernel.mount("/r", crate::vfs::backends::MemoryBackend::new()).await;
 
-        let shell = EmbeddedKaish::with_identity(
-            "test-walk-boundaries",
-            blocks,
-            kernel.clone(),
-            Some(PathBuf::from("/")),
-            crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() },
-            crate::runtime::context_engine::session_context_map(),
-            ExternalExec::Deny,
-            OutputProfile::AGENT,
+        let shell = EmbeddedKaish::build(
+            ShellSpec {
+                project_root: Some(PathBuf::from("/")),
+                ..ShellSpec::new("test-walk-boundaries", blocks, kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() })
+            },
             |_, _, _| {},
         )
         .unwrap();
@@ -2372,15 +2296,11 @@ mod tests {
         kernel.mount("/host", crate::vfs::backends::LocalBackend::new(host.path())).await;
         kernel.mount("/mem", crate::vfs::backends::MemoryBackend::new()).await;
 
-        let shell = EmbeddedKaish::with_identity(
-            "test-ls-long",
-            blocks,
-            kernel.clone(),
-            Some(PathBuf::from("/")),
-            crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() },
-            crate::runtime::context_engine::session_context_map(),
-            ExternalExec::Deny,
-            OutputProfile::AGENT,
+        let shell = EmbeddedKaish::build(
+            ShellSpec {
+                project_root: Some(PathBuf::from("/")),
+                ..ShellSpec::new("test-ls-long", blocks, kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() })
+            },
             |_, _, _| {},
         )
         .unwrap();
@@ -2427,15 +2347,11 @@ mod tests {
         kernel.mount("/app", crate::vfs::backends::LocalBackend::new(app.path())).await;
         kernel.mount("/tmp", crate::vfs::backends::MemoryBackend::new()).await;
 
-        let shell = EmbeddedKaish::with_identity(
-            "test-read-only-refusal",
-            blocks,
-            kernel.clone(),
-            Some(PathBuf::from("/app")),
-            crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() },
-            crate::runtime::context_engine::session_context_map(),
-            ExternalExec::Deny,
-            OutputProfile::AGENT,
+        let shell = EmbeddedKaish::build(
+            ShellSpec {
+                project_root: Some(PathBuf::from("/app")),
+                ..ShellSpec::new("test-read-only-refusal", blocks, kernel.clone(), crate::runtime::context_shell::ShellIdentity { requester: principal, performer: principal, reviewer: None, context: ContextId::new(), session: SessionId::new() })
+            },
             |_, _, _| {},
         )
         .unwrap();
