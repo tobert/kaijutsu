@@ -1917,6 +1917,7 @@ pub(super) fn evaluate_with_reply(
         supervisor_edge_drift(db, cmd, &caller, ignore_inert, reply)
             .or_else(|| supervisor_edge_archive(db, cmd, &caller, ignore_inert))
             .or_else(|| mcp_session_attach(db, cmd, &caller, ignore_inert))
+            .or_else(|| mirrored_session_archive(db, cmd, &caller, ignore_inert))
             .or_else(|| bridge_session_attach(cmd, layers).filter(|_| sole_command(&spec.planned)))
     };
     let lower = lower_layers_per_gated_statement(spec, layers, &edge);
@@ -2315,6 +2316,40 @@ fn supervisor_edge_archive(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCal
         .and_then(|row| row.label)
         .unwrap_or_else(|| target.short());
     Some(Decision { layer: Layer::SupervisorEdge, key: format!("kj context archive of {label}, its direct actor") })
+}
+
+/// Whether `cmd` archives a context that mirrors the caller's own external
+/// agent session: the caller's context itself, or, from the session's own
+/// context, one of its subagents'. The MCP bridge does this when a session or
+/// a subagent ends. Every argument must be a literal word and the command
+/// plain, and `--children` is not covered.
+fn mirrored_session_archive(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
+    if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
+        return None;
+    }
+    let here = caller.context_id?;
+    let mut args = literal_args(cmd)?;
+    if args.iter().any(|a| a == "--") {
+        return None;
+    }
+    super::parse::strip_flag(&mut args, &["--confirm", "--json"]);
+    let matches = super::effect::cached_kj_args_command().try_get_matches_from(&args).ok()?;
+    let ("context", context) = matches.subcommand()? else { return None };
+    let ("archive", archive) = context.subcommand()? else { return None };
+    if !matches!(archive.try_get_one::<bool>("children"), Ok(None | Some(false))) {
+        return None;
+    }
+    let target = archive.try_get_one::<String>("context").ok()??;
+    let target = super::refs::resolve_context_arg_from(Some(target.as_str()), Some(here), db).ok()?;
+    let mine = db.agent_session_of_context(here).ok()??;
+    let theirs = db.agent_session_of_context(target).ok()??;
+    let own_subagent = mine.is_top_level()
+        && !theirs.is_top_level()
+        && (mine.agent.as_str(), mine.session_id.as_str()) == (theirs.agent.as_str(), theirs.session_id.as_str());
+    (target == here || own_subagent).then(|| Decision {
+        layer: Layer::Builtin,
+        key: "kj context archive of its own mirrored session by the MCP bridge".to_string(),
+    })
 }
 
 /// Every argument's word, when each is known before the command runs.

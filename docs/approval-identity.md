@@ -27,7 +27,7 @@ Every context that does work answers to one other context: its **supervisor**. T
 `gate_policy::evaluate(planned_statements, ctx)` returns per-statement verdicts: Allow, Deny, or Uncovered.
 
 ### Layers, bottom to top
-1. **Builtin**: `kj` calls that only read, `kj ledger`, `--help`, a drift along the supervisor edge, a literal `kj yield`, the archive of a direct actor, and the MCP bridge's own `kj session attach` when it is all the submission does.
+1. **Builtin**: `kj` calls that only read, `kj ledger`, `--help`, a drift along the supervisor edge, a literal `kj yield`, the archive of a direct actor, and the MCP bridge's own `kj session attach` when it is all the submission does. The bridge's `kj context archive` of the context that mirrors its own session, or one of that session's subagents, is one too.
 2. **Global config**: `/config/kernel/gate.toml`, `[global]`.
 3. **Performer config**: `[rc.<dir>]`, `[root]`, `[character.<name>]`. Narrowest decides.
 4. **User explicit**: Learned rules (`approval_rules` and `approval_rule_families`) via `kj ledger allow --remember`.

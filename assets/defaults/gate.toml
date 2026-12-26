@@ -6,7 +6,8 @@
 # (below); with no guardian it asks a person. The kernel's own rules run
 # these without a judge: `kj` calls that only read, `kj ledger`, `--help`,
 # `kj yield`, a drift along the supervisor edge, the archive of a direct
-# actor, and the MCP bridge's own `kj session attach`.
+# actor, and the MCP bridge's own `kj session attach` and its archive of its
+# own mirrored sessions.
 #
 # You may add keys. "kj <verb> [<subcommand>]" (canonical names; an unknown
 # verb fails the load) or "<command> [<first argument>]". Verdicts: allow,

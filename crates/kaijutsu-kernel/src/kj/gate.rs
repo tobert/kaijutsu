@@ -2965,6 +2965,57 @@ mod tests {
         assert_eq!(outcome.verdict, GateVerdict::Pending, "no hub: {}", outcome.reason);
     }
 
+    /// The bridge closes the context that mirrors its own session, or one of
+    /// that session's subagents, with no ask. Any other archive is decided by
+    /// the ordinary layers.
+    ///
+    /// Falsified by not reading whose session the target mirrors.
+    #[tokio::test]
+    async fn a_mirrored_session_archives_its_own_contexts_without_an_ask() {
+        let d = gate_dispatcher().await;
+        crate::kj::test_helpers::register_root_context(&d);
+        let seat = |label: &str| crate::kj::test_helpers::register_rooted_context(&d, Some(label), kaijutsu_types::PrincipalId::new());
+        let mirror = |label: &str, session: &str, subagent: &str| {
+            let context = seat(label);
+            d.kernel_db.lock().upsert_agent_session(&crate::kernel_db::AgentSessionRow {
+                agent: "claude-code".into(),
+                session_id: session.into(),
+                subagent_id: subagent.into(),
+                subagent_type: None,
+                context_id: context,
+                created_at: 5,
+            }).unwrap();
+            context
+        };
+        let session = mirror("mine", "s-1", "");
+        let subagent = mirror("mine-sub", "s-1", "a-1");
+        let other = mirror("theirs", "s-2", "");
+        let plain = seat("plain");
+        let config = gate_config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        let run = async |from: kaijutsu_types::ContextId, source: String| {
+            let caller = crate::kj::test_helpers::caller_with_context(from);
+            let spec = crate::kj::shell_gate::build_shell_gate_spec(&source).unwrap();
+            run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &config).await
+        };
+        let archive = |target: kaijutsu_types::ContextId| format!("kj context archive {} --confirm", target.to_hex());
+        for (from, target) in [(session, session), (subagent, subagent), (session, subagent)] {
+            let outcome = run(from, archive(target)).await;
+            assert_eq!(outcome.verdict, GateVerdict::Allowed, "{}", outcome.reason);
+            assert!(outcome.reason.contains("by the MCP bridge"), "{}", outcome.reason);
+        }
+        for (from, source) in [
+            (subagent, archive(session)),
+            (session, archive(other)),
+            (session, archive(plain)),
+            (plain, archive(plain)),
+            (session, format!("kj context archive --children {}", session.to_hex())),
+            (session, "kj context archive $TARGET".to_string()),
+        ] {
+            let outcome = run(from, source.clone()).await;
+            assert_eq!(outcome.verdict, GateVerdict::Pending, "{source}: {}", outcome.reason);
+        }
+    }
+
     /// A `gate.toml` key on `kj session attach` decides before the MCP
     /// session rule: `[root]` reaches the root console it runs in, and
     /// `[global]` reaches every context.
