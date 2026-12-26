@@ -3544,7 +3544,13 @@ pub(crate) fn parse_block_snapshot(
         });
     }
 
-    Ok(builder.build())
+    // The builder's payload and error-flag setters imply a kind, role and
+    // status for a block being authored. This one already has them.
+    let mut block = builder.build();
+    block.kind = kind;
+    block.role = role;
+    block.status = status;
+    Ok(block)
 }
 
 /// Info about a staged drift operation.
@@ -4555,6 +4561,34 @@ mod tests {
         let parsed = parse_block_snapshot(&reader).expect("the block survives");
         assert_eq!(parsed.content, "body");
         assert!(parsed.error.is_none(), "no category to report: {:?}", parsed.error);
+    }
+
+    /// A payload or the error flag implies a kind, role or status only while a
+    /// block is being authored. A block that was sent keeps what was sent.
+    #[test]
+    fn a_payload_does_not_override_the_sent_kind_role_and_status() {
+        use crate::kaijutsu_capnp as wire;
+        let mut message = MessageBuilder::new_default();
+        let mut b = message.init_root::<wire::block_snapshot::Builder>();
+        set_block_id_builder(
+            &mut b.reborrow().init_id(),
+            &BlockId::new(ContextId::new(), PrincipalId::new(), 1),
+        );
+        b.set_kind(wire::BlockKind::ToolResult);
+        b.set_role(wire::Role::Tool);
+        b.set_status(wire::Status::Waiting);
+        b.set_is_error(true);
+        b.set_has_error_payload(true);
+        b.reborrow().init_error_payload();
+        b.set_has_notification_payload(true);
+        b.reborrow().init_notification_payload();
+        b.set_has_resource_payload(true);
+        b.init_resource_payload();
+        let parsed = parse_message(&message).unwrap();
+        assert_eq!(
+            (parsed.kind, parsed.role, parsed.status),
+            (BlockKind::ToolResult, Role::Tool, Status::Waiting)
+        );
     }
 
     #[test]
