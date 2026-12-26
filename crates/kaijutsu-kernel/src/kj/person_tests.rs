@@ -802,7 +802,7 @@ async fn an_allow_holds_for_the_ids_it_named() {
 /// learned from, so `--remember` asks again with that shown.
 #[tokio::test]
 async fn an_allow_of_command_text_does_not_cover_learning_a_rule() {
-    let rig = rig(SHIPPED_GATE, true).await;
+    let rig = rig(KEYED_GATE, true).await;
     rig.shell(&format!("kj rc add {RC_PATH} --content '# {MARK}'")).await;
     let held = rig.asks().into_iter().find(|ask| ask.origin == Origin::ShellGate).expect("a shell ask");
     let lead = rig.d.kernel_db().lock().find_context_by_label("lead-seat").unwrap().unwrap().context_id;
