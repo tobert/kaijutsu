@@ -191,10 +191,9 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   intermittently** on a loaded host; seen twice on 2026-12-21 on different
   commits.
 
-- **Three tests failed once each under a loaded host on 2026-12-21 and
+- **Two tests failed once each under a loaded host on 2026-12-21 and
   passed on rerun:** `rpc_integration::test_execute_returns_immediately`
-  (a 500 ms bound), `chomosuke_score_wire::score_observer_publishes_once_for_new_music_on_two_tracks`,
-  and `llm::openai::build::tests::dialect_mapping::a_dropped_thinking_budget_warns_once`
+  (a 500 ms bound) and `llm::openai::build::tests::dialect_mapping::a_dropped_thinking_budget_warns_once`
   (a `with_default` log capture). Each asserts on timing or on
   thread-local tracing state that a busy run can disturb.
 

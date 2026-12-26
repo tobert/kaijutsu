@@ -74,9 +74,6 @@ fn score_observer_publishes_once_for_new_music_on_two_tracks() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap_or_else(|_| panic!("observer did not publish: {:?}", server.documents.block_snapshots(observer).unwrap()));
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while server.kernel.turn_in_flight(observer) { tokio::time::sleep(Duration::from_millis(10)).await; }
-        }).await.expect("observer finishes its done hook");
         let prompts = || server.documents.block_snapshots(observer).unwrap().into_iter()
             .filter(|b| b.content.starts_with("Chomosuke memory\n")).map(|b| b.content).collect::<Vec<_>>();
         let desk_posts = kj.execute_kj_quiet(root, &["board".into(), "notes".into(), "--topic".into(), desk.into()]).await.unwrap();
@@ -121,8 +118,16 @@ fn score_observer_publishes_once_for_new_music_on_two_tracks() {
             loop {
                 if matches!(events.recv().await.unwrap(), ServerEvent::TurnCompleted { context_id, .. } if context_id == observer) { break; }
             }
-            while server.kernel.turn_in_flight(observer) { tokio::time::sleep(Duration::from_millis(10)).await; }
         }).await.expect("new handoff drives another turn");
+        // The turn ends before its done script publishes, and a tick compares
+        // the source with the last published post.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let read = kj.execute_kj_quiet(root, &["board".into(), "read".into(), topic.clone()]).await.unwrap();
+                if read.stdout.matches("The two lines leave room").count() == 2 { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("the second summary is published");
         assert!(prompts()[1].contains("Leave space for the bass pickup."));
         assert!(prompts()[1].contains("New handoff"), "{}", prompts()[1]);
         tick(&server, observer, principal).await;
