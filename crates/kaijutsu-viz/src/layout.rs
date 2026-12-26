@@ -423,10 +423,9 @@ mod tests {
         // dropped, and no ring ever exceeds its RING_SLOTS cap. The most
         // important invariant this refactor could silently break.
         //
-        // `promoted_ts` is capped at RING_SLOTS entries so it never trips the
-        // rule-2 debug_assert (that's exercised deliberately, and separately,
-        // by `promoted_overflow_trips_the_debug_assert` above); demoted counts
-        // are uncapped — the horizon they land on has no cap at all.
+        // Cap promotion stamps at RING_SLOTS to respect the debug assertion.
+        // Generate pins independently so duplicate and out-of-range digits,
+        // concluded contexts and demotions also exercise the fallback paths.
         //
         // Timestamps draw from a deliberately dense 0..10 range so equal
         // stamps actually occur — the id-tiebreak arms of every sort are
@@ -434,31 +433,30 @@ mod tests {
         proptest! {
             #[test]
             fn prop_every_context_is_seated_or_horizoned_exactly_once(
-                promoted_ts in prop::collection::vec(0..10i64, 0..=RING_SLOTS),
+                promoted in prop::collection::vec(
+                    (0..10i64, prop::option::of(0..10i64), prop::option::of(0..12u8)),
+                    0..=RING_SLOTS,
+                ),
                 others in prop::collection::vec(
-                    (0..10i64, prop::option::of(0..10i64), prop::bool::ANY, 0..10i64),
+                    (0..10i64, prop::option::of(0..10i64), prop::option::of(0..10i64), prop::option::of(0..12u8)),
                     0..30,
                 ),
             ) {
                 let mut contexts: Vec<ContextLifecycle<u32>> = Vec::new();
                 let mut next_id = 0u32;
-                for ts in promoted_ts {
-                    contexts.push(promoted_ctx(next_id, ts));
+                for (ts, concluded_at, pinned_slot) in promoted {
+                    contexts.push(ContextLifecycle { concluded_at, pinned_slot, ..promoted_ctx(next_id, ts) });
                     next_id += 1;
                 }
-                for (activity, concluded, is_demoted, ts) in others {
-                    contexts.push(if is_demoted {
-                        demoted_ctx(next_id, ts)
-                    } else {
-                        ContextLifecycle {
-                            id: next_id,
-                            created_at: 0,
-                            concluded_at: concluded,
-                            last_activity_at: activity,
-                            promoted_at: None,
-                            pinned_slot: None,
-                            demoted_at: None,
-                        }
+                for (activity, concluded_at, demoted_at, pinned_slot) in others {
+                    contexts.push(ContextLifecycle {
+                        id: next_id,
+                        created_at: 0,
+                        concluded_at,
+                        last_activity_at: activity,
+                        promoted_at: None,
+                        pinned_slot,
+                        demoted_at,
                     });
                     next_id += 1;
                 }
@@ -472,6 +470,12 @@ mod tests {
                         prop_assert!(seen.insert(*id), "id {} seated twice", id);
                     }
                 }
+                let mut assigned = HashSet::new();
+                for id in placement.slots.iter().flatten() {
+                    prop_assert!(seen.contains(id), "digit targets id {} outside the rings", id);
+                    prop_assert!(assigned.insert(*id), "id {} has two digits", id);
+                }
+                prop_assert_eq!(assigned.len(), seen.len().min(RING_SLOTS));
                 for id in &placement.horizon {
                     prop_assert!(seen.insert(*id), "id {} double-counted (horizon + ring, or horizon twice)", id);
                 }
