@@ -889,3 +889,15 @@ fn a_pin_is_a_digit_that_one_live_context_holds() {
         .unwrap();
     pin(other, 0).expect("an archived row claims no live digit");
 }
+
+#[test]
+fn an_archived_context_keeps_its_state() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let row = make_context_row(Some("gone"));
+    insert_context_with_doc(&db, &row, ws);
+    db.archive_context(row.context_id).unwrap();
+
+    assert!(!db.update_context_state(row.context_id, ContextState::Live).unwrap());
+    assert_eq!(db.get_context(row.context_id).unwrap().unwrap().context_state, ContextState::Archived);
+}

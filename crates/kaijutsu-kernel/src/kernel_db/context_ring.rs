@@ -645,14 +645,15 @@ impl KernelDb {
         })
     }
 
-    /// Update the lifecycle state of a context.
+    /// Update the lifecycle state of a context. An archived context keeps its
+    /// state: `false` means it is archived or unknown and nothing changed.
     pub fn update_context_state(
         &self,
         id: ContextId,
         state: ContextState,
     ) -> KernelDbResult<bool> {
         let updated = self.conn.execute(
-            "UPDATE contexts SET context_state = ?1 WHERE context_id = ?2",
+            "UPDATE contexts SET context_state = ?1 WHERE context_id = ?2 AND archived_at IS NULL",
             params![state.as_str(), blob_param(id.as_bytes())],
         )?;
         Ok(updated > 0)
