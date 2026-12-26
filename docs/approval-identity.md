@@ -65,7 +65,9 @@ set`; an ask for a tool call allows that tool call only.
   The ask records the exact argv and content. No rule, gate key, uncovered
   tier, guardian or model supervisor answers it, and the answer needs the
   person's `user` key.
-- **What an allow does.** The same call, made again, runs once.
+- **What an allow does.** The same call, made again, runs once. The ask records the id of
+  each context and character the call names, so a moved label asks again. An
+  allow of command text does not cover a call that names a context by label.
 - **A hook body in a file.** For a `hook add` whose body is a `kaish_path`, the
   ask shows the file's text, the allow holds for that text only, and the hook
   is installed with that text as its body. A person's own `hook add` still

@@ -336,6 +336,28 @@ pub(crate) fn plans_a_gated_verb(source: &str) -> bool {
         })
 }
 
+/// The arguments of a call that name a context, with the word given.
+/// `None` is the context the caller is in.
+fn context_words(gated: &Gated) -> Vec<(&'static str, Option<&str>)> {
+    let (target, others): (Option<&'static str>, &[&'static str]) = match gated.leaf.as_str() {
+        "context set" => (Some("context"), &["supervisor"]),
+        "context create" => (Some("parent"), &["supervisor"]),
+        "binding allow" | "binding refresh" => (Some("ctx"), &[]),
+        "character set" => (None, &["console"]),
+        _ => (None, &[]),
+    };
+    target.map(|arg| (arg, gated.value(arg))).into_iter()
+        .chain(others.iter().filter_map(|arg| gated.value(arg).map(|word| (*arg, Some(word)))))
+        .collect()
+}
+
+/// Whether a call names a context by a word that can come to mean another one.
+fn moves_with_a_label(gated: &Gated) -> bool {
+    context_words(gated).iter().any(|(_, word)| {
+        word.is_some_and(|word| word != "." && kaijutsu_types::ContextId::parse(word).is_err())
+    })
+}
+
 /// The action word and path of a `hook add` whose body is a file.
 fn hook_file(gated: &Gated) -> Option<(String, String)> {
     if gated.leaf != "hook add" {
@@ -421,8 +443,9 @@ impl KjDispatcher {
             Err(error) => return Hold::Held(KjResult::Err(format!("{name}: could not read who is calling: {error}"))),
         }
         let file = hook_file(&gated);
-        // A person who allowed the command text saw a path, not the file.
-        if person_allowed && file.is_none() {
+        // A person who allowed the command text saw a path, not the file, and
+        // a label, not the context it names when the command runs.
+        if person_allowed && file.is_none() && !moves_with_a_label(&gated) {
             return Hold::Run;
         }
         match self.refusal_before_the_ask(&gated, argv, caller).await {
@@ -433,7 +456,11 @@ impl KjDispatcher {
         // What the ask shows is what runs: a body named by path is read now and
         // installed as text.
         let mut run_as = None;
-        let mut shown = None;
+        // An allow is matched against these, so it holds for the ids it showed.
+        let mut shown = match self.named(&gated, caller) {
+            Ok(lines) => lines,
+            Err(refusal) => return Hold::Held(refusal),
+        };
         if let Some((action, path)) = file {
             let body = match self.kernel().broker().read_kaish_hook_body(&path).await {
                 Ok(body) => body,
@@ -444,12 +471,41 @@ impl KjDispatcher {
                 *word = serde_json::json!({ "type": "kaish", "body": body }).to_string();
             }
             run_as = Some(pinned);
-            shown = Some(format!("The text of {path}, which is what the hook will run:\n{body}"));
+            shown.push(format!("The text of {path}, which is what the hook will run:\n{body}"));
         }
+        let shown = (!shown.is_empty()).then(|| shown.join("\n"));
         match self.ask_a_person(&gated, argv, caller, tool, shown.as_deref()).await {
             Some(held) => Hold::Held(held),
             None => run_as.map_or(Hold::Run, Hold::RunAs),
         }
+    }
+
+    /// The contexts and characters a call names, one line each with the id the
+    /// word means now. An omitted target is the context the caller is in.
+    fn named(&self, gated: &Gated, caller: &KjCaller) -> Result<Vec<String>, KjResult> {
+        let name = format!("kj {}", gated.leaf);
+        let db = self.kernel_db().lock();
+        let mut lines = Vec::new();
+        for (arg, word) in context_words(gated) {
+            let id = super::refs::resolve_context_arg(word, caller, &db)
+                .map_err(|e| KjResult::Err(format!("{name}: {e}")))?;
+            lines.push(format!("{arg}: context {} = {}", db.context_name(id), id.to_hex()));
+        }
+        let characters: &[&str] = match gated.leaf.as_str() {
+            "context create" => &["character", "guardian"],
+            "context set" | "character create" => &["guardian"],
+            "character set" => &["name", "guardian"],
+            leaf if leaf.starts_with("character ") => &["character"],
+            _ => &[],
+        };
+        for arg in characters {
+            let Some(word) = gated.value(arg) else { continue };
+            // A name with no character yet is left to the verb.
+            if let Some(sheet) = db.get_character_by_name(word).map_err(|e| KjResult::Err(format!("{name}: {e}")))? {
+                lines.push(format!("{arg}: character {word} = {}", sheet.principal_id.to_hex()));
+            }
+        }
+        Ok(lines)
     }
 
     /// The verb's own checks, in the order the handler makes them, so that a

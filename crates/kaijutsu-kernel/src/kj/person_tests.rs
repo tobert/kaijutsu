@@ -769,3 +769,38 @@ async fn a_repl_answers_with_the_calling_connections_key() {
     let done = repl.execute_for(kernel, &format!("kj ledger allow {second}"), connect(false)).await;
     assert_eq!(status(&second), ApprovalStatus::Pending, "{:?}", done.map(|reply| reply.entry));
 }
+
+/// Labels move. An allow is for the context and characters the label and
+/// names meant when the person read it.
+#[tokio::test]
+async fn an_allow_holds_for_the_ids_it_named() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let root = register_root_context(&rig.d);
+    let first = register_context(&rig.d, Some("movable"), Some(root), rig.actor);
+    let second = register_context(&rig.d, Some("other"), Some(root), rig.actor);
+    let guardian = |context| rig.d.kernel_db().lock().get_context_guardian(context).unwrap();
+    let line = "kj context set movable --guardian guard";
+
+    let output = rig.shell(line).await;
+    let ask = rig.asks().into_iter().find(|ask| ask.origin == Origin::KjVerb).unwrap_or_else(|| panic!("{output}"));
+    let shown = rig.statements(&ask.request_id);
+    let guard = rig.d.kernel_db().lock().get_character_by_name("guard").unwrap().unwrap().principal_id;
+    for word in ["movable".to_string(), first.to_hex(), guard.to_hex()] {
+        assert!(shown.contains(&word) && ask.description.contains(&word), "{word} is not shown: {shown}");
+    }
+    rig.answer(&ask.request_id, test_reviewer_principal(), true).unwrap();
+
+    {
+        let db = rig.d.kernel_db().lock();
+        db.update_label(first, Some("was-movable")).unwrap();
+        db.update_label(second, Some("movable")).unwrap();
+    }
+    let output = rig.shell(line).await;
+    assert_eq!((guardian(first), guardian(second)), (None, None), "the allow followed the label: {output}");
+
+    // A person's allow of the command text named a label too.
+    let argv: Vec<String> = line.split(' ').skip(1).map(String::from).collect();
+    let caller = KjCaller::new(crate::invocation::Invocation::new(rig.actor, Some(rig.context()), SessionId::new()));
+    let done = rig.d.dispatch_allowed(&argv, &caller, true).await;
+    assert!(!done.is_ok() && guardian(second).is_none(), "{done:?}");
+}
