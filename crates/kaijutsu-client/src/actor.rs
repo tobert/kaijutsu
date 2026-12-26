@@ -265,76 +265,27 @@ enum InternalMsg {
 // RPC commands (internal mpsc payload)
 // ────────────────────────────────────────────────────────────────────────────
 
+/// The task a forwarded call runs as.
+type RunningCall = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
+
+/// A call that needs only the kernel capability. Given a connection it returns
+/// the work to spawn. Given a refusal it replies at once and returns nothing.
+/// It waits in the `Send` command channel; its future holds `!Send` Cap'n Proto
+/// state and exists only on the actor's thread.
+type KernelCall = Box<
+    dyn FnOnce(Result<(KernelHandle, mpsc::Sender<CloseCause>), CallError>) -> Option<RunningCall>
+        + Send,
+>;
+
 /// Internal command sent from `ActorHandle` → `RpcActor` via mpsc.
 ///
-/// Each variant carries its arguments and a oneshot reply channel. World-level
-/// and FSM-mutating commands are handled inline in the run loop; kernel-level
-/// commands are dispatched concurrently via `spawn_local`.
-// One mpsc payload per RPC call shape, so variant sizes vary with each
-// call's own arguments — boxing the larger ones trades enum size for a
-// heap alloc on every dispatch of this actor's hottest path; not a clear
-// win either way, left as a design call.
-#[allow(clippy::large_enum_variant)]
+/// A named variant is for a call that reads or changes actor state, or that
+/// uses the World capability. Every other RPC is a [`RpcCommand::Call`].
 enum RpcCommand {
-    // ── Drift ────────────────────────────────────────────────────────────
-    DriftQueue {
-        reply: oneshot::Sender<Result<Vec<StagedDriftInfo>, CallError>>,
-    },
-    DriftCancel {
-        staged_id: u64,
-        reply: oneshot::Sender<Result<bool, CallError>>,
-    },
-
-    // ── Context ──────────────────────────────────────────────────────────
-    GetContextId {
-        reply: oneshot::Sender<Result<(ContextId, String), CallError>>,
-    },
-    ListContexts {
-        reply: oneshot::Sender<Result<Vec<ContextInfo>, CallError>>,
-    },
-    ListTracks {
-        reply: oneshot::Sender<Result<Vec<crate::rpc::TrackInfo>, CallError>>,
-    },
-    ListSkills {
-        reply: oneshot::Sender<Result<Vec<crate::rpc::SkillMetadata>, CallError>>,
-    },
-    ReadSkill {
-        name_or_uri: String,
-        reply: oneshot::Sender<Result<String, CallError>>,
-    },
-    // ── VFS
-    VfsSnapshot {
-        path: String,
-        depth: u32,
-        max_entries: u32,
-        reply: oneshot::Sender<Result<crate::rpc::SnapshotResult, CallError>>,
-    },
-    /// Author one block over RPC — `authorBlock @106`, the path that lets a
-    /// client write blocks without authoring or decoding storage-engine
-    /// operations.
-    AuthorBlock {
-        req: Box<crate::rpc::AuthorBlock>,
-        reply: oneshot::Sender<Result<BlockId, CallError>>,
-    },
-    CompleteBlock {
-        context_id: ContextId,
-        block_id: BlockId,
-        status: Status,
-        is_error: bool,
-        exit_code: Option<i32>,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    ResolveContextLabel {
-        label: String,
-        reply: oneshot::Sender<Result<Option<crate::rpc::ContextInfo>, CallError>>,
-    },
+    /// A call that needs only the kernel capability (see [`KernelCall`]).
+    Call(KernelCall),
 
     // ── Blocks / Change Feed ─────────────────────────────────────────────
-    GetBlocks {
-        context_id: ContextId,
-        query: BlockQuery,
-        reply: oneshot::Sender<Result<Vec<BlockSnapshot>, CallError>>,
-    },
     /// Follow one context's change feed; actor retains sender and re-subscribes across reconnects.
     SubscribeContext {
         context_id: ContextId,
@@ -344,231 +295,6 @@ enum RpcCommand {
     UnsubscribeContext {
         context_id: ContextId,
         reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    GetBlocksVersioned {
-        context_id: ContextId,
-        query: BlockQuery,
-        reply: oneshot::Sender<Result<(Vec<BlockSnapshot>, u64), CallError>>,
-    },
-    GetContextVersion {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<u64, CallError>>,
-    },
-    TurnInFlight {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<bool, CallError>>,
-    },
-
-    ShellExecute {
-        code: String,
-        context_id: ContextId,
-        user_initiated: bool,
-        reply: oneshot::Sender<Result<crate::rpc::ShellSubmission, CallError>>,
-    },
-    SetBlockExcluded {
-        context_id: ContextId,
-        block_id: BlockId,
-        excluded: bool,
-        reply: oneshot::Sender<Result<u64, CallError>>,
-    },
-
-    // ── Addressed Shell State ───────────────────────────────────────────
-    GetContextCwd {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<Option<String>, CallError>>,
-    },
-    SetContextCwd {
-        context_id: ContextId,
-        path: String,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    DeclareContextMcpServers {
-        context_id: ContextId,
-        servers: Vec<crate::rpc::ContextMcpServerDecl>,
-        reply: oneshot::Sender<
-            Result<Result<Vec<String>, crate::rpc::ContextMcpRefusal>, CallError>,
-        >,
-    },
-    ExecuteKj {
-        context_id: ContextId,
-        argv: Vec<String>,
-        reply: oneshot::Sender<Result<crate::rpc::KjExecutionResult, CallError>>,
-    },
-    ExecuteKjQuiet {
-        context_id: ContextId,
-        argv: Vec<String>,
-        reply: oneshot::Sender<Result<crate::rpc::KjExecutionResult, CallError>>,
-    },
-    GetKjCommandCatalog {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<Vec<crate::rpc::KjCommandInfo>, CallError>>,
-    },
-
-    // ── Approval ledger ──────────────────────────────────────────────────
-    ListAsks {
-        filter: kaijutsu_types::AskFilter,
-        reply: oneshot::Sender<Result<crate::rpc::AskListing, CallError>>,
-    },
-    GetAsk {
-        request_id: String,
-        reply: oneshot::Sender<Result<Option<kaijutsu_types::AskDetail>, CallError>>,
-    },
-    DecideAsk {
-        request_id: String,
-        verdict: kaijutsu_types::AskVerdict,
-        remember: Option<kaijutsu_types::Remember>,
-        reply: oneshot::Sender<Result<crate::rpc::AskAnswer, CallError>>,
-    },
-    EscalateAsk {
-        request_id: String,
-        to: Option<kaijutsu_types::PrincipalId>,
-        reply: oneshot::Sender<Result<crate::rpc::AskAnswer, CallError>>,
-    },
-    ConsoleAssistStatus {
-        console: ContextId,
-        reply: oneshot::Sender<Result<AssistReply<crate::console_assist::AssistState>, CallError>>,
-    },
-    ConsoleAssistSubmit {
-        console: ContextId,
-        text: String,
-        reply: oneshot::Sender<Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Submitted>>, CallError>>,
-    },
-    ConsoleAssistDecide {
-        ask_id: String,
-        allow: bool,
-        reply: oneshot::Sender<Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Decided>>, CallError>>,
-    },
-    ConsoleAssistStop {
-        console: ContextId,
-        reply: oneshot::Sender<Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Stopped>>, CallError>>,
-    },
-
-    // ── Kernel-hosted kaish REPL (Ctrl+Z) ────────────────────────────────
-    ReplAttach {
-        context_id: ContextId,
-        client_label: String,
-        reply: oneshot::Sender<Result<crate::rpc::ReplSnapshot, CallError>>,
-    },
-    ReplExec {
-        repl_id: u64,
-        code: String,
-        reply: oneshot::Sender<Result<crate::rpc::ReplExecReply, CallError>>,
-    },
-    ReplInterrupt {
-        repl_id: u64,
-        reply: oneshot::Sender<Result<bool, CallError>>,
-    },
-    ReplReset {
-        repl_id: u64,
-        reply: oneshot::Sender<Result<crate::rpc::ReplSnapshot, CallError>>,
-    },
-
-    // ── Per-client durable view state ──
-    SetLastContext {
-        client_id: String,
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    GetClientView {
-        client_id: String,
-        reply: oneshot::Sender<Result<Option<ContextId>, CallError>>,
-    },
-
-    // ── Input Document ──────────────────────────────────────────────────
-    EditInput {
-        context_id: ContextId,
-        pos: u64,
-        insert: String,
-        delete: u64,
-        reply: oneshot::Sender<Result<u64, CallError>>,
-    },
-    GetInputState {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<InputState, CallError>>,
-    },
-    SubmitInput {
-        context_id: ContextId,
-        is_shell: bool,
-        edge: Option<InputEdge>,
-        reply: oneshot::Sender<Result<SubmitResult, CallError>>,
-    },
-    CommitCapture {
-        context_id: ContextId,
-        mime: String,
-        payload: Vec<u8>,
-        reply: oneshot::Sender<Result<BlockId, CallError>>,
-    },
-    ReportClockEstimate {
-        context_id: ContextId,
-        beat: f64,
-        tempo_bps: f64,
-        epoch_ns: u64,
-        source: String,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    ReportMidiPresence {
-        device: String,
-        present: bool,
-        backend: String,
-        ports: Vec<(String, String)>,
-        epoch_ns: u64,
-        /// Display provenance only; the kernel reaps presence by connection.
-        sink_host: String,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    ReportAudioInventory {
-        node: String,
-        revision: u64,
-        observed_epoch_ns: u64,
-        report: Vec<u8>,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    VfsReadAll {
-        path: String,
-        reply: oneshot::Sender<Result<Vec<u8>, CallError>>,
-    },
-
-    // ── Editor (vi) ──────────────────────────────────────────────────────
-    EditorKeys {
-        session_id: u64,
-        keys: String,
-        reply: oneshot::Sender<Result<EditorKeysReply, CallError>>,
-    },
-    EditorInsert {
-        session_id: u64,
-        text: String,
-        reply: oneshot::Sender<Result<EditorState, CallError>>,
-    },
-    RegistersPut {
-        writes: Vec<kaijutsu_types::editor::RegisterWrite>,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    RegistersGet {
-        reply: oneshot::Sender<Result<Vec<kaijutsu_types::editor::RegisterText>, CallError>>,
-    },
-
-    // ── Tool Execution ───────────────────────────────────────────────────
-    GetToolSchemas {
-        reply: oneshot::Sender<Result<Vec<ToolSchema>, CallError>>,
-    },
-
-    // ── LLM ──────────────────────────────────────────────────────────────
-    Prompt {
-        content: String,
-        context_id: ContextId,
-        input_source: Option<String>,
-        reply: oneshot::Sender<Result<String, CallError>>,
-    },
-    GetConfig {
-        path: String,
-        reply: oneshot::Sender<Result<String, CallError>>,
-    },
-
-    // ── Interrupt ─────────────────────────────────────────────────────────
-    InterruptContext {
-        context_id: ContextId,
-        immediate: bool,
-        reply: oneshot::Sender<Result<bool, CallError>>,
     },
 
     // ── World-level (handled inline) ─────────────────────────────────────
@@ -607,9 +333,6 @@ enum RpcCommand {
         config: PeerConfig,
         audio_tx: Option<std::sync::mpsc::Sender<AudioNodeInvocation>>,
         reply: oneshot::Sender<Result<PeerAttachResult, CallError>>,
-    },
-    ListPeers {
-        reply: oneshot::Sender<Result<Vec<PeerInfo>, CallError>>,
     },
 
     // ── Mobile / explicit connection lifecycle (handled inline) ──────────
@@ -655,67 +378,17 @@ impl RpcCommand {
     /// Send `Err(err)` on the command's reply channel without matching all fields.
     fn reply_err(self, err: CallError) {
         match self {
-            Self::DriftQueue { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::DriftCancel { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetContextId { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListContexts { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListTracks { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListSkills { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ReadSkill { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::VfsSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::AuthorBlock { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::CompleteBlock { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ResolveContextLabel { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetBlocksVersioned { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::Call(call) => {
+                // A refused call has replied already and returns no work.
+                let _ = call(Err(err));
+            }
             Self::SubscribeContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::UnsubscribeContext { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetContextVersion { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::TurnInFlight { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ShellExecute { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SetBlockExcluded { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetContextCwd { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SetContextCwd { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::DeclareContextMcpServers { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ExecuteKj { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ExecuteKjQuiet { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetKjCommandCatalog { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListAsks { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetAsk { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::DecideAsk { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::EscalateAsk { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ConsoleAssistStatus { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ConsoleAssistSubmit { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ConsoleAssistDecide { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ConsoleAssistStop { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ReplAttach { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ReplExec { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ReplInterrupt { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ReplReset { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SetLastContext { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetClientView { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::EditInput { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetInputState { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SubmitInput { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::CommitCapture { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ReportClockEstimate { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ReportMidiPresence { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ReportAudioInventory { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::VfsReadAll { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::EditorKeys { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::EditorInsert { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::RegistersPut { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::RegistersGet { reply } => { let _ = reply.send(Err(err)); }
-            Self::GetToolSchemas { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::Prompt { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetConfig { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::InterruptContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Whoami { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::JoinContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ResubscribeBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::WatchContexts { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::AttachPeer { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListPeers { reply } => { let _ = reply.send(Err(err)); }
             Self::Suspend { reply } => { let _ = reply.send(Err(err)); }
             Self::Resume { reply } => { let _ = reply.send(Err(err)); }
             Self::ReconnectNow { reply } => { let _ = reply.send(Err(err)); }
@@ -820,6 +493,36 @@ impl ActorHandle {
         rx.await.map_err(|_| CallError::Shutdown)?
     }
 
+    /// Run one kernel call on the live connection, within [`RPC_CALL_TIMEOUT`].
+    async fn call<T, F>(&self, f: F) -> Result<T, CallError>
+    where
+        T: Send + 'static,
+        F: AsyncFnOnce(KernelHandle) -> Result<T, crate::RpcError> + Send + 'static,
+    {
+        self.call_within(RPC_CALL_TIMEOUT, f).await
+    }
+
+    /// [`Self::call`] with its own deadline.
+    async fn call_within<T, F>(&self, deadline: Duration, f: F) -> Result<T, CallError>
+    where
+        T: Send + 'static,
+        F: AsyncFnOnce(KernelHandle) -> Result<T, crate::RpcError> + Send + 'static,
+    {
+        self.send(|reply| {
+            RpcCommand::Call(Box::new(move |connection| match connection {
+                Ok((kernel, close_tx)) => Some(Box::pin(async move {
+                    let result = run_rpc_call_with_deadline(f(kernel), &close_tx, deadline).await;
+                    let _ = reply.send(result);
+                }) as RunningCall),
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    None
+                }
+            }))
+        })
+        .await
+    }
+
     // ── Subscriptions ────────────────────────────────────────────────────
 
     /// MIDI exchange worker slot; left empty by non-MIDI clients.
@@ -919,44 +622,43 @@ impl ActorHandle {
 
     #[tracing::instrument(skip(self))]
     pub async fn drift_queue(&self) -> Result<Vec<StagedDriftInfo>, CallError> {
-        self.send(|reply| RpcCommand::DriftQueue { reply }).await
+        self.call(async move |k| k.drift_queue().await).await
     }
 
     #[tracing::instrument(skip(self))]
     pub async fn drift_cancel(&self, staged_id: u64) -> Result<bool, CallError> {
-        self.send(|reply| RpcCommand::DriftCancel { staged_id, reply })
-            .await
+        self.call(async move |k| k.drift_cancel(staged_id).await).await
     }
 
     // ── Context ──────────────────────────────────────────────────────────
 
     #[tracing::instrument(skip(self))]
     pub async fn get_context_id(&self) -> Result<(ContextId, String), CallError> {
-        self.send(|reply| RpcCommand::GetContextId { reply }).await
+        self.call(async move |k| k.get_context_id().await).await
     }
 
     #[tracing::instrument(skip(self))]
     pub async fn list_contexts(&self) -> Result<Vec<ContextInfo>, CallError> {
-        self.send(|reply| RpcCommand::ListContexts { reply }).await
+        self.call(async move |k| k.list_contexts().await).await
     }
 
     /// List every track's live state. Empty when no tracks exist or no beat scheduler is running.
     #[tracing::instrument(skip(self))]
     pub async fn list_tracks(&self) -> Result<Vec<crate::rpc::TrackInfo>, CallError> {
-        self.send(|reply| RpcCommand::ListTracks { reply }).await
+        self.call(async move |k| k.list_tracks().await).await
     }
 
     /// List discoverable skills for the connection's active authorized context.
     #[tracing::instrument(skip(self))]
     pub async fn list_skills(&self) -> Result<Vec<crate::rpc::SkillMetadata>, CallError> {
-        self.send(|reply| RpcCommand::ListSkills { reply }).await
+        self.call(async move |k| k.list_skills().await).await
     }
 
     /// Read one skill by exact slug or canonical `kj://skills/<slug>/SKILL.md`.
     #[tracing::instrument(skip(self, name_or_uri))]
     pub async fn read_skill(&self, name_or_uri: &str) -> Result<String, CallError> {
         let name_or_uri = name_or_uri.to_string();
-        self.send(|reply| RpcCommand::ReadSkill { name_or_uri, reply }).await
+        self.call(async move |k| k.read_skill(&name_or_uri).await).await
     }
 
     /// Recursive VFS snapshot listing (depth/cap clamped kernel-side).
@@ -968,7 +670,7 @@ impl ActorHandle {
         max_entries: u32,
     ) -> Result<crate::rpc::SnapshotResult, CallError> {
         let path = path.to_string();
-        self.send(|reply| RpcCommand::VfsSnapshot { path, depth, max_entries, reply }).await
+        self.call(async move |k| k.vfs_snapshot(&path, depth, max_entries).await).await
     }
 
     /// Author one block over RPC. See `crate::rpc::AuthorBlock` for the
@@ -978,11 +680,7 @@ impl ActorHandle {
         &self,
         req: crate::rpc::AuthorBlock,
     ) -> Result<BlockId, CallError> {
-        self.send(|reply| RpcCommand::AuthorBlock {
-            req: Box::new(req),
-            reply,
-        })
-        .await
+        self.call(async move |k| k.author_block(&req).await).await
     }
 
     /// Complete an already-authored block.
@@ -994,15 +692,7 @@ impl ActorHandle {
         is_error: bool,
         exit_code: Option<i32>,
     ) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::CompleteBlock {
-            context_id,
-            block_id,
-            status,
-            is_error,
-            exit_code,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.complete_block(context_id, &block_id, status, is_error, exit_code).await).await
     }
 
     /// DB-driven label lookup — see `KernelHandle::resolve_context_label`.
@@ -1012,11 +702,8 @@ impl ActorHandle {
         &self,
         label: &str,
     ) -> Result<Option<crate::rpc::ContextInfo>, CallError> {
-        self.send(|reply| RpcCommand::ResolveContextLabel {
-            label: label.into(),
-            reply,
-        })
-        .await
+        let label = label.to_string();
+        self.call(async move |k| k.resolve_context_label(&label).await).await
     }
 
     // ── Blocks / Change Feed ─────────────────────────────────────────────
@@ -1027,12 +714,7 @@ impl ActorHandle {
         context_id: ContextId,
         query: BlockQuery,
     ) -> Result<Vec<BlockSnapshot>, CallError> {
-        self.send(|reply| RpcCommand::GetBlocks {
-            context_id,
-            query,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.get_blocks(context_id, &query).await).await
     }
 
     /// Follow one context's change feed.
@@ -1123,12 +805,7 @@ impl ActorHandle {
         context_id: ContextId,
         query: BlockQuery,
     ) -> Result<(Vec<BlockSnapshot>, u64), CallError> {
-        self.send(|reply| RpcCommand::GetBlocksVersioned {
-            context_id,
-            query,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.get_blocks_versioned(context_id, &query).await).await
     }
 
     #[tracing::instrument(skip(self))]
@@ -1174,8 +851,7 @@ impl ActorHandle {
     /// Projected revision of a context's block document, no oplog bytes.
     #[tracing::instrument(skip(self))]
     pub async fn get_context_version(&self, context_id: ContextId) -> Result<u64, CallError> {
-        self.send(|reply| RpcCommand::GetContextVersion { context_id, reply })
-            .await
+        self.call(async move |k| k.get_context_version(context_id).await).await
     }
 
     /// Whether a context has a turn executing right now
@@ -1184,8 +860,7 @@ impl ActorHandle {
     /// signal — the change feed and turn events answer faster.
     #[tracing::instrument(skip(self))]
     pub async fn turn_in_flight(&self, context_id: ContextId) -> Result<bool, CallError> {
-        self.send(|reply| RpcCommand::TurnInFlight { context_id, reply })
-            .await
+        self.call(async move |k| k.turn_in_flight(context_id).await).await
     }
 
     // ── Shell / Execution ────────────────────────────────────────────────
@@ -1211,13 +886,8 @@ impl ActorHandle {
         context_id: ContextId,
         user_initiated: bool,
     ) -> Result<crate::rpc::ShellSubmission, CallError> {
-        self.send(|reply| RpcCommand::ShellExecute {
-            code: code.into(),
-            context_id,
-            user_initiated,
-            reply,
-        })
-        .await
+        let code = code.to_string();
+        self.call(async move |k| k.shell_submit(&code, context_id, user_initiated).await).await
     }
 
     #[tracing::instrument(skip(self))]
@@ -1227,14 +897,8 @@ impl ActorHandle {
         block_id: &BlockId,
         excluded: bool,
     ) -> Result<u64, CallError> {
-        let bid = *block_id;
-        self.send(|reply| RpcCommand::SetBlockExcluded {
-            context_id,
-            block_id: bid,
-            excluded,
-            reply,
-        })
-        .await
+        let block_id = *block_id;
+        self.call(async move |k| k.set_block_excluded(context_id, &block_id, excluded).await).await
     }
 
     // ── Shell Variables ─────────────────────────────────────────────────
@@ -1244,7 +908,7 @@ impl ActorHandle {
         &self,
         context_id: ContextId,
     ) -> Result<Option<String>, CallError> {
-        self.send(|reply| RpcCommand::GetContextCwd { context_id, reply }).await
+        self.call(async move |k| k.get_context_cwd(context_id).await).await
     }
 
     #[tracing::instrument(skip(self, path))]
@@ -1253,11 +917,8 @@ impl ActorHandle {
         context_id: ContextId,
         path: &str,
     ) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::SetContextCwd {
-            context_id,
-            path: path.into(),
-            reply,
-        }).await
+        let path = path.to_string();
+        self.call(async move |k| k.set_context_cwd(context_id, &path).await).await
     }
 
     /// Replace this connection's MCP servers for `context_id`; an empty
@@ -1269,7 +930,10 @@ impl ActorHandle {
         context_id: ContextId,
         servers: Vec<crate::rpc::ContextMcpServerDecl>,
     ) -> Result<Result<Vec<String>, crate::rpc::ContextMcpRefusal>, CallError> {
-        self.send(|reply| RpcCommand::DeclareContextMcpServers { context_id, servers, reply }).await
+        // Starting servers spawns processes and waits on each handshake,
+        // which can outlast the request tier.
+        let deadline = kaijutsu_types::timeout::tiers::WORK;
+        self.call_within(deadline, async move |k| k.declare_context_mcp_servers(context_id, &servers).await).await
     }
 
     #[tracing::instrument(skip(self, argv))]
@@ -1278,7 +942,10 @@ impl ActorHandle {
         context_id: ContextId,
         argv: Vec<String>,
     ) -> Result<crate::rpc::KjExecutionResult, CallError> {
-        self.send(|reply| RpcCommand::ExecuteKj { context_id, argv, reply }).await
+        // Structured commands use the gate-aware deadline. The server owns
+        // accepted execution; a client timeout only stops this wait.
+        let deadline = kaijutsu_types::timeout::gate::CLIENT_CALL;
+        self.call_within(deadline, async move |k| k.execute_kj(context_id, &argv).await).await
     }
 
     /// Run `argv` authoring no blocks (client bookkeeping only, e.g. ledger polling).
@@ -1288,7 +955,9 @@ impl ActorHandle {
         context_id: ContextId,
         argv: Vec<String>,
     ) -> Result<crate::rpc::KjExecutionResult, CallError> {
-        self.send(|reply| RpcCommand::ExecuteKjQuiet { context_id, argv, reply }).await
+        // A quiet run still reaches the gate; it just authors no blocks.
+        let deadline = kaijutsu_types::timeout::gate::CLIENT_CALL;
+        self.call_within(deadline, async move |k| k.execute_kj_quiet(context_id, &argv).await).await
     }
 
     #[tracing::instrument(skip(self))]
@@ -1296,7 +965,7 @@ impl ActorHandle {
         &self,
         context_id: ContextId,
     ) -> Result<Vec<crate::rpc::KjCommandInfo>, CallError> {
-        self.send(|reply| RpcCommand::GetKjCommandCatalog { context_id, reply }).await
+        self.call(async move |k| k.get_kj_command_catalog(context_id).await).await
     }
 
     /// Asks matching `filter`, with the generation they were read at.
@@ -1304,13 +973,13 @@ impl ActorHandle {
     /// filtered views.
     #[tracing::instrument(skip(self))]
     pub async fn list_asks(&self, filter: kaijutsu_types::AskFilter) -> Result<crate::rpc::AskListing, CallError> {
-        self.send(|reply| RpcCommand::ListAsks { filter, reply }).await
+        self.call(async move |k| k.list_asks(&filter).await).await
     }
 
     /// One ask's full record, or `None` when no such ask exists.
     #[tracing::instrument(skip(self))]
     pub async fn get_ask(&self, request_id: String) -> Result<Option<kaijutsu_types::AskDetail>, CallError> {
-        self.send(|reply| RpcCommand::GetAsk { request_id, reply }).await
+        self.call(async move |k| k.get_ask(&request_id).await).await
     }
 
     /// Answer an ask as this connection's principal. Recorded in the ledger;
@@ -1322,7 +991,7 @@ impl ActorHandle {
         verdict: kaijutsu_types::AskVerdict,
         remember: Option<kaijutsu_types::Remember>,
     ) -> Result<crate::rpc::AskAnswer, CallError> {
-        self.send(|reply| RpcCommand::DecideAsk { request_id, verdict, remember, reply }).await
+        self.call(async move |k| k.decide_ask(&request_id, verdict, remember).await).await
     }
 
     /// The owner's console assist state. The inner `Err` is the assist being
@@ -1331,7 +1000,7 @@ impl ActorHandle {
     /// demand only: nothing here runs on connect or reconnect.
     #[tracing::instrument(skip(self))]
     pub async fn console_assist_status(&self, console: ContextId) -> Result<AssistReply<crate::console_assist::AssistState>, CallError> {
-        self.send(|reply| RpcCommand::ConsoleAssistStatus { console, reply }).await
+        self.call(async move |k| crate::console_assist::split(k.console_assist_status(console)).await).await
     }
 
     /// Start one assisted turn. See [`Self::console_assist_status`].
@@ -1341,7 +1010,7 @@ impl ActorHandle {
         console: ContextId,
         text: String,
     ) -> Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Submitted>>, CallError> {
-        self.send(|reply| RpcCommand::ConsoleAssistSubmit { console, text, reply }).await
+        self.call(async move |k| crate::console_assist::split(k.console_assist_submit(console, &text)).await).await
     }
 
     /// Allow or deny a proposal. See [`Self::console_assist_status`].
@@ -1351,7 +1020,7 @@ impl ActorHandle {
         ask_id: String,
         allow: bool,
     ) -> Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Decided>>, CallError> {
-        self.send(|reply| RpcCommand::ConsoleAssistDecide { ask_id, allow, reply }).await
+        self.call(async move |k| crate::console_assist::split(k.console_assist_decide(&ask_id, allow)).await).await
     }
 
     /// Stop the assist. See [`Self::console_assist_status`].
@@ -1360,13 +1029,13 @@ impl ActorHandle {
         &self,
         console: ContextId,
     ) -> Result<AssistReply<crate::console_assist::Answer<crate::console_assist::Stopped>>, CallError> {
-        self.send(|reply| RpcCommand::ConsoleAssistStop { console, reply }).await
+        self.call(async move |k| crate::console_assist::split(k.console_assist_stop(console)).await).await
     }
 
     /// Reassign a pending ask; naming yourself takes it over.
     #[tracing::instrument(skip(self))]
     pub async fn escalate_ask(&self, request_id: String, to: Option<kaijutsu_types::PrincipalId>) -> Result<crate::rpc::AskAnswer, CallError> {
-        self.send(|reply| RpcCommand::EscalateAsk { request_id, to, reply }).await
+        self.call(async move |k| k.escalate_ask(&request_id, to).await).await
     }
 
     // ── Kernel-hosted kaish REPL (Ctrl+Z) ──
@@ -1377,7 +1046,7 @@ impl ActorHandle {
         context_id: ContextId,
         client_label: String,
     ) -> Result<crate::rpc::ReplSnapshot, CallError> {
-        self.send(|reply| RpcCommand::ReplAttach { context_id, client_label, reply }).await
+        self.call(async move |k| k.repl_attach(context_id, &client_label).await).await
     }
 
     #[tracing::instrument(skip(self, code))]
@@ -1386,17 +1055,17 @@ impl ActorHandle {
         repl_id: u64,
         code: String,
     ) -> Result<crate::rpc::ReplExecReply, CallError> {
-        self.send(|reply| RpcCommand::ReplExec { repl_id, code, reply }).await
+        self.call_within(Duration::from_secs(600), async move |k| k.repl_exec(repl_id, &code).await).await
     }
 
     #[tracing::instrument(skip(self))]
     pub async fn repl_interrupt(&self, repl_id: u64) -> Result<bool, CallError> {
-        self.send(|reply| RpcCommand::ReplInterrupt { repl_id, reply }).await
+        self.call(async move |k| k.repl_interrupt(repl_id).await).await
     }
 
     #[tracing::instrument(skip(self))]
     pub async fn repl_reset(&self, repl_id: u64) -> Result<crate::rpc::ReplSnapshot, CallError> {
-        self.send(|reply| RpcCommand::ReplReset { repl_id, reply }).await
+        self.call(async move |k| k.repl_reset(repl_id).await).await
     }
 
     // ── Per-client durable view state ──
@@ -1407,21 +1076,14 @@ impl ActorHandle {
         client_id: &str,
         context_id: ContextId,
     ) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::SetLastContext {
-            client_id: client_id.into(),
-            context_id,
-            reply,
-        })
-        .await
+        let client_id = client_id.to_string();
+        self.call(async move |k| k.set_last_context(&client_id, context_id).await).await
     }
 
     #[tracing::instrument(skip(self))]
     pub async fn get_client_view(&self, client_id: &str) -> Result<Option<ContextId>, CallError> {
-        self.send(|reply| RpcCommand::GetClientView {
-            client_id: client_id.into(),
-            reply,
-        })
-        .await
+        let client_id = client_id.to_string();
+        self.call(async move |k| k.get_client_view(&client_id).await).await
     }
 
     // ── Input Document ──────────────────────────────────────────────────
@@ -1434,20 +1096,13 @@ impl ActorHandle {
         insert: &str,
         delete: u64,
     ) -> Result<u64, CallError> {
-        self.send(|reply| RpcCommand::EditInput {
-            context_id,
-            pos,
-            insert: insert.into(),
-            delete,
-            reply,
-        })
-        .await
+        let insert = insert.to_string();
+        self.call(async move |k| k.edit_input(context_id, pos, &insert, delete).await).await
     }
 
     #[tracing::instrument(skip(self))]
     pub async fn get_input_state(&self, context_id: ContextId) -> Result<InputState, CallError> {
-        self.send(|reply| RpcCommand::GetInputState { context_id, reply })
-            .await
+        self.call(async move |k| k.get_input_state(context_id).await).await
     }
 
     /// Submit the input document. Sends no edge — see
@@ -1471,13 +1126,7 @@ impl ActorHandle {
         is_shell: bool,
         edge: Option<InputEdge>,
     ) -> Result<SubmitResult, CallError> {
-        self.send(|reply| RpcCommand::SubmitInput {
-            context_id,
-            is_shell,
-            edge,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.submit_input_with_edge(context_id, is_shell, edge).await).await
     }
 
     /// Commit a captured-MIDI batch onto the capture context's track; returns the score block id.
@@ -1489,13 +1138,7 @@ impl ActorHandle {
         payload: Vec<u8>,
     ) -> Result<BlockId, CallError> {
         let mime = mime.into();
-        self.send(|reply| RpcCommand::CommitCapture {
-            context_id,
-            mime,
-            payload,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.commit_capture(context_id, &mime, &payload).await).await
     }
 
     /// Report a profile-matched MIDI device's presence (`present = false` on unplug). Kernel-global.
@@ -1512,16 +1155,7 @@ impl ActorHandle {
         let device = device.into();
         let backend = backend.into();
         let sink_host = sink_host.into();
-        self.send(|reply| RpcCommand::ReportMidiPresence {
-            device,
-            present,
-            backend,
-            ports,
-            epoch_ns,
-            sink_host,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.report_midi_presence(&device, present, &backend, &ports, epoch_ns, &sink_host).await).await
     }
 
     /// Report an audio daemon's inventory (kernel-global; `revision` orders reports per connection).
@@ -1534,21 +1168,14 @@ impl ActorHandle {
         report: Vec<u8>,
     ) -> Result<(), CallError> {
         let node = node.into();
-        self.send(|reply| RpcCommand::ReportAudioInventory {
-            node,
-            revision,
-            observed_epoch_ns,
-            report,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.report_audio_inventory(&node, revision, observed_epoch_ns, &report).await).await
     }
 
     /// Read a whole VFS file through the kernel's `Vfs` capability.
     #[tracing::instrument(skip(self))]
     pub async fn vfs_read_all(&self, path: impl Into<String> + std::fmt::Debug) -> Result<Vec<u8>, CallError> {
         let path = path.into();
-        self.send(|reply| RpcCommand::VfsReadAll { path, reply }).await
+        self.call(async move |k| k.vfs_read_all(&path).await).await
     }
 
     /// Ship one observer clock reference (~2 Hz stream).
@@ -1562,15 +1189,7 @@ impl ActorHandle {
         source: impl Into<String> + std::fmt::Debug,
     ) -> Result<(), CallError> {
         let source = source.into();
-        self.send(|reply| RpcCommand::ReportClockEstimate {
-            context_id,
-            beat,
-            tempo_bps,
-            epoch_ns,
-            source,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.report_clock_estimate(context_id, beat, tempo_bps, epoch_ns, &source).await).await
     }
 
     // ── Editor (vi) ──────────────────────────────────────────────────────
@@ -1586,12 +1205,8 @@ impl ActorHandle {
         session_id: u64,
         keys: &str,
     ) -> Result<EditorKeysReply, CallError> {
-        self.send(|reply| RpcCommand::EditorKeys {
-            session_id,
-            keys: keys.into(),
-            reply,
-        })
-        .await
+        let keys = keys.to_string();
+        self.call(async move |k| k.editor_keys_reply(session_id, &keys).await).await
     }
 
     /// Insert `text` at the cursor (raw paste; refuses while `:` command line is open).
@@ -1601,33 +1216,28 @@ impl ActorHandle {
         session_id: u64,
         text: &str,
     ) -> Result<EditorState, CallError> {
-        self.send(|reply| RpcCommand::EditorInsert {
-            session_id,
-            text: text.into(),
-            reply,
-        })
-        .await
+        let text = text.to_string();
+        self.call(async move |k| k.editor_insert(session_id, &text).await).await
     }
 
     /// Send local editor register writes to the kernel (echoed to other connections only).
     #[tracing::instrument(skip(self, writes))]
     pub async fn registers_put(&self, writes: Vec<kaijutsu_types::editor::RegisterWrite>) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::RegistersPut { writes, reply }).await
+        self.call(async move |k| k.registers_put(&writes).await).await
     }
 
     /// The caller's text registers as the kernel holds them, for a client
     /// that replaces its own with them (`Registers::replace_text`).
     #[tracing::instrument(skip(self))]
     pub async fn registers_get(&self) -> Result<Vec<kaijutsu_types::editor::RegisterText>, CallError> {
-        self.send(|reply| RpcCommand::RegistersGet { reply }).await
+        self.call(async move |k| k.registers_get().await).await
     }
 
     // ── Tool Execution ───────────────────────────────────────────────────
 
     #[tracing::instrument(skip(self))]
     pub async fn get_tool_schemas(&self) -> Result<Vec<ToolSchema>, CallError> {
-        self.send(|reply| RpcCommand::GetToolSchemas { reply })
-            .await
+        self.call(async move |k| k.get_tool_schemas().await).await
     }
 
     // ── LLM ──────────────────────────────────────────────────────────────
@@ -1647,19 +1257,14 @@ impl ActorHandle {
         context_id: ContextId,
         input_source: Option<String>,
     ) -> Result<String, CallError> {
-        self.send(|reply| RpcCommand::Prompt {
-            content: content.into(),
-            context_id,
-            input_source,
-            reply,
-        })
-        .await
+        let content = content.to_string();
+        self.call(async move |k| k.prompt_with_source(&content, context_id, input_source.as_deref()).await).await
     }
 
     /// Read a kernel-owned config file's content (e.g. `theme.toml`) over RPC.
     #[tracing::instrument(skip(self))]
     pub async fn get_config(&self, path: String) -> Result<String, CallError> {
-        self.send(|reply| RpcCommand::GetConfig { path, reply }).await
+        self.call(async move |k| k.get_config(&path).await).await
     }
 
     // ── Timeline ─────────────────────────────────────────────────────────
@@ -1687,12 +1292,7 @@ impl ActorHandle {
         context_id: ContextId,
         immediate: bool,
     ) -> Result<bool, CallError> {
-        self.send(|reply| RpcCommand::InterruptContext {
-            context_id,
-            immediate,
-            reply,
-        })
-        .await
+        self.call(async move |k| k.interrupt_context(context_id, immediate).await).await
     }
 
     // ── Join Context ─────────────────────────────────────────────────────
@@ -1782,7 +1382,7 @@ impl ActorHandle {
     /// List all peers currently attached to the kernel.
     #[tracing::instrument(skip(self))]
     pub async fn list_peers(&self) -> Result<Vec<PeerInfo>, CallError> {
-        self.send(|reply| RpcCommand::ListPeers { reply }).await
+        self.call(async move |k| k.list_peers().await).await
     }
 }
 
@@ -1807,7 +1407,7 @@ fn is_disconnect_error(msg: &str) -> bool {
 /// the global [`RPC_CALL_TIMEOUT`]. This function exists so a command whose
 /// RPC may reach a longer logical wait — today, a gated `shell_write` call
 /// blocking on `kj::gate::run_gate` — can override the deadline without
-/// touching every other command's behavior. See [`dispatch_deadline!`] and
+/// touching every other command's behavior. See [`ActorHandle::call_within`] and
 /// `kaijutsu_types::timeout::gate`.
 async fn run_rpc_call_with_deadline<T, F>(
     fut: F,
@@ -1852,26 +1452,6 @@ where
     F: std::future::Future<Output = Result<T, crate::RpcError>>,
 {
     run_rpc_call_with_deadline(fut, close_tx, RPC_CALL_TIMEOUT).await
-}
-
-/// Dispatch macro that invokes `run_rpc_call` and forwards the result to the
-/// command's oneshot reply.
-macro_rules! dispatch {
-    ($kernel:ident, $reply:ident, $close_tx:ident, $k:ident, $call:expr) => {{
-        let $k = &$kernel;
-        let result = run_rpc_call($call, &$close_tx).await;
-        let _ = $reply.send(result);
-    }};
-}
-
-/// Sibling of [`dispatch!`] for commands that may block on a human gate
-/// (`kaijutsu_types::timeout::gate::CLIENT_CALL` instead of [`RPC_CALL_TIMEOUT`]).
-macro_rules! dispatch_deadline {
-    ($kernel:ident, $reply:ident, $close_tx:ident, $k:ident, $deadline:expr, $call:expr) => {{
-        let $k = &$kernel;
-        let result = run_rpc_call_with_deadline($call, &$close_tx, $deadline).await;
-        let _ = $reply.send(result);
-    }};
 }
 
 /// The actor that holds !Send Cap'n Proto state and runs the FSM.
@@ -3374,287 +2954,12 @@ async fn dispatch_kernel_command(
     close_tx: mpsc::Sender<CloseCause>,
 ) {
     match cmd {
-        // ── Drift ──
-        RpcCommand::DriftQueue { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.drift_queue());
-        }
-        RpcCommand::DriftCancel { staged_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.drift_cancel(staged_id));
+        RpcCommand::Call(call) => {
+            if let Some(running) = call(Ok((kernel, close_tx))) {
+                running.await;
+            }
         }
 
-        // ── Context ──
-        RpcCommand::GetContextId { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_context_id());
-        }
-        RpcCommand::ListContexts { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_contexts());
-        }
-        RpcCommand::ListTracks { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_tracks());
-        }
-        RpcCommand::ListSkills { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_skills());
-        }
-        RpcCommand::ReadSkill { name_or_uri, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.read_skill(&name_or_uri));
-        }
-        RpcCommand::VfsSnapshot { path, depth, max_entries, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.vfs_snapshot(&path, depth, max_entries));
-        }
-        RpcCommand::AuthorBlock { req, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.author_block(&req));
-        }
-        RpcCommand::CompleteBlock { context_id, block_id, status, is_error, exit_code, reply } => {
-            dispatch!(
-                kernel,
-                reply,
-                close_tx,
-                k,
-                k.complete_block(context_id, &block_id, status, is_error, exit_code)
-            );
-        }
-        RpcCommand::ResolveContextLabel { label, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.resolve_context_label(&label));
-        }
-
-        // ── Blocks / Change Feed ──
-        RpcCommand::GetBlocks {
-            context_id,
-            query,
-            reply,
-        } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_blocks(context_id, &query));
-        }
-        RpcCommand::GetBlocksVersioned {
-            context_id,
-            query,
-            reply,
-        } => {
-            dispatch!(
-                kernel,
-                reply,
-                close_tx,
-                k,
-                k.get_blocks_versioned(context_id, &query)
-            );
-        }
-        RpcCommand::GetContextVersion { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_context_version(context_id));
-        }
-        RpcCommand::TurnInFlight { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.turn_in_flight(context_id));
-        }
-
-        RpcCommand::ShellExecute {
-            code,
-            context_id,
-            user_initiated,
-            reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.shell_submit(&code, context_id, user_initiated)
-            );
-        }
-        RpcCommand::SetBlockExcluded {
-            context_id,
-            block_id,
-            excluded,
-            reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.set_block_excluded(context_id, &block_id, excluded)
-            );
-        }
-
-        // ── Addressed Shell State ──
-        RpcCommand::GetContextCwd { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_context_cwd(context_id));
-        }
-        RpcCommand::SetContextCwd { context_id, path, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.set_context_cwd(context_id, &path));
-        }
-        // Structured commands use the gate-aware deadline. The server owns
-        // accepted execution; a client timeout only stops this wait.
-        // Starting servers spawns processes and waits on each handshake,
-        // which can outlast the request tier.
-        RpcCommand::DeclareContextMcpServers { context_id, servers, reply } => {
-            dispatch_deadline!(
-                kernel, reply, close_tx, k,
-                kaijutsu_types::timeout::tiers::WORK,
-                k.declare_context_mcp_servers(context_id, &servers)
-            );
-        }
-        RpcCommand::ExecuteKj { context_id, argv, reply } => {
-            dispatch_deadline!(
-                kernel, reply, close_tx, k,
-                kaijutsu_types::timeout::gate::CLIENT_CALL,
-                k.execute_kj(context_id, &argv)
-            );
-        }
-        // Same deadline as `ExecuteKj`: a quiet run still reaches the gate,
-        // it just authors no blocks along the way.
-        RpcCommand::ExecuteKjQuiet { context_id, argv, reply } => {
-            dispatch_deadline!(
-                kernel, reply, close_tx, k,
-                kaijutsu_types::timeout::gate::CLIENT_CALL,
-                k.execute_kj_quiet(context_id, &argv)
-            );
-        }
-        RpcCommand::ListAsks { filter, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_asks(&filter));
-        }
-        RpcCommand::GetAsk { request_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_ask(&request_id));
-        }
-        RpcCommand::DecideAsk { request_id, verdict, remember, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.decide_ask(&request_id, verdict, remember));
-        }
-        RpcCommand::EscalateAsk { request_id, to, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.escalate_ask(&request_id, to));
-        }
-        RpcCommand::ConsoleAssistStatus { console, reply } => {
-            dispatch!(kernel, reply, close_tx, k, crate::console_assist::split(k.console_assist_status(console)));
-        }
-        RpcCommand::ConsoleAssistSubmit { console, text, reply } => {
-            dispatch!(kernel, reply, close_tx, k, crate::console_assist::split(k.console_assist_submit(console, &text)));
-        }
-        RpcCommand::ConsoleAssistDecide { ask_id, allow, reply } => {
-            dispatch!(kernel, reply, close_tx, k, crate::console_assist::split(k.console_assist_decide(&ask_id, allow)));
-        }
-        RpcCommand::ConsoleAssistStop { console, reply } => {
-            dispatch!(kernel, reply, close_tx, k, crate::console_assist::split(k.console_assist_stop(console)));
-        }
-        RpcCommand::ReplAttach { context_id, client_label, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.repl_attach(context_id, &client_label));
-        }
-        RpcCommand::ReplExec { repl_id, code, reply } => {
-            dispatch_deadline!(
-                kernel,
-                reply,
-                close_tx,
-                k,
-                std::time::Duration::from_secs(600),
-                k.repl_exec(repl_id, &code)
-            );
-        }
-        RpcCommand::ReplInterrupt { repl_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.repl_interrupt(repl_id));
-        }
-        RpcCommand::ReplReset { repl_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.repl_reset(repl_id));
-        }
-        RpcCommand::GetKjCommandCatalog { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_kj_command_catalog(context_id));
-        }
-
-        // ── Per-client durable view state ──
-        RpcCommand::SetLastContext { client_id, context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.set_last_context(&client_id, context_id));
-        }
-        RpcCommand::GetClientView { client_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_client_view(&client_id));
-        }
-
-        // ── Input Document ──
-        RpcCommand::EditInput {
-            context_id,
-            pos,
-            insert,
-            delete,
-            reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.edit_input(context_id, pos, &insert, delete)
-            );
-        }
-        RpcCommand::GetInputState { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_input_state(context_id));
-        }
-        RpcCommand::SubmitInput {
-            context_id,
-            is_shell,
-            edge,
-            reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.submit_input_with_edge(context_id, is_shell, edge)
-            );
-        }
-        RpcCommand::CommitCapture { context_id, mime, payload, reply } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.commit_capture(context_id, &mime, &payload)
-            );
-        }
-        RpcCommand::ReportClockEstimate { context_id, beat, tempo_bps, epoch_ns, source, reply } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.report_clock_estimate(context_id, beat, tempo_bps, epoch_ns, &source)
-            );
-        }
-        RpcCommand::ReportMidiPresence {
-            device, present, backend, ports, epoch_ns, sink_host, reply
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.report_midi_presence(&device, present, &backend, &ports, epoch_ns, &sink_host)
-            );
-        }
-        RpcCommand::ReportAudioInventory { node, revision, observed_epoch_ns, report, reply } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.report_audio_inventory(&node, revision, observed_epoch_ns, &report)
-            );
-        }
-        RpcCommand::VfsReadAll { path, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.vfs_read_all(&path));
-        }
-
-        // ── Editor (vi) ──
-        RpcCommand::EditorKeys { session_id, keys, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.editor_keys_reply(session_id, &keys));
-        }
-        RpcCommand::EditorInsert { session_id, text, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.editor_insert(session_id, &text));
-        }
-        RpcCommand::RegistersPut { writes, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.registers_put(&writes));
-        }
-        RpcCommand::RegistersGet { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.registers_get());
-        }
-
-        // ── Tool Execution ──
-        RpcCommand::GetToolSchemas { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_tool_schemas());
-        }
-
-        // ── LLM ──
-        RpcCommand::Prompt {
-            content, context_id, input_source, reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.prompt_with_source(&content, context_id, input_source.as_deref())
-            );
-        }
-        RpcCommand::GetConfig { path, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_config(&path));
-        }
-
-        // ── Interrupt ──
-        RpcCommand::InterruptContext {
-            context_id, immediate, reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.interrupt_context(context_id, immediate)
-            );
-        }
 
         // ── World-level (use client, not kernel) ──
         RpcCommand::Whoami { reply } => {
@@ -3716,9 +3021,6 @@ async fn dispatch_kernel_command(
                 Err(_) => Err(CallError::Timeout(RPC_CALL_TIMEOUT)),
             };
             let _ = reply.send(result);
-        }
-        RpcCommand::ListPeers { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_peers());
         }
         RpcCommand::Suspend { .. }
         | RpcCommand::Resume { .. }
@@ -3943,11 +3245,15 @@ pub fn spawn_actor_thread(
 mod tests {
     use super::*;
 
+    /// The calls [`TurnKernel`] saw: the context, and `immediate` when the
+    /// call was an interrupt.
+    type TurnCalls = std::rc::Rc<std::cell::RefCell<Vec<(ContextId, Option<bool>)>>>;
+
     /// Answers `turnInFlight` with `active`, and records the two calls an
     /// interrupt can make.
     struct TurnKernel {
         active: bool,
-        calls: std::rc::Rc<std::cell::RefCell<Vec<(ContextId, Option<bool>)>>>,
+        calls: TurnCalls,
     }
 
     impl crate::kaijutsu_capnp::kernel::Server for TurnKernel {
@@ -3979,7 +3285,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 for active in [false, true] {
-                    let calls = std::rc::Rc::default();
+                    let calls = TurnCalls::default();
                     let kernel = TurnKernel { active, calls: std::rc::Rc::clone(&calls) };
                     let (mut actor, _far) = connected_actor(capnp_rpc::new_client(kernel)).await;
                     let (handle, mut commands) = ActorHandle::never_answers_for_test();
@@ -4236,14 +3542,14 @@ mod tests {
         assert!(!is_disconnect_error("Overloaded: too many requests"));
     }
 
-    /// The deadline `dispatch_deadline!` hands the gate-reaching commands
+    /// The deadline the gate-reaching calls run under
     /// must clear the broker's cap for the gate-capable instance, or the
     /// client would give up before the broker even has a chance to cancel —
     /// racing the broker's `Timeout` instead of reporting the gate's own
     /// reason. Enforced here rather than left to the shared
     /// `gate_ladder_fires_caller_first` test in `kaijutsu-types`, because
     /// THIS crate is the one that could silently pass the wrong constant to
-    /// `dispatch_deadline!` at the call site — a typo'd `RPC_CALL_TIMEOUT`
+    /// `call_within` — a typo'd `RPC_CALL_TIMEOUT`
     /// or `gate::BROKER_CALL` would still compile.
     #[test]
     fn gated_command_deadline_clears_the_broker_call_cap() {
@@ -4414,7 +3720,9 @@ mod tests {
 
     /// Records each span's name and the names of its ancestors.
     #[derive(Clone, Default)]
-    struct SpanScopes(Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>>);
+    struct SpanScopes(Arc<std::sync::Mutex<Vec<Scope>>>);
+
+    type Scope = (String, Vec<String>);
 
     impl<S> tracing_subscriber::Layer<S> for SpanScopes
     where
