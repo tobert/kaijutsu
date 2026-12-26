@@ -374,7 +374,7 @@ impl Live {
 }
 
 #[test]
-#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on spaceghost"]
+#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on a host with that device"]
 fn hardware_open_and_read_for_ten_seconds() {
     init_tracing();
     let mut live = Live::open();
@@ -405,7 +405,7 @@ fn hardware_open_and_read_for_ten_seconds() {
 }
 
 #[test]
-#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on spaceghost"]
+#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on a host with that device"]
 fn hardware_sleep_20ms_after_start_leaves_no_gap() {
     // The late first receipt that split coverage under cpal (ba588c967),
     // on the real device.
@@ -425,7 +425,7 @@ fn hardware_sleep_20ms_after_start_leaves_no_gap() {
 }
 
 #[test]
-#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on spaceghost"]
+#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on a host with that device"]
 fn hardware_sleep_longer_than_the_buffer_recovers_in_place() {
     init_tracing();
     let mut live = Live::open();
@@ -449,7 +449,7 @@ fn hardware_sleep_longer_than_the_buffer_recovers_in_place() {
 }
 
 #[test]
-#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on spaceghost"]
+#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on a host with that device"]
 fn hardware_ten_open_close_cycles_with_output_open() {
     use crate::audio_sched::{open_output, StreamErrors};
     use crate::devices::{scan, OutputTarget};
@@ -499,7 +499,7 @@ fn hardware_ten_open_close_cycles_with_output_open() {
 /// Run it with no playback open first (no wedge risk); beside playback it
 /// refuses a mismatched geometry without `KAIJUTSU_TEST_ALLOW_MISMATCH=1`.
 #[test]
-#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on spaceghost"]
+#[ignore = "needs a USB capture device: KAIJUTSU_TEST_PCM=plughw:CARD=bluebox,DEV=0; run on a host with that device"]
 fn hardware_geometry_soak() {
     init_tracing();
     let env = |key: &str| std::env::var(key).unwrap_or_else(|_| panic!("set {key}")).parse::<i64>().expect("a number of frames");

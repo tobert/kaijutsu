@@ -296,7 +296,7 @@ mod tests {
 
     /// Opens a real sequencer handle and takes one snapshot. Needs
     /// `/dev/snd/seq`; `#[ignore]` so CI without a sequencer stays green —
-    /// run with `--ignored` on a box that has one (e.g. zorak).
+    /// run with `--ignored` on a box that has one (a studio host).
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs a live ALSA sequencer (/dev/snd/seq)"]

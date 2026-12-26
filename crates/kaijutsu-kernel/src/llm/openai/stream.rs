@@ -543,7 +543,7 @@ data: [DONE]
         );
     }
 
-    /// vLLM streams reasoning as `delta.reasoning` (tenchi's Qwen).
+    /// vLLM streams reasoning as `delta.reasoning` (a local Qwen).
     const VLLM_REASONING_THEN_TEXT: &str = "\
 data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}
 

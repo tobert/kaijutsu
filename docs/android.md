@@ -163,7 +163,7 @@ Secondary surfaces: **Quick `kj` sheet** (`ActorHandle::execute_kj()` + `get_kj_
   - `kaijutsu-android-core` crate (UniFFI facade, Ed25519 keygen, typed send + mid-send reconnect reconciliation + rotation guard, block projection, ledger + context snapshots, UnifiedPush parser, ephemeral-kernel tests)
   - Isolated `android/` Gradle + Compose skeleton (3-tab Material 3 shell, pairing screen, fake-recognizer tests)
 - **M2 — Connected Typed + Voice Slice on Pixel 11 Pro**:
-  - Wire `arm64-v8a` `.so` + Android Keystore + real tailnet SSH to `zorak`
+  - Wire `arm64-v8a` `.so` + Android Keystore + real tailnet SSH to the kernel host
   - Prove typed roundtrip, mid-send disconnect reconciliation, and rotation handling on device
   - Wire ML Kit GenAI Speech Recognition (`AudioSource.fromMic()`, airplane-mode verified) + local-draft edit protection (piano test)
   - Wire opt-in Android `TextToSpeech` (fresh public replies only, stop-before-mic, route-loss pause, separate from model interrupt)

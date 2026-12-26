@@ -1,6 +1,6 @@
 ## The house we keep
 
-This kernel runs inside a rootless podman container on zorak, a host with an
+This kernel runs inside a rootless podman container on a host with an
 AMD Strix Halo GPU. Everything a context's shell runs, runs here. The coder
 contexts work with no asks. That is trust, and Git is how the house undoes a
 mistake.

@@ -2,7 +2,7 @@
 
 ## The systemd service
 
-zorak runs the kernel as a systemd **user** unit from a release build
+The kernel host runs the kernel as a systemd **user** unit from a release build
 installed at `~/bin/kaijutsu-server`. The deploy checklist installs it, so
 a build in the checkout never replaces the running executable. The
 `kaijutsu-mcp` that Claude Code and Codex run, `kaijutsu-audiod`, `kjc`,
@@ -280,7 +280,7 @@ before any manual restore. Do not resume until you verify the installation.
 
 The Kaijutsu container image (`localhost/kaijutsu:dev`) runs as the non-root `kaijutsu` user (UID/GID 10001).
 
-Run rootless Podman on zorak:
+Run rootless Podman on the host:
 
 ```bash
 mkdir -p /tank/kaijutsu/kernel-data /tank/kaijutsu/workspace

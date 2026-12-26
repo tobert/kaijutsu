@@ -11,7 +11,7 @@ operator steps under "Activation order".
   own key. The client is the model. The kernel records, routes, and gates;
   it runs no inference in these contexts.
 - **Native.** A context inside the kernel, performed by `claude` on a Claude
-  model the operator chooses (Opus or Fable on zorak). It should feel like
+  model the operator chooses (Opus or Fable). It should feel like
   Claude in Claude Code: the stance carries that voice and working norms, and
   the loadout is a model-named character's broad seat: every instance and
   facade bound, a few tools loaded, `tool_search` for the rest.

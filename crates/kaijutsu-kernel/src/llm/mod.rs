@@ -2521,11 +2521,11 @@ mod tests {
         let gpt = BackendConfig::new("gpt", BackendKind::OpenAi)
             .with_base_url("https://api.openai.com/v1")
             .with_key_optional(true);
-        let zorak = BackendConfig::new("zorak", BackendKind::OpenAi)
-            .with_base_url("http://zorak:8080/v1")
+        let local = BackendConfig::new("local", BackendKind::OpenAi)
+            .with_base_url("http://gpu.example:8080/v1")
             .with_key_optional(true);
         assert_eq!(Provider::from_backend(&gpt, &endpoint::Endpoints::default(), &test_credentials()).unwrap().name(), "gpt");
-        assert_eq!(Provider::from_backend(&zorak, &endpoint::Endpoints::default(), &test_credentials()).unwrap().name(), "zorak");
+        assert_eq!(Provider::from_backend(&local, &endpoint::Endpoints::default(), &test_credentials()).unwrap().name(), "local");
     }
 
     #[test]

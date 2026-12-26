@@ -1133,7 +1133,7 @@ mod tests {
     /// then flushes — the only assertion CI can't make is "it sounded," so
     /// this just proves the whole path runs without panicking end to end.
     #[test]
-    #[ignore = "needs a real audio output device; run manually (e.g. on the zorak runner)"]
+    #[ignore = "needs a real audio output device; run manually on a host with one"]
     fn live_scheduler_thread_plays_and_flushes_without_panicking() {
         let bytes = test_wav_bytes();
         let control = OutputControl::new();

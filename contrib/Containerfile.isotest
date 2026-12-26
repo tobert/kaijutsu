@@ -2,7 +2,7 @@
 #
 # Deliberately near-empty: the kernel and test binaries are built on the
 # host and bind-mounted in at run time, so this image only has to supply a
-# userland whose glibc is >= the host's. Both dev machines (moltar, zorak)
+# userland whose glibc is >= the host's. The dev machines
 # run Arch, so an Arch base tracks close enough; contrib/isotest runs an
 # `ldd` preflight inside the container and fails loudly on skew rather
 # than letting a stale image produce confusing link errors.

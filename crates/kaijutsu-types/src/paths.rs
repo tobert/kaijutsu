@@ -110,7 +110,7 @@ pub fn midi_device_path(name: &str) -> String {
 }
 
 /// `/run/audio`'s node-directory encoding: a peer nick such as
-/// `"audio/moltar"` with every `/` replaced by `-`, giving `"audio-moltar"`.
+/// `"audio/studio"` with every `/` replaced by `-`, giving `"audio-studio"`.
 /// The nick's own `audio/` prefix already makes the directory name
 /// self-describing; this is the one place the encoding is defined, so a
 /// daemon's own node-directory name and a reader's lookup can never drift
@@ -318,6 +318,6 @@ mod tests {
         assert!(!is_config_doc_root("/etc"));
         assert!(!is_config_doc_root("/etc/passwd"));
         assert!(!is_config_doc_root(MIDI_RUN_ROOT), "the ephemeral presence tree is not a doc root");
-        assert!(!is_config_doc_root("/home/atobey/src/kaijutsu/notes.md"));
+        assert!(!is_config_doc_root("/home/user/src/kaijutsu/notes.md"));
     }
 }

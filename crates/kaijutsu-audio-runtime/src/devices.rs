@@ -405,8 +405,7 @@ impl MidiExclude {
 /// The rate audiod asks of every device that offers it. Rack gear and USB
 /// interfaces commonly run natively at 48 kHz and resample anything else
 /// (the bluebox plays only 48 kHz WAV files and its 44.1 kHz USB audio
-/// aliased before firmware 1.5.2). Its 44.1 kHz full-duplex wedged capture on
-/// spaceghost, 2026-12-19.
+/// aliased before firmware 1.5.2). Its 44.1 kHz full-duplex wedged capture.
 pub const PREFERRED_RATE: u32 = 48_000;
 
 /// The sample formats audiod opens streams in: PCM capture decodes these

@@ -73,7 +73,7 @@ mod tests {
         let session = ClaudeCodeSession::from_env(
             |name| match name {
                 "CLAUDE_CODE_SESSION_ID" => Some("70b2c659-f80b-43ad-9f85-53196913838f".into()),
-                "CLAUDE_PROJECT_DIR" => Some("/home/amy/src/kaijutsu".into()),
+                "CLAUDE_PROJECT_DIR" => Some("/work/kaijutsu".into()),
                 _ => None,
             },
             Some(PathBuf::from("/fallback")),
@@ -81,17 +81,17 @@ mod tests {
 
         assert_eq!(session.agent_name(), "claude-code");
         assert_eq!(session.session_id(), Some("70b2c659-f80b-43ad-9f85-53196913838f"));
-        assert_eq!(session.project_dir(), Some(Path::new("/home/amy/src/kaijutsu")));
+        assert_eq!(session.project_dir(), Some(Path::new("/work/kaijutsu")));
     }
 
     #[test]
     fn without_a_host_session_id_the_session_is_unknown() {
         let session = ClaudeCodeSession::from_env(
             |name| (name == "CLAUDE_CODE_SESSION_ID").then(|| "  ".into()),
-            Some(PathBuf::from("/home/amy/src/kaijutsu")),
+            Some(PathBuf::from("/work/kaijutsu")),
         );
 
         assert_eq!(session.session_id(), None);
-        assert_eq!(session.project_dir(), Some(Path::new("/home/amy/src/kaijutsu")));
+        assert_eq!(session.project_dir(), Some(Path::new("/work/kaijutsu")));
     }
 }

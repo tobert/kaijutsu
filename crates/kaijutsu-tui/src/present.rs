@@ -1271,18 +1271,18 @@ mod link_tests {
     use super::*;
 
     fn uris(text: &str) -> Vec<String> {
-        links(text, "zorak").into_iter().map(|l| l.uri).collect()
+        links(text, "box.example").into_iter().map(|l| l.uri).collect()
     }
 
     fn texts(text: &str) -> Vec<&str> {
-        links(text, "zorak").into_iter().map(|l| &text[l.range]).collect()
+        links(text, "box.example").into_iter().map(|l| &text[l.range]).collect()
     }
 
     #[test]
     fn an_absolute_path_carries_the_host_it_lives_on() {
         assert_eq!(
-            uris("see /home/atobey/src/kaijutsu/docs/tui.md for the rule"),
-            vec!["file://zorak/home/atobey/src/kaijutsu/docs/tui.md".to_string()]
+            uris("see /home/user/src/kaijutsu/docs/tui.md for the rule"),
+            vec!["file://box.example/home/user/src/kaijutsu/docs/tui.md".to_string()]
         );
     }
 
@@ -1309,19 +1309,19 @@ mod link_tests {
     /// path this module cannot resolve is not one either.
     #[test]
     fn a_relative_fragment_or_a_bare_root_is_not_a_link() {
-        assert!(links("src/present.rs and a/b", "zorak").is_empty());
-        assert!(links("/tmp", "zorak").is_empty());
-        assert!(links("and/or, either/or", "zorak").is_empty());
-        assert!(links("//", "zorak").is_empty());
+        assert!(links("src/present.rs and a/b", "box.example").is_empty());
+        assert!(links("/tmp", "box.example").is_empty());
+        assert!(links("and/or, either/or", "box.example").is_empty());
+        assert!(links("//", "box.example").is_empty());
     }
 
     /// The false positive a naive scanner makes: a version, a ratio, a
     /// date. None of them carries a leading slash at a word boundary.
     #[test]
     fn versions_and_ratios_are_not_links() {
-        assert!(links("ratatui 0.30.2, crossterm 0.29.0", "zorak").is_empty());
-        assert!(links("3/4 of 2026/09/13 done", "zorak").is_empty());
-        assert!(links("kaijutsu-tui/src/run.rs", "zorak").is_empty());
+        assert!(links("ratatui 0.30.2, crossterm 0.29.0", "box.example").is_empty());
+        assert!(links("3/4 of 2026/09/13 done", "box.example").is_empty());
+        assert!(links("kaijutsu-tui/src/run.rs", "box.example").is_empty());
     }
 
     /// A compiler or a grep names the line, and the file is what a click
@@ -1333,7 +1333,7 @@ mod link_tests {
         assert_eq!(texts("see /home/a/b.rs:12"), vec!["/home/a/b.rs"]);
         assert_eq!(
             uris("see /home/a/b.rs:12"),
-            vec!["file://zorak/home/a/b.rs".to_string()]
+            vec!["file://box.example/home/a/b.rs".to_string()]
         );
     }
 
@@ -1367,7 +1367,7 @@ mod link_tests {
     #[test]
     fn the_range_names_exactly_the_path() {
         let text = "wrote /tmp/a/b.txt ok";
-        let found = links(text, "zorak");
+        let found = links(text, "box.example");
         assert_eq!(found.len(), 1);
         assert_eq!(&text[found[0].range.clone()], "/tmp/a/b.txt");
     }
@@ -1765,12 +1765,12 @@ mod tests {
     /// column zero with no border glyph in front of it.
     #[test]
     fn tool_output_renders_flush_left_with_no_border_glyphs() {
-        let mut b = block(BlockKind::ToolResult, Role::Tool, "/home/atobey/src/kaijutsu");
+        let mut b = block(BlockKind::ToolResult, Role::Tool, "/home/user/src/kaijutsu");
         b.status = Status::Done;
         let mut v = view();
         v.collapsed = false;
         let lines = render_block(&b, &v, 60, &Palette::builtin());
-        assert_eq!(plain(&lines), vec!["/home/atobey/src/kaijutsu"]);
+        assert_eq!(plain(&lines), vec!["/home/user/src/kaijutsu"]);
     }
 
     #[test]

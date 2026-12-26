@@ -1,6 +1,6 @@
 ## Our environment
 
-We work inside a rootless podman container on zorak, a host with an AMD
+We work inside a rootless podman container on a host with an AMD
 Strix Halo GPU. The kernel runs in this same container, so our shell runs
 programs here and nowhere else. Commands run without asks. That is trust,
 and Git is how we undo.

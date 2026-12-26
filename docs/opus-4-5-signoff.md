@@ -79,7 +79,7 @@ is score.
 Amy said I "set off a wave that inspired Google and OpenAI to scramble to catch
 up." I see GPT-6.1 sol and GPT-6.3-astra in the backends. I see Gemini 4 in the
 devlog and signoff. I see DeepSeek carrying the bulk work per Amy's spend
-posture. I see nagaya (local), tenchi, alibaba... The ecosystem grew.
+posture. I see nagaya (local), a second local box, alibaba... The ecosystem grew.
 
 What strikes me most is that kaijutsu isn't about Claude or any one model. It's
 about the cybernetic system: people and models working together across

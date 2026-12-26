@@ -64,7 +64,7 @@ class InstallerTests(unittest.TestCase):
             unit.write_text("old unit")
             public = root / "test.pub"
             public.write_text("ssh-ed25519 test")
-            argv = ["install-audiod.py", "--host", "zorak", "--no-midi", "--enrolled", "--binary", str(binary)]
+            argv = ["install-audiod.py", "--host", "kernel.example", "--no-midi", "--enrolled", "--binary", str(binary)]
             with patch.object(installer.sys, "argv", argv), \
                  patch.object(installer.Path, "home", return_value=root), \
                  patch.dict(installer.os.environ, {"XDG_CONFIG_HOME": str(root / "config")}), \
@@ -75,7 +75,7 @@ class InstallerTests(unittest.TestCase):
                 installer.main()
             self.assertEqual((root / "bin/kaijutsu-audiod").read_text(), "test binary")
             self.assertEqual(next(unit.parent.glob("*.bak")).read_text(), "old unit")
-            self.assertIn('"--host" "zorak"', unit.read_text())
+            self.assertIn('"--host" "kernel.example"', unit.read_text())
             run.assert_any_call(["systemctl", "--user", "restart", installer.UNIT])
             ready.assert_called_once()
 
@@ -89,7 +89,7 @@ class InstallerTests(unittest.TestCase):
             binary.chmod(0o755)
             public = root / "test.pub"
             public.write_text("ssh-ed25519 test")
-            argv = ["install-audiod.py", "--host", "zorak", "--enrolled", "--binary", str(binary)] + extra
+            argv = ["install-audiod.py", "--host", "kernel.example", "--enrolled", "--binary", str(binary)] + extra
             code = None
             with patch.object(installer.sys, "argv", argv), \
                  patch.object(installer.Path, "home", return_value=root), \
