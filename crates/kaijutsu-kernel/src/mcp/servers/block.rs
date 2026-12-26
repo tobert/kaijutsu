@@ -1364,6 +1364,7 @@ mod tests {
                 last_activity_at: None,
                 promoted_at: None,
                 demoted_at: None,
+                pinned_slot: None,
                 paused_at: None,
                 origin_host: None,
                 performer: None,
