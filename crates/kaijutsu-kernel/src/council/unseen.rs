@@ -251,6 +251,51 @@ fn name_at(text: &str) -> &str {
     }
 }
 
+/// Programs a shell script runs by path, or hands a shell to read, past which
+/// none are named.
+const PATHS_NAMED: usize = 16;
+
+/// The programs `text` runs by path or hands a shell, when it is a shell
+/// script. The script is not parsed or followed: this reads the first words
+/// of each line's commands, so it can miss one and may list one too many.
+pub(crate) fn run_by_path(text: &str, language: Language) -> Vec<String> {
+    let shell = match language {
+        Language::Shell => true,
+        Language::Shebang => text.lines().next().is_some_and(|line| {
+            line.starts_with("#!") && line.split(['/', ' ']).any(|word| SHELLS.contains(&word))
+        }),
+        _ => false,
+    };
+    let mut found: Vec<String> = Vec::new();
+    if !shell {
+        return found;
+    }
+    for line in text.lines().filter(|line| !line.trim_start().starts_with('#')) {
+        for part in line.split([';', '&', '|', '(', ')', '`']) {
+            let mut words = part
+                .split_whitespace()
+                .map(|word| word.trim_matches(['"', '\'']))
+                .skip_while(|word| {
+                    matches!(*word, "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "exec" | "!" | "{" | "time")
+                        || word.split_once('=').is_some_and(|(name, _)| !name.contains('/'))
+                });
+            let Some(first) = words.next() else { continue };
+            let handed = SHELLS.contains(&base(first)) || first == "source" || first == ".";
+            let ran = match handed {
+                true => words.find(|word| !word.starts_with('-')),
+                false => (first.contains('/') && !installed(first)).then_some(first),
+            };
+            if let Some(ran) = ran
+                && found.len() < PATHS_NAMED
+                && !found.iter().any(|f| f == ran)
+            {
+                found.push(ran.to_string());
+            }
+        }
+    }
+    found
+}
+
 /// The environment variables `text`, a shell or python script, reads before
 /// it sets them itself, in order of first use. It reads words, not the
 /// language, so it may list a name too many.

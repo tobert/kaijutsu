@@ -330,7 +330,7 @@ One user message of named sections, in this order, the ones that change least fi
 | `# Script: <path>` | One per program text |
 | `# Not shown` | Each thing left out and why; absent when nothing is |
 
-A script is shown whether a word names its file or a host program's name finds it, outside the system's program directories, and so is the file `BASH_ENV` names. What runs and is not shown gets one line under `# Not shown`: a binary named by path or planted beside the work, a program not known to treat files as data that is given one, a Makefile or package.json its tool reads, a script an earlier program may change first. A judge's allow holds the run to the values of the variables above, set or unset.
+A script is shown whether a word names its file or a host program's name finds it, outside the system's program directories, and so is the file `BASH_ENV` names. What runs and is not shown gets one line under `# Not shown`: a binary named by path or planted beside the work, a program not known to treat files as data that is given one, a Makefile or package.json its tool reads, a script an earlier program may change first, and each program a shown shell script runs by path or hands a shell, which is not followed. A judge's allow holds the run to the values of the variables above, set or unset.
 
 A context bound to a remote workspace runs its programs through kaishd, so for such a command `# Stated bounds` says that, with the workspace root there, whether it may run programs, how the provider says it is confined, or that it is offline and the command cannot run now. `# Resolved by the kernel` lists the variables sent with it. No script is read from the kernel's host for it; each is named under `# Not shown`.
 

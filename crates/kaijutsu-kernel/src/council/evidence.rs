@@ -249,6 +249,9 @@ async fn read_scripts(
         }
         if language != Language::Kaish {
             out.variables.extend(unseen::variables_read(&text.text, language));
+            for ran in unseen::run_by_path(&text.text, language) {
+                not_shown.push(format!("{}, which {name} runs: its text is not shown", word(&ran)));
+            }
         }
         let limit = PROGRAM_CAP.min(SCRIPTS_SHOWN - used);
         if out.shown.len() == SCRIPTS || limit == 0 {

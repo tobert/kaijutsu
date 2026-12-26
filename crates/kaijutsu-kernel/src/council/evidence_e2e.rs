@@ -199,6 +199,30 @@ async fn a_program_that_is_not_shown_is_named() {
     rig.finish().await;
 }
 
+/// A shell script is not followed, so what it runs by path, or hands a
+/// shell, is named.
+#[tokio::test]
+async fn a_program_a_shown_shell_script_runs_is_named() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let dir = host_seat(&rig, &PROGRAMS).await;
+    dir.write("release.sh", "#!/bin/sh\necho RELEASE-BODY\n");
+    dir.write(
+        "deploy.sh",
+        "#!/bin/sh\n# ./commented.sh\nset -e\nif true; then ./release.sh --now; fi\nVERSION=2 ../tools/push && bash inner.sh\n\
+         . ./env.sh\n/usr/bin/env true\necho ./only-printed\n",
+    );
+    let (_, prompt) = judged(&rig, &sent, "bash deploy.sh").await;
+    let unseen = not_shown(&prompt);
+    for ran in ["./release.sh", "../tools/push", "inner.sh", "./env.sh"] {
+        let want = format!("{ran}, which {} runs: its text is not shown", dir.path("deploy.sh"));
+        assert!(unseen.contains(&want), "{ran}: {prompt}");
+    }
+    for quiet in ["commented", "/usr/bin/env", "only-printed"] {
+        assert!(!unseen.contains(quiet), "{quiet}: {unseen}");
+    }
+    rig.finish().await;
+}
+
 #[tokio::test]
 async fn a_script_an_earlier_program_may_change_says_so() {
     let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
