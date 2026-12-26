@@ -204,14 +204,26 @@ fn spawn_repl_interrupt(
 ) {
     tokio::task::spawn_local(async move {
         let result = actor.repl_interrupt(repl_id).await.map_err(|e| e.to_string());
-        let _ = tx.send(super::ReplLanded::Interrupted { result });
+        let _ = tx.send(super::ReplLanded::Interrupted { repl_id, result });
     });
 }
 
-/// Show an interrupt that did not reach the kernel.
-pub(super) fn land_repl_interrupt(app: &mut App, result: std::result::Result<bool, String>) {
-    if let Err(err) = result {
-        app.note(format!("repl interrupt failed: {err}"));
+/// How the note for an interrupt that did not reach the kernel begins.
+const INTERRUPT_FAILED: &str = "repl interrupt failed";
+
+/// Show an interrupt that did not reach the kernel, on the REPL that sent it,
+/// and take the note down once a later one arrives.
+pub(super) fn land_repl_interrupt(app: &mut App, repl_id: u64, result: std::result::Result<bool, String>) {
+    if app.repl.as_ref().is_none_or(|repl| repl.repl_id != repl_id) {
+        if let Err(err) = result {
+            tracing::warn!(repl_id, "{INTERRUPT_FAILED}, after that REPL was left: {err}");
+        }
+        return;
+    }
+    match result {
+        Err(err) => app.note(format!("{INTERRUPT_FAILED}: {err}")),
+        Ok(_) if app.notice().is_some_and(|n| n.starts_with(INTERRUPT_FAILED)) => app.clear_notice(),
+        Ok(_) => {}
     }
 }
 
@@ -533,14 +545,52 @@ mod tests {
             drop(commands);
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             spawn_repl_interrupt(actor, 7, tx);
-            let Some(super::super::ReplLanded::Interrupted { result }) = rx.recv().await else {
+            let Some(super::super::ReplLanded::Interrupted { repl_id, result }) = rx.recv().await else {
                 panic!("the interrupt's answer lands");
             };
-            let mut app = App::new("amy");
-            land_repl_interrupt(&mut app, result);
+            let mut app = app_with_repl(repl_id);
+            land_repl_interrupt(&mut app, repl_id, result);
             let note = app.notice().unwrap_or_default();
             assert!(note.starts_with("repl interrupt failed"), "{note:?}");
         });
+    }
+
+    fn app_with_repl(repl_id: u64) -> App {
+        let snapshot = kaijutsu_client::ReplSnapshot {
+            repl_id,
+            context_id: kaijutsu_types::ContextId::new(),
+            cwd: "/work".into(),
+            last_exit_code: 0,
+            entries: Vec::new(),
+            history: Vec::new(),
+            jobs: Vec::new(),
+        };
+        let mut app = App::new("amy");
+        app.repl = Some(crate::repl::ReplState::from_snapshot(snapshot, "kaijutsu-tui".into()));
+        app
+    }
+
+    #[test]
+    fn a_failed_interrupt_from_another_repl_is_not_shown() {
+        let mut app = app_with_repl(2);
+        land_repl_interrupt(&mut app, 1, Err("gone".into()));
+        assert_eq!(app.notice(), None);
+        app.repl = None;
+        land_repl_interrupt(&mut app, 2, Err("gone".into()));
+        assert_eq!(app.notice(), None, "the REPL was left");
+    }
+
+    #[test]
+    fn an_interrupt_that_arrives_clears_the_failure_note_and_no_other() {
+        let mut app = app_with_repl(1);
+        land_repl_interrupt(&mut app, 1, Err("gone".into()));
+        assert!(app.notice().is_some());
+        land_repl_interrupt(&mut app, 1, Ok(true));
+        assert_eq!(app.notice(), None);
+
+        app.note("kept");
+        land_repl_interrupt(&mut app, 1, Ok(true));
+        assert_eq!(app.notice(), Some("kept"));
     }
 
     #[tokio::test]

@@ -261,6 +261,7 @@ pub(super) enum ReplLanded {
         result: std::result::Result<kaijutsu_client::ReplExecReply, String>,
     },
     Interrupted {
+        repl_id: u64,
         result: std::result::Result<bool, String>,
     },
 }
@@ -408,8 +409,8 @@ async fn event_loop(
                             ls.frame.answer = true;
                         }
                     }
-                    ReplLanded::Interrupted { result } => {
-                        land_repl_interrupt(app, result);
+                    ReplLanded::Interrupted { repl_id, result } => {
+                        land_repl_interrupt(app, repl_id, result);
                         ls.frame.dirty = true;
                         ls.frame.answer = true;
                     }
