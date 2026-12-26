@@ -2783,6 +2783,34 @@ mod tests {
         assert_eq!(sched.snapshot_tracks()[0].period, Duration::from_secs(1));
     }
 
+    /// An estimate steers the track its sender is attached to, and no other.
+    #[tokio::test]
+    async fn a_clock_estimate_steers_only_its_senders_track() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let mut slaved = Vec::new();
+        for name in ["one", "two"] {
+            let ctx = ContextId::new();
+            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            let track = TrackId::new(name).unwrap();
+            arm_track_with_markers(&kernel, &track, 3);
+            sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+            sched.set_clock(&track, ClockKind::Modeled);
+            slaved.push((track, ctx));
+        }
+        let period = |sched: &BeatScheduler, track: &TrackId| {
+            sched.snapshot_tracks().into_iter().find(|s| &s.id == track).unwrap().period
+        };
+
+        for (turn, (track, ctx)) in slaved.iter().enumerate() {
+            sched.apply_clock_estimate(*ctx, 8.0, 2.4, epoch_now_ns(), "24:0");
+            assert_ne!(period(&sched, track), Duration::from_secs(1), "{track:?} takes its sender's tempo");
+            for (other, _) in &slaved[turn + 1..] {
+                assert_eq!(period(&sched, other), Duration::from_secs(1), "{other:?} has heard nothing");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn modeled_clock_play_and_rearm_land_on_the_masters_grid() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -2983,6 +3011,77 @@ mod tests {
         assert!(
             (700_000_000..=950_000_000).contains(&backdate_ns),
             "epoch should be backdated by ~0.8s of scheduler lateness, got {backdate_ns}ns"
+        );
+    }
+
+    /// [`ValidAbc`] that says it takes ten seconds, so its work starts before
+    /// the commit deadline.
+    struct SlowValidAbc;
+    impl Resolver for SlowValidAbc {
+        fn id(&self) -> ResolverId {
+            ValidAbc.id()
+        }
+        fn estimate_cost(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> Duration {
+            Duration::from_secs(10)
+        }
+        fn compute_basis(&self, p: &serde_json::Value, c: &dyn ResolverCtx) -> ContextHash {
+            ValidAbc.compute_basis(p, c)
+        }
+        fn resolve(&self, p: &serde_json::Value, c: &dyn ResolverCtx) -> kaijutsu_hyoushigi::ResolveFuture {
+            ValidAbc.resolve(p, c)
+        }
+    }
+
+    /// A cell committed ahead of the playhead is sent with the time still to
+    /// go until its tick, so a player sounds it on the beat.
+    #[tokio::test]
+    async fn a_cell_committed_ahead_is_cued_with_its_lead() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let track = TrackId::solo();
+        let tl = kernel.arm_track_timeline(
+            track.clone(),
+            TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(2) },
+            Tick::ZERO,
+        );
+        {
+            let mut g = tl.lock();
+            g.register_resolver(Box::new(SlowValidAbc));
+            g.schedule(Cell::deferred_on(
+                Span::instant(Tick::new(5)),
+                Recipe {
+                    resolver: ResolverId::new("valid_abc"),
+                    params: serde_json::Value::Null,
+                    query: ContextQuery::default(),
+                    fallback: Fallback::Skip,
+                },
+                track.clone(),
+                PrincipalId::beat(),
+            ))
+            .unwrap();
+        }
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let base = Instant::now();
+        sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+        let mut sub = kernel.block_flows().subscribe("block.render_cue");
+
+        sched.play(&track, base);
+        // Beats 1 to 4: the cell at tick 5 commits before the playhead reaches it.
+        let msg = (1..5)
+            .find_map(|beat| {
+                sched.fire_due(base + Duration::from_secs(beat));
+                sub.try_recv()
+            })
+            .expect("the cell commits ahead and is cued");
+        let BlockFlow::RenderCue { cue, .. } = msg.payload else { panic!("expected a render cue") };
+        assert_eq!(cue.onset_beat, Some(5.0));
+        // Tick 5 is five one-second beats after `base`; the cue was sent at
+        // some real instant after `base`.
+        assert!(
+            cue.lead > Duration::from_secs(4) && cue.lead <= Duration::from_secs(5),
+            "lead {:?}",
+            cue.lead
         );
     }
 
