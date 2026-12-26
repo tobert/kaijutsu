@@ -97,6 +97,7 @@ mod migrate_council_backends;
 mod migrate_context_shadows;
 mod migrate_shell_facade;
 mod migrate_cast;
+mod floor;
 mod migrate;
 #[cfg(test)]
 mod test_support;
