@@ -74,7 +74,7 @@ enum BindingCommand {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
         /// facade:* | admin | drive | fork | drift | transport | cc | listen |
         /// render | supervise | operator | config-write | exec | editor | system |
-        /// house | context-servers
+        /// house | catalog | context-servers
         cap: String,
         /// Target context: . (default) | .parent | <label> | <hex prefix>
         ctx: Option<String>,
@@ -821,6 +821,7 @@ pub(crate) fn cap_label(cap: &Capability) -> String {
         | Capability::Render
         | Capability::Operator
         | Capability::ConfigWrite
+        | Capability::Catalog
         | Capability::System
         | Capability::House
         | Capability::Supervise
@@ -1165,6 +1166,8 @@ mod tests {
         assert_eq!(cap_label(&Capability::Listen), "listen");
         assert_eq!(cap_label(&Capability::Render), "render");
         assert_eq!(parse_capability("operator").unwrap(), Capability::Operator);
+        assert_eq!(parse_capability("catalog").unwrap(), Capability::Catalog);
+        assert_eq!(cap_label(&Capability::Catalog), "catalog");
         assert_eq!(parse_capability("editor").unwrap(), Capability::Editor);
         assert_eq!(parse_capability("context-servers").unwrap(), Capability::ContextServers);
         assert_eq!(cap_label(&Capability::ContextServers), "context-servers");

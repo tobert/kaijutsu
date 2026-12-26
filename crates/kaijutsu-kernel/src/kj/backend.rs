@@ -320,6 +320,22 @@ impl TunableFlags {
     }
 }
 
+impl BackendCommand {
+    // Spell out every field so adding a new flag requires a catalog decision.
+    fn catalog_update(&self) -> bool {
+        let Self::Model(BackendModelCommand::Set {
+            backend: _, model: _, context_window, extra: None,
+            tunables: TunableFlags {
+                max_tokens, effort, thinking_budget, thinking_style, clear,
+                temperature: None, top_p: None, embedding_profile: None,
+            },
+        }) = self else { return false };
+        (context_window.is_some() || max_tokens.is_some() || effort.is_some()
+            || thinking_budget.is_some() || thinking_style.is_some() || !clear.is_empty())
+            && clear.iter().all(|field| matches!(field.as_str(), "max-tokens" | "effort" | "thinking-budget" | "thinking-style"))
+    }
+}
+
 /// One model row for a person: its window, then each tunable it sets. An
 /// unset tunable is not listed.
 fn model_summary(m: &BackendModelRow) -> String {
@@ -351,19 +367,32 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
 
-        // Which model runs every turn is exactly what `config-write` exists to
-        // protect (it used to gate `kj config set models.toml`); list/show stay
-        // ungated, discovery is not escalation.
+        use crate::mcp::Capability;
         let mutating =
             !matches!(parsed.command, BackendCommand::List | BackendCommand::Show { .. } | BackendCommand::Decide { .. });
         // A sign-in changes no backend row, so it reloads nothing.
         let reloads = mutating
             && !matches!(parsed.command, BackendCommand::Login { .. } | BackendCommand::Logout { .. });
-        if mutating
-            && let Err(denied) =
-                self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "backend")
-        {
-            return denied;
+        let ordinary_access = || {
+            self.require_non_catalog_entry(caller, "backend")?;
+            if mutating {
+                self.require_cap(caller, Capability::ConfigWrite, "backend")?;
+            }
+            Ok(())
+        };
+        let mut catalog_guardians = None;
+        if !matches!(parsed.command, BackendCommand::List) && let Err(denied) = ordinary_access() {
+            if !parsed.command.catalog_update() || self.require_cap(caller, Capability::Catalog, "backend").is_err() {
+                return denied;
+            }
+            let config = match super::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await {
+                Ok(config) => config,
+                Err(e) => return KjResult::Err(format!("kj backend model set: cannot check guardians in gate.toml: {e}")),
+            };
+            if let Err(denied) = self.require_cap(caller, Capability::Catalog, "backend") {
+                return denied;
+            }
+            catalog_guardians = Some(config.referenced_guardian_characters().into_iter().map(|(_, name)| name).collect::<Vec<_>>());
         }
 
         // Set aside so the post-reload registration check below (the
@@ -433,7 +462,7 @@ impl KjDispatcher {
                 .await
             }
             BackendCommand::Remove { name } => self.backend_remove(&name).await,
-            BackendCommand::Model(cmd) => self.backend_model(cmd),
+            BackendCommand::Model(cmd) => self.backend_model(cmd, catalog_guardians.as_deref()),
         };
 
         if reloads && matches!(result, KjResult::Ok { .. }) {
@@ -980,7 +1009,7 @@ impl KjDispatcher {
         }
     }
 
-    fn backend_model(&self, cmd: BackendModelCommand) -> KjResult {
+    fn backend_model(&self, cmd: BackendModelCommand, catalog_guardians: Option<&[String]>) -> KjResult {
         let db = self.kernel_db().lock();
         match cmd {
             BackendModelCommand::Set {
@@ -1010,6 +1039,22 @@ impl KjDispatcher {
                     Ok(rows) => rows.into_iter().find(|r| r.model_id == model),
                     Err(e) => return KjResult::Err(format!("kj backend model set: {e}")),
                 };
+                // Keep the existence and live guardian checks under the same
+                // database lock as the upsert, even with no gate-file defaults.
+                if let Some(configured) = catalog_guardians {
+                    if existing.is_none() {
+                        return KjResult::Err(format!(
+                            "kj backend model set: catalog only updates existing model rows; {backend}/{model} has none"
+                        ));
+                    }
+                    match db.guardian_using_model(b.backend_id, &model, configured) {
+                        Ok(Some(name)) => return KjResult::Err(format!(
+                            "kj backend model set: catalog cannot change {backend}/{model}, used by guardian '{name}'"
+                        )),
+                        Ok(None) => {}
+                        Err(e) => return KjResult::Err(format!("kj backend model set: cannot check guardian bindings: {e}")),
+                    }
+                }
                 let mut row = existing.unwrap_or_else(|| BackendModelRow {
                     backend_id: b.backend_id,
                     model_id: model.clone(),

@@ -235,6 +235,12 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
 
+        if !matches!(parsed.command, CharacterCommand::List { .. } | CharacterCommand::Show { .. })
+            && let Err(denied) = self.require_non_catalog_entry(caller, "character")
+        {
+            return denied;
+        }
+
         // Mutating verbs need the same admin-shaped gate the model
         // configuration writes use — minting, re-rooting, or retiring an identity is global,
         // cross-context state, not something a context should be able to do
@@ -280,6 +286,9 @@ impl KjDispatcher {
         else {
             return None;
         };
+        if let Err(denied) = self.require_non_catalog_entry(caller, "character") {
+            return Some(denied);
+        }
         if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "character") {
             return Some(denied);
         }
