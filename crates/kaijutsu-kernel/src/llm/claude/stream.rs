@@ -328,7 +328,7 @@ impl StateMachine {
                 out
             }
             ClaudeSseEvent::Error(e) => vec![StreamEvent::Error(
-                StreamError::new(e.error.class().stream_kind(), e.error.message.clone())
+                StreamError::new(e.error.stream_kind(), e.error.message.clone())
                     .with_request_id(e.request_id),
             )],
             ClaudeSseEvent::Ping => vec![],

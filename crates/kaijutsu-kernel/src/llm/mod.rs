@@ -593,6 +593,7 @@ impl From<StreamError> for LlmError {
             StreamErrorKind::RateLimited => LlmError::RateLimited(detail),
             StreamErrorKind::Auth => LlmError::AuthError(detail),
             StreamErrorKind::InvalidRequest => LlmError::InvalidRequest(detail),
+            StreamErrorKind::ContextFull => LlmError::ContextFull(detail),
             StreamErrorKind::Billing => LlmError::InsufficientBalance(detail),
             StreamErrorKind::Transport => LlmError::NetworkError(detail),
             StreamErrorKind::Truncated(_) => LlmError::CompletionError(detail),

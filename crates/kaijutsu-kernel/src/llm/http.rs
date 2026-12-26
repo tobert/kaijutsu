@@ -109,6 +109,14 @@ pub(crate) async fn error_for_status(
     }
 }
 
+/// Whether a provider's message says the prompt fills the context window, for
+/// the providers that name it only there.
+pub(crate) fn says_context_full(message: &str) -> bool {
+    let said = message.to_ascii_lowercase();
+    said.contains("prompt is too long")
+        || (said.contains("input token count") && said.contains("exceeds the maximum number of tokens"))
+}
+
 /// The [`LlmError`] for a refused request. `codes` are the error's `code` and
 /// `type` where the provider names them.
 ///
@@ -119,14 +127,9 @@ pub(crate) async fn error_for_status(
 /// (N) exceeds the maximum number of tokens allowed (M).").
 fn status_error(status: u16, detail: String, codes: &[String]) -> LlmError {
     let names = |wanted: &[&str]| codes.iter().any(|c| wanted.contains(&c.as_str()));
-    let says_full = || {
-        let said = detail.to_ascii_lowercase();
-        said.contains("prompt is too long")
-            || (said.contains("input token count") && said.contains("exceeds the maximum number of tokens"))
-    };
     if names(&["insufficient_quota", "billing_error"]) {
         LlmError::InsufficientBalance(detail)
-    } else if names(&["context_length_exceeded"]) || (status == 400 && says_full()) {
+    } else if names(&["context_length_exceeded"]) || (status == 400 && says_context_full(&detail)) {
         LlmError::ContextFull(detail)
     } else {
         LlmError::from_http_status(status, detail)

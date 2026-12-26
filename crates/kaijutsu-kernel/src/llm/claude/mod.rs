@@ -677,4 +677,18 @@ data: {\"type\":\"message_stop\"}
         assert!(matches!(err, LlmError::InvalidRequest(_)), "{err:?}");
     }
 
+
+    /// A full context named by an error event is the same error a refused
+    /// request gets.
+    #[tokio::test]
+    async fn a_full_context_inside_a_stream_is_context_full() {
+        use kaijutsu_council::test_server::{serve, sse};
+        let event = sse("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 250000 tokens > 200000 maximum\"}}\n\n");
+        let (base, _) = serve(vec![event]).await;
+        let client = Client::new("k").unwrap().with_base_url(&base);
+        let mut stream = client.stream(BuildOpts::new("claude-sonnet-4-6", 1024), vec![Message::user("hi")]).await.unwrap();
+        let Some(StreamEvent::Error(error)) = stream.next_event().await else { panic!("expected an error") };
+        let error = LlmError::from(error);
+        assert!(matches!(&error, LlmError::ContextFull(m) if m.contains("250000")), "{error:?}");
+    }
 }

@@ -500,8 +500,8 @@ pub fn error_kind(code: &str) -> StreamErrorKind {
         "subscription_sharing_unsupported_capability"
         | "subscription_sharing_route_not_supported"
         | "invalid_request_error"
-        | "invalid_prompt"
-        | "context_length_exceeded" => StreamErrorKind::InvalidRequest,
+        | "invalid_prompt" => StreamErrorKind::InvalidRequest,
+        "context_length_exceeded" => StreamErrorKind::ContextFull,
         "rate_limit_exceeded" | "rate_limit_error" => StreamErrorKind::RateLimited,
         "server_error" | "internal_error" => StreamErrorKind::ServerError,
         other => StreamErrorKind::Unknown(other.to_string()),
@@ -980,5 +980,13 @@ mod tests {
         let out = run(vec![json!({ "type": "error", "code": "subscription_sharing_usage_unavailable", "message": "busy" })]);
         assert!(matches!(&out[0], StreamEvent::Error(e) if e.kind == StreamErrorKind::Overloaded), "{out:?}");
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_full_context_failure_is_context_full() {
+        let out = run(vec![json!({ "type": "response.failed", "response": { "error": { "code": "context_length_exceeded", "message": "too long" } } })]);
+        let Some(StreamEvent::Error(error)) = out.first() else { panic!("{out:?}") };
+        let error = crate::llm::LlmError::from(error.clone());
+        assert!(matches!(error, crate::llm::LlmError::ContextFull(_)), "{error:?}");
     }
 }

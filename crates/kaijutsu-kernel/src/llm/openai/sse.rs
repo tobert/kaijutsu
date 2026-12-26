@@ -62,6 +62,8 @@ fn stream_error(error: &serde_json::Value) -> StreamError {
     }
     let name = |field| error.get(field).and_then(|v| v.as_str());
     let kind = match name("type").or_else(|| name("code")) {
+        // Named by `code` beside a `type` of `invalid_request_error`.
+        _ if name("code") == Some("context_length_exceeded") => StreamErrorKind::ContextFull,
         Some("server_error" | "internal_error") => StreamErrorKind::ServerError,
         Some("rate_limit_error" | "rate_limit_exceeded") => StreamErrorKind::RateLimited,
         Some("overloaded_error" | "engine_overloaded_error") => StreamErrorKind::Overloaded,
@@ -288,5 +290,14 @@ data: [DONE]
     async fn a_null_error_key_is_an_ordinary_chunk() {
         let events = parse_all("data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n").await;
         assert!(matches!(&events[0], Ok(OpenAiSseEvent::Chunk(_))), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_full_context_error_in_a_stream_is_context_full() {
+        let payload = "data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"maximum context length is 8192 tokens\"}}\n\n";
+        let events = parse_all(payload).await;
+        let Some(Ok(OpenAiSseEvent::Error(error))) = events.into_iter().next() else { panic!("expected an error") };
+        let error = crate::llm::LlmError::from(error);
+        assert!(matches!(error, crate::llm::LlmError::ContextFull(_)), "{error:?}");
     }
 }

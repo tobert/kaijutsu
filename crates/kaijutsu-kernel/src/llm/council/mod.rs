@@ -209,7 +209,8 @@ fn error_kind(e: &CouncilError) -> StreamErrorKind {
         CouncilError::Timeout => Timeout,
         CouncilError::Transport(_) | CouncilError::Truncated(_) => Transport,
         CouncilError::Decode { .. } | CouncilError::SpecIdMismatch { .. } => Protocol,
-        CouncilError::Request(_) | CouncilError::ContextFull { .. } => InvalidRequest,
+        CouncilError::Request(_) => InvalidRequest,
+        CouncilError::ContextFull { .. } => ContextFull,
         CouncilError::Status { status, .. } => status_kind(*status),
         // A council error event names a type, which `status` maps to the status it stands for.
         CouncilError::Stream { .. } => e.status().map_or(ServerError, status_kind),
@@ -1610,4 +1611,11 @@ mod tests {
         assert!(error.transport_eof, "{error:?}");
     }
 
+
+    #[test]
+    fn a_full_context_in_a_council_stream_is_context_full() {
+        let full = CouncilError::ContextFull { message: "17760 of 16384".into(), body: String::new(), request_id: None };
+        let error = LlmError::from(crate::llm::stream::StreamError::new(error_kind(&full), "17760 of 16384"));
+        assert!(matches!(error, LlmError::ContextFull(_)), "{error:?}");
+    }
 }

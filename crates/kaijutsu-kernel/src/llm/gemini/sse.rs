@@ -52,7 +52,12 @@ pub fn decode_event(event: &eventsource_stream::Event) -> Result<Option<GeminiSs
     }
 
     if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(data) {
-        let kind = error_kind_for(env.error.code, env.error.status.as_deref());
+        let kind = match error_kind_for(env.error.code, env.error.status.as_deref()) {
+            StreamErrorKind::InvalidRequest if crate::llm::http::says_context_full(&env.error.message) => {
+                StreamErrorKind::ContextFull
+            }
+            kind => kind,
+        };
         return Ok(Some(GeminiSseEvent::Error(StreamError::new(kind, env.error.message))));
     }
 
@@ -96,5 +101,13 @@ mod tests {
         let ev = decode_event(&sse_event(raw)).unwrap().unwrap();
         let GeminiSseEvent::Error(err) = ev else { panic!("expected error") };
         assert_eq!(err.kind, StreamErrorKind::RateLimited);
+    }
+
+    #[test]
+    fn a_full_context_error_in_a_stream_is_context_full() {
+        let raw = r#"{"error":{"code":400,"message":"The input token count (40000) exceeds the maximum number of tokens allowed (35868).","status":"INVALID_ARGUMENT"}}"#;
+        let GeminiSseEvent::Error(error) = decode_event(&sse_event(raw)).unwrap().unwrap() else { panic!("expected error") };
+        let error = crate::llm::LlmError::from(error);
+        assert!(matches!(error, crate::llm::LlmError::ContextFull(_)), "{error:?}");
     }
 }

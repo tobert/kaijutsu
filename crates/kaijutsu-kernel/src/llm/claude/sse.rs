@@ -277,6 +277,17 @@ impl SseErrorBody {
     pub fn class(&self) -> ApiErrorKind {
         ApiErrorKind::parse(&self.kind)
     }
+
+    /// The stream error kind this error becomes. A full context is named only
+    /// in the message of an invalid request.
+    pub fn stream_kind(&self) -> StreamErrorKind {
+        match self.class() {
+            ApiErrorKind::InvalidRequest if crate::llm::http::says_context_full(&self.message) => {
+                StreamErrorKind::ContextFull
+            }
+            class => class.stream_kind(),
+        }
+    }
 }
 
 /// Errors from the SSE layer.

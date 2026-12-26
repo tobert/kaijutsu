@@ -199,6 +199,9 @@ pub enum StreamErrorKind {
     Auth,
     /// The provider rejected the request.
     InvalidRequest,
+    /// The prompt fills the model's context window. The same history fails the
+    /// same way until it gets smaller.
+    ContextFull,
     /// The account cannot pay for the request.
     Billing,
     /// The connection failed while the stream was open.
@@ -224,6 +227,7 @@ impl StreamErrorKind {
             | Self::Truncated(_)
             | Self::Auth
             | Self::InvalidRequest
+            | Self::ContextFull
             | Self::Billing
             | Self::Protocol
             | Self::Unknown(_) => RetryDisposition::Permanent,
@@ -250,6 +254,7 @@ impl StreamErrorKind {
             Self::Truncated(reason) | Self::Unknown(reason) => reason,
             Self::Auth => "authentication_error",
             Self::InvalidRequest => "invalid_request_error",
+            Self::ContextFull => "context_length_exceeded",
             Self::Billing => "billing_error",
             Self::Transport => "transport",
             Self::Protocol => "protocol",
