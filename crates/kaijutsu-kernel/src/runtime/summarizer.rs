@@ -19,6 +19,7 @@ use std::time::Duration;
 use kaijutsu_types::{BlockId, BlockKind, ContentType, ContextId, PrincipalId, Role, Status, TurnId};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::llm::stream::SpentUsage;
 use crate::Kernel;
 use crate::flows::TurnStopReason;
 use crate::kernel_db::{ContextPlacement, KernelDb, KernelDbResult, TurnStart};
@@ -199,11 +200,33 @@ impl OpenSummarizerTurn {
         self.turn_id
     }
 
-    fn finish(mut self, stop_reason: &str) -> KernelDbResult<()> {
+    /// Record what the call spent. A refused write is logged: the gloss goes
+    /// on, and the log is all that says the tokens were not counted.
+    fn record_spend(&self, provider: &str, model: &str, spent: &SpentUsage) {
+        if let Err(error) = crate::runtime::llm_stream::record_turn_spend(
+            &self.db,
+            Some(self.turn_id),
+            "summarize",
+            provider,
+            model,
+            spent.input_tokens,
+            spent.output_tokens,
+            &spent.extra,
+        ) {
+            tracing::error!(turn_id = %self.turn_id.to_hex(), %error, "summarizer usage was not recorded");
+        }
+    }
+
+    fn finish(mut self, stop_reason: &str) {
         self.open = false;
-        self.db
-            .lock()
-            .finish_turn(self.turn_id, kaijutsu_types::now_millis() as i64, stop_reason)
+        self.close(stop_reason);
+    }
+
+    fn close(&self, stop_reason: &str) {
+        let now = kaijutsu_types::now_millis() as i64;
+        if let Err(error) = self.db.lock().finish_turn(self.turn_id, now, stop_reason) {
+            tracing::error!(turn_id = %self.turn_id.to_hex(), %error, "summarizer turn was not closed");
+        }
     }
 }
 
@@ -212,11 +235,7 @@ impl Drop for OpenSummarizerTurn {
         if !self.open {
             return;
         }
-        let cancelled = TurnStopReason::Cancelled { immediate: true }.as_str();
-        let _ = self
-            .db
-            .lock()
-            .finish_turn(self.turn_id, kaijutsu_types::now_millis() as i64, cancelled);
+        self.close(TurnStopReason::Cancelled { immediate: true }.as_str());
     }
 }
 
@@ -394,39 +413,21 @@ pub fn spawn_tool_call_gloss(
             Ok(Ok(r)) => r,
             Ok(Err(err)) => {
                 if let Some(usage) = &err.usage {
-                    let _ = crate::runtime::llm_stream::record_turn_spend(
-                        kernel.kernel_db(),
-                        Some(turn_id),
-                        "summarize",
-                        provider.name(),
-                        &target.model,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        &usage.extra,
-                    );
+                    turn_row.record_spend(provider.name(), &target.model, usage);
                 }
-                let _ = turn_row.finish("failed");
+                turn_row.finish("failed");
                 tracing::debug!(%context_id, backend = %target.backend, model = %target.model, error = %err.error, "tool call summarizer skipped");
                 return;
             }
             Err(_) => {
-                let _ = turn_row.finish("failed");
+                turn_row.finish("failed");
                 tracing::debug!(%context_id, backend = %target.backend, model = %target.model, "tool call summarizer timed out");
                 return;
             }
         };
-        let _ = crate::runtime::llm_stream::record_turn_spend(
-            kernel.kernel_db(),
-            Some(turn_id),
-            "summarize",
-            provider.name(),
-            &target.model,
-            reply.usage.input_tokens,
-            reply.usage.output_tokens,
-            &reply.usage.extra,
-        );
+        turn_row.record_spend(provider.name(), &target.model, &reply.usage);
         let stop_reason = crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref());
-        let _ = turn_row.finish(stop_reason.as_str());
+        turn_row.finish(stop_reason.as_str());
         let Some(gloss) = clean_gloss(&reply.text, 42) else {
             return;
         };
@@ -587,39 +588,21 @@ pub fn spawn_user_prompt_gloss(
             Ok(Ok(r)) => r,
             Ok(Err(err)) => {
                 if let Some(usage) = &err.usage {
-                    let _ = crate::runtime::llm_stream::record_turn_spend(
-                        kernel.kernel_db(),
-                        Some(turn_id),
-                        "summarize",
-                        provider.name(),
-                        &target.model,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        &usage.extra,
-                    );
+                    turn_row.record_spend(provider.name(), &target.model, usage);
                 }
-                let _ = turn_row.finish("failed");
+                turn_row.finish("failed");
                 tracing::debug!(%context_id, backend = %target.backend, model = %target.model, error = %err.error, "prompt summarizer skipped");
                 return;
             }
             Err(_) => {
-                let _ = turn_row.finish("failed");
+                turn_row.finish("failed");
                 tracing::debug!(%context_id, backend = %target.backend, model = %target.model, "prompt summarizer timed out");
                 return;
             }
         };
-        let _ = crate::runtime::llm_stream::record_turn_spend(
-            kernel.kernel_db(),
-            Some(turn_id),
-            "summarize",
-            provider.name(),
-            &target.model,
-            reply.usage.input_tokens,
-            reply.usage.output_tokens,
-            &reply.usage.extra,
-        );
+        turn_row.record_spend(provider.name(), &target.model, &reply.usage);
         let stop_reason = crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref());
-        let _ = turn_row.finish(stop_reason.as_str());
+        turn_row.finish(stop_reason.as_str());
         if let Some(gloss) = clean_gloss(&reply.text, 56) {
             let _ = kernel.blocks().update_summary(context_id, &user_block_id, |prev| {
                 if prev.is_some_and(|s| !s.is_empty()) {
@@ -1265,4 +1248,24 @@ mod tests {
         assert!(!changed);
         assert_eq!(ops_after, ops_before);
     }
+    /// A summarizer's turn row that cannot be closed stays open; the log
+    /// says so, also when the call is dropped part-way.
+    ///
+    /// Falsified by a refused write that leaves no line.
+    #[tokio::test]
+    async fn a_turn_row_that_cannot_be_closed_is_logged() {
+        let (kernel, ctx, performer, _sent) = setup_fixture(true, false, MockClient::new("x")).await;
+        let row = OpenSummarizerTurn::begin(kernel.kernel_db(), ctx, performer, "glosser", "luna-mini").unwrap();
+        kernel.kernel_db().lock().conn_for_ledger()
+            .execute_batch("CREATE TRIGGER refuse_finish BEFORE UPDATE ON turns BEGIN SELECT RAISE(ABORT, 'refused'); END")
+            .unwrap();
+        crate::test_logs::pin_interest();
+        let (logs, guard) = crate::test_logs::capture_logs();
+        drop(row);
+        drop(guard);
+        let logs = logs.text();
+        assert!(logs.contains("summarizer turn was not closed") && logs.contains("refused"), "{logs}");
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
 }
