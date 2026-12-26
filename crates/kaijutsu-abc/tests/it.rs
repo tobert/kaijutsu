@@ -27,6 +27,7 @@ mod time_map;
 mod symbol_lines;
 mod transcribe;
 mod tuplet_members;
+mod tuplet_playback;
 mod voice_overlay;
 
 /// Every `tests/*.rs` file is either a `mod` above or a `[[test]]` path in `Cargo.toml`.

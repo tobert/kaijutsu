@@ -24,7 +24,8 @@ fn marks_between_the_notes_do_not_use_up_places() {
 
 #[test]
 fn a_grace_run_inside_a_tuplet_does_not_use_up_a_place() {
-    assert_eq!(onsets("(3{g}abc"), [0, 320, 640, 960]);
+    // The grace note sounds at 0 and takes its 60 ticks from `a`.
+    assert_eq!(onsets("(3{g}abc"), [0, 60, 320, 640, 960]);
 }
 
 #[test]

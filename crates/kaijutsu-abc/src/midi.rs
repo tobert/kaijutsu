@@ -48,8 +48,7 @@ pub(crate) fn pitch_offset(header: &crate::ast::Header, voice: &Voice) -> i16 {
 /// Play a run of gracenotes just before their principal note, stealing their
 /// time from it so the beat grid is preserved (ABC v2.1 §4.20). Each grace gets
 /// ~1/8 of a unit note, but the run is capped at half the principal's duration.
-/// Returns the ticks stolen (to subtract from the principal). `channel` lets the
-/// single-track and per-voice paths share this.
+/// Returns the ticks stolen (to subtract from the principal).
 // MIDI-emission state falls into three groups (the writer + notes to emit,
 // bar timing/key context, and per-call MIDI knobs) with no natural shared
 // owner — a params struct would just rename this list.
@@ -62,7 +61,6 @@ fn play_grace_run(
     bar_accidentals: &HashMap<NoteName, Accidental>,
     pitch_offset: i16,
     velocity: u8,
-    channel: u8,
 ) -> u32 {
     let count = graces.len() as u32;
     if count == 0 {
@@ -73,7 +71,7 @@ fn play_grace_run(
     for g in graces {
         let acc = effective_accidental(g.pitch, g.accidental, bar_accidentals, None);
         let pitch = apply_pitch_offset(midi_pitch_with_accidental(g.pitch, g.octave, acc), pitch_offset);
-        writer.note_channel(pitch, velocity, each, channel);
+        writer.note(pitch, velocity, each);
     }
     each * count
 }
@@ -269,232 +267,203 @@ fn build_single_track_writer(tune: &Tune, params: &MidiParams) -> MidiWriter {
         writer.program_change(program);
     }
 
-    // Compute key signature accidentals
-    let key_accidentals = compute_key_accidentals(&tune.header.key);
-
-    // Compute ticks per unit note
-    let unit_length = tune.header.unit_length.unwrap_or_default();
-    let unit_ticks = compute_unit_ticks(&unit_length, params.ticks_per_beat);
-
     // Process all voices (merge into single track for format 0). Every voice
     // starts at tick 0 so the voices sound together.
     for voice in &tune.voices {
         writer.current_tick = 0;
-        // Get pitch offset from voice properties (transpose, octave)
-        let pitch_offset = pitch_offset(&tune.header, voice);
-
-        // Strip slur grouping (MIDI-irrelevant), then expand repeats.
-        let flat = flatten_slurs(&voice.elements);
-        let elements = expand_repeats(&flat);
-
-        // Bar-scoped accidentals reset at each bar line
-        let mut bar_accidentals = key_accidentals.clone();
-
-        // Track held (tied) notes: midi_pitch -> accumulated ticks
-        let mut held_notes: HashMap<u8, u32> = HashMap::new();
-        // Accidental carried by a tie to the next same-pitch note, so it stays
-        // valid across the bar-line accidental reset (§4.2). Keyed (letter, octave).
-        let mut tie_carry: HashMap<(NoteName, i8), Accidental> = HashMap::new();
-        // Key/length/meter, mutated by inline `[K:]`/`[L:]`/`[M:]` fields (§3.2).
-        let mut voice_key_acc = key_accidentals.clone();
-        let mut unit_ticks = unit_ticks;
-        let mut cur_meter = tune.header.meter.clone();
-        // Gracenotes buffered until their principal note arrives (§4.20).
-        let mut pending_grace: Vec<Note> = Vec::new();
-
-        for element in &elements {
-            match element {
-                Element::Note(note) => {
-                    // Resolve the accidental (own > bar > tie-carry), then pitch.
-                    let carried = tie_carry.remove(&(note.pitch, note.octave));
-                    let eff_acc =
-                        effective_accidental(note.pitch, note.accidental, &bar_accidentals, carried);
-                    let base_pitch = midi_pitch_with_accidental(note.pitch, note.octave, eff_acc);
-                    let midi_pitch = apply_pitch_offset(base_pitch, pitch_offset);
-                    let mut ticks = note.duration.to_ticks(unit_ticks);
-
-                    // Sound any buffered gracenotes, stealing their time from
-                    // this principal note so the beat grid stays intact.
-                    if !pending_grace.is_empty() {
-                        let stolen = play_grace_run(
-                            &mut writer,
-                            &pending_grace,
-                            ticks,
-                            unit_ticks,
-                            &bar_accidentals,
-                            pitch_offset,
-                            params.velocity,
-                            channel,
-                        );
-                        ticks = ticks.saturating_sub(stolen);
-                        pending_grace.clear();
-                    }
-
-                    if let Some(held_ticks) = held_notes.remove(&midi_pitch) {
-                        // Continue a tied note - add duration, advance time
-                        writer.advance(ticks);
-                        if note.tie {
-                            // Still tied, keep accumulating
-                            held_notes.insert(midi_pitch, held_ticks + ticks);
-                        } else {
-                            // Tie ends here - emit note off
-                            writer.note_off(midi_pitch);
-                        }
-                    } else if note.tie {
-                        // Start a new tied note
-                        writer.note_on(midi_pitch, params.velocity);
-                        writer.advance(ticks);
-                        held_notes.insert(midi_pitch, ticks);
-                    } else {
-                        // Regular note, emit immediately
-                        writer.note(midi_pitch, params.velocity, ticks);
-                    }
-
-                    // A tie carries the effective accidental to the next note.
-                    if note.tie
-                        && let Some(acc) = eff_acc
-                    {
-                        tie_carry.insert((note.pitch, note.octave), acc);
-                    }
-
-                    // Update bar accidentals if note has explicit accidental
-                    if let Some(acc) = note.accidental {
-                        bar_accidentals.insert(note.pitch, acc);
-                    }
-                }
-
-                Element::Chord(chord) => {
-                    let mut ticks = chord.duration.to_ticks(unit_ticks);
-
-                    // Gracenotes ornament the chord too; steal from its duration.
-                    if !pending_grace.is_empty() {
-                        let stolen = play_grace_run(
-                            &mut writer,
-                            &pending_grace,
-                            ticks,
-                            unit_ticks,
-                            &bar_accidentals,
-                            pitch_offset,
-                            params.velocity,
-                            channel,
-                        );
-                        ticks = ticks.saturating_sub(stolen);
-                        pending_grace.clear();
-                    }
-
-                    play_chord(
-                        &mut writer,
-                        chord,
-                        ticks,
-                        &mut bar_accidentals,
-                        pitch_offset,
-                        params.velocity,
-                        channel,
-                        &mut held_notes,
-&mut tie_carry,
-                    );
-                }
-
-                Element::Rest(rest) => {
-                    if let Some(bars) = rest.multi_measure {
-                        let ticks_per_bar =
-                            meter_bar_ticks(cur_meter.as_ref(), params.ticks_per_beat);
-                        writer.advance(ticks_per_bar * bars as u32);
-                    } else {
-                        let ticks = rest.duration.to_ticks(unit_ticks);
-                        writer.advance(ticks);
-                    }
-                }
-
-                Element::Bar(_) => {
-                    // Reset bar accidentals to the (possibly inline-changed) key.
-                    bar_accidentals = voice_key_acc.clone();
-                }
-
-                // Mid-tune inline field changes (§3.2): K: swaps the signature,
-                // L: the unit length, M: the meter (multi-measure-rest length).
-                Element::InlineField(field) => match field.field_type {
-                    'K' if crate::parser::key::names_key(&field.value) => {
-                        voice_key_acc = inline_key_accidentals(&field.value);
-                        bar_accidentals = voice_key_acc.clone();
-                    }
-                    'L' => {
-                        if let Some(ul) = inline_unit_length(&field.value) {
-                            unit_ticks = compute_unit_ticks(&ul, params.ticks_per_beat);
-                        }
-                    }
-                    'M' => cur_meter = Some(inline_meter(&field.value)),
-                    _ => {}
-                },
-
-                Element::GraceNotes { notes, .. } => {
-                    // Buffer until the principal note/chord steals their time.
-                    pending_grace = notes.clone();
-                }
-
-                Element::Tuplet(tuplet) => {
-                    // Each inner element's duration scales by q/p. Notes, rests
-                    // AND chords all participate — a dropped rest/chord would
-                    // shorten the tuplet and start later notes early (ABC §4.13).
-                    let (q, p) = (tuplet.q as u32, (tuplet.p as u32).max(1)); // p=0 only on malformed input
-                    for elem in &tuplet.elements {
-                        match elem {
-                            Element::Note(note) => {
-                                let base_pitch = note_to_midi_pitch(
-                                    note.pitch,
-                                    note.octave,
-                                    note.accidental,
-                                    &bar_accidentals,
-                                );
-                                let midi_pitch = apply_pitch_offset(base_pitch, pitch_offset);
-                                let ticks = note.duration.to_ticks(unit_ticks) * q / p;
-                                writer.note(midi_pitch, params.velocity, ticks);
-                                if let Some(acc) = note.accidental {
-                                    bar_accidentals.insert(note.pitch, acc);
-                                }
-                            }
-                            Element::Rest(rest) => {
-                                writer.advance(rest.duration.to_ticks(unit_ticks) * q / p);
-                            }
-                            Element::Chord(chord) => {
-                                let ticks = chord.duration.to_ticks(unit_ticks) * q / p;
-                                play_chord(
-                                    &mut writer,
-                                    chord,
-                                    ticks,
-                                    &mut bar_accidentals,
-                                    pitch_offset,
-                                    params.velocity,
-                                    channel,
-                                    &mut held_notes,
-&mut tie_carry,
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                // Decorations, slurs, etc. - ignored in MVP MIDI output
-                _ => {}
-            }
-        }
-
-        // Flush any remaining held notes at end of voice
-        for (midi_pitch, _ticks) in held_notes.drain() {
-            writer.note_off(midi_pitch);
-        }
+        emit_voice(&mut writer, tune, voice, params);
     }
 
     writer
 }
 
-/// Generate multi-track MIDI (SMF format 1) for tunes with multiple voices.
-fn generate_multitrack(tune: &Tune, params: &MidiParams) -> Vec<u8> {
+/// A written duration inside `tuplets`: each takes `q/p` of it in turn.
+fn scaled(ticks: u32, tuplets: &[(u32, u32)]) -> u32 {
+    tuplets.iter().fold(ticks, |ticks, &(q, p)| {
+        u32::try_from(u64::from(ticks) * u64::from(q) / u64::from(p)).unwrap_or(u32::MAX)
+    })
+}
+
+/// The state that runs along one voice while it is written as MIDI, on the
+/// writer's channel.
+struct VoiceWalker<'a> {
+    writer: &'a mut MidiWriter,
+    velocity: u8,
+    pitch_offset: i16,
+    // Bar-scoped accidentals reset at each bar line
+    bar_accidentals: HashMap<NoteName, Accidental>,
+    // Held (tied) notes: midi_pitch -> accumulated ticks
+    held_notes: HashMap<u8, u32>,
+    // Accidental carried by a tie to the next same-pitch note, so it stays
+    // valid across the bar-line accidental reset (§4.2). Keyed (letter, octave).
+    tie_carry: HashMap<(NoteName, i8), Accidental>,
+    // Key/length/meter, mutated by inline `[K:]`/`[L:]`/`[M:]` fields (§3.2).
+    voice_key_acc: HashMap<NoteName, Accidental>,
+    unit_ticks: u32,
+    meter: Option<crate::ast::Meter>,
+    // Gracenotes buffered until their principal note arrives (§4.20).
+    pending_grace: Vec<Note>,
+}
+
+/// Write one voice from the writer's current tick.
+fn emit_voice(writer: &mut MidiWriter, tune: &Tune, voice: &Voice, params: &MidiParams) {
     let key_accidentals = compute_key_accidentals(&tune.header.key);
     let unit_length = tune.header.unit_length.unwrap_or_default();
-    let unit_ticks = compute_unit_ticks(&unit_length, params.ticks_per_beat);
+    let mut walker = VoiceWalker {
+        velocity: params.velocity,
+        // Pitch offset from voice properties (transpose, octave)
+        pitch_offset: pitch_offset(&tune.header, voice),
+        bar_accidentals: key_accidentals.clone(),
+        held_notes: HashMap::new(),
+        tie_carry: HashMap::new(),
+        voice_key_acc: key_accidentals,
+        unit_ticks: compute_unit_ticks(&unit_length, params.ticks_per_beat),
+        meter: tune.header.meter.clone(),
+        pending_grace: Vec::new(),
+        writer,
+    };
 
+    // Strip slur grouping (MIDI-irrelevant), then expand repeats.
+    let flat = flatten_slurs(&voice.elements);
+    walker.play(&expand_repeats(&flat), &mut Vec::new());
+
+    // Flush any remaining held notes at end of voice
+    for (midi_pitch, _ticks) in walker.held_notes.drain() {
+        walker.writer.note_off(midi_pitch);
+    }
+}
+
+impl VoiceWalker<'_> {
+    /// Play `elements` inside `tuplets`, the `(q, p)` of each enclosing tuplet,
+    /// outermost first (ABC §4.13).
+    fn play(&mut self, elements: &[Element], tuplets: &mut Vec<(u32, u32)>) {
+        for element in elements {
+            match element {
+                Element::Note(note) => {
+                    let ticks = scaled(note.duration.to_ticks(self.unit_ticks), tuplets);
+                    self.note(note, ticks);
+                }
+                Element::Chord(chord) => {
+                    let mut ticks = scaled(chord.duration.to_ticks(self.unit_ticks), tuplets);
+                    // Gracenotes ornament the chord too; steal from its duration.
+                    ticks -= self.grace(ticks);
+                    play_chord(
+                        self.writer,
+                        chord,
+                        ticks,
+                        &mut self.bar_accidentals,
+                        self.pitch_offset,
+                        self.velocity,
+                        &mut self.held_notes,
+                        &mut self.tie_carry,
+                    );
+                }
+                Element::Rest(rest) => {
+                    let ticks = match rest.multi_measure {
+                        Some(bars) => {
+                            meter_bar_ticks(self.meter.as_ref(), self.writer.ticks_per_beat)
+                                * bars as u32
+                        }
+                        None => rest.duration.to_ticks(self.unit_ticks),
+                    };
+                    self.writer.advance(scaled(ticks, tuplets));
+                }
+                Element::Bar(_) => {
+                    // Reset bar accidentals to the (possibly inline-changed) key.
+                    self.bar_accidentals = self.voice_key_acc.clone();
+                }
+                // Mid-tune inline field changes (§3.2): K: swaps the signature,
+                // L: the unit length, M: the meter (multi-measure-rest length).
+                Element::InlineField(field) => match field.field_type {
+                    'K' if crate::parser::key::names_key(&field.value) => {
+                        self.voice_key_acc = inline_key_accidentals(&field.value);
+                        self.bar_accidentals = self.voice_key_acc.clone();
+                    }
+                    'L' => {
+                        if let Some(ul) = inline_unit_length(&field.value) {
+                            self.unit_ticks = compute_unit_ticks(&ul, self.writer.ticks_per_beat);
+                        }
+                    }
+                    'M' => self.meter = Some(inline_meter(&field.value)),
+                    _ => {}
+                },
+                // Buffer until the principal note/chord steals their time.
+                Element::GraceNotes { notes, .. } => self.pending_grace = notes.clone(),
+                Element::Tuplet(tuplet) => {
+                    // p=0 only on malformed input
+                    tuplets.push((tuplet.q as u32, (tuplet.p as u32).max(1)));
+                    self.play(&tuplet.elements, tuplets);
+                    tuplets.pop();
+                }
+                // Decorations, slurs, etc. - ignored in MVP MIDI output
+                _ => {}
+            }
+        }
+    }
+
+    /// Sound any buffered gracenotes ahead of a principal note of `ticks`, and
+    /// return the ticks they took from it.
+    fn grace(&mut self, ticks: u32) -> u32 {
+        let stolen = play_grace_run(
+            self.writer,
+            &self.pending_grace,
+            ticks,
+            self.unit_ticks,
+            &self.bar_accidentals,
+            self.pitch_offset,
+            self.velocity,
+        );
+        self.pending_grace.clear();
+        stolen
+    }
+
+    fn note(&mut self, note: &Note, mut ticks: u32) {
+        // Resolve the accidental (own > bar > tie-carry), then pitch.
+        let carried = self.tie_carry.remove(&(note.pitch, note.octave));
+        let eff_acc =
+            effective_accidental(note.pitch, note.accidental, &self.bar_accidentals, carried);
+        let base_pitch = midi_pitch_with_accidental(note.pitch, note.octave, eff_acc);
+        let midi_pitch = apply_pitch_offset(base_pitch, self.pitch_offset);
+
+        // Gracenotes take their time from this note so the beat grid stays intact.
+        ticks -= self.grace(ticks);
+
+        if let Some(held_ticks) = self.held_notes.remove(&midi_pitch) {
+            // Continue a tied note - add duration, advance time
+            self.writer.advance(ticks);
+            if note.tie {
+                // Still tied, keep accumulating
+                self.held_notes.insert(midi_pitch, held_ticks + ticks);
+            } else {
+                // Tie ends here - emit note off
+                self.writer.note_off(midi_pitch);
+            }
+        } else if note.tie {
+            // Start a new tied note
+            self.writer.note_on(midi_pitch, self.velocity);
+            self.writer.advance(ticks);
+            self.held_notes.insert(midi_pitch, ticks);
+        } else {
+            // Regular note, emit immediately
+            self.writer.note(midi_pitch, self.velocity, ticks);
+        }
+
+        // A tie carries the effective accidental to the next note.
+        if note.tie
+            && let Some(acc) = eff_acc
+        {
+            self.tie_carry.insert((note.pitch, note.octave), acc);
+        }
+
+        // Update bar accidentals if note has explicit accidental
+        if let Some(acc) = note.accidental {
+            self.bar_accidentals.insert(note.pitch, acc);
+        }
+    }
+}
+
+/// Generate multi-track MIDI (SMF format 1) for tunes with multiple voices.
+fn generate_multitrack(tune: &Tune, params: &MidiParams) -> Vec<u8> {
     let mut tracks: Vec<Vec<u8>> = Vec::new();
 
     // Track 0: Tempo track (meta events only)
@@ -512,9 +481,6 @@ fn generate_multitrack(tune: &Tune, params: &MidiParams) -> Vec<u8> {
             continue;
         }
 
-        // Get pitch offset from voice properties (transpose, octave)
-        let pitch_offset = pitch_offset(&tune.header, voice);
-
         // A tune that names its channel keeps every voice on it. Otherwise each
         // voice gets its own channel (0-15, skipping 9, which is percussion).
         let channel = tune_channel(tune).unwrap_or(
@@ -530,181 +496,10 @@ fn generate_multitrack(tune: &Tune, params: &MidiParams) -> Vec<u8> {
         // Set program: ABC %%MIDI program takes priority, then params.program
         // (never on the percussion channel).
         if let Some(program) = program_for(tune, params, channel) {
-            writer.program_change_channel(program, channel);
+            writer.program_change(program);
         }
 
-        let flat = flatten_slurs(&voice.elements);
-        let elements = expand_repeats(&flat);
-        let mut bar_accidentals = key_accidentals.clone();
-        let mut held_notes: HashMap<u8, u32> = HashMap::new();
-        let mut tie_carry: HashMap<(NoteName, i8), Accidental> = HashMap::new();
-        let mut voice_key_acc = key_accidentals.clone();
-        let mut unit_ticks = unit_ticks;
-        let mut cur_meter = tune.header.meter.clone();
-        let mut pending_grace: Vec<Note> = Vec::new();
-
-        for element in &elements {
-            match element {
-                Element::Note(note) => {
-                    let carried = tie_carry.remove(&(note.pitch, note.octave));
-                    let eff_acc =
-                        effective_accidental(note.pitch, note.accidental, &bar_accidentals, carried);
-                    let base_pitch = midi_pitch_with_accidental(note.pitch, note.octave, eff_acc);
-                    let midi_pitch = apply_pitch_offset(base_pitch, pitch_offset);
-                    let mut ticks = note.duration.to_ticks(unit_ticks);
-
-                    if !pending_grace.is_empty() {
-                        let stolen = play_grace_run(
-                            &mut writer,
-                            &pending_grace,
-                            ticks,
-                            unit_ticks,
-                            &bar_accidentals,
-                            pitch_offset,
-                            params.velocity,
-                            channel,
-                        );
-                        ticks = ticks.saturating_sub(stolen);
-                        pending_grace.clear();
-                    }
-
-                    if let Some(held_ticks) = held_notes.remove(&midi_pitch) {
-                        writer.advance(ticks);
-                        if note.tie {
-                            held_notes.insert(midi_pitch, held_ticks + ticks);
-                        } else {
-                            writer.note_off_channel(midi_pitch, channel);
-                        }
-                    } else if note.tie {
-                        writer.note_on_channel(midi_pitch, params.velocity, channel);
-                        writer.advance(ticks);
-                        held_notes.insert(midi_pitch, ticks);
-                    } else {
-                        writer.note_channel(midi_pitch, params.velocity, ticks, channel);
-                    }
-
-                    if note.tie
-                        && let Some(acc) = eff_acc
-                    {
-                        tie_carry.insert((note.pitch, note.octave), acc);
-                    }
-
-                    if let Some(acc) = note.accidental {
-                        bar_accidentals.insert(note.pitch, acc);
-                    }
-                }
-
-                Element::Chord(chord) => {
-                    let mut ticks = chord.duration.to_ticks(unit_ticks);
-                    if !pending_grace.is_empty() {
-                        let stolen = play_grace_run(
-                            &mut writer,
-                            &pending_grace,
-                            ticks,
-                            unit_ticks,
-                            &bar_accidentals,
-                            pitch_offset,
-                            params.velocity,
-                            channel,
-                        );
-                        ticks = ticks.saturating_sub(stolen);
-                        pending_grace.clear();
-                    }
-                    play_chord(
-                        &mut writer,
-                        chord,
-                        ticks,
-                        &mut bar_accidentals,
-                        pitch_offset,
-                        params.velocity,
-                        channel,
-                        &mut held_notes,
-&mut tie_carry,
-                    );
-                }
-
-                Element::Rest(rest) => {
-                    if let Some(bars) = rest.multi_measure {
-                        let ticks_per_bar =
-                            meter_bar_ticks(cur_meter.as_ref(), params.ticks_per_beat);
-                        writer.advance(ticks_per_bar * bars as u32);
-                    } else {
-                        writer.advance(rest.duration.to_ticks(unit_ticks));
-                    }
-                }
-
-                Element::Bar(_) => {
-                    bar_accidentals = voice_key_acc.clone();
-                }
-
-                Element::InlineField(field) => match field.field_type {
-                    'K' if crate::parser::key::names_key(&field.value) => {
-                        voice_key_acc = inline_key_accidentals(&field.value);
-                        bar_accidentals = voice_key_acc.clone();
-                    }
-                    'L' => {
-                        if let Some(ul) = inline_unit_length(&field.value) {
-                            unit_ticks = compute_unit_ticks(&ul, params.ticks_per_beat);
-                        }
-                    }
-                    'M' => cur_meter = Some(inline_meter(&field.value)),
-                    _ => {}
-                },
-
-                Element::GraceNotes { notes, .. } => {
-                    pending_grace = notes.clone();
-                }
-
-                Element::Tuplet(tuplet) => {
-                    // Notes, rests and chords inside the tuplet all scale by q/p
-                    // (ABC §4.13); dropping rests/chords corrupts timing.
-                    let (q, p) = (tuplet.q as u32, (tuplet.p as u32).max(1)); // p=0 only on malformed input
-                    for elem in &tuplet.elements {
-                        match elem {
-                            Element::Note(note) => {
-                                let base_pitch = note_to_midi_pitch(
-                                    note.pitch,
-                                    note.octave,
-                                    note.accidental,
-                                    &bar_accidentals,
-                                );
-                                let midi_pitch = apply_pitch_offset(base_pitch, pitch_offset);
-                                let ticks = note.duration.to_ticks(unit_ticks) * q / p;
-                                writer.note_channel(midi_pitch, params.velocity, ticks, channel);
-                                if let Some(acc) = note.accidental {
-                                    bar_accidentals.insert(note.pitch, acc);
-                                }
-                            }
-                            Element::Rest(rest) => {
-                                writer.advance(rest.duration.to_ticks(unit_ticks) * q / p);
-                            }
-                            Element::Chord(chord) => {
-                                let ticks = chord.duration.to_ticks(unit_ticks) * q / p;
-                                play_chord(
-                                    &mut writer,
-                                    chord,
-                                    ticks,
-                                    &mut bar_accidentals,
-                                    pitch_offset,
-                                    params.velocity,
-                                    channel,
-                                    &mut held_notes,
-&mut tie_carry,
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                _ => {}
-            }
-        }
-
-        // Flush held notes
-        for (midi_pitch, _) in held_notes.drain() {
-            writer.note_off_channel(midi_pitch, channel);
-        }
+        emit_voice(&mut writer, tune, voice, params);
 
         tracks.push(writer.encode_track());
     }
@@ -757,7 +552,6 @@ fn play_chord(
     bar_accidentals: &mut HashMap<NoteName, Accidental>,
     pitch_offset: i16,
     velocity: u8,
-    channel: u8,
     held: &mut HashMap<u8, u32>,
     tie_carry: &mut HashMap<(NoteName, i8), Accidental>,
 ) {
@@ -779,7 +573,7 @@ fn play_chord(
     }
     for &(p, _) in &pitches {
         if !held.contains_key(&p) {
-            writer.note_on_channel(p, velocity, channel);
+            writer.note_on(p, velocity);
         }
     }
     writer.advance(ticks);
@@ -788,20 +582,9 @@ fn play_chord(
             held.insert(p, ticks);
         } else {
             held.remove(&p);
-            writer.note_off_channel(p, channel);
+            writer.note_off(p);
         }
     }
-}
-
-/// Convert note to MIDI pitch, applying accidentals from context
-fn note_to_midi_pitch(
-    pitch: NoteName,
-    octave: i8,
-    note_accidental: Option<Accidental>,
-    bar_accidentals: &HashMap<NoteName, Accidental>,
-) -> u8 {
-    let acc = effective_accidental(pitch, note_accidental, bar_accidentals, None);
-    midi_pitch_with_accidental(pitch, octave, acc)
 }
 
 /// MIDI pitch for a note with its accidental already resolved.
@@ -971,29 +754,10 @@ impl MidiWriter {
         self.channel_event(vec![0xC0 | self.channel, program & 0x7F]);
     }
 
-    fn program_change_channel(&mut self, program: u8, channel: u8) {
-        self.channel_event(vec![0xC0 | (channel & 0x0F), program & 0x7F]);
-    }
-
     fn note(&mut self, pitch: u8, velocity: u8, duration: u32) {
         self.note_on(pitch, velocity);
         self.advance(duration);
         self.note_off(pitch);
-    }
-
-    // Channel-specific versions for multi-track MIDI
-    fn note_on_channel(&mut self, pitch: u8, velocity: u8, channel: u8) {
-        self.channel_event(vec![0x90 | (channel & 0x0F), pitch, velocity]);
-    }
-
-    fn note_off_channel(&mut self, pitch: u8, channel: u8) {
-        self.channel_event(vec![0x80 | (channel & 0x0F), pitch, 0]);
-    }
-
-    fn note_channel(&mut self, pitch: u8, velocity: u8, duration: u32, channel: u8) {
-        self.note_on_channel(pitch, velocity, channel);
-        self.advance(duration);
-        self.note_off_channel(pitch, channel);
     }
 
     fn advance(&mut self, ticks: u32) {
