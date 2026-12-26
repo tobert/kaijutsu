@@ -210,27 +210,13 @@ allow = [
   "git branch",
 ]
 
-# A reviewer verifies without editing repository files; git inspection and
-# read-only builds run without asking. `cargo clippy` asks: a gate key sees
-# the first argument only, so allowing the key would silently cover
-# `cargo clippy --fix`, which edits source files. `git branch` is not allowed
-# for the same reason (`-D`, `-f`, `-m`).
-[rc.reviewer]
-allow = [
-  "kj drift push",
-  "git status",
-  "git diff",
-  "git log",
-  "git rev-parse",
-  "git show",
-  "git blame",
-  "cargo check",
-  "cargo test",
-]
-ask = [
-  "cargo clippy",
-]
-
+# A reviewer verifies without editing repository files. No static keys are
+# granted here: a gate key reads only the first argument, so `git diff`
+# would cover `--output` and `--ext-diff`, `cargo test` could run side
+# effects, and `cargo clippy` would cover `--fix`. Shell commands stay
+# uncovered for the reviewer guardian (or a person) to judge on the full
+# command line; `kj drift push` along the supervisor edge is allowed by that
+# rule, not by a config key here.
 [rc.reviewer.guardian]
 profile = "reviewer"
 allow_at = 0.75

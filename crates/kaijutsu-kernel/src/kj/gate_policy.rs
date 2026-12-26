@@ -3737,42 +3737,37 @@ uncovered = "allow"
         );
     }
 
-    /// The shipped `[rc.reviewer]` allows read-only inspection and
-    /// verification without an ask, and keeps mutating forms that share a key
-    /// under a firm ask. A gate key reads only the first argument, so without
-    /// that ask `cargo clippy` would silently cover `--fix`.
+    /// The shipped reviewer configuration grants no static keys: a gate key
+    /// reads only the first argument, so every reviewer command stays
+    /// uncovered for the guardian (or a person) to judge the whole line.
+    /// The guardian profile and threshold are still wired for the reviewer rc.
     #[test]
-    fn the_shipped_reviewer_verifies_read_only_and_asks_for_mutating_forms() {
+    fn the_shipped_reviewer_routes_every_command_to_the_guardian() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
         let reviewer = dir("reviewer");
-        for (source, key) in [
-            ("git status", "git status"),
-            ("git diff HEAD", "git diff"),
-            ("git log --oneline", "git log"),
-            ("git rev-parse HEAD", "git rev-parse"),
-            ("git show HEAD", "git show"),
-            ("git blame src/lib.rs", "git blame"),
-            ("cargo check --workspace", "cargo check"),
-            ("cargo test -p kaijutsu-kernel --lib", "cargo test"),
-            ("kj drift push .reply-to 'looks good'", "kj drift push"),
+        for source in [
+            "git status",
+            "git diff HEAD",
+            "git diff --output=/work/out HEAD",
+            "git log --oneline",
+            "git show --ext-diff HEAD",
+            "git rev-parse HEAD",
+            "git blame src/lib.rs",
+            "cargo check --workspace",
+            "cargo test -p kaijutsu-kernel --lib",
+            "cargo clippy",
+            "cargo clippy --fix",
+            "cargo clippy --fix --allow-dirty",
+            "git branch -D old",
+            "git branch -m old new",
+            "git branch -f old HEAD",
+            "kj drift push unrelated-agent 'leak'",
         ] {
             let v = first_verdict_for(source, &cfg, Some(&reviewer));
             assert_eq!(
-                allow_keys(&v),
-                vec![(Layer::Config(Section::Rc("reviewer".into())), key.to_string())],
-                "{source}"
-            );
-        }
-        for source in ["cargo clippy", "cargo clippy --fix", "cargo clippy --fix --allow-dirty"] {
-            let v = first_verdict_for(source, &cfg, Some(&reviewer));
-            assert!(matches!(v, PolicyVerdict::Ask(_)), "{source} must ask: {v:?}");
-        }
-        // `git branch` is not allowed, so branch mutation stays uncovered.
-        for source in ["git branch", "git branch -D old", "git branch -m old new", "git branch -f old HEAD"] {
-            assert_eq!(
-                first_verdict_for(source, &cfg, Some(&reviewer)),
+                v,
                 PolicyVerdict::Uncovered,
-                "{source}"
+                "{source} must stay for the guardian, not a static tier: {v:?}"
             );
         }
         let guardian = cfg.guardian_for(Some(&reviewer)).expect("reviewer guardian block");
@@ -3783,6 +3778,85 @@ uncovered = "allow"
             "{:?}",
             cfg.referenced_guardian_profiles()
         );
+    }
+
+    /// A guardian-only `[rc.<dir>.guardian]` section parses as that
+    /// directory's table with no static tier keys: the profile and threshold
+    /// apply and every command stays uncovered for the guardian.
+    #[test]
+    fn a_guardian_block_without_a_tier_section_enables_the_guardian_and_static_nothing() {
+        let cfg = config("[rc.reviewer.guardian]\nprofile = \"reviewer\"\nallow_at = 0.75\n");
+        assert!(cfg.has_section(&Section::Rc("reviewer".into())));
+        assert_eq!(cfg.guardian_for(Some(&dir("reviewer"))).unwrap().profile.as_deref(), Some("reviewer"));
+        assert_eq!(cfg.guardian_for(Some(&dir("reviewer"))).unwrap().allow_at, 0.75);
+        for source in ["git status", "git diff --output=/work/out", "cargo test", "kj drift push unrelated-agent 'leak'"] {
+            assert_eq!(first_verdict(source, &cfg, Some("reviewer")), PolicyVerdict::Uncovered, "{source}");
+        }
+    }
+
+    /// The `kj drift push` that reports review belongs along the supervisor
+    /// edge, while an unrelated destination stays uncovered for the guardian.
+    #[tokio::test]
+    async fn reviewer_drift_push_reaches_the_supervisor_edge_but_not_an_unrelated_context() {
+        use crate::kj::test_helpers::{register_context, test_dispatcher, test_reviewer_principal};
+        let d = test_dispatcher().await;
+        let amy = test_reviewer_principal();
+        let (supervisor_char, reviewer_char) = (PrincipalId::new(), PrincipalId::new());
+        for (principal_id, name, rc_dir) in [
+            (supervisor_char, "supervisor", "supervisor"),
+            (reviewer_char, "reviewer", "reviewer"),
+        ] {
+            d.kernel_db()
+                .lock()
+                .insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(rc_dir.into()),
+                    console_ctx: None,
+                    mcp_hub_ctx: None,
+                    principal_id,
+                    name: name.into(),
+                    created_at: 0,
+                    retired_at: None,
+                    handoff_ctx: None,
+                    root_ctx: None,
+                    root: false,
+                })
+                .unwrap();
+        }
+        let root = register_context(&d, Some("amy"), None, amy);
+        let supervisor_ctx = register_context(&d, Some("review-supervisor"), Some(root), amy);
+        let reviewer_ctx = register_context(&d, Some("review-seat"), Some(supervisor_ctx), amy);
+        register_context(&d, Some("unrelated"), Some(root), amy);
+        {
+            let db = d.kernel_db().lock();
+            db.update_performer(supervisor_ctx, Some(supervisor_char)).unwrap();
+            db.update_performer(reviewer_ctx, Some(reviewer_char)).unwrap();
+            db.set_context_supervisor(reviewer_ctx, Some(supervisor_ctx)).unwrap();
+        }
+        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        let reviewer = dir("reviewer");
+        let caller = RuleCaller { context_id: Some(reviewer_ctx), principal_id: reviewer_char, actor_id: reviewer_char };
+        let verdict = |source: &str| {
+            let spec = crate::kj::shell_gate::build_shell_gate_spec(source).unwrap();
+            let db = d.kernel_db().lock();
+            evaluate(&db, &spec, caller, Layers { config: &cfg, performer: Some(&reviewer) })
+                .unwrap()
+                .per_statement
+                .remove(0)
+        };
+        let allowed = verdict("kj drift push .supervisor 'review report'");
+        assert!(
+            matches!(&allowed, PolicyVerdict::Allow(ds) if ds.iter().any(|d| d.layer == Layer::SupervisorEdge)),
+            "expected the supervisor edge to allow the report: {allowed:?}"
+        );
+        for source in [
+            "kj drift push unrelated 'leak'",
+            "git diff --output=/work/out",
+            "cargo clippy --fix",
+            "cargo test",
+            "git branch -D foo",
+        ] {
+            assert_eq!(verdict(source), PolicyVerdict::Uncovered, "{source} must stay for the guardian");
+        }
     }
 
     /// The shipped default's `kj` allow keys, seat by seat: board writes and
