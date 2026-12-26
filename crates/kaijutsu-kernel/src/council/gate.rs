@@ -2362,7 +2362,12 @@ async fn consult_model_judge(
     let facts = super::shell_case::gather(kernel, caller, context_id, command, planned, &resolve_cwd).await;
     let submission = Submission { command, planned, character: performer.map(|p| p.name.as_str()), cwd, stdin, facts: &facts };
     let case = CaseInput { state: case_state(&submission, &[], &[]), text: command.to_string() };
-    let gathered = super::evidence::gather(kernel, context_id, performer, command, stdin, planned, &facts).await;
+    let mut gathered = super::evidence::gather(kernel, context_id, performer, command, stdin, planned, &facts).await;
+    if let Some(profile) = guardian.profile.as_deref().or_else(|| performer.and_then(|p| p.rc_dir.as_deref()))
+        && let Some(role) = super::guardian::role_limits(kernel, profile).await
+    {
+        gathered.action.bounds.push_str(&format!("limits of this role: {role}\n"));
+    }
     let held = super::programs::RunCheck {
         files: gathered.files,
         scripts: Some(gathered.scripts),

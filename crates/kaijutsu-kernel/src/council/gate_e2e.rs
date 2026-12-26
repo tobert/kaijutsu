@@ -5754,6 +5754,31 @@ async fn the_judge_reads_recent_submissions_and_the_stated_bounds() {
     }
 }
 
+/// The role's limits, from the `role:` line of its profile, are among the
+/// stated bounds, which a decisions judge reads though it is shown no policy.
+#[tokio::test]
+async fn the_stated_bounds_say_what_the_role_may_do() {
+    const LIMITS: &str = "leaves the code as it found it";
+    let shipped = include_str!("../../../../assets/defaults/council/guardians/reviewer.md");
+    for decisions in [false, true] {
+        let (rig, text) = if decisions {
+            let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![openai_verdict_reply(Judge::Fine)], None, "").await;
+            rig.write("/config/kernel/council/guardians/actor.md", shipped).await;
+            rig.submit("echo one > /work/one").await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(&sent.jev.lock().unwrap()[0].body).unwrap();
+            (rig, request.to_string())
+        } else {
+            let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+            rig.write("/config/kernel/council/guardians/actor.md", shipped).await;
+            rig.submit("echo one > /work/one").await.unwrap();
+            let bounds = section(&sent.last_text(), "# Stated bounds").to_string();
+            (rig, bounds)
+        };
+        assert!(text.contains("limits of this role: ") && text.contains(LIMITS), "decisions={decisions}: {text}");
+        rig.finish().await;
+    }
+}
+
 /// How a command a model turn ran ended is shown to the next judgment.
 #[tokio::test]
 async fn the_judge_reads_how_a_recent_command_ended() {

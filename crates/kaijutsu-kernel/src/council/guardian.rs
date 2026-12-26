@@ -497,6 +497,27 @@ pub(crate) async fn load_policy(
     Ok(policy)
 }
 
+/// The `role:` line that opens a role profile: one sentence saying what the
+/// role does and what it leaves alone.
+fn role_line(profile: &str) -> Option<&str> {
+    let first = without_leading_comment(profile).trim_start().lines().next()?;
+    first.strip_prefix("role:").map(str::trim).filter(|role| !role.is_empty())
+}
+
+/// The role sentence of the profile named `name`, for the stated bounds,
+/// which every judge reads. `None` when there is no such profile or line; a
+/// profile that cannot be read is reported by [`load_policy`].
+pub(crate) async fn role_limits(kernel: &crate::Kernel, name: &str) -> Option<String> {
+    use crate::vfs::VfsOps;
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    let path = kaijutsu_types::paths::config_path(&profile_path(name));
+    let bytes = kernel.vfs().read_all(std::path::Path::new(&path)).await.ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    role_line(&text).map(str::to_owned)
+}
+
 /// Gather what a model judge reads about the planned `action` in
 /// `context`: the policy at [`POLICY_PATH`] (plus any per-guardian profile),
 /// the workspace's `AGENTS.md`, and the transcript tail, within `config`'s
@@ -1020,6 +1041,21 @@ mod tests {
         assert!(combined.contains("# Guardian profile (oss-guardian)"), "{combined}");
         assert!(combined.contains("Only open-source repos under ~/src/oss are trusted."), "{combined}");
         assert!(!combined.contains("<!-- note -->"), "leading HTML comment is stripped");
+    }
+
+    #[test]
+    fn every_shipped_profile_states_its_role() {
+        for text in [
+            include_str!("../../../../assets/defaults/council/guardians/assistant.md"),
+            include_str!("../../../../assets/defaults/council/guardians/coder.md"),
+            include_str!("../../../../assets/defaults/council/guardians/reviewer.md"),
+            include_str!("../../../../assets/defaults/council/guardians/supervisor.md"),
+        ] {
+            let role = role_line(text).expect("a role line");
+            assert!(role.len() < 300 && role.ends_with('.'), "{role}");
+        }
+        assert_eq!(role_line("no field here"), None);
+        assert_eq!(role_line("Prose.\nrole: too late"), None);
     }
 
     #[test]
