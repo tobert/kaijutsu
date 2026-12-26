@@ -15,7 +15,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio::task::{JoinHandle, LocalSet};
 
 use kaijutsu_client::{
-    ActorHandle, CallError, ConnectionStatus, KeySource, ServerEvent, SshConfig, spawn_actor,
+    ActorHandle, CallError, ConnectionStatus, FeedEvent, KeySource, ServerEvent, SshConfig, spawn_actor,
 };
 use kaijutsu_types::ContextId;
 use kaijutsu_types::BlockQuery;
@@ -804,6 +804,12 @@ fn reconnect_resyncs_blocks_appended_during_outage() {
         // client, not re-derived downstream). Subscribe before the cut so the
         // post-reconnect `Reconnected` lands in this receiver.
         let mut reader_events = reader.subscribe_events();
+        let mut feed = reader.subscribe_context(ctx).await.expect("reader subscribes the feed");
+        // A delivery shows the kernel holds the subscription, so the cut falls
+        // on a live feed and not on the subscribe call.
+        create_block(&writer, ctx, "feed-live").await;
+        let first = tokio::time::timeout(Duration::from_secs(10), feed.recv()).await.expect("a delivery");
+        assert!(matches!(first, Some(FeedEvent::Changed(_))), "{first:?}");
 
         // Cut the transport, then surface the drop by driving a call: an RPC
         // over the dead pipe fails as a disconnect-class error, which signals the
@@ -852,6 +858,20 @@ fn reconnect_resyncs_blocks_appended_during_outage() {
             saw_reconnected_event(&mut reader_events, Duration::from_secs(5)).await,
             "actor must emit ServerEvent::Reconnected after a reconnect"
         );
+
+        // The feed the reader subscribed before the cut is issued again, and
+        // says so: the cue to fetch a fresh snapshot.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match feed.recv().await.expect("the feed outlives the reconnect") {
+                    FeedEvent::Resubscribed => break,
+                    FeedEvent::Changed(_) => {}
+                    other => panic!("expected the feed to be re-issued, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the context feed is re-subscribed after a reconnect");
 
         // ...and the reconnected actor can immediately PULL the joined
         // context's current state via `get_blocks_versioned`
