@@ -2131,7 +2131,7 @@ impl Broker {
             };
             match policy.verdict() {
                 approval_ledger::types::AskVerdict::Allow => {
-                    if Self::is_kernel_shell(params) {
+                    if super::servers::shell::KernelShell::named(params.instance.as_str(), &params.tool).is_some() {
                         return Ok(PhaseOutcome::Continue);
                     }
                     early_gate_config = Some(config.clone());
@@ -2918,15 +2918,6 @@ impl Broker {
     /// both paths without change.
     const SHELL_INSTANCE: &'static str = "builtin.shell";
     const SHELL_TOOL: &'static str = "shell";
-
-    /// Whether this call runs on one of the kernel's own shell tools.
-    fn is_kernel_shell(params: &KernelCallParams) -> bool {
-        matches!(
-            (params.instance.as_str(), params.tool.as_str()),
-            (Self::SHELL_INSTANCE, Self::SHELL_TOOL)
-                | (super::servers::ShellServer::INSTANCE_READONLY, super::servers::ShellServer::TOOL_READONLY)
-        )
-    }
 
     pub(crate) fn shell_hook_params(command: &str) -> KernelCallParams {
         KernelCallParams {
