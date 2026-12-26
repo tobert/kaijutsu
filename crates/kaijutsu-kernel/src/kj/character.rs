@@ -164,7 +164,7 @@ enum CharacterCommand {
     },
 }
 
-fn resolve_template(db: &KernelDb, query: &str) -> Result<CharacterRow, String> {
+pub(super) fn resolve_template(db: &KernelDb, query: &str) -> Result<CharacterRow, String> {
     if query.is_empty() {
         return Err("name a template character".to_string());
     }

@@ -606,7 +606,7 @@ async fn no_combination_of_flags_lets_a_covered_flag_through() {
         rig.person_ask("hook", &output).request_id
     };
     let value = |flag: &str| match flag {
-        "rc" => "mcp", "model" => "mock/mock-model", "guardian" => "guard", "console" => "spare",
+        "rc" => "mcp", "from" => "guard", "model" => "mock/mock-model", "guardian" => "guard", "console" => "spare",
         "egress-allow" => "example.org", "egress-deny" => "example.net", "supervisor" => "spare",
         "cwd" => "/work", "env" => "K=V", "max-tokens" => "100", "name" => "made", "parent" => ".",
         "execution" => "none", "workspace" => "none", "remember" => "always", other => panic!("no sample for --{other}"),
@@ -768,6 +768,42 @@ async fn a_repl_answers_with_the_calling_connections_key() {
     let second = ask("second").await;
     let done = repl.execute_for(kernel, &format!("kj ledger allow {second}"), connect(false)).await;
     assert_eq!(status(&second), ApprovalStatus::Pending, "{:?}", done.map(|reply| reply.entry));
+}
+
+/// A copy takes the template's settings, so the person sees them and the allow
+/// ends when they change.
+#[tokio::test]
+async fn an_allow_of_a_copy_holds_for_the_settings_it_showed() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let command = ["character", "create", "copy", "--from", "guar"];
+    let made = || rig.d.kernel_db().lock().get_character_by_name("copy").unwrap().is_some();
+    let pending = || {
+        let mut asks = rig.asks();
+        asks.retain(|row| row.origin == Origin::KjVerb && row.status == ApprovalStatus::Pending);
+        assert_eq!(asks.len(), 1, "{asks:#?}");
+        asks.remove(0)
+    };
+
+    rig.rpc(&command).await;
+    let ask = pending();
+    for shown in ["from: character guard = ", "rc directory: guardian", "guardian: none", "model: mock/mock-model"] {
+        assert!(ask.description.contains(shown), "{shown}: {}", ask.description);
+    }
+    rig.answer(&ask.request_id, test_reviewer_principal(), true).unwrap();
+    {
+        let db = rig.d.kernel_db().lock();
+        let guard = db.get_character_by_name("guard").unwrap().unwrap().principal_id;
+        let mut model = db.get_character_model(guard).unwrap().unwrap();
+        model.effort = Some("low".into());
+        db.set_character_model(&model).unwrap();
+    }
+    let output = rig.rpc(&command).await;
+    assert!(!made(), "the allow outlived the settings it showed: {output}");
+    let again = pending();
+    assert_ne!(again.request_id, ask.request_id);
+    rig.answer(&again.request_id, test_reviewer_principal(), true).unwrap();
+    let output = rig.rpc(&command).await;
+    assert!(made(), "{output}");
 }
 
 /// Labels move. An allow is for the context and characters the label and

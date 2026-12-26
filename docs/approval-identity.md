@@ -49,7 +49,7 @@ reload`, `restart`, `login` and `logout`; `policy set`; `binding allow` and
 `--guardian`, `--no-guardian` or `--egress-allow`; `context set --supervisor`
 when the move changes which guardian is bound over that context or one below
 it, or which person is at the top of its chain; `context create --guardian`;
-`character create` with `--root`, `--rc`, `--model` or `--guardian`, or a name
+`character create` with `--root`, `--rc`, `--model`, `--guardian` or `--from`, or a name
 that is an rc directory and so picks it; `character
 set` with `--root`, `--no-root`, `--rc`, `--console`, `--no-console`,
 `--guardian`, `--no-guardian`, `--cas` or `--no-cas`; and `character model` and
@@ -67,7 +67,9 @@ set`; an ask for a tool call allows that tool call only.
   person's `user` key, and it can be handed only to another person.
 - **What an allow does.** The same call, made again, runs once. The ask records the id of
   each context and character the call names, so a moved label asks again. An
-  allow of command text does not cover a call that names a context by label. It does
+  allow of command text does not cover a call that names a context by label. The ask
+  for `character create --from` lists what it copies, and a changed template asks
+  again. An allow of command text does not cover that call. It does
   not cover `ledger allow --remember` either, whose ask shows what is learned.
 - **What MCP would start.** The ask for `mcp reload`, `restart` or `login`
   lists the servers `mcp.toml` would add, change or remove, with their commands
