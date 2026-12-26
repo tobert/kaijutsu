@@ -3,9 +3,9 @@
 //! match is total, so a new variant fails to compile here.
 
 use kaijutsu_types::{
-    AskAnswerFailure, AskAnswerFailureKind, AskAnswered, AskDecision, AskDetail, AskEnv, AskFilter, AskOrigin,
-    AskReassignment, AskStatus, AskSummary, AskVerdict, AskView, ContextId, PrincipalId, PrincipalRef, Remember,
-    RememberResult, RememberScope,
+    AskAnswerFailure, AskAnswered, AskDecision, AskDetail, AskEnv, AskFilter,
+    AskReassignment, AskSummary, ContextId, PrincipalId, PrincipalRef, Remember,
+    RememberResult,
 };
 
 use crate::kaijutsu_capnp as wire;
@@ -13,52 +13,6 @@ use crate::rpc::RpcError;
 
 fn text(t: capnp::Result<capnp::text::Reader<'_>>) -> Result<String, RpcError> {
     Ok(t?.to_string()?)
-}
-
-pub(crate) fn ask_status(status: wire::AskStatus) -> AskStatus {
-    match status {
-        wire::AskStatus::Pending => AskStatus::Pending,
-        wire::AskStatus::Claimed => AskStatus::Claimed,
-        wire::AskStatus::Allowed => AskStatus::Allowed,
-        wire::AskStatus::Denied => AskStatus::Denied,
-        wire::AskStatus::Expired => AskStatus::Expired,
-        wire::AskStatus::Abandoned => AskStatus::Abandoned,
-    }
-}
-
-fn wire_ask_status(status: AskStatus) -> wire::AskStatus {
-    match status {
-        AskStatus::Pending => wire::AskStatus::Pending,
-        AskStatus::Claimed => wire::AskStatus::Claimed,
-        AskStatus::Allowed => wire::AskStatus::Allowed,
-        AskStatus::Denied => wire::AskStatus::Denied,
-        AskStatus::Expired => wire::AskStatus::Expired,
-        AskStatus::Abandoned => wire::AskStatus::Abandoned,
-    }
-}
-
-fn origin(origin: wire::AskOrigin) -> AskOrigin {
-    match origin {
-        wire::AskOrigin::Hook => AskOrigin::Hook,
-        wire::AskOrigin::HookResult => AskOrigin::HookResult,
-        wire::AskOrigin::ShellGate => AskOrigin::ShellGate,
-        wire::AskOrigin::KjVerb => AskOrigin::KjVerb,
-        wire::AskOrigin::Drift => AskOrigin::Drift,
-        wire::AskOrigin::Refusal => AskOrigin::Refusal,
-        wire::AskOrigin::Board => AskOrigin::Board,
-    }
-}
-
-fn wire_origin(origin: AskOrigin) -> wire::AskOrigin {
-    match origin {
-        AskOrigin::Hook => wire::AskOrigin::Hook,
-        AskOrigin::HookResult => wire::AskOrigin::HookResult,
-        AskOrigin::ShellGate => wire::AskOrigin::ShellGate,
-        AskOrigin::KjVerb => wire::AskOrigin::KjVerb,
-        AskOrigin::Drift => wire::AskOrigin::Drift,
-        AskOrigin::Refusal => wire::AskOrigin::Refusal,
-        AskOrigin::Board => wire::AskOrigin::Board,
-    }
 }
 
 fn principal(reader: wire::principal_ref::Reader<'_>) -> Result<PrincipalRef, RpcError> {
@@ -71,8 +25,8 @@ fn principal(reader: wire::principal_ref::Reader<'_>) -> Result<PrincipalRef, Rp
 pub(crate) fn ask_summary(reader: wire::ask_summary::Reader<'_>) -> Result<AskSummary, RpcError> {
     Ok(AskSummary {
         request_id: text(reader.get_request_id())?,
-        status: ask_status(reader.get_status()?),
-        origin: origin(reader.get_origin()?),
+        status: reader.get_status()?.into(),
+        origin: reader.get_origin()?.into(),
         context_id: ContextId::try_from_slice(reader.get_context_id()?),
         description: text(reader.get_description())?,
         statements: reader.get_statements()?.iter().map(text).collect::<Result<_, _>>()?,
@@ -82,7 +36,7 @@ pub(crate) fn ask_summary(reader: wire::ask_summary::Reader<'_>) -> Result<AskSu
         created_at_ms: reader.get_created_at_ms(),
         decided_at_ms: reader.get_has_decided_at().then(|| reader.get_decided_at_ms()),
         tool_call_block_id: if reader.has_tool_call_block_id() {
-            Some(crate::rpc::parse_block_id(&reader.get_tool_call_block_id()?)?)
+            Some(kaijutsu_wire::parse_block_id(&reader.get_tool_call_block_id()?)?)
         } else {
             None
         },
@@ -178,29 +132,20 @@ pub(crate) fn answer_outcome(
         }
         Which::Failed(f) => {
             let f = f?;
-            let kind = match f.get_kind()? {
-                wire::AskAnswerFailureKind::NotFound => AskAnswerFailureKind::NotFound,
-                wire::AskAnswerFailureKind::NotReviewer => AskAnswerFailureKind::NotReviewer,
-                wire::AskAnswerFailureKind::AlreadyAnswered => AskAnswerFailureKind::AlreadyAnswered,
-                wire::AskAnswerFailureKind::Archived => AskAnswerFailureKind::Archived,
-                wire::AskAnswerFailureKind::Refused => AskAnswerFailureKind::Refused,
-            };
+            let kind = f.get_kind()?.into();
             Ok(Err(AskAnswerFailure { kind, message: text(f.get_message())? }))
         }
     }
 }
 
 pub(crate) fn set_ask_filter(mut builder: wire::ask_filter::Builder<'_>, filter: &AskFilter) {
-    builder.set_view(match filter.view {
-        AskView::Queue => wire::AskView::Queue,
-        AskView::History => wire::AskView::History,
-    });
+    builder.set_view(filter.view.into());
     if let Some(status) = filter.status {
-        builder.set_status(wire_ask_status(status));
+        builder.set_status(status.into());
         builder.set_has_status(true);
     }
     if let Some(o) = filter.origin {
-        builder.set_origin(wire_origin(o));
+        builder.set_origin(o.into());
         builder.set_has_origin(true);
     }
     if let Some(since) = filter.since_ms {
@@ -213,20 +158,8 @@ pub(crate) fn set_ask_filter(mut builder: wire::ask_filter::Builder<'_>, filter:
     }
 }
 
-pub(crate) fn wire_verdict(verdict: AskVerdict) -> wire::AskVerdict {
-    match verdict {
-        AskVerdict::Allow => wire::AskVerdict::Allow,
-        AskVerdict::Deny => wire::AskVerdict::Deny,
-        AskVerdict::PromptCancelled => wire::AskVerdict::PromptCancelled,
-    }
-}
-
 pub(crate) fn set_remember(mut builder: wire::remember::Builder<'_>, remember: Remember) {
-    builder.set_scope(match remember.scope {
-        RememberScope::Session => wire::RememberScope::Session,
-        RememberScope::Always => wire::RememberScope::Always,
-        RememberScope::Character => wire::RememberScope::Character,
-    });
+    builder.set_scope(remember.scope.into());
     builder.set_family(remember.family);
 }
 

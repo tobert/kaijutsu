@@ -2,13 +2,16 @@
 //!
 //! Provides typed interface to the World and Kernel capabilities.
 
+use kaijutsu_wire::{
+    DecodeError, parse_block_id, parse_block_snapshot, set_block_id,
+};
 use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
 use futures::AsyncReadExt;
 use kaijutsu_types::{ContextId, KernelId};
 use kaijutsu_types::{
-    BlockFilter, BlockId, BlockKind, BlockQuery, BlockSnapshot, BlockSnapshotBuilder, ContentType,
-    DriftKind, ErrorCategory, ErrorPayload, ErrorSeverity, ErrorSpan, InputEdge, PrincipalId, Role,
-    Status, Tick, ToolKind, TrackId,
+    BlockFilter, BlockId, BlockKind, BlockQuery, BlockSnapshot, 
+    DriftKind, InputEdge, PrincipalId, Role,
+    Status, ToolKind,
 };
 use russh::ChannelStream;
 use russh::client::Msg;
@@ -136,52 +139,6 @@ impl AuthorBlock {
             tool_input: None,
             tool_kind,
         }
-    }
-}
-
-fn role_to_capnp(role: Role) -> crate::kaijutsu_capnp::Role {
-    match role {
-        Role::User => crate::kaijutsu_capnp::Role::User,
-        Role::Model => crate::kaijutsu_capnp::Role::Model,
-        Role::System => crate::kaijutsu_capnp::Role::System,
-        Role::Tool => crate::kaijutsu_capnp::Role::Tool,
-        Role::Asset => crate::kaijutsu_capnp::Role::Asset,
-    }
-}
-
-fn status_to_capnp(status: Status) -> crate::kaijutsu_capnp::Status {
-    match status {
-        Status::Pending => crate::kaijutsu_capnp::Status::Pending,
-        Status::Running => crate::kaijutsu_capnp::Status::Running,
-        Status::Done => crate::kaijutsu_capnp::Status::Done,
-        Status::Error => crate::kaijutsu_capnp::Status::Error,
-        Status::Draft => crate::kaijutsu_capnp::Status::Draft,
-        Status::Waiting => crate::kaijutsu_capnp::Status::Waiting,
-    }
-}
-
-fn tool_kind_to_capnp(tk: ToolKind) -> crate::kaijutsu_capnp::ToolKind {
-    match tk {
-        ToolKind::Shell => crate::kaijutsu_capnp::ToolKind::Shell,
-        ToolKind::Mcp => crate::kaijutsu_capnp::ToolKind::Mcp,
-        ToolKind::Builtin => crate::kaijutsu_capnp::ToolKind::Builtin,
-        ToolKind::Hosted => crate::kaijutsu_capnp::ToolKind::Hosted,
-    }
-}
-
-fn block_kind_to_capnp(kind: BlockKind) -> crate::kaijutsu_capnp::BlockKind {
-    match kind {
-        BlockKind::Text => crate::kaijutsu_capnp::BlockKind::Text,
-        BlockKind::Thinking => crate::kaijutsu_capnp::BlockKind::Thinking,
-        BlockKind::ToolCall => crate::kaijutsu_capnp::BlockKind::ToolCall,
-        BlockKind::ToolResult => crate::kaijutsu_capnp::BlockKind::ToolResult,
-        BlockKind::Drift => crate::kaijutsu_capnp::BlockKind::Drift,
-        BlockKind::File => crate::kaijutsu_capnp::BlockKind::File,
-        BlockKind::Error => crate::kaijutsu_capnp::BlockKind::Error,
-        BlockKind::Notification => crate::kaijutsu_capnp::BlockKind::Notification,
-        BlockKind::Resource => crate::kaijutsu_capnp::BlockKind::Resource,
-        BlockKind::Trace => crate::kaijutsu_capnp::BlockKind::Trace,
-        BlockKind::Task => crate::kaijutsu_capnp::BlockKind::Task,
     }
 }
 
@@ -748,7 +705,7 @@ impl KernelHandle {
     ) -> Result<u64, RpcError> {
         let mut request = self.kernel.set_block_excluded_request();
         request.get().set_context_id(context_id.as_bytes());
-        set_block_id_builder(&mut request.get().init_block_id(), block_id);
+        set_block_id(&mut request.get().init_block_id(), block_id);
         request.get().set_excluded(excluded);
         {
             let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
@@ -772,11 +729,11 @@ impl KernelHandle {
     ) -> Result<u64, RpcError> {
         let mut request = self.kernel.move_block_request();
         request.get().set_context_id(context_id.as_bytes());
-        set_block_id_builder(&mut request.get().init_block_id(), block_id);
+        set_block_id(&mut request.get().init_block_id(), block_id);
         match after {
             Some(a) => {
                 request.get().set_has_after(true);
-                set_block_id_builder(&mut request.get().init_after(), a);
+                set_block_id(&mut request.get().init_after(), a);
             }
             None => {
                 request.get().set_has_after(false);
@@ -1079,7 +1036,7 @@ impl KernelHandle {
                 Ok(kaijutsu_types::editor::RegisterText {
                     name,
                     text: cell.get_text()?.to_string()?,
-                    shape: parse_register_shape(cell.get_shape()?),
+                    shape: cell.get_shape()?.into(),
                 })
             })
             .collect()
@@ -1326,7 +1283,7 @@ impl KernelHandle {
     ) -> Result<AskAnswer, RpcError> {
         let mut request = self.kernel.decide_ask_request();
         request.get().set_request_id(request_id);
-        request.get().set_verdict(crate::ledger_wire::wire_verdict(verdict));
+        request.get().set_verdict(verdict.into());
         if let Some(remember) = remember {
             crate::ledger_wire::set_remember(request.get().init_remember(), remember);
         }
@@ -1436,14 +1393,7 @@ impl KernelHandle {
 
         let mut result = Vec::with_capacity(staged.len() as usize);
         for entry in staged.iter() {
-            let dk = match entry.get_drift_kind()? {
-                crate::kaijutsu_capnp::DriftKind::Push => DriftKind::Push,
-                crate::kaijutsu_capnp::DriftKind::Pull => DriftKind::Pull,
-                crate::kaijutsu_capnp::DriftKind::Merge => DriftKind::Merge,
-                crate::kaijutsu_capnp::DriftKind::Distill => DriftKind::Distill,
-                crate::kaijutsu_capnp::DriftKind::Notification => DriftKind::Notification,
-                crate::kaijutsu_capnp::DriftKind::Fork => DriftKind::Fork,
-            };
+            let dk = entry.get_drift_kind()?.into();
             result.push(StagedDriftInfo {
                 id: entry.get_id(),
                 source_ctx: parse_context_id(entry.get_source_ctx()?)?,
@@ -1476,9 +1426,9 @@ impl KernelHandle {
             let mut b = request.get();
             b.set_context_id(req.context_id.as_bytes());
             b.set_principal_id(req.principal_id.as_bytes());
-            b.set_role(role_to_capnp(req.role));
-            b.set_kind(block_kind_to_capnp(req.kind));
-            b.set_status(status_to_capnp(req.status));
+            b.set_role(req.role.into());
+            b.set_kind(req.kind.into());
+            b.set_status(req.status.into());
             b.set_content(&req.content);
             b.set_content_type(req.content_type.as_deref().unwrap_or(""));
             b.set_tool_name(req.tool_name.as_deref().unwrap_or(""));
@@ -1490,7 +1440,7 @@ impl KernelHandle {
             b.set_tool_input(&tool_input);
             b.set_has_tool_kind(req.tool_kind.is_some());
             if let Some(tk) = req.tool_kind {
-                b.set_tool_kind(tool_kind_to_capnp(tk));
+                b.set_tool_kind(tk.into());
             }
             b.set_has_parent_id(req.parent_id.is_some());
             if let Some(ref id) = req.parent_id {
@@ -1542,7 +1492,7 @@ impl KernelHandle {
         {
             let mut b = request.get();
             b.set_context_id(context_id.as_bytes());
-            b.set_status(status_to_capnp(status));
+            b.set_status(status.into());
             b.set_is_error(is_error);
             b.set_has_exit_code(exit_code.is_some());
             b.set_exit_code(exit_code.unwrap_or(0));
@@ -2085,7 +2035,7 @@ impl KernelHandle {
         let response = request.send().promise.await?;
         match response.get()?.get_outcome()?.which()? {
             crate::kaijutsu_capnp::commit_capture_outcome::Ok(block_id) => {
-                parse_block_id(&block_id?)
+                parse_block_id(&block_id?).map_err(RpcError::from)
             }
             crate::kaijutsu_capnp::commit_capture_outcome::Refused(r) => {
                 Err(RpcError::Refused(refusal_from_capnp(r?)?))
@@ -2241,7 +2191,7 @@ impl KernelHandle {
             let response = request.send().promise.await?;
             let reply = response.get()?;
             // Check error before data: on refusal `data` is empty and would look like EOF.
-            let kind = vfs_error_kind_from_capnp(reply.get_error()?);
+            let kind = kaijutsu_wire::parse_vfs_error_kind(reply.get_error()?);
             if let Some(kind) = kind {
                 return Err(RpcError::Vfs {
                     kind,
@@ -2406,7 +2356,7 @@ fn set_block_query_builder(
             let mut list = builder.init_by_ids(ids.len() as u32);
             for (i, id) in ids.iter().enumerate() {
                 let mut b = list.reborrow().get(i as u32);
-                set_block_id_builder(&mut b, id);
+                set_block_id(&mut b, id);
             }
         }
         BlockQuery::ByFilter(filter) => {
@@ -2424,22 +2374,7 @@ fn set_block_filter_builder(
         builder.set_has_kinds(true);
         let mut list = builder.reborrow().init_kinds(filter.kinds.len() as u32);
         for (i, kind) in filter.kinds.iter().enumerate() {
-            list.set(
-                i as u32,
-                match kind {
-                    BlockKind::Text => crate::kaijutsu_capnp::BlockKind::Text,
-                    BlockKind::Thinking => crate::kaijutsu_capnp::BlockKind::Thinking,
-                    BlockKind::ToolCall => crate::kaijutsu_capnp::BlockKind::ToolCall,
-                    BlockKind::ToolResult => crate::kaijutsu_capnp::BlockKind::ToolResult,
-                    BlockKind::Drift => crate::kaijutsu_capnp::BlockKind::Drift,
-                    BlockKind::File => crate::kaijutsu_capnp::BlockKind::File,
-                    BlockKind::Error => crate::kaijutsu_capnp::BlockKind::Error,
-                    BlockKind::Notification => crate::kaijutsu_capnp::BlockKind::Notification,
-                    BlockKind::Resource => crate::kaijutsu_capnp::BlockKind::Resource,
-                    BlockKind::Trace => crate::kaijutsu_capnp::BlockKind::Trace,
-                    BlockKind::Task => crate::kaijutsu_capnp::BlockKind::Task,
-                },
-            );
+            list.set(i as u32, (*kind).into());
         }
     }
 
@@ -2447,16 +2382,7 @@ fn set_block_filter_builder(
         builder.set_has_roles(true);
         let mut list = builder.reborrow().init_roles(filter.roles.len() as u32);
         for (i, role) in filter.roles.iter().enumerate() {
-            list.set(
-                i as u32,
-                match role {
-                    Role::User => crate::kaijutsu_capnp::Role::User,
-                    Role::Model => crate::kaijutsu_capnp::Role::Model,
-                    Role::System => crate::kaijutsu_capnp::Role::System,
-                    Role::Tool => crate::kaijutsu_capnp::Role::Tool,
-                    Role::Asset => crate::kaijutsu_capnp::Role::Asset,
-                },
-            );
+            list.set(i as u32, (*role).into());
         }
     }
 
@@ -2466,17 +2392,7 @@ fn set_block_filter_builder(
             .reborrow()
             .init_statuses(filter.statuses.len() as u32);
         for (i, status) in filter.statuses.iter().enumerate() {
-            list.set(
-                i as u32,
-                match status {
-                    Status::Pending => crate::kaijutsu_capnp::Status::Pending,
-                    Status::Running => crate::kaijutsu_capnp::Status::Running,
-                    Status::Done => crate::kaijutsu_capnp::Status::Done,
-                    Status::Error => crate::kaijutsu_capnp::Status::Error,
-                    Status::Draft => crate::kaijutsu_capnp::Status::Draft,
-                    Status::Waiting => crate::kaijutsu_capnp::Status::Waiting,
-                },
-            );
+            list.set(i as u32, (*status).into());
         }
     }
 
@@ -2486,7 +2402,7 @@ fn set_block_filter_builder(
     if let Some(ref parent_id) = filter.parent_id {
         builder.set_has_parent_id(true);
         let mut pid = builder.reborrow().init_parent_id();
-        set_block_id_builder(&mut pid, parent_id);
+        set_block_id(&mut pid, parent_id);
     }
 }
 
@@ -2510,53 +2426,7 @@ fn set_block_event_filter_builder(
             .reborrow()
             .init_event_types(filter.event_types.len() as u32);
         for (i, kind) in filter.event_types.iter().enumerate() {
-            list.set(
-                i as u32,
-                match kind {
-                    kaijutsu_types::BlockFlowKind::Inserted => {
-                        crate::kaijutsu_capnp::BlockFlowKind::Inserted
-                    }
-                    kaijutsu_types::BlockFlowKind::TextAppended => {
-                        crate::kaijutsu_capnp::BlockFlowKind::TextAppended
-                    }
-                    kaijutsu_types::BlockFlowKind::TextReplaced => {
-                        crate::kaijutsu_capnp::BlockFlowKind::TextReplaced
-                    }
-                    kaijutsu_types::BlockFlowKind::Deleted => {
-                        crate::kaijutsu_capnp::BlockFlowKind::Deleted
-                    }
-                    kaijutsu_types::BlockFlowKind::StatusChanged => {
-                        crate::kaijutsu_capnp::BlockFlowKind::StatusChanged
-                    }
-                    kaijutsu_types::BlockFlowKind::CollapsedChanged => {
-                        crate::kaijutsu_capnp::BlockFlowKind::CollapsedChanged
-                    }
-                    kaijutsu_types::BlockFlowKind::ExcludedChanged => {
-                        crate::kaijutsu_capnp::BlockFlowKind::ExcludedChanged
-                    }
-                    kaijutsu_types::BlockFlowKind::Moved => {
-                        crate::kaijutsu_capnp::BlockFlowKind::Moved
-                    }
-                    kaijutsu_types::BlockFlowKind::OutputChanged => {
-                        crate::kaijutsu_capnp::BlockFlowKind::OutputChanged
-                    }
-                    kaijutsu_types::BlockFlowKind::MetadataChanged => {
-                        crate::kaijutsu_capnp::BlockFlowKind::MetadataChanged
-                    }
-                    kaijutsu_types::BlockFlowKind::SpansChanged => {
-                        crate::kaijutsu_capnp::BlockFlowKind::SpansChanged
-                    }
-                    kaijutsu_types::BlockFlowKind::ContextSwitched => {
-                        crate::kaijutsu_capnp::BlockFlowKind::ContextSwitched
-                    }
-                    kaijutsu_types::BlockFlowKind::RenderCue => {
-                        crate::kaijutsu_capnp::BlockFlowKind::RenderCue
-                    }
-                    kaijutsu_types::BlockFlowKind::BeatSync => {
-                        crate::kaijutsu_capnp::BlockFlowKind::BeatSync
-                    }
-                },
-            );
+            list.set(i as u32, (*kind).into());
         }
     }
 
@@ -2566,162 +2436,9 @@ fn set_block_event_filter_builder(
             .reborrow()
             .init_block_kinds(filter.block_kinds.len() as u32);
         for (i, kind) in filter.block_kinds.iter().enumerate() {
-            list.set(
-                i as u32,
-                match kind {
-                    BlockKind::Text => crate::kaijutsu_capnp::BlockKind::Text,
-                    BlockKind::Thinking => crate::kaijutsu_capnp::BlockKind::Thinking,
-                    BlockKind::ToolCall => crate::kaijutsu_capnp::BlockKind::ToolCall,
-                    BlockKind::ToolResult => crate::kaijutsu_capnp::BlockKind::ToolResult,
-                    BlockKind::Drift => crate::kaijutsu_capnp::BlockKind::Drift,
-                    BlockKind::File => crate::kaijutsu_capnp::BlockKind::File,
-                    BlockKind::Error => crate::kaijutsu_capnp::BlockKind::Error,
-                    BlockKind::Notification => crate::kaijutsu_capnp::BlockKind::Notification,
-                    BlockKind::Resource => crate::kaijutsu_capnp::BlockKind::Resource,
-                    BlockKind::Trace => crate::kaijutsu_capnp::BlockKind::Trace,
-                    BlockKind::Task => crate::kaijutsu_capnp::BlockKind::Task,
-                },
-            );
+            list.set(i as u32, (*kind).into());
         }
     }
-}
-
-fn set_block_id_builder(builder: &mut crate::kaijutsu_capnp::block_id::Builder, id: &BlockId) {
-    builder.set_context_id(id.context_id.as_bytes());
-    builder.set_principal_id(id.principal_id.as_bytes());
-    builder.set_seq(id.seq);
-}
-
-fn entry_type_from_capnp(et: crate::kaijutsu_capnp::EntryType) -> kaijutsu_types::OutputEntryType {
-    use crate::kaijutsu_capnp::EntryType;
-    use kaijutsu_types::OutputEntryType;
-    match et {
-        EntryType::Text => OutputEntryType::Text,
-        EntryType::File => OutputEntryType::File,
-        EntryType::Directory => OutputEntryType::Directory,
-        EntryType::Executable => OutputEntryType::Executable,
-        EntryType::Symlink => OutputEntryType::Symlink,
-    }
-}
-
-fn parse_output_node(
-    reader: crate::kaijutsu_capnp::output_node::Reader<'_>,
-) -> Result<kaijutsu_types::OutputNode, capnp::Error> {
-    let name = reader.get_name()?.to_str()?.to_owned();
-    let entry_type = entry_type_from_capnp(reader.get_entry_type()?);
-    let text = if reader.get_has_text() {
-        Some(reader.get_text()?.to_str()?.to_owned())
-    } else {
-        None
-    };
-    let cells_reader = reader.get_cells()?;
-    let mut cells = Vec::with_capacity(cells_reader.len() as usize);
-    for i in 0..cells_reader.len() {
-        cells.push(cells_reader.get(i)?.to_str()?.to_owned());
-    }
-    let children_reader = reader.get_children()?;
-    let mut children = Vec::with_capacity(children_reader.len() as usize);
-    for i in 0..children_reader.len() {
-        children.push(parse_output_node(children_reader.get(i))?);
-    }
-    // `OutputNode` is `#[non_exhaustive]`; `text` stays conditional (`None` vs `Some("")` matters).
-    // `line` is unset because the wire carries no line number (see docs/issues.md).
-    let mut node = kaijutsu_types::OutputNode::new(name)
-        .with_entry_type(entry_type)
-        .with_cells(cells)
-        .with_children(children);
-    if let Some(text) = text {
-        node = node.with_text(text);
-    }
-    Ok(node)
-}
-
-/// Parse a Cap'n Proto `BlockMetadata` into the typed struct.
-///
-/// Lenient: malformed text fields degrade to defaults rather than erroring —
-/// a metadata event is advisory, not load-bearing for protocol correctness.
-pub(crate) fn parse_block_metadata(
-    reader: crate::kaijutsu_capnp::block_metadata::Reader<'_>,
-) -> kaijutsu_types::BlockMetadata {
-    let content_type = reader
-        .get_content_type()
-        .ok()
-        .and_then(|t| t.to_str().ok())
-        .map(kaijutsu_types::ContentType::from_mime)
-        .unwrap_or_default();
-    let tool_use_id = reader
-        .get_tool_use_id()
-        .ok()
-        .and_then(|t| t.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_owned());
-    let stderr = if reader.get_has_stderr() {
-        reader
-            .get_stderr()
-            .ok()
-            .and_then(|t| t.to_str().ok())
-            .map(|s| s.to_owned())
-    } else {
-        None
-    };
-    let task_status = reader
-        .get_task_status()
-        .ok()
-        .and_then(|t| t.to_str().ok())
-        .and_then(kaijutsu_types::TaskStatus::from_str)
-        .unwrap_or_default();
-    let summary = reader
-        .get_summary()
-        .ok()
-        .and_then(|t| t.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_owned());
-    kaijutsu_types::BlockMetadata {
-        exit_code: reader.get_has_exit_code().then(|| reader.get_exit_code()),
-        is_error: reader.get_is_error(),
-        content_type,
-        ephemeral: reader.get_ephemeral(),
-        tool_use_id,
-        stderr,
-        task_status,
-        summary,
-    }
-}
-
-pub(crate) fn parse_output_data(
-    reader: crate::kaijutsu_capnp::output_data::Reader<'_>,
-) -> Result<kaijutsu_types::OutputData, capnp::Error> {
-    let headers = if reader.get_has_headers() {
-        let hlist = reader.get_headers()?;
-        let mut v = Vec::with_capacity(hlist.len() as usize);
-        for i in 0..hlist.len() {
-            v.push(hlist.get(i)?.to_str()?.to_owned());
-        }
-        Some(v)
-    } else {
-        None
-    };
-    let root_reader = reader.get_root()?;
-    let mut root = Vec::with_capacity(root_reader.len() as usize);
-    for i in 0..root_reader.len() {
-        root.push(parse_output_node(root_reader.get(i))?);
-    }
-    // `OutputData` is `#[non_exhaustive]`.
-    let mut data = kaijutsu_types::OutputData::nodes(root);
-    if let Some(headers) = headers {
-        data = data.with_headers(headers);
-    }
-    // richJson: empty string = none. Malformed JSON logs loud without failing the snapshot.
-    let rich_json_text = reader.get_rich_json()?.to_str()?;
-    if !rich_json_text.is_empty() {
-        match serde_json::from_str::<serde_json::Value>(rich_json_text) {
-            Ok(v) => data = data.with_rich_json(v),
-            Err(e) => {
-                log::error!("parse_output_data: rich_json did not parse as JSON: {e}")
-            }
-        }
-    }
-    Ok(data)
 }
 
 fn parse_context_id(data: &[u8]) -> Result<ContextId, RpcError> {
@@ -2801,14 +2518,7 @@ fn parse_context_info(
         None
     };
 
-    let live_status = match reader.get_live_status()? {
-        crate::kaijutsu_capnp::Status::Pending => Status::Pending,
-        crate::kaijutsu_capnp::Status::Running => Status::Running,
-        crate::kaijutsu_capnp::Status::Done => Status::Done,
-        crate::kaijutsu_capnp::Status::Error => Status::Error,
-        crate::kaijutsu_capnp::Status::Draft => Status::Draft,
-        crate::kaijutsu_capnp::Status::Waiting => Status::Waiting,
-    };
+    let live_status = reader.get_live_status()?.into();
 
     let last_activity_at = match reader.get_last_activity_at() {
         0 => None,
@@ -3050,509 +2760,6 @@ fn parse_peer_info(
 }
 
 /// Helper to parse block ID from Cap'n Proto (binary 16-byte UUIDs).
-pub(crate) fn parse_block_id(
-    reader: &crate::kaijutsu_capnp::block_id::Reader<'_>,
-) -> Result<BlockId, RpcError> {
-    let context_id = ContextId::try_from_slice(reader.get_context_id()?)
-        .ok_or_else(|| RpcError::ServerError("invalid context_id in BlockId".into()))?;
-    let principal_id = PrincipalId::try_from_slice(reader.get_principal_id()?)
-        .ok_or_else(|| RpcError::ServerError("invalid principal_id in BlockId".into()))?;
-    Ok(BlockId::new(context_id, principal_id, reader.get_seq()))
-}
-
-/// Wire `(kind, value)` color pair -> [`kaijutsu_types::StyleColor`] (0 = none, 1 = indexed, 2 = rgb).
-fn style_color_from_wire(kind: u8, value: u32) -> Option<kaijutsu_types::StyleColor> {
-    match kind {
-        0 => None,
-        1 => match u8::try_from(value) {
-            Ok(slot) => Some(kaijutsu_types::StyleColor::Indexed(slot)),
-            Err(_) => {
-                log::warn!("parse_style_spans: indexed color {value} out of palette range");
-                None
-            }
-        },
-        2 => Some(kaijutsu_types::StyleColor::Rgb(
-            ((value >> 16) & 0xFF) as u8,
-            ((value >> 8) & 0xFF) as u8,
-            (value & 0xFF) as u8,
-        )),
-        other => {
-            log::warn!("parse_style_spans: unknown color kind {other} on wire");
-            None
-        }
-    }
-}
-
-/// Decode a `List(StyleSpan)`. Shared by snapshot decode and change-feed `spansChanged`.
-pub(crate) fn parse_style_spans(
-    list: capnp::struct_list::Reader<'_, crate::kaijutsu_capnp::style_span::Owned>,
-) -> Vec<kaijutsu_types::StyleSpan> {
-    list.iter()
-        .map(|s| kaijutsu_types::StyleSpan {
-            start: s.get_start(),
-            end: s.get_end(),
-            fg: style_color_from_wire(s.get_fg_kind(), s.get_fg_value()),
-            bg: style_color_from_wire(s.get_bg_kind(), s.get_bg_value()),
-            // Unknown attribute bits from a newer writer round-trip as-is:
-            // the field is a raw u16 on both sides on purpose.
-            attrs: kaijutsu_types::StyleAttrs(s.get_attrs()),
-        })
-        .collect()
-}
-
-/// Decode the provenance pair. Empty transform = no tag (the same
-/// "empty = unset" convention as content_type/task_status).
-pub(crate) fn parse_provenance(
-    transform: &str,
-    version: u32,
-) -> Option<kaijutsu_types::ProvenanceTag> {
-    (!transform.is_empty()).then(|| kaijutsu_types::ProvenanceTag {
-        transform: transform.to_string(),
-        version,
-    })
-}
-
-/// A snapshot's text field, or an error naming it. A field that cannot be read
-/// is corrupt, which is different from absent.
-fn wire_text<'a>(
-    id: &BlockId,
-    field: &str,
-    value: capnp::Result<capnp::text::Reader<'a>>,
-) -> Result<&'a str, RpcError> {
-    let corrupt = |e: String| RpcError::ServerError(format!("block {id:?}: corrupt {field}: {e}"));
-    value
-        .map_err(|e| corrupt(e.to_string()))?
-        .to_str()
-        .map_err(|e| corrupt(e.to_string()))
-}
-
-/// An enum in an optional field. A value outside this build's schema comes from
-/// a newer kernel; the field is dropped and logged so the block, and the feed
-/// carrying it, stay usable. `kind`, `role` and `status` have no such way out
-/// and stay errors.
-fn known<T>(id: &BlockId, field: &str, value: Result<T, capnp::NotInSchema>) -> Option<T> {
-    match value {
-        Ok(value) => Some(value),
-        Err(e) => {
-            log::warn!("block {id:?}: dropping {field}: unknown enumerant {}", e.0);
-            None
-        }
-    }
-}
-
-/// Helper to parse a flat BlockSnapshot from Cap'n Proto using BlockSnapshotBuilder.
-pub(crate) fn parse_block_snapshot(
-    reader: &crate::kaijutsu_capnp::block_snapshot::Reader<'_>,
-) -> Result<BlockSnapshot, RpcError> {
-    // Parse block ID
-    let id = parse_block_id(&reader.get_id()?)?;
-
-    // Parse kind (10 variants)
-    let kind = match reader.get_kind()? {
-        crate::kaijutsu_capnp::BlockKind::Text => BlockKind::Text,
-        crate::kaijutsu_capnp::BlockKind::Thinking => BlockKind::Thinking,
-        crate::kaijutsu_capnp::BlockKind::ToolCall => BlockKind::ToolCall,
-        crate::kaijutsu_capnp::BlockKind::ToolResult => BlockKind::ToolResult,
-        crate::kaijutsu_capnp::BlockKind::Drift => BlockKind::Drift,
-        crate::kaijutsu_capnp::BlockKind::File => BlockKind::File,
-        crate::kaijutsu_capnp::BlockKind::Error => BlockKind::Error,
-        crate::kaijutsu_capnp::BlockKind::Notification => BlockKind::Notification,
-        crate::kaijutsu_capnp::BlockKind::Resource => BlockKind::Resource,
-        crate::kaijutsu_capnp::BlockKind::Trace => BlockKind::Trace,
-        crate::kaijutsu_capnp::BlockKind::Task => BlockKind::Task,
-    };
-
-    let mut builder = BlockSnapshotBuilder::new(id, kind);
-
-    // Parse parent_id if present
-    if reader.get_has_parent_id() {
-        builder = builder.parent_id(parse_block_id(&reader.get_parent_id()?)?);
-    }
-
-    // Parse role
-    let role = match reader.get_role()? {
-        crate::kaijutsu_capnp::Role::User => Role::User,
-        crate::kaijutsu_capnp::Role::Model => Role::Model,
-        crate::kaijutsu_capnp::Role::System => Role::System,
-        crate::kaijutsu_capnp::Role::Tool => Role::Tool,
-        crate::kaijutsu_capnp::Role::Asset => Role::Asset,
-    };
-    builder = builder.role(role);
-
-    // Parse status
-    let status = match reader.get_status()? {
-        crate::kaijutsu_capnp::Status::Pending => Status::Pending,
-        crate::kaijutsu_capnp::Status::Running => Status::Running,
-        crate::kaijutsu_capnp::Status::Done => Status::Done,
-        crate::kaijutsu_capnp::Status::Error => Status::Error,
-        crate::kaijutsu_capnp::Status::Draft => Status::Draft,
-        crate::kaijutsu_capnp::Status::Waiting => Status::Waiting,
-    };
-    builder = builder.status(status);
-
-    // Content
-    builder = builder.content(reader.get_content()?.to_str()?);
-    builder = builder.collapsed(reader.get_collapsed());
-
-    // Propagate wire `created_at` verbatim (including 0) rather than defaulting to `now_millis()`.
-    builder = builder.created_at(reader.get_created_at());
-
-    // Tool-specific fields
-    if reader.has_tool_name() {
-        let name = wire_text(&id, "toolName", reader.get_tool_name())?;
-        if !name.is_empty() {
-            builder = builder.tool_name(name);
-        }
-    }
-
-    if reader.has_tool_input() {
-        let input = wire_text(&id, "toolInput", reader.get_tool_input())?;
-        if !input.is_empty() {
-            builder = builder.tool_input(input);
-        }
-    }
-
-    if reader.has_tool_call_id() {
-        builder = builder.tool_call_id(parse_block_id(&reader.get_tool_call_id()?)?);
-    }
-
-    if reader.get_has_exit_code() {
-        builder = builder.exit_code(reader.get_exit_code());
-    }
-
-    if reader.get_is_error() {
-        builder = builder.is_error(true);
-    }
-
-    if reader.get_has_stderr() {
-        builder = builder.stderr(wire_text(&id, "stderr", reader.get_stderr())?);
-    }
-
-    if reader.get_has_signature() {
-        builder = builder.signature(wire_text(&id, "signature", reader.get_signature())?);
-    }
-
-    // Pointer presence distinguishes absent output from an explicitly empty
-    // result. Preserve rich-JSON-only output and report malformed payloads.
-    if reader.has_output_data() {
-        builder = builder.output(parse_output_data(reader.get_output_data()?)?);
-    }
-
-    // Drift-specific fields — source_context is now binary Data (16-byte ContextId)
-    let source_data = reader.get_source_context()?;
-    if !source_data.is_empty() {
-        let ctx = ContextId::try_from_slice(source_data).ok_or_else(|| {
-            RpcError::ServerError(format!(
-                "block {id:?}: corrupt sourceContext: expected 16 bytes, got {}",
-                source_data.len()
-            ))
-        })?;
-        if !ctx.is_nil() {
-            builder = builder.source_context(ctx);
-        }
-    }
-
-    if reader.has_source_model() {
-        let s = wire_text(&id, "sourceModel", reader.get_source_model())?;
-        if !s.is_empty() {
-            builder = builder.source_model(s);
-        }
-    }
-
-    // DriftKind — wire is now an enum, not a string
-    if reader.get_has_drift_kind()
-        && let Some(dk) = known(&id, "driftKind", reader.get_drift_kind())
-    {
-        let drift_kind = match dk {
-            crate::kaijutsu_capnp::DriftKind::Push => DriftKind::Push,
-            crate::kaijutsu_capnp::DriftKind::Pull => DriftKind::Pull,
-            crate::kaijutsu_capnp::DriftKind::Merge => DriftKind::Merge,
-            crate::kaijutsu_capnp::DriftKind::Distill => DriftKind::Distill,
-            crate::kaijutsu_capnp::DriftKind::Notification => DriftKind::Notification,
-            crate::kaijutsu_capnp::DriftKind::Fork => DriftKind::Fork,
-        };
-        builder = builder.drift_kind(drift_kind);
-    }
-
-    // ToolKind — wire enum
-    if reader.get_has_tool_kind()
-        && let Some(tk) = known(&id, "toolKind", reader.get_tool_kind())
-    {
-        let tool_kind = match tk {
-            crate::kaijutsu_capnp::ToolKind::Shell => ToolKind::Shell,
-            crate::kaijutsu_capnp::ToolKind::Mcp => ToolKind::Mcp,
-            crate::kaijutsu_capnp::ToolKind::Builtin => ToolKind::Builtin,
-            crate::kaijutsu_capnp::ToolKind::Hosted => ToolKind::Hosted,
-        };
-        builder = builder.tool_kind(tool_kind);
-    }
-
-    // tool_use_id (LLM-assigned tool invocation ID)
-    if reader.has_tool_use_id() {
-        let s = wire_text(&id, "toolUseId", reader.get_tool_use_id())?;
-        if !s.is_empty() {
-            builder = builder.tool_use_id(s);
-        }
-    }
-
-    // File path (for BlockKind::File blocks)
-    if reader.has_file_path() {
-        let s = wire_text(&id, "filePath", reader.get_file_path())?;
-        if !s.is_empty() {
-            builder = builder.file_path(s);
-        }
-    }
-
-    // Content type hint (MIME type)
-    if reader.has_content_type() {
-        let s = wire_text(&id, "contentType", reader.get_content_type())?;
-        if !s.is_empty() {
-            builder = builder.content_type(ContentType::from_mime(s));
-        }
-    }
-
-    // Task lifecycle status (BlockKind::Task; "" falls back to the builder's
-    // default Open, same "empty = default" convention as content_type)
-    if reader.has_task_status() {
-        let s = wire_text(&id, "taskStatus", reader.get_task_status())?;
-        match kaijutsu_types::TaskStatus::from_str(s) {
-            Some(status) => builder = builder.task_status(status),
-            None if s.is_empty() => {}
-            None => log::warn!("block {id:?}: dropping taskStatus: unknown value {s:?}"),
-        }
-    }
-
-    // Kernel-derived summary (Thinking blocks; "" means none, same
-    // "empty = unset" convention as content_type/task_status)
-    if reader.has_summary() {
-        let s = wire_text(&id, "summary", reader.get_summary())?;
-        if !s.is_empty() {
-            builder = builder.summary(s);
-        }
-    }
-
-    // Submit-time edge, set on user blocks promoted from a draft.
-    if reader.get_has_edge_block_id() {
-        builder = builder.edge_block(parse_block_id(&reader.get_edge_block_id()?)?);
-    }
-    if reader.get_has_edge_shown() {
-        builder = builder.edge_shown(reader.get_edge_shown());
-    }
-    if reader.has_input_source() {
-        let s = wire_text(&id, "inputSource", reader.get_input_source())?;
-        if !s.is_empty() {
-            builder = builder.input_source(s);
-        }
-    }
-
-    if reader.has_style_spans() {
-        let spans = parse_style_spans(reader.get_style_spans()?);
-        if !spans.is_empty() {
-            builder = builder.style_spans(spans);
-        }
-    }
-    if reader.has_provenance_transform() {
-        let s = wire_text(&id, "provenanceTransform", reader.get_provenance_transform())?;
-        if let Some(tag) = parse_provenance(s, reader.get_provenance_version()) {
-            builder = builder.provenance(tag);
-        }
-    }
-
-    if reader.get_ephemeral() {
-        builder = builder.ephemeral(true);
-    }
-
-    if reader.get_excluded() {
-        builder = builder.excluded(true);
-    }
-
-    if reader.get_has_tick() {
-        builder = builder.tick(Tick::new(reader.get_tick()));
-    }
-
-    if reader.get_has_track() {
-        let s = wire_text(&id, "track", reader.get_track())?;
-        match TrackId::new(s) {
-            Ok(track) => builder = builder.track(track),
-            Err(e) => log::warn!("parse_block_snapshot: invalid track {s:?} on wire: {e}"),
-        }
-    }
-
-    // Error payload (for Error blocks)
-    if reader.get_has_error_payload() {
-        let ep = reader.get_error_payload()?;
-        let category = known(&id, "errorPayload.category", ep.get_category()).map(|c| match c {
-            crate::kaijutsu_capnp::ErrorCategory::Tool => ErrorCategory::Tool,
-            crate::kaijutsu_capnp::ErrorCategory::Stream => ErrorCategory::Stream,
-            crate::kaijutsu_capnp::ErrorCategory::Rpc => ErrorCategory::Rpc,
-            crate::kaijutsu_capnp::ErrorCategory::Render => ErrorCategory::Render,
-            crate::kaijutsu_capnp::ErrorCategory::Parse => ErrorCategory::Parse,
-            crate::kaijutsu_capnp::ErrorCategory::Validation => ErrorCategory::Validation,
-            crate::kaijutsu_capnp::ErrorCategory::Kernel => ErrorCategory::Kernel,
-            crate::kaijutsu_capnp::ErrorCategory::Context => ErrorCategory::Context,
-        });
-        let severity = known(&id, "errorPayload.severity", ep.get_severity()).map(|s| match s {
-            crate::kaijutsu_capnp::ErrorSeverity::Warning => ErrorSeverity::Warning,
-            crate::kaijutsu_capnp::ErrorSeverity::Error => ErrorSeverity::Error,
-            crate::kaijutsu_capnp::ErrorSeverity::Fatal => ErrorSeverity::Fatal,
-        });
-        let code = Some(wire_text(&id, "errorPayload.code", ep.get_code())?)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        let detail = Some(wire_text(&id, "errorPayload.detail", ep.get_detail())?)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        let span = if ep.get_has_span() {
-            Some(ErrorSpan {
-                line: ep.get_span_line(),
-                column: ep.get_span_column(),
-                length: ep.get_span_length(),
-            })
-        } else {
-            None
-        };
-        let source_kind = if ep.get_has_source_kind() {
-            known(&id, "errorPayload.sourceKind", ep.get_source_kind()).map(|sk| match sk {
-                crate::kaijutsu_capnp::BlockKind::Text => BlockKind::Text,
-                crate::kaijutsu_capnp::BlockKind::Thinking => BlockKind::Thinking,
-                crate::kaijutsu_capnp::BlockKind::ToolCall => BlockKind::ToolCall,
-                crate::kaijutsu_capnp::BlockKind::ToolResult => BlockKind::ToolResult,
-                crate::kaijutsu_capnp::BlockKind::Drift => BlockKind::Drift,
-                crate::kaijutsu_capnp::BlockKind::File => BlockKind::File,
-                crate::kaijutsu_capnp::BlockKind::Error => BlockKind::Error,
-                crate::kaijutsu_capnp::BlockKind::Notification => BlockKind::Notification,
-                crate::kaijutsu_capnp::BlockKind::Resource => BlockKind::Resource,
-                crate::kaijutsu_capnp::BlockKind::Trace => BlockKind::Trace,
-                crate::kaijutsu_capnp::BlockKind::Task => BlockKind::Task,
-            })
-        } else {
-            None
-        };
-        if let (Some(category), Some(severity)) = (category, severity) {
-            builder = builder.error_payload(ErrorPayload {
-                category,
-                severity,
-                code,
-                detail,
-                span,
-                source_kind,
-            });
-        }
-    }
-
-    // Notification payload (for Notification blocks)
-    if reader.get_has_notification_payload() {
-        let np = reader.get_notification_payload()?;
-        let instance = wire_text(&id, "notificationPayload.instance", np.get_instance())?.to_string();
-        let kind = known(&id, "notificationPayload.kind", np.get_kind()).map(|k| match k {
-            crate::kaijutsu_capnp::NotificationKind::ToolAdded => {
-                kaijutsu_types::NotificationKind::ToolAdded
-            }
-            crate::kaijutsu_capnp::NotificationKind::ToolRemoved => {
-                kaijutsu_types::NotificationKind::ToolRemoved
-            }
-            crate::kaijutsu_capnp::NotificationKind::ToolChanged => {
-                kaijutsu_types::NotificationKind::ToolChanged
-            }
-            crate::kaijutsu_capnp::NotificationKind::Log => {
-                kaijutsu_types::NotificationKind::Log
-            }
-            crate::kaijutsu_capnp::NotificationKind::PromptsChanged => {
-                kaijutsu_types::NotificationKind::PromptsChanged
-            }
-            crate::kaijutsu_capnp::NotificationKind::Coalesced => {
-                kaijutsu_types::NotificationKind::Coalesced
-            }
-            crate::kaijutsu_capnp::NotificationKind::ToolLoaded => {
-                kaijutsu_types::NotificationKind::ToolLoaded
-            }
-        });
-        let level = if np.get_has_level() {
-            known(&id, "notificationPayload.level", np.get_level()).map(|l| match l {
-                crate::kaijutsu_capnp::LogLevel::Trace => kaijutsu_types::LogLevel::Trace,
-                crate::kaijutsu_capnp::LogLevel::Debug => kaijutsu_types::LogLevel::Debug,
-                crate::kaijutsu_capnp::LogLevel::Info => kaijutsu_types::LogLevel::Info,
-                crate::kaijutsu_capnp::LogLevel::Warn => kaijutsu_types::LogLevel::Warn,
-                crate::kaijutsu_capnp::LogLevel::Error => kaijutsu_types::LogLevel::Error,
-            })
-        } else {
-            None
-        };
-        let list = np.get_tools()?;
-        let mut tools = Vec::with_capacity(list.len() as usize);
-        for tool in list.iter() {
-            tools.push(wire_text(&id, "notificationPayload.tools", tool)?.to_string());
-        }
-        let count = if np.get_has_count() {
-            Some(np.get_count() as usize)
-        } else {
-            None
-        };
-        let detail = Some(wire_text(&id, "notificationPayload.detail", np.get_detail())?)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-        if let Some(kind) = kind {
-            builder = builder.notification_payload(kaijutsu_types::NotificationPayload {
-                instance,
-                kind,
-                level,
-                tools,
-                count,
-                detail,
-            });
-        }
-    }
-
-    // Resource payload (for Resource blocks)
-    if reader.get_has_resource_payload() {
-        let rp = reader.get_resource_payload()?;
-        let instance = wire_text(&id, "resourcePayload.instance", rp.get_instance())?.to_string();
-        let uri = wire_text(&id, "resourcePayload.uri", rp.get_uri())?.to_string();
-        let mime_type = if rp.get_has_mime_type() {
-            Some(wire_text(&id, "resourcePayload.mimeType", rp.get_mime_type())?.to_string())
-        } else {
-            None
-        };
-        let size = if rp.get_has_size() {
-            Some(rp.get_size())
-        } else {
-            None
-        };
-        let text = if rp.get_has_text() {
-            Some(wire_text(&id, "resourcePayload.text", rp.get_text())?.to_string())
-        } else {
-            None
-        };
-        let blob_base64 = if rp.get_has_blob() {
-            Some(wire_text(&id, "resourcePayload.blobBase64", rp.get_blob_base64())?.to_string())
-        } else {
-            None
-        };
-        let parent_resource_block_id = if rp.get_has_parent_resource_block_id() {
-            Some(parse_block_id(&rp.get_parent_resource_block_id()?)?)
-        } else {
-            None
-        };
-        builder = builder.resource_payload(kaijutsu_types::ResourcePayload {
-            instance,
-            uri,
-            mime_type,
-            size,
-            text,
-            blob_base64,
-            parent_resource_block_id,
-        });
-    }
-
-    // The builder's payload and error-flag setters imply a kind, role and
-    // status for a block being authored. This one already has them.
-    let mut block = builder.build();
-    block.kind = kind;
-    block.role = role;
-    block.status = status;
-    Ok(block)
-}
-
 /// Info about a staged drift operation.
 #[derive(Debug, Clone)]
 pub struct StagedDriftInfo {
@@ -3724,33 +2931,18 @@ pub struct EditorKeysReply {
     pub yank: Option<EditorYank>,
 }
 
-fn parse_register_shape(shape: crate::kaijutsu_capnp::RegisterShape) -> kaijutsu_types::editor::RegisterShape {
-    use crate::kaijutsu_capnp::RegisterShape as Wire;
-    use kaijutsu_types::editor::RegisterShape;
-    match shape {
-        Wire::Charwise => RegisterShape::Charwise,
-        Wire::Linewise => RegisterShape::Linewise,
-        Wire::Blockwise => RegisterShape::Blockwise,
-    }
-}
-
 fn set_register_write(
     mut b: crate::kaijutsu_capnp::register_write::Builder<'_>,
     write: &kaijutsu_types::editor::RegisterWrite,
 ) {
-    use crate::kaijutsu_capnp::RegisterShape as Wire;
-    use kaijutsu_types::editor::{RegisterShape, RegisterWriteKind};
+    use kaijutsu_types::editor::RegisterWriteKind;
     match write.kind {
         RegisterWriteKind::Yank => b.set_yank(()),
         RegisterWriteKind::Delete => b.set_delete(()),
         RegisterWriteKind::Named(c) => b.set_named(c.to_string().as_str()),
     }
     b.set_text(&write.text);
-    b.set_shape(match write.shape {
-        RegisterShape::Charwise => Wire::Charwise,
-        RegisterShape::Linewise => Wire::Linewise,
-        RegisterShape::Blockwise => Wire::Blockwise,
-    });
+    b.set_shape(write.shape.into());
 }
 
 /// A pushed register write. A named write names one character.
@@ -3774,7 +2966,7 @@ pub(crate) fn parse_register_write(
     Ok(kaijutsu_types::editor::RegisterWrite {
         kind,
         text: r.get_text()?.to_string()?,
-        shape: parse_register_shape(r.get_shape()?),
+        shape: r.get_shape()?.into(),
     })
 }
 
@@ -3829,13 +3021,8 @@ pub(crate) fn parse_editor_state(
 fn parse_editor_selection(
     r: crate::kaijutsu_capnp::editor_selection::Reader<'_>,
 ) -> Result<kaijutsu_types::editor::EditorSelection, RpcError> {
-    use crate::kaijutsu_capnp::SelectionShape as Wire;
-    use kaijutsu_types::editor::{EditorSelection, SelectionShape};
-    let shape = match r.get_shape()? {
-        Wire::Charwise => SelectionShape::Charwise,
-        Wire::Linewise => SelectionShape::Linewise,
-        Wire::Blockwise => SelectionShape::Blockwise,
-    };
+    use kaijutsu_types::editor::EditorSelection;
+    let shape = r.get_shape()?.into();
     let spans = r
         .get_spans()?
         .iter()
@@ -3853,60 +3040,19 @@ pub struct ToolSchema {
     pub input_schema: String,
 }
 
-/// Read a VFS verdict off the wire (`None` means `Ok`). Must be checked before trusting `data`.
-fn vfs_error_kind_from_capnp(
-    kind: crate::kaijutsu_capnp::VfsErrorKind,
-) -> Option<kaijutsu_types::VfsErrorKind> {
-    use crate::kaijutsu_capnp::VfsErrorKind as W;
-    use kaijutsu_types::VfsErrorKind as K;
-    Some(match kind {
-        W::Ok => return None,
-        W::NotFound => K::NotFound,
-        W::PermissionDenied => K::PermissionDenied,
-        W::ReadOnly => K::ReadOnly,
-        W::NotADirectory => K::NotADirectory,
-        W::IsADirectory => K::IsADirectory,
-        W::NotEmpty => K::NotEmpty,
-        W::AlreadyExists => K::AlreadyExists,
-        W::InvalidPath => K::InvalidPath,
-        W::CrossDevice => K::CrossDevice,
-        W::TooManySymlinks => K::TooManySymlinks,
-        W::NameTooLong => K::NameTooLong,
-        W::Disconnected => K::Disconnected,
-        W::TimedOut => K::TimedOut,
-        W::Io => K::Io,
-    })
-}
-
-/// Read a gate/capability verdict off the wire. Total match over both enums.
+/// Read a gate/capability verdict off the wire.
 fn refusal_from_capnp(
     r: crate::kaijutsu_capnp::refusal::Reader<'_>,
 ) -> Result<kaijutsu_types::Refusal, RpcError> {
-    use crate::kaijutsu_capnp::AskStatus as WAskStatus;
-    use crate::kaijutsu_capnp::RefusalKind as WKind;
-    use kaijutsu_types::{AskRef, AskStatus, Refusal, RefusalKind};
+    use kaijutsu_types::{AskRef, Refusal};
 
-    let kind = match r.get_kind()? {
-        WKind::Denied => RefusalKind::Denied,
-        WKind::Pending => RefusalKind::Pending,
-        WKind::GateUnavailable => RefusalKind::GateUnavailable,
-        WKind::CapabilityDenied => RefusalKind::CapabilityDenied,
-        WKind::FacadeDenied => RefusalKind::FacadeDenied,
-        WKind::LoadoutDenied => RefusalKind::LoadoutDenied,
-    };
+    let kind = r.get_kind()?.into();
     let reason = r.get_reason()?.to_string()?;
     let subject = r.get_subject()?.to_string()?;
     // Present only when the gate committed a durable row.
     let ask = if r.has_ask() {
         let a = r.get_ask()?;
-        let status = match a.get_status()? {
-            WAskStatus::Pending => AskStatus::Pending,
-            WAskStatus::Claimed => AskStatus::Claimed,
-            WAskStatus::Allowed => AskStatus::Allowed,
-            WAskStatus::Denied => AskStatus::Denied,
-            WAskStatus::Expired => AskStatus::Expired,
-            WAskStatus::Abandoned => AskStatus::Abandoned,
-        };
+        let status = a.get_status()?.into();
         Some(AskRef {
             request_id: a.get_request_id()?.to_string()?,
             status,
@@ -3972,6 +3118,17 @@ pub enum RpcError {
     Refused(kaijutsu_types::Refusal),
     #[error("{0}")]
     Other(String),
+}
+
+impl From<DecodeError> for RpcError {
+    fn from(error: DecodeError) -> Self {
+        match error {
+            DecodeError::Capnp(e) => Self::Capnp(e),
+            DecodeError::NotInSchema(e) => Self::NotInSchema(e),
+            DecodeError::Utf8(e) => Self::Utf8(e),
+            DecodeError::Corrupt(message) => Self::ServerError(message),
+        }
+    }
 }
 
 /// Client-side `AudioNodeCommands` Cap'n Proto server (`!Send`, runs in `spawn_local`).
@@ -4102,42 +3259,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_output_data_rich_json_round_trip() {
-        let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::output_data::Builder>();
-        let rich = serde_json::json!(["a", "b"]);
-        builder.set_rich_json(serde_json::to_string(&rich).unwrap().as_str());
-        // root left empty — a rich_json-only payload (kj's shape).
-        builder.reborrow().init_root(0);
-
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::output_data::Reader>()
-            .unwrap();
-        let data = parse_output_data(reader).expect("parse_output_data");
-
-        assert_eq!(
-            data.rich_json,
-            Some(rich),
-            "rich_json must survive the capnp round trip intact"
-        );
-        assert!(data.root.is_empty(), "root was never set on the wire");
-    }
-
-    #[test]
-    fn parse_output_data_no_rich_json_stays_none() {
-        let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::output_data::Builder>();
-        builder.reborrow().init_root(0);
-
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::output_data::Reader>()
-            .unwrap();
-        let data = parse_output_data(reader).expect("parse_output_data");
-
-        assert_eq!(data.rich_json, None);
-    }
-
-    #[test]
     fn parse_file_attr_round_trip_carries_generation() {
         let mut message = MessageBuilder::new_default();
         {
@@ -4167,1130 +3288,6 @@ mod tests {
                 generation: 7,
             }
         );
-    }
-
-    /// Encode `Option<StyleColor>` as `(kind, value)` for roundtrip tests.
-    fn wire_color(color: Option<kaijutsu_types::StyleColor>) -> (u8, u32) {
-        match color {
-            None => (0, 0),
-            Some(kaijutsu_types::StyleColor::Indexed(n)) => (1, u32::from(n)),
-            Some(kaijutsu_types::StyleColor::Rgb(r, g, b)) => (
-                2,
-                (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
-            ),
-        }
-    }
-
-    fn roundtrip_snapshot(snap: &BlockSnapshot) -> BlockSnapshot {
-        let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::block_snapshot::Builder>();
-
-        // Set ID
-        {
-            let mut id = builder.reborrow().init_id();
-            id.set_context_id(snap.id.context_id.as_bytes());
-            id.set_principal_id(snap.id.principal_id.as_bytes());
-            id.set_seq(snap.id.seq);
-        }
-
-        // Set parent_id if present (DAG edge — also the subtask edge for
-        // BlockKind::Task; no dedicated wire field needed).
-        if let Some(ref parent) = snap.parent_id {
-            builder.set_has_parent_id(true);
-            let mut pid = builder.reborrow().init_parent_id();
-            pid.set_context_id(parent.context_id.as_bytes());
-            pid.set_principal_id(parent.principal_id.as_bytes());
-            pid.set_seq(parent.seq);
-        } else {
-            builder.set_has_parent_id(false);
-        }
-
-        // Set kind
-        builder.set_kind(match snap.kind {
-            BlockKind::Text => crate::kaijutsu_capnp::BlockKind::Text,
-            BlockKind::Thinking => crate::kaijutsu_capnp::BlockKind::Thinking,
-            BlockKind::ToolCall => crate::kaijutsu_capnp::BlockKind::ToolCall,
-            BlockKind::ToolResult => crate::kaijutsu_capnp::BlockKind::ToolResult,
-            BlockKind::Drift => crate::kaijutsu_capnp::BlockKind::Drift,
-            BlockKind::File => crate::kaijutsu_capnp::BlockKind::File,
-            BlockKind::Error => crate::kaijutsu_capnp::BlockKind::Error,
-            BlockKind::Notification => crate::kaijutsu_capnp::BlockKind::Notification,
-            BlockKind::Resource => crate::kaijutsu_capnp::BlockKind::Resource,
-            BlockKind::Trace => crate::kaijutsu_capnp::BlockKind::Trace,
-            BlockKind::Task => crate::kaijutsu_capnp::BlockKind::Task,
-        });
-
-        // Set role
-        builder.set_role(match snap.role {
-            Role::User => crate::kaijutsu_capnp::Role::User,
-            Role::Model => crate::kaijutsu_capnp::Role::Model,
-            Role::System => crate::kaijutsu_capnp::Role::System,
-            Role::Tool => crate::kaijutsu_capnp::Role::Tool,
-            Role::Asset => crate::kaijutsu_capnp::Role::Asset,
-        });
-
-        // Set status
-        builder.set_status(match snap.status {
-            Status::Pending => crate::kaijutsu_capnp::Status::Pending,
-            Status::Running => crate::kaijutsu_capnp::Status::Running,
-            Status::Done => crate::kaijutsu_capnp::Status::Done,
-            Status::Error => crate::kaijutsu_capnp::Status::Error,
-            Status::Draft => crate::kaijutsu_capnp::Status::Draft,
-            Status::Waiting => crate::kaijutsu_capnp::Status::Waiting,
-        });
-
-        builder.set_content(&snap.content);
-        builder.set_collapsed(snap.collapsed);
-        builder.set_ephemeral(snap.ephemeral);
-        builder.set_excluded(snap.excluded);
-        builder.set_created_at(snap.created_at);
-
-        // Set file_path if present
-        if let Some(ref path) = snap.file_path {
-            builder.set_file_path(path);
-        }
-
-        // Set tool_kind if present
-        if let Some(tk) = snap.tool_kind {
-            builder.set_has_tool_kind(true);
-            builder.set_tool_kind(match tk {
-                ToolKind::Shell => crate::kaijutsu_capnp::ToolKind::Shell,
-                ToolKind::Mcp => crate::kaijutsu_capnp::ToolKind::Mcp,
-                ToolKind::Builtin => crate::kaijutsu_capnp::ToolKind::Builtin,
-                ToolKind::Hosted => crate::kaijutsu_capnp::ToolKind::Hosted,
-            });
-        }
-
-        // Set notification payload if present (D-36).
-        if let Some(ref payload) = snap.notification {
-            builder.set_has_notification_payload(true);
-            let mut np = builder.reborrow().init_notification_payload();
-            np.set_instance(&payload.instance);
-            np.set_kind(match payload.kind {
-                kaijutsu_types::NotificationKind::ToolAdded => {
-                    crate::kaijutsu_capnp::NotificationKind::ToolAdded
-                }
-                kaijutsu_types::NotificationKind::ToolRemoved => {
-                    crate::kaijutsu_capnp::NotificationKind::ToolRemoved
-                }
-                kaijutsu_types::NotificationKind::Log => {
-                    crate::kaijutsu_capnp::NotificationKind::Log
-                }
-                kaijutsu_types::NotificationKind::ToolChanged => {
-                    crate::kaijutsu_capnp::NotificationKind::ToolChanged
-                }
-                kaijutsu_types::NotificationKind::PromptsChanged => {
-                    crate::kaijutsu_capnp::NotificationKind::PromptsChanged
-                }
-                kaijutsu_types::NotificationKind::Coalesced => {
-                    crate::kaijutsu_capnp::NotificationKind::Coalesced
-                }
-                kaijutsu_types::NotificationKind::ToolLoaded => {
-                    crate::kaijutsu_capnp::NotificationKind::ToolLoaded
-                }
-            });
-            if let Some(level) = payload.level {
-                np.set_has_level(true);
-                np.set_level(match level {
-                    kaijutsu_types::LogLevel::Trace => crate::kaijutsu_capnp::LogLevel::Trace,
-                    kaijutsu_types::LogLevel::Debug => crate::kaijutsu_capnp::LogLevel::Debug,
-                    kaijutsu_types::LogLevel::Info => crate::kaijutsu_capnp::LogLevel::Info,
-                    kaijutsu_types::LogLevel::Warn => crate::kaijutsu_capnp::LogLevel::Warn,
-                    kaijutsu_types::LogLevel::Error => crate::kaijutsu_capnp::LogLevel::Error,
-                });
-            }
-            if !payload.tools.is_empty() {
-                let mut tools_builder = np
-                    .reborrow()
-                    .init_tools(payload.tools.len() as u32);
-                for (i, name) in payload.tools.iter().enumerate() {
-                    tools_builder.set(i as u32, name);
-                }
-            }
-            if let Some(count) = payload.count {
-                np.set_has_count(true);
-                np.set_count(count as u32);
-            }
-            if let Some(ref detail) = payload.detail {
-                np.set_detail(detail);
-            }
-        }
-
-        // Set resource payload if present (Phase 3 — D-42).
-        if let Some(ref payload) = snap.resource {
-            builder.set_has_resource_payload(true);
-            let mut rp = builder.reborrow().init_resource_payload();
-            rp.set_instance(&payload.instance);
-            rp.set_uri(&payload.uri);
-            if let Some(ref mime) = payload.mime_type {
-                rp.set_has_mime_type(true);
-                rp.set_mime_type(mime);
-            }
-            if let Some(size) = payload.size {
-                rp.set_has_size(true);
-                rp.set_size(size);
-            }
-            if let Some(ref text) = payload.text {
-                rp.set_has_text(true);
-                rp.set_text(text);
-            }
-            if let Some(ref blob) = payload.blob_base64 {
-                rp.set_has_blob(true);
-                rp.set_blob_base64(blob);
-            }
-            if let Some(ref parent) = payload.parent_resource_block_id {
-                rp.set_has_parent_resource_block_id(true);
-                let mut pid = rp.reborrow().init_parent_resource_block_id();
-                pid.set_context_id(parent.context_id.as_bytes());
-                pid.set_principal_id(parent.principal_id.as_bytes());
-                pid.set_seq(parent.seq);
-            }
-        }
-
-        if let Some(tick) = snap.tick {
-            builder.set_has_tick(true);
-            builder.set_tick(tick.get());
-        }
-
-        if let Some(ref track) = snap.track {
-            builder.set_has_track(true);
-            builder.set_track(track.as_str());
-        }
-
-        if let Some(ref signature) = snap.signature {
-            builder.set_has_signature(true);
-            builder.set_signature(signature);
-        }
-
-        // Task lifecycle status ("" on the wire means Open/default, same
-        // convention as content_type/Plain — see kaijutsu-server's
-        // set_block_snapshot).
-        if snap.task_status != kaijutsu_types::TaskStatus::default() {
-            builder.set_task_status(snap.task_status.as_str());
-        }
-
-        // Kernel-derived summary ("" on the wire means none, same convention
-        // as content_type/task_status).
-        if let Some(ref summary) = snap.summary {
-            builder.set_summary(summary);
-        }
-
-        // The player's edge at submit time.
-        if let Some(ref edge_block) = snap.edge_block {
-            builder.set_has_edge_block_id(true);
-            let mut eid = builder.reborrow().init_edge_block_id();
-            eid.set_context_id(edge_block.context_id.as_bytes());
-            eid.set_principal_id(edge_block.principal_id.as_bytes());
-            eid.set_seq(edge_block.seq);
-        }
-        if let Some(shown) = snap.edge_shown {
-            builder.set_has_edge_shown(true);
-            builder.set_edge_shown(shown);
-        }
-        if let Some(ref input_source) = snap.input_source {
-            builder.set_input_source(input_source);
-        }
-
-        // Styled spans + provenance, encoded exactly the way the server's
-        // `set_block_snapshot` does (0 = none, 1 = indexed, 2 = packed rgb);
-        // a snapshot carrying neither writes neither field.
-        if !snap.style_spans.is_empty() {
-            let mut list = builder
-                .reborrow()
-                .init_style_spans(snap.style_spans.len() as u32);
-            for (i, span) in snap.style_spans.iter().enumerate() {
-                let mut b = list.reborrow().get(i as u32);
-                b.set_start(span.start);
-                b.set_end(span.end);
-                let (fg_kind, fg_value) = wire_color(span.fg);
-                b.set_fg_kind(fg_kind);
-                b.set_fg_value(fg_value);
-                let (bg_kind, bg_value) = wire_color(span.bg);
-                b.set_bg_kind(bg_kind);
-                b.set_bg_value(bg_value);
-                b.set_attrs(span.attrs.0);
-            }
-        }
-        if let Some(ref tag) = snap.provenance {
-            builder.set_provenance_transform(&tag.transform);
-            builder.set_provenance_version(tag.version);
-        }
-
-        // Parse back
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::block_snapshot::Reader>()
-            .unwrap();
-        parse_block_snapshot(&reader).unwrap()
-    }
-
-    /// Structured output containing only rich JSON remains present on snapshot
-    /// reads, even when it has no node tree or headers.
-    #[test]
-    fn parse_block_snapshot_attaches_rich_json_only_output() {
-        let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::block_snapshot::Builder>();
-
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-        {
-            let mut id_builder = builder.reborrow().init_id();
-            id_builder.set_context_id(id.context_id.as_bytes());
-            id_builder.set_principal_id(id.principal_id.as_bytes());
-            id_builder.set_seq(id.seq);
-        }
-        builder.set_kind(crate::kaijutsu_capnp::BlockKind::ToolResult);
-        builder.set_role(crate::kaijutsu_capnp::Role::Tool);
-        builder.set_status(crate::kaijutsu_capnp::Status::Done);
-        builder.set_content("bass\nbassline");
-
-        let rich = serde_json::json!(["bass", "bassline"]);
-        {
-            let mut od = builder.reborrow().init_output_data();
-            od.set_rich_json(serde_json::to_string(&rich).unwrap().as_str());
-            od.reborrow().init_root(0);
-        }
-
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::block_snapshot::Reader>()
-            .unwrap();
-        let parsed = parse_block_snapshot(&reader).expect("parse_block_snapshot");
-
-        let output = parsed.output.expect(
-            "a rich_json-only OutputData must still attach — it is exactly a kj block's shape",
-        );
-        assert_eq!(output.rich_json, Some(rich), "rich_json must survive the round trip");
-        assert!(output.root.is_empty(), "test premise: no node tree on the wire");
-    }
-
-    /// A snapshot message with the required fields, then whatever `fill` adds.
-    fn snapshot_message(
-        fill: impl FnOnce(&mut crate::kaijutsu_capnp::block_snapshot::Builder<'_>),
-    ) -> MessageBuilder<capnp::message::HeapAllocator> {
-        let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::block_snapshot::Builder>();
-        let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
-        set_block_id_builder(&mut builder.reborrow().init_id(), &id);
-        builder.set_kind(crate::kaijutsu_capnp::BlockKind::Error);
-        builder.set_content("body");
-        fill(&mut builder);
-        message
-    }
-
-    fn parse_message(
-        message: &MessageBuilder<capnp::message::HeapAllocator>,
-    ) -> Result<BlockSnapshot, RpcError> {
-        let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::block_snapshot::Reader>()
-            .unwrap();
-        parse_block_snapshot(&reader)
-    }
-
-    #[test]
-    fn a_corrupt_text_field_is_an_error_and_not_an_absent_field() {
-        const BAD: capnp::text::Reader<'static> = capnp::text::Reader(&[0xff, 0xfe]);
-        type Fill = fn(&mut crate::kaijutsu_capnp::block_snapshot::Builder<'_>);
-        let cases: [(&str, Fill); 6] = [
-            ("stderr", |b| {
-                b.set_has_stderr(true);
-                b.set_stderr(BAD);
-            }),
-            ("signature", |b| {
-                b.set_has_signature(true);
-                b.set_signature(BAD);
-            }),
-            ("sourceModel", |b| b.set_source_model(BAD)),
-            ("sourceContext", |b| b.set_source_context(&[1, 2, 3])),
-            ("errorPayload.detail", |b| {
-                b.set_has_error_payload(true);
-                b.reborrow().init_error_payload().set_detail(BAD);
-            }),
-            ("resourcePayload.uri", |b| {
-                b.set_has_resource_payload(true);
-                b.reborrow().init_resource_payload().set_uri(BAD);
-            }),
-        ];
-        for (field, fill) in cases {
-            let parsed = parse_message(&snapshot_message(fill));
-            let error = parsed.expect_err(&format!("corrupt {field} parsed as absent"));
-            assert!(error.to_string().contains(field), "{field}: {error}");
-        }
-    }
-
-    /// The same message with the one value that differs between `a` and `b`
-    /// replaced by an enumerant no schema defines.
-    fn unknown_enumerant(
-        build: impl Fn(u8) -> MessageBuilder<capnp::message::HeapAllocator>,
-    ) -> Vec<u8> {
-        let mut first = Vec::new();
-        capnp::serialize::write_message(&mut first, &build(0)).unwrap();
-        let mut second = Vec::new();
-        capnp::serialize::write_message(&mut second, &build(1)).unwrap();
-        // Block ids are random, so compare from the end, where the payload sits.
-        let at = (0..first.len())
-            .rev()
-            .find(|&i| first[i] != second[i])
-            .expect("the two messages differ");
-        first[at] = 200;
-        first
-    }
-
-    /// A newer kernel's category must cost the payload, not the block or the
-    /// feed that carried it.
-    #[test]
-    fn an_unknown_payload_enumerant_keeps_the_block() {
-        use crate::kaijutsu_capnp::ErrorCategory as Wire;
-        let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
-        let bytes = unknown_enumerant(|which| {
-            let mut message = MessageBuilder::new_default();
-            let mut b = message.init_root::<crate::kaijutsu_capnp::block_snapshot::Builder>();
-            set_block_id_builder(&mut b.reborrow().init_id(), &id);
-            b.set_kind(crate::kaijutsu_capnp::BlockKind::Error);
-            b.set_content("body");
-            b.set_has_error_payload(true);
-            b.init_error_payload()
-                .set_category(if which == 0 { Wire::Tool } else { Wire::Stream });
-            message
-        });
-        let message = capnp::serialize::read_message(&mut bytes.as_slice(), Default::default()).unwrap();
-        let reader = message
-            .get_root::<crate::kaijutsu_capnp::block_snapshot::Reader>()
-            .unwrap();
-        let parsed = parse_block_snapshot(&reader).expect("the block survives");
-        assert_eq!(parsed.content, "body");
-        assert!(parsed.error.is_none(), "no category to report: {:?}", parsed.error);
-    }
-
-    /// A payload or the error flag implies a kind, role or status only while a
-    /// block is being authored. A block that was sent keeps what was sent.
-    #[test]
-    fn a_payload_does_not_override_the_sent_kind_role_and_status() {
-        use crate::kaijutsu_capnp as wire;
-        let mut message = MessageBuilder::new_default();
-        let mut b = message.init_root::<wire::block_snapshot::Builder>();
-        set_block_id_builder(
-            &mut b.reborrow().init_id(),
-            &BlockId::new(ContextId::new(), PrincipalId::new(), 1),
-        );
-        b.set_kind(wire::BlockKind::ToolResult);
-        b.set_role(wire::Role::Tool);
-        b.set_status(wire::Status::Waiting);
-        b.set_is_error(true);
-        b.set_has_error_payload(true);
-        b.reborrow().init_error_payload();
-        b.set_has_notification_payload(true);
-        b.reborrow().init_notification_payload();
-        b.set_has_resource_payload(true);
-        b.init_resource_payload();
-        let parsed = parse_message(&message).unwrap();
-        assert_eq!(
-            (parsed.kind, parsed.role, parsed.status),
-            (BlockKind::ToolResult, Role::Tool, Status::Waiting)
-        );
-    }
-
-    #[test]
-    fn output_presence_survives_snapshot_decoding() {
-        for present in [false, true] {
-            let mut message = MessageBuilder::new_default();
-            let mut builder = message.init_root::<crate::kaijutsu_capnp::block_snapshot::Builder>();
-            let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
-            set_block_id_builder(&mut builder.reborrow().init_id(), &id);
-            builder.set_kind(crate::kaijutsu_capnp::BlockKind::ToolResult);
-            builder.set_content("plain stdout");
-            if present { builder.init_output_data(); }
-            let reader = message.get_root_as_reader::<crate::kaijutsu_capnp::block_snapshot::Reader>().unwrap();
-            let parsed = parse_block_snapshot(&reader).unwrap();
-            assert_eq!(parsed.output.is_some(), present, "snapshot must preserve output pointer presence");
-            assert_eq!(parsed.content, "plain stdout");
-        }
-    }
-
-    #[test]
-    fn test_parse_block_snapshot_tick_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-        // A materialized timeline cell carries its tick across the wire.
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .tick(Tick::new(42))
-            .build();
-        assert_eq!(roundtrip_snapshot(&snap).tick, Some(Tick::new(42)));
-
-        // An ordinary block has no tick, and absence roundtrips as None.
-        let plain = BlockSnapshotBuilder::new(id, BlockKind::Text).build();
-        assert_eq!(roundtrip_snapshot(&plain).tick, None);
-    }
-
-    #[test]
-    fn track_capnp_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-        // Some(track) survives.
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .track(TrackId::new("bass").unwrap())
-            .build();
-        assert_eq!(
-            roundtrip_snapshot(&snap).track,
-            Some(TrackId::new("bass").unwrap())
-        );
-
-        // None ⇔ hasTrack=false: an ordinary block roundtrips with track absent.
-        let plain = BlockSnapshotBuilder::new(id, BlockKind::Text).build();
-        assert_eq!(roundtrip_snapshot(&plain).track, None);
-    }
-
-    #[test]
-    fn test_parse_block_snapshot_signature_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-        // A signed Thinking block carries its reasoning-continuity token across
-        // the wire verbatim.
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Thinking)
-            .signature("sig_xyz")
-            .build();
-        assert_eq!(
-            roundtrip_snapshot(&snap).signature.as_deref(),
-            Some("sig_xyz")
-        );
-
-        // A block with no signature roundtrips as None (hasSignature=false).
-        let plain = BlockSnapshotBuilder::new(id, BlockKind::Text).build();
-        assert_eq!(roundtrip_snapshot(&plain).signature, None);
-    }
-
-    #[test]
-    fn test_parse_block_snapshot_excluded_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-
-        // A user-excluded block carries excluded=true across the wire.
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .excluded(true)
-            .build();
-        assert!(
-            roundtrip_snapshot(&snap).excluded,
-            "excluded=true must survive the capnp round trip"
-        );
-
-        // An ordinary (non-excluded) block roundtrips with excluded=false.
-        let plain = BlockSnapshotBuilder::new(id, BlockKind::Text).build();
-        assert!(
-            !roundtrip_snapshot(&plain).excluded,
-            "excluded=false must survive the capnp round trip"
-        );
-    }
-
-    /// `order_key` is internal-only and omitted from the wire; wire-carried fields survive.
-    #[test]
-    fn test_parse_block_snapshot_drops_internal_fields_by_design() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-        let mut snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .excluded(true)
-            .ephemeral(true)
-            .tick(Tick::new(7))
-            .style_spans(vec![kaijutsu_types::StyleSpan {
-                start: 0,
-                end: 2,
-                fg: Some(kaijutsu_types::StyleColor::Indexed(4)),
-                bg: None,
-                attrs: kaijutsu_types::StyleAttrs::BOLD,
-            }])
-            .provenance(kaijutsu_types::ProvenanceTag {
-                transform: "ansi-strip".to_string(),
-                version: 1,
-            })
-            .build();
-        // Internal bookkeeping — never on the wire.
-        snap.order_key = Some("a0".to_string());
-
-        let round_tripped = roundtrip_snapshot(&snap);
-
-        // Wire-carried fields survive.
-        assert!(round_tripped.excluded, "excluded is on the wire");
-        assert!(round_tripped.ephemeral, "ephemeral is on the wire");
-        assert_eq!(round_tripped.tick, Some(Tick::new(7)), "tick is on the wire");
-        assert_eq!(
-            round_tripped.style_spans, snap.style_spans,
-            "style_spans are on the wire"
-        );
-        assert_eq!(
-            round_tripped.provenance, snap.provenance,
-            "provenance is on the wire"
-        );
-
-        // The internal field is intentionally absent from the wire and must
-        // decode to its default, not silently carry the sender's in-memory
-        // value.
-        assert_eq!(round_tripped.order_key, None, "order_key is not on the wire");
-    }
-
-    #[test]
-    fn test_parse_block_snapshot_created_at_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-
-        // Fixed historical timestamp (not `now_millis()`).
-        const FIXED_PAST_MS: u64 = 946_684_800_000;
-
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .created_at(FIXED_PAST_MS)
-            .build();
-        assert_eq!(
-            roundtrip_snapshot(&snap).created_at,
-            FIXED_PAST_MS,
-            "created_at must survive the capnp round trip, not fall back to now_millis()"
-        );
-    }
-
-    /// Zero-value decision for `created_at`: the server writes it
-    /// unconditionally (never omits the field), so a wire value of 0 means
-    /// the *sender's* `created_at` was genuinely 0 — a bug upstream, or a
-    /// malformed/ancient peer — not "field not set". We propagate 0
-    /// faithfully rather than treating it as a sentinel and substituting
-    /// `now_millis()`: an obviously-bogus 1970 timestamp is easy to notice
-    /// and debug downstream (e.g. a context parked at the extreme end of
-    /// the time well's idle-age ring), whereas silently substituting "now"
-    /// would make a real upstream defect indistinguishable from a
-    /// correctly-timestamped fresh block — the exact silent-fallback shape
-    /// this fix exists to close.
-    #[test]
-    fn test_parse_block_snapshot_created_at_zero_propagates_faithfully() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .created_at(0)
-            .build();
-        assert_eq!(
-            roundtrip_snapshot(&snap).created_at,
-            0,
-            "created_at=0 must propagate faithfully, not be masked by a now_millis() fallback"
-        );
-    }
-
-    /// Task block round-trip (household-agent arc, docs/tasks.md): create →
-    /// capnp serialize → deserialize → same `kind`/`task_status`/`content`/
-    /// `parent_id`. Covers every non-default `TaskStatus` (the default,
-    /// Open, is covered by the "plain block" empty-string-fallback case
-    /// below — the wire convention `"" == Open` needs its own assertion,
-    /// not just "whatever the enum's Default happens to be").
-    #[test]
-    fn test_task_block_capnp_roundtrip() {
-        let ctx = ContextId::new();
-        let principal = PrincipalId::new();
-        let id = BlockId {
-            context_id: ctx,
-            principal_id: principal,
-            seq: 1,
-        };
-
-        for status in [
-            kaijutsu_types::TaskStatus::Open,
-            kaijutsu_types::TaskStatus::InProgress,
-            kaijutsu_types::TaskStatus::Done,
-            kaijutsu_types::TaskStatus::Cancelled,
-        ] {
-            let snap = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Task)
-                .role(Role::Tool)
-                .content("Buy milk")
-                .task_status(status)
-                .build();
-            let round_tripped = roundtrip_snapshot(&snap);
-            assert_eq!(round_tripped.kind, BlockKind::Task, "status={status:?}");
-            assert_eq!(round_tripped.task_status, status, "status={status:?}");
-            assert_eq!(round_tripped.content, "Buy milk", "status={status:?}");
-        }
-
-        // Subtask: parent_id round-trips too (the ordinary DAG edge, no
-        // task-specific wire field needed).
-        let parent_id = id;
-        let child_id = BlockId {
-            context_id: ctx,
-            principal_id: principal,
-            seq: 2,
-        };
-        let subtask = kaijutsu_types::BlockSnapshotBuilder::new(child_id, BlockKind::Task)
-            .role(Role::Tool)
-            .content("Buy oat milk")
-            .task_status(kaijutsu_types::TaskStatus::Open)
-            .parent_id(parent_id)
-            .build();
-        let round_tripped = roundtrip_snapshot(&subtask);
-        assert_eq!(round_tripped.parent_id, Some(parent_id));
-
-        // "" on the wire falls back to Open — an ordinary (non-task) block
-        // never wrote task_status, so it must decode as the default, not an
-        // error or garbage value.
-        let plain = BlockSnapshotBuilder::new(id, BlockKind::Text).build();
-        assert_eq!(
-            roundtrip_snapshot(&plain).task_status,
-            kaijutsu_types::TaskStatus::Open
-        );
-    }
-
-    /// Kernel-derived summary (docs/issues.md, "Thinking folds to a summary
-    /// line once the player has moved on") survives the wire, and "" falls
-    /// back to `None` — same "empty = unset" convention as task_status.
-    #[test]
-    fn test_thinking_summary_capnp_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-
-        let snap = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Thinking)
-            .role(Role::Model)
-            .content("Hmm. Let me think about this carefully.")
-            .summary("Let me think about this carefully")
-            .build();
-        let round_tripped = roundtrip_snapshot(&snap);
-        assert_eq!(
-            round_tripped.summary,
-            Some("Let me think about this carefully".to_string())
-        );
-
-        // A block that never got a summary must decode as None, not Some("").
-        let plain = BlockSnapshotBuilder::new(id, BlockKind::Thinking).build();
-        assert_eq!(roundtrip_snapshot(&plain).summary, None);
-    }
-
-    #[test]
-    fn test_input_source_capnp_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .role(Role::User)
-            .input_source("android-speech")
-            .build();
-        assert_eq!(
-            roundtrip_snapshot(&snap).input_source.as_deref(),
-            Some("android-speech")
-        );
-
-        let typed = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .role(Role::User)
-            .build();
-        assert_eq!(roundtrip_snapshot(&typed).input_source, None);
-    }
-
-    /// Submit-time edge survives round-trip; absence decodes as `None`.
-    #[test]
-    fn test_edge_capnp_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-        let edge_block = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 7,
-        };
-
-        let snap = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .role(Role::User)
-            .content("reply to that")
-            .edge_block(edge_block)
-            .edge_shown(12)
-            .build();
-        let round_tripped = roundtrip_snapshot(&snap);
-        assert_eq!(round_tripped.edge_block, Some(edge_block));
-        assert_eq!(round_tripped.edge_shown, Some(12));
-
-        // A block with no edge must decode both fields as None.
-        let plain = BlockSnapshotBuilder::new(id, BlockKind::Text).build();
-        let round_tripped_plain = roundtrip_snapshot(&plain);
-        assert_eq!(round_tripped_plain.edge_block, None);
-        assert_eq!(round_tripped_plain.edge_shown, None);
-    }
-
-    /// Styled spans + provenance survive round-trip (covers both `Indexed` and `Rgb` colors).
-    #[test]
-    fn test_style_spans_capnp_roundtrip() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-
-        let spans = vec![
-            // Indexed fg, no bg, two attribute bits.
-            kaijutsu_types::StyleSpan {
-                start: 0,
-                end: 5,
-                fg: Some(kaijutsu_types::StyleColor::Indexed(9)),
-                bg: None,
-                attrs: kaijutsu_types::StyleAttrs::BOLD
-                    | kaijutsu_types::StyleAttrs::UNDERLINE,
-            },
-            // Truecolor fg with a byte-distinct r/g/b (a packing that swapped
-            // two components would survive 0x808080), indexed bg, no attrs.
-            kaijutsu_types::StyleSpan {
-                start: 5,
-                end: 11,
-                fg: Some(kaijutsu_types::StyleColor::Rgb(0x12, 0x34, 0x56)),
-                bg: Some(kaijutsu_types::StyleColor::Indexed(255)),
-                attrs: kaijutsu_types::StyleAttrs::default(),
-            },
-            // Attributes with no color at all — the "kind 0" path.
-            kaijutsu_types::StyleSpan {
-                start: 11,
-                end: 12,
-                fg: None,
-                bg: None,
-                attrs: kaijutsu_types::StyleAttrs::ITALIC
-                    | kaijutsu_types::StyleAttrs::STRIKETHROUGH
-                    | kaijutsu_types::StyleAttrs::BLINK,
-            },
-        ];
-
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::ToolResult)
-            .role(Role::Tool)
-            .content("hello world!")
-            .style_spans(spans.clone())
-            .provenance(kaijutsu_types::ProvenanceTag {
-                transform: "ansi-strip".to_string(),
-                version: 3,
-            })
-            .build();
-
-        let round_tripped = roundtrip_snapshot(&snap);
-        assert_eq!(
-            round_tripped.style_spans, spans,
-            "every span field must survive the capnp round trip"
-        );
-        assert_eq!(
-            round_tripped.provenance,
-            Some(kaijutsu_types::ProvenanceTag {
-                transform: "ansi-strip".to_string(),
-                version: 3,
-            }),
-            "the provenance tag must survive the capnp round trip"
-        );
-        // The content is the projection; the spans never edit it.
-        assert_eq!(round_tripped.content, "hello world!");
-    }
-
-    #[test]
-    fn test_style_spans_absent_decodes_as_empty() {
-        let id = BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::new(),
-            seq: 1,
-        };
-
-        let plain = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .content("no styling here")
-            .build();
-        let round_tripped = roundtrip_snapshot(&plain);
-        assert!(
-            round_tripped.style_spans.is_empty(),
-            "an unstyled block must decode with no spans"
-        );
-        assert_eq!(
-            round_tripped.provenance, None,
-            "an empty provenanceTransform means no tag, not a tag with an empty name"
-        );
-    }
-
-    #[test]
-    fn test_parse_block_snapshot_file_path_roundtrip() {
-        let ctx = ContextId::new();
-        let agent = PrincipalId::new();
-        let id = BlockId {
-            context_id: ctx,
-            principal_id: agent,
-            seq: 1,
-        };
-
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::File)
-            .role(Role::Asset)
-            .status(Status::Done)
-            .content("file content here")
-            .file_path("/src/main.rs")
-            .build();
-
-        let parsed = roundtrip_snapshot(&snap);
-
-        assert_eq!(parsed.file_path.as_deref(), Some("/src/main.rs"));
-        assert_eq!(parsed.kind, BlockKind::File);
-        assert_eq!(parsed.role, Role::Asset);
-    }
-
-    #[test]
-    fn test_parse_block_snapshot_no_file_path() {
-        let ctx = ContextId::new();
-        let agent = PrincipalId::new();
-        let id = BlockId {
-            context_id: ctx,
-            principal_id: agent,
-            seq: 2,
-        };
-
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .role(Role::User)
-            .status(Status::Done)
-            .content("hello")
-            .build();
-
-        let parsed = roundtrip_snapshot(&snap);
-
-        assert_eq!(parsed.file_path, None);
-        assert_eq!(parsed.kind, BlockKind::Text);
-    }
-
-    #[test]
-    fn test_parse_block_snapshot_tool_kind_roundtrip() {
-        let ctx = ContextId::new();
-        let agent = PrincipalId::new();
-        let id = BlockId {
-            context_id: ctx,
-            principal_id: agent,
-            seq: 3,
-        };
-
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::ToolCall)
-            .role(Role::Model)
-            .status(Status::Done)
-            .content("{}")
-            .tool_kind(ToolKind::Mcp)
-            .build();
-
-        let parsed = roundtrip_snapshot(&snap);
-
-        assert_eq!(parsed.tool_kind, Some(ToolKind::Mcp));
-    }
-
-    // NotificationPayload capnp roundtrip tests
-
-    fn notif_ctx_id() -> BlockId {
-        BlockId {
-            context_id: ContextId::new(),
-            principal_id: PrincipalId::system(),
-            seq: 42,
-        }
-    }
-
-    #[test]
-    fn test_notification_payload_capnp_roundtrip_full() {
-        // Exercise every field populated at once — the "happy path" for a
-        // Log notification (most populated kind).
-        let id = notif_ctx_id();
-        let payload = kaijutsu_types::NotificationPayload {
-            instance: "gpal".into(),
-            kind: kaijutsu_types::NotificationKind::Log,
-            level: Some(kaijutsu_types::LogLevel::Warn),
-            tools: vec!["consult_gemini".into()],
-            count: Some(3),
-            detail: Some("upstream timeout; retrying".into()),
-        };
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .role(Role::System)
-            .content("[gpal] warn: upstream timeout; retrying")
-            .notification_payload(payload.clone())
-            .build();
-
-        let parsed = roundtrip_snapshot(&snap);
-
-        assert_eq!(parsed.kind, BlockKind::Notification);
-        assert_eq!(parsed.notification, Some(payload));
-    }
-
-    #[test]
-    fn test_notification_payload_capnp_roundtrip_minimal() {
-        // Minimal payload: only `instance` + `kind` populated. This locks
-        // the `has_*` flag / empty-string-sentinel discipline: a None on
-        // encode must round-trip back to None, not Some("") or Some(0).
-        let id = notif_ctx_id();
-        let payload = kaijutsu_types::NotificationPayload {
-            instance: "builtin.block".into(),
-            kind: kaijutsu_types::NotificationKind::PromptsChanged,
-            level: None,
-            tools: Vec::new(),
-            count: None,
-            detail: None,
-        };
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .role(Role::System)
-            .notification_payload(payload.clone())
-            .build();
-
-        let parsed = roundtrip_snapshot(&snap);
-
-        let parsed_payload = parsed.notification.expect("notification must survive");
-        assert_eq!(parsed_payload.instance, "builtin.block");
-        assert_eq!(
-            parsed_payload.kind,
-            kaijutsu_types::NotificationKind::PromptsChanged
-        );
-        assert_eq!(parsed_payload.level, None, "has_level=false must yield None");
-        assert!(
-            parsed_payload.tools.is_empty(),
-            "empty tools list must roundtrip empty"
-        );
-        assert_eq!(parsed_payload.count, None, "has_count=false must yield None");
-        assert_eq!(parsed_payload.detail, None, "empty detail must yield None");
-    }
-
-    #[test]
-    fn test_notification_payload_capnp_roundtrip_all_kind_variants() {
-        // One test per NotificationKind variant — catches a mis-ordered
-        // capnp enum ordinal (e.g. `toolAdded @1; toolRemoved @0` swap)
-        // which would silently alias ToolAdded ↔ ToolRemoved on the wire.
-        let id = notif_ctx_id();
-        let kinds = [
-            kaijutsu_types::NotificationKind::ToolAdded,
-            kaijutsu_types::NotificationKind::ToolRemoved,
-            kaijutsu_types::NotificationKind::Log,
-            kaijutsu_types::NotificationKind::PromptsChanged,
-            kaijutsu_types::NotificationKind::Coalesced,
-            kaijutsu_types::NotificationKind::ToolChanged,
-        ];
-        for kind in kinds {
-            let payload = kaijutsu_types::NotificationPayload {
-                instance: "svc".into(),
-                kind,
-                level: None,
-                tools: Vec::new(),
-                count: None,
-                detail: None,
-            };
-            let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-                .role(Role::System)
-                .notification_payload(payload.clone())
-                .build();
-            let parsed = roundtrip_snapshot(&snap);
-            assert_eq!(
-                parsed.notification.map(|p| p.kind),
-                Some(kind),
-                "NotificationKind::{:?} did not roundtrip through capnp",
-                kind,
-            );
-        }
-    }
-
-    #[test]
-    fn test_resource_payload_capnp_roundtrip_text_full() {
-        // Full text-variant ResourcePayload with every optional field set.
-        let id = notif_ctx_id();
-        let parent_id = BlockId {
-            context_id: id.context_id,
-            principal_id: id.principal_id,
-            seq: 42,
-        };
-        let payload = kaijutsu_types::ResourcePayload {
-            instance: "gpal".into(),
-            uri: "file:///tmp/note.md".into(),
-            mime_type: Some("text/markdown".into()),
-            size: Some(1337),
-            text: Some("# hello\nworld".into()),
-            blob_base64: None,
-            parent_resource_block_id: Some(parent_id),
-        };
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .role(Role::System)
-            .content("[gpal] file:///tmp/note.md (text/markdown)")
-            .resource_payload(payload.clone())
-            .build();
-
-        let parsed = roundtrip_snapshot(&snap);
-
-        assert_eq!(parsed.kind, BlockKind::Resource);
-        assert_eq!(parsed.resource, Some(payload));
-    }
-
-    #[test]
-    fn test_resource_payload_capnp_roundtrip_blob_minimal() {
-        // Blob variant with the minimum that still distinguishes it from
-        // text (hasBlob=true, hasText=false). Locks the has_* flag discipline
-        // for the text/blob exclusion contract.
-        let id = notif_ctx_id();
-        let payload = kaijutsu_types::ResourcePayload {
-            instance: "bevy_brp".into(),
-            uri: "screen://capture/0".into(),
-            mime_type: None,
-            size: None,
-            text: None,
-            blob_base64: Some("AAAA".into()),
-            parent_resource_block_id: None,
-        };
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .role(Role::System)
-            .resource_payload(payload.clone())
-            .build();
-
-        let parsed = roundtrip_snapshot(&snap);
-
-        let parsed_payload = parsed.resource.expect("resource must survive");
-        assert_eq!(parsed_payload.instance, "bevy_brp");
-        assert_eq!(parsed_payload.uri, "screen://capture/0");
-        assert_eq!(parsed_payload.mime_type, None, "has_mime_type=false must yield None");
-        assert_eq!(parsed_payload.size, None, "has_size=false must yield None");
-        assert_eq!(parsed_payload.text, None, "has_text=false must yield None");
-        assert_eq!(parsed_payload.blob_base64, Some("AAAA".into()));
-        assert_eq!(parsed_payload.parent_resource_block_id, None);
-    }
-
-    #[test]
-    fn test_notification_payload_capnp_roundtrip_all_log_levels() {
-        // Same ordinal-aliasing risk for LogLevel. One test per variant.
-        let id = notif_ctx_id();
-        let levels = [
-            kaijutsu_types::LogLevel::Trace,
-            kaijutsu_types::LogLevel::Debug,
-            kaijutsu_types::LogLevel::Info,
-            kaijutsu_types::LogLevel::Warn,
-            kaijutsu_types::LogLevel::Error,
-        ];
-        for level in levels {
-            let payload = kaijutsu_types::NotificationPayload {
-                instance: "svc".into(),
-                kind: kaijutsu_types::NotificationKind::Log,
-                level: Some(level),
-                tools: Vec::new(),
-                count: None,
-                detail: Some("m".into()),
-            };
-            let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-                .role(Role::System)
-                .notification_payload(payload.clone())
-                .build();
-            let parsed = roundtrip_snapshot(&snap);
-            assert_eq!(
-                parsed.notification.and_then(|p| p.level),
-                Some(level),
-                "LogLevel::{:?} did not roundtrip through capnp",
-                level,
-            );
-        }
     }
 
     #[test]

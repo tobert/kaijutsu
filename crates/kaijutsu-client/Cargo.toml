@@ -41,6 +41,8 @@ kaijutsu-telemetry.workspace = true
 
 # Shared CRDT types
 kaijutsu-types.workspace = true
+# The generated schema and the conversions the server shares.
+kaijutsu-wire.workspace = true
 
 # The rank's seat computation (rank.rs) — zero-dep beyond voronator, pulls in
 # no Bevy (docs/tui.md, "Shape: the ACP bridge minus the protocol").
@@ -59,9 +61,6 @@ rustix = { version = "0.38", features = ["fs"] }
 # `open_file_beneath`) — a FIFO must never block the opening thread.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[build-dependencies]
-capnpc.workspace = true
 
 [dev-dependencies]
 # "test-util" gives `#[tokio::test(start_paused = true)]` — how the MIDI

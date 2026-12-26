@@ -16,7 +16,7 @@ use kaijutsu_types::{
 use tokio::sync::mpsc;
 
 use crate::kaijutsu_capnp::{context_event, context_observer};
-use crate::rpc::{
+use kaijutsu_wire::{
     parse_block_id, parse_block_metadata, parse_block_snapshot, parse_output_data,
     parse_provenance, parse_style_spans,
 };
@@ -239,13 +239,12 @@ fn parse_delivery(
 }
 
 fn parse_change(reader: context_event::Reader<'_>) -> Result<ContextChange, capnp::Error> {
-    let to_capnp = |e: crate::rpc::RpcError| capnp::Error::failed(e.to_string());
     Ok(match reader.which()? {
         context_event::BlockInserted(r) => {
             let r = r?;
-            let block = parse_block_snapshot(&r.get_block()?).map_err(to_capnp)?;
+            let block = parse_block_snapshot(&r.get_block()?)?;
             let after_id = if r.get_has_after_id() {
-                Some(parse_block_id(&r.get_after_id()?).map_err(to_capnp)?)
+                Some(parse_block_id(&r.get_after_id()?)?)
             } else {
                 None
             };
@@ -255,14 +254,14 @@ fn parse_change(reader: context_event::Reader<'_>) -> Result<ContextChange, capn
             }
         }
         context_event::BlockDeleted(r) => ContextChange::BlockDeleted {
-            block_id: parse_block_id(&r?).map_err(to_capnp)?,
+            block_id: parse_block_id(&r?)?,
         },
         context_event::BlockMoved(r) => {
             let r = r?;
             ContextChange::BlockMoved {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
+                block_id: parse_block_id(&r.get_block_id()?)?,
                 after_id: if r.get_has_after_id() {
-                    Some(parse_block_id(&r.get_after_id()?).map_err(to_capnp)?)
+                    Some(parse_block_id(&r.get_after_id()?)?)
                 } else {
                     None
                 },
@@ -271,63 +270,56 @@ fn parse_change(reader: context_event::Reader<'_>) -> Result<ContextChange, capn
         context_event::TextAppended(r) => {
             let r = r?;
             ContextChange::TextAppended {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
+                block_id: parse_block_id(&r.get_block_id()?)?,
                 suffix: r.get_suffix()?.to_str()?.to_owned(),
             }
         }
         context_event::TextReplaced(r) => {
             let r = r?;
             ContextChange::TextReplaced {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
+                block_id: parse_block_id(&r.get_block_id()?)?,
                 content: r.get_content()?.to_str()?.to_owned(),
             }
         }
         context_event::StatusChanged(r) => {
             let r = r?;
             ContextChange::StatusChanged {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
-                status: match r.get_status()? {
-                    crate::kaijutsu_capnp::Status::Pending => Status::Pending,
-                    crate::kaijutsu_capnp::Status::Running => Status::Running,
-                    crate::kaijutsu_capnp::Status::Done => Status::Done,
-                    crate::kaijutsu_capnp::Status::Error => Status::Error,
-                    crate::kaijutsu_capnp::Status::Draft => Status::Draft,
-                    crate::kaijutsu_capnp::Status::Waiting => Status::Waiting,
-                },
+                block_id: parse_block_id(&r.get_block_id()?)?,
+                status: r.get_status()?.into(),
             }
         }
         context_event::CollapsedChanged(r) => {
             let r = r?;
             ContextChange::CollapsedChanged {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
+                block_id: parse_block_id(&r.get_block_id()?)?,
                 collapsed: r.get_value(),
             }
         }
         context_event::ExcludedChanged(r) => {
             let r = r?;
             ContextChange::ExcludedChanged {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
+                block_id: parse_block_id(&r.get_block_id()?)?,
                 excluded: r.get_value(),
             }
         }
         context_event::MetadataChanged(r) => {
             let r = r?;
             ContextChange::MetadataChanged {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
+                block_id: parse_block_id(&r.get_block_id()?)?,
                 metadata: Box::new(parse_block_metadata(r.get_metadata()?)),
             }
         }
         context_event::OutputChanged(r) => {
             let r = r?;
             ContextChange::OutputChanged {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
+                block_id: parse_block_id(&r.get_block_id()?)?,
                 output: if r.has_output() { Some(Box::new(parse_output_data(r.get_output()?)?)) } else { None },
             }
         }
         context_event::SpansChanged(r) => {
             let r = r?;
             ContextChange::SpansChanged {
-                block_id: parse_block_id(&r.get_block_id()?).map_err(to_capnp)?,
+                block_id: parse_block_id(&r.get_block_id()?)?,
                 style_spans: parse_style_spans(r.get_style_spans()?),
                 provenance: parse_provenance(
                     r.get_provenance_transform()?.to_str()?,

@@ -18,8 +18,9 @@ use tokio::sync::broadcast;
 use crate::kaijutsu_capnp::{
     block_events, editor_events, ledger_events, turn_events,
 };
+use kaijutsu_wire::{parse_block_id, parse_block_snapshot};
 use crate::rpc::{
-    EditorState, parse_block_id, parse_block_snapshot, parse_editor_state,
+    EditorState, parse_editor_state,
 };
 
 // ============================================================================
@@ -345,18 +346,6 @@ fn rpc_to_capnp(e: crate::rpc::RpcError) -> capnp::Error {
     capnp::Error::failed(e.to_string())
 }
 
-/// Parse a Status enum from capnp.
-fn parse_status(status: crate::kaijutsu_capnp::Status) -> kaijutsu_types::Status {
-    match status {
-        crate::kaijutsu_capnp::Status::Pending => kaijutsu_types::Status::Pending,
-        crate::kaijutsu_capnp::Status::Running => kaijutsu_types::Status::Running,
-        crate::kaijutsu_capnp::Status::Done => kaijutsu_types::Status::Done,
-        crate::kaijutsu_capnp::Status::Error => kaijutsu_types::Status::Error,
-        crate::kaijutsu_capnp::Status::Draft => kaijutsu_types::Status::Draft,
-        crate::kaijutsu_capnp::Status::Waiting => kaijutsu_types::Status::Waiting,
-    }
-}
-
 // ============================================================================
 // Editor Events Forwarder
 // ============================================================================
@@ -586,7 +575,7 @@ impl turn_events::Server for TurnEventsForwarder {
             match params.get_output_block_id() {
                 Ok(r) => match parse_block_id(&r) {
                     Ok(id) => Some(id),
-                    Err(e) => return Promise::err(rpc_to_capnp(e)),
+                    Err(e) => return Promise::err(e.into()),
                 },
                 Err(e) => return Promise::err(e),
             }
@@ -907,7 +896,7 @@ impl block_events::Server for BlockEventsForwarder {
         let block = match params.get_block() {
             Ok(b) => match parse_block_snapshot(&b) {
                 Ok(snap) => Box::new(snap),
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
+                Err(e) => return Promise::err(e.into()),
             },
             Err(e) => return Promise::err(e),
         };
@@ -939,7 +928,7 @@ impl block_events::Server for BlockEventsForwarder {
         let block_id = match params.get_block_id() {
             Ok(b) => match parse_block_id(&b) {
                 Ok(id) => id,
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
+                Err(e) => return Promise::err(e.into()),
             },
             Err(e) => return Promise::err(e),
         };
@@ -974,7 +963,7 @@ impl block_events::Server for BlockEventsForwarder {
         let block_id = match params.get_block_id() {
             Ok(b) => match parse_block_id(&b) {
                 Ok(id) => id,
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
+                Err(e) => return Promise::err(e.into()),
             },
             Err(e) => return Promise::err(e),
         };
@@ -1010,7 +999,7 @@ impl block_events::Server for BlockEventsForwarder {
         let block_id = match params.get_block_id() {
             Ok(b) => match parse_block_id(&b) {
                 Ok(id) => id,
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
+                Err(e) => return Promise::err(e.into()),
             },
             Err(e) => return Promise::err(e),
         };
@@ -1046,13 +1035,13 @@ impl block_events::Server for BlockEventsForwarder {
         let block_id = match params.get_block_id() {
             Ok(b) => match parse_block_id(&b) {
                 Ok(id) => id,
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
+                Err(e) => return Promise::err(e.into()),
             },
             Err(e) => return Promise::err(e),
         };
 
         let metadata = match params.get_metadata() {
-            Ok(m) => crate::rpc::parse_block_metadata(m),
+            Ok(m) => kaijutsu_wire::parse_block_metadata(m),
             Err(e) => return Promise::err(e),
         };
 
@@ -1087,7 +1076,7 @@ impl block_events::Server for BlockEventsForwarder {
         let block_id = match params.get_block_id() {
             Ok(b) => match parse_block_id(&b) {
                 Ok(id) => id,
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
+                Err(e) => return Promise::err(e.into()),
             },
             Err(e) => return Promise::err(e),
         };
@@ -1096,7 +1085,7 @@ impl block_events::Server for BlockEventsForwarder {
             match params.get_after_id() {
                 Ok(b) => match parse_block_id(&b) {
                     Ok(id) => Some(id),
-                    Err(e) => return Promise::err(rpc_to_capnp(e)),
+                    Err(e) => return Promise::err(e.into()),
                 },
                 Err(e) => return Promise::err(e),
             }
@@ -1135,13 +1124,13 @@ impl block_events::Server for BlockEventsForwarder {
         let block_id = match params.get_block_id() {
             Ok(b) => match parse_block_id(&b) {
                 Ok(id) => id,
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
+                Err(e) => return Promise::err(e.into()),
             },
             Err(e) => return Promise::err(e),
         };
 
         let status = match params.get_status() {
-            Ok(s) => parse_status(s),
+            Ok(s) => s.into(),
             Err(e) => return Promise::err(e.into()),
         };
 
@@ -1176,13 +1165,13 @@ impl block_events::Server for BlockEventsForwarder {
         let block_id = match params.get_block_id() {
             Ok(b) => match parse_block_id(&b) {
                 Ok(id) => id,
-                Err(e) => return Promise::err(rpc_to_capnp(e)),
+                Err(e) => return Promise::err(e.into()),
             },
             Err(e) => return Promise::err(e),
         };
 
         let output = if params.has_output() {
-            match params.get_output().and_then(crate::rpc::parse_output_data) {
+            match params.get_output().and_then(kaijutsu_wire::parse_output_data) {
                 Ok(output) => Some(output),
                 Err(error) => return Promise::err(error),
             }

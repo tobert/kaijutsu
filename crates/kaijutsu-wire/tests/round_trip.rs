@@ -182,6 +182,16 @@ fn unset_fields_stay_unset() {
     assert_eq!(round_trip(&sent), without_unsent_fields(sent));
 }
 
+/// Task status travels as text, so no enum conversion covers it.
+#[test]
+fn every_task_status_survives() {
+    for status in [TaskStatus::Open, TaskStatus::InProgress, TaskStatus::Done, TaskStatus::Cancelled] {
+        let mut sent = full();
+        sent.task_status = status;
+        assert_eq!(round_trip(&sent).task_status, status);
+    }
+}
+
 /// Where an empty string is meaningful, a `has` flag or the pointer carries it.
 #[test]
 fn empty_values_with_a_presence_flag_survive() {
