@@ -4846,6 +4846,11 @@ async fn a_permanent_failure_or_a_considered_ask_is_not_retried() {
     let cases = [
         (reply(400, r#"{"error": {"message": "no such model"}}"#), CouncilOutcome::Miss, Some("HTTP 400")),
         (reply(200, short.to_string()), CouncilOutcome::Miss, Some("has no probability")),
+        (
+            reply(200, r#"{"answers": {"verdict": {"type": "refusal"}}}"#),
+            CouncilOutcome::Miss,
+            Some("the model refused to answer"),
+        ),
         (verdict_reply(0.1, 0.85, 0.05), CouncilOutcome::Ask, None),
     ];
     for (answer, outcome, want) in cases {

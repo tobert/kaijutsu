@@ -24,6 +24,15 @@ pub(crate) const QUESTION: &str = "verdict";
 /// Auxiliary operational-weather question id.
 pub(crate) const VIBE_QUESTION: &str = "vibe";
 
+/// The verdict in a checked reply, or why it holds none.
+pub(crate) fn verdict(response: &crate::llm::decisions::DecisionResponse) -> Result<&ChoiceAnswer, &'static str> {
+    match response.answers.get(QUESTION) {
+        Some(crate::llm::decisions::Answer::Choice(answer)) => Ok(answer),
+        Some(crate::llm::decisions::Answer::Refused) => Err("the model refused to answer"),
+        _ => Err("the reply has no verdict"),
+    }
+}
+
 /// Config path for the operational-weather spec under `/config/kernel/`.
 pub(crate) const VIBE_SPEC_PATH: &str = "council/vibe.json";
 
@@ -264,9 +273,12 @@ pub(crate) async fn judge(
             return judged.missed(started, cause);
         }
     };
-    let Some(answer) = response.answers.get(QUESTION).and_then(crate::llm::decisions::Answer::as_choice) else {
-        let cause = format!("{} failed: the reply has no verdict", judged.name());
-        return judged.missed(started, cause);
+    let answer = match verdict(&response) {
+        Ok(answer) => answer,
+        Err(why) => {
+            let cause = format!("{} failed: {why}", judged.name());
+            return judged.missed(started, cause);
+        }
     };
     let p = match Probabilities::of(answer) {
         Ok(p) => p,

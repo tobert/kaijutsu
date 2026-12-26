@@ -736,8 +736,8 @@ impl KjDispatcher {
                 spend.decided(&decided);
                 match decided.result {
                     Ok(resp) => {
-                        match resp.answers.get(crate::council::decisions_judge::QUESTION).and_then(crate::llm::decisions::Answer::as_choice) {
-                        Some(ans) => match crate::council::decisions_judge::Probabilities::of(ans) {
+                        match crate::council::decisions_judge::verdict(&resp) {
+                        Ok(ans) => match crate::council::decisions_judge::Probabilities::of(ans) {
                             Ok(p) => {
                                 let allow = ans.choice == "allow"
                                     && p.allow >= effective_allow_at
@@ -753,7 +753,7 @@ impl KjDispatcher {
                             }
                             Err(e) => (None, "miss", e),
                         },
-                        None => (None, "miss", "reply has no verdict".to_string()),
+                        Err(why) => (None, "miss", why.to_string()),
                         }
                     }
                     Err(e) => (None, "miss", e.to_string()),
@@ -1185,6 +1185,7 @@ mod tests {
         let (base, seen) = serve(vec![
             reply(200, oa_reply_verdict_only.to_string()),
             reply(200, oa_reply_with_vibe.to_string()),
+            reply(200, r#"{"answers":[{"type":"refusal","name":"verdict"}]}"#),
         ])
         .await;
         let url = format!("{base}/v1/decisions");
@@ -1281,8 +1282,16 @@ mod tests {
         assert!(tuned_run.is_ok(), "{}", tuned_run.message());
         assert!(tuned_run.message().contains("agreed=1/1") && tuned_run.message().contains("vibe=true"), "{}", tuned_run.message());
 
+        // A refused verdict is a miss that says the model refused.
+        let refused = d
+            .dispatch(&argv(&["gate", "replay", "--model", "oa/gpt-6-luna", "--profile", "coder", "--all"]), &caller)
+            .await;
+        let KjResult::Ok { data: Some(data), .. } = &refused else { panic!("{refused:?}") };
+        assert_eq!((&data["misses"], &data["agreed"]), (&serde_json::json!(1), &serde_json::json!(0)), "{data}");
+        assert!(data["mismatches"][0]["detail"].as_str().unwrap().contains("the model refused to answer"), "{data}");
+
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "two replay calls expected");
+        assert_eq!(seen.len(), 3, "three replay calls expected");
         let first: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
         let first_input = first["input"].as_str().unwrap();
         assert!(first_input.starts_with("# Guardian policy\n\n"), "{first_input}");
