@@ -61,7 +61,7 @@ struct Cli {
 /// `skills reseed`, `kj`, and `bootstrap` actually read: where the `/config` trees and read-write
 /// workspaces come from, and the port the serving default binds. May appear
 /// before or after a subcommand name. The direct-database commands (`init`,
-/// `add-key`, `list-keys`, `list-characters`, `migrate-keyring`) always read
+/// `add-key`, `list-keys`, `list-characters`) always read
 /// the default XDG paths and ignore these.
 #[derive(Args)]
 struct PathArgs {
@@ -262,10 +262,6 @@ enum Command {
         #[arg(long)]
         uri_only: bool,
     },
-    /// One-time upgrade of a pre-melt auth.db: harvest its usernames into
-    /// kernel.db as characters, then drop the columns that held them. Run
-    /// once, with the service stopped. No-op if already melted.
-    MigrateKeyring,
     /// Block maintenance on kernel.db. Service stopped for any change.
     Blocks {
         #[command(subcommand)]
@@ -487,7 +483,6 @@ async fn async_main() -> ExitCode {
             invert,
             uri_only,
         }) => cmd_pair_qr(host, port, as_name, name, host_key, invert, uri_only),
-        Some(Command::MigrateKeyring) => cmd_migrate_keyring(),
         Some(Command::Blocks { command: BlocksCommand::RepairOrder { context, apply } }) => {
             match kaijutsu_server::offline::repair_order(&kernel_data_dir(), context.as_deref(), apply) {
                 Ok(0) => ExitCode::SUCCESS,
@@ -1545,49 +1540,6 @@ fn cmd_list_characters() -> ExitCode {
     }
 
     ExitCode::SUCCESS
-}
-
-/// Upgrade a legacy `auth.db` by migrating usernames into `kernel.db` characters
-/// under `KernelLock` (`docs/character.md`, `kaijutsu_server::migrate_keyring`).
-fn cmd_migrate_keyring() -> ExitCode {
-    let data_dir = kernel_data_dir();
-    let _lock = match kaijutsu_server::offline::KernelLock::acquire(&data_dir) {
-        Ok(lock) => lock,
-        Err(e) => {
-            eprintln!("migrate-keyring: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let auth_db = match AuthDb::open(AuthDb::default_path()) {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("Failed to open auth database: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let kernel_db_path = default_kernel_db_path();
-    let mut kernel_db = match KernelDb::open(&kernel_db_path) {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("Failed to open {}: {e}", kernel_db_path.display());
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match kaijutsu_server::migrate_keyring::migrate_legacy_names(&auth_db, &mut kernel_db) {
-        Ok(0) => {
-            println!("Nothing to migrate — auth.db has already been melted.");
-            ExitCode::SUCCESS
-        }
-        Ok(n) => {
-            println!("Migrated {n} principal(s) into kernel.db characters. auth.db's legacy columns are dropped.");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("Migration failed: {e}");
-            ExitCode::FAILURE
-        }
-    }
 }
 
 /// Set up the human console and model characters (`kaijutsu_server::bootstrap`).

@@ -4,7 +4,8 @@
 //! bookkeeping rows; character names live in `kernel.db` (`docs/character.md`).
 
 use kaijutsu_types::PrincipalId;
-use rusqlite::{Connection, Result as SqliteResult, params};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OptionalExtension, Result as SqliteResult, params};
 use russh::keys::ssh_key::{self, HashAlg};
 use std::fs;
 use std::path::Path;
@@ -141,11 +142,15 @@ CREATE TABLE IF NOT EXISTS agent_enrollments (
 );
 "#;
 
-/// Adds `credentials.role` to a file written before roles existed. Existing
-/// keys read back as `unknown`, and an older binary still reads the file
-/// because every query names its columns.
-const ADD_ROLE_COLUMN: &str = "ALTER TABLE credentials ADD COLUMN role TEXT NOT NULL DEFAULT 'unknown' \
-     CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))";
+/// Why [`AuthDb::open`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    /// The file is in a shape this build cannot use. Nothing was written.
+    #[error("{0}")]
+    OldShape(String),
+}
 
 impl AuthDb {
     /// Use WAL mode so `add-key` against a running server does not fail with
@@ -159,65 +164,54 @@ impl AuthDb {
         Ok(())
     }
 
-    /// `CREATE TABLE IF NOT EXISTS` leaves a pre-role `credentials` table as
-    /// it was, so add the column when `PRAGMA table_info` does not list it.
-    fn ensure_role_column(conn: &Connection) -> SqliteResult<()> {
-        let mut stmt = conn.prepare("PRAGMA table_info(credentials)")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get("name")?;
-            if name == "role" {
-                drop(rows);
-                drop(stmt);
-                let ddl: String = conn.query_row(
-                    "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'credentials'", [], |r| r.get(0),
-                )?;
-                if !ddl.contains("'kaishd'") {
-                    // Replace just the checked column. Dropping credentials would
-                    // cascade through every live agent enrollment.
-                    let tx = conn.unchecked_transaction()?;
-                    tx.execute("ALTER TABLE credentials RENAME COLUMN role TO previous_role", [])?;
-                    tx.execute(ADD_ROLE_COLUMN, [])?;
-                    tx.execute("UPDATE credentials SET role = previous_role", [])?;
-                    tx.execute("ALTER TABLE credentials DROP COLUMN previous_role", [])?;
-                    tx.commit()?;
-                }
-                return Ok(());
-            }
-        }
-        drop(rows);
-        drop(stmt);
-        conn.execute(ADD_ROLE_COLUMN, [])?;
-        Ok(())
-    }
-
-    /// A table written before enrollments recorded the key's role reads its rows
-    /// back with no role, which matches no key: they are inert until re-enrolled.
-    fn ensure_enrolled_role_column(conn: &Connection) -> SqliteResult<()> {
-        let mut stmt = conn.prepare("PRAGMA table_info(agent_enrollments)")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get("name")?;
-            if name == "enrolled_role" {
-                return Ok(());
-            }
-        }
-        drop(rows);
-        drop(stmt);
-        conn.execute("ALTER TABLE agent_enrollments ADD COLUMN enrolled_role TEXT NOT NULL DEFAULT ''", [])?;
-        Ok(())
+    /// Refuse a file whose existing tables are in an older shape:
+    /// `CREATE TABLE IF NOT EXISTS` would leave them as they are, and keys
+    /// would authenticate while adding one failed. Reads only.
+    fn refuse_old_shape(conn: &Connection, path: &Path) -> Result<(), OpenError> {
+        let column = |table: &str, column: &str| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [table, column],
+                |r| r.get::<_, bool>(0),
+            )
+        };
+        let table_sql = |table: &str| {
+            conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+        };
+        let why = if column("principals", "username")? {
+            "`principals` still has its `username` column"
+        } else if table_sql("credentials")?.is_some_and(|sql| !sql.contains("'kaishd'")) {
+            "`credentials` has no `role` column that allows `kaishd`"
+        } else if table_sql("agent_enrollments")?.is_some() && !column("agent_enrollments", "enrolled_role")? {
+            "`agent_enrollments` has no `enrolled_role` column"
+        } else {
+            return Ok(());
+        };
+        Err(OpenError::OldShape(format!(
+            "nothing was written: {} is too old for this build because {why}. Convert a copy with the build \
+             tagged `last-migrations`; see docs/operating.md, \"A database too old to open\"",
+            path.display()
+        )))
     }
 
     /// Open or create an auth database at the given path.
-    pub fn open<P: AsRef<Path>>(path: P) -> SqliteResult<Self> {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, OpenError> {
         if let Some(parent) = path.as_ref().parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Closing the last connection folds the write-ahead log into the
+        // file. A refused database keeps both as they are.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        Self::refuse_old_shape(&conn, path)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         Self::init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
-        Self::ensure_role_column(&conn)?;
-        Self::ensure_enrolled_role_column(&conn)?;
         Ok(Self {
             conn,
             _temp_dir: None,
@@ -232,8 +226,6 @@ impl AuthDb {
         let conn = Connection::open(dir.path().join("auth.db"))?;
         Self::init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
-        Self::ensure_role_column(&conn)?;
-        Self::ensure_enrolled_role_column(&conn)?;
         Ok(Self {
             conn,
             _temp_dir: Some(dir),
@@ -350,64 +342,6 @@ impl AuthDb {
         self.conn.execute(
             "INSERT OR IGNORE INTO principals (id) VALUES (?1)",
             params![principal_id.as_bytes().as_slice()],
-        )?;
-        Ok(())
-    }
-
-    // Legacy name migration: older `principals` tables carry `username`/`display_name`
-    // with NOT NULL constraints that reject `ensure_principal_row`. Callers harvest
-    // those names into `kernel.db` before dropping the columns (`docs/character.md`).
-
-    /// True when `principals` still carries the legacy `username` column.
-    pub fn has_legacy_names(&self) -> SqliteResult<bool> {
-        let mut stmt = self.conn.prepare("PRAGMA table_info(principals)")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get("name")?;
-            if name == "username" {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Every pre-melt principal's `(id, username)` pair. Fails loudly if
-    /// `has_legacy_names` would return `false` — there is nothing to read.
-    pub fn legacy_principal_names(&self) -> SqliteResult<Vec<(PrincipalId, String)>> {
-        let mut stmt = self.conn.prepare("SELECT id, username FROM principals")?;
-        let rows = stmt.query_map([], |row| {
-            let id_bytes: Vec<u8> = row.get(0)?;
-            let id = PrincipalId::try_from_slice(&id_bytes).ok_or_else(|| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Blob,
-                    "invalid PrincipalId bytes".into(),
-                )
-            })?;
-            let username: String = row.get(1)?;
-            Ok((id, username))
-        })?;
-        rows.collect()
-    }
-
-    /// Drop legacy `username`/`display_name` columns after harvesting into `kernel.db`.
-    ///
-    /// Rebuilds `principals` because SQLite `ALTER TABLE DROP COLUMN` refuses
-    /// `UNIQUE` columns (`username`). Disables foreign keys during the rebuild so
-    /// `DROP TABLE principals` does not trigger `ON DELETE CASCADE` on `credentials`.
-    pub fn drop_legacy_name_columns(&self) -> SqliteResult<()> {
-        self.conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             BEGIN;
-             CREATE TABLE principals_new (
-                 id BLOB NOT NULL PRIMARY KEY,
-                 created_at INTEGER NOT NULL DEFAULT (unixepoch())
-             );
-             INSERT INTO principals_new (id, created_at) SELECT id, created_at FROM principals;
-             DROP TABLE principals;
-             ALTER TABLE principals_new RENAME TO principals;
-             COMMIT;
-             PRAGMA foreign_keys = ON;",
         )?;
         Ok(())
     }
@@ -855,105 +789,101 @@ mod tests {
         assert_eq!(db.list_all_keys().unwrap().len(), 1);
     }
 
-    /// The DDL before `credentials.role` existed.
-    const PRE_ROLE_SCHEMA: &str = r#"
-        CREATE TABLE principals (
-            id BLOB NOT NULL PRIMARY KEY,
-            created_at INTEGER NOT NULL DEFAULT (unixepoch())
-        );
-        CREATE TABLE credentials (
-            fingerprint TEXT NOT NULL PRIMARY KEY,
-            principal_id BLOB NOT NULL,
-            kind TEXT NOT NULL DEFAULT 'ssh_key',
-            key_type TEXT NOT NULL,
-            key_blob BLOB NOT NULL,
-            comment TEXT,
-            created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-            last_used_at INTEGER
-        );
-    "#;
-
     fn fp(key: &ssh_key::PublicKey) -> String {
         key.fingerprint(HashAlg::Sha256).to_string()
     }
 
+    /// The schema without the columns later versions added, as SQL.
+    fn without(part: &str) -> String {
+        assert!(SCHEMA.contains(part), "{part:?} is in the schema");
+        SCHEMA.replace(part, "")
+    }
+
+    const ROLE_COLUMN: &str = ",\n    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))";
+    const ENROLLED_ROLE_COLUMN: &str = ",\n    enrolled_role TEXT NOT NULL DEFAULT ''";
+
     #[test]
-    fn a_pre_role_file_reopens_with_every_key_unknown_and_nothing_else_changed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("auth.db");
-        let key = make_test_key();
-        let principal = PrincipalId::new();
-        {
+    fn an_auth_db_in_an_old_shape_is_refused_and_left_alone() {
+        let shapes = [
+            ("usernames", SCHEMA.replace("id BLOB NOT NULL PRIMARY KEY,", "id BLOB NOT NULL PRIMARY KEY,\n    username TEXT NOT NULL UNIQUE,")),
+            ("no role", without(ROLE_COLUMN)),
+            ("a role with no kaishd", without("'kaishd', ")),
+            ("no enrolled role", without(ENROLLED_ROLE_COLUMN)),
+        ];
+        for (name, sql) in shapes {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("auth.db");
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(PRE_ROLE_SCHEMA).unwrap();
-            conn.execute("INSERT INTO principals (id) VALUES (?1)", params![principal.as_bytes().as_slice()]).unwrap();
-            conn.execute(
-                "INSERT INTO credentials (fingerprint, principal_id, key_type, key_blob, comment, last_used_at)
-                 VALUES (?1, ?2, 'ssh-ed25519', ?3, 'old@host', 7)",
-                params![fp(&key), principal.as_bytes().as_slice(), key.to_bytes().unwrap()],
-            ).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+            conn.execute_batch(&sql).unwrap();
+            drop(conn);
+            let before = std::fs::read(&path).unwrap();
+            let error = match AuthDb::open(&path) {
+                Ok(_) => panic!("opened an auth.db with {name}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(error.contains("nothing was written") && error.contains("`last-migrations`"), "{name}: {error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{name}");
         }
-        // Opening twice also proves the guarded ALTER does not run again.
-        drop(AuthDb::open(&path).unwrap());
-        let db = AuthDb::open(&path).unwrap();
-        assert_eq!(db.authenticate_with_role(&fp(&key)).unwrap(), Some((principal, KeyRole::Unknown)));
-        let record = db.get_key(&fp(&key)).unwrap().unwrap();
-        assert_eq!(record.comment.as_deref(), Some("old@host"));
-        assert_eq!(record.last_used_at, Some(7));
-        assert_eq!(record.key_blob, key.to_bytes().unwrap());
-        assert_eq!(db.list_all_keys().unwrap().len(), 1);
-        // The CHECK came with the ALTER: a role outside the set is refused.
-        let bad = db.conn.execute("UPDATE credentials SET role = 'root'", []);
-        assert!(bad.is_err(), "the role CHECK must survive the ALTER path");
     }
 
-    /// A file with keys but no `agent_enrollments` table, as every file is until
-    /// this version first opens it.
-    fn pre_enrollment_file(path: &std::path::Path, key: &ssh_key::PublicKey, principal: PrincipalId) {
+    /// Every stored row of the three tables, as text.
+    fn rows(path: &std::path::Path) -> Vec<String> {
         let conn = Connection::open(path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE principals (id BLOB NOT NULL PRIMARY KEY, created_at INTEGER NOT NULL DEFAULT (unixepoch()));
-             CREATE TABLE credentials (
-                 fingerprint TEXT NOT NULL PRIMARY KEY, principal_id BLOB NOT NULL,
-                 kind TEXT NOT NULL DEFAULT 'ssh_key', key_type TEXT NOT NULL, key_blob BLOB NOT NULL, comment TEXT,
-                 created_at INTEGER NOT NULL DEFAULT (unixepoch()), last_used_at INTEGER,
-                 role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'unknown'))
-             );",
-        ).unwrap();
-        conn.execute("INSERT INTO principals (id) VALUES (?1)", params![principal.as_bytes().as_slice()]).unwrap();
-        conn.execute(
-            "INSERT INTO credentials (fingerprint, principal_id, key_type, key_blob, comment, role)
-             VALUES (?1, ?2, 'ssh-ed25519', ?3, 'bridge', 'specialized_mcp')",
-            params![fp(key), principal.as_bytes().as_slice(), key.to_bytes().unwrap()],
-        ).unwrap();
+        let mut out = Vec::new();
+        for query in [
+            "SELECT hex(id) || ' ' || created_at FROM principals ORDER BY 1",
+            "SELECT fingerprint || hex(principal_id) || kind || key_type || hex(key_blob) || ifnull(comment, '-')
+                    || created_at || ifnull(last_used_at, '-') || role FROM credentials ORDER BY 1",
+            "SELECT fingerprint || hex(agent_principal) || hex(owner_principal) || enrolled_at || enrolled_role
+             FROM agent_enrollments ORDER BY 1",
+        ] {
+            let mut stmt = conn.prepare(query).unwrap();
+            out.extend(stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap));
+        }
+        out
     }
 
-    /// Opening an older file adds the table and enrolls nothing: every key it
-    /// held reads back unenrolled, and the credentials are untouched. The new
-    /// table is the only addition, so an older binary (which names its columns
-    /// and creates only its own tables) still reads and writes the file.
+    /// A current file opens and authenticates as it did, whether it was
+    /// created with its columns or had the role columns added to it.
     #[test]
-    fn a_pre_enrollment_file_reopens_with_every_key_unenrolled_and_nothing_else_changed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("auth.db");
-        let (key, owner, agent) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
-        pre_enrollment_file(&path, &key, agent);
-        let before: Vec<_> = Connection::open(&path).unwrap()
-            .prepare("SELECT * FROM credentials").unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<_, _>>().unwrap();
-        drop(AuthDb::open(&path).unwrap());
-        let db = AuthDb::open(&path).unwrap();
-        assert_eq!(db.agent_enrollment(&fp(&key)).unwrap(), None, "an old key is not enrolled");
-        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None);
-        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((agent, KeyRole::SpecializedMcp)));
-        let after: Vec<_> = db.conn.prepare("SELECT * FROM credentials").unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<_, _>>().unwrap();
-        assert_eq!(before, after);
-        // And a deliberate enrollment works on the migrated file.
-        db.enroll_agent_key(&fp(&key), owner).unwrap();
-        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), Some(owner));
-
-        // An older binary's statements name only the columns it knows, so they run unchanged.
-        db.conn.execute("UPDATE credentials SET last_used_at = unixepoch() WHERE fingerprint = ?1", params![fp(&key)]).unwrap();
-        db.conn.prepare("SELECT fingerprint, principal_id, key_type, key_blob, comment, created_at, last_used_at, role FROM credentials").unwrap();
+    fn a_current_auth_db_opens_and_authenticates_as_before() {
+        let added = format!(
+            "{}{}; {};",
+            without(ROLE_COLUMN).replace(ENROLLED_ROLE_COLUMN, ""),
+            "ALTER TABLE credentials ADD COLUMN role TEXT NOT NULL DEFAULT 'unknown' \
+             CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))",
+            "ALTER TABLE agent_enrollments ADD COLUMN enrolled_role TEXT NOT NULL DEFAULT ''",
+        );
+        for schema in [SCHEMA.to_string(), added] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("auth.db");
+            Connection::open(&path).unwrap().execute_batch(&schema).unwrap();
+            let [user, agent, daemon] = [make_test_key(), make_test_key(), make_test_key()];
+            let [amy, model, host] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
+            {
+                let db = AuthDb::open(&path).unwrap();
+                db.add_key_with_role(amy, &user, Some("amy@host"), KeyRole::User).unwrap();
+                db.add_key_with_role(model, &agent, None, KeyRole::SpecializedMcp).unwrap();
+                db.add_key_with_role(host, &daemon, None, KeyRole::Kaishd).unwrap();
+                db.enroll_agent_key(&fp(&agent), amy).unwrap();
+                db.update_last_used(&fp(&user)).unwrap();
+            }
+            let before = rows(&path);
+            let db = AuthDb::open(&path).unwrap();
+            for (key, principal, role) in
+                [(&user, amy, KeyRole::User), (&agent, model, KeyRole::SpecializedMcp), (&daemon, host, KeyRole::Kaishd)]
+            {
+                assert_eq!(db.authenticate_with_role(&fp(key)).unwrap(), Some((principal, role)));
+            }
+            assert_eq!(db.enrolled_owner(&fp(&agent), model).unwrap(), Some(amy));
+            assert!(matches!(
+                db.enroll_agent_key(&fp(&daemon), amy),
+                Err(EnrollRefusalOrDb::Refused(EnrollRefusal::KaishdKey))
+            ));
+            drop(db);
+            assert_eq!(rows(&path), before);
+        }
     }
 
     #[test]
@@ -1060,31 +990,6 @@ mod tests {
         // names the role the key held when it was enrolled.
         db.conn.execute("UPDATE credentials SET role = 'unknown' WHERE fingerprint = ?1", params![fp(&key)]).unwrap();
         assert_eq!(live(&db), (Some(owner), true));
-    }
-
-    /// A table written before enrollments recorded the key's role reads its rows
-    /// as inert, and opening the file does not fail.
-    #[test]
-    fn a_table_without_the_enrolled_role_reads_as_unenrolled() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("auth.db");
-        let (key, owner, agent) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
-        pre_enrollment_file(&path, &key, agent);
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE agent_enrollments (
-                 fingerprint TEXT NOT NULL PRIMARY KEY REFERENCES credentials(fingerprint) ON DELETE CASCADE,
-                 agent_principal BLOB NOT NULL, owner_principal BLOB NOT NULL,
-                 enrolled_at INTEGER NOT NULL DEFAULT (unixepoch()));",
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO agent_enrollments (fingerprint, agent_principal, owner_principal) VALUES (?1, ?2, ?3)",
-            params![fp(&key), agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
-        ).unwrap();
-        drop(conn);
-        let db = AuthDb::open(&path).unwrap();
-        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None);
-        assert!(!db.agent_enrolled_to(agent, owner).unwrap());
     }
 
     #[test]
@@ -1242,26 +1147,6 @@ mod tests {
         db.add_key_with_role(principal, &b, None, KeyRole::User).unwrap();
         db.rebind_key(PrincipalId::new(), &b, None).unwrap();
         assert_eq!(db.role_for(&fp(&b)).unwrap().unwrap().1, KeyRole::Unknown);
-    }
-
-    #[test]
-    fn kaishd_migration_preserves_enrollments_but_provider_keys_cannot_enroll() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("auth.db");
-        let (key, agent, owner) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(&SCHEMA.replace("'kaishd', ", "")).unwrap();
-        let old = AuthDb { conn, _temp_dir: None };
-        old.add_key_with_role(agent, &key, None, KeyRole::SpecializedMcp).unwrap();
-        old.enroll_agent_key(&fp(&key), owner).unwrap();
-        drop(old);
-        let db = AuthDb::open(&path).unwrap();
-        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), Some(owner));
-        assert!(db.set_key_role(&fp(&key), KeyRole::Kaishd).unwrap());
-        assert_eq!(db.authenticate_with_role(&fp(&key)).unwrap(), Some((agent, KeyRole::Kaishd)));
-        assert!(matches!(db.enroll_agent_key(&fp(&key), owner), Err(EnrollRefusalOrDb::Refused(EnrollRefusal::KaishdKey))));
-        assert_eq!(db.enrolled_owner(&fp(&key), agent).unwrap(), None);
-        assert!(!db.agent_enrolled_to(agent, owner).unwrap());
     }
 
     #[test]
