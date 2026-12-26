@@ -7,6 +7,7 @@ mod alt_decorations;
 mod chord_midi;
 mod broken_rhythm;
 mod continuation_lines;
+mod default_tempo;
 mod drums_chair;
 mod engraving;
 mod file_header_inheritance;

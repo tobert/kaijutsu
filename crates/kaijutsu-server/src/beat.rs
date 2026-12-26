@@ -1213,7 +1213,7 @@ impl BeatScheduler {
             }
         }
         let cas = self.kernel.cas().clone();
-        let Some(mut cursor) = self.tracks.get(track_id).map(|t| t.cursor) else {
+        let Some((mut cursor, period)) = self.tracks.get(track_id).map(|t| (t.cursor, t.clock.period())) else {
             return;
         };
         let hw_before = cursor.high_water;
@@ -1224,6 +1224,7 @@ impl BeatScheduler {
             score_ctx,
             &mut cursor,
             &self.derivers,
+            period,
         );
         // Set when the SAME cell exhausts MATERIALIZE_RETRY_BUDGET and is skipped:
         // (skipped high_water index, last error). Surfaced once after the borrow ends.
@@ -1383,6 +1384,13 @@ impl BeatScheduler {
                     );
                     continue;
                 }
+            };
+            // A phrase that names no tempo plays at the track's.
+            let bytes = match (cref.mime.as_str(), std::str::from_utf8(&bytes)) {
+                (kaijutsu_audio::ABC_MIME, Ok(abc)) => {
+                    kaijutsu_abc::with_default_tempo(abc, period).into_owned().into_bytes()
+                }
+                _ => bytes,
             };
             rendered.push((cref.mime, bytes, render_instant(base, period, start, playhead), start));
         }
@@ -3002,7 +3010,8 @@ mod tests {
             ))
             .unwrap();
         }
-        let abc = "X:1\nK:C\nCDEF|\n"; // what ValidAbc resolves to
+        // What ValidAbc resolves to, at the track's one beat per second.
+        let abc = "X:1\nQ:1/4=60\nK:C\nCDEF|\n";
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -3031,13 +3040,108 @@ mod tests {
                 );
                 match cue.payload {
                     kaijutsu_audio::CuePayload::Inline(bytes) => {
-                        assert_eq!(bytes, abc.as_bytes(), "the resolved ABC rides inline");
+                        assert_eq!(bytes, abc.as_bytes(), "the resolved ABC rides inline, at the track's tempo");
                     }
                     other => panic!("expected Inline payload, got {other:?}"),
                 }
             }
             other => panic!("expected RenderCue, got {other:?}"),
         }
+    }
+
+    /// Commits the ABC named in its params.
+    struct GivenAbc;
+    impl Resolver for GivenAbc {
+        fn id(&self) -> ResolverId { ResolverId::new("given_abc") }
+        fn estimate_cost(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> Duration { Duration::ZERO }
+        fn compute_basis(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> ContextHash { ContextHash::of(b"stable") }
+        fn resolve(&self, params: &serde_json::Value, _: &dyn ResolverCtx) -> kaijutsu_hyoushigi::ResolveFuture {
+            let abc = params.as_str().unwrap().to_string();
+            Box::pin(std::future::ready(Ok(Resolution::new(abc, "text/vnd.abc"))))
+        }
+    }
+
+    /// Microseconds per quarter note named by a MIDI event or file.
+    fn midi_tempo(bytes: &[u8]) -> u32 {
+        let at = bytes.windows(3).position(|w| w == [0xFF, 0x51, 0x03]).expect("a tempo");
+        u32::from_be_bytes([0, bytes[at + 3], bytes[at + 4], bytes[at + 5]])
+    }
+
+    #[tokio::test]
+    async fn a_phrase_without_a_tempo_plays_at_the_tracks_tempo() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let track = TrackId::solo();
+        let timeline = kernel.arm_track_timeline(
+            track.clone(),
+            TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(0) },
+            Tick::ZERO,
+        );
+        let plain = "X:1\nL:1/4\nK:C\nCDEF|\n";
+        let named = "X:1\nL:1/4\nQ:1/4=150\nK:C\nCDEF|\n";
+        {
+            let mut g = timeline.lock();
+            g.register_resolver(Box::new(GivenAbc));
+            for (tick, abc) in [(1, plain), (2, named), (3, plain)] {
+                g.schedule(Cell::deferred_on(
+                    Span::instant(Tick::new(tick)),
+                    Recipe {
+                        resolver: ResolverId::new("given_abc"),
+                        params: serde_json::json!(abc),
+                        query: ContextQuery::default(),
+                        fallback: Fallback::Skip,
+                    },
+                    track.clone(),
+                    PrincipalId::beat(),
+                ))
+                .unwrap();
+            }
+        }
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        // 90 BPM.
+        let period = Duration::from_micros(666_666);
+        let policy = BeatPolicy { period, beats_per_phrase: 1_000_000 };
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        let score = sched.score_context(&track);
+        let mut sub = kernel.block_flows().subscribe("block.render_cue");
+        let base = Instant::now();
+        sched.play(&track, base);
+        sched.fire_due(base + period);
+        sched.fire_due(base + period * 2);
+        sched.set_tempo(&track, Duration::from_millis(500));
+        sched.fire_due(base + period * 3);
+
+        let mut cues = Vec::new();
+        while let Some(msg) = sub.try_recv() {
+            if let BlockFlow::RenderCue { cue, .. } = msg.payload
+                && let kaijutsu_audio::CuePayload::Inline(bytes) = cue.payload
+            {
+                cues.push(String::from_utf8(bytes).unwrap());
+            }
+        }
+        // What a sink reads from each cue, as it parses it.
+        let played: Vec<u32> = cues
+            .iter()
+            .map(|abc| {
+                let tune = kaijutsu_abc::parse(abc).value.remove(0);
+                let events = kaijutsu_abc::midi::events(&tune, &Default::default());
+                midi_tempo(&events.iter().find(|e| e.data.starts_with(&[0xFF, 0x51])).unwrap().data)
+            })
+            .collect();
+        assert_eq!(played, [666_666, 400_000, 500_000], "live playback: {cues:?}");
+
+        let stored: Vec<u32> = documents
+            .block_snapshots(score)
+            .unwrap()
+            .iter()
+            .filter(|b| b.role == kaijutsu_types::Role::Asset)
+            .map(|b| {
+                let hash = b.content.parse().unwrap();
+                midi_tempo(&kaijutsu_cas::ContentStore::retrieve(kernel.cas().as_ref(), &hash).unwrap().unwrap())
+            })
+            .collect();
+        assert_eq!(stored, [666_666, 400_000, 500_000], "stored artifacts");
     }
 
     /// A resolver that commits a fixed, structurally-valid Shape A clip record
