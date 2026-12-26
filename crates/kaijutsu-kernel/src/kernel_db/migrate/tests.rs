@@ -1,5 +1,41 @@
 use super::*;
 
+#[test]
+fn legacy_promotions_gain_nullable_unique_live_slots_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    let old = make_context_row(Some("legacy"));
+    let other = make_context_row(Some("other"));
+    {
+        let db = KernelDb::open(&path).unwrap();
+        let ws = setup_test_db(&db);
+        insert_context_with_doc(&db, &old, ws);
+        insert_context_with_doc(&db, &other, ws);
+        db.conn.execute_batch(
+            "DROP INDEX idx_contexts_pinned_slot;
+             ALTER TABLE contexts DROP COLUMN pinned_slot;
+             UPDATE contexts SET promoted_at = 42 WHERE label = 'legacy';",
+        ).unwrap();
+    }
+    let db = KernelDb::open(&path).unwrap();
+    let row = db.get_context(old.context_id).unwrap().unwrap();
+    assert_eq!((row.promoted_at, row.pinned_slot), (Some(42), None));
+    db.promote_context(old.context_id).unwrap();
+    let row = db.get_context(old.context_id).unwrap().unwrap();
+    assert_eq!((row.promoted_at, row.pinned_slot), (Some(42), Some(0)));
+    let update = |slot| db.conn.execute(
+        "UPDATE contexts SET pinned_slot = ?1, promoted_at = 43 WHERE label = 'other'", [slot],
+    );
+    assert!(update(-1).is_err());
+    assert!(update(10).is_err());
+    assert!(update(0).is_err(), "two live pins cannot hold one digit");
+    db.archive_context(other.context_id).unwrap();
+    assert_eq!(update(0).unwrap(), 1, "archived rows do not claim live digits");
+    drop(db);
+    let db = KernelDb::open(&path).unwrap();
+    assert_eq!(db.get_context(old.context_id).unwrap().unwrap().pinned_slot, Some(0));
+}
+
 /// A DB whose `hooks` table predates `action_kaish_path` still opens:
 /// the retired-hook cleanup runs after the column backfill it names.
 #[test]

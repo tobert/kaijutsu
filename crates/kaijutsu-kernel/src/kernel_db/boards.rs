@@ -727,7 +727,7 @@ impl KernelDb {
                     created_at, created_by, forked_from, fork_kind,
                     archived_at, workspace_id, preset_id, concluded_at,
                     last_activity_at, promoted_at, demoted_at, paused_at,
-                    origin_host, performer, senpai_ctx, persona, board_id
+                    origin_host, performer, senpai_ctx, persona, board_id, pinned_slot
              FROM contexts
              WHERE board_id = ?1
              ORDER BY CASE WHEN archived_at IS NULL THEN 0 ELSE 1 END, created_at DESC",

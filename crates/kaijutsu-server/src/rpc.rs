@@ -1135,6 +1135,7 @@ fn bootstrap_discovered_context(
         concluded_at: None,
         last_activity_at: None,
         promoted_at: None,
+        pinned_slot: None,
         demoted_at: None,
         paused_at: None,
         origin_host: None,
@@ -1210,6 +1211,7 @@ mod context_bootstrap_tests {
             concluded_at: None,
             last_activity_at: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             origin_host: None,
@@ -2044,6 +2046,9 @@ fn write_context_row_to_handle_info(
     info.set_concluded_at(row.concluded_at.map(|ts| ts as u64).unwrap_or(0));
     info.set_last_activity_at(row.last_activity_at.map(|ts| ts as u64).unwrap_or(0));
     info.set_promoted_at(row.promoted_at.map(|ts| ts as u64).unwrap_or(0));
+    if let Some(slot) = row.pinned_slot {
+        info.set_pinned_slot(slot as i8);
+    }
     info.set_demoted_at(row.demoted_at.map(|ts| ts as u64).unwrap_or(0));
     info.set_paused_at(row.paused_at.map(|ts| ts as u64).unwrap_or(0));
     info.set_origin_host(row.origin_host.as_deref().unwrap_or(""));
@@ -3382,6 +3387,9 @@ impl kernel::Server for KernelImpl {
                             row.last_activity_at.map(|ts| ts as u64).unwrap_or(0),
                         );
                         c.set_promoted_at(row.promoted_at.map(|ts| ts as u64).unwrap_or(0));
+                        if let Some(slot) = row.pinned_slot {
+                            c.set_pinned_slot(slot as i8);
+                        }
                         c.set_demoted_at(row.demoted_at.map(|ts| ts as u64).unwrap_or(0));
                         c.set_paused_at(row.paused_at.map(|ts| ts as u64).unwrap_or(0));
                         c.set_origin_host(row.origin_host.as_deref().unwrap_or(""));

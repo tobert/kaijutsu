@@ -69,6 +69,7 @@ async fn actor_list_show_and_cancel_cover_live_dormant_and_retired_states() {
             concluded_at: None,
             last_activity_at: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             workspace_id: None,

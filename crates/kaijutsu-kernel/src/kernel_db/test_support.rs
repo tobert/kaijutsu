@@ -118,6 +118,7 @@ pub(super) fn make_context_row(label: Option<&str>) -> ContextRow {
         concluded_at: None,
         last_activity_at: None,
         promoted_at: None,
+        pinned_slot: None,
         demoted_at: None,
         paused_at: None,
         origin_host: None,

@@ -1,14 +1,8 @@
-//! Explicit ring-seat placement for the time-well context browser.
+//! Roster digits and the time-well browser share one placement.
 //!
-//! [`assign_ring_seats`] seats contexts across two rings of [`RING_SLOTS`]
-//! (10) seats plus an unseated `horizon` list:
-//! - [`Band::Active`] (ring 0): `promoted_at` set, ordered ascending.
-//! - [`Band::Recent`] (ring 1): up to 10 most-recently-active open contexts.
-//! - `horizon`: `demoted_at`, concluded, and overflow contexts.
-//!
-//! `debug_assert!` flags a context having both `promoted_at` and `demoted_at`
-//! (demoted wins in release) or >[`RING_SLOTS`] promotions (overflow spills
-//! to horizon in release).
+//! Active lists pins in digit order. Recent lists up to ten open contexts
+//! by activity, including those beyond the last available digit. A digit is
+//! a position in [`WellPlacement::slots`], never an index in either list.
 
 /// Which ring a context is seated on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,34 +39,40 @@ pub struct ContextLifecycle<Id> {
     pub concluded_at: Option<i64>,
     /// Unix-ms timestamp of most recent block activity (recency key for `Recent`).
     pub last_activity_at: i64,
-    /// Unix-ms explicit ring-0 promote (ascending seat order).
+    /// Unix-ms explicit promotion; orders promotions without reserved digits.
     pub promoted_at: Option<i64>,
+    /// Reserved digit, independent of other contexts' positions.
+    pub pinned_slot: Option<u8>,
     /// Unix-ms explicit push to the horizon (takes precedence over `promoted_at`).
     pub demoted_at: Option<i64>,
 }
 
-/// One ring per band ([`Band::index`]) plus unseated horizon ids.
+/// Dense lists for browsing and a separate, possibly sparse digit map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WellPlacement<Id> {
     pub rings: [Vec<Id>; 2],
     pub horizon: Vec<Id>,
+    pub slots: [Option<Id>; RING_SLOTS],
 }
 
-/// Assign each context a ring seat or the horizon from its lifecycle stamps.
-///
-/// Precedence: `demoted_at` → horizon; `promoted_at` → [`Band::Active`]
-/// (ascending `promoted_at`, `id` tiebreak, capped at [`RING_SLOTS`]);
-/// remaining open contexts → [`Band::Recent`] (descending `last_activity_at`,
-/// `id` tiebreak, capped at [`RING_SLOTS`]); concluded and overflow → horizon.
-/// The horizon, whatever put a context there, is ordered by descending
-/// `last_activity_at` with an `id` tiebreak, independent of input order.
+impl<Id: PartialEq> WellPlacement<Id> {
+    /// Recent rows past the last free digit are still browsable.
+    pub fn digit(&self, id: &Id) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.as_ref() == Some(id))
+    }
+}
+
+/// Reserve explicit digits first. Older promotions take free digits in
+/// promotion order; open recent contexts fill the remaining gaps by activity.
+/// Demoted, unpromoted concluded and overflow contexts share the horizon.
 pub fn assign_ring_seats<Id>(contexts: &[ContextLifecycle<Id>]) -> WellPlacement<Id>
 where
     Id: Clone + std::fmt::Debug + Eq + Ord,
 {
-    let mut active_candidates: Vec<&ContextLifecycle<Id>> = Vec::new();
-    let mut auto_pool: Vec<&ContextLifecycle<Id>> = Vec::new();
-    let mut horizon: Vec<&ContextLifecycle<Id>> = Vec::new();
+    let mut slots = std::array::from_fn(|_| None);
+    let mut legacy = Vec::new();
+    let mut auto_pool = Vec::new();
+    let mut horizon = Vec::new();
 
     for c in contexts {
         debug_assert!(
@@ -81,65 +81,41 @@ where
              should clear one when it sets the other; demoted wins here",
             c.id
         );
-        // Rule 1: demoted → past the horizon, unconditionally and first.
         if c.demoted_at.is_some() {
             horizon.push(c);
+        } else if let Some(pin) = c.pinned_slot
+            && let Some(slot) = slots.get_mut(usize::from(pin))
+            && slot.is_none()
+        {
+            *slot = Some(c.id.clone());
         } else if c.promoted_at.is_some() {
-            active_candidates.push(c);
+            legacy.push(c);
+        } else if c.concluded_at.is_some() {
+            horizon.push(c);
         } else {
             auto_pool.push(c);
         }
     }
 
-    let mut rings: [Vec<Id>; 2] = [Vec::new(), Vec::new()];
-
-    // Rule 2: Active, promoted_at ascending (append order), id tiebreak.
-    active_candidates.sort_by(|a, b| a.promoted_at.cmp(&b.promoted_at).then_with(|| a.id.cmp(&b.id)));
-    debug_assert!(
-        active_candidates.len() <= RING_SLOTS,
-        "{} contexts are promoted at once — the kernel's ACTIVE_RING_CAPACITY \
-         should cap this at {RING_SLOTS}; spilling the overflow to the horizon",
-        active_candidates.len()
-    );
-    let (seated, overflow) = seat(active_candidates, RING_SLOTS);
-    rings[Band::Active.index()] = seated.into_iter().map(|c| c.id.clone()).collect();
-    horizon.extend(overflow);
-
-    // Rule 3: auto pool, last_activity_at descending, id tiebreak. Walking in
-    // that order, non-concluded contexts fill Recent; everything else
-    // (concluded, plus any non-concluded overflow once Recent is full) goes
-    // past the horizon.
-    auto_pool.sort_by(|a, b| b.last_activity_at.cmp(&a.last_activity_at).then_with(|| a.id.cmp(&b.id)));
-    let mut recent: Vec<&ContextLifecycle<Id>> = Vec::new();
-    for c in auto_pool {
-        if c.concluded_at.is_none() && recent.len() < RING_SLOTS {
-            recent.push(c);
-        } else {
-            horizon.push(c);
-        }
+    debug_assert!(legacy.len() <= RING_SLOTS, "legacy promotions exceed ACTIVE_RING_CAPACITY");
+    legacy.sort_by_key(|c| (c.promoted_at, &c.id));
+    let mut legacy = legacy.into_iter();
+    for slot in slots.iter_mut().filter(|s| s.is_none()) {
+        *slot = legacy.next().map(|c| c.id.clone());
     }
-    rings[Band::Recent.index()] = recent.into_iter().map(|c| c.id.clone()).collect();
+    horizon.extend(legacy);
+    let active = slots.iter().flatten().cloned().collect();
 
-    horizon.sort_by(|a, b| b.last_activity_at.cmp(&a.last_activity_at).then_with(|| a.id.cmp(&b.id)));
+    auto_pool.sort_by_key(|c| (std::cmp::Reverse(c.last_activity_at), &c.id));
+    horizon.extend(auto_pool.drain(auto_pool.len().min(RING_SLOTS)..));
+    for (slot, c) in slots.iter_mut().filter(|s| s.is_none()).zip(&auto_pool) {
+        *slot = Some(c.id.clone());
+    }
+    let recent = auto_pool.into_iter().map(|c| c.id.clone()).collect();
+    horizon.sort_by_key(|c| (std::cmp::Reverse(c.last_activity_at), &c.id));
     let horizon = horizon.into_iter().map(|c| c.id.clone()).collect();
 
-    WellPlacement { rings, horizon }
-}
-
-/// Split `candidates` (already ranked in seat order) into the first `n` seated
-/// and the rest, spilled to the horizon. Only [`Band::Active`]
-/// seats-then-spills now (the kernel should never let it), but the split is
-/// worth its own tested line rather than an inline `split_off` in the rule.
-fn seat<Id>(
-    mut candidates: Vec<&ContextLifecycle<Id>>,
-    n: usize,
-) -> (Vec<&ContextLifecycle<Id>>, Vec<&ContextLifecycle<Id>>) {
-    let overflow = if candidates.len() > n {
-        candidates.split_off(n)
-    } else {
-        Vec::new()
-    };
-    (candidates, overflow)
+    WellPlacement { rings: [active, recent], horizon, slots }
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -155,6 +131,7 @@ mod tests {
             concluded_at: if concluded { Some(activity) } else { None },
             last_activity_at: activity,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
         }
     }
@@ -166,6 +143,7 @@ mod tests {
             concluded_at: None,
             last_activity_at: 0,
             promoted_at: Some(promoted_at),
+            pinned_slot: None,
             demoted_at: None,
         }
     }
@@ -177,6 +155,7 @@ mod tests {
             concluded_at: None,
             last_activity_at: 0,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: Some(demoted_at),
         }
     }
@@ -255,6 +234,32 @@ mod tests {
     // ── Rule 2: Active ───────────────────────────────────────────────────────
 
     #[test]
+    fn reserved_digits_take_precedence_over_legacy_promote_order() {
+        let contexts = vec![
+            ContextLifecycle { pinned_slot: Some(7), ..promoted_ctx(1, 10) },
+            ContextLifecycle { pinned_slot: Some(1), ..promoted_ctx(2, 20) },
+            promoted_ctx(5, 30), promoted_ctx(4, 30), promoted_ctx(3, 40),
+            auto_ctx(6, 400, false), auto_ctx(7, 500, false),
+        ];
+        let placement = assign_ring_seats(&contexts);
+        assert_eq!(placement.rings[Band::Active.index()], [4, 2, 5, 3, 1]);
+        assert_eq!(placement.rings[Band::Recent.index()], [7, 6]);
+        assert_eq!(placement.slots, [Some(4), Some(2), Some(5), Some(3), Some(7), Some(6), None, Some(1), None, None]);
+    }
+
+    #[test]
+    fn recent_fills_gaps_without_renumbering_a_sparse_pin() {
+        let high = ContextLifecycle { pinned_slot: Some(7), ..promoted_ctx(1, 100) };
+        let low = ContextLifecycle { pinned_slot: Some(0), ..promoted_ctx(2, 200) };
+        let review = auto_ctx(3, 300, false);
+        let both = assign_ring_seats(&[high.clone(), low, review.clone()]);
+        assert_eq!(both.slots, [Some(2), Some(3), None, None, None, None, None, Some(1), None, None]);
+        let one = assign_ring_seats(&[high, review]);
+        assert_eq!(one.digit(&1), Some(7));
+        assert_eq!(one.digit(&3), Some(0));
+    }
+
+    #[test]
     fn active_orders_append_order_ascending_promoted_at() {
         let contexts = vec![promoted_ctx(1, 300), promoted_ctx(2, 100), promoted_ctx(3, 200)];
         let placement = assign_ring_seats(&contexts);
@@ -304,6 +309,7 @@ mod tests {
             concluded_at: None,
             last_activity_at: 0,
             promoted_at: Some(1),
+            pinned_slot: None,
             demoted_at: Some(1),
         };
         assign_ring_seats(&[pathological]);
@@ -450,6 +456,7 @@ mod tests {
                             concluded_at: concluded,
                             last_activity_at: activity,
                             promoted_at: None,
+                            pinned_slot: None,
                             demoted_at: None,
                         }
                     });
@@ -494,6 +501,7 @@ mod tests {
                 concluded_at: None,
                 last_activity_at: 0,
                 promoted_at: Some(9),
+                pinned_slot: None,
                 demoted_at: Some(9),
             });
 

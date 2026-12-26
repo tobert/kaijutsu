@@ -975,6 +975,7 @@ mod tests {
             last_activity_at: None,
             track_id: None,
             promoted_at: Some(1_000),
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             context_window: Some(1_000),

@@ -1217,8 +1217,8 @@ pub(super) mod tests {
         watched(&mut app, seen);
         app.switch_to(seen);
         app.seats = vec![
-            kaijutsu_client::RankedSeat { context_id: a, band: kaijutsu_viz::layout::Band::Active },
-            kaijutsu_client::RankedSeat { context_id: b, band: kaijutsu_viz::layout::Band::Active },
+            kaijutsu_client::RankedSeat { context_id: a, band: kaijutsu_viz::layout::Band::Active, digit: Some(0) },
+            kaijutsu_client::RankedSeat { context_id: b, band: kaijutsu_viz::layout::Band::Active, digit: Some(7) },
         ];
 
         let round = hydrate_round(&app, &std::collections::HashSet::new());

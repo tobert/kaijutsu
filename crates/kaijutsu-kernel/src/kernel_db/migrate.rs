@@ -85,6 +85,7 @@ impl KernelDb {
             "ALTER TABLE tracks ADD COLUMN clock_kind TEXT NOT NULL DEFAULT 'system'",
             "ALTER TABLE contexts ADD COLUMN last_activity_at INTEGER",
             "ALTER TABLE contexts ADD COLUMN promoted_at INTEGER",
+            "ALTER TABLE contexts ADD COLUMN pinned_slot INTEGER CHECK (pinned_slot BETWEEN 0 AND 9)",
             "ALTER TABLE contexts ADD COLUMN demoted_at INTEGER",
             "ALTER TABLE contexts ADD COLUMN paused_at INTEGER",
             "ALTER TABLE tracks ADD COLUMN deleted_at INTEGER",
@@ -144,11 +145,12 @@ impl KernelDb {
                 Err(e) => return Err(e.into()),
             }
         }
-        // Created after the `contexts.board_id` ALTER above so legacy DBs
-        // predating boards do not fail during `SCHEMA` execution.
+        // Index new columns only after the ALTERs: SCHEMA runs first on older databases.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_contexts_board
-                 ON contexts(board_id) WHERE board_id IS NOT NULL;",
+                 ON contexts(board_id) WHERE board_id IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_contexts_pinned_slot
+                 ON contexts(pinned_slot) WHERE pinned_slot IS NOT NULL AND archived_at IS NULL;",
         )?;
         Self::migrate_embedding_backend_id(conn)?;
         // A database with `contexts.context_type` is from before

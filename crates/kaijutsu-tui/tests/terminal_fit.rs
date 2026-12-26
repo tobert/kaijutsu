@@ -2061,6 +2061,23 @@ fn assert_left_home(session: &TuiSession, what: &str) {
     assert!(left, "{what}: {}", session.dump(what));
 }
 
+#[test]
+fn the_picker_and_prefix_both_reach_a_sparse_pin() {
+    let _serial = serial();
+    let (_server, _key_dir, session) = spawn_session(24, 100);
+    wait_for_attach(&session);
+    seat_with_two_drafts(&session);
+    session.send(":kj context promote elsewhere --slot 7\r");
+    session.send("\x01\"");
+    let pinned = session.wait_until(Duration::from_secs(25), |screen| {
+        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+        picker_seat_digit(&rows, "elsewhere") == Some(7)
+    });
+    assert!(pinned, "the picker did not show digit 7: {}", session.dump("pin"));
+    session.send("\x017");
+    assert_left_home(&session, "Ctrl+A 7 did not switch to the pinned context");
+}
+
 /// `Ctrl+A <digit>` from compose's normal mode, mid-draft: the prefix is
 /// never the draft's key, whatever vi mode the draft is in.
 #[test]

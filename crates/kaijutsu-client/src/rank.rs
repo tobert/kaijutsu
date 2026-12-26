@@ -1,64 +1,46 @@
-//! The rank: every client's session/window list, computed once.
-//!
-//! Ring 0 ("active") is hand-curated, append-ordered by `promoted_at`, and
-//! kernel-capped at ten seats; ring 1 ("recent") fills automatically by last
-//! activity. Both stamps ride the existing wire (`ContextHandleInfo.promotedAt`
-//! / `.demotedAt`, decoded into [`ContextInfo`]), so no schema change is
-//! needed to serve them here.
-//!
-//! Seat order is computed by [`assign_ring_seats`] — the *same* pure function
-//! the desktop app's time well uses. That is the point: every client lists
-//! the identical ten seats in the identical order, so `ctrl-a 2` at the desk,
-//! seat 2 in an ACP session picker, and seat 2 in the terminal client all
-//! name the same conversation.
-//!
-//! Ring 1 is appended after ring 0 rather than dropped. Ring 0 is empty on a
-//! fresh kernel, and a rank that shows nothing is useless; appending keeps
-//! ring 0's seats stable at the front (where the muscle memory lives) while
-//! still surfacing what you were just working on.
+//! Shared roster placement for the desktop well, terminal and session pickers.
+//! Digit order can be sparse. A rank index is not a keyboard shortcut.
 
 use kaijutsu_types::ContextId;
-use kaijutsu_viz::layout::{Band, ContextLifecycle, assign_ring_seats};
+use kaijutsu_viz::layout::{ALL_BANDS, Band, ContextLifecycle, WellPlacement, assign_ring_seats};
 
 use crate::rpc::ContextInfo;
 
-/// One ranked seat: a context id paired with the ring it landed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RankedSeat {
     pub context_id: ContextId,
     pub band: Band,
+    /// `None` for Recent rows still available to browse after all digits fill.
+    pub digit: Option<usize>,
 }
 
-/// Every live context assigned a seat, ring 0 first (in seat order) then
-/// ring 1 (in recency order) — the full rank, with each seat's band.
-///
-/// Archived contexts are filtered before seating (the app does the same) —
-/// they are not sessions/windows anyone wants offered.
-pub fn ranked_seats(contexts: &[ContextInfo]) -> Vec<RankedSeat> {
-    let live: Vec<&ContextInfo> = contexts.iter().filter(|c| !c.archived).collect();
-    let lifecycles: Vec<ContextLifecycle<ContextId>> = live
-        .iter()
+/// Map a kernel listing to roster digits, browsing bands and the horizon.
+pub fn assign_placement(contexts: &[ContextInfo]) -> WellPlacement<ContextId> {
+    let lifecycles: Vec<_> = contexts.iter().filter(|c| !c.archived)
         .map(|c| ContextLifecycle {
             id: c.id,
             created_at: c.created_at as i64,
             concluded_at: c.concluded_at.map(|t| t as i64),
-            // A never-touched context coalesces to its creation time, matching
-            // the app's `effective_activity`.
             last_activity_at: c.last_activity_at.unwrap_or(c.created_at) as i64,
             promoted_at: c.promoted_at.map(|t| t as i64),
+            pinned_slot: c.pinned_slot,
             demoted_at: c.demoted_at.map(|t| t as i64),
         })
         .collect();
+    assign_ring_seats(&lifecycles)
+}
 
-    let placement = assign_ring_seats(&lifecycles);
-    [Band::Active, Band::Recent]
-        .into_iter()
-        .flat_map(|band| {
-            placement.rings[band.index()]
-                .iter()
-                .map(move |&context_id| RankedSeat { context_id, band })
-        })
-        .collect()
+/// Occupied digits in order, followed by the remaining Recent rows in recency order.
+pub fn ranked_seats(contexts: &[ContextInfo]) -> Vec<RankedSeat> {
+    let placement = assign_placement(contexts);
+    let mut seats = Vec::new();
+    for band in ALL_BANDS {
+        for &context_id in &placement.rings[band.index()] {
+            seats.push(RankedSeat { context_id, band, digit: placement.digit(&context_id) });
+        }
+    }
+    seats.sort_by_key(|seat| seat.digit.unwrap_or(usize::MAX));
+    seats
 }
 
 /// Just the ranked ids, in the same order [`ranked_seats`] returns them —
@@ -113,6 +95,7 @@ mod tests {
             last_activity_at: None,
             track_id: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             context_window: None,
@@ -139,6 +122,24 @@ mod tests {
             is_mcp_session: false,
             hud: Default::default(),
         }
+    }
+
+    #[test]
+    fn sparse_pins_leave_lower_digits_for_recent_contexts() {
+        let mut high = ctx("high");
+        high.promoted_at = Some(1);
+        high.pinned_slot = Some(7);
+        let mut low = ctx("low");
+        low.promoted_at = Some(2);
+        low.pinned_slot = Some(0);
+        let recent = ctx("recent");
+        let expected = [low.id, recent.id, high.id];
+        let contexts = [high, low, recent];
+        assert_eq!(ranked_context_ids(&contexts), expected);
+        let seats = ranked_seats(&contexts);
+        assert_eq!(seats.iter().map(|s| s.digit).collect::<Vec<_>>(), [Some(0), Some(1), Some(7)]);
+        assert_eq!(seats[1].band, Band::Recent);
+        assert_eq!(seats[2].band, Band::Active);
     }
 
     #[test]
@@ -204,8 +205,8 @@ mod tests {
 
         let seats = ranked_seats(&[promoted.clone(), auto.clone()]);
         assert_eq!(seats.len(), 2);
-        assert_eq!(seats[0], RankedSeat { context_id: promoted.id, band: Band::Active });
-        assert_eq!(seats[1], RankedSeat { context_id: auto.id, band: Band::Recent });
+        assert_eq!(seats[0], RankedSeat { context_id: promoted.id, band: Band::Active, digit: Some(0) });
+        assert_eq!(seats[1], RankedSeat { context_id: auto.id, band: Band::Recent, digit: Some(1) });
     }
 }
 
@@ -252,6 +253,7 @@ mod start_tests {
             last_activity_at: None,
             track_id: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             context_window: None,

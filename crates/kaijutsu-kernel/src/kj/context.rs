@@ -367,14 +367,17 @@ enum ContextCommand {
         /// labels come from `kj context list`.
         context: String,
     },
-    /// Restore an archived or recent context to active.
+    /// Pin a context to a roster digit. Keep its pin or take the lowest free digit.
     Promote {
-        /// Context to promote. An archived context (reachable by full id)
-        /// is resurrected, unless its supervisor is archived: promote the supervisor
-        /// first, or move the context under a live supervisor with `kj context
-        /// set '<ctx>' --supervisor '<ctx>'`. Ids and labels come from `kj context
-        /// list`.
+        /// Context id or label from `kj context list`. Use the full id to
+        /// restore an archived context. Restore its supervisor first or set
+        /// a live one with `kj context set '<ctx>' --supervisor '<ctx>'`.
         context: String,
+        /// Pin or move to this digit. An existing pin there returns to
+        /// automatic placement if you may demote it. Without this option a
+        /// full roster refuses new pins.
+        #[arg(long, value_name = "0-9", value_parser = clap::value_parser!(u8).range(0..=9))]
+        slot: Option<u8>,
     },
     /// Move a context one step down the demote ladder (promoted -> active -> recent -> archived).
     Demote {
@@ -923,7 +926,7 @@ impl KjDispatcher {
                 .await
             }
             ContextCommand::Conclude { context } => boxed(|| self.context_conclude(&context, caller)).await,
-            ContextCommand::Promote { context } => boxed(|| self.context_promote(&context, caller)).await,
+            ContextCommand::Promote { context, slot } => boxed(|| self.context_promote(&context, slot, caller)).await,
             ContextCommand::Demote { context } => boxed(|| self.context_demote(&context, caller)).await,
             ContextCommand::Pause { context } => boxed(|| self.context_pause(&context, caller, true)).await,
             ContextCommand::Resume { context } => boxed(|| self.context_pause(&context, caller, false)).await,
@@ -1619,6 +1622,7 @@ impl KjDispatcher {
                 concluded_at: None,
                 last_activity_at: None,
                 promoted_at: None,
+                pinned_slot: None,
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
@@ -1991,6 +1995,7 @@ impl KjDispatcher {
                 concluded_at: None,
                 last_activity_at: None,
                 promoted_at: None,
+                pinned_slot: None,
                 demoted_at: None,
                 paused_at: None,
                 origin_host: None,
@@ -2636,75 +2641,67 @@ impl KjDispatcher {
         }
 
         if newly {
+            self.membership_changed();
             KjResult::ok(format!("concluded {}", target_id.short()))
         } else {
             KjResult::ok(format!("{} already concluded", target_id.short()))
         }
     }
 
-    /// `kj context promote <ctx>` — bring a context into ring 0 ("active").
-    /// Not latched; authority as for conclude
-    /// ([`Self::require_placement_authority`]). First-write-wins
-    /// on the timestamp — re-promoting an already-promoted context is a no-op
-    /// success. Promoting an ARCHIVED context (reachable by full id only)
-    /// resurrects it — promote is the resurrection door; the archive is
-    /// memory to drift back from, not trash. Errors loudly when the active
-    /// ring is full ([`crate::kernel_db::ACTIVE_RING_CAPACITY`] seats) —
-    /// ring 0 is a hand-curated row, so seats never appear or vanish without
-    /// an explicit act.
-    async fn context_promote(&self, ctx_ref: &str, caller: &KjCaller) -> KjResult {
-        let target_id = {
+    /// Moving a pin can also unpromote a different context. Check both
+    /// permissions and refuse to displace a replacement that was not checked.
+    async fn context_promote(&self, ctx_ref: &str, slot: Option<u8>, caller: &KjCaller) -> KjResult {
+        let (target_id, occupant) = {
             let db = self.kernel_db().lock();
-            match super::refs::resolve_context_arg(Some(ctx_ref), caller, &db) {
+            let target = match super::refs::resolve_context_arg(Some(ctx_ref), caller, &db) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context promote: {e}")),
-            }
+            };
+            let occupant = match slot.map(|n| db.pinned_context(n)).transpose() {
+                Ok(id) => id.flatten().filter(|old| *old != target),
+                Err(e) => return KjResult::Err(format!("kj context promote: {e}")),
+            };
+            (target, occupant)
         };
         if let Err(denied) = self.require_placement_authority("promote", target_id, caller) {
             return denied;
         }
+        if let Some(old) = occupant
+            && let Err(denied) = self.require_placement_authority("demote", old, caller)
+        {
+            return KjResult::Err(format!("kj context promote: cannot displace {}: {}", old.short(), denied.message()));
+        }
 
-        let outcome = {
-            let db = self.kernel_db().lock();
-            match db.promote_context(target_id) {
-                Ok(v) => v,
-                Err(e) => return KjResult::Err(format!("kj context promote: {e}")),
+        let promotion = self.kernel_db().lock().in_transaction(|db| {
+            let promotion = db.promote_context_to_slot(target_id, slot)?;
+            if promotion.displaced.is_some() && promotion.displaced != occupant {
+                return Err(KernelDbError::Validation(format!(
+                    "slot {} changed during promotion; check `kj context list` and try again", promotion.slot
+                )));
+            }
+            Ok(promotion)
+        });
+        let promotion = match promotion {
+            Ok(promotion) => promotion,
+            Err(e) => return KjResult::Err(format!("kj context promote: {e}")),
+        };
+        let label = target_id.short();
+        let message = match promotion.outcome {
+            PromoteOutcome::Promoted => format!("promoted {label}"),
+            PromoteOutcome::AlreadyPromoted => format!("{label} already promoted"),
+            PromoteOutcome::Resurrected { concluded } => {
+                // Conclusion survives the archive; restore the same state in the router.
+                let state = if concluded { ContextState::Concluded } else { ContextState::Live };
+                let _ = self.drift_router().write().set_state(target_id, state);
+                format!("resurrected {label} from the archive — promoted")
             }
         };
-
-        match outcome {
-            // Live either way: clear a HUD mark a lagging archive may have left.
-            PromoteOutcome::Promoted => {
-                self.membership_changed();
-                self.kernel().hud().restore(target_id);
-                KjResult::ok(format!("promoted {}", target_id.short()))
-            }
-            PromoteOutcome::AlreadyPromoted => {
-                self.kernel().hud().restore(target_id);
-                KjResult::ok(format!("{} already promoted", target_id.short()))
-            }
-            PromoteOutcome::Resurrected { concluded } => {
-                self.membership_changed();
-                // Mirror archive's DriftRouter sync in reverse: the router
-                // still holds Archived and would keep the context dead to
-                // sessions. Conclusion is orthogonal to placement — a
-                // resurrected concluded context comes back Concluded.
-                let state = if concluded {
-                    ContextState::Concluded
-                } else {
-                    ContextState::Live
-                };
-                {
-                    let mut drift = self.drift_router().write();
-                    let _ = drift.set_state(target_id, state);
-                }
-                self.kernel().hud().restore(target_id);
-                KjResult::ok(format!(
-                    "resurrected {} from the archive — promoted",
-                    target_id.short()
-                ))
-            }
+        self.kernel().hud().restore(target_id);
+        if promotion.outcome != PromoteOutcome::AlreadyPromoted {
+            self.membership_changed();
         }
+        let displaced = promotion.displaced.map(|old| format!("; unpinned {} (automatic placement)", old.short())).unwrap_or_default();
+        KjResult::ok(format!("{message} in slot {}{displaced}", promotion.slot))
     }
 
     /// `kj context demote <ctx>` — push a context outward one step on the
@@ -2783,6 +2780,9 @@ impl KjDispatcher {
             crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
         }
 
+        if outcome != DemoteOutcome::Archived {
+            self.membership_changed();
+        }
         match outcome {
             DemoteOutcome::Unpromoted => KjResult::ok(format!(
                 "{} unpromoted (automatic placement)",
@@ -4401,7 +4401,7 @@ pub(crate) mod tests {
                 context_id: bare, label: Some(s("bare-caller")), system_prompt: None,
                 context_state: ContextState::Live, created_at: 1, created_by: amy,
                 forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
-                concluded_at: None, last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None,
+                concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None,
                 origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
             }, ws).unwrap();
         }
@@ -4501,6 +4501,7 @@ pub(crate) mod tests {
             concluded_at: None,
             last_activity_at: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             origin_host: None,
@@ -4544,6 +4545,7 @@ pub(crate) mod tests {
             concluded_at: None,
             last_activity_at: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             origin_host: None,
@@ -4595,7 +4597,7 @@ pub(crate) mod tests {
             context_id, label: Some(s("topless-start")), system_prompt: None, context_state: ContextState::Live,
             created_at: 1, created_by: test_reviewer_principal(), forked_from: None,
             fork_kind: None, archived_at: None, workspace_id: None, preset_id: None, concluded_at: None,
-            last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
+            last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, supervisor: None }).unwrap_err();
         assert!(error.to_string().contains("root console"), "{error}");
@@ -4611,7 +4613,7 @@ pub(crate) mod tests {
         let row = |label: &str| crate::kernel_db::ContextRow {
             context_id: ContextId::new(), label: Some(label.to_string()), system_prompt: None, context_state: ContextState::Live,
             created_at: 1, created_by: amy, forked_from: None, fork_kind: None, archived_at: None,
-            workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+            workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
             demoted_at: None, paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
         };
         let actor = row("root-kohai");
@@ -5344,6 +5346,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn context_promote_slot_reports_displacement_and_rejects_invalid_digits() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let c = performer_caller(&d, register_context(&d, Some("steward"), None, principal));
+        let first = register_context(&d, Some("first"), None, principal);
+        register_context(&d, Some("second"), None, principal);
+        let promote = |label: &str, slot: &str| [s("context"), s("promote"), s(label), s("--slot"), s(slot)];
+        let result = d.dispatch(&promote("first", "7"), &c).await;
+        assert!(result.is_ok() && result.message().contains("slot 7"), "{}", result.message());
+        let invalid = d.dispatch(&promote("second", "10"), &c).await;
+        assert!(!invalid.is_ok(), "{}", invalid.message());
+        let result = d.dispatch(&promote("second", "7"), &c).await;
+        assert!(result.is_ok() && result.message().contains(&first.short()), "{}", result.message());
+        assert!(d.kernel_db().lock().get_context(first).unwrap().unwrap().promoted_at.is_none());
+        let list = d.dispatch(&[s("context"), s("list")], &c).await;
+        assert!(list.message().lines().any(|line| line.contains("second") && line.contains("[slot:7]")), "{}", list.message());
+        let help = d.dispatch(&[s("context"), s("promote"), s("--help")], &c).await;
+        assert!(help.message().contains("--slot <0-9>"), "{}", help.message());
+    }
+
+    #[tokio::test]
+    async fn context_promote_slot_cannot_displace_a_protected_console() {
+        let f = placement_fixture().await;
+        let caller = placement_caller(f.bob_root, f.bob);
+        let result = f.d.dispatch(&[s("context"), s("promote"), s("console"), s("--slot"), s("0")], &caller).await;
+        assert!(result.is_ok(), "{}", result.message());
+        let result = f.d.dispatch(&[s("context"), s("promote"), s("lane"), s("--slot"), s("0")], &caller).await;
+        assert!(!result.is_ok() && result.message().contains("console"), "{}", result.message());
+        assert!(placement_row(&f, f.console).promoted_at.is_some());
+        assert!(placement_unchanged(&placement_row(&f, f.lane)));
+    }
+
+    #[tokio::test]
     async fn context_demote_ladder_via_dispatch() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
@@ -5354,12 +5389,15 @@ pub(crate) mod tests {
         d.dispatch(&[s("context"), s("promote"), s("falling")], &c)
             .await;
 
+        let mut membership = d.kernel().subscribe_context_membership();
         // promoted → unpromoted
         let result = d
             .dispatch(&[s("context"), s("demote"), s("falling")], &c)
             .await;
         assert!(result.is_ok());
         assert!(result.message().contains("unpromoted"), "msg: {}", result.message());
+        assert!(membership.has_changed().unwrap(), "unpromotion refreshes the roster");
+        membership.borrow_and_update();
 
         // neither → demoted
         let result = d
@@ -5367,6 +5405,8 @@ pub(crate) mod tests {
             .await;
         assert!(result.is_ok());
         assert!(result.message().contains("demoted"), "msg: {}", result.message());
+
+        assert!(membership.has_changed().unwrap(), "demotion refreshes the roster");
 
         // already demoted → archived once confirmed, and the drift router
         // reflects it

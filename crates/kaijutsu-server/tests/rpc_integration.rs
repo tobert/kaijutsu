@@ -1344,10 +1344,14 @@ fn test_promote_demote_pause_round_trip_over_rpc() {
             argv
         };
 
-        let promoted = kernel.execute_kj(steward, &placement("promote", false)).await.unwrap();
+        let mut pin = placement("promote", false);
+        pin.extend(["--slot".to_string(), "7".to_string()]);
+        let promoted = kernel.execute_kj_quiet(steward, &pin).await.unwrap();
         assert_eq!(promoted.exit_code, 0, "{}", promoted.stderr);
         let contexts = kernel.list_contexts().await.unwrap();
         let row = find(&contexts, ctx).expect("promoted context still listed");
+        assert_eq!(row.pinned_slot, Some(7));
+        assert_eq!(kernel.resolve_context_label("ring-rider").await.unwrap().unwrap().pinned_slot, Some(7));
         assert!(row.promoted_at.is_some());
         assert!(row.demoted_at.is_none());
 
@@ -1357,6 +1361,7 @@ fn test_promote_demote_pause_round_trip_over_rpc() {
         let contexts = kernel.list_contexts().await.unwrap();
         let row = find(&contexts, ctx).unwrap();
         assert!(row.promoted_at.is_none());
+        assert_eq!(row.pinned_slot, None);
         assert!(row.demoted_at.is_none());
         assert!(!row.archived);
 
@@ -1396,6 +1401,7 @@ fn test_promote_demote_pause_round_trip_over_rpc() {
         let contexts = kernel.list_contexts().await.unwrap();
         let row = find(&contexts, ctx).unwrap();
         assert!(!row.archived, "promote must resurrect an archived context");
+        assert_eq!(row.pinned_slot, Some(0));
         assert!(row.promoted_at.is_some());
         assert!(row.demoted_at.is_none());
 

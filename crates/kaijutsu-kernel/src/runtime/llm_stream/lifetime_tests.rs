@@ -77,7 +77,7 @@ async fn fixture_with_timeouts(
             context_state: ContextState::Live,
             created_at: 0, created_by: reviewer,
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
             demoted_at: None, paused_at: None, origin_host: None,
             performer: None, supervisor_ctx: None, persona: None, board_id: None,
         }, ws).unwrap();
@@ -86,7 +86,7 @@ async fn fixture_with_timeouts(
             context_state: ContextState::Live,
             created_at: 0, created_by: reviewer,
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
             demoted_at: None, paused_at: None, origin_host: None,
             performer: None, supervisor_ctx: None, persona: None, board_id: None,
         }).unwrap();
@@ -126,7 +126,7 @@ fn bare_context(kernel: &Kernel, creator: PrincipalId) -> ContextId {
         context_state: ContextState::Live,
         created_at: 0, created_by: creator,
         forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-        preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+        preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
         demoted_at: None, paused_at: None, origin_host: None,
         performer: None, supervisor_ctx: None, persona: None, board_id: None,
     }, ws).unwrap();
@@ -865,7 +865,7 @@ async fn a_turn_whose_context_has_no_model_slot_refuses_naming_the_fix() {
             context_id: successor, label: None, system_prompt: None,
             context_state: ContextState::Live, created_at: 0, created_by: performer,
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
             demoted_at: None, paused_at: None, origin_host: None,
             performer: None, supervisor_ctx: None, persona: None, board_id: None,
         }, ws).unwrap();
@@ -3261,7 +3261,7 @@ async fn media_with_different_slot_substitutes_cached_rendition_description() {
             context_id: shadow, label: Some("desc-shadow".into()), system_prompt: None,
             context_state: ContextState::Live, created_at: 0, created_by: actor,
             forked_from: Some(context), fork_kind: None, archived_at: None, workspace_id: None,
-            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
             demoted_at: None, paused_at: None, origin_host: None,
             performer: Some(actor), supervisor_ctx: Some(context), persona: None, board_id: None,
         }, ws).unwrap();

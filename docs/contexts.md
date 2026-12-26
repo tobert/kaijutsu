@@ -117,6 +117,15 @@ separate batch before using relative paths in that directory.
   authority, and `--children` still selects by fork provenance under the
   existing authority checks.
 
+`kj context promote '<ctx>'` keeps an existing pin or claims the lowest
+free roster digit. If all ten digits are pinned, a new pin is refused.
+`kj context promote '<ctx>' --slot 7` pins or moves it to digit 7. If a
+different context is pinned there, you also need permission to demote it.
+That context returns to automatic placement. `kj context list` shows each
+pin as `[slot:7]`. `kj context demote '<ctx>'` releases a pin without
+moving any other pin. Recent open contexts fill unused digits by activity.
+Use `Ctrl+A` then the digit to switch.
+
 ## Context shadows and renditions
 
 A **context shadow** (`context_shadows` table, keyed by `(source_ctx, kind)`)

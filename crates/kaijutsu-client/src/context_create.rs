@@ -351,6 +351,7 @@ mod tests {
             last_activity_at: None,
             track_id: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             context_window: None,

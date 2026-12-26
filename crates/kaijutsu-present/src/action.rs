@@ -105,7 +105,7 @@ pub enum Action {
     ToggleLegend,
 
     // Ctrl+A prefix verbs (see `docs/input.md`)
-    /// Switch to ring-0 (ACTIVE) seat *n*.
+    /// Switch to roster digit *n* (a pin or a recent context).
     SwitchToActiveSeat(usize),
     SwitchToPreviousContext,
     ActiveSeatStep(i32),
