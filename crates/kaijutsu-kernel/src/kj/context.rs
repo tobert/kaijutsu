@@ -31,9 +31,6 @@ pub(crate) struct ContextArgs {
 pub(crate) struct ContextConfigArgs {
     #[arg(skip)]
     execution: Option<crate::execution::Binding>,
-    /// Stored legacy prompt value; not included in model instructions. Use rc instruction blocks
-    #[arg(long = "system-prompt")]
-    system_prompt: Option<String>,
     /// Working directory for the context's shell: an existing absolute
     /// directory. `create` defaults to the current context's cwd
     #[arg(long)]
@@ -55,14 +52,13 @@ impl ContextConfigArgs {
 
     /// Whether nothing but the working directory is set.
     fn sets_only_cwd(&self) -> bool {
-        self.system_prompt.is_none() && self.env.is_empty() && self.guardian.is_none()
+        self.env.is_empty() && self.guardian.is_none()
     }
 }
 
 impl From<ContextConfigArgs> for ContextConfig {
     fn from(a: ContextConfigArgs) -> Self {
         ContextConfig {
-            system_prompt: a.system_prompt,
             cwd_spec: a.cwd,
             env_spec: a.env,
             egress: None,
@@ -238,7 +234,7 @@ enum ContextCommand {
         #[arg(
             long,
             value_name = "CONTEXT",
-            conflicts_with_all = ["egress_allow", "egress_deny", "system_prompt", "cwd", "env", "guardian", "no_guardian"]
+            conflicts_with_all = ["egress_allow", "egress_deny", "cwd", "env", "guardian", "no_guardian"]
         )]
         supervisor: Option<String>,
         /// Clear this context's explicit guardian character (falls back to
@@ -276,7 +272,7 @@ enum ContextCommand {
     /// Replace a context with a fresh successor (default: the current
     /// context). The successor is created from the same parent for the same
     /// character, with the character's model and slots read fresh and the
-    /// predecessor's supervisor, and copies the system prompt, workspace,
+    /// predecessor's supervisor, and copies the workspace,
     /// env, and cwd, then runs the `create` rc lifecycle. `ROTATED_FROM`
     /// names the predecessor by id. When the successor has a loadout, it takes
     /// the label and the ring seat, and the predecessor is archived after its
@@ -423,12 +419,11 @@ enum ContextCommand {
 /// Settable context configuration shared by `create` and `set`.
 ///
 /// These are the knobs that can be applied to an existing context row:
-/// system prompt, working directory, and an env var. `create` reuses the
+/// working directory, env vars, egress and the guardian. `create` reuses the
 /// same surface so a context can be born fully configured (fork-parity)
 /// instead of needing a follow-up `kj context set`.
 #[derive(Default)]
 struct ContextConfig {
-    system_prompt: Option<String>,
     cwd_spec: Option<String>,
     env_spec: Vec<String>,
     egress: Option<EgressAssignment>,
@@ -692,24 +687,6 @@ impl KjDispatcher {
             let guard = self.kernel_db().lock();
             let applied = guard.in_transaction(|db| {
                 let mut changes = Vec::new();
-
-                if cfg.system_prompt.is_some() {
-                    let current = db
-                        .get_context(target_id)
-                        ?
-                        .ok_or_else(|| {
-                            crate::kernel_db::KernelDbError::NotFound(format!(
-                                "context {}",
-                                target_id.short()
-                            ))
-                        })?;
-                    let new_prompt = cfg
-                        .system_prompt
-                        .as_deref()
-                        .or(current.system_prompt.as_deref());
-                    db.update_settings(target_id, new_prompt)?;
-                    changes.push("system-prompt".to_string());
-                }
 
                 if let Some(ref cwd) = cfg.cwd_spec {
                     let shell = ContextShellRow {
@@ -1673,7 +1650,7 @@ impl KjDispatcher {
             }
         }
 
-        // Apply settable config (system-prompt, cwd, env) now that the row
+        // Apply settable config (cwd, env, guardian) now that the row
         // and drift handle exist. Validated above; only DB I/O errors surface
         // here.
         let config_changes = match self.apply_context_config(new_id, &cfg).await {
@@ -2063,7 +2040,7 @@ impl KjDispatcher {
         }
     }
 
-    /// `kj context set <ctx> [--system-prompt text] [--cwd path] [--env KEY=VALUE]`
+    /// `kj context set <ctx> [--cwd path] [--env KEY=VALUE]`
     async fn context_set(
         &self,
         target_arg: Option<&str>,
@@ -4877,25 +4854,25 @@ pub(crate) mod tests {
         );
     }
 
-    /// `--system-prompt` and invalid `--env` commit atomically (failure rolls
-    /// back the entire transaction).
+    /// `--cwd` and an invalid `--env` commit atomically (failure rolls back
+    /// the entire transaction).
     #[tokio::test]
     async fn context_set_partial_failure_commits_nothing() {
-        let d = test_dispatcher().await;
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("atomic"), None, principal);
-        let before = d.kernel_db().lock().get_context(ctx).unwrap().unwrap();
-        assert!(before.system_prompt.is_none(), "fixture starts without a system prompt");
+        assert!(d.kernel_db().lock().get_context_shell(ctx).unwrap().is_none(), "fixture starts without a cwd");
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[
                     s("context"),
                     s("set"),
                     s("."),
-                    s("--system-prompt"),
-                    s("changed"),
+                    s("--cwd"),
+                    s("/"),
                     s("--env"),
                     s("1BAD=y"),
                 ],
@@ -4904,10 +4881,10 @@ pub(crate) mod tests {
             .await;
         assert!(!result.is_ok(), "an invalid env key must fail the whole set");
 
-        let after = d.kernel_db().lock().get_context(ctx).unwrap().unwrap();
-        assert_eq!(
-            after.system_prompt, before.system_prompt,
-            "the system prompt must not be committed when a later field fails"
+        assert!(result.message().contains("1BAD"), "the env key is what failed: {}", result.message());
+        assert!(
+            d.kernel_db().lock().get_context_shell(ctx).unwrap().is_none(),
+            "the cwd must not be committed when a later field fails"
         );
         assert!(
             d.kernel_db().lock().get_context_env(ctx).unwrap().is_empty(),

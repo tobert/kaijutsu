@@ -607,7 +607,6 @@ async fn context_set_supervisor_conflicts_with_the_other_set_options() {
     for extra in [
         vec!["--cwd", "/"],
         vec!["--env", "A=B"],
-        vec!["--system-prompt", "x"],
         vec!["--egress-allow", "localhost"],
         vec!["--egress-deny", "localhost"],
     ] {
