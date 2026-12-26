@@ -178,6 +178,11 @@ fn validate_decide(decide: Option<&str>) -> KernelDbResult<()> {
     }
 }
 
+/// The `characters` columns of a [`CharacterRow`], in the order
+/// `row_to_character_row` reads them by position.
+const SHEET_COLS: &str = "principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, \
+     console_ctx, mcp_hub_ctx";
+
 impl KernelDb {
     /// Insert or replace one slot of a character. The role is `distill`,
     /// `image`, `audio`, or `video`; anything else refuses, naming the fix.
@@ -389,8 +394,7 @@ impl KernelDb {
         validate_label(&row.name)?;
         self.conn
             .execute(
-                "INSERT INTO characters (principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, console_ctx, mcp_hub_ctx)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                &format!("INSERT INTO characters ({SHEET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
                 params![
                     blob_param(row.principal_id.as_bytes()),
                     row.name,
@@ -414,11 +418,10 @@ impl KernelDb {
     /// name but is not selectable, so it is never found here; it is found by
     /// id through [`Self::get_character`].
     pub fn get_character_by_name(&self, name: &str) -> KernelDbResult<Option<CharacterRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, console_ctx, mcp_hub_ctx
-             FROM characters WHERE name = ?1
-               AND principal_id NOT IN (SELECT principal_id FROM internal_actors)",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SHEET_COLS} FROM characters WHERE name = ?1
+               AND principal_id NOT IN (SELECT principal_id FROM internal_actors)"
+        ))?;
         Ok(stmt.query_row(params![name], row_to_character_row).optional()?)
     }
 
@@ -426,10 +429,9 @@ impl KernelDb {
     /// to `get_character_by_name` for callers that only have a context row's
     /// `played_by` (e.g. resolving the name to display in `kj context info`).
     pub fn get_character(&self, principal_id: PrincipalId) -> KernelDbResult<Option<CharacterRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, console_ctx, mcp_hub_ctx
-             FROM characters WHERE principal_id = ?1",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {SHEET_COLS} FROM characters WHERE principal_id = ?1"))?;
         Ok(stmt
             .query_row(params![blob_param(principal_id.as_bytes())], row_to_character_row)
             .optional()?)
@@ -440,15 +442,12 @@ impl KernelDb {
     /// a retired row is included — `kj character list` wants only the live
     /// ones by default.
     pub fn list_characters(&self, include_retired: bool) -> KernelDbResult<Vec<CharacterRow>> {
-        let sql = if include_retired {
-            "SELECT principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, console_ctx, mcp_hub_ctx \
-             FROM characters WHERE principal_id NOT IN (SELECT principal_id FROM internal_actors) ORDER BY name"
-        } else {
-            "SELECT principal_id, name, created_at, retired_at, handoff_ctx, root, root_ctx, rc_dir, console_ctx, mcp_hub_ctx \
-             FROM characters WHERE retired_at IS NULL
-               AND principal_id NOT IN (SELECT principal_id FROM internal_actors) ORDER BY name"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
+        let live = if include_retired { "" } else { "retired_at IS NULL AND " };
+        let sql = format!(
+            "SELECT {SHEET_COLS} FROM characters
+             WHERE {live}principal_id NOT IN (SELECT principal_id FROM internal_actors) ORDER BY name"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_character_row)?;
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
     }
