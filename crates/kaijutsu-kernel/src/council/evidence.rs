@@ -250,7 +250,7 @@ fn submission(command: &str, stdin: Option<&str>, not_shown: &mut Vec<String>) -
 }
 
 /// `PATH` and each variable `planned` names, in the order they appear.
-fn named(planned: &[PlannedStatement]) -> Vec<&str> {
+pub(crate) fn named(planned: &[PlannedStatement]) -> Vec<&str> {
     let mut names: Vec<&str> = vec!["PATH"];
     for statement in planned {
         let heredocs = statement.plan.commands.iter().flat_map(|c| c.heredocs.iter().flat_map(|h| h.free_variables.iter()));
@@ -400,17 +400,17 @@ struct Remote {
     live: Option<crate::execution::ProviderInfo>,
     /// The working directory under the workspace root.
     rel_cwd: String,
+    /// The context's variables, which are sent with a program.
+    env: Vec<(String, String)>,
 }
 
 /// `Ok(None)` for a context whose programs run in the kernel.
 fn remote(kernel: &crate::Kernel, context: ContextId) -> Result<Option<Remote>, String> {
-    let (binding, rel_cwd) = {
-        let db = kernel.kernel_db().lock();
-        let Some(binding) = db.execution_binding(context).map_err(|e| e.to_string())? else { return Ok(None) };
-        (binding, db.execution_rel_cwd(context).map_err(|e| e.to_string())?.unwrap_or_default())
+    let Some(sent) = crate::runtime::remote_run::RemoteSubmission::capture(&kernel.kernel_db().lock(), context)? else {
+        return Ok(None);
     };
-    let live = kernel.execution().info_for_binding(&binding);
-    Ok(Some(Remote { binding, live, rel_cwd }))
+    let live = kernel.execution().info_for_binding(&sent.binding);
+    Ok(Some(Remote { binding: sent.binding, live, rel_cwd: sent.rel_cwd, env: sent.env.into_iter().collect() }))
 }
 
 impl Remote {
@@ -456,11 +456,21 @@ impl Remote {
             not_shown.push(format!("the text of {name}: it is on the execution provider and is not read"));
         }
         not_shown.push(
-            "what each command name runs there, the paths, the variable values and the repository state: \
-             the kernel does not look them up on the execution provider"
+            "what each command name runs there, the paths and the repository state: the kernel does not look them up \
+             on the execution provider, and a script there is not pinned, so a change to it before the run is not seen"
                 .into(),
         );
-        format!("the command runs on the execution provider, in {}\n", self.cwd())
+        if planned.iter().flat_map(|s| s.plan.commands.iter()).any(|c| c.name == "git") {
+            not_shown.push("the staged diff there: the commit guard checks a commit's message and flags only".into());
+        }
+        let mut out = format!("the command runs on the execution provider, in {}\nvariables sent with it:\n", self.cwd());
+        for (name, value) in &self.env {
+            out.push_str(&format!("  {name}={}\n", one_line(&shown_value(name, value))));
+        }
+        if self.env.is_empty() {
+            out.push_str("  none; the provider's own environment is not shown\n");
+        }
+        out
     }
 }
 

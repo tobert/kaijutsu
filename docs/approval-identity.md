@@ -43,8 +43,7 @@ its keys until it is reset (`kj config reset gate.toml`).
 
 **A kernel with no guardian asks a person about every shell command that the
 built-in rules, a learned rule or an operator's key does not decide**, which is
-everything but reads. The kernel warns at start. In a context bound to a remote
-workspace such a command is refused rather than asked about.
+everything but reads. The kernel warns at start.
 
 ## Changes to kaijutsu itself
 
@@ -273,6 +272,25 @@ was judged in is gone. The report counts such cases and skips them; `--older`
 replays their stored text, which lacks the bounds, the resolved facts and the
 scripts.
 
+### A context bound to a remote workspace
+
+A bound context's commands are judged like any other, by the same rules and
+judges. A standalone `kj` call runs in the kernel. Any other program goes to
+the execution provider, and:
+
+- On a read-only provider nothing needs a judge; what a rule asks about or
+  denies is refused.
+- A judge's allow holds while the binding, the directory under the workspace
+  root and the context's variables are unchanged; otherwise nothing is sent.
+- A person's approval runs on the provider with the directory and the named
+  variables the ask recorded. Another binding refuses it.
+- A script there is not read or pinned, and the commit guard sees a commit's
+  message and flags, not its staged diff.
+- `shellExecute` and the REPL cannot reach a provider, so there such a command
+  is refused.
+- A `pre_call` hook runs as it does for any command. A hook that reviews a
+  result, after the run, still refuses the call.
+
 ### What runs is what was judged or approved
 
 An allow from a judge or a person holds the run that follows it.
@@ -301,7 +319,7 @@ One user message of named sections, in this order, the ones that change least fi
 | `# Script: <path>` | One per program text |
 | `# Not shown` | Each thing left out and why; absent when nothing is |
 
-A context bound to a remote workspace runs its programs through kaishd, so for such a command `# Stated bounds` says that, with the workspace root there, whether it may run programs, how the provider says it is confined, or that it is offline and the command cannot run now. No script is read from the kernel's host for it; each is named under `# Not shown`. Today the gate refuses a bound context's command that no rule allows before any judge is asked, so this is what a judge would read.
+A context bound to a remote workspace runs its programs through kaishd, so for such a command `# Stated bounds` says that, with the workspace root there, whether it may run programs, how the provider says it is confined, or that it is offline and the command cannot run now. `# Resolved by the kernel` lists the variables sent with it. No script is read from the kernel's host for it; each is named under `# Not shown`.
 
 Nothing is cut without being named there. The command and its stdin show their start and end past 32 KB; a script shows its first 16 KB; eight scripts and 96 KB of them are shown. Being incomplete is not a miss: the judge decides what the gap means. A variable whose name says it is a secret, and a word that starts like a well-known credential, read `[withheld: looks like a secret, N characters]` here, in script text and in recent commands. That check does not find every secret.
 

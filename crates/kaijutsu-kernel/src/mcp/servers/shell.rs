@@ -193,8 +193,30 @@ async fn run_bound_shell(
         return Ok(envelope_result(env));
     }
 
-    // 2. Classify the parsed kaish program.
-    match crate::execution::classify_bound_program(&parsed.command) {
+    // 2. Gate it, as a kernel shell's submission is gated. What the provider
+    // is sent is read first, so a change while the judge read is seen.
+    let pinned = crate::runtime::remote_run::RemoteSubmission::capture(&dispatcher.kernel_db().lock(), context)
+        .map_err(McpError::Protocol)?
+        .ok_or_else(|| McpError::Protocol("the context's execution binding was removed".into()))?;
+    let target = crate::execution::classify_bound_program(&parsed.command);
+    if !server.read_only && ShellServer::bound_needs_gate(dispatcher, &binding, &target) {
+        let mut origin = server.model_shell_origin(&parsed, &ctx.inv);
+        if let Err(answered) =
+            server.gate_writable(dispatcher, params, &parsed, ctx, &cancel, context, &mut origin).await?
+        {
+            return Ok(answered);
+        }
+        let now = crate::runtime::remote_run::RemoteSubmission::capture(&dispatcher.kernel_db().lock(), context)
+            .map_err(McpError::Protocol)?;
+        if now.as_ref() != Some(&pinned) {
+            return Ok(rejected(
+                "the execution binding, directory or variables changed since this was judged, so nothing ran. \
+                 Send the command again to have it judged.",
+            ));
+        }
+    }
+
+    match target {
         crate::execution::ProgramTarget::Refused(reason) => Ok(rejected(&reason)),
         crate::execution::ProgramTarget::KernelKj(argvs) => {
             if parsed.run_in_background {
@@ -253,17 +275,7 @@ async fn run_bound_shell(
                 Ok(t) => t,
                 Err(msg) => return Ok(rejected(&msg)),
             };
-            let (prev_rel_cwd, env_vars) = {
-                let db = dispatcher.kernel_db().lock();
-                let rel_cwd = db
-                    .execution_rel_cwd(context)
-                    .map_err(|e| McpError::Protocol(e.to_string()))?
-                    .unwrap_or_default();
-                let vars = db
-                    .get_context_env(context)
-                    .map_err(|e| McpError::Protocol(e.to_string()))?;
-                (rel_cwd, vars)
-            };
+            let prev_rel_cwd = pinned.rel_cwd.clone();
 
             if parsed.run_in_background {
                 let wake = crate::runtime::completion_notice::wake_on_completion_from_arguments(
@@ -280,26 +292,14 @@ async fn run_bound_shell(
                 .map_err(McpError::Protocol)?;
 
                 let op_id = receipt.operation_id.clone();
-                let req = kaijutsu_types::kaishd::RunKaishRequest {
-                    op_id: op_id.clone(),
-                    workspace: binding.workspace.clone(),
-                    generation: binding.generation.clone(),
-                    cwd: prev_rel_cwd.clone(),
-                    program: parsed.command,
-                    stdin: parsed.stdin.map(String::into_bytes),
-                    env: env_vars
-                        .into_iter()
-                        .map(|row| kaijutsu_types::kaishd::EnvVar {
-                            name: row.key,
-                            value: row.value,
-                        })
-                        .collect(),
-                    timeout_ms: 0,
-                    output_limit_bytes: kaijutsu_types::kaishd::DEFAULT_OUTPUT_LIMIT_BYTES,
-                    read_only: server.read_only
-                        || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
-                    background: true,
-                };
+                let req = pinned.request(
+                    op_id.clone(),
+                    parsed.command,
+                    parsed.stdin,
+                    server.read_only || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
+                    0,
+                    true,
+                );
 
                 let task_cancel = CancellationToken::new();
                 let cancel_trigger = task_cancel.clone();
@@ -427,26 +427,14 @@ async fn run_bound_shell(
                 return Ok(envelope_result(running_env));
             }
 
-            let req = kaijutsu_types::kaishd::RunKaishRequest {
-                op_id: uuid::Uuid::now_v7().to_string(),
-                workspace: binding.workspace.clone(),
-                generation: binding.generation.clone(),
-                cwd: prev_rel_cwd.clone(),
-                program: parsed.command,
-                stdin: parsed.stdin.map(String::into_bytes),
-                env: env_vars
-                    .into_iter()
-                    .map(|row| kaijutsu_types::kaishd::EnvVar {
-                        name: row.key,
-                        value: row.value,
-                    })
-                    .collect(),
-                timeout_ms: timeout.as_millis() as u64,
-                output_limit_bytes: kaijutsu_types::kaishd::DEFAULT_OUTPUT_LIMIT_BYTES,
-                read_only: server.read_only
-                    || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
-                background: false,
-            };
+            let req = pinned.request(
+                uuid::Uuid::now_v7().to_string(),
+                parsed.command,
+                parsed.stdin,
+                server.read_only || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
+                timeout.as_millis() as u64,
+                false,
+            );
 
             match kernel.execution().run_kaish(&binding, req).await {
                 Err(crate::execution::RunError::Unavailable(msg)) => Ok(rejected(&msg)),
@@ -614,6 +602,139 @@ pub struct ShellServer {
 }
 
 impl ShellServer {
+    /// Whether a bound context's writable shell call goes to the gate. A
+    /// program on a read-only provider changes nothing there, and `PreCall`
+    /// has refused what a rule asks about; an offline provider and a program
+    /// that will be refused need no judgment.
+    fn bound_needs_gate(
+        dispatcher: &Arc<crate::kj::KjDispatcher>,
+        binding: &crate::execution::Binding,
+        target: &crate::execution::ProgramTarget,
+    ) -> bool {
+        match target {
+            crate::execution::ProgramTarget::Refused(_) => false,
+            crate::execution::ProgramTarget::KernelKj(_) => true,
+            crate::execution::ProgramTarget::Workspace => dispatcher
+                .kernel()
+                .execution()
+                .info_for_binding(binding)
+                .is_some_and(|info| info.profile == kaijutsu_types::kaishd::Profile::Exec),
+        }
+    }
+
+    /// The gate a writable model shell call passes, for a kernel shell and for
+    /// a bound one. `Err` is the reply to send instead of running.
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_writable(
+        &self,
+        dispatcher: &Arc<crate::kj::KjDispatcher>,
+        params: &KernelCallParams,
+        parsed: &ShellParams,
+        ctx: &CallContext,
+        cancel: &CancellationToken,
+        context: kaijutsu_types::ContextId,
+        shell_origin: &mut Option<crate::invocation::ShellOrigin>,
+    ) -> McpResult<Result<crate::kj::gate::GateOutcome, KernelToolResult>> {
+            // A submission that does not parse is refused here, before the
+            // gate — a human is never asked to approve text that cannot be
+            // rendered. `ShellGateBuildError` has exactly one variant and it
+            // is `Parse`, so this is always the model's mistake to fix and
+            // never a fault: it takes the same `is_error` channel a
+            // post-gate rejection takes, not `McpError::Protocol`.
+            let mut spec = match crate::kj::shell_gate::build_shell_gate_spec_with_stdin(&parsed.command, parsed.stdin.clone()) {
+                Ok(spec) => spec,
+                Err(e) => {
+                    let mut env = ShellEnvelope::new(ShellStatus::Rejected);
+                    env.error = Some(format!("{e} — nothing was run"));
+                    return Ok(Err(envelope_result(env)));
+                }
+            };
+            spec.publishes_pair = ctx.publishes_pair || parsed.run_in_background;
+            spec.tool_call = ctx.inv.tool_call;
+            let caller = crate::kj::KjCaller {
+                cancel: cancel.clone(),
+                ..crate::kj::KjCaller::new(
+                    ctx.inv.clone(),
+                )
+            };
+            if let Some(origin) = shell_origin.as_mut() {
+                origin.delivery = match crate::kj::drift::ActorPlan::capture(&dispatcher.kernel_db().lock(), &caller, &parsed.command) {
+                    Ok(plan) => plan.map(Arc::new),
+                    Err(why) => return Ok(Err(rejected(&format!("kj drift: {why}; nothing was sent")))),
+                };
+            }
+            // The gate records a durable ask without waiting. The ask carries
+            // the command, so the approval worker runs it once when it is
+            // allowed; a retry of the same call does not.
+            let gate_config =
+                crate::kj::gate_policy::load_config(dispatcher.kernel().vfs(), dispatcher.kernel().kernel_db()).await;
+            if let Some(plan) = shell_origin.as_ref().and_then(|origin| origin.delivery.as_ref()) {
+                match &gate_config {
+                    Ok(config) => {
+                        if let Err(why) = plan.authorize(&dispatcher.kernel_db().lock(), &caller, config) {
+                            return Ok(Err(rejected(&format!("kj drift: {why}; assignments need a standing allow, not approval replay. Nothing was sent."))));
+                        }
+                    }
+                    Err(e) => {
+                        return Ok(Err(rejected(&format!("kj drift: cannot check delivery policy ({e}); nothing was sent."))));
+                    }
+                }
+            }
+            let outcome = crate::kj::gate::run_gate(
+                dispatcher.kernel(),
+                &caller,
+                spec,
+                dispatcher.kernel().ledger_flows(),
+                &gate_config,
+            )
+            .await;
+            if !outcome.allowed() {
+                // Every non-allowed outcome fails closed, and each carries
+                // its own kind: a pending ask is waiting, a ledger fault is
+                // broken, and a denial is somebody's decision. This gate has
+                // no hook behind it, so the tool it guards is the subject.
+                let kind = match outcome.verdict {
+                    crate::kj::gate::GateVerdict::Pending => RefusalKind::Pending,
+                    crate::kj::gate::GateVerdict::Unavailable => RefusalKind::GateUnavailable,
+                    crate::kj::gate::GateVerdict::Denied => {
+                        return Err(McpError::submission_denied(self.tool, outcome.ask, outcome.reason));
+                    }
+                    // Guarded by `!outcome.allowed()` directly above. Reaching
+                    // here means `allowed()` and this match disagree about
+                    // which verdict lets a call through.
+                    crate::kj::gate::GateVerdict::Allowed => unreachable!(
+                        "an allowed gate outcome reached the refusal path"
+                    ),
+                };
+                if kind == RefusalKind::Pending && parsed.run_in_background {
+                    let ask = outcome.ask.as_ref().expect("a pending gate outcome has an ask");
+                    let wake = crate::runtime::completion_notice::wake_on_completion_from_arguments(&params.arguments);
+                    crate::runtime::tool_command::create_operation_with_wake(
+                        dispatcher.kernel(), ctx, &parsed.command, Some(&ask.request_id), wake,
+                    ).map_err(McpError::Protocol)?;
+                }
+                if kind == RefusalKind::Pending && parsed.run_in_background {
+                    let receipt = dispatcher.kernel().shell_operations().get_by_ask(
+                        &outcome.ask.as_ref().expect("pending gate outcome has an ask").request_id,
+                        context,
+                    ).map_err(|error| McpError::Protocol(format!(
+                        "load waiting shell operation: {error}"
+                    )))?.expect("pending shell gate registered its operation");
+                    let mut env = ShellEnvelope::new(ShellStatus::Waiting);
+                    env.operation_id = Some(receipt.receipt.operation_id);
+                    env.ask_id = outcome.ask.as_ref().map(|ask| ask.request_id.clone());
+                    env.block_id = Some(receipt.receipt.output_block_id.to_key());
+                    env.stderr = outcome.reason.clone();
+                    if parsed.wake_on_completion {
+                        env.stderr.push_str("\nwake_on_completion not armed: approval pending; check the operation receipt.");
+                    }
+                    return Ok(Err(envelope_result(env)));
+                }
+                return Err(McpError::refused_gate(kind, self.tool, outcome.ask.clone(), &outcome.reason));
+            }
+        Ok(Ok(outcome))
+    }
+
     /// Why this call cannot end its turn, or `None` when it can. Checked
     /// before the gate and again before the request is staged.
     async fn yield_refusal(
@@ -787,103 +908,10 @@ impl McpServerLike for ShellServer {
         let mut check = crate::council::programs::RunCheck::default();
         let mut shell_origin = self.model_shell_origin(&parsed, &ctx.inv);
         if !self.read_only {
-            // A submission that does not parse is refused here, before the
-            // gate — a human is never asked to approve text that cannot be
-            // rendered. `ShellGateBuildError` has exactly one variant and it
-            // is `Parse`, so this is always the model's mistake to fix and
-            // never a fault: it takes the same `is_error` channel a
-            // post-gate rejection takes, not `McpError::Protocol`.
-            let mut spec = match crate::kj::shell_gate::build_shell_gate_spec_with_stdin(&parsed.command, parsed.stdin.clone()) {
-                Ok(spec) => spec,
-                Err(e) => {
-                    let mut env = ShellEnvelope::new(ShellStatus::Rejected);
-                    env.error = Some(format!("{e} — nothing was run"));
-                    return Ok(envelope_result(env));
-                }
+            let outcome = match self.gate_writable(&dispatcher, &params, &parsed, ctx, &cancel, context, &mut shell_origin).await? {
+                Ok(outcome) => outcome,
+                Err(answered) => return Ok(answered),
             };
-            spec.publishes_pair = ctx.publishes_pair || parsed.run_in_background;
-            spec.tool_call = ctx.inv.tool_call;
-            let caller = crate::kj::KjCaller {
-                cancel: cancel.clone(),
-                ..crate::kj::KjCaller::new(
-                    ctx.inv.clone(),
-                )
-            };
-            if let Some(origin) = shell_origin.as_mut() {
-                origin.delivery = match crate::kj::drift::ActorPlan::capture(&dispatcher.kernel_db().lock(), &caller, &parsed.command) {
-                    Ok(plan) => plan.map(Arc::new),
-                    Err(why) => return Ok(rejected(&format!("kj drift: {why}; nothing was sent"))),
-                };
-            }
-            // The gate records a durable ask without waiting. The ask carries
-            // the command, so the approval worker runs it once when it is
-            // allowed; a retry of the same call does not.
-            let gate_config =
-                crate::kj::gate_policy::load_config(dispatcher.kernel().vfs(), dispatcher.kernel().kernel_db()).await;
-            if let Some(plan) = shell_origin.as_ref().and_then(|origin| origin.delivery.as_ref()) {
-                match &gate_config {
-                    Ok(config) => {
-                        if let Err(why) = plan.authorize(&dispatcher.kernel_db().lock(), &caller, config) {
-                            return Ok(rejected(&format!("kj drift: {why}; assignments need a standing allow, not approval replay. Nothing was sent.")));
-                        }
-                    }
-                    Err(e) => {
-                        return Ok(rejected(&format!("kj drift: cannot check delivery policy ({e}); nothing was sent.")));
-                    }
-                }
-            }
-            let outcome = crate::kj::gate::run_gate(
-                dispatcher.kernel(),
-                &caller,
-                spec,
-                dispatcher.kernel().ledger_flows(),
-                &gate_config,
-            )
-            .await;
-            if !outcome.allowed() {
-                // Every non-allowed outcome fails closed, and each carries
-                // its own kind: a pending ask is waiting, a ledger fault is
-                // broken, and a denial is somebody's decision. This gate has
-                // no hook behind it, so the tool it guards is the subject.
-                let kind = match outcome.verdict {
-                    crate::kj::gate::GateVerdict::Pending => RefusalKind::Pending,
-                    crate::kj::gate::GateVerdict::Unavailable => RefusalKind::GateUnavailable,
-                    crate::kj::gate::GateVerdict::Denied => {
-                        return Err(McpError::submission_denied(self.tool, outcome.ask, outcome.reason));
-                    }
-                    // Guarded by `!outcome.allowed()` directly above. Reaching
-                    // here means `allowed()` and this match disagree about
-                    // which verdict lets a call through.
-                    crate::kj::gate::GateVerdict::Allowed => unreachable!(
-                        "an allowed gate outcome reached the refusal path"
-                    ),
-                };
-                if kind == RefusalKind::Pending && parsed.run_in_background {
-                    let ask = outcome.ask.as_ref().expect("a pending gate outcome has an ask");
-                    let wake = crate::runtime::completion_notice::wake_on_completion_from_arguments(&params.arguments);
-                    crate::runtime::tool_command::create_operation_with_wake(
-                        dispatcher.kernel(), ctx, &parsed.command, Some(&ask.request_id), wake,
-                    ).map_err(McpError::Protocol)?;
-                }
-                if kind == RefusalKind::Pending && parsed.run_in_background {
-                    let receipt = dispatcher.kernel().shell_operations().get_by_ask(
-                        &outcome.ask.as_ref().expect("pending gate outcome has an ask").request_id,
-                        context,
-                    ).map_err(|error| McpError::Protocol(format!(
-                        "load waiting shell operation: {error}"
-                    )))?.expect("pending shell gate registered its operation");
-                    let mut env = ShellEnvelope::new(ShellStatus::Waiting);
-                    env.operation_id = Some(receipt.receipt.operation_id);
-                    env.ask_id = outcome.ask.as_ref().map(|ask| ask.request_id.clone());
-                    env.block_id = Some(receipt.receipt.output_block_id.to_key());
-                    env.stderr = outcome.reason.clone();
-                    if parsed.wake_on_completion {
-                        env.stderr.push_str("\nwake_on_completion not armed: approval pending; check the operation receipt.");
-                    }
-                    return Ok(envelope_result(env));
-                }
-                return Err(McpError::refused_gate(kind, self.tool, outcome.ask.clone(), &outcome.reason));
-            }
             // Preserve the directory attached to the approval; current context
             // state may have changed while its reviewer was deciding.
             cwd_source = outcome.cwd;

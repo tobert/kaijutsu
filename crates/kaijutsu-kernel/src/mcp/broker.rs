@@ -2205,18 +2205,20 @@ impl Broker {
                             // Kaibo-style read-only remote inspection: honor explicit `deny`
                             // and `ask` keys, but admit uncovered read-only builtins without
                             // requiring `[global].allow` expansion in `gate.toml`.
-                            if (params.tool == "shell_readonly" || is_ro_provider)
-                                && policy.has_no_explicit_ask_or_deny()
-                            {
-                                return Ok(PhaseOutcome::Continue);
+                            // Read-only inspection never waits on an answer:
+                            // what a rule asks about is refused there.
+                            if params.tool == "shell_readonly" || is_ro_provider {
+                                if policy.has_no_explicit_ask_or_deny() {
+                                    return Ok(PhaseOutcome::Continue);
+                                }
+                                return Ok(PhaseOutcome::Deny {
+                                    hook_id: HookId(GATE_POLICY_SUBJECT.into()),
+                                    ask: None,
+                                    reason: "a read-only provider runs only what no rule asks about; nothing was run".into(),
+                                });
                             }
                         }
-                        return Ok(PhaseOutcome::Deny {
-                            hook_id: HookId(GATE_POLICY_SUBJECT.into()),
-                            ask: None,
-                            reason: "bound execution requires a deterministic allow; nothing was run"
-                                .into(),
-                        });
+                        // The bound shell gates it before it sends anything.
                     }
                     early_gate_config = Some(config.clone());
                 }
@@ -2248,9 +2250,12 @@ impl Broker {
         }
         if let Some((_, entry)) = snapshot.iter().find(|(_, entry)| matches!(&entry.action,
             HookAction::Ask(_) | HookAction::Invoke(HookBody::Kaish(_) | HookBody::KaishPath(_))))
+            && phase != McpHookPhase::PreCall
             && let Some(context) = ctx.inv.context_id && self.execution_binding(context).await?.is_some() {
+            // A result review holds captured output, which only a kernel
+            // shell's command keeps.
             return Ok(PhaseOutcome::Deny { hook_id: entry.id.clone(), ask: None,
-                reason: "local shell hooks and approval requests are unavailable for bound execution".into() });
+                reason: "result hooks that ask or run a script are unavailable for bound execution".into() });
         }
         let mut ordered = snapshot;
         ordered.sort_by_key(|(idx, e)| (e.priority, *idx));
@@ -2987,6 +2992,17 @@ impl Broker {
         ctx: &CallContext,
         cancel: &CancellationToken,
     ) -> ShellHookVerdict {
+        // These callers run source in a kernel shell. A bound context's
+        // program belongs on its provider, so only what needs no gate passes.
+        match self.bound_program_needs_gate(command, &params, ctx).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return ShellHookVerdict::Denied(McpError::submission_denied(&params.tool, None,
+                    "this context's programs run on a remote execution provider, which only a model's own shell \
+                     call reaches; nothing was run".into()));
+            }
+            Err(error) => return ShellHookVerdict::Denied(error),
+        }
         let mut check = crate::council::programs::RunCheck::default();
         let outcome = match self
             .evaluate_phase(McpHookPhase::PreCall, &params, ctx, PhasePayload::None, cancel)
@@ -3056,6 +3072,30 @@ impl Broker {
             Ok(sheet) => Ok(sheet.is_some_and(|s| s.root && s.retired_at.is_none())),
             Err(e) => Err(format!("gate policy could not read the actor's character sheet: {e} (fail-closed)")),
         }
+    }
+
+    /// Whether `command` is a bound context's workspace program that the gate
+    /// would have to decide.
+    async fn bound_program_needs_gate(&self, command: &str, params: &KernelCallParams, ctx: &CallContext) -> McpResult<bool> {
+        let Some(context) = ctx.inv.context_id else { return Ok(false) };
+        let Some(binding) = self.execution_binding(context).await? else { return Ok(false) };
+        if !matches!(crate::execution::classify_bound_program(command), crate::execution::ProgramTarget::Workspace) {
+            return Ok(false);
+        }
+        let Ok(statements) = kaish_kernel::ast::plan::plan_program(command) else { return Ok(false) };
+        let load = self.gate_config_load().await;
+        let config = load.as_ref().map_err(|e| McpError::Protocol(e.to_string()))?;
+        let performer = self.performer_for(ctx).await.map_err(McpError::Protocol)?;
+        let layers = crate::kj::gate_policy::Layers { config, performer: performer.as_ref() };
+        let policy = self.program_policy(command, &statements, ctx, layers).await.map_err(McpError::Protocol)?;
+        let read_only = params.tool == "shell_readonly"
+            || match self.kj_dispatcher().await {
+                Some(d) => d.kernel().execution().info_for_binding(&binding)
+                    .is_none_or(|i| i.profile == kaijutsu_types::kaishd::Profile::ReadOnly),
+                None => true,
+            };
+        Ok(policy.verdict() == approval_ledger::types::AskVerdict::Escalate
+            && !(read_only && policy.has_no_explicit_ask_or_deny()))
     }
 
     /// Evaluate gate policy at full depth (learned rules + config + builtins).

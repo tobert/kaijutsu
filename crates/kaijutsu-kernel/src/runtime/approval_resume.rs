@@ -697,7 +697,26 @@ async fn act_on_executable_answer(
     // keyed by it.
     let session_id = SessionId::new();
     let name = format!("{}-gate-{}", kernel.id(), session_id.short());
-    let kaish = match prepare_while_running(stop, async {
+    // A bound context's workspace program goes to its provider. No kernel
+    // shell is built for it, so it cannot run on this host.
+    let remote = {
+        let db = kernel.kernel_db().lock();
+        db.ask_env(&answer.request_id).map_err(|e| format!("what this ask recorded could not be read: {e}")).and_then(|rows| {
+            let now = super::remote_run::RemoteSubmission::capture(&db, context_id)?;
+            let bound = now.is_some();
+            let pinned = super::remote_run::RemoteSubmission::approved(now, &rows)?;
+            let elsewhere = bound
+                && kaish_kernel::plan_program(source).is_ok_and(|planned| {
+                    matches!(crate::execution::classify_planned(&planned), crate::execution::ProgramTarget::Workspace)
+                });
+            match pinned {
+                None if elsewhere => Err("this ask recorded no execution provider, so nothing ran. Send the command again.".into()),
+                pinned => Ok(pinned),
+            }
+        })
+    };
+    let kaish = match &remote {
+        Ok(None) => Some(match prepare_while_running(stop, async {
         let dispatcher = kernel.broker().kj_dispatcher().await.ok_or_else(||
             anyhow::anyhow!("context shell requires a registered kj dispatcher"))?;
         EmbeddedKaish::for_context(
@@ -749,6 +768,8 @@ async fn act_on_executable_answer(
             }
             return ExecAction::Settled;
         }
+    }),
+        _ => None,
     };
 
     // `tell` is true for a pair whose turn ended at the gate: one this
@@ -795,7 +816,13 @@ async fn act_on_executable_answer(
         },
         Err(why) => Err(why),
     };
-    let (check, failed) = match restored {
+    // A remote run is held to what was sent there, not to this host's values.
+    let restored = match &remote {
+        Ok(None) => restored,
+        Ok(Some(_)) => Ok(Default::default()),
+        Err(why) => Err(why.clone()),
+    };
+    let (check, failed): (crate::council::programs::RunCheck, _) = match restored {
         Ok(check) => (check, None),
         Err(why) => (Default::default(), Some(why)),
     };
@@ -853,8 +880,18 @@ async fn act_on_executable_answer(
             }
         });
     }
-    let outcome = crate::runtime::command::run_into_blocks(
-        &kaish,
+    let outcome = match (&remote, &kaish) {
+        (Ok(Some(submission)), _) => {
+            if let Some(ready) = job_ready {
+                let _ = ready.send(());
+            }
+            super::remote_run::run_approved(
+                kernel, &receipt, submission, source, ask.stdin.clone(), read_only, run_cancel.clone(),
+            )
+            .await
+        }
+        (_, Some(kaish)) => crate::runtime::command::run_into_blocks(
+        kaish,
         source,
         &receipt,
         kernel,
@@ -867,7 +904,9 @@ async fn act_on_executable_answer(
                 else { crate::runtime::command::ShellStateWriteBack::Persist },
             ..Default::default() },
     )
-    .await;
+    .await,
+        _ => unreachable!("a run has a provider or a shell"),
+    };
     run_cancel.cancel();
     // Released by now unless a background command never started.
     if held.is_some() { kernel.held_asks().release(&answer.request_id); }

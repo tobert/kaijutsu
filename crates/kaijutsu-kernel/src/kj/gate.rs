@@ -212,7 +212,7 @@ pub(crate) fn approved_check(
     let env = db.ask_env(request_id).map_err(|e| format!("what this ask recorded could not be read: {e}"))?;
     let mut check = RunCheck { approved: true, ..Default::default() };
     let mut scripts = Vec::new();
-    for row in env {
+    for row in env.into_iter().filter(|row| !crate::runtime::remote_run::RemoteSubmission::is_row(&row.name)) {
         let (path, written) = match (row.name.strip_prefix(SCRIPT_ROW), row.name.strip_prefix(WRITTEN_ROW)) {
             (Some(path), _) => (path, false),
             (_, Some(path)) => (path, true),
@@ -236,7 +236,17 @@ async fn build_ask(
     caller: &KjCaller,
     spec: &GateSpec,
 ) -> Result<NewAsk, String> {
-    let (cwd, mut env, path) = match caller.inv.context_id {
+    // A bound context's workspace program runs on its provider: the ask keeps
+    // what is sent there, and nothing of the kernel's own shell or files.
+    let remote = match (caller.inv.context_id, spec.exec_source.as_deref()) {
+        (Some(context), Some(_))
+            if matches!(crate::execution::classify_planned(&spec.planned), crate::execution::ProgramTarget::Workspace) =>
+        {
+            crate::runtime::remote_run::RemoteSubmission::capture(&kernel.kernel_db().lock(), context)?
+        }
+        _ => None,
+    };
+    let (cwd, mut env, path) = match caller.inv.context_id.filter(|_| remote.is_none()) {
         Some(context) => {
             let inputs = crate::runtime::context_shell::ContextShellInputs::load(
                 kernel, context, spec.tool == "shell_readonly", ShellCwd::Context,
@@ -249,9 +259,24 @@ async fn build_ask(
             .then(|| AskEnvEntry { name: "PATH".to_string(), value: inputs.environment().remove("PATH") });
             (inputs.cwd.map(|path| path.to_string_lossy().into_owned()), env, path)
         }
-        None => (None, Vec::new(), None),
+        None => (remote.as_ref().map(|remote| remote.rel_cwd.clone()), Vec::new(), None),
     };
-    let description = if env.is_empty() {
+    if let Some(remote) = &remote {
+        env = remote.rows(&spec.planned)?;
+    }
+    let description = if let Some(remote) = &remote {
+        let sent: Vec<String> = env
+            .iter()
+            .filter_map(|row| crate::runtime::remote_run::RemoteSubmission::variable(row))
+            .collect();
+        format!(
+            "{}\n\nNOTE: this runs on execution provider {}, workspace {}, not on the kernel's host.{}",
+            spec.description,
+            remote.binding.provider,
+            remote.binding.workspace,
+            if sent.is_empty() { String::new() } else { format!(" Sent with it: {}.", sent.join(", ")) },
+        )
+    } else if env.is_empty() {
         spec.description.clone()
     } else {
         format!("{}\n\n{}", spec.description, render_env_note(&env))
@@ -261,7 +286,8 @@ async fn build_ask(
     let mut scripts = Vec::new();
     let mut description = description;
     if let (Some(context), Some(command)) = (caller.inv.context_id, spec.exec_source.as_deref()) {
-        let resolve_cwd = cwd.clone().unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());
+        let resolve_cwd = cwd.clone().filter(|_| remote.is_none())
+            .unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());
         let (text, read) = crate::council::evidence::for_reviewer(kernel, caller, context, command, &spec.planned, &resolve_cwd).await;
         description.push_str(&text);
         scripts = read

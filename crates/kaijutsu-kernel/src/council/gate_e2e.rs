@@ -5986,3 +5986,163 @@ async fn a_remembered_rule_does_not_cover_a_script() {
 fn sent_calls(rig: &Rig) -> usize {
     rig.decisions().len()
 }
+
+// ── A context bound to a remote workspace ────────────────────────────────
+
+type Jobs = tokio::sync::mpsc::Receiver<crate::execution::ProviderCommand>;
+
+/// Bind the rig's seat to an `exec` provider whose workspace root there is
+/// `/srv/project`, and let the seat run programs.
+async fn bind_remote(rig: &Rig) -> Jobs {
+    let (info, jobs) = rig
+        .d
+        .kernel()
+        .execution()
+        .register("key".into(), kaijutsu_types::kaishd::Hello {
+            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            provider: "key".into(),
+            workspace: "project".into(),
+            workspace_root: "/srv/project".into(),
+            generation: "one".into(),
+            boot_id: [7u8; 16],
+            conn_seq: 1,
+            profile: kaijutsu_types::kaishd::Profile::Exec,
+            max_concurrent_ops: 4,
+            confinement_backend: "bwrap".into(),
+            label: Some("build/linux".into()),
+        })
+        .await
+        .unwrap();
+    let context = rig.ctx.inv.context_id.unwrap();
+    rig.d.kernel_db().lock().insert_execution_binding(context, &info.binding).unwrap();
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Facade("shell".into()));
+    binding.grant(Capability::Exec);
+    rig.broker.set_binding(context, binding).await.unwrap();
+    jobs
+}
+
+/// Answer the provider's next program with `stdout` and return the request.
+async fn serve_one(jobs: &mut Jobs, stdout: &str) -> kaijutsu_types::kaishd::RunKaishRequest {
+    let job = tokio::time::timeout(Duration::from_secs(30), jobs.recv()).await.expect("a program reaches the provider");
+    let Some(crate::execution::ProviderCommand::RunKaish { request, reply }) = job else { panic!("not a program") };
+    reply
+        .send(Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(kaijutsu_types::kaishd::RunOutcome {
+            exit_code: 0,
+            termination: kaijutsu_types::kaishd::Termination::Normal,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            data_json: None,
+            content_type: None,
+            cwd: request.cwd.clone(),
+            truncated: false,
+            duration_us: 10,
+            source_head: None,
+        })))
+        .unwrap();
+    request
+}
+
+fn nothing_sent(jobs: &mut Jobs) {
+    assert!(matches!(jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)), "nothing reaches the provider");
+}
+
+/// A bound context's command is judged like any other, is told the judge the
+/// real bounds, and runs on the provider with what the judge was shown.
+#[tokio::test]
+async fn a_bound_context_s_command_is_judged_and_runs_on_the_provider() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let mut jobs = bind_remote(&rig).await;
+    rig.set_env("TARGET", "release");
+    let (ran, request) = tokio::join!(rig.run_text("cargo build --profile $TARGET"), serve_one(&mut jobs, "built-there"));
+    assert!(ran.contains("built-there"), "{ran}");
+    assert_eq!(request.program, "cargo build --profile $TARGET");
+    assert!(request.env.iter().any(|v| v.name == "TARGET" && v.value == "release"), "{:?}", request.env);
+    assert_eq!(sent.calls(), 1);
+    let prompt = sent.last_text();
+    assert!(section(&prompt, "# Stated bounds").contains("provider: build/linux"), "{prompt}");
+    assert!(section(&prompt, "# Resolved by the kernel").contains("TARGET=release"), "{prompt}");
+    assert!(section(&prompt, "# Not shown").contains("what each command name runs there"), "{prompt}");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_bound_context_s_refused_command_never_reaches_the_provider() {
+    let deny = r#"{"outcome":"deny","risk_level":"high","user_authorization":"low","rationale":"It would wipe the workspace."}"#;
+    let (rig, _) = guardian_rig(Via::Tool, deny).await;
+    let mut jobs = bind_remote(&rig).await;
+    let text = rig.run_text("rm -rf .").await;
+    assert!(text.contains("It would wipe the workspace."), "{text}");
+    nothing_sent(&mut jobs);
+    rig.finish().await;
+}
+
+/// A person's approval of a bound context's command runs it on the provider,
+/// with the variables and directory the ask recorded.
+#[tokio::test]
+async fn an_approved_bound_command_runs_on_the_provider_with_what_was_asked() {
+    let (rig, _) = judged_rig(Judge::Doubtful).await;
+    rig.write("/config/kernel/gate.toml", "[judge]\nmode = \"gatekeeper\"\n").await;
+    let mut jobs = bind_remote(&rig).await;
+    rig.set_env("TARGET", "asked");
+    rig.d.kernel().start_approval_delivery().unwrap();
+    assert_pending(Via::Tool, rig.submit("make deploy TARGET=$TARGET").await);
+    nothing_sent(&mut jobs);
+    let ask = rig.only_ask();
+    assert!(ask.description.contains("TARGET=\"asked\"") && ask.description.contains("execution provider"), "{}", ask.description);
+    rig.set_env("TARGET", "moved");
+    let reviewer = rig.ctx.inv.reviewer_id.unwrap();
+    crate::kj::ledger::decide_ask(rig.d.kernel(), reviewer, None, &ask.request_id,
+        kaijutsu_types::AskVerdict::Allow, None, false).unwrap();
+    let request = serve_one(&mut jobs, "deployed-there").await;
+    assert_eq!(request.program, "make deploy TARGET=$TARGET");
+    assert_eq!(request.env.iter().find(|v| v.name == "TARGET").map(|v| v.value.as_str()), Some("asked"));
+    let context = rig.ctx.inv.context_id.unwrap();
+    let said = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let operations = rig.d.kernel().shell_operations().list_for_context(context).unwrap();
+            if let Some(envelope) = operations.iter().find_map(|op| op.envelope.as_ref().filter(|_| op.completed_at.is_some())) {
+                break format!("{envelope:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the approved run settles");
+    assert!(said.contains("deployed-there"), "{said}");
+    rig.finish().await;
+}
+
+/// The command sent is the one that was judged: a directory or variable
+/// that moved while the judge read refuses it.
+#[tokio::test]
+async fn a_bound_command_is_refused_when_what_is_sent_moved_under_the_judge() {
+    let (rig, seen) = judged_rig(Judge::Fine).await;
+    let mut jobs = bind_remote(&rig).await;
+    rig.set_env("TARGET", "judged");
+    let submit = rig.run_text("make deploy");
+    let changed = async {
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        rig.set_env("TARGET", "swapped");
+    };
+    let (ran, ()) = tokio::join!(submit, changed);
+    assert!(ran.contains("changed since this was judged"), "{ran}");
+    nothing_sent(&mut jobs);
+    rig.finish().await;
+}
+
+/// The bound context still talks to colleagues: its `kj` calls are judged and
+/// run in the kernel.
+#[tokio::test]
+async fn a_bound_context_s_kj_call_is_judged_and_runs_in_the_kernel() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let mut jobs = bind_remote(&rig).await;
+    let text = rig.run_text("kj ping .").await;
+    assert!(!text.contains("requires a deterministic allow"), "{text}");
+    assert_eq!(sent.calls(), 1, "{text}");
+    assert!(section(&sent.last_text(), "# Stated bounds").contains("writable mounts"), "a kj call runs in the kernel");
+    nothing_sent(&mut jobs);
+    rig.finish().await;
+}
