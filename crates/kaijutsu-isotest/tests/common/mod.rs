@@ -68,7 +68,7 @@ const HARNESS_ROOT_ALLOW: &[&str] = &[
 /// policy with [`HARNESS_ROOT_ALLOW`] added to its `[root]` allow tier, which
 /// covers every context a root character performs. Without it each setup
 /// command raises an ask that the root must confirm and the harness never
-/// answers (`docs/gate-policy-tuning.md`). The keys join the shipped table,
+/// answers (`docs/approval-identity.md`, "Gate policy layers"). The keys join the shipped table,
 /// since a second `[root]` table does not parse.
 fn write_harness_gate_policy(home: &std::path::Path) {
     let kernel_config = home.join(".config/kaijutsu/config/kernel");

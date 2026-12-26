@@ -5884,7 +5884,6 @@ async fn a_context_switch_keeps_the_running_shells_path() {
         }
     }
     rig.submit_gate("kj context switch switch-target > /work/switched 2>&1; echo $PATH > /work/path").await.unwrap();
-    eprintln!("DEBUG {:?}", rig.read("/work/switched").await);
     assert_eq!(rig.read("/work/path").await.as_deref().map(str::trim), Some("/work/judged-bin"));
     rig.finish().await;
 }

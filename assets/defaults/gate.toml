@@ -1,4 +1,4 @@
-# Gate policy (docs/gate-policy-tuning.md). Read from disk at every shell
+# Gate policy (docs/approval-identity.md, "Gate policy layers"). Read from disk at every shell
 # submission; an edit lands with no rebuild and no reseed.
 #
 # This file ships no allow, ask or deny keys: a command is judged by what it
