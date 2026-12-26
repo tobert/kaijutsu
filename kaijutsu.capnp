@@ -1318,7 +1318,7 @@ struct ContextHandleInfo {
   liveStatus @14 :Status;         # live activity: running (working) / error (last turn failed) / else idle
   lastActivityAt @15 :UInt64;     # Unix millis of the most recent block append/mutation; 0 = never/unknown
   trackId @16 :Text;              # Track this context is attached to (empty = unattached; TrackIds are never empty)
-  promotedAt @17 :UInt64;         # 0 = not promoted, else Unix millis of the explicit ring-0 promote (append-ordered, never restamped)
+  promotedAt @17 :UInt64;         # 0 = not promoted, else Unix millis of the promotion (preserved when moving a pin)
   demotedAt @18 :UInt64;          # 0 = not demoted, else Unix millis of the explicit push to the demoted ring
   pausedAt @19 :UInt64;           # 0 = not paused, else Unix millis of the explicit pause; gating deferred (`kj context pause`)
 
@@ -1433,6 +1433,7 @@ struct ContextHandleInfo {
   modelEffort @59 :Text;  # Effort configured on the context's model slot. Empty when unset.
   turnInFlight @60 :Bool;  # An accepted turn is queued or running.
   sideCosts @61 :List(RoleCost);  # Cost outside the context's turns, by role; not part of `costMicros`. Empty = no such calls.
+  pinnedSlot @62 :Int8 = -1;  # Reserved roster digit 0–9; -1 = no pin, including older servers.
 }
 
 struct PresetInfo {

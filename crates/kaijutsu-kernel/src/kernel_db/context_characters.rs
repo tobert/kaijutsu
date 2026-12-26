@@ -551,7 +551,7 @@ impl KernelDb {
     /// Run `f` atomically: its own transaction when none is open, else a
     /// savepoint inside the caller's, so a refusal inside `f` leaves none of
     /// its writes behind.
-    fn atomically<T>(&self, f: impl FnOnce(&Self) -> KernelDbResult<T>) -> KernelDbResult<T> {
+    pub(super) fn atomically<T>(&self, f: impl FnOnce(&Self) -> KernelDbResult<T>) -> KernelDbResult<T> {
         if self.conn.is_autocommit() {
             return self.in_transaction(f);
         }

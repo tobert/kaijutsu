@@ -379,6 +379,8 @@ pub struct ContextInfo {
     pub track_id: Option<String>,
     /// Unix-millis of explicit ring-0 promote (first-write-wins server-side; 0 on wire -> `None`).
     pub promoted_at: Option<u64>,
+    /// Reserved roster digit (0–9), absent for automatic and legacy placement.
+    pub pinned_slot: Option<u8>,
     /// Unix-millis of explicit push to demoted ring (0 on wire -> `None`).
     pub demoted_at: Option<u64>,
     /// Unix-millis of suspend-activity flag (design-only; no behavioral gating wired yet).
@@ -3581,6 +3583,11 @@ fn parse_context_info(
         last_activity_at,
         track_id,
         promoted_at,
+        pinned_slot: match reader.get_pinned_slot() {
+            -1 => None,
+            digit @ 0..=9 => Some(digit as u8),
+            n => return Err(RpcError::ServerError(format!("invalid pinned slot {n}"))),
+        },
         demoted_at,
         paused_at,
         context_window,
@@ -6021,6 +6028,19 @@ mod tests {
                 "LogLevel::{:?} did not roundtrip through capnp",
                 level,
             );
+        }
+    }
+
+    #[test]
+    fn pinned_slot_distinguishes_zero_from_an_absent_wire_field() {
+        for slot in [None, Some(0), Some(9)] {
+            let mut message = MessageBuilder::new_default();
+            let mut builder = message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            builder.set_id(&[7u8; 16]);
+            if let Some(digit) = slot {
+                builder.set_pinned_slot(digit as i8);
+            }
+            assert_eq!(parse_context_info(&builder.into_reader()).unwrap().pinned_slot, slot);
         }
     }
 

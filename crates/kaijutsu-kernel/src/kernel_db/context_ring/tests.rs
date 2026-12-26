@@ -52,6 +52,80 @@ fn conclude_context_rejects_archived() {
 }
 
 #[test]
+fn unpinning_or_archiving_does_not_renumber_other_pins() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let [a, b, c] = ["first", "second", "third"].map(|label| {
+        let row = make_context_row(Some(label));
+        insert_context_with_doc(&db, &row, ws);
+        db.promote_context(row.context_id).unwrap();
+        row.context_id
+    });
+    let slot = |id| db.get_context(id).unwrap().unwrap().pinned_slot;
+    assert_eq!([slot(a), slot(b), slot(c)], [Some(0), Some(1), Some(2)]);
+    db.demote_context(a).unwrap();
+    db.archive_context(b).unwrap();
+    assert_eq!([slot(a), slot(b), slot(c)], [None, None, Some(2)]);
+    assert_eq!(db.promote_context(c).unwrap(), PromoteOutcome::AlreadyPromoted);
+    db.promote_context(a).unwrap();
+    assert_eq!([slot(a), slot(c)], [Some(0), Some(2)]);
+}
+
+#[test]
+fn moving_a_pin_releases_the_source_and_displaces_only_the_destination() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let [a, b] = ["first", "second"].map(|label| {
+        let row = make_context_row(Some(label));
+        insert_context_with_doc(&db, &row, ws);
+        row.context_id
+    });
+    let row = |id| db.get_context(id).unwrap().unwrap();
+    db.promote_context_to_slot(a, Some(0)).unwrap();
+    db.promote_context_to_slot(b, Some(9)).unwrap();
+    let original = row(a).promoted_at;
+    let moved = db.promote_context_to_slot(a, Some(9)).unwrap();
+    assert_eq!(moved, Promotion { outcome: PromoteOutcome::Promoted, slot: 9, displaced: Some(b) });
+    assert_eq!((row(a).promoted_at, row(a).pinned_slot), (original, Some(9)));
+    assert_eq!((row(b).promoted_at, row(b).pinned_slot, row(b).demoted_at), (None, None, None));
+    assert_eq!(db.promote_context_to_slot(a, Some(9)).unwrap().outcome, PromoteOutcome::AlreadyPromoted);
+    assert!(matches!(db.promote_context_to_slot(a, Some(10)), Err(KernelDbError::Validation(_))));
+    assert_eq!(row(a).pinned_slot, Some(9));
+    db.promote_context(b).unwrap();
+    assert_eq!(row(b).pinned_slot, Some(0));
+}
+
+#[test]
+fn resurrection_and_displacement_commit_or_roll_back_together() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let old = make_context_row(Some("shared"));
+    insert_actor_with_doc(&db, &old, ws);
+    let old = old.context_id;
+    db.archive_context(old).unwrap();
+    let replacement = make_context_row(Some("shared"));
+    insert_actor_with_doc(&db, &replacement, ws);
+    let live = replacement.context_id;
+    db.promote_context_to_slot(live, Some(7)).unwrap();
+
+    // The archived label is in use. The second write fails after the unpin.
+    db.in_transaction(|db| {
+        assert!(db.promote_context_to_slot(old, Some(7)).is_err());
+        Ok(())
+    }).unwrap();
+    assert!(db.get_context(old).unwrap().unwrap().is_archived());
+    assert_eq!(db.pinned_context(7).unwrap(), Some(live));
+    assert!(db.get_context(live).unwrap().unwrap().promoted_at.is_some());
+
+    db.update_label(live, Some("replacement")).unwrap();
+    let restored = db.promote_context_to_slot(old, Some(7)).unwrap();
+    assert_eq!(restored.outcome, PromoteOutcome::Resurrected { concluded: false });
+    assert_eq!(restored.displaced, Some(live));
+    assert_eq!(db.pinned_context(7).unwrap(), Some(old));
+    assert!(db.get_context(live).unwrap().unwrap().promoted_at.is_none());
+}
+
+#[test]
 fn promote_context_stamps_and_is_append_stable() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
@@ -156,6 +230,7 @@ fn conclude_context_clears_promoted_seat() {
 
     let loaded = db.get_context(cid).unwrap().unwrap();
     assert_eq!(loaded.promoted_at, None, "conclude gives up the ring-0 seat");
+    assert_eq!(loaded.pinned_slot, None);
 }
 
 #[test]
@@ -192,6 +267,45 @@ fn set_context_paused_roundtrip() {
     db.set_context_paused(cid, false).unwrap();
     let loaded = db.get_context(cid).unwrap().unwrap();
     assert_eq!(loaded.paused_at, None);
+}
+
+#[test]
+fn legacy_promotions_count_toward_capacity_and_require_explicit_displacement() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let mut legacy = make_context_row(Some("legacy"));
+    legacy.promoted_at = Some(10);
+    insert_context_with_doc(&db, &legacy, ws);
+    for slot in 1..ACTIVE_RING_CAPACITY as u8 {
+        let mut row = make_context_row(None);
+        row.promoted_at = Some(20);
+        row.pinned_slot = Some(slot);
+        insert_context_with_doc(&db, &row, ws);
+    }
+    let next = make_context_row(Some("next"));
+    insert_context_with_doc(&db, &next, ws);
+    let err = db.promote_context(next.context_id).unwrap_err();
+    assert!(matches!(err, KernelDbError::Validation(msg) if msg.contains("active ring full")));
+    assert!(db.get_context(next.context_id).unwrap().unwrap().promoted_at.is_none());
+    assert_eq!(db.pinned_context(0).unwrap(), Some(legacy.context_id));
+    let moved = db.promote_context_to_slot(next.context_id, Some(0)).unwrap();
+    assert_eq!(moved.displaced, Some(legacy.context_id));
+    assert!(db.get_context(legacy.context_id).unwrap().unwrap().promoted_at.is_none());
+}
+
+#[test]
+fn legacy_promotions_keep_their_order_when_the_later_one_is_pinned_first() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let [later, earlier] = [20, 10].map(|stamp| {
+        let mut row = make_context_row(None);
+        row.promoted_at = Some(stamp);
+        insert_context_with_doc(&db, &row, ws);
+        row.context_id
+    });
+    assert_eq!(db.promote_context_to_slot(later, None).unwrap().slot, 1);
+    assert_eq!(db.promote_context_to_slot(earlier, None).unwrap().slot, 0);
+    assert_eq!(db.get_context(later).unwrap().unwrap().promoted_at, Some(20));
 }
 
 #[test]
@@ -654,6 +768,7 @@ fn only_a_committed_rotation_retires_the_predecessors_continuation() {
     let ws = setup_test_db(&db);
     let old = make_context_row(Some("old"));
     insert_actor_with_doc(&db, &old, ws);
+    db.promote_context_to_slot(old.context_id, Some(7)).unwrap();
     let epoch = db.begin_continuation(old.context_id, 100).unwrap().epoch;
     db.record_continuation_request(old.context_id, epoch, 200).unwrap();
     db.record_continuation_yield(old.context_id, epoch, 300).unwrap();
@@ -661,6 +776,8 @@ fn only_a_committed_rotation_retires_the_predecessors_continuation() {
     insert_actor_with_doc(&db, &next, ws);
     let next_epoch = db.begin_continuation(next.context_id, 400).unwrap().epoch;
     db.commit_rotation(old.context_id, next.context_id).unwrap();
+    assert_eq!(db.pinned_context(7).unwrap(), Some(next.context_id));
+    assert_eq!(db.get_context(old.context_id).unwrap().unwrap().pinned_slot, None);
     assert_eq!(db.continuation_epoch(old.context_id).unwrap(), None);
     assert_eq!(db.continuation_epoch(next.context_id).unwrap(), Some(next_epoch));
 }

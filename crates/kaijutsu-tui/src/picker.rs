@@ -1,8 +1,8 @@
 //! Context/track picker (`Ctrl+A "`) — ACTIVE / RECENT / TRACKS sections.
 //!
 //! [`PickerModel`] is pure over `list_contexts`, `listTracks`, activity/tail
-//! maps, and `now_millis`. Ring placement uses [`assign_ring_seats`] so seats
-//! agree with `kaijutsu_client::rank`. [`PickerTails`] keeps only the newest
+//! maps, and `now_millis`. [`kaijutsu_client::rank::assign_placement`] assigns
+//! the same roster digits as `Ctrl+A`. [`PickerTails`] keeps only the newest
 //! line per context from `ServerEvent`. `next_onset`/`rearm` handle beat-timer
 //! scheduling for `run.rs`.
 
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kaijutsu_client::{ContextInfo, ServerEvent, TrackInfo};
 use kaijutsu_types::{BlockKind, BlockSnapshot, ContextId, Role, Status};
-use kaijutsu_viz::layout::{Band, ContextLifecycle, assign_ring_seats};
+use kaijutsu_viz::layout::Band;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -43,9 +43,7 @@ const TAIL_CHARS: usize = 90;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub context_id: ContextId,
-    /// The seat digit `0–9`, counted across ACTIVE then RECENT — the same
-    /// order as [`kaijutsu_client::rank::ranked_seats`], the status line,
-    /// and `Ctrl+A <digit>`. `None` past the tenth seat and in the horizon.
+    /// Exact `Ctrl+A` digit. `None` for overflow Recent rows and the horizon.
     pub digit: Option<usize>,
     pub label: String,
     pub performer: String,
@@ -296,11 +294,9 @@ pub enum Outcome {
     Dismiss,
     /// Attach to this context and dismiss.
     Switch(ContextId),
-    /// Run a placement verb: `execute_kj_quiet(context_id, argv)` — against
-    /// the picker's TARGET context (the row acted on), not the attached
-    /// context. It is quiet because a placement key is a UI gesture: a loud
-    /// `kj` run would author a tool-call pair into that transcript and bump
-    /// its `last_activity_at`, tails and activity flag.
+    /// `argv` names the selected row by full id. Run it quietly on the
+    /// attached context: the row may be remote, busy or not materialized.
+    /// With no attachment, `context_id` is the fallback execution context.
     Placement { context_id: ContextId, argv: Vec<String> },
 }
 
@@ -321,9 +317,6 @@ pub struct PickerInputs<'a> {
 
 /// Rows a `PageUp`/`PageDown` moves.
 const PAGE: usize = 10;
-
-/// Seats addressable by digit: `0–9`.
-const SEAT_DIGITS: usize = 10;
 
 pub struct PickerModel {
     pub active: Vec<Row>,
@@ -356,36 +349,12 @@ impl PickerModel {
     /// starts on the context on screen when it is in ACTIVE or RECENT, else
     /// on the first row of the first section that has one.
     pub fn build(inputs: &PickerInputs<'_>) -> Self {
-        let live: Vec<&ContextInfo> = inputs.contexts.iter().filter(|c| !c.archived).collect();
-        let by_id: HashMap<ContextId, &ContextInfo> = live.iter().map(|c| (c.id, *c)).collect();
-        let lifecycles: Vec<ContextLifecycle<ContextId>> = live
-            .iter()
-            .map(|c| ContextLifecycle {
-                id: c.id,
-                created_at: c.created_at as i64,
-                concluded_at: c.concluded_at.map(|t| t as i64),
-                last_activity_at: c.last_activity_at.unwrap_or(c.created_at) as i64,
-                promoted_at: c.promoted_at.map(|t| t as i64),
-                demoted_at: c.demoted_at.map(|t| t as i64),
-            })
-            .collect();
-        let placement = assign_ring_seats(&lifecycles);
-
-        let row_of = |id: &ContextId, digit: Option<usize>| -> Option<Row> {
-            let info = *by_id.get(id)?;
-            Some(row_from(info, digit, inputs))
-        };
-
-        // Seats count across ACTIVE then RECENT, as `ranked_seats` does.
-        let seat = |n: usize| (n < SEAT_DIGITS).then_some(n);
-        let active_ids = &placement.rings[Band::Active.index()];
-        let active: Vec<Row> = active_ids.iter().enumerate().filter_map(|(i, id)| row_of(id, seat(i))).collect();
-        let recent: Vec<Row> = placement.rings[Band::Recent.index()]
-            .iter()
-            .enumerate()
-            .filter_map(|(i, id)| row_of(id, seat(active_ids.len() + i)))
-            .collect();
-        let horizon: Vec<Row> = placement.horizon.iter().filter_map(|id| row_of(id, None)).collect();
+        let placement = kaijutsu_client::rank::assign_placement(inputs.contexts);
+        let by_id: HashMap<_, _> = inputs.contexts.iter().map(|c| (c.id, c)).collect();
+        let row_of = |id: &ContextId| row_from(by_id[id], placement.digit(id), inputs);
+        let active = placement.rings[Band::Active.index()].iter().map(row_of).collect();
+        let recent = placement.rings[Band::Recent.index()].iter().map(row_of).collect();
+        let horizon = placement.horizon.iter().map(|id| row_from(by_id[id], None, inputs)).collect();
 
         let mut model = Self {
             active,
@@ -1461,6 +1430,7 @@ pub(crate) mod tests {
             last_activity_at: Some(1_000),
             track_id: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             context_window: None,
@@ -1596,6 +1566,19 @@ pub(crate) mod tests {
         let want: Vec<Option<usize>> = (0..10).map(Some).chain(std::iter::once(None)).collect();
         assert_eq!(digits, want, "0-9 over ACTIVE then RECENT; the eleventh row has none");
         assert!(model.horizon.iter().all(|r| r.digit.is_none()));
+    }
+
+    #[test]
+    fn sparse_pins_and_recent_rows_use_their_actual_digits() {
+        let mut pin = promoted("pinned", 1_000);
+        pin.pinned_slot = Some(7);
+        let recent = ctx("review");
+        let mut model = built(&[pin.clone(), recent.clone()], &[], 5_000);
+        assert_eq!(model.active[0].digit, Some(7));
+        assert_eq!(model.recent[0].digit, Some(0));
+        assert_eq!(key(&mut model, KeyCode::Char('7')), Outcome::Switch(pin.id));
+        assert_eq!(key(&mut model, KeyCode::Char('0')), Outcome::Switch(recent.id));
+        assert_eq!(key(&mut model, KeyCode::Char('1')), Outcome::None);
     }
 
     #[test]

@@ -369,6 +369,9 @@ fn state(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         let shown: Vec<String> = pending.iter().take(LIST_CAP).map(|id| format!("'{id}'")).collect();
         section = section.line(format!("Asks:    {} pending: {}{}", pending.len(), shown.join(", "), more(pending.len())));
     }
+    if let Some(slot) = row.pinned_slot {
+        section = section.line(format!("Slot:    {slot}"));
+    }
     for (label, stamp) in [("Ring:    seated", row.promoted_at), ("Ring:    demoted", row.demoted_at), ("Paused:  since", row.paused_at)] {
         if let Some(ts) = stamp {
             section = section.line(format!("{label} {}", super::format::format_timestamp(ts)));
@@ -383,6 +386,7 @@ fn state(view: &InfoView<'_>) -> Result<Option<Section>, String> {
             .field("refusal_ask", serde_json::json!(refusal_asks.first()))
             .field("pending_asks", serde_json::json!(pending))
             .field("promoted_at", serde_json::json!(row.promoted_at))
+            .field("pinned_slot", serde_json::json!(row.pinned_slot))
             .field("demoted_at", serde_json::json!(row.demoted_at))
             .field("paused_at", serde_json::json!(row.paused_at)),
     ))

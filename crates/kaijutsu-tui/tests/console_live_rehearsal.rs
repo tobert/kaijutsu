@@ -144,7 +144,7 @@ impl Rig {
                             context_id: console, label: Some("amy-console".into()), system_prompt: None,
                             context_state: ContextState::Live, created_at: now_millis() as i64,
                             created_by: amy, forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
-                            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+                            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
                             demoted_at: None, paused_at: None, origin_host: None, performer: None,
                             supervisor_ctx: None, persona: None, board_id: None,
                         },

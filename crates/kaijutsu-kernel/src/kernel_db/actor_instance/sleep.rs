@@ -158,7 +158,7 @@ impl KernelDb {
             let row = ContextRow {
                 context_id: next, label: Some(checkpoint.label), context_state: kaijutsu_types::ContextState::Live,
                 created_at: now_millis(), archived_at: None, concluded_at: None, last_activity_at: None,
-                promoted_at: None, demoted_at: None, paused_at: None, forked_from: None, fork_kind: None,
+                promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, forked_from: None, fork_kind: None,
                 performer: None, supervisor_ctx: None, persona: None, board_id: None, ..old
             };
             // Start selects today's approved character slots and verifies the

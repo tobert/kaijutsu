@@ -732,7 +732,7 @@ impl KernelDb {
                     created_at, created_by, forked_from, fork_kind,
                     archived_at, workspace_id, preset_id, concluded_at,
                     last_activity_at, promoted_at, demoted_at, paused_at,
-             origin_host, performer, senpai_ctx, persona, board_id
+             origin_host, performer, senpai_ctx, persona, board_id, pinned_slot
              FROM contexts
              WHERE performer = ?1 AND archived_at IS NULL",
         )?;

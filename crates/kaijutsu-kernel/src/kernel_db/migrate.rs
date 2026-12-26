@@ -85,6 +85,7 @@ impl KernelDb {
             "ALTER TABLE tracks ADD COLUMN clock_kind TEXT NOT NULL DEFAULT 'system'",
             "ALTER TABLE contexts ADD COLUMN last_activity_at INTEGER",
             "ALTER TABLE contexts ADD COLUMN promoted_at INTEGER",
+            "ALTER TABLE contexts ADD COLUMN pinned_slot INTEGER CHECK (pinned_slot BETWEEN 0 AND 9)",
             "ALTER TABLE contexts ADD COLUMN demoted_at INTEGER",
             "ALTER TABLE contexts ADD COLUMN paused_at INTEGER",
             "ALTER TABLE tracks ADD COLUMN deleted_at INTEGER",
@@ -144,11 +145,12 @@ impl KernelDb {
                 Err(e) => return Err(e.into()),
             }
         }
-        // Created after the `contexts.board_id` ALTER above so legacy DBs
-        // predating boards do not fail during `SCHEMA` execution.
+        // Index new columns only after the ALTERs: SCHEMA runs first on older databases.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_contexts_board
-                 ON contexts(board_id) WHERE board_id IS NOT NULL;",
+                 ON contexts(board_id) WHERE board_id IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_contexts_pinned_slot
+                 ON contexts(pinned_slot) WHERE pinned_slot IS NOT NULL AND archived_at IS NULL;",
         )?;
         Self::migrate_embedding_backend_id(conn)?;
         // A database with `contexts.context_type` is from before
@@ -231,6 +233,7 @@ impl KernelDb {
         Self::migrate_context_shadows(conn)?;
         Self::migrate_shell_facade_swap(conn)?;
         Self::drop_retired_gate_slots(conn)?;
+        Self::migrate_pinned_slots(conn)?;
         Self::ensure_context_guards(conn)?;
         Self::migrate_track_period_ns(conn)?;
         Ok(())
@@ -250,6 +253,22 @@ impl KernelDb {
              WHERE period_ns IS NULL OR period_ms != MAX(1, (period_ns + 500000) / 1000000)",
             [],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Freeze the digits the roster already shows. A database that already
+    // has the column can still have promotions without pins.
+    fn migrate_pinned_slots(conn: &Connection) -> KernelDbResult<()> {
+        let tx = conn.unchecked_transaction()?;
+        for (slot, id) in Self::promoted_slots(&tx)?.into_iter().enumerate() {
+            if let Some(id) = id {
+                tx.execute(
+                    "UPDATE contexts SET pinned_slot = ?1 WHERE context_id = ?2 AND pinned_slot IS NULL",
+                    params![slot as u8, blob_param(id.as_bytes())],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }

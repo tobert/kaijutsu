@@ -1337,7 +1337,7 @@ fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
     });
     assert!(listed, "the fork never reached the open picker: {}", session.dump("picker"));
 
-    // Filter to the fork alone; the filter survives every rebuild.
+    // Filter by the fork's label; the filter survives every rebuild.
     session.send("/seatme\r");
     let filtered = session.wait_until(Duration::from_secs(5), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
@@ -1345,9 +1345,8 @@ fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
             && picker_row_for(&rows, kaijutsu_server::SshServerConfig::EPHEMERAL_ROOT).is_none()
     });
     assert!(filtered, "the filter never narrowed to the fork: {}", session.dump("filter"));
-    // Editing the filter snapped the cursor onto the only section with a
-    // match, and a refresh round keeps it on the row it follows. Press the
-    // verb only once the cursor is seen on the fork's row.
+    // The parent's tail can match too. The filter selects the exact label;
+    // sending a movement key before that frame draws can skip past it.
     wait_for_cursor_on(&session, "seatme");
 
     // Whichever section the fork starts in, the verb that moves it out.
@@ -2034,6 +2033,23 @@ fn assert_left_home(session: &TuiSession, what: &str) {
         !screen_contains_str(screen, "home-draft") && screen_contains(screen, '\u{276f}')
     });
     assert!(left, "{what}: {}", session.dump(what));
+}
+
+#[test]
+fn the_picker_and_prefix_both_reach_a_sparse_pin() {
+    let _serial = serial();
+    let (_server, _key_dir, session) = spawn_session(24, 100);
+    wait_for_attach(&session);
+    seat_with_two_drafts(&session);
+    session.send(":kj context promote elsewhere --slot 7\r");
+    session.send("\x01\"");
+    let pinned = session.wait_until(Duration::from_secs(25), |screen| {
+        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+        picker_seat_digit(&rows, "elsewhere") == Some(7)
+    });
+    assert!(pinned, "the picker did not show digit 7: {}", session.dump("pin"));
+    session.send("\x017");
+    assert_left_home(&session, "Ctrl+A 7 did not switch to the pinned context");
 }
 
 /// `Ctrl+A <digit>` from compose's normal mode, mid-draft: the prefix is

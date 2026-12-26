@@ -253,7 +253,7 @@ impl KernelDb {
         // here sweeps nothing.
         let shadows = if contexts_typed {
             tx.execute(
-                "UPDATE contexts SET archived_at = ?1, context_state = 'archived', promoted_at = NULL, demoted_at = NULL
+                "UPDATE contexts SET archived_at = ?1, context_state = 'archived', promoted_at = NULL, pinned_slot = NULL, demoted_at = NULL
                  WHERE context_type = 'judge' AND archived_at IS NULL",
                 params![recorded_at],
             )?

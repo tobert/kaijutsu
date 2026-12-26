@@ -676,6 +676,7 @@ pub(crate) fn shadow_row(db: &crate::kernel_db::KernelDb, seat: &ContextRow, kin
         concluded_at: None,
         last_activity_at: None,
         promoted_at: None,
+        pinned_slot: None,
         demoted_at: None,
         paused_at: None,
         origin_host: None,

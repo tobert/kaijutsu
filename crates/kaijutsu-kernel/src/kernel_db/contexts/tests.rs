@@ -264,6 +264,7 @@ fn context_row_to_context() {
         concluded_at: None,
         last_activity_at: None,
         promoted_at: None,
+        pinned_slot: None,
         demoted_at: None,
         paused_at: None,
         origin_host: None,
@@ -301,6 +302,7 @@ fn roundtrip_create_and_recover() {
         concluded_at: None,
         last_activity_at: None,
         promoted_at: None,
+        pinned_slot: None,
         demoted_at: None,
         paused_at: None,
         origin_host: None,
@@ -325,6 +327,7 @@ fn roundtrip_create_and_recover() {
         concluded_at: None,
         last_activity_at: None,
         promoted_at: None,
+        pinned_slot: None,
         demoted_at: None,
         paused_at: None,
         origin_host: None,
@@ -390,9 +393,7 @@ fn resolve_context_full_id_reaches_an_archived_context() {
 }
 
 /// `write_context` must persist every field the `ContextRow` carries —
-/// including the time-well placement stamps and `last_activity_at`. Today
-/// every insert caller passes `None` for all four, but an INSERT that
-/// omits the columns would silently drop values any future caller sets.
+/// including the placement stamps, reserved digit and `last_activity_at`.
 #[test]
 fn insert_context_round_trips_placement_stamps() {
     let db = KernelDb::temporary().unwrap();
@@ -400,6 +401,7 @@ fn insert_context_round_trips_placement_stamps() {
     let mut row = make_context_row(Some("stamped-at-birth"));
     row.last_activity_at = Some(1_111);
     row.promoted_at = Some(2_222);
+    row.pinned_slot = Some(9);
     row.demoted_at = None; // promoted/demoted are mutually exclusive
     row.paused_at = Some(4_444);
     let cid = row.context_id;
@@ -408,6 +410,7 @@ fn insert_context_round_trips_placement_stamps() {
     let loaded = db.get_context(cid).unwrap().unwrap();
     assert_eq!(loaded.last_activity_at, Some(1_111));
     assert_eq!(loaded.promoted_at, Some(2_222));
+    assert_eq!(loaded.pinned_slot, Some(9));
     assert_eq!(loaded.demoted_at, None);
     assert_eq!(loaded.paused_at, Some(4_444));
 }

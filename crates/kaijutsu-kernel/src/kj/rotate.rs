@@ -598,6 +598,7 @@ impl KjDispatcher {
             concluded_at: None,
             last_activity_at: None,
             promoted_at: None,
+            pinned_slot: None,
             demoted_at: None,
             paused_at: None,
             performer: None, supervisor_ctx: None, persona: None, board_id: None,

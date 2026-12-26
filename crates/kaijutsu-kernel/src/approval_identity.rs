@@ -142,7 +142,7 @@ mod tests {
             context_state: kaijutsu_types::ContextState::Live,
             created_at: kaijutsu_types::now_millis() as i64, created_by: PrincipalId::system(),
             forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
-            concluded_at: None, last_activity_at: None, promoted_at: None, demoted_at: None, paused_at: None,
+            concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None,
             origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
         }, ws).unwrap();
         if let Some(performer) = played_by {
