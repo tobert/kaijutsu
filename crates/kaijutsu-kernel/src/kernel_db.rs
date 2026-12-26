@@ -525,16 +525,11 @@ impl KernelDb {
         &mut self.conn
     }
 
-    /// Open or create at the given path.
-    ///
-    /// The DB schema (`SCHEMA`) is the source of truth for a new database;
-    /// [`Self::apply_additive_migrations`] brings an older one up to it with
-    /// guarded steps (additive columns, and the named migrations and drops
-    /// that each guard on what is still there). A database still on casts is
-    /// copied aside first ([`Self::back_up_before_character_slots`]). rc
-    /// lifecycle scripts are no longer table rows — they live as files under
-    /// `/config/rc` (see `seed_scripts` and `rc/mod.rs`), seeded to disk
-    /// at server boot.
+    /// Open or create at the given path. A database below the schema floor
+    /// is refused before anything is written ([`floor`]); any other gets
+    /// whatever it lacks of the schema ([`Self::create_schema`]). rc
+    /// lifecycle scripts are files under `/config/rc`, not rows (see
+    /// `seed_scripts` and `rc/mod.rs`), seeded to disk at server boot.
     pub fn open<P: AsRef<Path>>(path: P) -> KernelDbResult<Self> {
         if let Some(parent) = path.as_ref().parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -636,8 +631,8 @@ impl KernelDb {
     }
 
     /// Open an existing `kernel.db` as a genuine read-only SQLite connection:
-    /// no `SCHEMA` execution, no migration. `open()` always runs both, which
-    /// needs write access even when nothing changes — unusable for a reader
+    /// no `SCHEMA` execution and no floor check. `open()` always writes, even
+    /// when the schema is complete — unusable for a reader
     /// that must never contend with a live server's write connection.
     ///
     /// The lockout-recovery CLI (`kaijutsu-server list-characters`) and
@@ -666,8 +661,7 @@ impl KernelDb {
     /// separate, unrelated databases even though the name suggested shared
     /// state — and none of it exercised WAL mode, file locking, or reopening
     /// across a restart, all of which durability work needs to hit. `open()`
-    /// and `temporary()` run the identical setup sequence (`SCHEMA`,
-    /// migrations); the only difference is a real file under a directory
+    /// and `temporary()` run the identical setup sequence; the only difference is a real file under a directory
     /// nobody but this handle knows about.
     ///
     /// Test-only: gated behind `cfg(test)` for this crate's own tests and

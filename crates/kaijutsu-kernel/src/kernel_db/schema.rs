@@ -242,9 +242,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_contexts_label
 CREATE INDEX IF NOT EXISTS idx_contexts_workspace
     ON contexts(workspace_id) WHERE workspace_id IS NOT NULL;
 
--- Contexts whose senpai the migration did not take from the nearest ancestor
--- (`docs/senpai-kohai.md`, "Migration"). `kj context info` prints the note until
--- the senpai is set again.
+-- Stored notes on contexts whose supervisor an upgrade did not take from the
+-- nearest ancestor. `kj context info` prints the note until the supervisor is
+-- set again.
 CREATE TABLE IF NOT EXISTS senpai_migration_report (
     context_id   BLOB NOT NULL PRIMARY KEY REFERENCES contexts(context_id) ON DELETE CASCADE,
     senpai_ctx   BLOB REFERENCES contexts(context_id) ON DELETE SET NULL,
@@ -338,14 +338,9 @@ CREATE TABLE IF NOT EXISTS well_known_contexts (
     assigned_at INTEGER NOT NULL
 );
 
--- ── One-Time Migration Markers ──────────────────────────────────
--- A row here means "this named one-time cleanup already ran on this
--- database". It exists for migrations that CANNOT be made naturally
--- idempotent-and-cheap the way `apply_additive_migrations`' guarded ALTERs
--- are — specifically ones whose only way to decide "is there work left?" is
--- an expensive scan. Do NOT reach for this for ordinary schema evolution:
--- an `ALTER TABLE ... ADD COLUMN` guarded by the duplicate-column idiom is
--- still the house style, because it needs no bookkeeping to stay honest.
+-- ── Database Markers ────────────────────────────────────────────
+-- Named facts about this database. `schema-floor-v1` is the one the kernel
+-- reads (`floor.rs`): it says the database is complete enough to open.
 CREATE TABLE IF NOT EXISTS kernel_migrations (
     name       TEXT    NOT NULL PRIMARY KEY,
     applied_at INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
