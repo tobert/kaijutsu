@@ -203,11 +203,6 @@ pub(crate) fn scripts_unread(
 const SCRIPT_ROW: &str = "kj.script:";
 const WRITTEN_ROW: &str = "kj.written:";
 
-/// Whether an ask's `env` row records a script file and not a variable.
-pub(crate) fn is_script_row(name: &str) -> bool {
-    name.starts_with(SCRIPT_ROW) || name.starts_with(WRITTEN_ROW)
-}
-
 /// The script files recorded for an answered ask, as the run is held to them.
 pub(crate) fn approved_check(
     db: &crate::kernel_db::KernelDb,

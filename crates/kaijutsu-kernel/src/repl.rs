@@ -253,8 +253,10 @@ impl ReplSession {
             .with_actor(self.principal, None);
         // The reply has no refusal arm and no place for a hook's substitute
         // result, so each of those fails the call instead.
+        let mut approved = None;
         let admitted = match kernel.broker().shell_pre_call_hooks(code, &call, &cancel).await {
             ShellHookVerdict::Proceed(check) => {
+                approved = check.approved.then(|| check.values.clone());
                 self.kaish.hold_scripts(check.scripts.clone());
                 match crate::council::programs::verify_judged(kernel.vfs().as_ref(), &check.files).await {
                     Ok(()) => check.still_holds(kernel, self.running_context()).await,
@@ -271,8 +273,28 @@ impl ReplSession {
         }
         let opts = ExecuteOptions { cancel_token: Some(cancel), ..Default::default() };
 
+        // An approved run gets the values the ask recorded, for this
+        // statement; the REPL has its own again afterwards.
+        let mut kept = Vec::new();
+        if let Some(recorded) = approved.filter(|recorded| !recorded.is_empty()) {
+            for (name, _) in &recorded {
+                let value = match self.kaish.get_var(name).await {
+                    Some(kaish_kernel::ast::Value::String(value)) => Some(value),
+                    Some(other) => Some(kaish_kernel::interpreter::value_to_json(&other).to_string()),
+                    None => None,
+                };
+                kept.push((name.clone(), value));
+            }
+            if let Err(error) = self.kaish.apply_ask_env(&recorded).await {
+                *self.active_cancel.lock() = None;
+                return Err(format!("the values this approval recorded could not be restored, so nothing ran: {error:#}"));
+            }
+        }
         let started = Instant::now();
         let outcome = self.kaish.execute_with_options(code, opts).await;
+        if let Err(error) = self.kaish.apply_ask_env(&kept).await {
+            tracing::warn!(%error, "the REPL's own values could not be restored after an approved statement");
+        }
         *self.active_cancel.lock() = None;
         let elapsed_ms = started.elapsed().as_millis() as u64;
 

@@ -5871,6 +5871,15 @@ async fn a_script_nobody_read_does_not_run() {
     rig.finish().await;
 }
 
+async fn change_after_asking(rig: &Rig, change: &str) {
+    match change {
+        "script" => rig.write("/work/bin/zz.kai", "echo swapped > /work/ran\n").await,
+        "PATH" => rig.set_env("PATH", "/work/sub"),
+        "variable" => rig.set_env("SAID", "swapped"),
+        _ => {}
+    }
+}
+
 /// Submit `command`, which the judge leaves to a person; apply `change`;
 /// then approve. Returns the ask and what `/work/ran` holds once the worker
 /// has finished.
@@ -5880,11 +5889,7 @@ async fn approve_after(command: &str, change: &str) -> (ApprovalRow, Option<Stri
     rig.write("/work/bin/zz.kai", "echo judged > /work/ran\n").await;
     rig.d.kernel().start_approval_delivery().unwrap();
     assert_pending(Via::Tool, rig.submit(command).await);
-    match change {
-        "script" => rig.write("/work/bin/zz.kai", "echo swapped > /work/ran\n").await,
-        "PATH" => rig.set_env("PATH", "/work/sub"),
-        _ => {}
-    }
+    change_after_asking(&rig, change).await;
     let ask = rig.only_ask();
     let reviewer = rig.ctx.inv.reviewer_id.unwrap();
     crate::kj::ledger::decide_ask(rig.d.kernel(), reviewer, None, &ask.request_id,
@@ -5905,7 +5910,7 @@ async fn approve_after(command: &str, change: &str) -> (ApprovalRow, Option<Stri
 }
 
 #[tokio::test]
-async fn an_approval_covers_the_scripts_and_values_it_showed() {
+async fn an_approval_covers_the_scripts_it_showed() {
     for command in ["zz", "source /work/bin/zz.kai"] {
         let (ask, ran, said) = approve_after(command, "nothing").await;
         assert!(ask.description.contains("Program text it runs, /work/bin/zz.kai"), "{}", ask.description);
@@ -5915,9 +5920,16 @@ async fn an_approval_covers_the_scripts_and_values_it_showed() {
         assert_eq!(ran, None, "{command}: {said}");
         assert!(said.contains("a script this command runs changed since this was approved") && said.contains("needs a new answer"), "{command}: {said}");
     }
+}
+
+/// A person approved the values the ask showed, so the run gets those, `PATH`
+/// included, whatever the context holds when the answer lands.
+#[tokio::test]
+async fn an_approved_run_gets_the_values_the_ask_recorded() {
     let (_, ran, said) = approve_after("zz", "PATH").await;
-    assert_eq!(ran, None, "{said}");
-    assert!(said.contains("PATH changed since this was approved"), "{said}");
+    assert_eq!(ran.as_deref(), Some("judged\n"), "{said}");
+    let (ask, ran, said) = approve_after("echo \"${SAID:-unset}\" > /work/ran", "variable").await;
+    assert_eq!(ran.as_deref(), Some("unset\n"), "{}: {said}", ask.description);
 }
 
 /// A remembered allow matches words, not what a file holds, so it does not

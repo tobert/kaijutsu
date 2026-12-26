@@ -857,45 +857,54 @@ fn a_turn_pair_with_a_changed_performer_settles_without_execution_or_reuse() {
     });
 }
 
-/// An approval is of the free-variable values the human read. While they
-/// hold, the statement runs with them; once one has moved, or a name that was
-/// unset has been given a value, nothing runs and it takes a new answer.
+/// An approved statement runs with the free-variable values the human read,
+/// not with whatever the context holds by the time the answer lands: a
+/// value moved after the ask is ignored, and a name that was unset then is
+/// unset now even though it has since been given a value.
 ///
-/// Falsified by skipping the check: the refused case writes the marker.
+/// Falsified by skipping the seed: the marker reads `moved-appeared`.
 #[test]
-fn an_allowed_ask_runs_only_while_its_values_hold() {
+fn an_allowed_ask_runs_with_the_values_it_was_asked_about() {
     run_local(|| async {
-        for moved in [None, Some(("GATE_FOO", "moved")), Some(("GATE_BAR", "appeared"))] {
-            let scratch = Scratch::new("env");
-            let s = seats().await;
-            let marker = scratch.marker();
-            s.kernel.kernel_db.lock().set_context_env(s.worker, "GATE_FOO", "asked").unwrap();
-            let code = format!("echo \"${{GATE_FOO}}-${{GATE_BAR}}\" >> {}", marker.display());
+        let scratch = Scratch::new("env");
+        let s = seats().await;
+        let marker = scratch.marker();
+        s.kernel
+            .kernel_db
+            .lock()
+            .set_context_env(s.worker, "GATE_FOO", "asked")
+            .unwrap();
+        let code = format!(
+            "echo \"${{GATE_FOO}}-${{GATE_BAR}}\" >> {}",
+            marker.display()
+        );
 
-            let ask = s.raise(&code).await;
-            if let Some((name, value)) = moved {
-                s.kernel.kernel_db.lock().set_context_env(s.worker, name, value).unwrap();
-            }
-            let (_command_block_id, output_block_id) = s.link_waiting_pair(&ask, &code, PairOwner::Session);
-
-            s.answer(&ask, true).await;
-            wait_for("the output block to settle", || s.block(&output_block_id).status != Status::Waiting).await;
-
-            let block = s.block(&output_block_id);
-            match moved {
-                None => {
-                    assert_eq!(block.status, Status::Done, "stderr: {:?}", block.stderr);
-                    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "asked-\n");
-                }
-                Some((name, _)) => {
-                    assert_eq!(block.status, Status::Error, "{name}");
-                    let why = block.stderr.clone().unwrap_or_default();
-                    assert!(why.contains(&format!("{name} changed since this was approved")) && why.contains("new answer"), "{why}");
-                    assert!(!marker.exists(), "{name}: nothing ran");
-                }
-            }
-            s.close().await;
+        let ask = s.raise(&code).await;
+        {
+            let db = s.kernel.kernel_db.lock();
+            db.set_context_env(s.worker, "GATE_FOO", "moved").unwrap();
+            db.set_context_env(s.worker, "GATE_BAR", "appeared").unwrap();
         }
+        let (_command_block_id, output_block_id) = s.link_waiting_pair(&ask, &code, PairOwner::Session);
+
+        s.answer(&ask, true).await;
+        wait_for("the output block to settle", || {
+            s.block(&output_block_id).status != Status::Waiting
+        })
+        .await;
+
+        assert_eq!(
+            s.block(&output_block_id).status,
+            Status::Done,
+            "stderr: {:?}",
+            s.block(&output_block_id).stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "asked-\n",
+            "the approved text must expand to the values the human read"
+        );
+        s.close().await;
     });
 }
 
@@ -925,6 +934,8 @@ fn approval_captures_default_environment_and_original_directory() {
             db.upsert_context_shell(&kaijutsu_kernel::kernel_db::ContextShellRow {
                 context_id: s.worker, cwd: Some(moved.path().to_string_lossy().into_owned()), updated_at: 0,
             }).unwrap();
+            db.set_context_env(s.worker, "HOME", "/new-home").unwrap();
+            db.set_context_env(s.worker, "PWD", "/new-pwd").unwrap();
         }
         let (_, output) = s.link_waiting_pair(&ask, code, PairOwner::Session);
         s.answer(&ask, true).await;

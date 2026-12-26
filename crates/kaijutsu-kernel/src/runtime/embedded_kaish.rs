@@ -875,9 +875,9 @@ impl EmbeddedKaish {
     /// absent. After this, a variable set since the human read the statement
     /// cannot change what runs. Rejects a name that is not a legal kaish
     /// identifier before anything is executed. `docs/gate-resume.md`.
-    pub async fn apply_ask_env(&self, rows: &[approval_ledger::types::AskEnvRow]) -> Result<()> {
-        let values = rows.iter().map(|row| (row.name.clone(),
-            row.value.clone().map(kaish_kernel::ast::Value::String))).collect();
+    pub async fn apply_ask_env(&self, recorded: &[(String, Option<String>)]) -> Result<()> {
+        let values = recorded.iter().map(|(name, value)| (name.clone(),
+            value.clone().map(kaish_kernel::ast::Value::String))).collect();
         self.restore_env_values(values).await
     }
 
@@ -1992,7 +1992,10 @@ mod tests {
             approval_ledger::types::AskEnvRow { seq: 4, name: "__kj_env_3__".into(), value: Some("also keep this".into()) },
         ];
         kaish.set_var("__kj_ask_env_1__", Value::String("later value".into())).await;
-        kaish.apply_ask_env(&restored).await.unwrap();
+        let recorded = |rows: &[approval_ledger::types::AskEnvRow]| -> Vec<(String, Option<String>)> {
+            rows.iter().map(|row| (row.name.clone(), row.value.clone())).collect()
+        };
+        kaish.apply_ask_env(&recorded(&restored)).await.unwrap();
         for row in &restored {
             assert_eq!(kaish.get_var(&row.name).await, row.value.clone().map(Value::String),
                 "approved export {} collided with a restore temporary", row.name);
@@ -2007,14 +2010,14 @@ mod tests {
             approval_ledger::types::AskEnvRow { seq: 0, name: "PLAIN".into(), value: Some("must not apply".into()) },
             approval_ledger::types::AskEnvRow { seq: 1, name: "bad;name".into(), value: None },
         ];
-        assert!(kaish.apply_ask_env(&invalid).await.unwrap_err().to_string().contains("not a valid identifier"));
+        assert!(kaish.apply_ask_env(&recorded(&invalid)).await.unwrap_err().to_string().contains("not a valid identifier"));
         assert_eq!(kaish.get_var("PLAIN").await, Some(Value::String("approved ' $value\n".into())),
             "validate the whole capture before applying any entry");
         let duplicate = [
             approval_ledger::types::AskEnvRow { seq: 0, name: "PLAIN".into(), value: Some("first".into()) },
             approval_ledger::types::AskEnvRow { seq: 1, name: "PLAIN".into(), value: Some("second".into()) },
         ];
-        assert!(kaish.apply_ask_env(&duplicate).await.unwrap_err().to_string().contains("duplicate"));
+        assert!(kaish.apply_ask_env(&recorded(&duplicate)).await.unwrap_err().to_string().contains("duplicate"));
         assert_eq!(kaish.get_var("PLAIN").await, Some(Value::String("approved ' $value\n".into())),
             "ambiguous capture must not change the environment");
     }

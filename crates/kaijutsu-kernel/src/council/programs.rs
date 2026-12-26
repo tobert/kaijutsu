@@ -501,21 +501,19 @@ impl RunCheck {
         }
     }
 
-    /// `Err` when the context's working directory or a judged value differs.
+    /// `Err` when the context's working directory differs, or, for a judge's
+    /// allow, a judged value. An approval is not compared: the run is given
+    /// the values it recorded.
     pub(crate) async fn still_holds(&self, kernel: &crate::Kernel, context: kaijutsu_types::ContextId) -> Result<(), String> {
         use crate::runtime::context_shell::{ContextShellInputs, ShellCwd};
-        if self.values.is_empty() && self.cwd.is_none() {
+        if (self.approved || self.values.is_empty()) && self.cwd.is_none() {
             return Ok(());
         }
         let inputs = ContextShellInputs::load(kernel, context, false, ShellCwd::Context)
             .await
             .map_err(|e| format!("the context's settings could not be read to check what was judged, so nothing ran: {e}"))?;
         let env = inputs.environment();
-        for (name, value) in &self.values {
-            // These follow the working directory, which an approval pins.
-            if self.approved && matches!(name.as_str(), "PWD" | "OLDPWD") {
-                continue;
-            }
+        for (name, value) in self.values.iter().filter(|_| !self.approved) {
             if env.get(name) != value.as_ref() {
                 return Err(self.changed(name));
             }

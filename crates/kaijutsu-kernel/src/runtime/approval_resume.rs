@@ -236,27 +236,6 @@ fn context_row_is_live(row: &crate::kernel_db::ContextRow) -> bool {
     row.context_state == kaijutsu_types::ContextState::Live && !row.is_archived()
 }
 
-/// Seed the values an ask's free variables held when the human was asked,
-/// so the approved text expands to what was reviewed and not to whatever
-/// the context holds now. An ask that recorded nothing seeds nothing. A
-/// failure here is a reason not to run: the approval was for those values.
-async fn seed_ask_env(
-    kaish: &EmbeddedKaish,
-    request_id: &str,
-    kernel: &Arc<Kernel>,
-) -> Result<(), String> {
-    let rows = kernel
-        .kernel_db()
-        .lock()
-        .ask_env(request_id)
-        .map_err(|e| format!("could not read the variable values this ask recorded: {e}"))?;
-    let rows: Vec<_> = rows.into_iter().filter(|row| !crate::kj::gate::is_script_row(&row.name)).collect();
-    kaish
-        .apply_ask_env(&rows)
-        .await
-        .map_err(|e| format!("could not restore the variable values this ask recorded: {e:#}"))
-}
-
 /// Settle a pair to `Error` with `reason` on the output block's stderr —
 /// the shape a refused `shellExecute` already uses, so a human reading the
 /// conversation sees why nothing ran in the place the command would have
@@ -803,21 +782,17 @@ async fn act_on_executable_answer(
     let output_block_id = receipt.output_block_id;
     preparation.receipt = Some(receipt.clone());
 
-    // Restore captured inputs before execution. Cancellation after redemption
-    // spends the approval but settles its pair without running the source.
-    // It is also held to the scripts and values the ask recorded: a change
-    // since then is refused, and takes a new answer.
+    // Cancellation after redemption spends the approval but settles its pair
+    // without running the source. The run is held to the scripts the ask
+    // recorded, a change since then taking a new answer, and is given the
+    // values it recorded.
     // Bound first: the checks below take the database lock themselves.
     let recorded = crate::kj::gate::approved_check(&kernel.kernel_db().lock(), &answer.request_id);
     let restored = match recorded {
         Ok(check) => match crate::council::programs::verify_judged(kernel.vfs().as_ref(), &check.files).await {
-            Ok(()) => check.still_holds(kernel, context_id).await.map(|()| check),
+            Ok(()) => prepare_while_running(stop, check.still_holds(kernel, context_id)).await.map(|()| check),
             Err(_) => Err(check.changed("a script this command runs")),
         },
-        Err(why) => Err(why),
-    };
-    let restored = match restored {
-        Ok(check) => prepare_while_running(stop, seed_ask_env(&kaish, &answer.request_id, kernel)).await.map(|_| check),
         Err(why) => Err(why),
     };
     let (check, failed) = match restored {

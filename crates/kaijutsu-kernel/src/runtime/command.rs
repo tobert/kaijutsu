@@ -537,6 +537,15 @@ async fn capture_command(
         *captured = Some(CommandOutcome::new(CommandExecution::Rejected(changed), 0));
         return;
     }
+    // A person approved the values the ask showed, so the run gets those.
+    // Before the snapshot below, so they are not saved as the context's own.
+    if check.approved
+        && let Err(error) = kaish.apply_ask_env(&check.values).await
+    {
+        let why = format!("the values this approval recorded could not be restored, so nothing ran: {error:#}");
+        *captured = Some(CommandOutcome::new(CommandExecution::Rejected(why), 0));
+        return;
+    }
     // Persist only this invocation's cwd/export changes to the context.
     let state_before = snapshot_shell_state(kaish).await;
 
