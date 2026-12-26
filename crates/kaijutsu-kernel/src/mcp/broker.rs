@@ -256,6 +256,9 @@ pub struct Broker {
     bindings: RwLock<HashMap<ContextId, CachedBinding>>,
     policies: RwLock<HashMap<InstanceId, InstancePolicy>>,
     semaphores: RwLock<HashMap<InstanceId, Arc<Semaphore>>>,
+    /// Held while `instances`, `policies` and `semaphores` change together, so
+    /// a register and an unregister of one id cannot leave part of an entry.
+    registration: Mutex<()>,
     hooks: RwLock<HookTables>,
     coalescer: Arc<NotificationCoalescer>,
     notif_tx: broadcast::Sender<KernelNotification>,
@@ -417,6 +420,7 @@ impl Broker {
             bindings: RwLock::new(HashMap::new()),
             policies: RwLock::new(HashMap::new()),
             semaphores: RwLock::new(HashMap::new()),
+            registration: Mutex::new(()),
             hooks: RwLock::new(HookTables::default()),
             coalescer: Arc::new(NotificationCoalescer::default()),
             notif_tx,
@@ -613,12 +617,14 @@ impl Broker {
         let permits = policy.max_concurrency;
 
         // The limits first: an instance a call can find has them.
+        let entry = self.registration.lock().await;
         self.policies.write().await.insert(id.clone(), policy);
         self.semaphores
             .write()
             .await
             .insert(id.clone(), Arc::new(Semaphore::new(permits)));
         self.instances.write().await.insert(id.clone(), server.clone());
+        drop(entry);
 
         // Snapshot the initial tool list for future diffs. A list that cannot be
         // fetched is unknown, not empty: announce nothing, and keep what a
@@ -747,9 +753,11 @@ impl Broker {
         }
 
         // Remove from `instances` before tearing down subscriptions so concurrent `subscribe()` fails fast.
+        let entry = self.registration.lock().await;
         let server_arc = self.instances.write().await.remove(id);
         self.policies.write().await.remove(id);
         self.semaphores.write().await.remove(id);
+        drop(entry);
         // A subscribe that outlives this removal fails its row insert and rolls itself back.
         self.teardown_subscriptions_for_instance(id, server_arc.as_ref(), SUBSCRIPTION_TEARDOWN_TIMEOUT)
             .await;
@@ -6008,6 +6016,7 @@ mod tests {
                 bindings: RwLock::new(HashMap::new()),
                 policies: RwLock::new(HashMap::new()),
                 semaphores: RwLock::new(HashMap::new()),
+                registration: Mutex::new(()),
                 hooks: RwLock::new(HookTables::default()),
                 coalescer: Arc::new(NotificationCoalescer::new(CoalescePolicy {
                     window: Duration::from_millis(100),
@@ -6342,6 +6351,7 @@ mod tests {
                 bindings: RwLock::new(HashMap::new()),
                 policies: RwLock::new(HashMap::new()),
                 semaphores: RwLock::new(HashMap::new()),
+                registration: Mutex::new(()),
                 hooks: RwLock::new(HookTables::default()),
                 coalescer: Arc::new(NotificationCoalescer::new(CoalescePolicy {
                     window: Duration::from_millis(500),
@@ -8748,6 +8758,44 @@ mod tests {
         assert!(matches!(outcome, Err(McpError::InstanceNotFound(_))), "{outcome:?}");
     }
 
+    /// An unregister that lands in the middle of a registration of the same id
+    /// takes all of it or none: no instance is left without its limits.
+    #[tokio::test]
+    async fn an_unregister_overlapping_a_register_leaves_no_instance_without_a_policy() {
+        let broker = Arc::new(Broker::new());
+        let id = InstanceId::new("s");
+        let register = |broker: Arc<Broker>| async move {
+            let server = Arc::new(MockServer::new("s").with_tool("t"));
+            broker.register_silently(server, InstancePolicy::default()).await
+        };
+        register(broker.clone()).await.unwrap();
+        broker.policies.write().await.remove(&id);
+
+        // Hold the registration between its policy and its instance.
+        let held = broker.semaphores.read().await;
+        let registering = tokio::spawn(register(broker.clone()));
+        while broker.policy_of(&id).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+        let unregistering = tokio::spawn({
+            let (broker, id) = (broker.clone(), id.clone());
+            async move { broker.unregister(&id).await }
+        });
+        // On this single-threaded runtime one yield runs it until it blocks.
+        tokio::task::yield_now().await;
+        drop(held);
+        registering.await.unwrap().unwrap();
+        unregistering.await.unwrap().unwrap();
+
+        assert_eq!(
+            broker.list_instances().await.contains(&id),
+            broker.policy_of(&id).await.is_some(),
+            "an instance and its policy stand or fall together",
+        );
+        register(broker.clone()).await.unwrap();
+        broker.call_tool(params("s", "t"), &CallContext::test(), CancellationToken::new()).await.unwrap();
+    }
+
     /// A `PreCall` short circuit is still a result `PostCall` can refuse.
     #[tokio::test]
     async fn post_call_can_refuse_a_pre_call_short_circuit() {
@@ -8914,6 +8962,7 @@ mod tests {
                 bindings: RwLock::new(HashMap::new()),
                 policies: RwLock::new(HashMap::new()),
                 semaphores: RwLock::new(HashMap::new()),
+                registration: Mutex::new(()),
                 hooks: RwLock::new(HookTables::default()),
                 coalescer: Arc::new(NotificationCoalescer::new(CoalescePolicy {
                     window: Duration::from_millis(100),
