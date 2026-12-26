@@ -1092,6 +1092,77 @@ mod tests {
         );
     }
 
+    /// A session opened as `real/sub/../../name` keeps that spelling. Swapping
+    /// `real` for a link afterwards must not steer its write anywhere else,
+    /// whether `vi` or `kj vi` opened it from a shell with no `exec`.
+    #[tokio::test]
+    async fn a_session_path_with_dotdot_cannot_be_redirected_by_a_link() {
+        use crate::runtime::context_shell::{ShellCwd, ShellIdentity, ShellPolicy};
+        use crate::vfs::backends::{AuthorityGuard, LocalBackend};
+        use crate::vfs::VfsOps as _;
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let mut redirected = Vec::new();
+        for opener in ["vi", "kj vi open"] {
+            for name in ["authority.toml", "config-writes.toml", "plain.txt"] {
+                let case = format!("{opener} {name}");
+                // The rc tree sits inside the mount, so the guard judges it.
+                let work = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                let rc = work.path().join("rc");
+                std::fs::create_dir_all(rc.join("claude/create")).unwrap();
+                std::fs::create_dir_all(work.path().join("real/sub")).unwrap();
+                std::fs::create_dir_all(outside.path().join("deep")).unwrap();
+                let (link_to, target) = if name == "plain.txt" {
+                    (outside.path().join("deep"), outside.path().join(name))
+                } else {
+                    (rc.join("claude/create"), rc.join("claude").join(name))
+                };
+                std::fs::write(&target, "guarded\n").unwrap();
+                std::fs::write(work.path().join(name), "mine\n").unwrap();
+
+                let d = std::sync::Arc::new(test_dispatcher().await);
+                d.set_self_arc();
+                d.kernel().mount("/work", AuthorityGuard::new(LocalBackend::new(work.path()), &rc)).await;
+                assert!(d.kernel().vfs().read_all(Path::new("/work/rc/claude/authority.toml")).await.is_err());
+
+                let principal = kaijutsu_types::PrincipalId::new();
+                let ctx = register_context(&d, Some("redirect"), None, principal);
+                grant_editor(&d, ctx);
+                // The loadout is spent by the context's performer.
+                performer_caller_as(&d, ctx, principal);
+                let identity = ShellIdentity { requester: principal, performer: principal, reviewer: None,
+                    context: ctx, session: kaijutsu_types::SessionId::new() };
+                let shell = crate::runtime::embedded_kaish::EmbeddedKaish::for_context(
+                    &d, "redirect", identity, ShellPolicy::Agent, ShellCwd::Context, None,
+                    std::sync::Arc::new(crate::runtime::synthesis::NoopBlockSource),
+                ).await.unwrap();
+                let run = async |code: String| {
+                    shell.execute_with_options(&code, kaish_kernel::ExecuteOptions::default()).await.unwrap()
+                };
+
+                let opened = run(format!("{opener} '/work/real/sub/../../{name}'")).await;
+                assert!(opened.ok(), "{case}: {}", opened.err);
+                let sessions = d.kernel().editor_list_for(principal);
+                let id = sessions.first().unwrap_or_else(|| panic!("{case}: no session")).session;
+                let wrote = run(format!("kj vi keys '{id}' 'ione<Esc>:w<CR>'")).await;
+                assert!(wrote.ok(), "{case}: {}", wrote.err);
+                assert_eq!(std::fs::read_to_string(work.path().join(name)).unwrap(), "onemine\n", "{case}");
+
+                std::fs::remove_dir(work.path().join("real/sub")).unwrap();
+                std::fs::remove_dir(work.path().join("real")).unwrap();
+                symlink(&link_to, work.path().join("real")).unwrap();
+                run(format!("kj vi keys '{id}' 'itwo<Esc>:w<CR>'")).await;
+
+                if std::fs::read_to_string(&target).unwrap() != "guarded\n" {
+                    redirected.push(case);
+                }
+            }
+        }
+        assert!(redirected.is_empty(), "the write reached the guarded file: {redirected:?}");
+    }
+
     /// A dispatcher with a plain `MemoryBackend` mount — an ordinary
     /// file-backed session, with the edit/flush separation (`iX<Esc>` mirrors
     /// onto the block; only `:w` reaches "disk") the capability gate needs to
