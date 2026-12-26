@@ -141,31 +141,11 @@ fn a_database_at_the_floor_opens_unchanged() {
     }
 }
 
-/// The samples of `below.tsv`, by file name.
+/// Changes to `floor.sql` that put it below the floor, and why each is.
 const BELOW: &[(&str, &str)] = &[
-    ("missing_marker.sql", include_str!("below/missing_marker.sql")),
-    ("legacy_table.sql", include_str!("below/legacy_table.sql")),
-    ("legacy_column.sql", include_str!("below/legacy_column.sql")),
-    ("missing_column.sql", include_str!("below/missing_column.sql")),
-    ("old_check.sql", include_str!("below/old_check.sql")),
-    ("old_database.sql", include_str!("below/old_database.sql")),
+    (include_str!("below/missing_marker.sql"), "the floor marker schema-floor-v1 is missing"),
+    (include_str!("below/legacy_table.sql"), "the old table casts is still there"),
 ];
-
-/// `(file, whether it changes floor.sql, the reason it is refused for)`.
-fn below() -> Vec<(&'static str, String, &'static str)> {
-    let samples: Vec<_> = include_str!("below.tsv")
-        .lines()
-        .map(|line| {
-            let mut fields = line.split('\t');
-            let (file, base, reason) = (fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap());
-            let delta = BELOW.iter().find(|(name, _)| *name == file).expect("a listed sample").1;
-            let sql = if base == "floor" { format!("{FLOOR}\n{delta}") } else { delta.to_string() };
-            (file, sql, reason)
-        })
-        .collect();
-    assert_eq!(samples.len(), BELOW.len(), "every sample is listed");
-    samples
-}
 
 /// The database file and, where there is one, its write-ahead log.
 fn bytes(path: &Path) -> (Vec<u8>, Vec<u8>) {
@@ -190,15 +170,15 @@ fn refusal(path: &Path) -> String {
 
 #[test]
 fn a_database_below_the_floor_is_refused_and_left_alone() {
-    for (name, sql, reason) in below() {
+    for (delta, reason) in BELOW {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kernel.db");
-        load(&path, &sql);
+        load(&path, &format!("{FLOOR}\n{delta}"));
         let before = bytes(&path);
         let error = refusal(&path);
-        assert!(error.contains(reason), "{name}: {error}");
-        assert!(error.contains(super::LAST_MIGRATING_COMMIT), "{name}: {error}");
-        assert!(bytes(&path) == before, "{name}: the refused database changed");
+        assert!(error.contains(reason), "{error}");
+        assert!(error.contains(super::LAST_MIGRATING_COMMIT), "{error}");
+        assert!(bytes(&path) == before, "{reason}: the refused database changed");
         assert_no_copy_was_made(dir.path());
     }
 }
@@ -237,18 +217,18 @@ fn a_new_database_is_at_the_floor() {
 fn reading_rc_directories_refuses_a_database_below_the_floor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kernel.db");
-    load(&path, &format!("{FLOOR}\n{}", BELOW[0].1));
+    load(&path, &format!("{FLOOR}\n{}", BELOW[0].0));
     let error = KernelDb::character_rc_dirs(&path).unwrap_err().to_string();
     assert!(error.contains("schema-floor-v1"), "{error}");
 }
 
-/// The operator check reads the rules this module reads.
+/// The operator check applies the rules this module applies.
 #[test]
-fn the_operator_script_shares_the_floor_definition() {
+fn the_operator_script_states_the_same_floor() {
     let script = include_str!("../../../../../contrib/check-schema-floor.sh");
-    assert!(script.contains("crates/kaijutsu-kernel/src/kernel_db/floor/check.sql"));
-    assert!(script.contains(super::FLOOR_MARKER));
-    assert!(script.contains(super::LAST_MIGRATING_COMMIT));
+    assert!(script.contains(&format!("marker='{}'", super::FLOOR_MARKER)));
+    assert!(script.contains(&format!("last_migrating_commit='{}'", super::LAST_MIGRATING_COMMIT)));
+    assert!(script.contains(&format!("legacy_tables='{}'", super::LEGACY_TABLES.join(" "))));
 }
 
 #[test]

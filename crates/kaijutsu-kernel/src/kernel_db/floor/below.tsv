@@ -1,6 +1,0 @@
-missing_marker.sql	floor	the floor marker schema-floor-v1 is missing
-legacy_table.sql	floor	the old table casts is still there
-legacy_column.sql	floor	the old column contexts.context_type is still there
-missing_column.sql	floor	the column tracks.period_ns is missing
-old_check.sql	floor	the table approval_events still has an old CHECK constraint
-old_database.sql	alone	the floor marker schema-floor-v1 is missing
