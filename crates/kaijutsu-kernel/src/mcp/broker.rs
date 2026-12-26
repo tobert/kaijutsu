@@ -487,6 +487,19 @@ impl Broker {
         self.db.read().await.is_some()
     }
 
+    /// [`crate::kj::KjDispatcher::hold_tool_for_person`] for a builtin tool.
+    /// With no dispatcher there is no one to ask, so the change is refused to
+    /// everyone but the kernel itself.
+    pub(crate) async fn hold_for_person(
+        &self, tool: &str, argv: Vec<String>, ctx: &CallContext, cancel: CancellationToken,
+    ) -> Option<String> {
+        match self.kj_dispatcher().await {
+            Some(dispatcher) => Box::pin(dispatcher.hold_tool_for_person(tool, argv, &ctx.inv, cancel)).await,
+            None if ctx.inv.actor_id == kaijutsu_types::PrincipalId::system() => None,
+            None => Some(format!("{tool}: no kj dispatcher is wired, so a person cannot be asked; nothing changed")),
+        }
+    }
+
     /// Upgrade the stashed `Weak<KjDispatcher>` (`None` in bare-broker tests or after drop).
     pub async fn kj_dispatcher(&self) -> Option<Arc<crate::kj::KjDispatcher>> {
         self.kj_dispatcher

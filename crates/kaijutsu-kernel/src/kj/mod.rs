@@ -527,7 +527,7 @@ impl KjDispatcher {
         // A change to kaijutsu itself waits for a person (kj/person.rs). The
         // verb's capability checks have their say first.
         if !person_allowed
-            && let Some(held) = Box::pin(self.hold_for_person(argv, caller)).await
+            && let Some(held) = Box::pin(self.hold_for_person(argv, caller, None)).await
         {
             return held;
         }

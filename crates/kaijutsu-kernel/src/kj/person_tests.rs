@@ -14,6 +14,8 @@ use crate::kj::{KjCaller, KjDispatcher, KjResult};
 use kaijutsu_types::AskVerdict;
 use crate::llm::{MockClient, Provider};
 use crate::mcp::binding::{Capability, ContextToolBinding};
+use crate::mcp::servers::bindings_builtin::BuiltinBindingsServer;
+use crate::mcp::servers::policy_admin::BuiltinPolicyServer;
 use crate::mcp::servers::ShellServer;
 use crate::mcp::{Broker, CallContext, InstanceId, InstancePolicy, KernelCallParams};
 use crate::vfs::VfsOps;
@@ -120,6 +122,15 @@ impl Rig {
             tool: ShellServer::TOOL.to_string(),
             arguments: serde_json::json!({ "command": command }),
         };
+        match self.broker.call_tool(params, &self.ctx, CancellationToken::new()).await {
+            Ok(result) => format!("{result:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// Call one builtin tool as the model does.
+    async fn tool(&self, instance: &str, tool: &str, arguments: serde_json::Value) -> String {
+        let params = KernelCallParams { instance: InstanceId::new(instance), tool: tool.to_string(), arguments };
         match self.broker.call_tool(params, &self.ctx, CancellationToken::new()).await {
             Ok(result) => format!("{result:?}"),
             Err(error) => error.to_string(),
@@ -381,3 +392,36 @@ async fn only_a_person_teaches_a_rule() {
     let db = rig.d.kernel_db().lock();
     assert_eq!(db.get_approval(&held.request_id).unwrap().unwrap().status, ApprovalStatus::Pending);
 }
+
+/// The builtin MCP tools that widen a loadout or change a policy are the same
+/// changes as their `kj` verbs.
+#[tokio::test]
+async fn the_admin_tools_wait_for_a_person_too() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let weak = Arc::downgrade(&rig.broker);
+    rig.broker.register_silently(Arc::new(BuiltinBindingsServer::new(weak.clone())), InstancePolicy::default()).await.unwrap();
+    rig.broker.register_silently(Arc::new(BuiltinPolicyServer::new(weak)), InstancePolicy::default()).await.unwrap();
+    let mut binding = ContextToolBinding::new();
+    for capability in [Capability::AllInstances, Capability::Admin] {
+        binding.grant(capability);
+    }
+    rig.bind(rig.context(), binding).await;
+    let timeout = || async { rig.broker.policy_of(&InstanceId::new("builtin.shell")).await.unwrap().call_timeout };
+    let before = timeout().await;
+
+    for (instance, tool, arguments) in [
+        ("builtin.bindings", "bind", serde_json::json!({ "instance": MARK })),
+        ("builtin.policy", "policy_set", serde_json::json!({ "instance": "builtin.shell", "call_timeout_ms": 7 })),
+    ] {
+        let output = rig.tool(instance, tool, arguments).await;
+        let asks: Vec<_> = rig.asks().into_iter()
+            .filter(|ask| ask.origin == Origin::KjVerb && ask.status == ApprovalStatus::Pending && ask.description.contains(tool))
+            .collect();
+        assert_eq!(asks.len(), 1, "{tool}: one ask for a person: {output}");
+        assert_eq!(asks[0].reviewer_id.as_deref(), Some(test_reviewer_principal().as_bytes().as_slice()));
+    }
+    assert_eq!(timeout().await, before);
+    let held = rig.broker.binding_checked(&rig.context()).await.unwrap();
+    assert!(!held.allowed_instances.iter().any(|i| i.as_str() == MARK), "{held:?}");
+}
+

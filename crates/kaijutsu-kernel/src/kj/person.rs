@@ -15,6 +15,7 @@ use std::path::Path;
 
 use clap::parser::ValueSource;
 use kaijutsu_types::PrincipalId;
+use tokio_util::sync::CancellationToken;
 
 use super::{effect, KjCaller, KjDispatcher, KjResult};
 use crate::mcp::{Capability, InstanceId};
@@ -350,9 +351,20 @@ impl KjDispatcher {
         self.kernel_db().lock().is_live_person(caller.inv.actor_id).map_err(|e| e.to_string())
     }
 
+    /// `None` when a builtin tool may do what `kj <argv>` does now. Otherwise
+    /// why not: the refusal the verb would give, or that a person has to allow
+    /// it first. `tool` names the route, and its ask is its own: an allow of
+    /// the tool call does not run the verb, or the reverse.
+    pub(crate) async fn hold_tool_for_person(
+        &self, tool: &str, argv: Vec<String>, inv: &crate::invocation::Invocation, cancel: CancellationToken,
+    ) -> Option<String> {
+        let caller = KjCaller { inv: inv.clone(), confirmed: false, privileged: false, cancel };
+        self.hold_for_person(&argv, &caller, Some(tool)).await.map(|held| held.message().to_string())
+    }
+
     /// `None` when `argv` may run now. Otherwise the answer the caller gets:
     /// the verb's own refusal, or that a person has to allow this call first.
-    pub(super) async fn hold_for_person(&self, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
+    pub(super) async fn hold_for_person(&self, argv: &[String], caller: &KjCaller, tool: Option<&str>) -> Option<KjResult> {
         let gated = match gated(argv) {
             Ok(Some(gated)) => gated,
             Ok(None) => return None,
@@ -375,7 +387,7 @@ impl KjDispatcher {
             Ok(Before::Run) => return None,
             Err(refusal) => return Some(refusal),
         }
-        self.ask_a_person(&gated, argv, caller).await
+        self.ask_a_person(&gated, argv, caller, tool).await
     }
 
     /// The verb's own checks, in the order the handler makes them, so that a
@@ -476,9 +488,12 @@ impl KjDispatcher {
         Ok(Before::Ask)
     }
 
-    async fn ask_a_person(&self, gated: &Gated, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
-        let name = format!("kj {}", gated.leaf);
-        let call = rendered(argv);
+    async fn ask_a_person(&self, gated: &Gated, argv: &[String], caller: &KjCaller, tool: Option<&str>) -> Option<KjResult> {
+        let name = tool.map_or_else(|| format!("kj {}", gated.leaf), str::to_string);
+        let call = match tool {
+            Some(tool) => format!("{tool}: {}", rendered(argv)),
+            None => rendered(argv),
+        };
         let mut description = format!(
             "change kaijutsu itself, which only a person allows. An allow lets this exact call run \
              once, when it is made again.\n\n{call}"

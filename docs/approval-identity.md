@@ -51,7 +51,9 @@ reload`, `restart`, `login` and `logout`; `policy set`; `binding allow` and
 set` with `--root`, `--no-root`, `--rc`, `--console`, `--no-console`,
 `--guardian`, `--no-guardian`, `--cas` or `--no-cas`; and `character model` and
 `character slot` changes. `config reset` is covered by the caller's `/config`
-reach: a character without a grant is refused.
+reach: a character without a grant is refused. The `builtin.bindings:bind` and
+`builtin.policy:policy_set` tools are checked as `binding allow` and `policy
+set`; an ask for a tool call allows that tool call only.
 
 - **Who passes.** A live root character, the rc lifecycle, the kernel, and the
   host's offline `kj`. A connection whose key is not that character's `user` key
