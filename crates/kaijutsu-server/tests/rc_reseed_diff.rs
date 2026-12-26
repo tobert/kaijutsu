@@ -48,6 +48,7 @@ fn rc_reseed_diff_reads_a_customized_tree_and_writes_nothing() {
     std::fs::remove_file(root.join("actor/create/S20-cache.kai")).unwrap();
     std::fs::write(root.join("actor/create/S20-cache.kai"), "mine\n").unwrap();
     std::fs::create_dir_all(root.join("director/create")).unwrap();
+    std::fs::write(root.join("director/create/S10-old.kai"), "echo old\n").unwrap();
     let edited = std::fs::read_dir(root.join("supervisor/create")).unwrap().map(|e| e.unwrap().path())
         .find(|p| std::fs::symlink_metadata(p).unwrap().is_file()).unwrap();
     std::fs::write(&edited, "edited\n").unwrap();
@@ -62,7 +63,7 @@ fn rc_reseed_diff_reads_a_customized_tree_and_writes_nothing() {
     assert!(text.contains("== differs (1)"), "{text}");
     assert!(text.contains("--- a/installed/supervisor/create/"), "{text}");
     assert!(text.contains("== type or symlink changes (1)"), "{text}");
-    assert!(text.contains("director/"), "{text}");
+    assert!(text.contains("director/create/S10-old.kai"), "{text}");
     assert!(text.contains("actor/create/S99-mine.kai"), "{text}");
     assert!(text.contains("claude/authority.toml (present)"), "{text}");
     assert!(!text.contains("GRANT-MARKER"), "authority contents leaked: {text}");
