@@ -44,7 +44,7 @@ use crate::refresh;
 use self::act::KeyState;
 use self::asks_io::AskLanded;
 use self::overlay_io::{OverlayLanded, spawn_overlay_work};
-use self::arms::{join_refresh, on_ask_landed, on_hydrated, on_input, on_overlay_landed, on_ledger_changed, on_refresh_joined, on_server_event, on_status_changed, on_tick};
+use self::arms::{join_refresh, on_ask_landed, on_hydrated, on_input, land_repl_interrupt, on_overlay_landed, on_ledger_changed, on_refresh_joined, on_server_event, on_status_changed, on_tick};
 use self::draw::{Beat, Presented, present};
 use self::feeds::{Feeds, Hydrated, TaggedFeed, apply_feed, watch_context};
 use self::probe::{LOOP_THREAD, ProbePanic, TASK_PANIC, panic_unwinds_the_loop};
@@ -260,6 +260,9 @@ pub(super) enum ReplLanded {
         repl_id: u64,
         result: std::result::Result<kaijutsu_client::ReplExecReply, String>,
     },
+    Interrupted {
+        result: std::result::Result<bool, String>,
+    },
 }
 
 struct ReplPlumbing {
@@ -404,6 +407,11 @@ async fn event_loop(
                             ls.frame.dirty = true;
                             ls.frame.answer = true;
                         }
+                    }
+                    ReplLanded::Interrupted { result } => {
+                        land_repl_interrupt(app, result);
+                        ls.frame.dirty = true;
+                        ls.frame.answer = true;
                     }
                     ReplLanded::Executed { repl_id, result } => {
                         let matches_active = app.repl.as_ref().is_some_and(|r| r.repl_id == repl_id);
