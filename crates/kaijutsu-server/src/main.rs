@@ -662,6 +662,19 @@ fn cmd_rc_reseed(
                     println!("  {path}");
                 }
             }
+            match kaijutsu_kernel::seed_scripts::diff_rc_tree(&root) {
+                Ok(tree) if !tree.local_only.is_empty() => {
+                    println!("\n{} file(s) are not shipped by this build and were left alone:", tree.local_only.len());
+                    for path in &tree.local_only {
+                        println!("  {path}");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("cannot list the files this build does not ship in {}: {e}", root.display());
+                    return ExitCode::FAILURE;
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

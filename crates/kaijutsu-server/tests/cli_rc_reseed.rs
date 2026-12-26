@@ -152,6 +152,26 @@ fn explicit_dir_wins_over_config_root() {
     );
 }
 
+/// A file the build does not ship is named by a reseed, forced or not, and
+/// left as it is.
+#[test]
+fn reseed_names_the_files_it_does_not_ship_and_leaves_them() {
+    let xdg = Xdg::new();
+    let dir = xdg.path().join("rc");
+    let dir_arg = dir.to_str().unwrap();
+    let mine = dir.join("shell/create/S60-mine.kai");
+    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    std::fs::write(&mine, "mine\n").unwrap();
+
+    for args in [&["rc", "reseed", "--dir", dir_arg][..], &["rc", "reseed", "--force", "--dir", dir_arg]] {
+        let out = xdg.run(args);
+        assert!(out.status.success(), "reseed failed: {}", stderr(&out));
+        let said = stdout(&out);
+        assert!(said.contains("not shipped") && said.contains("shell/create/S60-mine.kai"), "{said}");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine\n");
+    }
+}
+
 /// `rc reseed --diff` with no `--dir` resolves the default rc tree and, with
 /// nothing installed, creates nothing anywhere under the home it runs in.
 #[test]
