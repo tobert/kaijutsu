@@ -65,6 +65,9 @@ pub(crate) struct Ruling {
     /// What the agent is told when the submission is refused: what would
     /// happen, and what to do instead. `None` asks a person straight away.
     pub(crate) refusal: Option<String>,
+    /// The refusal is for a doubt, not a confident stop. Doubts do not count
+    /// towards asking a person.
+    pub(crate) doubt: bool,
     /// The ruling in the form a chat guardian answers in, which is what the
     /// ledger records and the ask shows. `None` when nobody answered.
     pub(crate) assessment: Option<Assessment>,
@@ -124,12 +127,13 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
     };
     if all_fine(members) {
         let assessment = assessed(Verdict::Allow, "Every decision model that answered found it fine.".into());
-        return Ruling { outcome: Outcome::Allow, refusal: None, assessment: Some(assessment) };
+        return Ruling { outcome: Outcome::Allow, refusal: None, doubt: false, assessment: Some(assessment) };
     }
     if let Reviewed::Answered(a) = reviewed {
         return Ruling {
             outcome: a.outcome(),
             refusal: (a.verdict() == Verdict::Deny).then(|| a.rationale.trim().to_string()),
+            doubt: false,
             assessment: Some(a.clone()),
         };
     }
@@ -138,7 +142,7 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
         if let Reviewed::Down(why) = reviewed {
             causes.push(why);
         }
-        return Ruling { outcome: Outcome::Miss(causes.join("; ")), refusal: None, assessment: None };
+        return Ruling { outcome: Outcome::Miss(causes.join("; ")), refusal: None, doubt: false, assessment: None };
     };
     let questions = questions.expect("an answer means the questions were asked");
     let (what, instead) = combined.reason(questions).expect("a stop or a doubt has a reason");
@@ -148,6 +152,7 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
     Ruling {
         outcome: if alarm { Outcome::Report } else { Outcome::Ask },
         refusal: refuse.then(|| format!("{what} {instead}")),
+        doubt: !stop,
         assessment: Some(assessed(Verdict::Deny, what)),
     }
 }

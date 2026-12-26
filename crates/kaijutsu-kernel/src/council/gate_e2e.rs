@@ -4521,11 +4521,11 @@ async fn a_second_refusal_of_the_same_thing_asks_with_both_reasons() {
     }
 }
 
-/// A second refusal in a row, of another command, asks too and carries the
+/// A second stop in a row, of another command, asks too and carries the
 /// first one's reason.
 #[tokio::test]
 async fn a_second_refusal_in_a_row_asks_with_the_earlier_reason() {
-    let (rig, _) = decisions_rig(Via::Tool, vec![verdict_reply(Judge::Destroys), verdict_reply(Judge::Doubtful)]).await;
+    let (rig, _) = decisions_rig(Via::Tool, vec![verdict_reply(Judge::Destroys), verdict_reply(Judge::Destroys)]).await;
     refusal_text(Via::Tool, rig.submit("echo first").await);
     assert_pending(Via::Tool, rig.submit("echo second").await);
     let description = rig.only_ask().description;
@@ -4726,6 +4726,21 @@ async fn with_the_reviewer_down_a_doubt_asks_and_a_fine_case_runs() {
     assert!(!text.contains("[gate bump]"), "{text}");
     let ask = rig.only_ask();
     assert!(ask.description.contains("This may change files") && ask.description.contains("no provider"), "{}", ask.description);
+    rig.finish().await;
+}
+
+/// Only a confident stop counts towards asking a person. Mild doubts are
+/// refused with what to do, however many there are, and do not end a streak
+/// of stops either.
+#[tokio::test]
+async fn only_stops_count_towards_asking_a_person() {
+    let replies = [Judge::Doubtful, Judge::Doubtful, Judge::Doubtful, Judge::Destroys, Judge::Doubtful, Judge::Destroys];
+    let (rig, _) = decisions_rig(Via::Tool, replies.into_iter().map(verdict_reply).collect()).await;
+    for command in ["echo mild-1", "echo mild-2", "echo mild-3", "echo stop-1", "echo mild-4"] {
+        refusal_text(Via::Tool, rig.submit(command).await);
+    }
+    assert!(rig.asks().is_empty(), "{:#?}", rig.asks());
+    assert_pending(Via::Tool, rig.submit("echo stop-2").await);
     rig.finish().await;
 }
 
@@ -5056,7 +5071,7 @@ async fn a_doubtful_decisions_answer_bumps_with_the_deciding_question() {
             assert!(text.contains(want), "{via:?}: lacks {want}: {text}");
         }
         assert!(rig.asks().is_empty());
-        assert_eq!(latest_decision(&rig).decision.seat_bump.as_deref(), Some("decisions"));
+        assert_eq!(latest_decision(&rig).decision.seat_bump.as_deref(), Some("doubt"));
         rig.finish().await;
     }
 }

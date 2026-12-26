@@ -263,6 +263,14 @@ mod tests {
         }
     }
 
+    /// A refusal for not belonging to the task says whom to ask, and that
+    /// their answer is what the judge will trust.
+    #[test]
+    fn a_doubt_about_the_task_says_whom_to_ask() {
+        let instead = Questions::parse(SHIPPED).unwrap().of(Ask::Fits).instead.clone();
+        assert!(instead.contains("supervisor or the person") && instead.contains("trusted"), "{instead}");
+    }
+
     #[test]
     fn a_broken_file_says_what_is_wrong() {
         let cases = [

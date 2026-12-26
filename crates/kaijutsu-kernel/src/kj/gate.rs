@@ -639,6 +639,9 @@ pub(crate) async fn run_gate_recorded(
     }
 }
 
+/// How many recorded doubts the streak count reads past.
+const DOUBTS_READ_PAST: u32 = 200;
+
 /// Bumper mode: refuse a submission the judge bumped, with no ask. The
 /// bump is recorded as an unlinked decision, so the same submission sent
 /// again is decided again; nothing here closes it the way a durable denial
@@ -688,14 +691,21 @@ async fn refuse_bump(
             judge.at_bump_limit(history, reasons);
             return None;
         }
-        if let Some(escalate) = judge.escalate() {
+        // A doubt is refused however often it comes: only stops make a streak.
+        if bump.flavor != crate::council::gate::DOUBT
+            && let Some(escalate) = judge.escalate()
+        {
             let filter = approval_ledger::council::SubmissionFilter {
                 context_id: Some(context.as_bytes().to_vec()),
                 since_ms: Some(kaijutsu_types::now_millis() as i64 - escalate.minutes as i64 * 60_000),
-                limit: escalate.bumps as u32,
+                // Doubts are dropped below, so read past them.
+                limit: (escalate.bumps as u32).saturating_add(DOUBTS_READ_PAST),
             };
-            let streak = approval_ledger::council::list_council_submissions(db.conn_for_ledger(), &filter)
-                .map(|rows| approval_ledger::council::bump_streak(&rows));
+            let streak = approval_ledger::council::list_council_submissions(db.conn_for_ledger(), &filter).map(|mut rows| {
+                rows.retain(|row| row.flavor.as_deref() != Some(crate::council::gate::DOUBT));
+                rows.truncate(escalate.bumps as usize);
+                approval_ledger::council::bump_streak(&rows)
+            });
             match streak {
                 Ok(streak) => {
                     let count = streak.as_ref().map_or(0, |s| s.count) as u64;

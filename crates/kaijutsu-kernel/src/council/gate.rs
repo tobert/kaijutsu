@@ -75,6 +75,10 @@ pub(crate) const UNDO: &str = "undo";
 /// from it.
 pub(crate) const GATE: &str = "gate";
 
+/// The flavor of a model judge's bump for a doubt rather than a stop. The
+/// seat's bump streak does not count it.
+pub(crate) const DOUBT: &str = "doubt";
+
 /// The option of [`VERDICT`] that lets a submission run: `allow` for a
 /// gatekeeper, and `proceed` for a bumper's shell spec. A program spec keeps
 /// its `allow` in both modes.
@@ -2003,7 +2007,11 @@ pub(crate) fn model_judge_verdict(
             Some(Answer::Assessment(a)) if a.outcome == super::guardian::Verdict::Deny => Some(a.rationale.trim().to_string()),
             Some(Answer::Panel(panel)) => panel.ruling.refusal.clone(),
             _ => None,
-        }.map(|guidance| BumpReason { flavor: spec.to_string(), guidance, undo: None })
+        }.map(|guidance| {
+            let doubt = panel.is_some_and(|panel| panel.ruling.doubt);
+            let flavor = if doubt { DOUBT } else { spec };
+            BumpReason { flavor: flavor.to_string(), guidance, undo: None }
+        })
     } else { None };
     if let Some(bump) = &bump {
         judged.outcome = Outcome::Bump(bump.flavor.clone());
