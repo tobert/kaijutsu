@@ -703,7 +703,7 @@ impl KjDispatcher {
         };
         let usage = &response.usage;
         let cost = usage.cost.map(|c| format!(", ${c:.6}")).unwrap_or_default();
-        let (mut lines, mut data) = match answer {
+        let (mut lines, data) = match answer {
             Answer::Choice(a) => {
                 let width = a.probabilities.keys().map(|l| l.chars().count()).max().unwrap_or(0);
                 let mut ranked: Vec<(&String, &f64)> = a.probabilities.iter().collect();
@@ -754,7 +754,6 @@ impl KjDispatcher {
         }
         lines.push(format!("model: {}", response.model));
         lines.push(format!("tokens: {} in, {} out{cost}", usage.input_tokens, usage.output_tokens));
-        let _ = &mut data;
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 

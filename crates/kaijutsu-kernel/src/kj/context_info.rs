@@ -281,7 +281,7 @@ fn model_and_slots(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     }
 
     // Who judges this context's gate asks, resolved live from the guardian
-    // binding chain (`context -> performer -> senpai`) and `gate.toml`.
+    // binding chain (`context -> performer -> supervisor`) and `gate.toml`.
     let (judge, judge_error, inactive_reason) = match view.gate {
         Err(e) => (None, Some(format!("gate.toml did not load: {e}")), None),
         Ok(config) => match super::gate_policy::performer_of(db, Some(id)) {

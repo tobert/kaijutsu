@@ -143,7 +143,7 @@ fn subagent_label(session_label: &str, subagent_type: Option<&str>, subagent: &s
 struct Placement {
     /// `forked_from` of the new context.
     parent: ContextId,
-    /// `--senpai`, when the supervisor is not the caller's own context.
+    /// `--supervisor`, when the supervisor is not the caller's own context.
     supervisor: Option<ContextId>,
     /// The context the new one answers to, for the reply.
     supervisor_ctx: ContextId,
@@ -1508,7 +1508,7 @@ mod tests {
         assert_eq!(db.get_agent_session("agy", "dual-0001", "").unwrap().unwrap().context_id, holder);
     }
 
-    /// Drive, a actor's `done` wake, a drift wake script, a direct request,
+    /// Drive, an actor's `done` wake, a drift wake script, a direct request,
     /// and a person's prompt each start no turn in a client context whose
     /// performer has a model.
     ///
@@ -1530,7 +1530,7 @@ mod tests {
         }
         assert_eq!(blocks(&d), before, "a refused drive writes no seed");
 
-        // A actor under the client context: its `done` script drives `.senpai --if-idle`.
+        // An actor under the client context: its `done` script drives `.supervisor --if-idle`.
         let as_session = KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer,
             ..caller_with_context(ctx).inv }, ..caller_with_context(ctx) };
         let actor = d.dispatch(&argv(&["context", "create", "kohai-tester", "--name", "client-kohai"]), &as_session).await;

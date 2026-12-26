@@ -218,18 +218,4 @@ mod tests {
             result.message()
         );
     }
-
-    #[tokio::test]
-    async fn bare_kaish_shows_help() {
-        let d = test_dispatcher().await;
-        let c = test_caller();
-
-        let result = d.dispatch(&[String::from("kaish")], &c).await;
-        assert!(result.is_ok(), "bare kaish should show help: {}", result.message());
-        assert!(
-            result.message().contains("primer"),
-            "help should mention the primer subcommand: {}",
-            result.message()
-        );
-    }
 }

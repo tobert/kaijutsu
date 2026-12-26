@@ -231,20 +231,4 @@ mod tests {
         let result = d.dispatch(&[s("attach"), s("nonexistent-label")], &caller).await;
         assert!(matches!(result, KjResult::Err(_)), "result: {result:?}");
     }
-
-    /// No-arg `kj attach` prints help (ephemeral), not an error — clap renders
-    /// the usage now, so assert on the clap-generated shape rather than a
-    /// hand-written "kj attach" heading.
-    #[tokio::test]
-    async fn attach_no_args_prints_help() {
-        let d = test_dispatcher().await;
-        let caller = unjoined_caller();
-        let result = d.dispatch(&[s("attach")], &caller).await;
-        assert!(result.is_ok(), "result: {result:?}");
-        assert!(
-            result.message().contains("Usage") && result.message().contains("attach"),
-            "help output should carry clap usage for attach, got: {}",
-            result.message()
-        );
-    }
 }

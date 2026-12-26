@@ -132,16 +132,9 @@ pub struct HookEntry {
     pub match_principal: Option<PrincipalId>,
     pub action: HookAction,
     pub priority: i32,
-    /// If `action` is a `HookBody::Kaish` body sourced from the
-    /// `hook_scripts` table at install time, the originating
-    /// `script_id` — provenance metadata. The body in `HookBody::Kaish`
-    /// is the snapshot taken at install; subsequent edits to the
-    /// source script do NOT propagate per
-    /// [[feedback_script_snapshot_on_instantiation]]. Persistence
-    /// writes both `hooks.action_kaish_body` (snapshot) and
-    /// `hooks.action_kaish_script_id` (provenance); they are no
-    /// longer mutually exclusive. `None` means "inline body, no
-    /// script provenance" — the original case.
+    /// Set on a hook loaded from a stored row that names the script its body
+    /// was copied from. Provenance only: `HookBody::Kaish` holds the body
+    /// that runs.
     pub kaish_script_id: Option<String>,
 }
 

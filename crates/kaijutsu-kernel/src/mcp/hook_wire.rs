@@ -23,10 +23,6 @@ pub enum HookActionWire {
     /// Owner cancellation stops evaluation and waits for cleanup without
     /// creating a new ask. Control chars in diagnostics are escaped.
     Kaish { body: String },
-    /// Snapshot a stored script when adding the hook. Later edits to that
-    /// script do not change installed hooks; re-add the hook to take a new
-    /// snapshot. Execution follows the inline kaish exit contract.
-    KaishScript { script_id: String },
     /// Read kaish source from this VFS path whenever the hook fires.
     /// Editing the file affects later invocations. The path need not exist
     /// when installing the hook; an unreadable path denies at invocation.
@@ -59,7 +55,6 @@ pub(crate) fn validate_action_for_phase(phase: McpHookPhase, action: &HookAction
             HookActionWire::BuiltinInvoke { .. }
             | HookActionWire::ShortCircuit { .. }
             | HookActionWire::Kaish { .. }
-            | HookActionWire::KaishScript { .. }
             | HookActionWire::KaishPath { .. }
             | HookActionWire::Ask { .. } => {
                 return Err(
@@ -74,53 +69,37 @@ pub(crate) fn validate_action_for_phase(phase: McpHookPhase, action: &HookAction
     Ok(())
 }
 
-/// Resolve a `HookActionWire` into a live action and, for `kaish_script`, the
-/// script id recorded on the entry. The script body is read now, so the hook
-/// keeps that snapshot.
-pub(crate) async fn build_hook_action(
+/// Resolve a `HookActionWire` into a live action.
+pub(crate) fn build_hook_action(
     broker: &Arc<Broker>,
     action: HookActionWire,
-) -> Result<(HookAction, Option<String>), String> {
+) -> Result<HookAction, String> {
     Ok(match action {
         HookActionWire::BuiltinInvoke { name } => {
             let hook = broker
                 .builtin_hooks()
                 .build(&name)
                 .ok_or_else(|| format!("unknown builtin hook '{name}'"))?;
-            (HookAction::Invoke(HookBody::Builtin { name, hook }), None)
+            HookAction::Invoke(HookBody::Builtin { name, hook })
         }
-        HookActionWire::Kaish { body } => (HookAction::Invoke(HookBody::Kaish(body)), None),
-        HookActionWire::KaishScript { script_id } => {
-            let body = broker.get_hook_script_body(&script_id).await.ok_or_else(|| {
-                format!(
-                    "hook script '{script_id}' not found; no stored script has that id"
-                )
-            })?;
-            (HookAction::Invoke(HookBody::Kaish(body)), Some(script_id))
-        }
-        HookActionWire::KaishPath { path } => {
-            (HookAction::Invoke(HookBody::KaishPath(path)), None)
-        }
-        HookActionWire::ShortCircuit { result_text, is_error } => (
+        HookActionWire::Kaish { body } => HookAction::Invoke(HookBody::Kaish(body)),
+        HookActionWire::KaishPath { path } => HookAction::Invoke(HookBody::KaishPath(path)),
+        HookActionWire::ShortCircuit { result_text, is_error } => {
             HookAction::ShortCircuit(crate::mcp::KernelToolResult {
                 is_error: is_error.unwrap_or(false),
                 content: vec![ToolContent::Text(result_text)],
                 structured: None,
-            }),
-            None,
-        ),
-        HookActionWire::Deny { reason } => (HookAction::Deny(reason), None),
+            })
+        }
+        HookActionWire::Deny { reason } => HookAction::Deny(reason),
         HookActionWire::Log { target, level } => {
             let level = parse_tracing_level(&level)?;
-            (
-                HookAction::Log(LogSpec {
-                    target: target.unwrap_or_else(|| "kaijutsu::hooks".to_string()),
-                    level,
-                }),
-                None,
-            )
+            HookAction::Log(LogSpec {
+                target: target.unwrap_or_else(|| "kaijutsu::hooks".to_string()),
+                level,
+            })
         }
-        HookActionWire::Ask { description } => (HookAction::Ask(AskSpec { description }), None),
+        HookActionWire::Ask { description } => HookAction::Ask(AskSpec { description }),
     })
 }
 

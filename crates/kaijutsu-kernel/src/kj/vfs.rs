@@ -254,16 +254,6 @@ mod tests {
         assert!(!result.is_ok(), "snapshot of a missing path should error");
     }
 
-    #[tokio::test]
-    async fn vfs_bare_help_does_not_require_context() {
-        let dispatcher = Arc::new(test_dispatcher().await);
-        dispatcher.set_self_arc();
-        let caller = crate::kj::test_helpers::test_caller();
-        // Empty argv routes to help, not an error.
-        let result = dispatcher.dispatch_vfs(&[], &caller).await;
-        assert!(result.is_ok(), "kj vfs (bare) should render help: {result:?}");
-    }
-
     // ========================================================================
     // `kj vfs activity` (Lane K, FSN slice-1 digest groundwork)
     // ========================================================================

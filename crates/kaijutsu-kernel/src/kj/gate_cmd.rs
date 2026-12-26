@@ -454,7 +454,8 @@ impl KjDispatcher {
                     }
                     Ok(Some(ch)) => match db.get_character_model(ch.principal_id) {
                         Ok(None) => Some(format!("{section} character `{gname}`: character has no model set")),
-                        _ => None,
+                        Ok(Some(_)) => None,
+                        Err(e) => Some(format!("{section} character `{gname}`: db error ({e})")),
                     },
                     Err(e) => Some(format!("{section} character `{gname}`: db error ({e})")),
                 })
@@ -1143,6 +1144,47 @@ mod tests {
         let clean = d.dispatch(&argv(&["gate", "check"]), &caller).await;
         assert!(clean.is_ok(), "{}", clean.message());
         assert!(!clean.message().contains("profile `custom-missing`"), "{}", clean.message());
+    }
+
+    /// A guardian whose model row cannot be read is reported, not passed over.
+    #[tokio::test]
+    async fn gate_check_warns_when_a_guardian_model_cannot_be_read() {
+        let d = test_dispatcher_rc().await;
+        let amy = test_reviewer_principal();
+        let root_ctx = register_context(&d, Some("amy"), None, amy);
+        let caller = KjCaller {
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
+        };
+        d.kernel_db()
+            .lock()
+            .insert_character(&crate::kernel_db::CharacterRow {
+                principal_id: kaijutsu_types::PrincipalId::new(),
+                name: "sentinel".into(),
+                rc_dir: Some("guardian".into()),
+                created_at: 0,
+                retired_at: None,
+                handoff_ctx: None,
+                root_ctx: None,
+                console_ctx: None,
+                mcp_hub_ctx: None,
+                root: false,
+            })
+            .unwrap();
+        let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);
+        d.kernel()
+            .vfs()
+            .write_all(std::path::Path::new(&gate_path), b"[guardian]\ncharacter = \"sentinel\"\n")
+            .await
+            .unwrap();
+        d.kernel_db().lock().conn_for_ledger().execute_batch("DROP TABLE character_models").unwrap();
+
+        let result = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(
+            result.message().contains("character `sentinel`: db error"),
+            "{}",
+            result.message()
+        );
     }
 
     #[tokio::test]

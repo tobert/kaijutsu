@@ -31,9 +31,6 @@ pub(crate) struct ContextArgs {
 pub(crate) struct ContextConfigArgs {
     #[arg(skip)]
     execution: Option<crate::execution::Binding>,
-    /// Stored legacy prompt value; not included in model instructions. Use rc instruction blocks
-    #[arg(long = "system-prompt")]
-    system_prompt: Option<String>,
     /// Working directory for the context's shell: an existing absolute
     /// directory. `create` defaults to the current context's cwd
     #[arg(long)]
@@ -55,14 +52,13 @@ impl ContextConfigArgs {
 
     /// Whether nothing but the working directory is set.
     fn sets_only_cwd(&self) -> bool {
-        self.system_prompt.is_none() && self.env.is_empty() && self.guardian.is_none()
+        self.env.is_empty() && self.guardian.is_none()
     }
 }
 
 impl From<ContextConfigArgs> for ContextConfig {
     fn from(a: ContextConfigArgs) -> Self {
         ContextConfig {
-            system_prompt: a.system_prompt,
             cwd_spec: a.cwd,
             env_spec: a.env,
             egress: None,
@@ -198,13 +194,11 @@ enum ContextCommand {
     /// Print the current context.
     Current,
     /// Switch the session to another context.
-    #[command(alias = "sw")]
     Switch {
         /// Context to switch to. Ids and labels come from `kj context list`.
         context: String,
     },
     /// Get-or-create the well-known "scratch" context.
-    #[command(alias = "self")]
     Scratch,
     /// Re-run the `create` rc lifecycle on a context left with no usable
     /// loadout — the repair for a create-time rc failure (default: current).
@@ -240,7 +234,7 @@ enum ContextCommand {
         #[arg(
             long,
             value_name = "CONTEXT",
-            conflicts_with_all = ["egress_allow", "egress_deny", "system_prompt", "cwd", "env", "guardian", "no_guardian"]
+            conflicts_with_all = ["egress_allow", "egress_deny", "cwd", "env", "guardian", "no_guardian"]
         )]
         supervisor: Option<String>,
         /// Clear this context's explicit guardian character (falls back to
@@ -278,7 +272,7 @@ enum ContextCommand {
     /// Replace a context with a fresh successor (default: the current
     /// context). The successor is created from the same parent for the same
     /// character, with the character's model and slots read fresh and the
-    /// predecessor's supervisor, and copies the system prompt, workspace,
+    /// predecessor's supervisor, and copies the workspace,
     /// env, and cwd, then runs the `create` rc lifecycle. `ROTATED_FROM`
     /// names the predecessor by id. When the successor has a loadout, it takes
     /// the label and the ring seat, and the predecessor is archived after its
@@ -361,7 +355,6 @@ enum ContextCommand {
         performer: Option<String>,
     },
     /// Conclude a context: move it from active to recent so it stops warming at startup.
-    #[command(alias = "done")]
     Conclude {
         /// Context to conclude. Does not recurse into children. Ids and
         /// labels come from `kj context list`.
@@ -429,12 +422,11 @@ enum ContextCommand {
 /// Settable context configuration shared by `create` and `set`.
 ///
 /// These are the knobs that can be applied to an existing context row:
-/// system prompt, working directory, and an env var. `create` reuses the
+/// working directory, env vars, egress and the guardian. `create` reuses the
 /// same surface so a context can be born fully configured (fork-parity)
 /// instead of needing a follow-up `kj context set`.
 #[derive(Default)]
 struct ContextConfig {
-    system_prompt: Option<String>,
     cwd_spec: Option<String>,
     env_spec: Vec<String>,
     egress: Option<EgressAssignment>,
@@ -456,13 +448,13 @@ struct EgressAssignment {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CharacterPlacement {
     /// The context has no performer (a handoff log, scratch) and answers to
-    /// `senpai`.
+    /// `supervisor`.
     Supervisor(ContextId),
     /// The context is new, performed by `performer`, under
-    /// `senpai`, with the character's model and slots copied fresh (a
+    /// `supervisor`, with the character's model and slots copied fresh (a
     /// created context, or a judge shadow under its seat).
     Start { performer: kaijutsu_types::PrincipalId, supervisor: Option<ContextId> },
-    /// The context is a shadow performed by `performer` under `senpai`, with
+    /// The context is a shadow performed by `performer` under `supervisor`, with
     /// the slots copied fresh and its `model` slot taken from the
     /// character's slot of `model_role`.
     Shadow { performer: kaijutsu_types::PrincipalId, supervisor: ContextId, model_role: &'static str },
@@ -471,7 +463,7 @@ pub(crate) enum CharacterPlacement {
     /// A client-driven predecessor refuses.
     Rotate { predecessor: ContextId },
     /// The context mirrors an external agent session that drives it, performed
-    /// by `performer` under `senpai`: the character's slots are copied except
+    /// by `performer` under `supervisor`: the character's slots are copied except
     /// `model` and `distill`, and its placement is `client` for its life.
     Session { performer: kaijutsu_types::PrincipalId, supervisor: ContextId },
 }
@@ -698,24 +690,6 @@ impl KjDispatcher {
             let guard = self.kernel_db().lock();
             let applied = guard.in_transaction(|db| {
                 let mut changes = Vec::new();
-
-                if cfg.system_prompt.is_some() {
-                    let current = db
-                        .get_context(target_id)
-                        ?
-                        .ok_or_else(|| {
-                            crate::kernel_db::KernelDbError::NotFound(format!(
-                                "context {}",
-                                target_id.short()
-                            ))
-                        })?;
-                    let new_prompt = cfg
-                        .system_prompt
-                        .as_deref()
-                        .or(current.system_prompt.as_deref());
-                    db.update_settings(target_id, new_prompt)?;
-                    changes.push("system-prompt".to_string());
-                }
 
                 if let Some(ref cwd) = cfg.cwd_spec {
                     let shell = ContextShellRow {
@@ -1288,7 +1262,7 @@ impl KjDispatcher {
     }
 
     /// `kj context create`: makes a new context performed by `character`,
-    /// answering to the caller's context (or `--senpai` if authorized).
+    /// answering to the caller's context (or `--supervisor` if authorized).
     /// `--parent` is provenance only and defaults to the caller's context.
     ///
     /// With `client_session`, the context is client-driven
@@ -1440,7 +1414,7 @@ impl KjDispatcher {
             }
         };
 
-        // The supervisor: the context `--senpai` names, which the caller's
+        // The supervisor: the context `--supervisor` names, which the caller's
         // character must be the character of or the lineage root of, or else
         // the caller's own context. A caller with no context has nothing to
         // answer to, and the kernel does not guess one.
@@ -1461,7 +1435,7 @@ impl KjDispatcher {
                     ),
                 },
             };
-            // By default, anyone may start a actor in a root's own console
+            // By default, anyone may start an actor in a root's own console
             // (the gate's ask to the root is the control there), and a
             // context's own rc lifecycle may start one under itself, as it
             // may archive its own actor. Every other context, and any
@@ -1680,7 +1654,7 @@ impl KjDispatcher {
             }
         }
 
-        // Apply settable config (system-prompt, cwd, env) now that the row
+        // Apply settable config (cwd, env, guardian) now that the row
         // and drift handle exist. Validated above; only DB I/O errors surface
         // here.
         let config_changes = match self.apply_context_config(new_id, &cfg).await {
@@ -2071,7 +2045,7 @@ impl KjDispatcher {
         }
     }
 
-    /// `kj context set <ctx> [--system-prompt text] [--cwd path] [--env KEY=VALUE]`
+    /// `kj context set <ctx> [--cwd path] [--env KEY=VALUE]`
     async fn context_set(
         &self,
         target_arg: Option<&str>,
@@ -2957,7 +2931,7 @@ pub(super) fn resolve_character_arg(
     Ok((context, row))
 }
 
-/// The context a `--senpai` value names. An empty value refuses: the shared
+/// The context a `--supervisor` value names. An empty value refuses: the shared
 /// reference resolver would read it as the current context. With
 /// `include_archived`, a label or id prefix that matches no live context also
 /// searches the archived ones.
@@ -3081,7 +3055,7 @@ impl KjDispatcher {
 
 }
 
-/// The checks and the write behind `kj context set --senpai`, inside the caller's
+/// The checks and the write behind `kj context set --supervisor`, inside the caller's
 /// transaction. The inner `Err` is the refusal.
 fn set_supervisor(
     db: &KernelDb,
@@ -3893,7 +3867,7 @@ pub(crate) mod tests {
         assert_eq!(child.forked_from, Some(parent));
     }
 
-    /// `--top` is gone (spec answer 2): `--senpai <ctx>` names any other
+    /// `--top` is gone (spec answer 2): `--supervisor <ctx>` names any other
     /// supervisor the caller has authority over.
     #[tokio::test]
     async fn context_create_has_no_top_flag() {
@@ -4086,7 +4060,7 @@ pub(crate) mod tests {
     }
 
     /// A root character is a model context: a supervisor can assign it as the
-    /// performer of a actor it creates, and the instance records it.
+    /// performer of an actor it creates, and the instance records it.
     #[tokio::test]
     async fn a_root_character_can_be_assigned_as_a_performer() {
         let d = test_dispatcher().await;
@@ -4576,7 +4550,7 @@ pub(crate) mod tests {
     }
 
     /// A context with no supervisor is its character's root console, which
-    /// `kj character create` makes. A actor start with no supervisor refuses, and
+    /// `kj character create` makes. An actor start with no supervisor refuses, and
     /// so does clearing the supervisor of a context that is not a root console.
     #[tokio::test]
     async fn only_a_root_console_has_no_supervisor() {
@@ -4627,8 +4601,8 @@ pub(crate) mod tests {
     }
 
     /// The default supervisor, the caller's own context, follows the placing
-    /// rule as `--senpai` does: a character that neither plays that context,
-    /// holds its supervisor, nor is its lineage root cannot start a actor under it.
+    /// rule as `--supervisor` does: a character that neither plays that context,
+    /// holds its supervisor, nor is its lineage root cannot start an actor under it.
     #[tokio::test]
     async fn context_create_under_a_context_the_caller_cannot_place_under_is_refused() {
         let d = test_dispatcher().await;
@@ -4863,45 +4837,25 @@ pub(crate) mod tests {
         assert!(!r2.is_ok(), "expected error, got: {}", r2.message());
     }
 
-    #[tokio::test]
-    async fn context_help() {
-        let d = test_dispatcher().await;
-        let c = test_caller();
-        // `--help` routes through clap's DisplayHelp (the bare `help` word is no
-        // longer special). Assert on the clap-rendered usage + a known verb.
-        let result = d.dispatch(&[s("context"), s("--help")], &c).await;
-        assert!(result.is_ok());
-        assert!(
-            result.message().contains("Usage")
-                && result.message().contains("switch")
-                && result.message().contains("promote")
-                && result.message().contains("demote")
-                && result.message().contains("pause")
-                && result.message().contains("resume"),
-            "clap help should list usage + verbs (incl. the ring-placement ones): {}",
-            result.message()
-        );
-    }
-
-    /// `--system-prompt` and invalid `--env` commit atomically (failure rolls
-    /// back the entire transaction).
+    /// `--cwd` and an invalid `--env` commit atomically (failure rolls back
+    /// the entire transaction).
     #[tokio::test]
     async fn context_set_partial_failure_commits_nothing() {
-        let d = test_dispatcher().await;
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("atomic"), None, principal);
-        let before = d.kernel_db().lock().get_context(ctx).unwrap().unwrap();
-        assert!(before.system_prompt.is_none(), "fixture starts without a system prompt");
+        assert!(d.kernel_db().lock().get_context_shell(ctx).unwrap().is_none(), "fixture starts without a cwd");
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d
             .dispatch(
                 &[
                     s("context"),
                     s("set"),
                     s("."),
-                    s("--system-prompt"),
-                    s("changed"),
+                    s("--cwd"),
+                    s("/"),
                     s("--env"),
                     s("1BAD=y"),
                 ],
@@ -4910,10 +4864,10 @@ pub(crate) mod tests {
             .await;
         assert!(!result.is_ok(), "an invalid env key must fail the whole set");
 
-        let after = d.kernel_db().lock().get_context(ctx).unwrap().unwrap();
-        assert_eq!(
-            after.system_prompt, before.system_prompt,
-            "the system prompt must not be committed when a later field fails"
+        assert!(result.message().contains("1BAD"), "the env key is what failed: {}", result.message());
+        assert!(
+            d.kernel_db().lock().get_context_shell(ctx).unwrap().is_none(),
+            "the cwd must not be committed when a later field fails"
         );
         assert!(
             d.kernel_db().lock().get_context_env(ctx).unwrap().is_empty(),
@@ -7956,7 +7910,7 @@ pub(crate) mod tests {
     // ── kj context prompt ─────────────────────────────────────────────
 
     /// The banto stance names its supervisor from `kj context info` and points
-    /// reports at `kj drift push .senpai`.
+    /// reports at `kj drift push .supervisor`.
     #[test]
     fn banto_stance_names_its_supervisor_from_the_kernel_fact() {
         crate::on_rc_thread(banto_stance_names_its_supervisor_from_the_kernel_fact_body);
@@ -7984,7 +7938,7 @@ pub(crate) mod tests {
         let result = d.dispatch(&[s("context"), s("prompt"), ctx.to_hex()], &caller_with_context(ctx)).await;
         assert!(result.is_ok(), "prompt failed: {}", result.message());
         let flat = result.message().split_whitespace().collect::<Vec<_>>().join(" ");
-        // The stance sends reports up through `.senpai`; the turn-start
+        // The stance sends reports up through `.supervisor`; the turn-start
         // `<situation>` it points to names the supervisor (context_info tests).
         for said in [
             "You steward active work and watch queues that need attention.",

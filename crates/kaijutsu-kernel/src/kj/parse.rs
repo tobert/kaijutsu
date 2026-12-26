@@ -1,32 +1,5 @@
 //! Shared argument parsing helpers for kj commands.
 
-/// Extract a named argument value from argv (e.g., `--name foo`).
-///
-/// Checks multiple flag variants and returns the value immediately following.
-pub fn extract_named_arg(argv: &[String], names: &[&str]) -> Option<String> {
-    for (i, arg) in argv.iter().enumerate() {
-        if names.contains(&arg.as_str()) {
-            return argv.get(i + 1).cloned();
-        }
-    }
-    None
-}
-
-/// Remove a named argument and its value from argv in-place.
-pub fn strip_named_arg(argv: &mut Vec<String>, names: &[&str]) {
-    let mut i = 0;
-    while i < argv.len() {
-        if names.contains(&argv[i].as_str()) {
-            argv.remove(i);
-            if i < argv.len() {
-                argv.remove(i);
-            }
-        } else {
-            i += 1;
-        }
-    }
-}
-
 /// Options end at `--`. The remaining words are operands, even on replay.
 pub fn has_flag(argv: &[String], names: &[&str]) -> bool {
     argv.iter().take_while(|a| *a != "--").any(|a| names.contains(&a.as_str()))
@@ -34,8 +7,7 @@ pub fn has_flag(argv: &[String], names: &[&str]) -> bool {
 
 /// Remove every occurrence of a **bare** boolean flag from argv in-place.
 ///
-/// Unlike [`strip_named_arg`] this consumes only the flag token itself, never
-/// the argument that follows it — so `kj context archive --confirm doomed`
+/// It consumes only the flag token itself, never the argument that follows it — so `kj context archive --confirm doomed`
 /// keeps `doomed` as a positional.
 pub fn strip_flag(argv: &mut Vec<String>, names: &[&str]) {
     let mut operands = false;
@@ -64,21 +36,6 @@ pub fn verb_declares_json(argv: &[String]) -> bool {
     descended && current.get_arguments().any(|a| a.get_id().as_str() == "json")
 }
 
-/// Extract all instances of a repeatable named argument.
-///
-/// e.g., `--path /a --path /b` → `vec!["/a", "/b"]`
-pub fn extract_all_named_args(argv: &[String], names: &[&str]) -> Vec<String> {
-    let mut values = Vec::new();
-    for (i, arg) in argv.iter().enumerate() {
-        if names.contains(&arg.as_str())
-            && let Some(val) = argv.get(i + 1)
-        {
-            values.push(val.clone());
-        }
-    }
-    values
-}
-
 /// Keep `kj help`, `kj context help` and an extra `help` after a complete
 /// command as shortcuts. Give clap first choice: a positional, flag value
 /// or trailing message that accepts `help` must reach its handler unchanged.
@@ -105,36 +62,10 @@ mod tests {
     }
 
     #[test]
-    fn extract_named_arg_found() {
-        let argv = vec![s("--name"), s("foo"), s("--other"), s("bar")];
-        assert_eq!(extract_named_arg(&argv, &["--name", "-n"]), Some(s("foo")));
-    }
-
-    #[test]
-    fn extract_named_arg_not_found() {
-        let argv = vec![s("--other"), s("bar")];
-        assert_eq!(extract_named_arg(&argv, &["--name"]), None);
-    }
-
-    #[test]
-    fn strip_named_arg_removes() {
-        let mut argv = vec![s("fork"), s("--name"), s("foo"), s("--prompt"), s("hi")];
-        strip_named_arg(&mut argv, &["--name"]);
-        assert_eq!(argv, vec![s("fork"), s("--prompt"), s("hi")]);
-    }
-
-    #[test]
     fn has_flag_works() {
         let argv = vec![s("--tree"), s("--verbose")];
         assert!(has_flag(&argv, &["--tree", "-t"]));
         assert!(!has_flag(&argv, &["--quiet"]));
-    }
-
-    #[test]
-    fn extract_all_named_args_repeatable() {
-        let argv = vec![s("--path"), s("/a"), s("--path"), s("/b"), s("other")];
-        let vals = extract_all_named_args(&argv, &["--path"]);
-        assert_eq!(vals, vec![s("/a"), s("/b")]);
     }
 
     #[test]

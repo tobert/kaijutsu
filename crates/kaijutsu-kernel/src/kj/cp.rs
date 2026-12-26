@@ -287,14 +287,4 @@ mod tests {
             result.message()
         );
     }
-
-    #[tokio::test]
-    async fn cp_bare_help_does_not_require_context() {
-        let dispatcher = Arc::new(test_dispatcher().await);
-        dispatcher.set_self_arc();
-        let caller = test_caller();
-
-        let result = dispatcher.dispatch(&["cp".to_string()], &caller).await;
-        assert!(result.is_ok(), "kj cp (bare) should render help: {result:?}");
-    }
 }

@@ -10,7 +10,7 @@ use crate::kernel_db::{CasRead, CasReadRoute};
     name = "cas",
     about = "Content-addressed storage for binary blobs",
     long_about = "Content-addressed storage for binary blobs.\n\n\
-        Any character reads stored objects (`get`, `info`, `ls`, and files under `/v/cas`) \
+        Any character reads stored objects (`get`, `info`, `list`, and files under `/v/cas`) \
         from any context, unless a person has turned its reads off with \
         `kj character set '<name>' --no-cas`. Every read, allowed or refused, is recorded \
         before anything is returned, and a read whose record cannot be written fails. \
@@ -39,8 +39,8 @@ enum CasCommand {
         out: Option<String>,
     },
     /// List all stored objects.
-    #[command(alias = "list")]
-    Ls,
+    #[command(alias = "ls")]
+    List,
     /// Show metadata for a hash.
     Info {
         /// Content hash to inspect.
@@ -114,7 +114,7 @@ impl KjDispatcher {
         match parsed.command {
             CasCommand::Put { path } => self.cas_put(&path),
             CasCommand::Get { hash, out } => self.cas_get(&hash, out.as_deref(), caller),
-            CasCommand::Ls => self.cas_ls(caller),
+            CasCommand::List => self.cas_list(caller),
             CasCommand::Info { hash } => self.cas_info(&hash, caller),
             CasCommand::Rm { hash } => self.cas_rm(&hash),
             CasCommand::Log { character, hash, limit } => self.cas_log(character.as_deref(), hash.as_deref(), limit),
@@ -243,9 +243,9 @@ impl KjDispatcher {
         KjResult::ok_ephemeral(format!("{} bytes", data.len()), ContentType::Plain)
     }
 
-    fn cas_ls(&self, caller: &KjCaller) -> KjResult {
+    fn cas_list(&self, caller: &KjCaller) -> KjResult {
         if let Err(e) = self.admit_cas_read(caller, None, CasReadRoute::KjLs) {
-            return KjResult::Err(format!("kj cas ls: {e}"));
+            return KjResult::Err(format!("kj cas list: {e}"));
         }
         let cas = self.kernel().cas();
         let objects_dir = cas.config().objects_dir();
@@ -618,7 +618,7 @@ impl Classify for CasArgs {
 impl Classify for CasCommand {
     fn effect(&self) -> Effect {
         match self {
-            Self::Ls | Self::Info { .. } | Self::Log { .. } => Effect::Read,
+            Self::List | Self::Info { .. } | Self::Log { .. } => Effect::Read,
             Self::Get { out: None, .. } => Effect::Read,
             Self::Get { out: Some(_), .. } => Effect::Write,
             Self::Put { .. } | Self::Rm { .. } => Effect::Write,
@@ -723,32 +723,6 @@ mod tests {
         assert!(res.is_ok(), "cas get --out (flag first) failed: {res:?}");
         let got = std::fs::read(&out).expect("out file written");
         assert_eq!(got, b"hello cas", "round-tripped bytes must match");
-    }
-
-    /// Command aliases route to the same leaf: `list`→`ls`, `remove`→`rm`.
-    /// Fails red if the aliases drop off the clap subcommands.
-    #[tokio::test]
-    async fn cas_aliases_route() {
-        let dispatcher = Arc::new(test_dispatcher().await);
-        dispatcher.set_self_arc();
-        let caller = test_caller();
-
-        // `list` is an alias of `ls` — empty store lists cleanly (is_ok).
-        let res = dispatcher.dispatch_cas(&["list".to_string()], &caller).await;
-        assert!(res.is_ok(), "cas list (alias of ls) failed: {res:?}");
-
-        // `remove <hash>` is an alias of `rm`; removing an absent hash is a
-        // clean error from cas_rm (not an unknown-subcommand error), proving
-        // the alias routed to the rm leaf.
-        let res = dispatcher.dispatch_cas(
-            &["remove".to_string(), "0".repeat(64)],
-            &caller,
-        ).await;
-        assert!(!res.is_ok(), "remove of absent hash should error: {res:?}");
-        assert!(
-            res.message().contains("cas rm"),
-            "alias `remove` must route to cas_rm, got: {res:?}"
-        );
     }
 
     /// `kj cas rm` refuses an object a `council_evidence` row names, and

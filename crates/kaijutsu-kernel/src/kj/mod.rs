@@ -361,7 +361,7 @@ impl KjResult {
     }
 
     /// Ephemeral result with structured data attached. Used for surfaces
-    /// (e.g. `kj cas ls`) where the human text is for the kj prompt only
+    /// (e.g. `kj cas list`) where the human text is for the kj prompt only
     /// but the data array remains useful for kaish iteration. Hydration
     /// treats it as [`Self::ok_ephemeral`] does.
     pub fn ok_ephemeral_with_data(
@@ -636,6 +636,18 @@ impl KjDispatcher {
         if let Ok(effect::Effect::Destroy) = effect::classify(argv)
             && !caller.confirmed
         {
+            // A caller who may not remove is told so, not asked to confirm.
+            // The handlers check the same capability on the confirmed run.
+            let operator_verb = match cmd {
+                "preset" => Some("preset"),
+                "workspace" | "ws" => Some("workspace"),
+                _ => None,
+            };
+            if let Some(verb) = operator_verb
+                && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, verb)
+            {
+                return denied;
+            }
             let (command, target) = match effect::leaf_path(argv) {
                 Some((path, target)) => (format!("kj {path}"), target.unwrap_or_default()),
                 None => (format!("kj {cmd}"), String::new()),
@@ -3014,5 +3026,65 @@ mod house_verb_tests {
         for hidden in ["rc", "binding", "config", "transport", "system", "backend"] {
             assert!(!listed.iter().any(|v| v == hidden), "senpai help still lists house verb {hidden}");
         }
+    }
+}
+
+#[cfg(test)]
+mod verb_help_table_tests {
+    use super::test_helpers::*;
+    use super::*;
+
+    /// Bare `kj <verb>` does something other than print help.
+    const BARE_ACTS: &[&str] = &[
+        "binding", "decide", "drive", "fork", "interrupt", "models", "ping", "skill", "stage",
+        "synth", "transport", "wait", "whoami",
+    ];
+    /// `kj <verb> --help` is refused in a shell that has joined no context.
+    const HELP_NEEDS_CONTEXT: &[&str] = &[
+        "cache", "council", "decide", "drift", "drive", "fork", "interrupt", "ping", "session",
+        "stage", "synth", "system", "wait", "watch", "xr",
+    ];
+    /// Not answered by `dispatch` for a privileged joined caller: `synth` runs
+    /// in the shell builtin, and `decide` refuses a privileged caller.
+    const HELP_ELSEWHERE: &[&str] = &["decide", "synth"];
+
+    fn is_help(result: &KjResult) -> bool {
+        matches!(result, KjResult::Ok { ephemeral: true, .. }) && result.message().contains("Usage:")
+    }
+
+    #[tokio::test]
+    async fn every_verb_answers_bare_and_help() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let ctx = register_context(&d, Some("help-table"), None, kaijutsu_types::PrincipalId::new());
+        let mut joined = caller_with_context(ctx);
+        joined.privileged = true;
+        let unjoined = KjCaller::new(crate::invocation::Invocation::new(
+            kaijutsu_types::PrincipalId::new(), None, kaijutsu_types::SessionId::new(),
+        ));
+
+        let mut wrong = Vec::new();
+        for verb in kj_command().get_subcommands().map(|sub| sub.get_name().to_string()) {
+            let name = verb.as_str();
+            let bare = vec![verb.clone()];
+            let help = vec![verb.clone(), "--help".to_string()];
+
+            if !HELP_ELSEWHERE.contains(&name) && !is_help(&d.dispatch(&help, &joined).await) {
+                wrong.push(format!("joined `kj {name} --help` printed no help"));
+            }
+            if !BARE_ACTS.contains(&name) && !is_help(&d.dispatch(&bare, &joined).await) {
+                wrong.push(format!("joined bare `kj {name}` printed no help"));
+            }
+            let answered = is_help(&d.dispatch(&help, &unjoined).await);
+            if answered == HELP_NEEDS_CONTEXT.contains(&name) {
+                wrong.push(format!("unjoined `kj {name} --help`: help printed = {answered}"));
+            }
+            if !BARE_ACTS.contains(&name) && !HELP_NEEDS_CONTEXT.contains(&name)
+                && !is_help(&d.dispatch(&bare, &unjoined).await)
+            {
+                wrong.push(format!("unjoined bare `kj {name}` printed no help"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

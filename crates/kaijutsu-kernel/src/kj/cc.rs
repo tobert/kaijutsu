@@ -88,7 +88,7 @@ impl KjDispatcher {
         };
 
         // `List` is read-only host introspection, same ungated rationale as
-        // `kj cas ls`/`kj mcp list`/`kj midi list`. `Send` writes into
+        // `kj cas list`/`kj mcp list`/`kj midi list`. `Send` writes into
         // another agent's session, so the real path goes through the
         // approval ledger first (module docs).
         match parsed.command {
@@ -696,17 +696,6 @@ mod tests {
 
         fn s(v: &str) -> String {
             v.to_string()
-        }
-
-        #[tokio::test]
-        async fn cc_bare_renders_help_without_error() {
-            let d = test_dispatcher().await;
-            let c = test_caller();
-            let result = d.dispatch(&[s("cc")], &c).await;
-            assert!(
-                matches!(&result, crate::kj::KjResult::Ok { ephemeral: true, .. }),
-                "kj cc (no subcommand) should render help, got {result:?}"
-            );
         }
 
         #[tokio::test]

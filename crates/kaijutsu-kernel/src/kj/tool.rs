@@ -522,7 +522,7 @@ mod tests {
         assert!(r.message().contains("may load tools into it"), "{}", r.message());
         assert_eq!(block_count(&d, stranger), before);
 
-        // A actor cannot load into its supervisor either.
+        // An actor cannot load into its supervisor either.
         let r = d.dispatch(&argv(&["tool", "load", "-c", "senpai", "shell"]), &actor_caller).await;
         assert!(!r.is_ok(), "{}", r.message());
     }

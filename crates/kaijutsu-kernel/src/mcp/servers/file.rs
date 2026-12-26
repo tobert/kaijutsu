@@ -297,13 +297,14 @@ impl McpServerLike for FileToolsServer {
                     },
                     None => cwd.to_string_lossy().into_owned(),
                 };
-                let search_root = match glob_path.static_prefix() {
-                    Some(prefix) => {
-                        let mut root = std::path::PathBuf::from(&base);
-                        root.push(prefix);
-                        root
-                    }
-                    None => std::path::PathBuf::from(&base),
+                // The walk starts in the pattern's literal directories and
+                // matches the rest of the pattern beneath them.
+                let (prefix, glob_path) = glob_path.split_static_dir();
+                // Resolved, so the workspace check below sees where a prefix
+                // with `..` leads and not the path it was written as.
+                let search_root = match resolve_str(std::path::Path::new(&base), &prefix.to_string_lossy()) {
+                    Ok(root) => std::path::PathBuf::from(root),
+                    Err(e) => return Ok(from_exec_result(ExecResult::failure(1, e.to_string()))),
                 };
                 // Checked on `search_root`, NOT on `base`: `PathBuf::push`
                 // REPLACES the whole path when the pushed component is
@@ -1284,6 +1285,7 @@ mod tests {
             ("read", serde_json::json!({ "path": "/tmp/out/a.txt" }), outside),
             ("view_image", serde_json::json!({ "path": "/tmp/out/a.png" }), outside),
             ("glob", serde_json::json!({ "pattern": "*.txt", "path": "/tmp/out" }), outside),
+            ("glob", serde_json::json!({ "pattern": "../out/*.txt", "path": "/tmp/ro" }), outside),
             ("edit", edit("/tmp/out/a.txt"), outside),
             ("write", write("/tmp/out/a.txt"), outside),
             ("edit", edit("/tmp/ro/a.txt"), read_only),
@@ -1294,6 +1296,11 @@ mod tests {
             let text = format!("{:?}", result.content);
             assert!(result.is_error && text.contains(refusal), "{tool} {args}: {text}");
         }
+
+        // `..` behind a wildcard names no directory the walk visits.
+        let hidden = serde_json::json!({ "pattern": "*/../../out/*.txt", "path": "/tmp/ro" });
+        let result = call_with_ctx(&broker, "glob", hidden, &ctx).await;
+        assert!(!format!("{:?}", result.content).contains("/out/"), "{:?}", result.content);
 
         for path in ["/tmp/ro/a.txt", "/tmp/out/a.txt"] {
             assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"before\n", "{path}");
@@ -1701,16 +1708,47 @@ mod tests {
         );
     }
 
+    /// A pattern with literal leading directories matches beneath them, with
+    /// or without a wildcard, and at any depth after the prefix.
+    #[tokio::test]
+    async fn glob_matches_behind_a_literal_prefix() {
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        for dir in ["/tmp/ro", "/tmp/ro/deep"] {
+            vfs.mkdir(std::path::Path::new(dir), 0o755).await.unwrap();
+        }
+        for file in ["/tmp/top.txt", "/tmp/ro/a.txt", "/tmp/ro/deep/b.txt"] {
+            vfs.create(std::path::Path::new(file), 0o644).await.unwrap();
+        }
+        let cache = Arc::new(FileDocumentCache::new(
+            shared_block_store(PrincipalId::system()), vfs.clone(), test_kernel_db(),
+        ));
+        let broker = Arc::new(Broker::new());
+        broker.register(Arc::new(file_server(cache, vfs)), InstancePolicy::default()).await.unwrap();
+
+        for (pattern, found) in [
+            ("ro/*.txt", &["/tmp/ro/a.txt"][..]),
+            ("ro/deep/*.txt", &["/tmp/ro/deep/b.txt"]),
+            ("ro/**/*.txt", &["/tmp/ro/a.txt", "/tmp/ro/deep/b.txt"]),
+            ("ro/a.txt", &["/tmp/ro/a.txt"]),
+            ("top.txt", &["/tmp/top.txt"]),
+        ] {
+            let res = call(&broker, "glob", serde_json::json!({ "pattern": pattern, "path": "/tmp" })).await;
+            let text = text_of(&res);
+            let paths: Vec<&str> = text.lines().filter(|line| line.starts_with('/')).collect();
+            assert_eq!(paths, found, "{pattern}: {text}");
+        }
+    }
+
     /// An absolute *pattern* must not escape the given `path`.
     ///
     /// `PathBuf::push` replaces the whole path when handed an absolute
-    /// component, so if `static_prefix()` ever returned one, the base would
+    /// component, so if `split_static_dir()` ever returned one, the base would
     /// silently become `/` — which is why the guard sits on `search_root`
-    /// rather than on `base`. Checked against kaish-glob 0.13: it never
-    /// does. `/etc/*.conf` yields `Some("etc")` (leading slash stripped) and
-    /// `/**/*.rs`, `/*`, `/**` all yield `None`. This test pins that
-    /// assumption, so a future kaish-glob that starts returning absolute
-    /// prefixes fails here instead of quietly widening every walk.
+    /// rather than on `base`. It drops the anchor: `/etc/*.conf` yields `etc`
+    /// and `/**/*.rs` yields an empty directory. This test pins that, so a
+    /// future kaish-glob that returns an absolute directory fails here instead
+    /// of quietly widening every walk.
     #[tokio::test]
     async fn an_absolute_pattern_does_not_escape_the_given_path() {
         let (broker, _cache) = broker_with_file("/tmp/d.rs", "fn main() {}\n").await;
