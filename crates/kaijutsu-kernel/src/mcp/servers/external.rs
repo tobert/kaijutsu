@@ -456,6 +456,11 @@ fn propagate_host_env(cmd: &mut Command) {
 /// signal (`PR_SET_PDEATHSIG(SIGKILL)`).
 /// `kill_on_drop` stays as a secondary, weaker backstop — it only fires on a
 /// clean in-process `Drop`, which a crash or `kill -9` never triggers.
+///
+/// Stdio MCP servers intentionally stay in the `service/` cgroup alongside the
+/// server rather than migrating into `exec/`: an `exec/` OOM or teardown must
+/// not take down shared MCP servers. Revisit if an MCP server becomes
+/// memory-heavy.
 fn harden_child_command(cmd: &mut Command) {
     // Backstop only: kills the child if this process cleanly drops the
     // `Child` (e.g. a panic unwind reaches a live `RunningService`/
