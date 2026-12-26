@@ -219,6 +219,17 @@ impl LocalBackend {
         Ok(())
     }
 
+    /// A `..` that follows a missing name survives resolution, and nothing
+    /// can say where it leads: creating the missing parents would create
+    /// them inside a link's target and then climb beside it. The host answers
+    /// such a path `ENOENT`, so refuse it before any I/O.
+    fn refuse_unresolved_parent(resolved: &Path, asked: &Path) -> VfsResult<()> {
+        if resolved.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(VfsError::not_found(asked.display().to_string()));
+        }
+        Ok(())
+    }
+
     /// Resolve a relative path to an absolute path within the root.
     ///
     /// Returns an error if the path escapes the root (via `..`).
@@ -256,6 +267,7 @@ impl LocalBackend {
         .await
         .map_err(|e| VfsError::other(format!("resolve: blocking task join failed: {e}")))?;
 
+        Self::refuse_unresolved_parent(&canonical, path)?;
         // Verify we haven't escaped the root
         if !canonical.starts_with(&canonical_root) {
             return Err(VfsError::path_escapes_root(format!(
@@ -302,6 +314,7 @@ impl LocalBackend {
         .await
         .map_err(|e| VfsError::other(format!("resolve_nofollow: blocking task join failed: {e}")))?;
 
+        Self::refuse_unresolved_parent(&resolved, path)?;
         if !resolved.starts_with(&canonical_root) {
             return Err(VfsError::path_escapes_root(format!(
                 "{} is not under {}",
