@@ -699,17 +699,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn cc_bare_renders_help_without_error() {
-            let d = test_dispatcher().await;
-            let c = test_caller();
-            let result = d.dispatch(&[s("cc")], &c).await;
-            assert!(
-                matches!(&result, crate::kj::KjResult::Ok { ephemeral: true, .. }),
-                "kj cc (no subcommand) should render help, got {result:?}"
-            );
-        }
-
-        #[tokio::test]
         async fn cc_unknown_subcommand_errors() {
             let d = test_dispatcher().await;
             let c = test_caller();

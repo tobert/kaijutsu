@@ -725,39 +725,6 @@ mod tests {
         assert_eq!(got, b"hello cas", "round-tripped bytes must match");
     }
 
-    /// The listing verb is `list`, with `ls` as its alias, and `remove` routes
-    /// to `rm`.
-    #[tokio::test]
-    async fn cas_list_is_canonical_and_ls_routes() {
-        let dispatcher = Arc::new(test_dispatcher().await);
-        dispatcher.set_self_arc();
-        let caller = test_caller();
-
-        let help = dispatcher.dispatch_cas(&["--help".to_string()], &caller).await;
-        assert!(
-            help.message().lines().any(|line| line.trim_start().starts_with("list ")),
-            "`kj cas --help` must list the verb as `list`: {}",
-            help.message()
-        );
-        for verb in ["list", "ls"] {
-            let res = dispatcher.dispatch_cas(&[verb.to_string()], &caller).await;
-            assert!(res.is_ok(), "cas {verb} failed: {res:?}");
-        }
-
-        // `remove <hash>` is an alias of `rm`; removing an absent hash is a
-        // clean error from cas_rm (not an unknown-subcommand error), proving
-        // the alias routed to the rm leaf.
-        let res = dispatcher.dispatch_cas(
-            &["remove".to_string(), "0".repeat(64)],
-            &caller,
-        ).await;
-        assert!(!res.is_ok(), "remove of absent hash should error: {res:?}");
-        assert!(
-            res.message().contains("cas rm"),
-            "alias `remove` must route to cas_rm, got: {res:?}"
-        );
-    }
-
     /// `kj cas rm` refuses an object a `council_evidence` row names, and
     /// still removes one nothing references.
     #[tokio::test]

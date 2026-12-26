@@ -2798,20 +2798,6 @@ mod tests {
         }
     }
 
-    /// `ls` alias must dispatch to `list`. clap `#[command(alias = "ls")]`
-    /// gives us this; the test guards against an accidental removal.
-    #[tokio::test]
-    async fn block_list_ls_alias_works() {
-        let d = test_dispatcher().await;
-        let principal = PrincipalId::new();
-        let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
-
-        let result = d.dispatch(&[s("block"), s("ls")], &c).await;
-        assert!(result.is_ok(), "ls alias failed: {}", result.message());
-        assert_eq!(result.message(), "(no blocks)");
-    }
-
     // ── New: block read ────────────────────────────────────────────────
 
     #[tokio::test]

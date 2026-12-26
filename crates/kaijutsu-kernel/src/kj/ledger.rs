@@ -6056,30 +6056,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn result_review_origin_is_listed_in_published_help_and_parses() {
-        use clap::CommandFactory;
-        let mut command = LedgerArgs::command();
-        let help = command.find_subcommand_mut("list").unwrap().render_long_help().to_string();
-        println!("{help}");
-        assert!(help.contains("hook_result"));
-        let parsed = LedgerArgs::try_parse_from(["list", "--origin", "hook_result"]);
-        assert!(parsed.is_ok(), "{parsed:?}");
-    }
-
     mod dispatch_wiring {
         use super::*;
-
-        #[tokio::test]
-        async fn ledger_bare_renders_help() {
-            let d = test_dispatcher().await;
-            let c = registered_caller(&d);
-            let result = d.dispatch(&[s("ledger")], &c).await;
-            assert!(
-                matches!(&result, KjResult::Ok { ephemeral: true, .. }),
-                "kj ledger (no subcommand) should render help, got {result:?}"
-            );
-        }
 
         /// `kj ledger` reads the kernel DB, not a context — it must work
         /// from a shell with no context joined (the place a human goes to

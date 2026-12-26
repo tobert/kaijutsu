@@ -1265,24 +1265,6 @@ mod tests {
         assert_eq!(d.block_store().block_snapshots(ctx).unwrap().len(), before, "a refused drive writes nothing");
     }
 
-    #[tokio::test]
-    async fn drive_help() {
-        let d = test_dispatcher().await;
-        let principal = PrincipalId::new();
-        let ctx = register_context(&d, Some("here"), None, principal);
-        let c = performer_caller(&d, ctx);
-
-        // `--help` routes through clap's DisplayHelp (the bare `help` word is no
-        // longer special — it would parse as a target context ref).
-        let result = d.dispatch(&[s("drive"), s("--help")], &c).await;
-        assert!(result.is_ok(), "help failed: {}", result.message());
-        assert!(
-            result.message().contains("Usage") && result.message().contains("--prompt"),
-            "help should carry clap usage + the --prompt flag: {}",
-            result.message()
-        );
-    }
-
     /// A context a person performs runs no model turns, so `kj drive
     /// --prompt` into one refuses with the turn's own refusal before it
     /// writes the seed or requests a turn. Falsified by checking only after

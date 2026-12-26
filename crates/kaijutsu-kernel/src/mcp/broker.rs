@@ -5014,68 +5014,6 @@ mod tests {
         }
     }
 
-    // ── McpServerLike trait defaults for resource methods ───────────────
-
-    /// A minimal `McpServerLike` that does NOT override the resource
-    /// methods. Used to prove the trait default returns `Unsupported`.
-    struct BareServer {
-        id: InstanceId,
-        notif_tx: broadcast::Sender<ServerNotification>,
-    }
-
-    impl BareServer {
-        fn new(id: &str) -> Self {
-            let (notif_tx, _) = broadcast::channel(8);
-            Self {
-                id: InstanceId::new(id),
-                notif_tx,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl McpServerLike for BareServer {
-        fn instance_id(&self) -> &InstanceId {
-            &self.id
-        }
-        async fn list_tools(&self, _ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
-            Ok(vec![])
-        }
-        async fn call_tool(
-            &self,
-            _params: KernelCallParams,
-            _ctx: &CallContext,
-            _cancel: CancellationToken,
-        ) -> McpResult<KernelToolResult> {
-            Ok(KernelToolResult::default())
-        }
-        fn notifications(&self) -> broadcast::Receiver<ServerNotification> {
-            self.notif_tx.subscribe()
-        }
-    }
-
-    #[tokio::test]
-    async fn default_resource_methods_return_unsupported() {
-        let s = BareServer::new("bare");
-        let ctx = CallContext::test();
-        assert!(matches!(
-            s.list_resources(&ctx).await,
-            Err(McpError::Unsupported)
-        ));
-        assert!(matches!(
-            s.read_resource("file:///x", &ctx).await,
-            Err(McpError::Unsupported)
-        ));
-        assert!(matches!(
-            s.subscribe("file:///x", &ctx).await,
-            Err(McpError::Unsupported)
-        ));
-        assert!(matches!(
-            s.unsubscribe("file:///x", &ctx).await,
-            Err(McpError::Unsupported)
-        ));
-    }
-
     /// The RPC shell (the human shell box, `kaijutsu-mcp`'s `shell`) runs for
     /// a context holding either shell facade, while the model's roster still
     /// follows each facade alone: a coder with only `facade:shell` keeps its

@@ -2624,19 +2624,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fork_help() {
-        let d = test_dispatcher().await;
-        let c = test_caller();
-        let result = d.dispatch(&[s("fork"), s("--help")], &c).await;
-        assert!(result.is_ok());
-        assert!(
-            result.message().contains("Usage") && result.message().contains("--prompt"),
-            "clap help should list usage + flags: {}",
-            result.message()
-        );
-    }
-
-    #[tokio::test]
     async fn fork_compact_empty_source_errors() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();

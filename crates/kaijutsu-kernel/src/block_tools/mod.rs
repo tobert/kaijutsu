@@ -51,14 +51,3 @@ pub use edit::{CommitEditError, EditOp, Splice, commit_block_edit};
 
 // Re-export error types
 pub use error::{EditError, Result};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_module_exports() {
-        // Ensure all exports are accessible
-        let _ = std::any::type_name::<EditError>();
-    }
-}

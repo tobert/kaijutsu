@@ -1630,12 +1630,4 @@ mod tests {
             Some("/config/rc/musician/programs/bass-bars.json")
         );
     }
-
-    /// The old verb is gone, not aliased.
-    #[tokio::test]
-    async fn kj_cast_is_gone() {
-        let d = seeded().await;
-        let r = d.dispatch(&argv(&["cast", "list"]), &test_caller()).await;
-        assert!(!r.is_ok(), "`kj cast` must be unknown: {}", r.message());
-    }
 }

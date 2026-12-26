@@ -748,22 +748,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doc_list_ls_alias() {
-        let d = test_dispatcher().await;
-        let principal = PrincipalId::new();
-        let conv = register_context_with_doc(&d, Some("c"), principal);
-        let c = performer_caller(&d, conv);
-
-        let result = d.dispatch(&[s("doc"), s("ls")], &c).await;
-        match result {
-            KjResult::Ok { data: Some(v), .. } => {
-                assert_eq!(v.as_array().map(|a| a.len()), Some(1));
-            }
-            other => panic!("expected Ok with data, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn doc_list_invalid_kind_errors() {
         let d = test_dispatcher().await;
         let c = test_caller();

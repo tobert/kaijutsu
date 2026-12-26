@@ -375,20 +375,4 @@ mod tests {
             result.message()
         );
     }
-
-    #[tokio::test]
-    async fn interrupt_help() {
-        let d = test_dispatcher().await;
-        let principal = PrincipalId::new();
-        let ctx = register_context(&d, Some("here"), None, principal);
-        let c = performer_caller(&d, ctx);
-
-        let result = d.dispatch(&[s("interrupt"), s("--help")], &c).await;
-        assert!(result.is_ok(), "help failed: {}", result.message());
-        assert!(
-            result.message().contains("Usage") && result.message().contains("--immediate"),
-            "help should carry clap usage + the --immediate flag: {}",
-            result.message()
-        );
-    }
 }

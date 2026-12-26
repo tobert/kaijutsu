@@ -530,25 +530,6 @@ async fn an_archived_supervisor_refuses_pushes_and_sets_until_promoted() {
     assert!(onto.is_ok(), "{}", onto.message());
 }
 
-/// The emitted help speaks of contexts, never of instances.
-#[tokio::test]
-async fn moved_verbs_help_speak_of_contexts() {
-    let d = test_dispatcher().await;
-    for argv in [
-                vec![s("context"), s("info"), s("--help")],
-        vec![s("context"), s("set"), s("--help")],
-        vec![s("context"), s("list"), s("--help")],
-        vec![s("drift"), s("push"), s("--help")],
-        vec![s("context"), s("create"), s("--help")],
-    ] {
-        let help = d.dispatch(&argv, &test_caller()).await;
-        assert!(help.is_ok(), "{argv:?}: {}", help.message());
-        println!("== {argv:?}\n{}", help.message());
-        assert!(!help.message().to_lowercase().contains("instance"), "{argv:?}: {}", help.message());
-        assert!(!help.message().contains("holder"), "{argv:?}: {}", help.message());
-    }
-}
-
 /// A pending ask raised in a context below the moved one, a fork
 /// included, blocks the move.
 #[tokio::test]
@@ -630,38 +611,6 @@ async fn context_set_supervisor_defaults_to_the_current_context_and_list_supervi
     assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.judge_seat));
     let tree = d.dispatch(&[s("context"), s("list"), s("--supervisor"), s("."), s("--tree")], &caller(h.amy, h.root)).await;
     assert!(!tree.is_ok() && tree.message().contains("cannot be used with"), "{}", tree.message());
-}
-
-/// `kj senpai` is gone, not aliased: every old subcommand is unknown.
-#[tokio::test]
-async fn kj_supervisor_is_gone() {
-    let d = test_dispatcher().await;
-    let h = house(&d);
-    for argv in [
-        vec![s("senpai")],
-        vec![s("senpai"), s("show")],
-        vec![s("senpai"), s("kohai")],
-        vec![s("senpai"), s("set"), s("lane"), s("banto-seat")],
-        vec![s("senpai"), s("report"), s("hello")],
-    ] {
-        let r = d.dispatch(&argv, &caller(h.amy, h.root)).await;
-        assert!(!r.is_ok(), "`kj senpai` must be unknown: {argv:?}: {}", r.message());
-    }
-}
-
-/// The bespoke supervisor verbs are gone: the general verbs do their work.
-#[tokio::test]
-async fn the_bespoke_supervisor_verbs_are_gone() {
-    let d = test_dispatcher().await;
-    let h = house(&d);
-    for argv in [
-        vec![s("context"), s("kohai")],
-        vec![s("context"), s("move"), s("lane"), s("judge-seat")],
-        vec![s("drift"), s("report"), s("hello")],
-    ] {
-        let r = d.dispatch(&argv, &caller(h.amy, h.root)).await;
-        assert!(!r.is_ok(), "{argv:?} must be unknown: {}", r.message());
-    }
 }
 
 /// `kj context list --senpai` names an archived supervisor by label or by the

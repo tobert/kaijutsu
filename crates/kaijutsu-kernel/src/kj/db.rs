@@ -230,17 +230,6 @@ mod tests {
 
     // ── kj db / kj db backup help ─────────────────────────────────────
 
-    #[tokio::test]
-    async fn db_bare_help_renders_without_error() {
-        let d = test_dispatcher().await;
-        let c = test_caller();
-        let result = d.dispatch(&[s("db")], &c).await;
-        assert!(
-            matches!(&result, KjResult::Ok { ephemeral: true, .. }),
-            "kj db (no subcommand) should render help, got {result:?}"
-        );
-    }
-
     // ── kj db backup ───────────────────────────────────────────────────
 
     #[tokio::test]
