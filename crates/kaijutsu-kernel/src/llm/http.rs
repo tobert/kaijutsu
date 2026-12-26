@@ -5,6 +5,9 @@ use std::sync::Arc;
 
 use super::stream::{StreamError, StreamErrorKind};
 
+/// The shortest key treated as a secret.
+const SHORTEST_SECRET: usize = 8;
+
 /// An API key, held so it can be removed from error text. A server or proxy
 /// may echo the request's headers back in a body or an error event. `Debug`
 /// does not show it.
@@ -22,10 +25,11 @@ impl Secret {
         Self(key.into())
     }
 
-    /// `text` with every copy of the key replaced. An empty key changes
-    /// nothing.
+    /// `text` with every copy of the key replaced. A key shorter than
+    /// [`SHORTEST_SECRET`] is a placeholder for a server that checks none,
+    /// and replacing it would cut words out of the error.
     pub(crate) fn redact(&self, text: String) -> String {
-        if self.0.is_empty() || !text.contains(&*self.0) {
+        if self.0.len() < SHORTEST_SECRET || !text.contains(&*self.0) {
             text
         } else {
             text.replace(&*self.0, "[redacted]")
@@ -39,5 +43,19 @@ impl Secret {
         if let StreamErrorKind::Truncated(reason) | StreamErrorKind::Unknown(reason) = &mut error.kind {
             *reason = self.redact(std::mem::take(reason));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A local server's placeholder key leaves the error readable.
+    #[test]
+    fn a_placeholder_key_is_not_cut_out_of_the_text() {
+        let text = "the input token count is too high".to_string();
+        assert_eq!(Secret::new("k").redact(text.clone()), text);
+        assert_eq!(Secret::new("").redact(text.clone()), text);
+        assert_eq!(Secret::new("sk-12345678").redact("bad sk-12345678".into()), "bad [redacted]");
     }
 }
