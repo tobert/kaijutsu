@@ -819,6 +819,18 @@ impl VfsOps for LocalBackend {
         let _guard = self.lock_mutation(&full_path).await;
         let _inode = self.lock_inode(&full_path).await;
 
+        // Owner and group cannot be changed here. Refuse before anything else
+        // is applied; naming the current ones asks for no change.
+        if attr.uid.is_some() || attr.gid.is_some() {
+            let held = fs::metadata(&full_path).await.map_err(VfsError::from)?;
+            if attr.uid.is_some_and(|uid| uid != held.uid()) || attr.gid.is_some_and(|gid| gid != held.gid()) {
+                return Err(VfsError::permission_denied(format!(
+                    "{}: changing the owner or group is not supported",
+                    path.display()
+                )));
+            }
+        }
+
         // Handle size
         if let Some(size) = attr.size {
             let file = fs::OpenOptions::new()
@@ -861,12 +873,6 @@ impl VfsOps for LocalBackend {
             .await
             .map_err(|e| VfsError::other(format!("setattr: blocking task join failed: {e}")))?
             .map_err(VfsError::from)?;
-        }
-
-        // Handle uid/gid (requires nix crate or libc)
-        if attr.uid.is_some() || attr.gid.is_some() {
-            // Would use nix::unistd::chown here
-            // For now, skip silently
         }
 
         self.getattr(path).await
@@ -1785,6 +1791,27 @@ mod tests {
              single worker: resolve is canonicalizing inline instead of on \
              the blocking pool"
         );
+    }
+
+    #[tokio::test]
+    async fn setattr_refuses_a_change_of_owner_it_cannot_make() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), "four").unwrap();
+        let backend = LocalBackend::new(dir.path());
+        let held = backend.getattr(Path::new("f")).await.unwrap();
+        let (uid, gid) = (held.uid.unwrap(), held.gid.unwrap());
+
+        for (uid, gid) in [(Some(uid + 1), None), (None, Some(gid + 1))] {
+            let mut attr = SetAttr::new().with_size(0);
+            (attr.uid, attr.gid) = (uid, gid);
+            let result = backend.setattr(Path::new("f"), attr).await;
+            assert!(result.is_err(), "uid {uid:?} gid {gid:?} reported success");
+            assert_eq!(std::fs::read_to_string(dir.path().join("f")).unwrap(), "four", "nothing else changed");
+        }
+        // The owner the file already has, as a client echoing attributes sends.
+        let mut attr = SetAttr::new();
+        (attr.uid, attr.gid) = (Some(uid), Some(gid));
+        backend.setattr(Path::new("f"), attr).await.unwrap();
     }
 }
 
