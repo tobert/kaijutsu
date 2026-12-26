@@ -69,6 +69,11 @@ pub enum BlockStoreError {
     #[error("context {context} not loaded: snapshot is corrupt ({reason})")]
     CorruptSnapshot { context: ContextId, reason: String },
 
+    /// A stored snapshot or oplog row holds a value that cannot be read as what
+    /// its column holds; context refused intact.
+    #[error("context {context} not loaded: a stored row is unreadable ({reason})")]
+    UnreadableRow { context: ContextId, reason: String },
+
     /// Persisted oplog entry at `seq` could not be decoded or replayed; context refused intact.
     #[error("context {context} not loaded: oplog entry {seq} is corrupt ({reason})")]
     CorruptOplog {
@@ -3616,15 +3621,25 @@ impl BlockStore {
     }
 
     /// Build one document from its latest snapshot and the oplog after it.
-    /// Every error is about this document: its rows stay on disk, and nothing
-    /// partial comes back, so a later compaction cannot truncate an op that
-    /// did not apply.
+    /// `Db` is a failure of the database; every other error is damage to this
+    /// document's own rows. Its rows stay on disk, and nothing partial comes
+    /// back, so a later compaction cannot truncate an op that did not apply.
     fn replay_document(
         db: &KernelDb,
         context_id: ContextId,
         principal_id: PrincipalId,
     ) -> BlockStoreResult<Replayed> {
-        let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
+        let db_error = |e: KernelDbError| match e {
+            // SQLite handed the row over and its value is wrong. Any other
+            // failure says nothing about this document in particular.
+            KernelDbError::Db(
+                e @ (rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..)
+                | rusqlite::Error::Utf8Error(..)),
+            ) => BlockStoreError::UnreadableRow { context: context_id, reason: e.to_string() },
+            e => BlockStoreError::Db(e.to_string()),
+        };
         // The snapshot's version is the context version it was taken at.
         let (mut document, base_seq, base_version) = match db
             .load_latest_snapshot(context_id)
@@ -3730,6 +3745,9 @@ impl BlockStore {
             let context_id = doc.document_id;
             let replayed = match Self::replay_document(&db_guard, context_id, principal_id) {
                 Ok(replayed) => replayed,
+                // A kernel must not start with documents missing because it
+                // could not read them.
+                Err(e @ BlockStoreError::Db(_)) => return Err(e),
                 Err(e) => {
                     tracing::error!(document_id = %context_id.to_hex(), error = %e, "Skipping a document that cannot be loaded; its rows stay on disk");
                     continue;
@@ -8753,43 +8771,85 @@ mod tests {
         );
     }
 
-    /// An oplog row SQLite cannot hand back (the wrong column type) is one
-    /// document's corruption: boot skips that document and loads the rest.
-    #[test]
-    fn load_from_db_skips_a_document_with_an_unreadable_oplog_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, ws) = fresh_db_store(dir.path());
-        store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "hello", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
-
+    /// Two documents with one block each, the first then damaged by `damage`.
+    fn damaged_store(
+        dir: &std::path::Path,
+        damage: impl FnOnce(&DbHandle, &rusqlite::Connection, ContextId, BlockId),
+    ) -> (DbHandle, WorkspaceId, ContextId, ContextId) {
+        let (db, store, ctx, ws) = fresh_db_store(dir);
         let healthy = ContextId::new();
         store.create_document(healthy, DocumentKind::Conversation, None).unwrap();
+        let block = store
+            .insert_block(ctx, None, None, Role::User, BlockKind::Text, "hi", Status::Done, ContentType::Plain)
+            .unwrap();
         store
-            .insert_block(
-                healthy, None, None, Role::User, BlockKind::Text,
-                "fine", Status::Done, ContentType::Plain,
-            )
+            .insert_block(healthy, None, None, Role::User, BlockKind::Text, "fine", Status::Done, ContentType::Plain)
             .unwrap();
         drop(store);
+        let raw = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+        damage(&db, &raw, ctx, block);
+        (db, ws, ctx, healthy)
+    }
 
-        let raw = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
-        let changed = raw
-            .execute(
-                "UPDATE oplog SET payload = 'not a blob' WHERE document_id = ?1",
-                [ctx.as_bytes().as_slice()],
-            )
-            .unwrap();
-        assert!(changed > 0, "the fixture must damage a row");
-        drop(raw);
+    /// Damage confined to one document's rows skips that document at boot and
+    /// loads the rest.
+    #[test]
+    fn load_from_db_skips_a_document_whose_own_rows_are_damaged() {
+        type Damage = fn(&DbHandle, &rusqlite::Connection, ContextId, BlockId);
+        fn run(raw: &rusqlite::Connection, sql: &str, ctx: ContextId) {
+            assert!(raw.execute(sql, [ctx.as_bytes().as_slice()]).unwrap() > 0, "{sql} damaged no row");
+        }
+        let cases: [(&str, Damage); 5] = [
+            ("an oplog value of the wrong type", |_, raw, ctx, _| {
+                run(raw, "UPDATE oplog SET payload = 'not a blob' WHERE document_id = ?1", ctx)
+            }),
+            ("a snapshot value of the wrong type", |db, raw, ctx, _| {
+                db.lock().write_snapshot_and_truncate(ctx, 1, 1, b"state").unwrap();
+                run(raw, "UPDATE doc_snapshots SET version = 'many' WHERE document_id = ?1", ctx)
+            }),
+            ("an oplog payload that does not decode", |_, raw, ctx, _| {
+                run(raw, "UPDATE oplog SET payload = x'00ff' WHERE document_id = ?1", ctx)
+            }),
+            ("a snapshot that does not decode", |db, _, ctx, _| {
+                db.lock().write_snapshot_and_truncate(ctx, 1, 1, b"not a snapshot").unwrap();
+            }),
+            ("an oplog entry that does not replay", |db, _, ctx, block| {
+                let past_the_end = SyncPayload {
+                    block_ops: vec![(block, TextEdit { pos: Some(9_999), insert: "x".into(), delete: 0 })],
+                    new_blocks: Vec::new(),
+                    updated_headers: Vec::new(),
+                    deleted_blocks: Vec::new(),
+                    updated_snapshots: Vec::new(),
+                };
+                db.lock().append_op(ctx, 999, &codec::encode(&past_the_end).unwrap()).unwrap();
+            }),
+        ];
+        for (case, damage) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, ws, ctx, healthy) = damaged_store(dir.path(), damage);
+            let reloaded = BlockStore::with_db(db, ws, PrincipalId::system());
+            reloaded.load_from_db().unwrap_or_else(|e| panic!("{case} must not stop boot: {e}"));
+            assert!(!reloaded.contains(ctx), "{case}: the damaged document stays out of the store");
+            assert!(reloaded.contains(healthy), "{case}: the other document loads");
+        }
+    }
 
-        let reloaded = BlockStore::with_db(db, ws, PrincipalId::system());
-        reloaded.load_from_db().expect("one unreadable document must not stop boot");
-        assert!(!reloaded.contains(ctx), "the damaged document stays out of the store");
-        assert!(reloaded.contains(healthy), "the other document loads");
+    /// A database error that is not one document's damage stops boot: a kernel
+    /// must not start with documents missing because it could not read them.
+    #[test]
+    fn load_from_db_stops_on_a_database_error() {
+        for sql in [
+            "ALTER TABLE oplog RENAME COLUMN payload TO moved",
+            "ALTER TABLE doc_snapshots RENAME COLUMN state TO moved",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, ws, ..) = damaged_store(dir.path(), |_, raw, _, _| {
+                raw.execute(sql, []).unwrap();
+            });
+            let reloaded = BlockStore::with_db(db, ws, PrincipalId::system());
+            let err = reloaded.load_from_db().expect_err(sql);
+            assert!(matches!(err, BlockStoreError::Db(_)), "{sql}: {err}");
+        }
     }
 
     /// The version rides on the event, not on the delivery, so a subscriber can
