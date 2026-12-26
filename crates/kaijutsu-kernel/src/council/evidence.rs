@@ -156,6 +156,7 @@ pub(crate) fn runs_of(planned: &[PlannedStatement], facts: &Facts) -> Vec<Progra
     runs
 }
 
+#[derive(Default)]
 struct Scripts {
     shown: Vec<ShownProgram>,
     files: Vec<JudgedFile>,
@@ -308,7 +309,16 @@ pub(crate) async fn for_reviewer(
 ) -> (String, Vec<(String, String, bool)>) {
     let facts = super::shell_case::gather(kernel, caller, context, command, planned, cwd).await;
     let mut not_shown = Vec::new();
-    let scripts = read_scripts(kernel, planned, &facts, &mut not_shown).await;
+    let away = remote(kernel, context).ok().flatten().filter(|_| {
+        matches!(crate::execution::classify_planned(planned), crate::execution::ProgramTarget::Workspace)
+    });
+    let scripts = match away {
+        Some(remote) => {
+            remote.resolved(planned, &mut not_shown);
+            Scripts::default()
+        }
+        None => read_scripts(kernel, planned, &facts, &mut not_shown).await,
+    };
     let mut text = String::new();
     for program in &scripts.shown {
         text.push_str(&format!("\n\nProgram text it runs, {}:\n{}", program.name, untrusted(&program.text)));
@@ -383,12 +393,84 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, not_shown: &mut Vec<Str
     out
 }
 
+/// The remote execution provider a context is bound to.
+struct Remote {
+    binding: crate::execution::Binding,
+    /// What the provider said of itself, while it is connected.
+    live: Option<crate::execution::ProviderInfo>,
+    /// The working directory under the workspace root.
+    rel_cwd: String,
+}
+
+/// `Ok(None)` for a context whose programs run in the kernel.
+fn remote(kernel: &crate::Kernel, context: ContextId) -> Result<Option<Remote>, String> {
+    let (binding, rel_cwd) = {
+        let db = kernel.kernel_db().lock();
+        let Some(binding) = db.execution_binding(context).map_err(|e| e.to_string())? else { return Ok(None) };
+        (binding, db.execution_rel_cwd(context).map_err(|e| e.to_string())?.unwrap_or_default())
+    };
+    let live = kernel.execution().info_for_binding(&binding);
+    Ok(Some(Remote { binding, live, rel_cwd }))
+}
+
+impl Remote {
+    fn cwd(&self) -> String {
+        match &self.live {
+            Some(info) if self.rel_cwd.is_empty() => one_line(&info.workspace_root),
+            Some(info) => one_line(&format!("{}/{}", info.workspace_root.trim_end_matches('/'), self.rel_cwd)),
+            None => one_line(&format!("{} under the workspace root, which is not known", self.rel_cwd)),
+        }
+    }
+
+    /// Where the context's programs run, in place of the kernel's own
+    /// working directory, mounts and host programs.
+    fn bounds(&self) -> String {
+        let mut out = format!(
+            "programs run: through kaishd on a remote execution provider, not in the kernel\nworkspace: {}\n",
+            one_line(&self.binding.workspace)
+        );
+        let Some(info) = &self.live else {
+            out.push_str("provider: offline, so the command cannot run now\n");
+            return out;
+        };
+        if let Some(label) = &info.label {
+            out.push_str(&format!("provider: {}\n", one_line(label)));
+        }
+        out.push_str(&format!("workspace root there: {}\nworking directory: {}\n", one_line(&info.workspace_root), self.cwd()));
+        out.push_str(match info.profile {
+            kaijutsu_types::kaishd::Profile::ReadOnly => "access: read only, with no system commands and no writes\n",
+            kaijutsu_types::kaishd::Profile::Exec => "access: may run programs and write\n",
+        });
+        out.push_str(&format!("confined by, as the provider reports it: {}\n", one_line(&info.confinement_backend)));
+        out
+    }
+
+    /// The evidence about a program that runs there. Nothing about it is
+    /// looked up on the kernel's host, which holds other files.
+    fn resolved(&self, planned: &[PlannedStatement], not_shown: &mut Vec<String>) -> String {
+        for run in programs_in(planned, &self.cwd()) {
+            let name = match &run.source {
+                ProgramSource::File { path, .. } | ProgramSource::Written { path, .. } => one_line(path),
+                _ => format!("`{}`", one_line(&run.command)),
+            };
+            not_shown.push(format!("the text of {name}: it is on the execution provider and is not read"));
+        }
+        not_shown.push(
+            "what each command name runs there, the paths, the variable values and the repository state: \
+             the kernel does not look them up on the execution provider"
+                .into(),
+        );
+        format!("the command runs on the execution provider, in {}\n", self.cwd())
+    }
+}
+
 /// What the kernel knows of the bounds the context works within.
 async fn bounds(
     kernel: &crate::Kernel,
     context: ContextId,
     performer: Option<&crate::kj::gate_policy::GatePerformer>,
     facts: &Facts,
+    remote: Option<&Remote>,
 ) -> String {
     let mut out = String::new();
     let (row, workspace, exec) = {
@@ -410,6 +492,11 @@ async fn bounds(
         _ => out.push_str("context: not read\n"),
     }
     out.push_str("assignment: none is recorded apart from what the transcript says\n");
+    if let Some(remote) = remote {
+        out.push_str(&remote.bounds());
+        out.push_str(&off_limits(kernel).await);
+        return out;
+    }
     out.push_str(&format!("working directory: {}\n", one_line(&facts.cwd)));
     match workspace {
         Ok(Some(paths)) if !paths.is_empty() => {
@@ -433,6 +520,13 @@ async fn bounds(
         Some(false) => "host programs: may not run\n",
         None => "host programs: not known\n",
     });
+    out.push_str(&off_limits(kernel).await);
+    out
+}
+
+/// The line naming kaijutsu's own files on the kernel's host.
+async fn off_limits(kernel: &crate::Kernel) -> String {
+    let mut out = String::new();
     let mut own = vec!["/config".to_string()];
     {
         use crate::vfs::VfsOps;
@@ -553,12 +647,31 @@ pub(crate) async fn gather(
 ) -> Gathered {
     let mut not_shown = Vec::new();
     let submission = submission(command, stdin, &mut not_shown);
-    let resolved = resolved(planned, facts, &mut not_shown);
-    let scripts = read_scripts(kernel, planned, facts, &mut not_shown).await;
-    if facts.unchecked_paths {
+    // A binding that cannot be read is named, and the kernel's host is then
+    // not read as though the command ran there.
+    let (remote, unread) = match remote(kernel, context) {
+        Ok(remote) => (remote, None),
+        Err(why) => (None, Some(why)),
+    };
+    // A standalone `kj` program of a bound context runs in the kernel.
+    let away = remote.as_ref().filter(|_| {
+        matches!(crate::execution::classify_planned(planned), crate::execution::ProgramTarget::Workspace)
+    });
+    let (resolved, scripts) = match (away, &unread) {
+        (Some(remote), _) => (remote.resolved(planned, &mut not_shown), Scripts::default()),
+        (None, Some(why)) => {
+            not_shown.push(format!("where the command runs, and so what it resolves to: {why}"));
+            (String::new(), Scripts::default())
+        }
+        (None, None) => {
+            let resolved = resolved(planned, facts, &mut not_shown);
+            (resolved, read_scripts(kernel, planned, facts, &mut not_shown).await)
+        }
+    };
+    if facts.unchecked_paths && away.is_none() {
         not_shown.push("whether some named paths exist: the submission names more than are looked up".into());
     }
-    let bounds = bounds(kernel, context, performer, facts).await;
+    let bounds = bounds(kernel, context, performer, facts, away).await;
     let recent = recent(kernel, context, &mut not_shown);
     Gathered {
         action: Action { bounds, recent, submission, resolved, programs: scripts.shown, not_shown },
@@ -577,5 +690,66 @@ mod tests {
         for (seconds, words) in [(0, "just now"), (1, "1 second ago"), (240, "4 minutes ago"), (7200, "2 hours ago"), (90_000, "1 day ago")] {
             assert_eq!(ago(seconds * 1000, 0), words);
         }
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+    use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
+    use crate::vfs::VfsOps;
+    use kaijutsu_types::kaishd::{Hello, Profile, PROTOCOL_VERSION};
+
+    /// A bound context's evidence says where its programs run, and reads no
+    /// script from the kernel's host, which holds other files.
+    #[tokio::test]
+    async fn a_bound_context_states_its_remote_bounds_and_reads_nothing_here() {
+        let d = test_dispatcher_rc().await;
+        let ctx = register_context(&d, Some("bound-judged"), None, kaijutsu_types::PrincipalId::new());
+        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
+        d.kernel().vfs().write_all(std::path::Path::new("/work/fix.py"), b"KERNEL-HOST-TEXT\n").await.unwrap();
+        let (info, jobs) = d.kernel().execution().register("key".into(), Hello {
+            protocol_version: PROTOCOL_VERSION,
+            provider: "key".into(),
+            workspace: "project".into(),
+            workspace_root: "/srv/project".into(),
+            generation: "one".into(),
+            boot_id: [1u8; 16],
+            conn_seq: 1,
+            profile: Profile::Exec,
+            max_concurrent_ops: 4,
+            confinement_backend: "bwrap".into(),
+            label: Some("build/linux".into()),
+        })
+        .await
+        .unwrap();
+        d.kernel_db().lock().insert_execution_binding(ctx, &info.binding).unwrap();
+
+        let planned = kaish_kernel::plan_program("python3 /work/fix.py").unwrap();
+        let facts = Facts { cwd: "/work".into(), ..Facts::default() };
+        let shown = |gathered: Gathered| {
+            assert!(gathered.files.is_empty() && gathered.action.programs.is_empty());
+            (gathered.action.bounds, gathered.action.resolved, gathered.action.not_shown.join("\n"))
+        };
+        let (bounds, resolved, not_shown) =
+            shown(gather(d.kernel(), ctx, None, "python3 /work/fix.py", None, &planned, &facts).await);
+        for want in [
+            "through kaishd on a remote execution provider, not in the kernel",
+            "provider: build/linux",
+            "workspace root there: /srv/project",
+            "access: may run programs and write",
+            "confined by, as the provider reports it: bwrap",
+        ] {
+            assert!(bounds.contains(want), "lacks {want}: {bounds}");
+        }
+        assert!(!bounds.contains("writable mounts") && !bounds.contains("offline"), "{bounds}");
+        assert!(resolved.contains("in /srv/project"), "{resolved}");
+        assert!(not_shown.contains("the text of /work/fix.py") && !not_shown.contains("KERNEL-HOST-TEXT"), "{not_shown}");
+
+        // Offline, it says the command cannot run.
+        drop(jobs);
+        let (bounds, _, _) = shown(gather(d.kernel(), ctx, None, "python3 /work/fix.py", None, &planned, &facts).await);
+        assert!(bounds.contains("provider: offline, so the command cannot run now"), "{bounds}");
     }
 }

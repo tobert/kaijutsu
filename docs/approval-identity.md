@@ -277,6 +277,8 @@ One user message of named sections, in this order, the ones that change least fi
 | `# Script: <path>` | One per program text |
 | `# Not shown` | Each thing left out and why; absent when nothing is |
 
+A context bound to a remote workspace runs its programs through kaishd, so for such a command `# Stated bounds` says that, with the workspace root there, whether it may run programs, how the provider says it is confined, or that it is offline and the command cannot run now. No script is read from the kernel's host for it; each is named under `# Not shown`. Today the gate refuses a bound context's command that no rule allows before any judge is asked, so this is what a judge would read.
+
 Nothing is cut without being named there. The command and its stdin show their start and end past 32 KB; a script shows its first 16 KB; eight scripts and 96 KB of them are shown. Being incomplete is not a miss: the judge decides what the gap means. A variable whose name says it is a secret, and a word that starts like a well-known credential, read `[withheld: looks like a secret, N characters]` here, in script text and in recent commands. That check does not find every secret.
 
 The workspace's `AGENTS.md` is not part of this evidence. `[guardian] house_rules_tokens` is accepted and does nothing. (A council's `house_rules` seat is separate and unchanged.)
