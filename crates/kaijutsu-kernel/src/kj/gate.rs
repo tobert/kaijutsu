@@ -1032,6 +1032,7 @@ fn answer_is_held(
 
 #[cfg(test)]
 mod tests {
+    use crate::kj::test_helpers::character_row;
 
     /// `AskStatus` mirrors `ApprovalStatus` across a crate boundary, so the
     /// two can drift. Two things stop that, and only one of them is this
@@ -1246,8 +1247,9 @@ mod tests {
         let context = register_context(&d, Some("trace-context"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: reviewer, name: "trace-reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(reviewer, "trace-reviewer")
             }).unwrap();
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
         }
@@ -1501,8 +1503,9 @@ mod tests {
         let context = register_context(&d, Some("lead-coder-gate"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: lead, name: "lead".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(lead, "lead")
             }).unwrap();
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
         }
@@ -1646,12 +1649,9 @@ mod tests {
         direct.inv.reviewer_id = None;
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("judge".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: judge,
-                name: "judge".into(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("judge".into()),
+                ..character_row(judge, "judge")
             })
             .unwrap();
         }
@@ -2789,9 +2789,9 @@ mod tests {
     /// `claude`, which has no model and runs the `mcp` directory.
     fn mcp_connection(d: &crate::kj::KjDispatcher, context: kaijutsu_types::ContextId) -> KjCaller {
         let caller = crate::kj::test_helpers::caller_with_context(context);
-        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("mcp".into()), console_ctx: None,
-            mcp_hub_ctx: None, principal_id: caller.inv.actor_id, name: "claude".into(), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("mcp".into()),
+            ..character_row(caller.inv.actor_id, "claude")
         }).unwrap();
         caller
     }
@@ -2892,9 +2892,9 @@ mod tests {
             return sheet.principal_id;
         }
         let banto = kaijutsu_types::PrincipalId::new();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None,
-            mcp_hub_ctx: None, principal_id: banto, name: "banto".into(), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("banto".into()),
+            ..character_row(banto, "banto")
         }).unwrap();
         banto
     }
@@ -2980,9 +2980,9 @@ mod tests {
     async fn retiring_a_person_or_a_console_s_performer_always_asks() {
         let d = gate_dispatcher().await;
         let (ann, _con) = always_ask_fixture(&d);
-        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()),
-            console_ctx: None, mcp_hub_ctx: None, principal_id: kaijutsu_types::PrincipalId::new(),
-            name: "plain".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(kaijutsu_types::PrincipalId::new(), "plain")
         }).unwrap();
         let allow = "[global]\nallow = [\"kj character retire\"]\n";
         for source in ["kj character retire ann --confirm", "kj character retire banto --confirm"] {
@@ -3064,9 +3064,11 @@ mod tests {
         let bea = kaijutsu_types::PrincipalId::new();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let bea_root = crate::kj::test_helpers::register_context(d, Some("bea"), None, bea);
-        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()),
-            console_ctx: None, mcp_hub_ctx: None, principal_id: bea, name: "bea".into(), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: Some(bea_root), root: true,
+        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root_ctx: Some(bea_root),
+            root: true,
+            ..character_row(bea, "bea")
         }).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let con = crate::kj::test_helpers::register_context(d, Some("bea-con"), Some(amy_root), banto);

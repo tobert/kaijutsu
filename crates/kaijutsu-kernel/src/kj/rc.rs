@@ -1799,55 +1799,27 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                name: "my-scout".into(),
                 created_at: 1,
-                retired_at: None,
-                handoff_ctx: None,
-                root: false,
-                root_ctx: None,
                 rc_dir: Some("actor".into()),
-                console_ctx: None,
-                mcp_hub_ctx: None,
+                ..character_row(kaijutsu_types::PrincipalId::new(), "my-scout")
             })
             .unwrap();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                name: "senpai".into(),
                 created_at: 2,
-                retired_at: None,
-                handoff_ctx: None,
-                root: false,
-                root_ctx: None,
                 rc_dir: Some("actor".into()),
-                console_ctx: None,
-                mcp_hub_ctx: None,
+                ..character_row(kaijutsu_types::PrincipalId::new(), "senpai")
             })
             .unwrap();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                name: "old-scout".into(),
                 created_at: 3,
                 retired_at: Some(99),
-                handoff_ctx: None,
-                root: false,
-                root_ctx: None,
                 rc_dir: Some("actor".into()),
-                console_ctx: None,
-                mcp_hub_ctx: None,
+                ..character_row(kaijutsu_types::PrincipalId::new(), "old-scout")
             })
             .unwrap();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                name: "no-rc-char".into(),
                 created_at: 4,
-                retired_at: None,
-                handoff_ctx: None,
-                root: false,
-                root_ctx: None,
-                rc_dir: None,
-                console_ctx: None,
-                mcp_hub_ctx: None,
+                ..character_row(kaijutsu_types::PrincipalId::new(), "no-rc-char")
             })
             .unwrap();
         }

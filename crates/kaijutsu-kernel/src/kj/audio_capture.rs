@@ -1002,6 +1002,7 @@ fn accept_file(cas: &kaijutsu_cas::FileStore, path: &Path, bytes: u64, expected:
 mod tests {
     use super::*;
     use crate::kj::test_helpers::argv;
+    use crate::kj::test_helpers::character_row;
 
     /// Attach a fake audio daemon: `sender` receives the kernel's requests.
     fn attach_node(d: &crate::kj::KjDispatcher, node: &str, instance: &str, sender: Option<tokio::sync::mpsc::Sender<AudioRequest>>) {
@@ -1009,10 +1010,7 @@ mod tests {
         let existing = d.kernel().kernel_db().lock().get_character_by_name(node).unwrap().map(|c| c.principal_id);
         let principal = existing.unwrap_or_else(|| {
             let principal = kaijutsu_types::PrincipalId::new();
-            d.kernel().kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
-                rc_dir: None, console_ctx: None, mcp_hub_ctx: None, principal_id: principal, name: node.to_string(),
-                created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
-            }).unwrap();
+            d.kernel().kernel_db().lock().insert_character(&character_row(principal, node.to_string())).unwrap();
             principal
         });
         d.kernel().audio_nodes().write().attach(node, instance, principal, sender).unwrap();

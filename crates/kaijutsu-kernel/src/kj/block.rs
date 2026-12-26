@@ -2058,8 +2058,9 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context_with_doc(&d, Some("console"), PrincipalId::new());
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
-            rc_dir: None, console_ctx: Some(ctx), mcp_hub_ctx: None, principal_id: PrincipalId::new(), name: "console-owner".into(),
-            created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+            console_ctx: Some(ctx),
+            root: true,
+            ..character_row(PrincipalId::new(), "console-owner")
         }).expect("insert the console's character");
         insert_text_block(&d, ctx, "public one");
         plant_held(&d, ctx, SECRET);
@@ -3304,10 +3305,7 @@ mod tests {
         insert_cas_asset_block(&d, ctx, b"MThd two", "audio/midi", Some(midi));
         let c = caller_with_context(ctx);
         let reader = c.inv.actor_id;
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
-            principal_id: reader, name: "reader".into(), created_at: 0, retired_at: None, handoff_ctx: None,
-            root: false, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
-        }).unwrap();
+        d.kernel_db().lock().insert_character(&character_row(reader, "reader")).unwrap();
         let list = [s("block"), s("list"), s("--content-type"), s("audio/midi")];
         let latest = [s("block"), s("cat"), s("--latest"), s("audio/midi")];
         let reads = || d.kernel_db().lock().cas_reads(Some(reader), None, 10).unwrap();

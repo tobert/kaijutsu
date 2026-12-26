@@ -25,8 +25,9 @@ fn house(d: &KjDispatcher) -> House {
     let ann = test_reviewer_principal();
     let [banto, coder, sibling, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
     for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (judge, "judge")] {
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(principal_id, name)
         }).unwrap();
     }
     let root = register_root_context(d);

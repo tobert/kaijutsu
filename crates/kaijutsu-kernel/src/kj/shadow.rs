@@ -694,8 +694,8 @@ mod tests {
         let performer = PrincipalId::new();
         let db = d.kernel_db().lock();
         db.insert_character(&crate::kernel_db::CharacterRow {
-            rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: performer,
-            name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            rc_dir: Some("kohai".into()),
+            ..character_row(performer, name)
         })
         .unwrap();
         let mut entries = vec![("model", "mock", "mock-model")];
@@ -926,15 +926,7 @@ mod tests {
             .unwrap();
             db.insert_character(&crate::kernel_db::CharacterRow {
                 rc_dir: Some("kohai".into()),
-                console_ctx: None,
-                mcp_hub_ctx: None,
-                principal_id: performer,
-                name: "describer-unreg".into(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                root: false,
+                ..character_row(performer, "describer-unreg")
             })
             .unwrap();
             db.seed_test_slot_entries(performer, &[("model", "mock", "mock-model"), ("image", "unreg", "qwen")]).unwrap();
@@ -955,15 +947,7 @@ mod tests {
             let db = d.kernel_db().lock();
             db.insert_character(&crate::kernel_db::CharacterRow {
                 rc_dir: Some("kohai".into()),
-                console_ctx: None,
-                mcp_hub_ctx: None,
-                principal_id: no_max_performer,
-                name: "describer-nomax".into(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                root: false,
+                ..character_row(no_max_performer, "describer-nomax")
             })
             .unwrap();
             db.seed_test_slot_entries(no_max_performer, &[("model", "mock", "mock-model")]).unwrap();

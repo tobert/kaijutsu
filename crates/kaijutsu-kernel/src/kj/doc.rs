@@ -713,25 +713,10 @@ mod tests {
             })
             .unwrap();
             db.insert_context(&crate::kernel_db::ContextRow {
-                context_id: child,
                 label: Some("child".to_string()),
-                system_prompt: None,
-                context_state: kaijutsu_types::ContextState::Live,
-                created_at: kaijutsu_types::now_millis() as i64,
-                created_by: principal,
                 forked_from: Some(parent),
                 fork_kind: Some(kaijutsu_types::ForkKind::Full),
-                archived_at: None,
-                workspace_id: None,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
+                ..context_row(child, principal)
             })
             .unwrap();
         }

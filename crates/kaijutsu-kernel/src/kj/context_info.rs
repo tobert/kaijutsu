@@ -956,6 +956,7 @@ mod tests {
     use crate::kj::{KjDispatcher, KjResult};
     use kaijutsu_types::PrincipalId;
     use crate::kj::test_helpers::s;
+    use crate::kj::test_helpers::character_row;
 
     /// Run `build` over `context` with `sections`.
     async fn build_with(d: &KjDispatcher, context: ContextId, sections: &[SectionFn]) -> Result<(String, serde_json::Value), String> {
@@ -1046,8 +1047,8 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: who,
-                name: "searcher".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                rc_dir: Some("coder".into()),
+                ..character_row(who, "searcher")
             }).unwrap();
             db.upsert_backend(&crate::kernel_db::BackendRow {
                 backend_id: kaijutsu_types::BackendId::new(), name: "claude".into(), kind: "anthropic".into(), base_url: None,
@@ -1081,8 +1082,8 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: who,
-                name: "slotter".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                rc_dir: Some("coder".into()),
+                ..character_row(who, "slotter")
             }).unwrap();
             db.seed_test_slot_entries(who, &[("model", "mock", "mock-model"), ("distill", "mock", "mock-small"), ("image", "mock", "mock-vision")]).unwrap();
             let backend = db.get_backend_by_name("mock").unwrap().unwrap();

@@ -621,6 +621,7 @@ mod tests {
         SniffedImageFormat,
     };
     use crate::kj::test_helpers::argv;
+    use crate::kj::test_helpers::character_row;
 
     fn ftyp(major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
         let size = (16 + 4 * compatible.len()) as u32;
@@ -766,10 +767,7 @@ mod tests {
     /// A model character that is not a person.
     fn seed_character(d: &super::KjDispatcher, name: &str) -> PrincipalId {
         let principal_id = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&CharacterRow {
-            principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None,
-            root: false, root_ctx: None, rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
-        }).unwrap();
+        d.kernel_db().lock().insert_character(&CharacterRow { rc_dir: Some("kohai".into()), ..character_row(principal_id, name) }).unwrap();
         principal_id
     }
 

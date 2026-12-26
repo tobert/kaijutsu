@@ -1130,6 +1130,50 @@ pub(crate) mod test_helpers {
         parts.iter().map(|part| part.to_string()).collect()
     }
 
+    /// A live character: no rc directory, no contexts, created at 0.
+    pub fn character_row(principal_id: PrincipalId, name: impl Into<String>) -> crate::kernel_db::CharacterRow {
+        crate::kernel_db::CharacterRow {
+            principal_id,
+            name: name.into(),
+            rc_dir: None,
+            console_ctx: None,
+            mcp_hub_ctx: None,
+            created_at: 0,
+            retired_at: None,
+            handoff_ctx: None,
+            root_ctx: None,
+            root: false,
+        }
+    }
+
+    /// A live, unlabelled context row with no lineage, created now.
+    pub fn context_row(context_id: ContextId, created_by: PrincipalId) -> crate::kernel_db::ContextRow {
+        crate::kernel_db::ContextRow {
+            context_id,
+            label: None,
+            system_prompt: None,
+            context_state: kaijutsu_types::ContextState::Live,
+            created_at: kaijutsu_types::now_millis() as i64,
+            created_by,
+            forked_from: None,
+            fork_kind: None,
+            archived_at: None,
+            workspace_id: None,
+            preset_id: None,
+            concluded_at: None,
+            last_activity_at: None,
+            promoted_at: None,
+            pinned_slot: None,
+            demoted_at: None,
+            paused_at: None,
+            origin_host: None,
+            performer: None,
+            supervisor_ctx: None,
+            persona: None,
+            board_id: None,
+        }
+    }
+
     /// Create a KjDispatcher with a temporary database and journaled blocks.
     ///
     /// Must be called from an async context (e.g., `#[tokio::test]`).
@@ -1213,12 +1257,10 @@ pub(crate) mod test_helpers {
             db.get_or_create_default_workspace(PrincipalId::system())
                 .unwrap();
             let reviewer = test_reviewer_principal();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: reviewer,
-                name: "ann".to_string(),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: true,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("person".into()),
+                root: true,
+                ..character_row(reviewer, "ann")
             })
             .unwrap();
             seed_test_performer(&db);
@@ -1423,9 +1465,9 @@ pub(crate) mod test_helpers {
             return sheet.principal_id;
         }
         let principal_id = PrincipalId::new();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".to_string()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id, name: TEST_PERFORMER.to_string(), created_at: 0, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: false,
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".to_string()),
+            ..character_row(principal_id, TEST_PERFORMER.to_string())
         }).unwrap();
         principal_id
     }
@@ -1436,9 +1478,9 @@ pub(crate) mod test_helpers {
     pub fn rc_dir_performer(db: &KernelDb, dir: &str) -> String {
         let name = format!("rc-{dir}");
         if db.get_character_by_name(&name).unwrap().is_none() {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.to_string()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(), name: name.clone(), created_at: 0,
-                retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some(dir.to_string()),
+                ..character_row(PrincipalId::new(), name.clone())
             }).unwrap();
         }
         name
@@ -1457,9 +1499,9 @@ pub(crate) mod test_helpers {
         match db.get_context(ctx).unwrap().expect("perform_with_rc_dir: the context exists").performer {
             Some(performer) => match db.get_character(performer).unwrap() {
                 Some(_) => db.set_character_rc_dir(performer, Some(dir)).unwrap(),
-                None => db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.to_string()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: performer, name: format!("performer-{}", performer.short()), created_at: 0,
-                    retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                None => db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(dir.to_string()),
+                    ..character_row(performer, format!("performer-{}", performer.short()))
                 }).unwrap(),
             },
             None => {
@@ -1496,9 +1538,9 @@ pub(crate) mod test_helpers {
         {
             let db = dispatcher.kernel_db().lock();
             if db.get_character(created_by).unwrap().is_none() {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: created_by, name: format!("model-{}", created_by.short()), created_at: 0,
-                    retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    ..character_row(created_by, format!("model-{}", created_by.short()))
                 }).unwrap();
             }
             db.seed_test_slot_entries(created_by, entries).unwrap();
@@ -1607,9 +1649,9 @@ pub(crate) mod test_helpers {
     pub fn give_character(dispatcher: &KjDispatcher, caller: &KjCaller) {
         let db = dispatcher.kernel_db().lock();
         if db.get_character(caller.inv.actor_id).unwrap().is_none() {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: caller.inv.actor_id, name: format!("caller-{}", caller.inv.actor_id.short()), created_at: 0,
-                retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(caller.inv.actor_id, format!("caller-{}", caller.inv.actor_id.short()))
             }).unwrap();
         }
         if let Some(context) = caller.inv.context_id
@@ -1624,9 +1666,9 @@ pub(crate) mod test_helpers {
     pub fn confirmed_holder_caller(dispatcher: &KjDispatcher, context: ContextId) -> KjCaller {
         let caller = confirmed_caller(context);
         let db = dispatcher.kernel_db().lock();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.inv.actor_id, name: format!("holder-{}", caller.inv.actor_id.short()), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(caller.inv.actor_id, format!("holder-{}", caller.inv.actor_id.short()))
         }).unwrap();
         db.update_performer(context, Some(caller.inv.actor_id)).unwrap();
         // Contexts registered under `context` are its actor, each run by a
@@ -1647,9 +1689,10 @@ pub(crate) mod test_helpers {
     /// statements run without an ask. For tests that are not about the ask.
     pub fn root_character(dispatcher: &KjDispatcher) -> PrincipalId {
         let principal = PrincipalId::new();
-        dispatcher.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: principal, name: format!("root-{principal}"), created_at: 0, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: true,
+        dispatcher.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root: true,
+            ..character_row(principal, format!("root-{principal}"))
         }).unwrap();
         principal
     }
@@ -1684,26 +1727,10 @@ pub(crate) mod test_helpers {
             .unwrap();
 
             let row = crate::kernel_db::ContextRow {
-                context_id: id,
                 label: label.map(|s| s.to_string()),
-                system_prompt: None,
-                context_state: kaijutsu_types::ContextState::Live,
-                created_at: kaijutsu_types::now_millis() as i64,
-                created_by,
                 forked_from,
                 fork_kind: forked_from.map(|_| kaijutsu_types::ForkKind::Full),
-                archived_at: None,
-                workspace_id: None,
-                preset_id: None,
-                concluded_at: None,
-                last_activity_at: None,
-                promoted_at: None,
-                pinned_slot: None,
-                demoted_at: None,
-                paused_at: None,
-                origin_host: None,
-                performer: None, supervisor_ctx: None, persona: None, board_id: None,
-                // A context registered under a parent answers to it, as a create or a fork would.
+                ..context_row(id, created_by)
             };
             db.insert_context(&row).unwrap();
             // A context registered under a parent answers to it once both
@@ -2414,14 +2441,10 @@ mod house_verb_tests {
             let principal_id = PrincipalId::new();
             d.kernel_db()
                 .lock()
-                .insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id,
-                    name: name.to_string(),
-                    created_at: 0,
-                    retired_at: None,
-                    handoff_ctx: None,
-                    root_ctx: None,
+                .insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(if root { "person" } else { "actor" }.into()),
                     root,
+                    ..character_row(principal_id, name.to_string())
                 })
                 .expect("insert character");
             principal_id

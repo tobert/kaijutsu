@@ -570,9 +570,11 @@ mod tests {
         let d = test_dispatcher_rc().await;
         let actor = d.kernel_db().lock().get_character_by_name(TEST_PERFORMER).unwrap().unwrap().principal_id;
         let character = KjCaller { privileged: false, ..test_caller().with_actor(actor, Some(test_reviewer_principal())) };
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None,
-            mcp_hub_ctx: None, principal_id: test_reviewer_principal(), name: "ann".into(), created_at: 0, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: true }).unwrap();
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root: true,
+            ..character_row(test_reviewer_principal(), "ann")
+        }).unwrap();
         let person = KjCaller { privileged: false, ..test_caller().with_actor(test_reviewer_principal(), Some(test_reviewer_principal())) };
         for path in ["/config/kernel/theme.toml", "/config/kernel/gate.toml"] {
             d.write_config_content(path, "# clobbered").await.unwrap();

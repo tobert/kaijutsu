@@ -1608,8 +1608,11 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name, root) in [(ann, "house-ann", true), (rootbot, "house-rootbot", false), (coder, "house-coder", false)] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(if root { "person" } else { "kohai" }.into()),
+                    created_at: 1,
+                    root,
+                    ..character_row(principal_id, s(name))
                 }).unwrap();
             }
             for model in [rootbot, coder] {

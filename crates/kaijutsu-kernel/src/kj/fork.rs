@@ -2382,9 +2382,9 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             let performer = PrincipalId::new();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: performer, name: "compactor".into(), created_at: 0, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("coder".into()),
+                ..character_row(performer, "compactor")
             }).unwrap();
             db.seed_test_slots(performer, "mock", "mock-model", &["model", "distill"]).unwrap();
             db.assign_stand_in_character(source, performer).unwrap();
@@ -3021,9 +3021,9 @@ mod tests {
         d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: character_id, name: "binder".into(), created_at: 0, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("coder".into()),
+                ..character_row(character_id, "binder")
             }).unwrap();
             db.seed_test_slots(character_id, "mock", "mock-model", &["distill"]).unwrap();
             db.update_performer(source, Some(character_id)).unwrap();
@@ -3102,9 +3102,9 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             if db.get_character(principal).unwrap().is_none() {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: principal, name: format!("compact-{}", principal.short()), created_at: 0,
-                    retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("coder".into()),
+                    ..character_row(principal, format!("compact-{}", principal.short()))
                 }).unwrap();
             }
             if db.context_character(source).unwrap().is_none() {

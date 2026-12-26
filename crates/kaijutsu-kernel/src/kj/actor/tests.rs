@@ -3,6 +3,7 @@ use crate::invocation::Invocation;
 use crate::kj::test_helpers::{register_context, test_dispatcher_persistent};
 use kaijutsu_types::{PrincipalId, SessionId, TurnId};
 use std::sync::Arc;
+use crate::kj::test_helpers::{character_row, context_row};
 
 #[tokio::test]
 async fn actor_control_requires_the_current_console_and_its_user_key() {
@@ -45,40 +46,15 @@ async fn actor_list_show_and_cancel_cover_live_dormant_and_retired_states() {
         let other_ctx = ContextId::new();
         let ws = db.get_or_create_default_workspace(other).unwrap();
         db.insert_character(&crate::kernel_db::CharacterRow {
-            principal_id: other,
-            name: "other-root".into(),
             root: true,
             rc_dir: Some("person".into()),
-            console_ctx: None,
-            root_ctx: None,
-            handoff_ctx: None,
-            retired_at: None,
             created_at: kaijutsu_types::now_millis() as i64,
-            mcp_hub_ctx: None,
+            ..character_row(other, "other-root")
         }).unwrap();
         db.insert_context_with_document(&crate::kernel_db::ContextRow {
-            context_id: other_ctx,
             label: Some("other-console".into()),
-            system_prompt: None,
-            context_state: kaijutsu_types::ContextState::Live,
-            created_at: kaijutsu_types::now_millis() as i64,
-            created_by: other,
-            forked_from: None,
-            fork_kind: None,
-            archived_at: None,
-            concluded_at: None,
-            last_activity_at: None,
-            promoted_at: None,
-            pinned_slot: None,
-            demoted_at: None,
-            paused_at: None,
-            workspace_id: None,
-            preset_id: None,
-            origin_host: None,
             performer: Some(other),
-            supervisor_ctx: None,
-            persona: None,
-            board_id: None,
+            ..context_row(other_ctx, other)
         }, ws).unwrap();
         db.set_character_root_ctx(other, Some(other_ctx)).unwrap();
         (other, other_ctx)

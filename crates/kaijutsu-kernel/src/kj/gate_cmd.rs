@@ -908,6 +908,7 @@ mod tests {
     use super::*;
     use crate::kj::test_helpers::{register_context, test_dispatcher_rc, test_reviewer_principal};
     use crate::kj::test_helpers::argv;
+    use crate::kj::test_helpers::character_row;
 
     #[tokio::test]
     async fn guardian_binding_resolves_context_then_performer_then_supervisor_live() {
@@ -1143,16 +1144,8 @@ mod tests {
         d.kernel_db()
             .lock()
             .insert_character(&crate::kernel_db::CharacterRow {
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                name: "sentinel".into(),
                 rc_dir: Some("guardian".into()),
-                created_at: 0,
-                retired_at: None,
-                handoff_ctx: None,
-                root_ctx: None,
-                console_ctx: None,
-                mcp_hub_ctx: None,
-                root: false,
+                ..character_row(kaijutsu_types::PrincipalId::new(), "sentinel")
             })
             .unwrap();
         let gate_path = kaijutsu_types::paths::config_path(gate_policy::GATE_CONFIG_FILE);

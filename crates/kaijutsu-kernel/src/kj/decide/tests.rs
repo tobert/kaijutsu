@@ -32,6 +32,7 @@ use crate::mcp::servers::shell::ShellServer;
 use crate::mcp::types::KernelCallParams;
 use crate::mcp::{Capability, ContextToolBinding, InstanceId};
 use crate::kj::test_helpers::{argv, s};
+use crate::kj::test_helpers::character_row;
 
 fn house_binding() -> ContextToolBinding {
     let mut b = ContextToolBinding::new();
@@ -1216,16 +1217,8 @@ async fn real_dispatcher_and_broker_enforce_effective_house_boundary() {
         let mut db = d.kernel_db().lock();
         db.set_authority(Arc::new(AuthorityService::with_root(tmp.path())));
         db.insert_character(&crate::kernel_db::CharacterRow {
-            principal_id: agent,
-            name: "house-agent".into(),
             rc_dir: Some("kohai".into()),
-            console_ctx: None,
-            mcp_hub_ctx: None,
-            created_at: 0,
-            retired_at: None,
-            handoff_ctx: None,
-            root_ctx: None,
-            root: false,
+            ..character_row(agent, "house-agent")
         })
         .unwrap();
     }

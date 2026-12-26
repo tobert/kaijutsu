@@ -527,9 +527,10 @@ mod tests {
     async fn kj_editor_edits_the_rc_doc_and_quit_rolls_back() {
         let d = test_dispatcher_rc().await;
         let c = test_caller();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()),
-            console_ctx: None, mcp_hub_ctx: None, principal_id: c.inv.principal_id, name: "vi-person".into(),
-            created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root: true,
+            ..character_row(c.inv.principal_id, "vi-person")
         }).unwrap();
         let s = |v: &str| v.to_string();
 

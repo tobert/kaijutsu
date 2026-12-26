@@ -3446,12 +3446,9 @@ pub(crate) mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (coder, "coder")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id,
-                    name: name.into(),
-                    created_at: 0,
-                    retired_at: None,
-                    handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    ..character_row(principal_id, name)
                 }).unwrap();
             }
         }
@@ -3518,7 +3515,11 @@ pub(crate) mod tests {
         let context = register_context(&d, Some("broken-review"), None, owner);
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: retired, name: "retired".into(), created_at: 0, retired_at: Some(1), handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                retired_at: Some(1),
+                ..character_row(retired, "retired")
+            }).unwrap();
             db.assign_test_review(context, Some(owner), Some(retired)).unwrap();
         }
         let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(owner, Some(context), kaijutsu_types::SessionId::new()));
@@ -3544,8 +3545,9 @@ pub(crate) mod tests {
         let coder = PrincipalId::new();
         let lead = PrincipalId::new();
         for (principal_id, name) in [(coder, "coder"), (lead, "lead")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(principal_id, name)
             }).unwrap();
         }
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("egress-authority"), coder);
@@ -3580,8 +3582,9 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let amy_id = test_reviewer_principal();
         let director = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: director, name: "banto".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("banto".into()),
+            ..character_row(director, "banto")
         }).unwrap();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("egress-directed"), amy_id);
         d.kernel_db().lock().assign_test_review(context, None, Some(director)).unwrap();
@@ -3609,7 +3612,10 @@ pub(crate) mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (coder, "coder")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    ..character_row(principal_id, name)
+                }).unwrap();
             }
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
         }
@@ -3639,8 +3645,9 @@ pub(crate) mod tests {
         let judge = PrincipalId::new();
         let db = d.kernel_db().lock();
         for (principal_id, name, dir) in [(banto, "banto", "banto"), (judge, "judge", "judge")] {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: s(name), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some(dir.into()),
+                ..character_row(principal_id, s(name))
             }).unwrap();
         }
         db.seed_test_slots(banto, "mock", "mock-banto", &["model"]).unwrap();
@@ -3751,8 +3758,9 @@ pub(crate) mod tests {
         let ann = test_reviewer_principal();
         let [banto, coder, sibling] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (PrincipalId::new(), "judge")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(principal_id, name)
             }).unwrap();
         }
         let seat = crate::kj::test_helpers::register_rooted_context(d, Some("banto-seat"), banto);
@@ -4057,8 +4065,9 @@ pub(crate) mod tests {
     async fn context_set_has_no_as_flag() {
         let d = test_dispatcher().await;
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: coder, name: "coder".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(coder, "coder")
         }).unwrap();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("review-work"), coder);
         let caller = crate::kj::test_helpers::confirmed_caller(context);
@@ -4077,8 +4086,10 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let ann = test_reviewer_principal();
         let bob = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: bob, name: "bob".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            root: true,
+            ..character_row(bob, "bob")
         }).unwrap();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("routed"), ann);
         let caller = |actor| crate::kj::KjCaller {
@@ -4102,8 +4113,9 @@ pub(crate) mod tests {
         let banto = PrincipalId::new();
         let sovereign = PrincipalId::new();
         for (principal_id, name) in [(banto, "banto"), (sovereign, "sovereign")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(principal_id, name)
             }).unwrap();
         }
         d.kernel_db().lock().update_character_root(sovereign, true).unwrap();
@@ -4129,8 +4141,9 @@ pub(crate) mod tests {
     async fn a_person_performs_a_context_of_any_type_under_their_root_console() {
         let d = test_dispatcher().await;
         let ann = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: ann, name: "owner".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(ann, "owner")
         }).unwrap();
         d.kernel_db().lock().update_character_root(ann, true).unwrap();
         let context = register_context(&d, Some("owner-root"), None, ann);
@@ -4154,8 +4167,9 @@ pub(crate) mod tests {
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
         let ann = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: ann, name: "owner".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            ..character_row(ann, "owner")
         }).unwrap();
         d.kernel_db().lock().update_character_root(ann, true).unwrap();
         let context = register_context(&d, Some("owner-root"), None, ann);
@@ -4257,16 +4271,15 @@ pub(crate) mod tests {
         let mut caller = test_caller();
         caller.inv.context_id = None;
         let actor = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: actor,
-            name: s("banto"),
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("banto".into()),
             created_at: 1,
-            retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: false,
+            ..character_row(actor, s("banto"))
         }).unwrap();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.inv.principal_id, name: s("ann"), created_at: 1,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            created_at: 1,
+            ..character_row(caller.inv.principal_id, s("ann"))
         }).unwrap();
         let parent = register_context(&d, Some("parent-operator"), None, caller.inv.principal_id);
         d.kernel_db().lock().update_performer(parent, Some(caller.inv.principal_id)).unwrap();
@@ -4343,18 +4356,21 @@ pub(crate) mod tests {
         let d = std::sync::Arc::new(test_dispatcher_rc().await);
         d.set_self_arc();
         let mut caller = test_caller();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.inv.principal_id, name: s("ann"), created_at: 1,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            created_at: 1,
+            root: true,
+            ..character_row(caller.inv.principal_id, s("ann"))
         }).unwrap();
         let root = register_context(&d, Some("ann"), None, caller.inv.principal_id);
         d.kernel_db().lock().assign_test_review(root, Some(caller.inv.principal_id), None).unwrap();
         caller.inv.context_id = Some(root);
         for (index, name) in ["two words", "O'Brien", "null", "$literal", "1.0"].into_iter().enumerate() {
             let actor = PrincipalId::new();
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: actor, name: s(name), created_at: 1,
-                retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("banto".into()),
+                created_at: 1,
+                ..character_row(actor, s(name))
             }).unwrap();
             let note = d.dispatch(&[s("handoff"), s("note"), s("--for"), s(name), s("name-specific-history")], &caller).await;
             assert!(note.is_ok(), "{}", note.message());
@@ -4398,8 +4414,10 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let ann = test_reviewer_principal();
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            created_at: 1,
+            ..character_row(coder, s("coder"))
         }).unwrap();
         crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), ann);
         // A caller context with no binding row holds no capability.
@@ -4408,11 +4426,9 @@ pub(crate) mod tests {
             let db = d.kernel_db().lock();
             let ws = db.get_or_create_default_workspace(ann).unwrap();
             db.insert_context_with_document(&crate::kernel_db::ContextRow {
-                context_id: bare, label: Some(s("bare-caller")), system_prompt: None,
-                context_state: ContextState::Live, created_at: 1, created_by: ann,
-                forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
-                concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None,
-                origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
+                label: Some(s("bare-caller")),
+                created_at: 1,
+                ..context_row(bare, ann)
             }, ws).unwrap();
         }
         let caller = caller_with_context(bare).with_actor(ann, None);
@@ -4434,8 +4450,10 @@ pub(crate) mod tests {
         let ann = test_reviewer_principal();
         let coder = PrincipalId::new();
         let ghost = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            created_at: 1,
+            ..character_row(coder, s("coder"))
         }).unwrap();
         let parent = crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), ann);
         // A supervisor must be held by someone; ann performs the parent.
@@ -4446,8 +4464,11 @@ pub(crate) mod tests {
         assert!(!characterless.is_ok(), "{}", characterless.message());
         assert!(characterless.message().contains("character sheet"), "{}", characterless.message());
 
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: ghost, name: s("ghost"), created_at: 1, retired_at: Some(2), handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            created_at: 1,
+            retired_at: Some(2),
+            ..character_row(ghost, s("ghost"))
         }).unwrap();
         let retired = d.dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("ghost-lane")], &caller.clone().with_actor(ghost, None)).await;
         assert!(!retired.is_ok() && retired.message().contains("retired"), "{}", retired.message());
@@ -4464,9 +4485,11 @@ pub(crate) mod tests {
         let parent = register_context(&d, Some("as-refuses-parent"), None, principal);
         let caller = caller_with_context(parent);
         crate::kj::test_helpers::give_character(&d, &caller);
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: PrincipalId::new(), name: s("retired"), created_at: 1,
-            retired_at: Some(2), handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            created_at: 1,
+            retired_at: Some(2),
+            ..character_row(PrincipalId::new(), s("retired"))
         }).unwrap();
         let before = d.kernel_db().lock().list_documents().unwrap().len();
         for (name, expected) in [("missing", "no character named"), ("retired", "is retired")] {
@@ -4487,35 +4510,18 @@ pub(crate) mod tests {
         let performer = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: performer,
-                name: s("retired-between-checks"),
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
                 created_at: 1,
                 retired_at: Some(2),
-                handoff_ctx: None, root_ctx: None, root: false,
+                ..character_row(performer, s("retired-between-checks"))
             }).unwrap();
         }
         let context_id = ContextId::new();
         let row = crate::kernel_db::ContextRow {
-            context_id,
             label: Some(s("must-not-insert")),
-            system_prompt: None,
-            context_state: ContextState::Live,
             created_at: 1,
-            created_by: ann,
-            forked_from: None,
-            fork_kind: None,
-            archived_at: None,
-            workspace_id: None,
-            preset_id: None,
-            concluded_at: None,
-            last_activity_at: None,
-            promoted_at: None,
-            pinned_slot: None,
-            demoted_at: None,
-            paused_at: None,
-            origin_host: None,
-            performer: None, supervisor_ctx: None, persona: None, board_id: None,
+            ..context_row(context_id, ann)
         };
         let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, supervisor: None }).unwrap_err();
         assert!(error.to_string().contains("performer must name a live character"), "{error}");
@@ -4531,35 +4537,17 @@ pub(crate) mod tests {
         let performer = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: performer,
-                name: s("reviewer-changed-after-validation"),
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
                 created_at: 1,
-                retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+                ..character_row(performer, s("reviewer-changed-after-validation"))
             }).unwrap();
         }
         let context_id = ContextId::new();
         let row = crate::kernel_db::ContextRow {
-            context_id,
             label: Some(s("must-not-self-review")),
-            system_prompt: None,
-            context_state: ContextState::Live,
             created_at: 1,
-            created_by: ann,
-            forked_from: None,
-            fork_kind: None,
-            archived_at: None,
-            workspace_id: None,
-            preset_id: None,
-            concluded_at: None,
-            last_activity_at: None,
-            promoted_at: None,
-            pinned_slot: None,
-            demoted_at: None,
-            paused_at: None,
-            origin_host: None,
-            performer: None, supervisor_ctx: None, persona: None, board_id: None,
+            ..context_row(context_id, ann)
         };
         let top = register_context(&d, Some("held-by-performer"), None, ann);
         d.kernel_db().lock().assign_stand_in_character(top, performer).unwrap();
@@ -4591,8 +4579,10 @@ pub(crate) mod tests {
     async fn only_a_root_console_has_no_supervisor() {
         let d = test_dispatcher().await;
         let performer = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: performer, name: s("topless"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            created_at: 1,
+            ..character_row(performer, s("topless"))
         }).unwrap();
         let root = register_root_context(&d);
         let lane = register_context(&d, Some("topless-lane"), Some(root), test_reviewer_principal());
@@ -4604,10 +4594,9 @@ pub(crate) mod tests {
 
         let context_id = ContextId::new();
         let row = crate::kernel_db::ContextRow {
-            context_id, label: Some(s("topless-start")), system_prompt: None, context_state: ContextState::Live,
-            created_at: 1, created_by: test_reviewer_principal(), forked_from: None,
-            fork_kind: None, archived_at: None, workspace_id: None, preset_id: None, concluded_at: None,
-            last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
+            label: Some(s("topless-start")),
+            created_at: 1,
+            ..context_row(context_id, test_reviewer_principal())
         };
         let error = insert_new_context_checked(&d.kernel_db().lock(), &row, CharacterPlacement::Start { performer, supervisor: None }).unwrap_err();
         assert!(error.to_string().contains("root console"), "{error}");
@@ -4621,10 +4610,9 @@ pub(crate) mod tests {
         let root = register_root_context(&d);
         let ann = d.kernel_db().lock().context_character(root).unwrap().unwrap().principal_id;
         let row = |label: &str| crate::kernel_db::ContextRow {
-            context_id: ContextId::new(), label: Some(label.to_string()), system_prompt: None, context_state: ContextState::Live,
-            created_at: 1, created_by: ann, forked_from: None, fork_kind: None, archived_at: None,
-            workspace_id: None, preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
-            demoted_at: None, paused_at: None, origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
+            label: Some(label.to_string()),
+            created_at: 1,
+            ..context_row(ContextId::new(), ann)
         };
         let actor = row("root-kohai");
         insert_new_context_checked(&d.kernel_db().lock(), &actor, CharacterPlacement::Start { performer: ann, supervisor: Some(root) })
@@ -4643,8 +4631,10 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let [owner, visitor, performer] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         for (principal_id, name) in [(owner, "owner-x"), (visitor, "visitor-x"), (performer, "performer-x")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: name.into(), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                created_at: 1,
+                ..character_row(principal_id, name)
             }).unwrap();
         }
         d.kernel_db().lock().seed_test_slot_entries(performer, &[("model", "mock", "mock-model")]).unwrap();
@@ -4669,9 +4659,10 @@ pub(crate) mod tests {
         {
             let db = d.kernel_db().lock();
             for name in ["typed", "untyped"] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: PrincipalId::new(), name: s(name), created_at: 1, retired_at: None,
-                    handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    created_at: 1,
+                    ..character_row(PrincipalId::new(), s(name))
                 }).unwrap();
             }
         }
@@ -4726,9 +4717,10 @@ pub(crate) mod tests {
         let holder = crate::kj::test_helpers::confirmed_holder_caller(&d, parent);
         let archived = d.dispatch(&[s("context"), s("archive"), s("typed")], &holder).await;
         assert!(archived.is_ok(), "archive failed: {}", archived.message());
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: PrincipalId::new(), name: s("typed"), created_at: 1, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            created_at: 1,
+            ..character_row(PrincipalId::new(), s("typed"))
         }).unwrap();
         crate::kj::test_helpers::give_character(&d, &holder);
         let created = d.dispatch(&[s("context"), s("create"), s("typed")], &holder).await;
@@ -4777,9 +4769,11 @@ pub(crate) mod tests {
         let (d, c) = create_fixture().await;
         let untyped = d.dispatch(&[s("context"), s("create"), s("untyped")], &c).await;
         assert_eq!(created_label(&untyped), "untyped");
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: PrincipalId::new(), name: s("boss"), created_at: 1, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: true,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("person".into()),
+            created_at: 1,
+            root: true,
+            ..character_row(PrincipalId::new(), s("boss"))
         }).unwrap();
         let person = d.dispatch(&[s("context"), s("create"), s("boss")], &c).await;
         assert_eq!(created_label(&person), "boss");
@@ -4811,10 +4805,7 @@ pub(crate) mod tests {
         let parent = register_context(&d, Some("parent"), None, PrincipalId::new());
         let c = caller_with_context(parent);
         crate::kj::test_helpers::give_character(&d, &c);
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
-            principal_id: PrincipalId::new(), name: "dirless".into(), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
-        }).unwrap();
+        d.kernel_db().lock().insert_character(&character_row(PrincipalId::new(), "dirless")).unwrap();
 
         let result = d.dispatch(&[s("context"), s("create"), s("dirless"), s("--name"), s("x")], &c).await;
         assert!(!result.is_ok(), "expected error, got: {}", result.message());
@@ -5483,8 +5474,11 @@ pub(crate) mod tests {
             (ann, "placement-ann", true), (rootbot, "placement-rootbot", false), (banto, "placement-banto", false),
             (coder, "placement-coder", false), (bob, "placement-bob", true), (other, "placement-other", false),
         ] {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "actor" }.into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some(if root { "person" } else { "actor" }.into()),
+                created_at: 1,
+                root,
+                ..character_row(principal_id, s(name))
             }).unwrap();
         }
         for (context, performer) in [
@@ -5767,9 +5761,10 @@ pub(crate) mod tests {
                 ("a-unspawnable", "unspawnable"),
                 ("a-bad-decl", "bad-decl"),
             ] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: PrincipalId::new(), name: s(name), created_at: 1, retired_at: None,
-                    handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(dir.into()),
+                    created_at: 1,
+                    ..character_row(PrincipalId::new(), s(name))
                 }).unwrap();
             }
             let mut binding = crate::mcp::ContextToolBinding::new();
@@ -5816,9 +5811,9 @@ pub(crate) mod tests {
         let f = placement_fixture().await;
         {
             let mut db = f.d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(), name: s("no-rc"), created_at: 1, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                created_at: 1,
+                ..character_row(PrincipalId::new(), s("no-rc"))
             }).unwrap();
             let mut binding = crate::mcp::ContextToolBinding::new();
             binding.grant(crate::mcp::Capability::Supervise);
@@ -5837,9 +5832,10 @@ pub(crate) mod tests {
         let f = placement_fixture().await;
         {
             let mut db = f.d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(), name: s("a-banto"), created_at: 1, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("banto".into()),
+                created_at: 1,
+                ..character_row(PrincipalId::new(), s("a-banto"))
             }).unwrap();
             let mut binding = crate::mcp::ContextToolBinding::new();
             binding.grant(crate::mcp::Capability::Supervise);
@@ -7305,9 +7301,9 @@ pub(crate) mod tests {
             let character = PrincipalId::new();
             {
                 let db = d.kernel_db().lock();
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                    principal_id: character, name: format!("windowed-{label}"), created_at: 0,
-                    retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some("actor".into()),
+                    ..character_row(character, format!("windowed-{label}"))
                 }).unwrap();
                 db.seed_test_slots(character, "mock", "big-model", &["model"]).unwrap();
                 let backend = db.get_backend_by_name("mock").unwrap().unwrap();
@@ -7756,8 +7752,10 @@ pub(crate) mod tests {
         let solo = PrincipalId::new();
         let coder = PrincipalId::new();
         for (principal_id, name, root) in [(solo, "solo", true), (coder, "actor", false)] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { name }.into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some(if root { "person" } else { name }.into()),
+                root,
+                ..character_row(principal_id, name)
             }).unwrap();
         }
         let root = register_context(&d, Some("solo"), None, solo);
@@ -7962,9 +7960,9 @@ pub(crate) mod tests {
         let create_caller = caller_with_context(parent);
         let banto = PrincipalId::new();
         for (principal_id, name, dir) in [(create_caller.inv.actor_id, "sensei", "actor"), (banto, "banto", "banto")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: s(name), created_at: 0,
-                retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some(dir.into()),
+                ..character_row(principal_id, s(name))
             }).unwrap();
         }
         d.kernel_db().lock().update_performer(parent, Some(create_caller.inv.actor_id)).unwrap();
@@ -8024,9 +8022,9 @@ pub(crate) mod tests {
         let parent = register_context(&d, Some("parent"), None, principal);
         let create_caller = caller_with_context(parent);
 
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: create_caller.inv.actor_id, name: s("ann"), created_at: 0,
-            retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(create_caller.inv.actor_id, s("ann"))
         }).unwrap();
         d.kernel_db().lock().assign_stand_in_character(parent, create_caller.inv.actor_id).unwrap();
 
@@ -8196,9 +8194,9 @@ pub(crate) mod tests {
         let banto = PrincipalId::new();
         let coder = PrincipalId::new();
         for (principal_id, name) in [(banto, "banto"), (coder, "coder")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id, name: name.into(), created_at: 0, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..character_row(principal_id, name)
             }).unwrap();
         }
         let seat = register_context(&d, Some("banto-seat"), Some(root), ann);
@@ -8255,9 +8253,9 @@ pub(crate) mod tests {
         let ann = test_reviewer_principal();
         let root = register_root_context(&d);
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: coder, name: "coder".into(), created_at: 0, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: false,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("actor".into()),
+            ..character_row(coder, "coder")
         }).unwrap();
         let lane = register_context(&d, Some("lane"), Some(root), ann);
         let fork = register_context(&d, Some("lane-fork"), Some(lane), ann);

@@ -962,9 +962,11 @@ mod tests {
     async fn attach_follows_the_supervisor_create_rule() {
         let d = test_dispatcher().await;
         let (console, ann) = console(&d);
-        let mut sheet = |name: &str| crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: kaijutsu_types::PrincipalId::new(), name: name.into(), created_at: 1, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: false };
+        let mut sheet = |name: &str| crate::kernel_db::CharacterRow {
+            rc_dir: Some("banto".into()),
+            created_at: 1,
+            ..character_row(kaijutsu_types::PrincipalId::new(), name)
+        };
         d.kernel_db().lock().insert_character(&sheet("some-banto")).unwrap();
         let mut supervisor = crate::mcp::ContextToolBinding::new();
         supervisor.grant(crate::mcp::Capability::Supervise);
@@ -1138,9 +1140,11 @@ mod tests {
         let name = format!("{dir}-tester");
         let db = d.kernel_db().lock();
         let principal = PrincipalId::new();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: principal, name: name.clone(), created_at: 1, retired_at: None,
-            handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some(dir.into()),
+            created_at: 1,
+            ..character_row(principal, name.clone())
+        }).unwrap();
         db.seed_test_slot_entries(principal, &[("model", "mock", "mock-model"), ("image", "mock", "mock-image")]).unwrap();
         (principal, name)
     }
@@ -1277,9 +1281,11 @@ mod tests {
         let mcp = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("mcp".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: mcp, name: "bridge".into(), created_at: 1, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("mcp".into()),
+                created_at: 1,
+                ..character_row(mcp, "bridge")
+            }).unwrap();
             db.seed_test_slot_entries(mcp, &[("model", "mock", "mock-model")]).unwrap();
         }
         let ctx = id(&attached_as(&d, &ann, "bridge", &[]).await["context_id"]);
@@ -1575,9 +1581,11 @@ mod tests {
         install_rc_script_file(&d, "/config/rc/repair/rc.toml", CLIENT_TOML).await;
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("repair".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: PrincipalId::new(), name: "repair-tester".into(), created_at: 1, retired_at: None,
-                handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("repair".into()),
+                created_at: 1,
+                ..character_row(PrincipalId::new(), "repair-tester")
+            }).unwrap();
         }
         let ctx = id(&attached_as(&d, &ann, "repair-tester", &[]).await["context_id"]);
         assert!(d.kernel().broker().binding(&ctx).await.is_none_or(|b| !b.has_authority("drift")), "created with no loadout");
@@ -1753,8 +1761,9 @@ mod tests {
     fn character(d: &KjDispatcher, name: &str, rc_dir: &str) -> PrincipalId {
         let principal_id = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
-            rc_dir: Some(rc_dir.into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(),
-            created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            rc_dir: Some(rc_dir.into()),
+            created_at: 1,
+            ..character_row(principal_id, name)
         }).unwrap();
         principal_id
     }
@@ -1869,8 +1878,12 @@ mod tests {
         let (other_person, other_console) = {
             let db = e.d.kernel_db().lock();
             let person = PrincipalId::new();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: person, name: "carol".into(), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: true }).unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                created_at: 1,
+                root: true,
+                ..character_row(person, "carol")
+            }).unwrap();
             drop(db);
             let console = register_context(&e.d, Some("carol"), None, person);
             let db = e.d.kernel_db().lock();
