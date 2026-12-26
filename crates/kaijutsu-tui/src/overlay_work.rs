@@ -8,7 +8,8 @@
 /// ([`crate::app::App::overlay_work`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayWork {
-    LoadBoards,
+    /// A dashboard jump already has the recent topics and requests its own posts.
+    LoadBoards { preserve_topics: bool },
     LoadTopics { board: String },
     LoadPosts { topic_id: String },
     /// Generation keeps a slow read from populating a later dashboard open.

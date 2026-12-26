@@ -117,7 +117,7 @@ fn open_dashboard_topic(app: &mut App, topic_id: String) {
     boards.topic_idx = index;
     boards.focus = crate::boards::Focus::Posts;
     app.overlay = Overlay::Boards(boards);
-    apply_boards_outcome(app, BoardsOutcome::LoadBoards);
+    app.overlay_work.push(OverlayWork::LoadBoards { preserve_topics: true });
     apply_boards_outcome(app, BoardsOutcome::LoadPosts { topic_id });
 }
 
@@ -129,7 +129,7 @@ fn apply_boards_outcome(app: &mut App, outcome: BoardsOutcome) {
             app.overlay.close();
             return;
         }
-        BoardsOutcome::LoadBoards => OverlayWork::LoadBoards,
+        BoardsOutcome::LoadBoards => OverlayWork::LoadBoards { preserve_topics: false },
         BoardsOutcome::LoadTopics { board } => OverlayWork::LoadTopics { board },
         BoardsOutcome::LoadPosts { topic_id } => OverlayWork::LoadPosts { topic_id },
         BoardsOutcome::EditPostInVi { topic_id, post_number } => OverlayWork::OpenInVi {

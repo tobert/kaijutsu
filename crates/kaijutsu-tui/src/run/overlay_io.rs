@@ -19,7 +19,7 @@ use crate::bridge::KernelBridge;
 
 /// What one item of [`OverlayWork`] answered.
 pub enum OverlayLanded {
-    Boards(Result<Vec<BoardRow>, String>),
+    Boards { preserve_topics: bool, result: Result<Vec<BoardRow>, String> },
     Topics { board: String, result: Result<Vec<TopicRow>, String> },
     Posts { topic_id: String, result: Result<TopicRead, String> },
     DashboardRecent { generation: u64, result: Result<Vec<TopicRow>, String> },
@@ -65,9 +65,10 @@ pub(super) fn spawn_overlay_work(
 
 async fn run(bridge: &KernelBridge, ctx: kaijutsu_types::ContextId, item: OverlayWork) -> OverlayLanded {
     match item {
-        OverlayWork::LoadBoards => {
+        OverlayWork::LoadBoards { preserve_topics } => {
             let argv = vec!["board".into(), "list".into(), "--all".into()];
-            OverlayLanded::Boards(read(bridge, ctx, argv).await.and_then(|d| decode_boards(&d).map_err(|e| e.to_string())))
+            let result = read(bridge, ctx, argv).await.and_then(|d| decode_boards(&d).map_err(|e| e.to_string()));
+            OverlayLanded::Boards { preserve_topics, result }
         }
         OverlayWork::LoadTopics { board } => {
             let result = read_topics(bridge, ctx, &board, 50).await;
@@ -161,32 +162,24 @@ pub(super) fn land_overlay(app: &mut App, landed: OverlayLanded) -> bool {
             let Some(picker) = app.overlay.picker_mut().filter(|p| p.generation == generation) else { return false };
             picker.set_topic_preview(&topic_id, result)
         }
-        OverlayLanded::Boards(result) => {
+        OverlayLanded::Boards { preserve_topics, result } => {
             let Some(m) = app.overlay.boards_mut() else { return false };
-            // A jump from the dashboard already has a topic list and has
-            // requested that topic's posts. Loading the index must not
-            // replace the list (or pick another topic) on the way in.
             let previous = m.selected_board().map(|b| b.handle.clone());
-            match result {
-                Ok(rows) => {
-                    m.set_boards(boards::board_entries(&rows));
-                    if let Some(board) = m.selected_board().map(|b| b.handle.clone())
-                        && (m.topics.is_empty() || previous.as_ref() != Some(&board))
-                    {
-                        app.overlay_work.push(OverlayWork::LoadTopics { board });
-                    }
+            // A caller with no personal boards still has the virtual `recent` view.
+            let (rows, error) = match result {
+                Ok(rows) => (rows, None),
+                Err(why) => (Vec::new(), Some(why)),
+            };
+            m.set_boards(boards::board_entries(&rows));
+            if let Some(board) = m.selected_board().map(|b| b.handle.clone())
+                && (!preserve_topics || m.topics.is_empty() || previous.as_ref() != Some(&board))
+            {
+                if error.is_some() {
+                    m.set_topics(Vec::new());
                 }
-                // A caller with no personal boards still has the virtual
-                // `recent` view.
-                Err(why) => {
-                    m.set_boards(boards::board_entries(&[]));
-                    if m.topics.is_empty() || previous.as_deref() != Some(RECENT_BOARD) {
-                        m.set_topics(Vec::new());
-                        app.overlay_work.push(OverlayWork::LoadTopics { board: RECENT_BOARD.to_string() });
-                    }
-                    m.status = Some(why);
-                }
+                app.overlay_work.push(OverlayWork::LoadTopics { board });
             }
+            m.status = error;
             true
         }
         OverlayLanded::Topics { board, result } => {
@@ -382,10 +375,38 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_the_board_index_reloads_topics_even_when_the_board_is_unchanged() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = app_with_boards();
+        let m = app.overlay.boards_mut().unwrap();
+        m.set_topics(boards::topic_entries(&[topic_row("1234abcd")], true));
+        super::super::act::handle_boards_key(&mut app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), false);
+        assert_eq!(app.overlay_work.pop(), Some(OverlayWork::LoadBoards { preserve_topics: false }));
+        assert!(land_overlay(&mut app, OverlayLanded::Boards { preserve_topics: false, result: Ok(vec![]) }));
+        assert_eq!(app.overlay_work, [OverlayWork::LoadTopics { board: RECENT_BOARD.into() }]);
+    }
+
+    #[test]
+    fn loading_the_board_index_for_a_dashboard_jump_preserves_the_selected_topic() {
+        for result in [Ok(vec![]), Err("board index unavailable".into())] {
+            let mut app = app_with_boards();
+            let m = app.overlay.boards_mut().unwrap();
+            let id = "1234abcd";
+            m.set_topics(boards::topic_entries(&[topic_row("a1b2c3d4"), topic_row(id)], true));
+            m.topic_idx = 1;
+            assert!(land_overlay(&mut app, OverlayLanded::Boards { preserve_topics: true, result }));
+            let m = app.overlay.boards().unwrap();
+            assert_eq!(m.selected_topic().unwrap().id, id);
+            assert_eq!(m.topics.len(), 2);
+            assert!(app.overlay_work.is_empty(), "the jump already requested posts");
+        }
+    }
+
+    #[test]
     fn a_failed_board_list_falls_back_to_recent_with_the_reason() {
         let mut app = App::new("ann");
         app.overlay = crate::app::Overlay::Boards(boards::BoardsModel::new());
-        assert!(land_overlay(&mut app, OverlayLanded::Boards(Err("not allowed".to_string()))));
+        assert!(land_overlay(&mut app, OverlayLanded::Boards { preserve_topics: false, result: Err("not allowed".into()) }));
         let m = app.overlay.boards().unwrap();
         assert_eq!(m.boards.len(), 1);
         assert_eq!(m.boards[0].handle, RECENT_BOARD);
