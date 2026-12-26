@@ -621,6 +621,46 @@ fn a_slow_archive_is_finished_after_the_hook_has_answered() {
     });
 }
 
+/// A hook cut off by its budget after the subagent's last block is written
+/// has still queued the archive. The bindings lock is held, by another
+/// subagent's attach, from before the archive until after the hook returns.
+/// Falsified by awaiting anything between closing the mirror and queuing.
+#[test]
+fn a_hook_cut_off_while_closing_a_subagent_still_archives_it() {
+    run_local(async {
+        let server = start_server().await;
+        let rc = server.config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "delegate")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-first001", "Explore")).await);
+        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "go", "agent-first001")).await);
+        let child = remote(&mcp).bound_subagent("claude-code", SID, "agent-first001").await.unwrap().context_id;
+        std::fs::write(
+            rc.join("mcp/create/S99-hold.kai"),
+            format!(
+                "while ! test -f {root}/release-create; do sleep 0.05; done\n",
+                root = kaijutsu_types::paths::RC_ROOT
+            ),
+        )
+        .unwrap();
+
+        // The stop is polled first, so its bind has the lock and is past it
+        // when the second attach takes it.
+        let second = kaijutsu_mcp::session_binding::Subagent { id: "agent-second01", kind: Some("Explore") };
+        let (_, attached) = tokio::join!(
+            async {
+                listener.handle_event(subagent_stop(SID, "agent-first001", "Explore", "done")).await;
+                std::fs::write(rc.join("release-create"), "").unwrap();
+            },
+            remote(&mcp).ensure_bound("claude-code", SID, Some(second), false),
+        );
+        attached.expect("the second subagent binds once released");
+        await_archived(&mcp, child).await;
+    });
+}
+
 /// A plain `kj drift push` into the session's context reaches the agent in
 /// the next hook reply, once. It is written straight into the log, not
 /// queued, so the bridge reads it from its context's block events.

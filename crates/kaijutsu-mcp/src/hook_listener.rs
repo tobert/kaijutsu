@@ -798,8 +798,10 @@ impl HookListener {
         if !complete {
             return Ok(());
         }
-        remote.forget_subagent(&self.agent_name_for(event), &session, id).await;
+        // Queued with no await since the mirror closed: the hook's budget can
+        // end this future at any await, and a closed mirror is not queued again.
         self.archives.push(remote.actor.clone(), ctx);
+        remote.forget_subagent(&self.agent_name_for(event), &session, id).await;
         Ok(())
     }
 
