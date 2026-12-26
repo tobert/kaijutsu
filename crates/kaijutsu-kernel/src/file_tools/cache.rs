@@ -588,10 +588,11 @@ impl FileDocumentCache {
             let mut cache = self.cache.write();
             cache.get_mut(&ctx_id).map(|e| {
                 e.last_access = Instant::now();
-                (e.context_id, e.block_id, e.dirty, e.loaded_generation, e.needs_reload, e.marks)
+                let state = (e.context_id, e.block_id, e.dirty, e.loaded_generation, e.needs_reload, e.marks);
+                (state, e.base_hash.clone())
             })
         };
-        if let Some((cid, bid, dirty, loaded_generation, needs_reload, marks)) = cached {
+        if let Some(((cid, bid, dirty, loaded_generation, needs_reload, marks), base_hash)) = cached {
             // Only a definite not-found means the file is gone. Any other
             // failure (permission, transient I/O) says nothing about whether
             // it exists, so it must not evict or reload a good entry.
@@ -604,16 +605,22 @@ impl FileDocumentCache {
                 }
             };
             let disk_generation = disk_attr.as_ref().map(|a| a.generation);
-            // Any other stamp is another file: `cp -p`, `mv` and `rsync -a`
+            // Any other stamp may be another file: `cp -p`, `mv` and `rsync -a`
             // leave an earlier one.
             let stale =
                 matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d != l);
             if dirty {
                 // Keep unsaved work, but record if disk moved under it for W12.
                 if stale {
+                    let moved = self.disk_differs(path, base_hash.as_deref()).await;
                     let mut cache = self.cache.write();
                     if let Some(entry) = cache.get_mut(&ctx_id) {
-                        entry.disk_changed_since_load = true;
+                        if moved {
+                            entry.disk_changed_since_load = true;
+                        } else if entry.base_hash == base_hash {
+                            // The same text under a new stamp; do not read it again.
+                            entry.loaded_generation = disk_generation;
+                        }
                     }
                 }
                 return Ok((cid, bid));
@@ -1131,6 +1138,16 @@ impl FileDocumentCache {
             .map_err(|e| format!("{path}: rolled the buffer back but {e}"))
     }
 
+    /// Whether the disk holds other text than `base`, the hash of what a
+    /// buffer was read from or last wrote. Without a base, or when the disk
+    /// cannot be read as text, it counts as different.
+    async fn disk_differs(&self, path: &str, base: Option<&str>) -> bool {
+        match base {
+            Some(base) => self.read_disk_text(path).await.map_or(true, |disk| text_hash(&disk) != base),
+            None => true,
+        }
+    }
+
     /// Flush a file, refusing with `DiskChanged` (W12) if disk moved since load
     /// unless `force` (`:w!`) is true. Unacknowledged swaps still refuse when forced.
     pub async fn flush_one_guarded(&self, path: &str, force: bool) -> Result<(), FlushError> {
@@ -1161,22 +1178,15 @@ impl FileDocumentCache {
         // A file this buffer was read from and that is now gone has changed.
         let vanished = disk_attr.is_none() && loaded_generation.is_some();
         let disk_generation = disk_attr.as_ref().map(|a| a.generation);
-        // `getattr` stamps a link, not its target, so a link's target is
-        // judged by content. A target that cannot be read, or a buffer with no
-        // record of the text it came from, counts as changed.
-        let target_moved = match (&disk_attr, &base_hash) {
-            (Some(attr), Some(base)) if attr.kind.is_symlink() => {
-                self.read_disk_text(path).await.map_or(true, |disk| text_hash(&disk) != *base)
-            }
-            (Some(attr), None) => attr.kind.is_symlink(),
-            _ => false,
-        };
+        // A new stamp alone is not a change (`touch`, a re-copy of the same
+        // bytes), and `getattr` stamps a link rather than its target, so both
+        // are judged by content.
+        let restamped = matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d != l);
+        let symlink = disk_attr.as_ref().is_some_and(|attr| attr.kind.is_symlink());
+        let content_moved = (restamped || symlink) && self.disk_differs(path, base_hash.as_deref()).await;
         // The sticky flag keeps a change seen earlier even if the old stamp
         // has since returned.
-        let disk_moved = already_flagged
-            || target_moved
-            || vanished
-            || matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d != l);
+        let disk_moved = already_flagged || vanished || content_moved;
 
         if disk_moved {
             let mut cache = self.cache.write();
@@ -3263,6 +3273,34 @@ mod tests {
 
         cache.flush_one(path).await.unwrap();
         assert_eq!(vfs.read_all(Path::new(path)).await.unwrap(), b"unsaved");
+    }
+
+    /// Give `f` the same text under another stamp, `by` seconds from the old
+    /// one, as `touch`, `cp -p`, `rsync -a` and re-extraction do.
+    fn restamp(root: &Path, by: i64) {
+        let target = root.join("f");
+        let old = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let shift = std::time::Duration::from_secs(by.unsigned_abs());
+        let new = if by < 0 { old - shift } else { old + shift };
+        std::fs::File::options().write(true).open(&target).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(new)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_stamp_on_the_same_text_is_not_a_change() {
+        for by in [-3600, 3600] {
+            let (root, cache) = host_cache("first\n").await;
+            cache.try_read_content("/work/f").await.unwrap();
+            cache.create_or_replace("/work/f", "edited\n", PrincipalId::system()).await.unwrap();
+            cache.mark_dirty("/work/f").unwrap();
+            restamp(root.path(), by);
+            // A read of the unsaved buffer looks at the disk too.
+            assert_eq!(cache.try_read_content("/work/f").await.unwrap(), "edited\n");
+            assert!(!cache.disk_changed_since_load("/work/f"), "restamped by {by}s: flagged as changed");
+            restamp(root.path(), by);
+            cache.flush_one_guarded("/work/f", false).await.unwrap_or_else(|e| panic!("restamped by {by}s: {e}"));
+            assert_eq!(std::fs::read_to_string(root.path().join("f")).unwrap(), "edited\n");
+        }
     }
 }
 
