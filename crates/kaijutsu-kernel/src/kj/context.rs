@@ -2669,7 +2669,8 @@ impl KjDispatcher {
         if let Some(old) = occupant
             && let Err(denied) = self.require_placement_authority("demote", old, caller)
         {
-            return KjResult::Err(format!("kj context promote: cannot displace {}: {}", old.short(), denied.message()));
+            let why = denied.message().trim_start_matches("kj context demote: ").trim_start_matches("refused — ");
+            return KjResult::Err(format!("kj context promote: cannot displace {}: {why}", old.short()));
         }
 
         let promotion = self.kernel_db().lock().in_transaction(|db| {
@@ -5373,7 +5374,9 @@ pub(crate) mod tests {
         let result = f.d.dispatch(&[s("context"), s("promote"), s("console"), s("--slot"), s("0")], &caller).await;
         assert!(result.is_ok(), "{}", result.message());
         let result = f.d.dispatch(&[s("context"), s("promote"), s("lane"), s("--slot"), s("0")], &caller).await;
-        assert!(!result.is_ok() && result.message().contains("console"), "{}", result.message());
+        assert!(!result.is_ok() && result.message().contains("may demote it"), "{}", result.message());
+        let prefix = format!("kj context promote: cannot displace {}: console is ", f.console.short());
+        assert!(result.message().starts_with(&prefix), "{}", result.message());
         assert!(placement_row(&f, f.console).promoted_at.is_some());
         assert!(placement_unchanged(&placement_row(&f, f.lane)));
     }
