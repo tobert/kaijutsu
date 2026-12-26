@@ -445,13 +445,13 @@ struct EgressAssignment {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CharacterPlacement {
     /// The context has no performer (a handoff log, scratch) and answers to
-    /// `senpai`.
+    /// `supervisor`.
     Supervisor(ContextId),
     /// The context is new, performed by `performer`, under
-    /// `senpai`, with the character's model and slots copied fresh (a
+    /// `supervisor`, with the character's model and slots copied fresh (a
     /// created context, or a judge shadow under its seat).
     Start { performer: kaijutsu_types::PrincipalId, supervisor: Option<ContextId> },
-    /// The context is a shadow performed by `performer` under `senpai`, with
+    /// The context is a shadow performed by `performer` under `supervisor`, with
     /// the slots copied fresh and its `model` slot taken from the
     /// character's slot of `model_role`.
     Shadow { performer: kaijutsu_types::PrincipalId, supervisor: ContextId, model_role: &'static str },
@@ -460,7 +460,7 @@ pub(crate) enum CharacterPlacement {
     /// A client-driven predecessor refuses.
     Rotate { predecessor: ContextId },
     /// The context mirrors an external agent session that drives it, performed
-    /// by `performer` under `senpai`: the character's slots are copied except
+    /// by `performer` under `supervisor`: the character's slots are copied except
     /// `model` and `distill`, and its placement is `client` for its life.
     Session { performer: kaijutsu_types::PrincipalId, supervisor: ContextId },
 }
@@ -1259,7 +1259,7 @@ impl KjDispatcher {
     }
 
     /// `kj context create`: makes a new context performed by `character`,
-    /// answering to the caller's context (or `--senpai` if authorized).
+    /// answering to the caller's context (or `--supervisor` if authorized).
     /// `--parent` is provenance only and defaults to the caller's context.
     ///
     /// With `client_session`, the context is client-driven
@@ -1411,7 +1411,7 @@ impl KjDispatcher {
             }
         };
 
-        // The supervisor: the context `--senpai` names, which the caller's
+        // The supervisor: the context `--supervisor` names, which the caller's
         // character must be the character of or the lineage root of, or else
         // the caller's own context. A caller with no context has nothing to
         // answer to, and the kernel does not guess one.
@@ -1432,7 +1432,7 @@ impl KjDispatcher {
                     ),
                 },
             };
-            // By default, anyone may start a actor in a root's own console
+            // By default, anyone may start an actor in a root's own console
             // (the gate's ask to the root is the control there), and a
             // context's own rc lifecycle may start one under itself, as it
             // may archive its own actor. Every other context, and any
@@ -2930,7 +2930,7 @@ pub(super) fn resolve_character_arg(
     Ok((context, row))
 }
 
-/// The context a `--senpai` value names. An empty value refuses: the shared
+/// The context a `--supervisor` value names. An empty value refuses: the shared
 /// reference resolver would read it as the current context. With
 /// `include_archived`, a label or id prefix that matches no live context also
 /// searches the archived ones.
@@ -3054,7 +3054,7 @@ impl KjDispatcher {
 
 }
 
-/// The checks and the write behind `kj context set --senpai`, inside the caller's
+/// The checks and the write behind `kj context set --supervisor`, inside the caller's
 /// transaction. The inner `Err` is the refusal.
 fn set_supervisor(
     db: &KernelDb,
@@ -3866,7 +3866,7 @@ pub(crate) mod tests {
         assert_eq!(child.forked_from, Some(parent));
     }
 
-    /// `--top` is gone (spec answer 2): `--senpai <ctx>` names any other
+    /// `--top` is gone (spec answer 2): `--supervisor <ctx>` names any other
     /// supervisor the caller has authority over.
     #[tokio::test]
     async fn context_create_has_no_top_flag() {
@@ -4059,7 +4059,7 @@ pub(crate) mod tests {
     }
 
     /// A root character is a model context: a supervisor can assign it as the
-    /// performer of a actor it creates, and the instance records it.
+    /// performer of an actor it creates, and the instance records it.
     #[tokio::test]
     async fn a_root_character_can_be_assigned_as_a_performer() {
         let d = test_dispatcher().await;
@@ -4547,7 +4547,7 @@ pub(crate) mod tests {
     }
 
     /// A context with no supervisor is its character's root console, which
-    /// `kj character create` makes. A actor start with no supervisor refuses, and
+    /// `kj character create` makes. An actor start with no supervisor refuses, and
     /// so does clearing the supervisor of a context that is not a root console.
     #[tokio::test]
     async fn only_a_root_console_has_no_supervisor() {
@@ -4598,8 +4598,8 @@ pub(crate) mod tests {
     }
 
     /// The default supervisor, the caller's own context, follows the placing
-    /// rule as `--senpai` does: a character that neither plays that context,
-    /// holds its supervisor, nor is its lineage root cannot start a actor under it.
+    /// rule as `--supervisor` does: a character that neither plays that context,
+    /// holds its supervisor, nor is its lineage root cannot start an actor under it.
     #[tokio::test]
     async fn context_create_under_a_context_the_caller_cannot_place_under_is_refused() {
         let d = test_dispatcher().await;
@@ -7867,7 +7867,7 @@ pub(crate) mod tests {
     // ── kj context prompt ─────────────────────────────────────────────
 
     /// The banto stance names its supervisor from `kj context info` and points
-    /// reports at `kj drift push .senpai`.
+    /// reports at `kj drift push .supervisor`.
     #[test]
     fn banto_stance_names_its_supervisor_from_the_kernel_fact() {
         crate::on_rc_thread(banto_stance_names_its_supervisor_from_the_kernel_fact_body);
@@ -7895,7 +7895,7 @@ pub(crate) mod tests {
         let result = d.dispatch(&[s("context"), s("prompt"), ctx.to_hex()], &caller_with_context(ctx)).await;
         assert!(result.is_ok(), "prompt failed: {}", result.message());
         let flat = result.message().split_whitespace().collect::<Vec<_>>().join(" ");
-        // The stance sends reports up through `.senpai`; the turn-start
+        // The stance sends reports up through `.supervisor`; the turn-start
         // `<situation>` it points to names the supervisor (context_info tests).
         for said in [
             "You steward active work and watch queues that need attention.",
