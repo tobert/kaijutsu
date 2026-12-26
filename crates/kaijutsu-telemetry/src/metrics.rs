@@ -334,7 +334,7 @@ impl BeatMetrics {
     /// `"beat_grid"`; `reason` is `"fold"` | `"stale"` | `"flush"` |
     /// `"disconnect"` — callers pass `ClockTransition::to.as_str()` /
     /// `reason.as_str()` (`dj::core`) rather than this crate depending on
-    /// `kaijutsu-app`, same hand-off stance as [`Self::record_phasor_slew`].
+    /// a sink, same hand-off stance as [`Self::record_phasor_slew`].
     pub fn record_dj_clock_transition(&self, to: &str, reason: &str) {
         self.dj_clock_transitions.add(
             1,

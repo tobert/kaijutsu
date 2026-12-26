@@ -1,6 +1,6 @@
 //! `EditorCore` — a pure vi editing engine.
 //!
-//! No Bevy, no kernel, no RPC. One editor's session-local state (buffer, cursor,
+//! No UI toolkit, no kernel, no RPC. One editor's session-local state (buffer, cursor,
 //! mode) driven by modalkit's `VimMachine` over modalkit's own `EditBuffer`, so
 //! we inherit real vim semantics (motions, operators, registers) instead of
 //! reimplementing a subset. The seam everything else is tested against:

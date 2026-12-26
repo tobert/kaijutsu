@@ -65,7 +65,6 @@ pub mod session;
 pub mod shell_envelope;
 pub mod share;
 pub mod summary;
-pub mod theme;
 pub mod tick;
 pub mod timeout;
 pub mod track;

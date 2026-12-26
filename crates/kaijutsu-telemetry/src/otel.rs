@@ -21,7 +21,7 @@ use tracing_subscriber::filter::filter_fn;
 
 /// Guard that shuts down the OTel tracer provider on drop, flushing pending spans.
 /// Also keeps the Tokio runtime alive when one was created for tonic channel setup
-/// (e.g. in the Bevy app which doesn't have its own Tokio runtime at init time).
+/// (a client with no Tokio runtime at init time).
 pub struct OtelGuard {
     provider: SdkTracerProvider,
     meter_provider: SdkMeterProvider,
@@ -86,7 +86,7 @@ where
     let file_dir = crate::file_dir_requested(&env);
 
     // Tonic needs a Tokio runtime for channel setup and ongoing gRPC exports.
-    // The server already has one, but the Bevy app doesn't when main() starts.
+    // The server already has one; a client may not when main() starts.
     // Create a dedicated runtime, leak it (lives for the process), and enter it
     // so that BatchSpanProcessor's tokio::spawn calls succeed. File export needs
     // no runtime, so a file-only setup creates none.
@@ -353,7 +353,7 @@ mod tests {
     use super::{extract_trace_context_impl, inject_trace_context_impl, sampling_rate};
 
     /// Regression: the auto-named actor/method span `drift_queue` (fired every
-    /// 5s by the app's idle drift poll) must be sampled at the default rate,
+    /// 5s by a client's idle drift poll) must be sampled at the default rate,
     /// NOT mistaken for a `drift.{op}` engine span. This is the prefix
     /// collision that made an idle kernel look busy.
     #[test]

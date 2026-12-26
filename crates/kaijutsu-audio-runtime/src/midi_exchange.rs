@@ -18,7 +18,7 @@ use kaijutsu_client::MidiExchangeRequest;
 
 
 /// device → its matched ports' backend addresses, in match order. The same
-/// shape (and the same source) as [`crate::dj::midi::MidiRoutes`]: the app's
+/// shape (and the same source) as [`crate::dj::midi::MidiRoutes`]: the client's
 /// matcher computes one picture and both the control-cue path and the
 /// exchange path route through it.
 pub type ExchangeRoutes = BTreeMap<String, Vec<String>>;

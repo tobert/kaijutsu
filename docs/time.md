@@ -74,9 +74,9 @@ only if the stored track was playing. A stopped watch stays stopped.
 To verify the next tick, find its run ID with `kj ledger runs --context '<context>' --verb tick`,
 then check `script_count` and each script's exit code with `kj ledger runs '<run-id>'`.
 
-To watch a musician in Bevy, run `kj transport list` and open the context
-in the SCORE column with `kj context switch '<score-id>'`. Conversation
-engraves the ABC source inline. Scripts can read the full score context ID and
+To watch a musician in the TUI, run `kj transport list` and open the context
+in the SCORE column with `kj context switch '<score-id>'`. Press `Ctrl+A` then
+`s` to see the nearest ABC score engraved. Scripts can read the full score context ID and
 playhead with `kj transport list --details --json`. The musician's own context holds its
 instructions and turns. While waiting for the first staff, use
 `kj transport work --track '<track>'` to see whether a phrase has started,

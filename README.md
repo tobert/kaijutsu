@@ -72,12 +72,12 @@ The kaijutsu kernel maintains a DAG (directed acyclic graph) of contexts. Contex
 with different models, content redacted/repaired, and other changes that usually mean breaking
 KV caches. Content can be sent across contexts with 'drifting'. Drifts are blocks of content
 that a user or agent can send from one context to another, with the relationship tracked by
-kaijutsu. This can be inspected and visualized in the app or over MCP.
+kaijutsu. This can be inspected from the terminal client or over MCP.
 
 ## Status
 
-**Kaijutsu is not released yet**. The kernel feels solid and reliable, and the UI
-is coming along.
+**Kaijutsu is not released yet**. The kernel feels solid and reliable, and the
+clients are coming along.
 
 You may need my branch of kaish for this to build. Kaish will go back to
 cargo versions soon.
@@ -99,7 +99,7 @@ cargo run -p kaijutsu-server -- list-keys
 cargo run -p kaijutsu-server -- list-characters
 
 # Terminal 2: Client
-cargo run -p kaijutsu-app
+cargo run -p kaijutsu-tui
 ```
 
 A new kernel has no model backends, so a model turn fails until you configure
@@ -218,8 +218,8 @@ references") — lives in `docs/time.md`.
 
 ### kaijutsu-audio-runtime
 
-Bevy-free MIDI and PCM runtime, hosted by the `kaijutsu-audiod` SSH client —
-the sole hardware owner; the app has no hardware I/O. The kernel drives
+MIDI and PCM runtime, hosted by the `kaijutsu-audiod` SSH client, the sole
+hardware owner. The kernel drives
 playback; the runtime owns local hardware. See [Audio I/O](docs/audio-io.md)
 for device selection, capture, and systemd setup.
 
@@ -230,12 +230,12 @@ commit. The shared score that musicians (model contexts) play onto.
 
 ### kaijutsu-editor
 
-Kernel-owned vi editing sessions (`EditorCore`, pure modalkit vim). The app is
-one renderer among many possible drivers; see `docs/input.md`.
+Kernel-owned vi editing sessions (`EditorCore`, pure modalkit vim). Clients and
+models drive the same sessions; see `docs/input.md`.
 
 ### kaijutsu-viz
 
-Pure layout/geometry helpers for the time well context browser.
+Ring seat assignment for the context picker.
 
 ### kaijutsu-index
 
@@ -268,15 +268,9 @@ OpenTelemetry integration behind a `telemetry` feature flag. W3C TraceContext
 propagation through Cap'n Proto RPC, differentiated sampling rates via
 `KaijutsuSampler`, standard OTel envvars (`OTEL_EXPORTER_OTLP_ENDPOINT`).
 
-### kaijutsu-app
+### kaijutsu-xr
 
-Bevy 0.18 GUI client with custom MSDF text rendering, vim-style focus-based
-input, a tiling window manager, and the time well — a 3D ring-carousel context
-browser where contexts seat on rings by idle age. See
-[crates/kaijutsu-app/README.md](crates/kaijutsu-app/README.md) for details on
-text rendering, theming, and the UI architecture.
-
-<!-- TODO: screenshot -->
+VR-first spatial client for a headset; see [docs/xr.md](docs/xr.md).
 
 ## Documentation
 

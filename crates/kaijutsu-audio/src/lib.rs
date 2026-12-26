@@ -1,6 +1,6 @@
 //! FFI-free render + capture seam (`docs/audio-io.md`, `docs/time.md`).
 //!
-//! Pure data types crossing the app↔kernel media boundary: `RenderCue`
+//! Pure data types crossing the client↔kernel media boundary: `RenderCue`
 //! (kernel→sink), `CaptureBatch` (ear→kernel), and `timebase` (`LocalBeat`).
 //! No hardware/audio FFI, no `tokio`, no kernel-ward crates.
 

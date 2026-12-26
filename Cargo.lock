@@ -4124,9 +4124,7 @@ dependencies = [
 name = "kaijutsu-diff"
 version = "0.1.0"
 dependencies = [
- "editor-types",
  "imara-diff",
- "modalkit",
  "proptest",
  "thiserror 2.0.21",
 ]
@@ -4356,7 +4354,6 @@ version = "0.1.0"
 dependencies = [
  "kaijutsu-audio",
  "kaijutsu-diff",
- "kaijutsu-hyoushigi",
  "kaijutsu-types",
  "kaish-kernel",
  "kaish-types",
@@ -4489,7 +4486,6 @@ dependencies = [
  "serde_json",
  "strum",
  "thiserror 2.0.21",
- "toml",
  "tracing",
  "trybuild",
  "uuid",
