@@ -595,6 +595,7 @@ impl KernelDb {
         conn.execute_batch(actor_instance::SLEEP_SCHEMA)?;
         conn.execute_batch(actor_instance::CHECK_SCHEMA)?;
         conn.execute_batch(actor_instance::REMINDER_SCHEMA)?;
+        Self::record_schema_floor(&conn)?;
         Ok(Self {
             conn,
             authority: None,
