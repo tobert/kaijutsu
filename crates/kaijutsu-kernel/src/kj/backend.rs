@@ -140,8 +140,8 @@ enum BackendCommand {
         /// Backend name
         name: String,
     },
-    /// Ask a decisions backend one choice question, and print each option's
-    /// probability.
+    /// Ask a decisions backend one choice, yes/no, or score question, and
+    /// print its probabilities.
     ///
     /// kj backend decide jev typesafe/jev-1.13 --state 'cmd: git push --force'
     /// --question 'Run this without asking a person?' --option 'allow=routine
@@ -163,17 +163,20 @@ enum BackendCommand {
         /// One option, as LABEL=MEANING; repeat it for 2 to 255 options
         #[arg(long = "option", value_name = "LABEL=MEANING")]
         options: Vec<String>,
-        /// Ask a binary yes/no (noul) question instead of a choice (Gemini only)
+        /// Ask a yes/no question (`noul`, OpenAI's `predicate`) instead of a
+        /// choice
         #[arg(long)]
         noul: bool,
-        /// Optional description of what true (yes) means for --noul
+        /// Optional description of what true (yes) means for --noul (not on
+        /// OpenAI)
         #[arg(long)]
         true_criteria: Option<String>,
-        /// Optional description of what false (no) means for --noul
+        /// Optional description of what false (no) means for --noul (not on
+        /// OpenAI)
         #[arg(long)]
         false_criteria: Option<String>,
-        /// One ordered rubric level for a score question; repeat for 2 to 255
-        /// levels (Gemini only)
+        /// One ordered rubric level for a score question; repeat, lowest first,
+        /// for 2 to 255 levels (at most 10 on OpenAI and Jev)
         #[arg(long = "level", value_name = "TEXT")]
         levels: Vec<String>,
         /// Optional media URI (HTTPS, Files API, or gs://) to attach as a
@@ -707,6 +710,9 @@ impl KjDispatcher {
                     "usage": {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens, "cost": usage.cost},
                 });
                 (lines, data)
+            }
+            Answer::Refused => {
+                return KjResult::Err("kj backend decide: the model refused to answer this question".into());
             }
             Answer::Noul(a) => {
                 let lines = vec![format!("noul: {:.3}", a.noul)];
