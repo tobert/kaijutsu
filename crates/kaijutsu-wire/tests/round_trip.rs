@@ -247,6 +247,6 @@ fn block_metadata_survives() {
         let reader = message
             .get_root_as_reader::<block_metadata::Reader>()
             .unwrap();
-        assert_eq!(parse_block_metadata(reader), sent);
+        assert_eq!(parse_block_metadata(&id(1), reader).unwrap(), sent);
     }
 }

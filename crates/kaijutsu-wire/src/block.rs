@@ -714,47 +714,27 @@ pub fn set_block_metadata(
     builder.set_summary(meta.summary.as_deref().unwrap_or(""));
 }
 
-/// Parse a Cap'n Proto `BlockMetadata` into the typed struct.
-///
-/// Lenient: malformed text fields degrade to defaults rather than erroring —
-/// a metadata event is advisory, not load-bearing for protocol correctness.
+/// Parse the `BlockMetadata` of a change to block `id`. A text field that
+/// cannot be read is an error, as it is for a snapshot.
 pub fn parse_block_metadata(
+    id: &BlockId,
     reader: wire::block_metadata::Reader<'_>,
-) -> BlockMetadata {
-    let content_type = reader
-        .get_content_type()
-        .ok()
-        .and_then(|t| t.to_str().ok())
-        .map(ContentType::from_mime)
-        .unwrap_or_default();
-    let tool_use_id = reader
-        .get_tool_use_id()
-        .ok()
-        .and_then(|t| t.to_str().ok())
+) -> Result<BlockMetadata, DecodeError> {
+    let content_type = ContentType::from_mime(wire_text(id, "contentType", reader.get_content_type())?);
+    let tool_use_id = Some(wire_text(id, "toolUseId", reader.get_tool_use_id())?)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_owned());
+        .map(str::to_owned);
     let stderr = if reader.get_has_stderr() {
-        reader
-            .get_stderr()
-            .ok()
-            .and_then(|t| t.to_str().ok())
-            .map(|s| s.to_owned())
+        Some(wire_text(id, "stderr", reader.get_stderr())?.to_owned())
     } else {
         None
     };
-    let task_status = reader
-        .get_task_status()
-        .ok()
-        .and_then(|t| t.to_str().ok())
-        .and_then(TaskStatus::from_str)
+    let task_status = TaskStatus::from_str(wire_text(id, "taskStatus", reader.get_task_status())?)
         .unwrap_or_default();
-    let summary = reader
-        .get_summary()
-        .ok()
-        .and_then(|t| t.to_str().ok())
+    let summary = Some(wire_text(id, "summary", reader.get_summary())?)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_owned());
-    BlockMetadata {
+        .map(str::to_owned);
+    Ok(BlockMetadata {
         exit_code: reader.get_has_exit_code().then(|| reader.get_exit_code()),
         is_error: reader.get_is_error(),
         content_type,
@@ -763,7 +743,7 @@ pub fn parse_block_metadata(
         stderr,
         task_status,
         summary,
-    }
+    })
 }
 
 #[cfg(test)]

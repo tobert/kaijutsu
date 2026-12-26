@@ -304,9 +304,10 @@ fn parse_change(reader: context_event::Reader<'_>) -> Result<ContextChange, capn
         }
         context_event::MetadataChanged(r) => {
             let r = r?;
+            let block_id = parse_block_id(&r.get_block_id()?)?;
             ContextChange::MetadataChanged {
-                block_id: parse_block_id(&r.get_block_id()?)?,
-                metadata: Box::new(parse_block_metadata(r.get_metadata()?)),
+                block_id,
+                metadata: Box::new(parse_block_metadata(&block_id, r.get_metadata()?)?),
             }
         }
         context_event::OutputChanged(r) => {
@@ -765,6 +766,24 @@ mod tests {
                 assert_eq!(output.rich_json, rich.map(|json| serde_json::from_str(json).unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn a_corrupt_stderr_on_a_metadata_change_fails_the_delivery() {
+        let mut message = capnp::message::Builder::new_default();
+        let mut change = message.init_root::<context_event::Builder>().init_metadata_changed();
+        {
+            let mut id = change.reborrow().init_block_id();
+            id.set_context_id(ctx().as_bytes());
+            id.set_principal_id(PrincipalId::new().as_bytes());
+            id.set_seq(1);
+        }
+        let mut metadata = change.init_metadata();
+        metadata.set_has_stderr(true);
+        metadata.set_stderr(capnp::text::Reader(&[0xff, 0xfe]));
+        let parsed = parse_change(message.get_root_as_reader::<context_event::Reader>().unwrap());
+        let error = parsed.expect_err("a corrupt stderr was read as no stderr");
+        assert!(error.to_string().contains("stderr"), "{error}");
     }
 
     #[test]

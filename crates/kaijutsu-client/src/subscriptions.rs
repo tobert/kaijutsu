@@ -1041,7 +1041,10 @@ impl block_events::Server for BlockEventsForwarder {
         };
 
         let metadata = match params.get_metadata() {
-            Ok(m) => kaijutsu_wire::parse_block_metadata(m),
+            Ok(m) => match kaijutsu_wire::parse_block_metadata(&block_id, m) {
+                Ok(metadata) => metadata,
+                Err(e) => return Promise::err(e.into()),
+            },
             Err(e) => return Promise::err(e),
         };
 
