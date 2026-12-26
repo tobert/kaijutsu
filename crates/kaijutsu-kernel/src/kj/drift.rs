@@ -1727,7 +1727,11 @@ mod tests {
             let answered = h.d.dispatch(&[s("ledger"), s(verb), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
             assert!(answered.is_ok(), "ann may {verb}: {}", answered.message());
 
-            let drift = settled(&h.d, h.console).await;
+            settled(&h.d, h.console).await;
+            // The block settles first; the offer and the spent answer follow in
+            // the same delivery pass.
+            crate::runtime::approval_resume::await_delivery_pass(h.d.kernel()).await;
+            let drift = drift_in(&h.d, h.console);
             assert_eq!(drift.status, kaijutsu_types::Status::Done);
             assert_eq!(drift.excluded, !released, "{verb}: {drift:?}");
             let offered = turns.close_ingress(h.console, lease.id());
