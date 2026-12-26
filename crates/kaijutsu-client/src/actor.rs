@@ -36,13 +36,13 @@ use crate::constants::{
 const CONTEXT_FEED_QUEUE: usize = 256;
 
 use crate::rpc::{
-    Completion, ContextCluster, ContextInfo, EditorKeysReply, EditorState, HistoryEntry, Identity, InputState,
-    KernelInfo, McpResource, PeerInfo, ShellValue, SimilarContext,
-    StagedDriftInfo, SubmitResult, ToolSchema, VersionSnapshot,
+    ContextInfo, EditorKeysReply, EditorState, Identity, InputState,
+    PeerInfo,
+    StagedDriftInfo, SubmitResult, ToolSchema,
 };
 use crate::subscriptions::{
     BlockEventsForwarder, ConnectionStatus, EditorEventsForwarder, LedgerEventsForwarder,
-    ResourceEventsForwarder, ServerEvent, TurnEventsForwarder, VfsActivityEventsForwarder,
+    ServerEvent, TurnEventsForwarder,
 };
 use crate::{ConnectError, KernelHandle, RpcClient, SshConfig, connect_ssh};
 
@@ -309,16 +309,6 @@ enum RpcCommand {
         max_entries: u32,
         reply: oneshot::Sender<Result<crate::rpc::SnapshotResult, CallError>>,
     },
-    /// Handled inline by `RpcActor::dispatch` (needs `event_tx`).
-    SubscribeVfsActivity {
-        interval_ms: u32,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    RenameContext {
-        context_id: ContextId,
-        label: String,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
     /// Author one block over RPC — `authorBlock @106`, the path that lets a
     /// client write blocks without authoring or decoding storage-engine
     /// operations.
@@ -333,20 +323,6 @@ enum RpcCommand {
         is_error: bool,
         exit_code: Option<i32>,
         reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    SearchSimilar {
-        query: String,
-        k: u32,
-        reply: oneshot::Sender<Result<Vec<SimilarContext>, CallError>>,
-    },
-    GetNeighbors {
-        context_id: ContextId,
-        k: u32,
-        reply: oneshot::Sender<Result<Vec<SimilarContext>, CallError>>,
-    },
-    GetClusters {
-        min_cluster_size: u32,
-        reply: oneshot::Sender<Result<Vec<ContextCluster>, CallError>>,
     },
     ResolveContextLabel {
         label: String,
@@ -382,16 +358,7 @@ enum RpcCommand {
         context_id: ContextId,
         reply: oneshot::Sender<Result<bool, CallError>>,
     },
-    CompactContext {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<(u64, u64), CallError>>,
-    },
 
-    // ── Shell / Execution ────────────────────────────────────────────────
-    Execute {
-        code: String,
-        reply: oneshot::Sender<Result<u64, CallError>>,
-    },
     ShellExecute {
         code: String,
         context_id: ContextId,
@@ -403,19 +370,6 @@ enum RpcCommand {
         block_id: BlockId,
         excluded: bool,
         reply: oneshot::Sender<Result<u64, CallError>>,
-    },
-    Interrupt {
-        exec_id: u64,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    Complete {
-        partial: String,
-        cursor: u32,
-        reply: oneshot::Sender<Result<Vec<Completion>, CallError>>,
-    },
-    GetCommandHistory {
-        limit: u32,
-        reply: oneshot::Sender<Result<Vec<HistoryEntry>, CallError>>,
     },
 
     // ── Addressed Shell State ───────────────────────────────────────────
@@ -509,20 +463,6 @@ enum RpcCommand {
         reply: oneshot::Sender<Result<crate::rpc::ReplSnapshot, CallError>>,
     },
 
-    // ── Shell Variables ──────────────────────────────────────────────────
-    GetShellVar {
-        name: String,
-        reply: oneshot::Sender<Result<(Option<ShellValue>, bool), CallError>>,
-    },
-    SetShellVar {
-        name: String,
-        value: ShellValue,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
-    ListShellVars {
-        reply: oneshot::Sender<Result<Vec<(String, ShellValue)>, CallError>>,
-    },
-
     // ── Per-client durable view state ──
     SetLastContext {
         client_id: String,
@@ -551,10 +491,6 @@ enum RpcCommand {
         is_shell: bool,
         edge: Option<InputEdge>,
         reply: oneshot::Sender<Result<SubmitResult, CallError>>,
-    },
-    ClearInput {
-        context_id: ContextId,
-        reply: oneshot::Sender<Result<(), CallError>>,
     },
     CommitCapture {
         context_id: ContextId,
@@ -615,11 +551,6 @@ enum RpcCommand {
     GetToolSchemas {
         reply: oneshot::Sender<Result<Vec<ToolSchema>, CallError>>,
     },
-    // ── MCP Resources ────────────────────────────────────────────────────
-    ListMcpResources {
-        server: String,
-        reply: oneshot::Sender<Result<Vec<McpResource>, CallError>>,
-    },
 
     // ── LLM ──────────────────────────────────────────────────────────────
     Prompt {
@@ -633,34 +564,16 @@ enum RpcCommand {
         reply: oneshot::Sender<Result<String, CallError>>,
     },
 
-    // ── Timeline ─────────────────────────────────────────────────────────
-    GetContextHistory {
-        context_id: ContextId,
-        limit: u32,
-        reply: oneshot::Sender<Result<Vec<VersionSnapshot>, CallError>>,
-    },
-
-    // ── Kernel Info ──────────────────────────────────────────────────────
-    GetInfo {
-        reply: oneshot::Sender<Result<KernelInfo, CallError>>,
-    },
-
     // ── Interrupt ─────────────────────────────────────────────────────────
     InterruptContext {
         context_id: ContextId,
         immediate: bool,
         reply: oneshot::Sender<Result<bool, CallError>>,
     },
-    ListPresets {
-        reply: oneshot::Sender<Result<Vec<crate::PresetInfo>, CallError>>,
-    },
 
     // ── World-level (handled inline) ─────────────────────────────────────
     Whoami {
         reply: oneshot::Sender<Result<Identity, CallError>>,
-    },
-    ListKernels {
-        reply: oneshot::Sender<Result<Vec<KernelInfo>, CallError>>,
     },
 
     // ── Join Context (inline — updates actor state) ─────────────────────
@@ -750,13 +663,8 @@ impl RpcCommand {
             Self::ListSkills { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReadSkill { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::VfsSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SubscribeVfsActivity { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::RenameContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::AuthorBlock { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::CompleteBlock { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SearchSimilar { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetNeighbors { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetClusters { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ResolveContextLabel { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetBlocksVersioned { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -764,13 +672,8 @@ impl RpcCommand {
             Self::UnsubscribeContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetContextVersion { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::TurnInFlight { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::CompactContext { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::Execute { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ShellExecute { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SetBlockExcluded { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::Interrupt { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::Complete { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetCommandHistory { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetContextCwd { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SetContextCwd { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::DeclareContextMcpServers { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -789,15 +692,11 @@ impl RpcCommand {
             Self::ReplExec { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReplInterrupt { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReplReset { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetShellVar { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SetShellVar { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListShellVars { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SetLastContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetClientView { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::EditInput { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetInputState { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SubmitInput { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ClearInput { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::CommitCapture { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReportClockEstimate { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReportMidiPresence { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -808,15 +707,10 @@ impl RpcCommand {
             Self::RegistersPut { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::RegistersGet { reply } => { let _ = reply.send(Err(err)); }
             Self::GetToolSchemas { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListMcpResources { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Prompt { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetConfig { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetContextHistory { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::GetInfo { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::InterruptContext { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListPresets { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Whoami { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::ListKernels { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::JoinContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ResubscribeBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::WatchContexts { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -938,12 +832,6 @@ impl ActorHandle {
     /// Current wallclock in the kernel's domain (identity until the first ping lands).
     pub fn kernel_now_ns(&self) -> u64 {
         self.clock.now_ns()
-    }
-
-    /// The current state of the clock model — offset, uncertainty, sample
-    /// count — for status output and for artifact provenance.
-    pub fn kernel_clock(&self) -> kaijutsu_audio::ClockSnapshot {
-        self.clock.snapshot()
     }
 
     /// The shared handle itself, for a thread that stamps without an
@@ -1083,21 +971,6 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::VfsSnapshot { path, depth, max_entries, reply }).await
     }
 
-    /// Start the VFS activity digest push subscription ([`ServerEvent::VfsActivity`]).
-    /// Idempotent on a live connection; best-effort re-subscribed on reconnect.
-    #[tracing::instrument(skip(self))]
-    pub async fn subscribe_vfs_activity(&self, interval_ms: u32) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::SubscribeVfsActivity { interval_ms, reply })
-            .await
-    }
-
-    /// Rename a context's human-friendly label.
-    #[tracing::instrument(skip(self))]
-    pub async fn rename_context(&self, context_id: ContextId, label: &str) -> Result<(), CallError> {
-        let label = label.to_string();
-        self.send(|reply| RpcCommand::RenameContext { context_id, label, reply }).await
-    }
-
     /// Author one block over RPC. See `crate::rpc::AuthorBlock` for the
     /// field meanings and `docs/change-feed.md`, "The feed is read-only, and
     /// that is the whole client contract", for why this exists.
@@ -1130,37 +1003,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    /// Semantic search: contexts similar to a free-text query (top `k`).
-    #[tracing::instrument(skip(self, query))]
-    pub async fn search_similar(
-        &self,
-        query: &str,
-        k: u32,
-    ) -> Result<Vec<SimilarContext>, CallError> {
-        let query = query.to_string();
-        self.send(|reply| RpcCommand::SearchSimilar { query, k, reply }).await
-    }
-
-    /// Contexts semantically similar to a given context (top `k` neighbors).
-    #[tracing::instrument(skip(self))]
-    pub async fn get_neighbors(
-        &self,
-        context_id: ContextId,
-        k: u32,
-    ) -> Result<Vec<SimilarContext>, CallError> {
-        self.send(|reply| RpcCommand::GetNeighbors { context_id, k, reply }).await
-    }
-
-    /// Semantic clusters of contexts (only clusters with ≥ `min_cluster_size`
-    /// members; each kernel-labeled).
-    #[tracing::instrument(skip(self))]
-    pub async fn get_clusters(
-        &self,
-        min_cluster_size: u32,
-    ) -> Result<Vec<ContextCluster>, CallError> {
-        self.send(|reply| RpcCommand::GetClusters { min_cluster_size, reply }).await
     }
 
     /// DB-driven label lookup — see `KernelHandle::resolve_context_label`.
@@ -1346,22 +1188,7 @@ impl ActorHandle {
             .await
     }
 
-    #[tracing::instrument(skip(self))]
-    pub async fn compact_context(&self, context_id: ContextId) -> Result<(u64, u64), CallError> {
-        self.send(|reply| RpcCommand::CompactContext { context_id, reply })
-            .await
-    }
-
     // ── Shell / Execution ────────────────────────────────────────────────
-
-    #[tracing::instrument(skip(self, code))]
-    pub async fn execute(&self, code: &str) -> Result<u64, CallError> {
-        self.send(|reply| RpcCommand::Execute {
-            code: code.into(),
-            reply,
-        })
-        .await
-    }
 
     #[tracing::instrument(skip(self, code))]
     pub async fn shell_execute(
@@ -1408,32 +1235,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn interrupt(&self, exec_id: u64) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::Interrupt { exec_id, reply })
-            .await
-    }
-
-    #[tracing::instrument(skip(self, partial))]
-    pub async fn complete(
-        &self,
-        partial: &str,
-        cursor: u32,
-    ) -> Result<Vec<Completion>, CallError> {
-        self.send(|reply| RpcCommand::Complete {
-            partial: partial.into(),
-            cursor,
-            reply,
-        })
-        .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn get_command_history(&self, limit: u32) -> Result<Vec<HistoryEntry>, CallError> {
-        self.send(|reply| RpcCommand::GetCommandHistory { limit, reply })
-            .await
     }
 
     // ── Shell Variables ─────────────────────────────────────────────────
@@ -1598,33 +1399,6 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::ReplReset { repl_id, reply }).await
     }
 
-    #[tracing::instrument(skip(self))]
-    pub async fn get_shell_var(
-        &self,
-        name: &str,
-    ) -> Result<(Option<ShellValue>, bool), CallError> {
-        self.send(|reply| RpcCommand::GetShellVar {
-            name: name.into(),
-            reply,
-        })
-        .await
-    }
-
-    #[tracing::instrument(skip(self, value))]
-    pub async fn set_shell_var(&self, name: &str, value: ShellValue) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::SetShellVar {
-            name: name.into(),
-            value,
-            reply,
-        })
-        .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn list_shell_vars(&self) -> Result<Vec<(String, ShellValue)>, CallError> {
-        self.send(|reply| RpcCommand::ListShellVars { reply }).await
-    }
-
     // ── Per-client durable view state ──
 
     #[tracing::instrument(skip(self))]
@@ -1704,12 +1478,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn clear_input(&self, context_id: ContextId) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::ClearInput { context_id, reply })
-            .await
     }
 
     /// Commit a captured-MIDI batch onto the capture context's track; returns the score block id.
@@ -1862,17 +1630,6 @@ impl ActorHandle {
             .await
     }
 
-    // ── MCP Resources ────────────────────────────────────────────────────
-
-    #[tracing::instrument(skip(self))]
-    pub async fn list_mcp_resources(&self, server: &str) -> Result<Vec<McpResource>, CallError> {
-        self.send(|reply| RpcCommand::ListMcpResources {
-            server: server.into(),
-            reply,
-        })
-        .await
-    }
-
     // ── LLM ──────────────────────────────────────────────────────────────
 
     #[tracing::instrument(skip(self, content))]
@@ -1907,26 +1664,7 @@ impl ActorHandle {
 
     // ── Timeline ─────────────────────────────────────────────────────────
 
-    #[tracing::instrument(skip(self))]
-    pub async fn get_context_history(
-        &self,
-        context_id: ContextId,
-        limit: u32,
-    ) -> Result<Vec<VersionSnapshot>, CallError> {
-        self.send(|reply| RpcCommand::GetContextHistory {
-            context_id,
-            limit,
-            reply,
-        })
-        .await
-    }
-
     // ── Kernel Info ──────────────────────────────────────────────────────
-
-    #[tracing::instrument(skip(self))]
-    pub async fn get_info(&self) -> Result<KernelInfo, CallError> {
-        self.send(|reply| RpcCommand::GetInfo { reply }).await
-    }
 
     // ── Interrupt ───────────────────────────────────────────────────────
 
@@ -1955,10 +1693,6 @@ impl ActorHandle {
             reply,
         })
         .await
-    }
-
-    pub async fn list_presets(&self) -> Result<Vec<crate::PresetInfo>, CallError> {
-        self.send(|reply| RpcCommand::ListPresets { reply }).await
     }
 
     // ── Join Context ─────────────────────────────────────────────────────
@@ -2008,11 +1742,6 @@ impl ActorHandle {
     #[tracing::instrument(skip(self))]
     pub async fn whoami(&self) -> Result<Identity, CallError> {
         self.send(|reply| RpcCommand::Whoami { reply }).await
-    }
-
-    #[tracing::instrument(skip(self))]
-    pub async fn list_kernels(&self) -> Result<Vec<KernelInfo>, CallError> {
-        self.send(|reply| RpcCommand::ListKernels { reply }).await
     }
 
     // ── Peers ────────────────────────────────────────────────────────────
@@ -2185,8 +1914,6 @@ struct RpcActor {
     peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
     /// True if peer intent changed after the current handshake snapshot; replayed on Connected.
     peer_attach_pending: bool,
-    /// Requested VFS activity digest tick interval; also guards duplicate subscribes.
-    vfs_activity_interval_ms: Option<u32>,
     /// Shared with `ActorHandle` and block-events forwarders so sink survives reconnects.
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     /// Persistent sender behind `ActorHandle::ledger`; reseeded on every reconnect.
@@ -2342,7 +2069,6 @@ impl RpcActor {
             joined_context_id: None,
             peer_registration: None,
             peer_attach_pending: false,
-            vfs_activity_interval_ms: None,
             midi_exchange,
             ledger_tx,
             clock,
@@ -2435,7 +2161,6 @@ impl RpcActor {
             watched,
             self.event_tx.clone(),
             peer_registration,
-            self.vfs_activity_interval_ms,
             self.midi_exchange.clone(),
             self.ledger_tx.clone(),
         );
@@ -2794,34 +2519,6 @@ impl RpcActor {
                 // re-issuing on every watch-set change safe.
                 self.resubscribe_blocks();
                 let _ = reply.send(Ok(watched));
-            }
-            RpcCommand::SubscribeVfsActivity { interval_ms, reply } => {
-                // Guard duplicate subscribes: only the first ask on a live
-                // connection actually issues the RPC. There is no wire method
-                // to "change interval" on an existing bridge, so a repeat
-                // call is a harmless no-op rather than stacking a second
-                // server-side timer task.
-                if self.vfs_activity_interval_ms.is_some() {
-                    let _ = reply.send(Ok(()));
-                    return;
-                }
-                self.vfs_activity_interval_ms = Some(interval_ms);
-                let kernel = conn.kernel.clone();
-                let event_tx = self.event_tx.clone();
-                tokio::task::spawn_local(
-                    async move {
-                        let forwarder = VfsActivityEventsForwarder { event_tx };
-                        let client: crate::kaijutsu_capnp::vfs_activity_events::Client =
-                            capnp_rpc::new_client(forwarder);
-                        let result = run_rpc_call(
-                            kernel.subscribe_vfs_activity(client, interval_ms),
-                            &close_tx,
-                        )
-                        .await;
-                        let _ = reply.send(result);
-                    }
-                    .instrument(span),
-                );
             }
             RpcCommand::AttachPeer {
                 config,
@@ -3257,7 +2954,6 @@ fn spawn_handshake(
     watched: Vec<ContextId>,
     event_tx: broadcast::Sender<ServerEvent>,
     peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
-    vfs_activity_interval_ms: Option<u32>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
 ) -> JoinHandle<ConnectOutcome> {
@@ -3269,7 +2965,6 @@ fn spawn_handshake(
             watched,
             event_tx,
             peer_registration,
-            vfs_activity_interval_ms,
             midi_exchange,
             ledger_tx,
         )
@@ -3372,7 +3067,6 @@ async fn connect_handshake(
     watched: Vec<ContextId>,
     event_tx: broadcast::Sender<ServerEvent>,
     peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
-    vfs_activity_interval_ms: Option<u32>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
 ) -> ConnectOutcome {
@@ -3456,26 +3150,7 @@ async fn connect_handshake(
         return outcome;
     }
 
-    // 3.6. Re-subscribe to the VFS activity digest stream if previously requested (best-effort).
-    if let Some(interval_ms) = vfs_activity_interval_ms {
-        let vfs_activity_fwd = VfsActivityEventsForwarder {
-            event_tx: event_tx.clone(),
-        };
-        let vfs_activity_client: crate::kaijutsu_capnp::vfs_activity_events::Client =
-            capnp_rpc::new_client(vfs_activity_fwd);
-        match tokio::time::timeout(
-            RPC_CALL_TIMEOUT,
-            kernel.subscribe_vfs_activity(vfs_activity_client, interval_ms),
-        )
-        .await
-        {
-            Ok(Ok(())) => log::info!("Re-subscribed vfs activity on connect"),
-            Ok(Err(e)) => log::warn!("vfs activity re-subscribe failed (non-fatal): {e}"),
-            Err(_) => log::warn!("vfs activity re-subscribe timed out (non-fatal)"),
-        }
-    }
-
-    // 3.7. Reseed the open asks and subscribe to the ledger push from the
+    // 3.6. Reseed the open asks and subscribe to the ledger push from the
     //      generation the listing was read at, so nothing between the two
     //      is lost. BEST-EFFORT: a failure leaves the state unsynced and
     //      must not abort an otherwise-healthy handshake.
@@ -3507,16 +3182,10 @@ async fn connect_handshake(
         }
     }
 
-    // 4. Subscribe to block, resource, editor, and turn events in parallel.
+    // 4. Subscribe to block, editor, and turn events in parallel.
     //    `watched` is precomputed before the handshake; `JoinedContext` re-scopes if needed.
     let (block_client, filter) =
         block_events_client_and_filter(&event_tx, watched, midi_exchange);
-
-    let resource_fwd = ResourceEventsForwarder {
-        event_tx: event_tx.clone(),
-    };
-    let resource_client: crate::kaijutsu_capnp::resource_events::Client =
-        capnp_rpc::new_client(resource_fwd);
 
     // Editor push events ride the same shared `event_tx` ServerEvent broadcast,
     // so `EditorStateChanged`/`EditorClosed` reach the app via the same stream
@@ -3541,17 +3210,15 @@ async fn connect_handshake(
         capnp_rpc::new_client(turn_fwd);
 
     let subscribe_block = kernel.subscribe_blocks_filtered(block_client, &filter, &instance);
-    let subscribe_resource = kernel.subscribe_mcp_resources(resource_client, &instance);
     let subscribe_editor = kernel.subscribe_editor(editor_client);
     let subscribe_turns = kernel.subscribe_turn_events(turn_client);
 
     // `try_join!` short-circuits: if any subscription fails, the others are
     // cancelled and we return immediately. `futures::future::join` would wait
     // for all, eating budget for nothing.
-    let subscribe_both = async {
+    let subscribe_all = async {
         tokio::try_join!(
             subscribe_block,
-            subscribe_resource,
             subscribe_editor,
             subscribe_turns
         )
@@ -3559,7 +3226,7 @@ async fn connect_handshake(
         .map_err(|e| format!("subscribe: {e}"))
     };
 
-    match tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe_both).await {
+    match tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe_all).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return ConnectOutcome::Transient(e),
         Err(_) => {
@@ -3734,9 +3401,6 @@ async fn dispatch_kernel_command(
         RpcCommand::VfsSnapshot { path, depth, max_entries, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.vfs_snapshot(&path, depth, max_entries));
         }
-        RpcCommand::RenameContext { context_id, label, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.rename_context(context_id, &label));
-        }
         RpcCommand::AuthorBlock { req, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.author_block(&req));
         }
@@ -3748,15 +3412,6 @@ async fn dispatch_kernel_command(
                 k,
                 k.complete_block(context_id, &block_id, status, is_error, exit_code)
             );
-        }
-        RpcCommand::SearchSimilar { query, k: topk, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.search_similar(&query, topk));
-        }
-        RpcCommand::GetNeighbors { context_id, k: topk, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_neighbors(context_id, topk));
-        }
-        RpcCommand::GetClusters { min_cluster_size, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_clusters(min_cluster_size));
         }
         RpcCommand::ResolveContextLabel { label, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.resolve_context_label(&label));
@@ -3789,14 +3444,7 @@ async fn dispatch_kernel_command(
         RpcCommand::TurnInFlight { context_id, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.turn_in_flight(context_id));
         }
-        RpcCommand::CompactContext { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.compact_context(context_id));
-        }
 
-        // ── Shell / Execution ──
-        RpcCommand::Execute { code, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.execute(&code));
-        }
         RpcCommand::ShellExecute {
             code,
             context_id,
@@ -3818,19 +3466,6 @@ async fn dispatch_kernel_command(
                 kernel, reply, close_tx, k,
                 k.set_block_excluded(context_id, &block_id, excluded)
             );
-        }
-        RpcCommand::Interrupt { exec_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.interrupt(exec_id));
-        }
-        RpcCommand::Complete {
-            partial,
-            cursor,
-            reply,
-        } => {
-            dispatch!(kernel, reply, close_tx, k, k.complete(&partial, cursor));
-        }
-        RpcCommand::GetCommandHistory { limit, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_command_history(limit));
         }
 
         // ── Addressed Shell State ──
@@ -3913,16 +3548,6 @@ async fn dispatch_kernel_command(
         RpcCommand::GetKjCommandCatalog { context_id, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.get_kj_command_catalog(context_id));
         }
-        // ── Shell Variables ──
-        RpcCommand::GetShellVar { name, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_shell_var(&name));
-        }
-        RpcCommand::SetShellVar { name, value, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.set_shell_var(&name, &value));
-        }
-        RpcCommand::ListShellVars { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_shell_vars());
-        }
 
         // ── Per-client durable view state ──
         RpcCommand::SetLastContext { client_id, context_id, reply } => {
@@ -3958,9 +3583,6 @@ async fn dispatch_kernel_command(
                 kernel, reply, close_tx, k,
                 k.submit_input_with_edge(context_id, is_shell, edge)
             );
-        }
-        RpcCommand::ClearInput { context_id, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.clear_input(context_id));
         }
         RpcCommand::CommitCapture { context_id, mime, payload, reply } => {
             dispatch!(
@@ -4010,10 +3632,6 @@ async fn dispatch_kernel_command(
         RpcCommand::GetToolSchemas { reply } => {
             dispatch!(kernel, reply, close_tx, k, k.get_tool_schemas());
         }
-        // ── MCP Resources ──
-        RpcCommand::ListMcpResources { server, reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_mcp_resources(&server));
-        }
 
         // ── LLM ──
         RpcCommand::Prompt {
@@ -4028,21 +3646,6 @@ async fn dispatch_kernel_command(
             dispatch!(kernel, reply, close_tx, k, k.get_config(&path));
         }
 
-        // ── Timeline ──
-        RpcCommand::GetContextHistory {
-            context_id, limit, reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.get_context_history(context_id, limit)
-            );
-        }
-
-        // ── Kernel Info ──
-        RpcCommand::GetInfo { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.get_info());
-        }
-
         // ── Interrupt ──
         RpcCommand::InterruptContext {
             context_id, immediate, reply,
@@ -4052,17 +3655,10 @@ async fn dispatch_kernel_command(
                 k.interrupt_context(context_id, immediate)
             );
         }
-        RpcCommand::ListPresets { reply } => {
-            dispatch!(kernel, reply, close_tx, k, k.list_presets());
-        }
 
         // ── World-level (use client, not kernel) ──
         RpcCommand::Whoami { reply } => {
             let result = run_rpc_call(client.whoami(), &close_tx).await;
-            let _ = reply.send(result);
-        }
-        RpcCommand::ListKernels { reply } => {
-            let result = run_rpc_call(client.list_kernels(), &close_tx).await;
             let _ = reply.send(result);
         }
         // ── JoinContext handled inline by RpcActor::dispatch ──
@@ -4101,13 +3697,6 @@ async fn dispatch_kernel_command(
         RpcCommand::WatchContexts { reply, .. } => {
             let _ = reply.send(Err(CallError::Rpc(
                 "watch_contexts leaked into kernel dispatch (bug)".into(),
-            )));
-        }
-
-        // ── SubscribeVfsActivity handled inline by RpcActor::dispatch (needs event_tx) ──
-        RpcCommand::SubscribeVfsActivity { reply, .. } => {
-            let _ = reply.send(Err(CallError::Rpc(
-                "subscribe_vfs_activity leaked into kernel dispatch (bug)".into(),
             )));
         }
 
@@ -4675,7 +4264,7 @@ mod tests {
     fn a_ping_sample_lands_in_the_clock_the_handle_reads() {
         let (handle, _cmds) = ActorHandle::never_answers_for_test();
         let local = crate::local_epoch_ns();
-        assert_eq!(handle.kernel_clock().samples, 0, "unsampled at construction");
+        assert_eq!(handle.clock_handle().snapshot().samples, 0, "unsampled at construction");
         assert!(
             handle.kernel_now_ns().abs_diff(local) < Duration::from_secs(1).as_nanos() as u64,
             "identity before any ping"
@@ -4694,7 +4283,7 @@ mod tests {
             },
         );
 
-        let snapshot = handle.kernel_clock();
+        let snapshot = handle.clock_handle().snapshot();
         assert_eq!(snapshot.samples, 1, "the sample landed");
         let offset = snapshot.offset_ns.expect("an offset was learned");
         assert!(
@@ -4729,7 +4318,7 @@ mod tests {
                 received_epoch_ns: local + 2_000_000,
             },
         );
-        assert_eq!(handle.kernel_clock().samples, 0, "no sample from a stampless reply");
+        assert_eq!(handle.clock_handle().snapshot().samples, 0, "no sample from a stampless reply");
         assert!(
             handle.kernel_now_ns().abs_diff(crate::local_epoch_ns())
                 < Duration::from_secs(1).as_nanos() as u64,
@@ -5088,7 +4677,7 @@ mod tests {
         }
     }
 
-    /// Persistent reconnect state (`peer_registration`, `vfs_activity_interval_ms`, `context_id`)
+    /// Persistent reconnect state (`peer_registration`, `context_id`)
     /// survives a close -> cooldown cycle so `connect_handshake` can replay it.
     #[test]
     fn reconnect_state_survives_a_full_close_cooldown_cycle() {
@@ -5101,7 +4690,6 @@ mod tests {
             },
             Some(peer_tx),
         ));
-        actor.vfs_activity_interval_ms = Some(500);
         actor.context_id = Some(ContextId::new());
         actor.state = ActorState::Connected {
             since: Instant::now(),
@@ -5120,11 +4708,6 @@ mod tests {
             "peer registration must survive close→cooldown so connect_handshake re-attaches"
         );
         assert_eq!(actor.peer_registration.as_ref().unwrap().0.nick, "amy");
-        assert_eq!(
-            actor.vfs_activity_interval_ms,
-            Some(500),
-            "VFS activity subscription request must survive close→cooldown"
-        );
         assert!(
             actor.context_id.is_some(),
             "context_id must survive close→cooldown so connect_handshake re-joins it"
@@ -5350,7 +4933,7 @@ mod tests {
                 assert!(matches!(actor.state, ActorState::Suspended));
 
                 let (info_tx, info_rx) = oneshot::channel();
-                actor.reject_not_ready(RpcCommand::GetInfo { reply: info_tx });
+                actor.reject_not_ready(RpcCommand::Whoami { reply: info_tx });
                 assert!(matches!(
                     info_rx.await.unwrap(),
                     Err(CallError::NotReady(NotReadyReason::Suspended))

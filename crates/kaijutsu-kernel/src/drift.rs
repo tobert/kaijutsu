@@ -665,7 +665,7 @@ impl DriftRouter {
 
     /// Mark `staged_id`'s durable record consumed — delivered, cancelled, or
     /// superseded by a fresh record for the same item (a retry or a
-    /// dead-letter/replay transition writes a new record rather than
+    /// dead-letter transition writes a new record rather than
     /// mutating the old one in place, so the old one is consumed here). A
     /// no-op if no persistence is attached, or if `staged_id` has no durable
     /// record (never staged with persistence attached, or already consumed).
@@ -997,8 +997,8 @@ impl DriftRouter {
     /// Report a [`drain_dead_letter`](Self::drain_dead_letter)ed item as
     /// successfully written into lost+found: removes it from `dead_letter`
     /// and marks its durable record consumed. Returns `false` if `staged_id`
-    /// is not currently in the dead-letter queue (already acked, replayed
-    /// out from under a concurrent caller, or never dead-lettered).
+    /// is not currently in the dead-letter queue (already acked, or never
+    /// dead-lettered).
     ///
     /// This is the second phase of the two-phase drain — the caller must
     /// not call this until the lost+found write it is acking has actually
@@ -1016,8 +1016,7 @@ impl DriftRouter {
 
     /// Read-only snapshot of the dead-letter queue (M2-B4).
     ///
-    /// Non-consuming — pairs with `replay_dead_letter` for clients that
-    /// want to inspect failed drifts and selectively requeue. Includes
+    /// Non-consuming. Includes
     /// items currently checked out by a [`drain_dead_letter`](Self::drain_dead_letter)
     /// awaiting [`ack_dead_letter`](Self::ack_dead_letter)/[`restore_dead_letters`](Self::restore_dead_letters)
     /// — same reasoning as [`queue`](Self::queue) for staging: a client
@@ -1033,27 +1032,6 @@ impl DriftRouter {
     /// them first.
     pub fn staged_len(&self) -> usize {
         self.staging.len()
-    }
-
-    /// Move a dead-letter item back into the staging queue by id (M2-B4).
-    ///
-    /// Resets `retry_count` to 0 so the requeued item gets a full set of
-    /// retry attempts, and clears `in_flight` and `cancelled` so it drains
-    /// even if a lost+found flush had checked it out; that flush's
-    /// [`ack_dead_letter`](Self::ack_dead_letter) then returns `false`.
-    /// Returns the requeued drift on success, or `None` if no dead-letter
-    /// entry has the given id.
-    pub fn replay_dead_letter(&mut self, id: u64) -> Option<StagedDrift> {
-        let pos = self.dead_letter.iter().position(|d| d.id == id)?;
-        let mut item = self.dead_letter.remove(pos);
-        item.retry_count = 0;
-        item.in_flight = false;
-        item.cancelled = false;
-        // Consume the dead-letter record, write a fresh staging one.
-        self.mark_consumed(item.id);
-        self.persist_item(QueueSlot::Staging, &item);
-        self.staging.push(item.clone());
-        Some(item)
     }
 
     /// Report [`drain_dead_letter`](Self::drain_dead_letter)ed items whose
@@ -1853,9 +1831,8 @@ mod tests {
     }
 
     #[test]
-    fn test_dead_letters_inspect_and_replay() {
-        // M2-B4: dead_letters() reads non-consuming; replay_dead_letter
-        // re-queues a single item by id (resetting retry count).
+    fn test_dead_letters_inspect_is_non_consuming() {
+        // dead_letters() reads without consuming.
         let mut router = DriftRouter::new();
         let src = ContextId::new();
         let tgt = ContextId::new();
@@ -1877,43 +1854,8 @@ mod tests {
 
         let dl = router.dead_letters();
         assert_eq!(dl.len(), 1, "one item in DLQ, got {}", dl.len());
-        let id = dl[0].id;
-        // Inspect is non-consuming.
-        assert_eq!(router.dead_letters().len(), 1);
-
-        // Replay extracts it.
-        let replayed = router.replay_dead_letter(id).expect("replay returns drift");
-        assert_eq!(replayed.id, id);
-        assert_eq!(replayed.retry_count, 0, "retry_count reset on replay");
-        assert!(router.dead_letters().is_empty());
-        assert_eq!(router.queue().len(), 1, "replayed back into staging");
-
-        // Replay of a missing id is a no-op.
-        assert!(router.replay_dead_letter(99_999).is_none());
-    }
-
-    /// Replaying a dead letter that a lost+found flush has checked out puts
-    /// it back in staging as a fresh, drainable item.
-    #[test]
-    fn a_replayed_checked_out_dead_letter_drains() {
-        let mut router = DriftRouter::new();
-        let src = ContextId::new();
-        let tgt = ContextId::new();
-        router.register(src, Some("src"), None, PrincipalId::system()).unwrap();
-        router.register(tgt, Some("tgt"), None, PrincipalId::system()).unwrap();
-        let id = router
-            .stage(src, tgt, "fail".into(), None, DriftKind::Push, PrincipalId::new())
-            .unwrap();
-        for _ in 0..=(MAX_DRIFT_RETRIES as usize) {
-            let drained = router.drain(None);
-            router.requeue(drained);
-        }
-        assert_eq!(router.drain_dead_letter().len(), 1);
-
-        router.replay_dead_letter(id).expect("replay");
-        let drained = router.drain(None);
-        assert_eq!(drained.len(), 1, "the replayed item must be deliverable");
-        assert_eq!(drained[0].id, id);
+        assert_eq!(router.dead_letters().len(), 1, "inspecting does not consume");
+        assert!(router.queue().is_empty(), "a dead letter left staging");
     }
 
     #[test]
@@ -3549,76 +3491,23 @@ mod tests {
             let id = router
                 .stage(src, tgt, "twice recorded".into(), None, DriftKind::Push, PrincipalId::new())
                 .unwrap();
-            for _ in 0..=(MAX_DRIFT_RETRIES as usize) {
+            for _ in 0..(MAX_DRIFT_RETRIES as usize) {
                 let drained = router.drain(None);
                 router.requeue(drained);
             }
+            let drained = router.drain(None);
             blocks.arm_accept_fault(1);
-            router.replay_dead_letter(id).expect("replay");
+            router.requeue(drained);
             let pending = |blocks: &SharedBlockStore| {
                 blocks.block_snapshots(queue_ctx).unwrap().iter().filter(|b| b.status == Status::Pending).count()
             };
-            assert_eq!(pending(&blocks), 2, "fixture: the dead-letter record was not consumed");
+            assert_eq!(pending(&blocks), 2, "fixture: the staging record was not consumed");
 
             router.rehydrate_from_block_log().unwrap();
-            assert!(router.dead_letters().is_empty(), "the later staging record wins");
-            assert_eq!(router.queue().len(), 1);
-            assert_eq!(router.queue()[0].id, id);
+            assert!(router.queue().is_empty(), "the later dead-letter record wins");
+            assert_eq!(router.dead_letters().len(), 1);
+            assert_eq!(router.dead_letters()[0].id, id);
             assert_eq!(pending(&blocks), 1, "the superseded record is consumed");
-        }
-
-        #[test]
-        fn replay_dead_letter_survives_a_restart_as_staging() {
-            let dir = tempfile::tempdir().unwrap();
-            let db_path = dir.path().join("t.db");
-            let queue_ctx = ContextId::new();
-            let src = ContextId::new();
-            let tgt = ContextId::new();
-            let creator = PrincipalId::system();
-
-            let replayed_id = {
-                let db: DbHandle = Arc::new(Mutex::new(KernelDb::open(&db_path).expect("open db")));
-                let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
-                let blocks = shared_block_store_with_db(db.clone(), ws, creator);
-                blocks
-                    .create_document(queue_ctx, crate::DocumentKind::Conversation, None)
-                    .unwrap();
-
-                let mut router = DriftRouter::new();
-                router.attach_persistence(blocks.clone(), queue_ctx);
-                router.register(src, Some("src"), None, creator).unwrap();
-                router.register(tgt, Some("tgt"), None, creator).unwrap();
-                let id = router
-                    .stage(src, tgt, "replay me".into(), None, DriftKind::Push, PrincipalId::new())
-                    .unwrap();
-                for _ in 0..=(MAX_DRIFT_RETRIES as usize) {
-                    let drained = router.drain(None);
-                    router.requeue(drained);
-                }
-                let replayed = router.replay_dead_letter(id).expect("replay");
-                assert_eq!(replayed.retry_count, 0);
-
-                std::mem::forget(router);
-                std::mem::forget(blocks);
-                std::mem::forget(db);
-                id
-            };
-
-            let db2: DbHandle = Arc::new(Mutex::new(KernelDb::open(&db_path).expect("reopen db")));
-            let ws2 = db2.lock().get_or_create_default_workspace(creator).unwrap();
-            let blocks2 = shared_block_store_with_db(db2, ws2, creator);
-            blocks2.load_from_db().expect("load_from_db");
-
-            let mut router2 = DriftRouter::new();
-            router2.attach_persistence(blocks2, queue_ctx);
-            router2.register(src, Some("src"), None, creator).unwrap();
-            router2.register(tgt, Some("tgt"), None, creator).unwrap();
-            router2.rehydrate_from_block_log().unwrap();
-
-            assert!(router2.dead_letters().is_empty());
-            assert_eq!(router2.queue().len(), 1, "a replayed item must survive as staging, not dead-letter");
-            assert_eq!(router2.queue()[0].id, replayed_id);
-            assert_eq!(router2.queue()[0].retry_count, 0);
         }
 
         #[test]

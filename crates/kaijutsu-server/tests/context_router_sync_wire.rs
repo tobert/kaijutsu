@@ -30,7 +30,10 @@ fn rename_updates_the_router_while_another_thread_reads_it() {
         let context = create_context(&kj, "router-sync-before").await.unwrap();
 
         let holder = hold_router_read(&server);
-        kj.rename_context(context, "router-sync-after").await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
+        let argv = ["context", "rename", "router-sync-after", "--context", &context.to_hex()].map(String::from).to_vec();
+        let renamed = kj.execute_kj_quiet(root, &argv).await.unwrap();
+        assert_eq!(renamed.exit_code, 0, "{}", renamed.stderr);
         holder.join().unwrap();
 
         let label = server.kernel.drift().read().get(context).and_then(|h| h.label.clone());

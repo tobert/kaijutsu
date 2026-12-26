@@ -17,7 +17,6 @@
 //! - **Longest-prefix routing**: MountTable routes to the most specific
 //!   mount point that matches.
 
-mod activity;
 pub mod backends;
 pub mod config_writes;
 mod error;
@@ -26,7 +25,6 @@ mod ops;
 pub mod pump;
 mod types;
 
-pub use activity::{ActivityCursor, ActivityDigest};
 pub use backends::{
     AuthorityGuard, CasFs, cas_object_at, LocalBackend, MemoryBackend, PricesFs, RosterFs, SHARE_OP_TIMEOUT, ShareFs, ShareRegisterError,
     ShareRegistry, ShareRow,

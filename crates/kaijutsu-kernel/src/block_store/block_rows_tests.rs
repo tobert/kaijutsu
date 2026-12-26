@@ -636,7 +636,7 @@ fn deleted_blocks_that_still_carry_text_backfill_as_empty_tombstones() {
     let who = PrincipalId::new();
     let draft = rig.store.get_or_create_draft(ctx, who).unwrap();
     rig.store.append_text(ctx, &draft, "typed then cleared").unwrap();
-    rig.store.clear_draft(ctx, who).unwrap();
+    rig.store.delete_block(ctx, &draft).unwrap();
     rig.store.insert_block(ctx, None, None, Role::User, BlockKind::Text, "kept", Status::Done, ContentType::Plain).unwrap();
 
     rig.strip_rows(ctx);
@@ -1020,8 +1020,6 @@ fn every_public_mutation_journals_once_and_rows_follow_it() {
     store.set_tool_use_id(ctx, &call, Some("toolu_1".into())).unwrap(); step("set_tool_use_id");
     store.edit_draft(ctx, who, 0, "draft text", 0).unwrap(); step("edit_draft");
     store.submit_draft(ctx, who, None).unwrap(); step("submit_draft");
-    store.edit_draft(ctx, who, 0, "again", 0).unwrap();
-    store.clear_draft(ctx, who).unwrap(); step("clear_draft");
     store.delete_block(ctx, &b).unwrap(); step("delete_block");
     store.abandon_open_blocks(ctx, "writer departed").unwrap(); step("abandon_open_blocks");
 

@@ -1,10 +1,10 @@
 //! Who may be on the peer roster, who may pop an editor, and who may be an
 //! audio node.
 //!
-//! The kernel no longer calls peers back. A nick belongs to the principal
-//! holding it; `invokePeer` is retired; an editor pop-up reaches only the
-//! principals that opened the session; and `kj audio` reaches a daemon only
-//! when its connection authenticated as the character named exactly the node.
+//! The kernel does not call peers back. A nick belongs to the principal
+//! holding it; an editor pop-up reaches only the principals that opened the
+//! session; and `kj audio` reaches a daemon only when its connection
+//! authenticated as the character named exactly the node.
 
 use crate::common;
 use common::*;
@@ -123,8 +123,8 @@ impl World {
         (client, handle)
     }
 
-    /// The raw kernel capability of `who`, for calls the client library no
-    /// longer makes (a retired method) and for impersonating an older client.
+    /// The raw kernel capability of `who`, for calls the client library does
+    /// not make.
     async fn raw_kernel(&self, who: &str) -> (kaijutsu_client::kaijutsu_capnp::kernel::Client, kaijutsu_client::SshClient) {
         let config = kaijutsu_client::SshConfig {
             host: self.addr.ip().to_string(),
@@ -173,30 +173,6 @@ async fn roster(handle: &KernelHandle) -> Vec<String> {
     let mut nicks: Vec<String> = handle.list_peers().await.unwrap().into_iter().map(|p| p.nick).collect();
     nicks.sort();
     nicks
-}
-
-// ── invokePeer is retired ───────────────────────────────────────────────────
-
-#[test]
-fn invoke_peer_is_refused_for_every_caller() {
-    run_local(|| async {
-        let w = world(&[OTHER]).await;
-        // A peer to aim at: under the old method this call reached it.
-        let (_c, victim) = w.handle("root").await;
-        victim.attach_peer(&peer("kaijutsu-app", "win")).await.unwrap();
-
-        for who in ["root", "other"] {
-            let (kernel, _ssh) = w.raw_kernel(who).await;
-            let err = kernel
-                .retired73_request()
-                .send()
-                .promise
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("{who}: the retired invokePeer slot must refuse the call"));
-            assert_eq!(err.kind, capnp::ErrorKind::Unimplemented, "{who}: {err}");
-        }
-    });
 }
 
 // ── a nick belongs to the principal holding it ──────────────────────────────
@@ -279,7 +255,7 @@ fn an_editor_open_reaches_only_the_openers_subscriptions() {
 
         let ctx = create_context(&a1, "editor-open").await.unwrap();
         a1.join_context(ctx, "app-instance").await.unwrap();
-        a1.execute(&format!("vi {RC_PATH}")).await.expect("execute vi");
+        a1.shell_execute(&format!("vi {RC_PATH}"), ctx, true).await.expect("vi");
 
         for (name, rx) in [("a1", &mut rx_a1), ("a2", &mut rx_a2)] {
             let state = next_open(rx).await;
@@ -292,7 +268,7 @@ fn an_editor_open_reaches_only_the_openers_subscriptions() {
         );
 
         // `fg` re-foregrounds through the same push.
-        a1.execute("fg").await.expect("execute fg");
+        a1.shell_execute("fg", ctx, true).await.expect("fg");
         assert_eq!(next_open(&mut rx_a1).await.path, RC_PATH, "fg pops the editor again");
     });
 }
@@ -308,7 +284,7 @@ fn an_editor_open_with_no_subscriber_of_the_opener_signals_nobody() {
 
         let ctx = create_context(&root, "editor-open-headless").await.unwrap();
         root.join_context(ctx, "tui-instance").await.unwrap();
-        root.execute(&format!("vi {RC_PATH}")).await.expect("execute vi");
+        root.shell_execute(&format!("vi {RC_PATH}"), ctx, true).await.expect("vi");
 
         assert!(
             nothing_arrives(&mut rx_other, Duration::from_secs(2)).await,

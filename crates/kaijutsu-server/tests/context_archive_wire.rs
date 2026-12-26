@@ -13,9 +13,6 @@ fn archived_context_refuses_structured_command_admission() { archived_submission
 fn archived_context_refuses_quiet_command_admission() { archived_submission("quiet"); }
 
 #[test]
-fn archived_context_refuses_streaming_shell_admission() { archived_submission("streaming"); }
-
-#[test]
 fn archived_context_refuses_prompt_without_authoring_input() { archived_submission("prompt"); }
 
 #[test]
@@ -42,7 +39,6 @@ fn archived_submission(path: &'static str) {
             "interactive" => kj.shell_submit("echo must-not-run", target, true).await.map(|_| ()),
             "structured" => kj.execute_kj(target, &["context".into(), "current".into()]).await.map(|_| ()),
             "quiet" => kj.execute_kj_quiet(target, &["context".into(), "current".into()]).await.map(|_| ()),
-            "streaming" => kj.execute("echo must-not-run").await.map(|_| ()),
             "prompt" => kj.prompt("must not become a user block", target).await.map(|_| ()),
             "chat-draft" => kj.submit_input(target, false).await.map(|_| ()),
             "shell-draft" => kj.submit_input(target, true).await.map(|_| ()),
