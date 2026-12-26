@@ -1670,7 +1670,7 @@ mod tests {
     }
 
     /// A summary that lands after the block settled must move the wrap
-    /// cache's version, since `set_summary` leaves `updated_at` alone.
+    /// cache's version.
     #[test]
     fn a_late_summary_moves_the_block_version() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
