@@ -663,163 +663,43 @@ fn pre_call_deny_on_shell_write_blocks_shell_execute_end_to_end() {
 }
 
 #[test]
-fn test_execute_returns_immediately() {
+fn shell_execute_returns_before_the_command_finishes() {
     run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
+        let context = kernel.get_context_id().await.unwrap().0;
 
-        // Subscribe to output first.
-        let mut rx = kernel.subscribe_output().await.unwrap();
+        let command = kernel.shell_execute("sleep 2", context, true).await.unwrap();
+        let output = |blocks: Vec<kaijutsu_types::BlockSnapshot>| {
+            blocks.into_iter().find(|b| b.tool_call_id == Some(command) && b.id != command)
+                .expect("the command has an output block")
+        };
+        let early = output(kernel.get_blocks(context, &kaijutsu_types::BlockQuery::All).await.unwrap());
+        assert_eq!(early.status, kaijutsu_types::Status::Running, "the RPC waited for the command: {early:?}");
 
-        // Execute a command that sleeps 2 seconds.
-        let start = std::time::Instant::now();
-        let exec_id = kernel.execute("sleep 2").await.unwrap();
-        let elapsed = start.elapsed();
-
-        // The RPC should return immediately (well under 2s).
-        assert!(exec_id > 0, "exec_id should be positive");
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "execute() should return immediately, took {:?}",
-            elapsed
-        );
-
-        // Wait for exit code event to confirm completion.
-        let exit_event = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_exit_code(&mut rx, exec_id),
-        )
-        .await
-        .expect("timed out waiting for exit code");
-        assert_eq!(exit_event, 0, "sleep 2 should exit with code 0");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let block = output(kernel.get_blocks(context, &kaijutsu_types::BlockQuery::All).await.unwrap());
+            if block.status == kaijutsu_types::Status::Done { break; }
+            assert!(tokio::time::Instant::now() < deadline, "sleep 2 never finished: {block:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     });
 }
 
 #[test]
-fn test_execute_output_events() {
+fn shell_execute_records_output_and_status() {
     run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
+        let context = kernel.get_context_id().await.unwrap().0;
 
-        let mut rx = kernel.subscribe_output().await.unwrap();
+        let (_, stdout, status) = shell_exec_wait(&kernel, "echo hello", context).await;
+        assert!(stdout.contains("hello"), "stdout should contain 'hello', got: {stdout:?}");
+        assert_eq!(status, kaijutsu_types::Status::Done);
 
-        // Run a command that produces stdout.
-        let exec_id = kernel.execute("echo hello").await.unwrap();
-
-        // Collect all events for this exec_id.
-        let events = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            collect_output_events(&mut rx, exec_id),
-        )
-        .await
-        .expect("timed out waiting for output events");
-
-        let stdout: String = events
-            .iter()
-            .filter_map(|e| match e {
-                kaijutsu_client::OutputEvent::Stdout { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            stdout.contains("hello"),
-            "stdout should contain 'hello', got: {:?}",
-            stdout
-        );
-
-        let exit_code = events
-            .iter()
-            .find_map(|e| match e {
-                kaijutsu_client::OutputEvent::ExitCode { code, .. } => Some(*code),
-                _ => None,
-            })
-            .expect("should have exit code event");
-        assert_eq!(exit_code, 0);
-
-        // Run a failing command.
-        let exec_id2 = kernel.execute("false").await.unwrap();
-        let events2 = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            collect_output_events(&mut rx, exec_id2),
-        )
-        .await
-        .expect("timed out waiting for failing command events");
-
-        let exit_code2 = events2
-            .iter()
-            .find_map(|e| match e {
-                kaijutsu_client::OutputEvent::ExitCode { code, .. } => Some(*code),
-                _ => None,
-            })
-            .expect("should have exit code event for failing command");
-        assert_ne!(exit_code2, 0, "false should exit non-zero");
-    });
-}
-
-#[test]
-fn test_interrupt_cancels_execution() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let (_client, kernel) = setup_execute_context(addr).await;
-
-        let mut rx = kernel.subscribe_output().await.unwrap();
-
-        // Start a long-running command.
-        let exec_id = kernel.execute("sleep 60").await.unwrap();
-
-        // Give it a moment to start, then interrupt.
-        tokio::task::yield_now().await;
-        kernel.interrupt(exec_id).await.unwrap();
-
-        // Should get an exit code event (non-zero).
-        let exit_code = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_exit_code(&mut rx, exec_id),
-        )
-        .await
-        .expect("timed out waiting for interrupted exit code");
-        assert_eq!(exit_code, 130, "an interrupted command reports kaish's cancellation code");
-
-        // Verify the kernel is not broken — next execute should work.
-        let exec_id2 = kernel.execute("echo ok").await.unwrap();
-        let exit_code2 = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_exit_code(&mut rx, exec_id2),
-        )
-        .await
-        .expect("timed out waiting for post-interrupt command");
-        assert_eq!(exit_code2, 0, "post-interrupt command should succeed");
-    });
-}
-
-#[test]
-fn test_concurrent_execute_rejected() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let (_client, kernel) = setup_execute_context(addr).await;
-
-        let mut rx = kernel.subscribe_output().await.unwrap();
-
-        // Start a long-running command.
-        let exec_id = kernel.execute("sleep 5").await.unwrap();
-
-        // Yield to let the background task start.
-        tokio::task::yield_now().await;
-
-        // Second execute should fail while first is running.
-        let result = kernel.execute("echo hi").await;
-        assert!(
-            result.is_err(),
-            "concurrent execute should be rejected while one is running"
-        );
-
-        // Clean up: interrupt the first command.
-        kernel.interrupt(exec_id).await.unwrap();
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            wait_for_exit_code(&mut rx, exec_id),
-        )
-        .await;
+        let (_, _, status) = shell_exec_wait(&kernel, "false", context).await;
+        assert_eq!(status, kaijutsu_types::Status::Error, "false should fail");
     });
 }
 
@@ -827,21 +707,6 @@ fn test_concurrent_execute_rejected() {
 // Test Helpers
 // ============================================================================
 
-/// Wait for an ExitCode event for the given exec_id, discarding other events.
-async fn wait_for_exit_code(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<kaijutsu_client::OutputEvent>,
-    exec_id: u64,
-) -> i32 {
-    loop {
-        match rx.recv().await {
-            Some(kaijutsu_client::OutputEvent::ExitCode { exec_id: id, code }) if id == exec_id => {
-                return code;
-            }
-            Some(_) => continue,
-            None => panic!("output channel closed before exit code received"),
-        }
-    }
-}
 
 /// Regression: many short-lived connections rapidly create+join contexts.
 ///
@@ -916,35 +781,6 @@ fn test_subscribe_blocks_filtered_cleans_up_on_client_drop() {
     });
 }
 
-/// Collect all output events for the given exec_id until ExitCode is received.
-async fn collect_output_events(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<kaijutsu_client::OutputEvent>,
-    exec_id: u64,
-) -> Vec<kaijutsu_client::OutputEvent> {
-    let mut events = Vec::new();
-    loop {
-        match rx.recv().await {
-            Some(event) => {
-                let is_exit = matches!(
-                    &event,
-                    kaijutsu_client::OutputEvent::ExitCode { exec_id: id, .. } if *id == exec_id
-                );
-                let matches_id = match &event {
-                    kaijutsu_client::OutputEvent::Stdout { exec_id: id, .. } => *id == exec_id,
-                    kaijutsu_client::OutputEvent::Stderr { exec_id: id, .. } => *id == exec_id,
-                    kaijutsu_client::OutputEvent::ExitCode { exec_id: id, .. } => *id == exec_id,
-                };
-                if matches_id {
-                    events.push(event);
-                }
-                if is_exit {
-                    return events;
-                }
-            }
-            None => panic!("output channel closed before exit code received"),
-        }
-    }
-}
 
 // ─── Shell vars / cwd are durable, context-scoped L1 state ─────────────────
 // After the per-connection kaish was retired, shell-var RPCs read/write the
@@ -1197,7 +1033,7 @@ fn test_shell_var_shared_across_connections() {
 }
 
 /// A durable env var seeds every materialized shell, so `$VAR` expands inside an
-/// interactive `execute`. Proves the L1 → materialized-shell seeding path that
+/// `shellExecute`. Proves the L1 → materialized-shell seeding path that
 /// replaced the cached per-connection kaish.
 #[test]
 fn test_shell_var_seeds_materialized_shell() {
@@ -1213,22 +1049,8 @@ fn test_shell_var_seeds_materialized_shell() {
             .await
             .unwrap();
 
-        let mut rx = kernel.subscribe_output().await.unwrap();
-        let exec_id = kernel.execute("echo $SEEDED").await.unwrap();
-        let events = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            collect_output_events(&mut rx, exec_id),
-        )
-        .await
-        .expect("timed out waiting for output events");
-
-        let stdout: String = events
-            .iter()
-            .filter_map(|e| match e {
-                kaijutsu_client::OutputEvent::Stdout { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
+        let context = kernel.get_context_id().await.unwrap().0;
+        let (_, stdout, _) = shell_exec_wait(&kernel, "echo $SEEDED", context).await;
         assert!(
             stdout.contains("visible"),
             "materialized shell should expand the durable env var, got: {:?}",

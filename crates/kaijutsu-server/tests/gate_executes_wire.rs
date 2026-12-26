@@ -1554,6 +1554,10 @@ async fn result_review_case(on_error: bool, allow: bool, script: bool, twice: bo
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "once\n");
     assert!(ask.exec_source.is_none(), "a result review must never authorize execution of its original command");
     assert_eq!(ask.origin.as_str(), "hook_result");
+    let held = s.kernel.kernel.shell_operations().get(&submission.operation_id, s.worker).unwrap().unwrap();
+    assert!(held.completed_at.is_none(), "no result before the review settles: {:?}", held.envelope);
+    assert!(s.worker_blocks().iter().filter(|b| b.kind == BlockKind::ToolResult).all(|b| !b.content.contains("once")),
+        "captured output reached the transcript before its review");
     if twice {
         // The chain collapses to one ask: the second review adds its reason
         // to the first review's ask and never opens its own.
@@ -1835,39 +1839,29 @@ fn quiet_result_review_keeps_its_result_without_a_transcript_pair() {
     });
 }
 
-async fn streaming_output(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<kaijutsu_client::OutputEvent>, id: u64,
-) -> (String, String, i32) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        loop {
-            match rx.recv().await.expect("output subscription closed") {
-                kaijutsu_client::OutputEvent::Stdout { exec_id, text } if exec_id == id => stdout.push_str(&text),
-                kaijutsu_client::OutputEvent::Stderr { exec_id, text } if exec_id == id => stderr.push_str(&text),
-                kaijutsu_client::OutputEvent::ExitCode { exec_id, code } if exec_id == id => return (stdout, stderr, code),
-                event => panic!("unexpected output: {event:?}"),
-            }
-        }
-    }).await.expect("streaming command must finish")
+/// Wait for a shell operation to complete and return its envelope.
+async fn settled_envelope(s: &Seats, operation_id: &str) -> kaijutsu_types::shell_envelope::ShellEnvelope {
+    wait_for("shell operation completion", || {
+        s.kernel.kernel.shell_operations().get(operation_id, s.worker).unwrap().unwrap().completed_at.is_some()
+    }).await;
+    s.kernel.kernel.shell_operations().get(operation_id, s.worker).unwrap().unwrap()
+        .envelope.expect("a completed operation has an envelope")
 }
 
 #[test]
-fn streaming_hooks_replace_output_in_every_phase() {
+fn shell_hooks_replace_output_in_every_phase() {
     run_local(|| async {
         for phase in ["pre", "post", "error"] {
-            let scratch = Scratch::new("stream-replacement");
+            let scratch = Scratch::new("shell-replacement");
             let s = seats().await;
-            s.worker_kj.join_context(s.worker, "stream-replacement").await.unwrap();
-            let mut rx = s.worker_kj.subscribe_output().await.unwrap();
             let marker = scratch.marker();
             let mut hooks = s.kernel.kernel.broker().hooks().write().await;
             let table = match phase { "pre" => &mut hooks.pre_call, "post" => &mut hooks.post_call, _ => &mut hooks.on_error };
             table.entries.push(HookEntry {
-                id: HookId("stream-replacement".into()), match_instance: None,
+                id: HookId("shell-replacement".into()), match_instance: None,
                 match_tool: Some(GlobPattern("shell".into())), match_context: Some(s.worker),
                 match_principal: None, priority: 0, kaish_script_id: None,
-                action: HookAction::ShortCircuit(kaijutsu_kernel::mcp::KernelToolResult::text("settled stream")),
+                action: HookAction::ShortCircuit(kaijutsu_kernel::mcp::KernelToolResult::text("settled replacement")),
             });
             drop(hooks);
             let tail = if phase == "error" { "if [[ nope -gt 2 ]]; then echo unexpected; fi" } else { "false" };
@@ -1879,8 +1873,10 @@ fn streaming_hooks_replace_output_in_every_phase() {
             } else {
                 format!("echo once | tee -a '{0}'; echo raw; ls '{0}.missing'; {tail}", marker.display())
             };
-            let id = s.worker_kj.execute(&code).await.unwrap();
-            assert_eq!(streaming_output(&mut rx, id).await, ("settled stream".into(), String::new(), 0), "{phase}");
+            let submission = s.worker_kj.shell_submit(&code, s.worker, true).await.unwrap();
+            let envelope = settled_envelope(&s, &submission.operation_id).await;
+            assert_eq!((envelope.stdout.as_str(), envelope.stderr.as_str(), envelope.status),
+                ("settled replacement", "", ShellStatus::Done), "{phase}: {envelope:?}");
             if phase == "pre" { assert!(!marker.exists()); }
             else { assert_eq!(std::fs::read_to_string(marker).unwrap(), "once\n"); }
             s.close().await;
@@ -1889,95 +1885,45 @@ fn streaming_hooks_replace_output_in_every_phase() {
 }
 
 #[test]
-fn streaming_result_reviews_wait_for_answer_or_interrupt_without_reexecution() {
-    run_local(|| async {
-        for decision in ["allow", "deny", "interrupt"] {
-            let scratch = Scratch::new("stream-review");
-            let s = seats().await;
-            s.worker_kj.join_context(s.worker, "stream-review").await.unwrap();
-            let before = s.worker_blocks().len();
-            let mut rx = s.worker_kj.subscribe_output().await.unwrap();
-            let marker = scratch.marker();
-            let mut hooks = s.kernel.kernel.broker().hooks().write().await;
-            for (id, action, priority) in [
-                ("stream-review", HookAction::Ask(AskSpec { description: Some("Review stream".into()) }), 0),
-                ("stream-reviewed", HookAction::ShortCircuit(kaijutsu_kernel::mcp::KernelToolResult::text("approved stream")), 1),
-            ] {
-                hooks.post_call.entries.push(HookEntry {
-                    id: HookId(id.into()), match_instance: None, match_tool: Some(GlobPattern("shell".into())),
-                    match_context: Some(s.worker), match_principal: None, action, priority, kaish_script_id: None,
-                });
-            }
-            drop(hooks);
-            let id = s.worker_kj.execute(&format!("echo once | tee -a '{}'; echo captured", marker.display())).await.unwrap();
-            wait_for("stream result review", || s.kernel.kernel_db.lock().list_pending_asks().unwrap().iter()
-                .any(|ask| ask.hook_id.as_deref() == Some("stream-review"))).await;
-            let ask = s.kernel.kernel_db.lock().list_pending_asks().unwrap().into_iter()
-                .find(|ask| ask.hook_id.as_deref() == Some("stream-review")).unwrap();
-            assert!(ask.exec_source.is_none());
-            assert!(rx.try_recv().is_err(), "no output before the result review settles");
-            assert!(s.worker_kj.execute("echo concurrent").await.is_err(), "review retains the execution slot");
-            match decision {
-                "interrupt" => s.worker_kj.interrupt(id).await.unwrap(),
-                _ => s.answer(&ask.request_id, decision == "allow").await,
-            }
-            let (stdout, stderr, exit) = streaming_output(&mut rx, id).await;
-            if decision == "allow" { assert_eq!((stdout, stderr, exit), ("approved stream".into(), String::new(), 0)); }
-            else { assert!(stdout.is_empty()); assert!(!stderr.is_empty()); assert_ne!(exit, 0); }
-            let review = s.kernel.kernel.shell_operations().result_review_for_ask(&ask.request_id, s.worker).unwrap().unwrap();
-            assert!(review.operation_id.is_none());
-            assert!(review.settled.is_some());
-            assert_eq!(std::fs::read_to_string(marker).unwrap(), "once\n");
-            assert_eq!(s.worker_blocks().len(), before, "stream review authors no transcript pair");
-            s.close().await;
-        }
-    });
-}
-
-#[test]
-fn streaming_output_limit_preserves_the_command_exit() {
+fn shell_output_limit_preserves_the_command_exit() {
     run_local(|| async {
         let s = seats().await;
-        s.worker_kj.join_context(s.worker, "stream-spill").await.unwrap();
-        let mut rx = s.worker_kj.subscribe_output().await.unwrap();
-        let id = s.worker_kj.execute("seq 1 10000").await.unwrap();
-        let (stdout, _, code) = streaming_output(&mut rx, id).await;
-        assert!(stdout.contains("[output truncated"), "the output limit must be visible");
-        assert_eq!(code, 0, "spilling output does not change the command's physical exit");
+        let submission = s.worker_kj.shell_submit("seq 1 10000", s.worker, true).await.unwrap();
+        let envelope = settled_envelope(&s, &submission.operation_id).await;
+        assert!(envelope.stdout.contains("[output truncated"), "the output limit must be visible: {envelope:?}");
+        assert_eq!(envelope.exit_code, Some(0), "spilling output does not change the command's physical exit");
         s.close().await;
     });
 }
 
 #[test]
-fn disconnect_settles_retained_stream_review_and_removes_the_session() {
+fn disconnect_leaves_a_shell_result_review_to_be_answered() {
     run_local(|| async {
         let s = seats().await;
-        s.worker_kj.join_context(s.worker, "disconnect-review").await.unwrap();
         s.kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
             id: HookId("disconnect-review".into()), match_instance: None,
             match_tool: Some(GlobPattern("shell".into())), match_context: Some(s.worker),
             match_principal: None, priority: 0, kaish_script_id: None,
             action: HookAction::Ask(AskSpec { description: Some("Review before disconnect".into()) }),
         });
-        s.worker_kj.execute("echo retained-before-disconnect").await.unwrap();
+        s.worker_kj.join_context(s.worker, "disconnect-review").await.unwrap();
+        let submission = s.worker_kj.shell_submit("echo retained-before-disconnect", s.worker, true).await.unwrap();
         wait_for("review before disconnect", || s.kernel.kernel_db.lock().list_pending_asks().unwrap().iter()
             .any(|ask| ask.hook_id.as_deref() == Some("disconnect-review"))).await;
         let ask = s.kernel.kernel_db.lock().list_pending_asks().unwrap().into_iter()
             .find(|ask| ask.hook_id.as_deref() == Some("disconnect-review")).unwrap();
         let session = *s.kernel.session_contexts.iter().find(|entry| *entry.value() == s.worker).unwrap().key();
-        let Seats { _worker_client, _approver_client, worker_kj, approver_kj, kernel, worker, .. } = s;
+        let Seats { _worker_client, _approver_client, worker_kj, approver_kj, kernel, worker, approver, .. } = s;
         drop(worker_kj);
         drop(_worker_client);
-        wait_for("disconnected review settlement", || kernel.kernel.shell_operations()
-            .result_review_for_ask(&ask.request_id, worker).unwrap().unwrap().settled.is_some()).await;
-        let review = kernel.kernel.shell_operations().result_review_for_ask(&ask.request_id, worker).unwrap().unwrap();
-        assert_eq!(review.settled.unwrap().block_status(), Status::Error);
-        assert_eq!(kernel.kernel_db.lock().get_approval(&ask.request_id).unwrap().unwrap().status,
-            kaijutsu_kernel::ApprovalStatus::Abandoned);
-        assert!(!kernel.session_contexts.contains_key(&session));
-        let kaijutsu_kernel::runtime::command_outcome::CommandExecution::Completed(raw) = review.captured.execution
-            else { panic!("disconnect lost captured execution") };
-        assert_eq!(raw.text_out(), "retained-before-disconnect\n");
+        wait_for("submitting session to close", || !kernel.session_contexts.contains_key(&session)).await;
+        let answer = approver_kj.execute_kj_quiet(approver, &["ledger".into(), "allow".into(), ask.request_id.clone()]).await.unwrap();
+        assert_eq!(answer.exit_code, 0, "{}", answer.stderr);
+        wait_for("reviewed operation completion", || kernel.kernel.shell_operations()
+            .get(&submission.operation_id, worker).unwrap().unwrap().completed_at.is_some()).await;
+        let envelope = kernel.kernel.shell_operations().get(&submission.operation_id, worker).unwrap().unwrap().envelope.unwrap();
+        assert_eq!(envelope.stdout, "retained-before-disconnect\n", "{envelope:?}");
+        assert_eq!(envelope.status, ShellStatus::Done);
         drop(approver_kj);
         drop(_approver_client);
         tokio::task::yield_now().await;
@@ -1985,24 +1931,23 @@ fn disconnect_settles_retained_stream_review_and_removes_the_session() {
 }
 
 #[test]
-fn shutdown_settles_retained_stream_review_before_join_returns() {
+fn shutdown_settles_retained_shell_result_review_before_join_returns() {
     run_local(|| async {
         let s = seats().await;
-        s.worker_kj.join_context(s.worker, "shutdown-stream-review").await.unwrap();
         s.kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
-            id: HookId("shutdown-stream-review".into()), match_instance: None,
+            id: HookId("shutdown-shell-review".into()), match_instance: None,
             match_tool: Some(GlobPattern("shell".into())), match_context: Some(s.worker),
             match_principal: None, priority: 0, kaish_script_id: None,
             action: HookAction::Ask(AskSpec { description: Some("Review before shutdown".into()) }),
         });
-        let mut rx = s.worker_kj.subscribe_output().await.unwrap();
-        let id = s.worker_kj.execute("echo retained-before-shutdown").await.unwrap();
-        wait_for("stream review before shutdown", || s.kernel.kernel_db.lock().list_pending_asks().unwrap().iter()
-            .any(|ask| ask.hook_id.as_deref() == Some("shutdown-stream-review"))).await;
+        s.worker_kj.join_context(s.worker, "shutdown-shell-review").await.unwrap();
+        let submission = s.worker_kj.shell_submit("echo retained-before-shutdown", s.worker, true).await.unwrap();
+        wait_for("shell review before shutdown", || s.kernel.kernel_db.lock().list_pending_asks().unwrap().iter()
+            .any(|ask| ask.hook_id.as_deref() == Some("shutdown-shell-review"))).await;
         let ask = s.kernel.kernel_db.lock().list_pending_asks().unwrap().into_iter()
-            .find(|ask| ask.hook_id.as_deref() == Some("shutdown-stream-review")).unwrap();
+            .find(|ask| ask.hook_id.as_deref() == Some("shutdown-shell-review")).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), s.kernel.kernel.shutdown_runtime_worker())
-            .await.expect("stream review must not hold kernel shutdown").unwrap();
+            .await.expect("shell review must not hold kernel shutdown").unwrap();
         let review = s.kernel.kernel.shell_operations().result_review_for_ask(&ask.request_id, s.worker).unwrap().unwrap();
         assert_eq!(review.settled.unwrap().block_status(), Status::Error);
         assert_eq!(s.kernel.kernel_db.lock().get_approval(&ask.request_id).unwrap().unwrap().status,
@@ -2010,9 +1955,8 @@ fn shutdown_settles_retained_stream_review_before_join_returns() {
         let kaijutsu_kernel::runtime::command_outcome::CommandExecution::Completed(raw) = review.captured.execution
             else { panic!("shutdown lost captured execution") };
         assert_eq!(raw.text_out(), "retained-before-shutdown\n");
-        let (_, stderr, exit) = streaming_output(&mut rx, id).await;
-        assert!(!stderr.is_empty());
-        assert_ne!(exit, 0);
+        let envelope = settled_envelope(&s, &submission.operation_id).await;
+        assert_eq!(envelope.status, ShellStatus::Error, "{envelope:?}");
         s.close().await;
     });
 }

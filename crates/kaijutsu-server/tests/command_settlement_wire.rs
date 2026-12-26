@@ -114,40 +114,6 @@ fn shutdown_settles_interactive_execution_paused_in_post_call() {
 }
 
 #[test]
-fn shutdown_settles_streaming_execution_paused_in_post_call() {
-    run_local(|| async {
-        let (addr, kernel) = start_server_with_kernel_handle().await;
-        let client = connect_client(addr).await;
-        let (kj, _) = client.bind_kernel().await.unwrap();
-        let contexts = kj.list_contexts().await.unwrap();
-        let context = kaijutsu_client::choose_parent(None, &contexts).unwrap().context_id;
-        kj.join_context(context, "streaming-lifetime").await.unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
-            id: HookId("streaming-lifetime".into()), match_instance: None, match_tool: None,
-            match_context: Some(context), match_principal: None, priority: 0, kaish_script_id: None,
-            action: HookAction::Invoke(HookBody::Builtin { name: "pause".into(),
-                hook: Arc::new(PausedHook { entered: entered.clone(), release: Arc::new(tokio::sync::Notify::new()) }) }),
-        });
-        let mut output = kj.subscribe_output().await.unwrap();
-        let id = kj.execute("echo captured-stream").await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), kernel.kernel.shutdown_runtime_worker())
-            .await.expect("shutdown must join streaming settlement").unwrap();
-        let exit = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while let Some(event) = output.recv().await {
-                if let kaijutsu_client::OutputEvent::ExitCode { exec_id, code } = event {
-                    if exec_id == id { return code; }
-                }
-            }
-            panic!("streaming output closed without an exit");
-        })
-            .await.expect("joined shutdown must leave a completed streaming output");
-        assert_eq!(exit, 130, "cancelling result review reports the kernel's signal-style interruption code, not the captured echo exit 0 or a bare refusal 1");
-    });
-}
-
-#[test]
 fn interactive_exit_124_settles_consistently_in_receipt_blocks_and_job() {
     run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
@@ -231,17 +197,17 @@ fn a_human_shell_command_is_performed_by_the_connected_human_not_the_context_per
 }
 
 #[test]
-fn stopped_runtime_refuses_streaming_execution() {
+fn stopped_runtime_refuses_shell_execution() {
     run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
         let contexts = kj.list_contexts().await.unwrap();
         let context = kaijutsu_client::choose_parent(None, &contexts).unwrap().context_id;
-        kj.join_context(context, "stopped-streaming").await.unwrap();
+        kj.join_context(context, "stopped-shell").await.unwrap();
         kernel.kernel.shutdown_runtime_worker().await.unwrap();
-        let result = kj.execute("echo should-not-run").await;
-        assert!(result.is_err(), "stopped runtime admitted streaming source");
+        let result = kj.shell_execute("echo should-not-run", context, true).await;
+        assert!(result.is_err(), "stopped runtime admitted shell source");
     });
 }
 
@@ -567,9 +533,6 @@ fn pool_full_refuses_shell_structured_streaming_prompt_and_draft_submission() {
         let structured = kj.execute_kj(context, &["context".into(), "current".into()]).await;
         assert!(structured.is_err(), "structured kj must be refused while the pool is full: {structured:?}");
 
-        let streaming = kj.execute("echo pool-full-stream").await;
-        assert!(streaming.is_err(), "streaming submission must be refused while the pool is full: {streaming:?}");
-
         let prompt = kj.prompt("pool-full prompt", context).await;
         assert!(prompt.is_err(), "prompt submission must be refused while the pool is full: {prompt:?}");
 
@@ -578,7 +541,7 @@ fn pool_full_refuses_shell_structured_streaming_prompt_and_draft_submission() {
 
         drop(releases);
 
-        // No block, receipt, or event escaped any of the five refusals.
+        // No block, receipt, or event escaped any of the four refusals.
         let after = kj.get_blocks(context, &kaijutsu_types::BlockQuery::All).await.unwrap();
         assert_eq!(before.len(), after.len(),
             "a refused submission must leave no block behind: {before:#?} vs {after:#?}");
@@ -589,7 +552,7 @@ fn pool_full_refuses_shell_structured_streaming_prompt_and_draft_submission() {
         assert!(kernel.kernel.shell_operations().list_for_context(context).unwrap().is_empty(),
             "a refused shell or structured submission must leave no receipt");
         assert!(tokio::time::timeout(std::time::Duration::from_millis(100), block_events.recv()).await.is_err(),
-            "none of the five refusals may publish a block event");
+            "none of the four refusals may publish a block event");
 
         kernel.kernel.shutdown_runtime_worker().await.unwrap();
     });

@@ -695,30 +695,18 @@ impl Drop for CuttableProxy {
     }
 }
 
-/// Count the blocks the kernel currently holds for `ctx` (via this actor).
-/// A transport-down call surfaces as 0 so the poll keeps trying.
-/// Run `code` on the actor's shell once the connection's execution slot is
-/// free. A connection runs one streaming execution at a time, and `execute`
-/// answers when the command starts, not when its output has been delivered;
-/// the actor exposes no completion event. Seeing a command's effect (a
-/// context switch, a block) therefore does not mean its slot is free, so
-/// the next command retries "execution already in progress" and nothing
-/// else.
-async fn execute_when_free(actor: &ActorHandle, code: &str) -> u64 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        match actor.execute(code).await {
-            Ok(exec_id) => return exec_id,
-            Err(e) if e.to_string().contains("execution already in progress")
-                && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(e) => panic!("execute {code:?}: {e}"),
-        }
-    }
+/// Append a text block to `ctx` with `kj block create`, and wait for it to
+/// finish.
+async fn create_block(actor: &ActorHandle, ctx: ContextId, content: &str) {
+    let argv = ["block", "create", "--role", "user", "--kind", "text", "--content", content]
+        .map(String::from)
+        .to_vec();
+    let result = actor.execute_kj_quiet(ctx, argv).await.expect("executeKj");
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
 }
 
+/// Count the blocks the kernel currently holds for `ctx` (via this actor).
+/// A transport-down call surfaces as 0 so the poll keeps trying.
 async fn block_count(actor: &ActorHandle, ctx: ContextId) -> usize {
     actor.get_all_blocks(ctx).await.map(|b| b.len()).unwrap_or(0)
 }
@@ -797,29 +785,9 @@ fn reconnect_resyncs_blocks_appended_during_outage() {
         assert_eq!(grant.exit_code, 0, "{}", grant.stderr);
         writer.join_context(ctx).await.expect("writer join");
 
-        // Switch the writer's SHELL into ctx so its commands produce blocks
-        // there (join_context wires event delivery; the exec context is switched
-        // via `kj context switch`). Confirm the shell actually landed in ctx.
-        writer
-            .execute(&format!("kj context switch {ctx}"))
-            .await
-            .expect("switch");
-        let switch_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok((cur, _)) = writer.get_context_id().await
-                && cur == ctx
-            {
-                break;
-            }
-            if tokio::time::Instant::now() >= switch_deadline {
-                panic!("writer shell never switched to {ctx}");
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        // Land a baseline block (`kj block create` writes a real kernel block to
-        // the current context — shell stdout does not) and let it settle.
+        // Land a baseline block and let it settle.
         let pre = block_count(&writer, ctx).await;
-        execute_when_free(&writer, "kj block create --role user --kind text --content before-outage").await;
+        create_block(&writer, ctx, "before-outage").await;
         let baseline =
             wait_for_blocks_at_least(&writer, ctx, pre + 1, Duration::from_secs(10), "baseline")
                 .await;
@@ -854,7 +822,7 @@ fn reconnect_resyncs_blocks_appended_during_outage() {
 
         // During the outage the writer (kernel still alive) appends a block.
         let pre_gap = block_count(&writer, ctx).await;
-        execute_when_free(&writer, "kj block create --role user --kind text --content during-outage").await;
+        create_block(&writer, ctx, "during-outage").await;
         let gap_count = wait_for_blocks_at_least(
             &writer,
             ctx,

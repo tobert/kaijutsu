@@ -1295,19 +1295,20 @@ mod input_authority {
         });
     }
 
-    /// The streaming `execute` door and the REPL door, asked on each invocation.
-    /// The streaming door takes the shell door's rule (the owner's user key, or
-    /// the connection's own seat); the REPL takes the owner's user key alone.
-    /// Either refusal reads as a context that is not there.
-    mod streaming_and_repl_doors {
+    /// The shell door and the REPL door, asked on each invocation. The shell
+    /// door takes the owner's user key or the connection's own seat; the REPL
+    /// takes the owner's user key alone. Either refusal reads as a context that
+    /// is not there.
+    mod shell_and_repl_doors {
         use super::*;
+        use kaijutsu_types::BlockId;
         use kaijutsu_kernel::mcp::{AskSpec, CallContext, GlobPattern, Hook, HookAction, HookBody, HookEntry, HookId, KernelCallParams, KernelToolResult, McpResult};
 
-        /// Join `ctx` as `who` and run on the streaming door.
-        async fn streaming(rig: &Rig, who: &'static str, ctx: ContextId) -> Result<u64, RpcError> {
+        /// Join `ctx` as `who` and run on the shell door.
+        async fn shell(rig: &Rig, who: &'static str, ctx: ContextId) -> Result<BlockId, RpcError> {
             let key = rig.session(who).await;
             key.join_context(ctx, who).await.expect("joining names a context, it does not run in it");
-            key.execute("echo through-the-stream").await
+            key.shell_execute("echo through-the-shell", ctx, false).await
         }
 
         /// Attach as `who` and run on the REPL door.
@@ -1325,8 +1326,8 @@ mod input_authority {
                 let ctx = rig.ordinary(&amy, "owned-by-amy").await;
                 let before = rig.state_of(ctx);
                 for who in ["bob", "unknown", "mcp"] {
-                    let said = said(streaming(&rig, who, ctx).await);
-                    assert!(said.contains("context not found"), "{who}: streaming: {said}");
+                    let said = said(shell(&rig, who, ctx).await);
+                    assert!(said.contains("context not found"), "{who}: shell: {said}");
                     let refused = repl(&rig, who, ctx).await;
                     assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{who}: repl: {refused:?}");
                 }
@@ -1340,21 +1341,23 @@ mod input_authority {
                 let rig = Rig::new(vec![]).await;
                 let amy = rig.session("user").await;
                 let ctx = rig.ordinary(&amy, "owned-by-amy").await;
-                streaming(&rig, "user", ctx).await.expect("the owner's user key runs a streaming command");
+                shell(&rig, "user", ctx).await.expect("the owner's user key runs a shell command");
                 let entry = repl(&rig, "user", ctx).await.expect("the owner's user key runs the REPL");
                 assert!(entry.contains("through-the-repl"), "{entry}");
             });
         }
 
-        /// The seat is the shell door's second way in, so the streaming door
-        /// takes it. The REPL is a person's terminal and does not.
+        /// The seat is the shell door's second way in. The REPL is a person's
+        /// terminal and does not take it.
         #[test]
-        fn the_agents_own_seat_runs_the_streaming_door_and_not_the_repl() {
+        fn the_agents_own_seat_runs_the_shell_door_and_not_the_repl() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
                 let amy = rig.session("user").await;
                 let ctx = rig.ordinary(&amy, "agent-seat").await;
-                streaming(&rig, "agent", ctx).await.expect("the agent's own seat runs a streaming command");
+                let seat = rig.session("agent").await;
+                let (_, output, status) = common::shell_exec_wait(&seat, "echo through-the-shell", ctx).await;
+                assert_eq!(status, Status::Done, "the agent's own seat runs a shell command: {output}");
                 let before = rig.state_of(ctx);
                 let refused = repl(&rig, "agent", ctx).await;
                 assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "repl: {refused:?}");
@@ -1498,10 +1501,10 @@ mod input_authority {
                 let key = rig.session("user").await;
                 key.join_context(ctx, "user").await.unwrap();
                 let attached = key.repl_attach(ctx, "user").await.unwrap();
-                key.execute("echo first").await.expect("allowed before the demotion");
+                key.shell_execute("echo first", ctx, false).await.expect("allowed before the demotion");
                 key.repl_exec(attached.repl_id, "echo first").await.expect("allowed before the demotion");
                 rig.set_role("user", KeyRole::Unknown);
-                let said = said(key.execute("echo second").await);
+                let said = said(key.shell_execute("echo second", ctx, false).await);
                 assert!(said.contains("context not found"), "{said}");
                 let refused = key.repl_exec(attached.repl_id, "echo second").await;
                 assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{refused:?}");
@@ -2656,26 +2659,23 @@ mod input_authority {
             });
         }
 
-        /// The streaming `execute` and the kernel REPL run `kj` as the connection's
-        /// principal without the shell gate. The ledger decision itself must still
-        /// need the user key there.
+        /// The kernel REPL runs `kj` as the connection's principal. The ledger
+        /// decision itself must still need the user key there.
         #[test]
-        fn the_streaming_and_repl_doors_cannot_decide_a_held_drift_without_the_user_key() {
+        fn the_repl_door_cannot_decide_a_held_drift_without_the_user_key() {
             run_local(|| async {
                 let rig = Rig::new(vec![]).await;
                 let owner = rig.session("user").await;
-                let (asks, hers) = held(&rig, &owner, 2).await;
+                let (asks, hers) = held(&rig, &owner, 1).await;
                 for who in ["unknown", "mcp"] {
                     let key = rig.session(who).await;
-                    let joined = key.join_context(hers, who).await;
-                    let _ = (joined.is_ok(), key.execute(&format!("kj ledger allow {}", asks[0])).await);
                     if let Ok(repl) = key.repl_attach(hers, who).await {
-                        let _ = key.repl_exec(repl.repl_id, &format!("kj ledger deny {}", asks[1])).await;
+                        let _ = key.repl_exec(repl.repl_id, &format!("kj ledger deny {}", asks[0])).await;
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 for ask in &asks {
-                    assert_eq!(status(&rig, ask), "pending", "{ask} was decided through the streaming or REPL door");
+                    assert_eq!(status(&rig, ask), "pending", "{ask} was decided through the REPL door");
                 }
             });
         }
