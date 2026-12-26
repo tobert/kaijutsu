@@ -229,14 +229,6 @@ impl World {
         );
     }
 
-    /// Make `ctx` the console of the root character `who`.
-    fn console(&self, who: PrincipalId, ctx: &ContextRow) {
-        self.exec(
-            "UPDATE characters SET root = 1, root_ctx = ?1 WHERE principal_id = ?2",
-            params![blob_param(ctx.context_id.as_bytes()), blob_param(who.as_bytes())],
-        );
-    }
-
     fn cc(&self, ctx: &ContextRow) -> Option<ContextCharacterRow> {
         self.db.context_character(ctx.context_id).unwrap()
     }

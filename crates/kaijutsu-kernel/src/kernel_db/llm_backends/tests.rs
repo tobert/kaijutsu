@@ -22,19 +22,6 @@ fn embedding_row(backend_id: BackendId) -> EmbeddingConfigRow {
     }
 }
 
-/// The shape that named its backend by name and held the profile itself.
-const NAME_SHAPE: &str = "DROP TABLE embedding_config;
-    CREATE TABLE embedding_config (
-        id INTEGER NOT NULL PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-        enabled INTEGER NOT NULL DEFAULT 1,
-        backend TEXT NOT NULL CHECK (backend != ''),
-        model TEXT NOT NULL CHECK (model != ''),
-        dimensions INTEGER NOT NULL CHECK (dimensions > 0),
-        profile TEXT NOT NULL DEFAULT 'plain',
-        timeout_ms INTEGER NOT NULL CHECK (timeout_ms > 0),
-        max_in_flight INTEGER NOT NULL CHECK (max_in_flight > 0),
-        max_context_bytes INTEGER NOT NULL CHECK (max_context_bytes > 0));";
-
 #[test]
 fn an_embedding_row_is_refused_when_it_cannot_work() {
     let db = KernelDb::temporary().unwrap();
