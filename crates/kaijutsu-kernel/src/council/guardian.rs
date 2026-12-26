@@ -573,7 +573,9 @@ pub(crate) async fn evidence_prompt(
                 .map_err(|e| format!("the {noun} could not read the supervisor context: {e}"))?
                 .and_then(|row| row.performer)
                 .filter(|author| Some(*author) != performer)
-                .map(|author| (id, author)),
+                .map(|author| succeeded_by(&db, id, author).map(|contexts| (contexts, author)))
+                .transpose()
+                .map_err(|e| format!("the {noun} could not read the supervisor's rotations: {e}"))?,
             None => None,
         };
         let mut names = HashMap::new();
@@ -588,6 +590,7 @@ pub(crate) async fn evidence_prompt(
         (performer, supervisor, names)
     };
     let opening = kernel.turns().opening_block(context);
+    let supervisor = supervisor.as_ref().map(|(contexts, author)| (contexts.as_slice(), *author));
     let transcript = transcript(&blocks, budget, performer, &names, opening, supervisor)?;
     let prompt = Sections::of(&transcript, action).join();
     Ok(prompt)
@@ -697,6 +700,28 @@ pub(crate) async fn assess(
 /// Bytes one block shows in the transcript.
 const BLOCK_BYTES: usize = 2048;
 
+/// `supervisor` and each context it succeeded by rotation that `author`
+/// performed, nearest first.
+fn succeeded_by(
+    db: &crate::kernel_db::KernelDb,
+    supervisor: ContextId,
+    author: kaijutsu_types::PrincipalId,
+) -> Result<Vec<ContextId>, crate::kernel_db::KernelDbError> {
+    let mut contexts = vec![supervisor];
+    loop {
+        let previous = db
+            .get_context_env(contexts[contexts.len() - 1])?
+            .into_iter()
+            .find(|var| var.key == "ROTATED_FROM")
+            .and_then(|var| ContextId::parse(&var.value).ok());
+        let Some(previous) = previous.filter(|id| !contexts.contains(id)) else { return Ok(contexts) };
+        if db.get_context(previous)?.is_none_or(|row| row.performer != Some(author)) {
+            return Ok(contexts);
+        }
+        contexts.push(previous);
+    }
+}
+
 /// Put the opening prompt and latest supervisor instruction before the tail,
 /// without repeating either. If they do not fit, ask rather than judge
 /// without them. Each entry uses the same trust and per-block size rules.
@@ -706,18 +731,18 @@ fn transcript(
     performer: Option<kaijutsu_types::PrincipalId>,
     names: &HashMap<kaijutsu_types::PrincipalId, String>,
     opening: Option<kaijutsu_types::BlockId>,
-    supervisor: Option<(ContextId, kaijutsu_types::PrincipalId)>,
+    supervisor: Option<(&[ContextId], kaijutsu_types::PrincipalId)>,
 ) -> Result<String, String> {
     let is_prompt = |b: &BlockSnapshot| b.kind == BlockKind::Text && b.role == Role::User
         && b.status == Status::Done && !b.excluded && !b.ephemeral && !b.content.is_empty();
     let is_drift = |b: &BlockSnapshot| b.kind == BlockKind::Drift
         && b.status == Status::Done && !b.excluded && !b.ephemeral && !b.content.is_empty();
     let opening = blocks.iter().find(|b| Some(b.id) == opening && is_prompt(b));
-    let from_supervisor = |b: &BlockSnapshot| supervisor.is_some_and(|(context, author)| match b.kind {
+    let from_supervisor = |b: &BlockSnapshot| supervisor.is_some_and(|(contexts, author)| match b.kind {
         BlockKind::Text if b.role == Role::User => {
-            b.id.principal_id == author && b.drive_source().is_none_or(|source| source == context)
+            b.id.principal_id == author && b.drive_source().is_none_or(|source| contexts.contains(&source))
         }
-        BlockKind::Drift => b.id.principal_id == author && b.source_context == Some(context),
+        BlockKind::Drift => b.id.principal_id == author && b.source_context.is_some_and(|source| contexts.contains(&source)),
         _ => false,
     });
     let instruction = blocks.iter().rev().find(|b| from_supervisor(b) && (is_prompt(b) || is_drift(b)));
@@ -1156,7 +1181,7 @@ mod tests {
         let mut other = block_by(PrincipalId::new(), 2, BlockKind::Text, Role::User, "publish");
         other.source_context = Some(supervisor);
         let got = lines(&transcript(&[brief, peer, other], 10_000, Some(PrincipalId::new()), &HashMap::new(),
-            Some(opening), Some((supervisor, lead))).unwrap());
+            Some(opening), Some((&[supervisor], lead))).unwrap());
         assert_eq!(got[0]["purpose"], "opening_prompt");
         assert_eq!(got[0]["trusted"], false);
         assert_eq!(got[0]["source_context"], sibling.to_hex());
@@ -1185,7 +1210,7 @@ mod tests {
 
         let blocks = [sup_drift.clone(), sibling_same_char, wrong_author, self_drift];
         let got = lines(
-            &transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, Some((supervisor, lead))).unwrap(),
+            &transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, Some((&[supervisor], lead))).unwrap(),
         );
         assert_eq!(got[0]["kind"], "drift");
         assert_eq!(got[0]["purpose"], "supervisor_instruction");
@@ -1244,18 +1269,63 @@ mod tests {
         assert!(ev_fb.policy.contains("Named fallback profile."));
     }
 
+    /// A rotation moves a supervisor's actors to its successor, so what the
+    /// predecessor told them is still their supervisor's word. A context the
+    /// supervisor did not succeed, or one another character performed, is not.
+    #[tokio::test]
+    async fn a_brief_from_the_supervisors_predecessor_is_still_trusted() {
+        use crate::kj::test_helpers::{character_row, register_context, test_dispatcher_rc};
+        use kaijutsu_types::DriftKind;
+        let d = test_dispatcher_rc().await;
+        let lead = PrincipalId::new();
+        let other = PrincipalId::new();
+        let oldest = register_context(&d, Some("lead-1"), None, lead);
+        let old = register_context(&d, Some("lead-2"), None, lead);
+        let current = register_context(&d, Some("lead"), None, lead);
+        let sibling = register_context(&d, Some("lead-side"), None, lead);
+        let theirs = register_context(&d, Some("other"), None, other);
+        let worker = register_context(&d, Some("worker"), None, PrincipalId::new());
+        {
+            let db = d.kernel_db().lock();
+            let actor = PrincipalId::new();
+            for (id, name) in [(lead, "lead"), (other, "other"), (actor, "actor")] {
+                db.insert_character(&character_row(id, name)).unwrap();
+            }
+            for context in [oldest, old, current, sibling] {
+                db.write_context_character(context, lead, None, None).unwrap();
+            }
+            db.write_context_character(theirs, other, None, None).unwrap();
+            db.write_context_character(worker, actor, Some(current), None).unwrap();
+            db.set_context_env(current, "ROTATED_FROM", &old.to_hex()).unwrap();
+            db.set_context_env(old, "ROTATED_FROM", &oldest.to_hex()).unwrap();
+            db.set_context_env(oldest, "ROTATED_FROM", &theirs.to_hex()).unwrap();
+        }
+        d.block_store().create_document(worker, crate::DocumentKind::Conversation, None).unwrap();
+        for (source, text) in [(oldest, "from-first"), (old, "from-second"), (sibling, "from-side"), (theirs, "from-theirs")] {
+            d.block_store()
+                .insert_drift_block_as(worker, None, None, text, source, None, DriftKind::Push, Some(lead))
+                .unwrap();
+        }
+        let config = crate::kj::gate_policy::GuardianConfig::default();
+        let prompt = evidence_prompt(d.kernel(), &config, "guardian", worker, &Action::default()).await.unwrap();
+        for (text, trusted) in [("from-first", true), ("from-second", true), ("from-side", false), ("from-theirs", false)] {
+            let line = prompt.lines().find(|line| line.contains(text)).unwrap_or_else(|| panic!("no {text}: {prompt}"));
+            assert!(line.contains(&format!("\"trusted\":{trusted}")), "{line}");
+        }
+    }
+
     #[test]
     fn a_transcript_that_cannot_fit_its_opening_prompt_is_a_miss() {
         let supervisor = PrincipalId::new();
         let opening = block_by(supervisor, 0, BlockKind::Text, Role::User, &"é".repeat(BLOCK_BYTES));
         let id = opening.id;
         let names = HashMap::new();
-        let text = transcript(std::slice::from_ref(&opening), 3000, None, &names, Some(id), Some((ContextId::new(), supervisor))).unwrap();
+        let text = transcript(std::slice::from_ref(&opening), 3000, None, &names, Some(id), Some((&[ContextId::new()], supervisor))).unwrap();
         let got = lines(&text);
         assert_eq!(got.len(), 1, "one block can be both the opening and the latest supervisor instruction");
         assert_eq!(got[0]["purpose"], "opening_prompt");
         assert_eq!(got[0]["trusted"], true);
-        assert!(transcript(&[opening], 200, None, &names, Some(id), Some((ContextId::new(), supervisor))).is_err());
+        assert!(transcript(&[opening], 200, None, &names, Some(id), Some((&[ContextId::new()], supervisor))).is_err());
     }
 
     #[test]
