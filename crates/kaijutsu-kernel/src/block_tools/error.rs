@@ -32,34 +32,10 @@ pub enum EditError {
         end_line: u32,
     },
 
-    /// The specified block was not found.
-    #[error("block not found: {0}")]
-    BlockNotFound(String),
-
-    /// An operation within an atomic batch failed.
-    #[error("atomic batch failed at operation {op_index}: {error}")]
-    AtomicBatchFailed {
-        /// Index of the failed operation.
-        op_index: usize,
-        /// The underlying error.
-        error: Box<EditError>,
-    },
-
     /// Invalid operation parameters.
     #[error("invalid parameters: {0}")]
     InvalidParams(String),
 
-    /// The block store returned an error.
-    #[error("block store error: {0}")]
-    StoreError(String),
-
-    /// Invalid regular expression pattern.
-    #[error("invalid regex pattern: {0}")]
-    InvalidRegex(String),
-
-    /// Search returned no matches.
-    #[error("no matches found for pattern")]
-    NoMatches,
 }
 
 impl EditError {
@@ -82,42 +58,6 @@ impl EditError {
     pub fn line_out_of_range(requested: u32, max: u32) -> Self {
         Self::LineOutOfRange { requested, max }
     }
-
-    /// Wrap an error as a batch failure.
-    pub fn in_batch(self, op_index: usize) -> Self {
-        Self::AtomicBatchFailed {
-            op_index,
-            error: Box::new(self),
-        }
-    }
-}
-
-impl kaijutsu_types::IntoErrorPayload for EditError {
-    fn into_error_payload(self) -> kaijutsu_types::ErrorPayload {
-        use kaijutsu_types::{ErrorCategory, ErrorPayload, ErrorSeverity, ErrorSpan};
-        let detail = self.to_string();
-        let span = match &self {
-            EditError::LineOutOfRange { requested, .. } => Some(ErrorSpan {
-                line: *requested,
-                column: 0,
-                length: 0,
-            }),
-            EditError::ContentMismatch { start_line, .. } => Some(ErrorSpan {
-                line: *start_line,
-                column: 0,
-                length: 0,
-            }),
-            _ => None,
-        };
-        ErrorPayload {
-            category: ErrorCategory::Tool,
-            severity: ErrorSeverity::Error,
-            code: None,
-            detail: Some(detail),
-            span,
-            source_kind: None,
-        }
-    }
 }
 
 /// Result type for block operations.
@@ -137,17 +77,5 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("expected"));
         assert!(msg.contains("actual"));
-
-        let err = EditError::BlockNotFound("test-id".into());
-        assert!(err.to_string().contains("test-id"));
-    }
-
-    #[test]
-    fn test_batch_error_wrapping() {
-        let inner = EditError::line_out_of_range(10, 5);
-        let wrapped = inner.in_batch(2);
-        let msg = wrapped.to_string();
-        assert!(msg.contains("operation 2"));
-        assert!(msg.contains("10"));
     }
 }

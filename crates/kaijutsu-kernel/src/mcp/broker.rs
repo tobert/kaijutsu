@@ -4078,7 +4078,6 @@ fn error_to_hook_json(e: &McpError) -> String {
             "HookRecursionLimit",
             serde_json::json!({"depth": depth}),
         ),
-        McpError::Coalescer { .. } => ("Coalescer", serde_json::Value::Null),
         McpError::Policy(p) => match p {
             PolicyError::Timeout { instance, timeout_ms } => (
                 "Timeout",
@@ -4087,14 +4086,6 @@ fn error_to_hook_json(e: &McpError) -> String {
             PolicyError::ConcurrencyCap { instance, max } => (
                 "ConcurrencyCap",
                 serde_json::json!({"instance": instance.as_str(), "max": max}),
-            ),
-            PolicyError::ResultTooLarge { instance, size, max } => (
-                "ResultTooLarge",
-                serde_json::json!({
-                    "instance": instance.as_str(),
-                    "size": size,
-                    "max": max,
-                }),
             ),
         },
     };

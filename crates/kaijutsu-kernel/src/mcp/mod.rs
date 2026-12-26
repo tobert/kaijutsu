@@ -38,7 +38,7 @@ pub use context::{CallContext, TraceContext};
 pub use context_servers::{
     ContextMcpError, ContextMcpServerSpec, ContextMcpServers, context_instance_id,
 };
-pub use error::{CoalescerError, HookId, McpError, McpResult, PolicyError};
+pub use error::{HookId, McpError, McpResult, PolicyError};
 pub use hook_table::{
     AskSpec, GlobPattern, Hook, HookAction, HookBody, HookEntry, McpHookPhase, HookTable,
     HookTables, LogSpec,

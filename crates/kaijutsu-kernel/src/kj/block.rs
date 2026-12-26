@@ -1503,16 +1503,6 @@ impl KjDispatcher {
             }
             Err(CommitEditError::Store(e)) => return KjResult::Err(format!("kj block edit: {e}")),
         };
-        if splice.insert.is_empty() && splice.delete == 0 && op_label == "delete" {
-            let record = serde_json::json!({
-                "block_id": id_str,
-                "context_id": ctx_id.to_hex(),
-                "op": "delete",
-                "no_op": true,
-            });
-            return KjResult::ok_with_data("(no-op: empty range)\n".to_string(), record);
-        }
-
         let new_len = self
             .blocks
             .non_draft_snapshots(ctx_id)

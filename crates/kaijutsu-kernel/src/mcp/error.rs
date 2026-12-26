@@ -36,19 +36,6 @@ pub enum PolicyError {
     Timeout { instance: InstanceId, timeout_ms: u64 },
     #[error("concurrency cap reached on {instance} (max {max})")]
     ConcurrencyCap { instance: InstanceId, max: usize },
-    #[error("result size {size} bytes exceeded max {max} bytes on {instance}")]
-    ResultTooLarge {
-        instance: InstanceId,
-        size: usize,
-        max: usize,
-    },
-}
-
-/// Coalescer-side errors (§5.3). Seat only in Phase 1 — no emitters yet.
-#[derive(Clone, Debug, Error)]
-pub enum CoalescerError {
-    #[error("coalescer window closed while flushing")]
-    WindowClosed,
 }
 
 /// Cap on how many visible tool names a resolution error lists inline.
@@ -207,9 +194,6 @@ pub enum McpError {
 
     #[error("hook recursion depth exceeded ({depth})")]
     HookRecursionLimit { depth: u32 },
-
-    #[error("coalescer error: {reason}")]
-    Coalescer { reason: CoalescerError },
 
     #[error("policy violation: {0}")]
     Policy(#[from] PolicyError),
