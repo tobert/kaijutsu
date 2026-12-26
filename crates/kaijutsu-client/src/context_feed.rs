@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use capnp::capability::Promise;
 use kaijutsu_types::ContextId;
@@ -337,6 +338,14 @@ fn parse_change(reader: context_event::Reader<'_>) -> Result<ContextChange, capn
     })
 }
 
+/// Source of block revisions. Process-wide, so a cache keyed by a revision
+/// stays correct when one mirror of a context replaces another.
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
 // ============================================================================
 // The mirror — one tested implementation of the client rules
 // ============================================================================
@@ -434,6 +443,8 @@ pub struct ContextMirror {
     blocks: Vec<BlockSnapshot>,
     /// `block_id` -> index into `blocks`, rebuilt on any positional change.
     index: HashMap<BlockId, usize>,
+    /// `block_id` -> the revision of the block as it now stands.
+    revisions: HashMap<BlockId, u64>,
     version: u64,
     /// The version the snapshot was read at. Everything at or below it is
     /// provably already in `blocks`, so a delivery that old is a duplicate to
@@ -455,6 +466,7 @@ impl ContextMirror {
             context_id,
             blocks: Vec::new(),
             index: HashMap::new(),
+            revisions: HashMap::new(),
             version: 0,
             snapshot_version: 0,
             buffered: Vec::new(),
@@ -479,6 +491,14 @@ impl ContextMirror {
 
     pub fn block(&self, id: &BlockId) -> Option<&BlockSnapshot> {
         self.index.get(id).map(|i| &self.blocks[*i])
+    }
+
+    /// A number that moves each time this block's content or state does, for
+    /// a client that caches what it drew. It means nothing beyond "changed or
+    /// not": a fresh snapshot moves every block, and no two mirrors share one.
+    /// `0` for a block this mirror does not hold.
+    pub fn revision(&self, id: &BlockId) -> u64 {
+        self.revisions.get(id).copied().unwrap_or(0)
     }
 
     /// Has a snapshot been applied? Until it has, everything is buffered.
@@ -542,6 +562,7 @@ impl ContextMirror {
     ) -> Result<(), MirrorError> {
         self.blocks = blocks;
         self.reindex();
+        self.revisions = self.blocks.iter().map(|b| (b.id, next_revision())).collect();
         self.version = version;
         self.snapshot_version = version;
         self.snapshot_applied = true;
@@ -594,6 +615,24 @@ impl ContextMirror {
     }
 
     fn apply_change(&mut self, change: ContextChange) -> Result<(), MirrorError> {
+        // The block whose drawn form this change moves. A move changes order
+        // only, and a delete leaves nothing to draw.
+        let touched = match &change {
+            ContextChange::BlockInserted { block, .. } => Some(block.id),
+            ContextChange::BlockDeleted { block_id } => {
+                self.revisions.remove(block_id);
+                None
+            }
+            ContextChange::BlockMoved { .. } => None,
+            ContextChange::TextAppended { block_id, .. }
+            | ContextChange::TextReplaced { block_id, .. }
+            | ContextChange::StatusChanged { block_id, .. }
+            | ContextChange::CollapsedChanged { block_id, .. }
+            | ContextChange::ExcludedChanged { block_id, .. }
+            | ContextChange::MetadataChanged { block_id, .. }
+            | ContextChange::OutputChanged { block_id, .. }
+            | ContextChange::SpansChanged { block_id, .. } => Some(*block_id),
+        };
         match change {
             ContextChange::BlockInserted { block, after_id } => {
                 let at = self.position_after(after_id.as_ref())?;
@@ -661,6 +700,10 @@ impl ContextMirror {
                 self.blocks[i].style_spans = style_spans;
                 self.blocks[i].provenance = provenance;
             }
+        }
+        // Only after the change landed: an unknown block returned above.
+        if let Some(id) = touched {
+            self.revisions.insert(id, next_revision());
         }
         Ok(())
     }

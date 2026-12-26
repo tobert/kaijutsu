@@ -202,6 +202,8 @@ impl BorderInputs {
             excluded: block.excluded,
             drift_kind: block.drift_kind,
             error: block.error.as_ref().map(|e| (e.category, e.severity)),
+            // The wire carries no `updated_at`, so over RPC a failed result
+            // times its attention from when the block was created.
             error_at: match block.kind {
                 BlockKind::Error => block.created_at,
                 BlockKind::ToolResult if block.is_error => block.updated_at.max(block.created_at),

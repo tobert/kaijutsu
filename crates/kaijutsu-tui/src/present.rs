@@ -540,22 +540,24 @@ pub struct BlockView<'a> {
     /// (#12)`). Resolved by the caller from the context mirror; empty when
     /// nothing above the block is known, and the line then says so.
     pub lineage: Vec<BlockSnapshot>,
+    /// Moves when the block or its lineage changes
+    /// (`crate::app::App::revision_for`).
+    pub revision: u64,
     /// Render folded (`crate::app::ContextView::collapsed`).
     pub collapsed: bool,
     /// The context being rendered, for drift push/pull direction.
     pub local_ctx: Option<ContextId>,
 }
 
-/// A block's wrap-cache version: every field whose change alters the
-/// rendered text.
+/// A block's wrap-cache version.
 ///
-/// Streaming appends move `content`, a completing tool call moves `status`,
-/// an expand moves `collapsed`, an edit moves `updated_at`, and a summary
-/// arriving after the block settled moves `summary` (`set_summary` leaves
-/// `updated_at` alone). A version that missed one of those would serve a
-/// stale wrap forever.
-pub fn block_version(block: &BlockSnapshot, collapsed: bool) -> u64 {
-    let mut v = block.updated_at;
+/// `revision` is the context mirror's, which moves on every change the feed
+/// applies to the block, so an edit that keeps the length still re-wraps.
+/// The wire carries no modification time, and hashing the content here would
+/// cost the block's length on every frame. `collapsed` is the viewer's own
+/// and no revision covers it.
+pub fn block_version(block: &BlockSnapshot, revision: u64, collapsed: bool) -> u64 {
+    let mut v = revision;
     v = v.wrapping_mul(31).wrapping_add(block.content.len() as u64);
     v = v.wrapping_mul(31).wrapping_add(block.status as u64);
     v = v.wrapping_mul(31).wrapping_add(u64::from(collapsed));
@@ -1055,19 +1057,18 @@ struct Entry {
 /// one key.
 ///
 /// The block's own version is not enough: the divider carries the speaker,
-/// the context's performer, the stamp and a tool call's name, an `Error` block's
-/// provenance line reads the lineage, and a result's body reads `output`,
-/// `stderr` and `style_spans`. A performer rename or a rehydrate moves those with
-/// the block's own fields untouched, and a key that missed them would serve
-/// the stale render for the life of the block.
+/// the context's performer, the stamp and a tool call's name, and an `Error`
+/// block's provenance line reads the lineage. A performer rename moves those
+/// with the block untouched, and a key that missed them would serve the stale
+/// render for the life of the block.
 ///
-/// The three bodies are keyed by length rather than by content: they arrive
-/// whole with the block's own `updated_at`, which the version already
-/// carries, so the length is what distinguishes one arrival from the next.
+/// The bodies (`content`, `output`, `stderr`, `style_spans`) are not hashed
+/// here, so a frame does not pay for their length: `view.revision` moves when
+/// any of them changes.
 fn render_key(block: &BlockSnapshot, view: &BlockView<'_>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    block_version(block, view.collapsed).hash(&mut hasher);
+    block_version(block, view.revision, view.collapsed).hash(&mut hasher);
     (block.kind as u64).hash(&mut hasher);
     (block.role as u64).hash(&mut hasher);
     block.output.is_some().hash(&mut hasher);
@@ -1081,8 +1082,6 @@ fn render_key(block: &BlockSnapshot, view: &BlockView<'_>) -> u64 {
     view.local_ctx.hash(&mut hasher);
     for parent in &view.lineage {
         parent.id.hash(&mut hasher);
-        parent.updated_at.hash(&mut hasher);
-        parent.content.len().hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -1387,6 +1386,7 @@ mod tests {
             show_divider: false,
             tool: None,
             lineage: Vec::new(),
+            revision: 0,
             collapsed: false,
             local_ctx: None,
         }
@@ -1683,7 +1683,7 @@ mod tests {
             .content("Hmm.\nLet me think about this some more.")
             .summary("Let me think about this some more")
             .build();
-        assert_ne!(block_version(&before, true), block_version(&after, true));
+        assert_ne!(block_version(&before, 1, true), block_version(&after, 1, true));
     }
 
     /// A completed thinking block's stub uses the kernel's summary, not the

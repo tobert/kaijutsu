@@ -720,6 +720,19 @@ impl App {
         out
     }
 
+    /// The mirror revisions of everything [`Self::lineage_for`] and the block
+    /// itself draw from, folded into one number for the render caches.
+    pub fn revision_for(&self, block: &BlockSnapshot) -> u64 {
+        let Some(view) = self.views.get(&block.id.context_id) else {
+            return 0;
+        };
+        self.lineage_for(block)
+            .iter()
+            .fold(view.mirror.revision(&block.id), |acc, parent| {
+                acc.wrapping_mul(31).wrapping_add(view.mirror.revision(&parent.id))
+            })
+    }
+
     /// Post a status-line notice. It stands until something replaces it or
     /// [`Self::clear_notice`] runs.
     pub fn note(&mut self, message: impl Into<String>) {
@@ -1077,6 +1090,7 @@ mod tests {
             show_divider: false,
             tool: None,
             lineage: Vec::new(),
+            revision: 0,
             collapsed: false,
             local_ctx: Some(context),
         };
