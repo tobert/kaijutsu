@@ -265,10 +265,11 @@ fn handle_request(
             Flavor::Agy => Ok(json!({
                 "protocolVersion": 1,
                 "agentInfo": { "name": "Antigravity ACP Server", "version": "1.0.0" },
-                "agentCapabilities": {},
-                "_meta": {
-                    "antigravity": {
-                        "systemPrompt": { "append": true }
+                "agentCapabilities": {
+                    "_meta": {
+                        "antigravity": {
+                            "systemPrompt": { "append": true }
+                        }
                     }
                 }
             })),
@@ -488,6 +489,10 @@ fn handle_request(
                 let report = state.state_report(&prompt);
                 emit_message(ctrl, &sid, &format!("STATE:{report}"));
                 return Ok(json!({ "stopReason": "end_turn" }));
+            }
+
+            if prompt.contains("HOLD_250MS") {
+                let _ = ctrl.wait_cancelled(Duration::from_millis(250));
             }
 
             let report = state.state_report(&prompt);

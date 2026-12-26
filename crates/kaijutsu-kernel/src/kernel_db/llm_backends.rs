@@ -276,6 +276,32 @@ impl KernelDb {
         Ok(())
     }
 
+    /// Protect judging models beyond the shipped guardian and judge roles.
+    /// A supervisor's binding can judge other contexts, and gate.toml can
+    /// name a character no database binding refers to.
+    pub(crate) fn judge_using_model(
+        &self,
+        backend: BackendId,
+        model: &str,
+        configured: &[String],
+    ) -> KernelDbResult<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.name, COALESCE(c.rc_dir IN ('guardian', 'judge'), 0)
+                    OR EXISTS (SELECT 1 FROM characters WHERE guardian_id = c.principal_id)
+                    OR EXISTS (SELECT 1 FROM contexts WHERE guardian_id = c.principal_id)
+             FROM character_models m JOIN characters c ON c.principal_id = m.principal_id
+             WHERE m.backend_id = ?1 AND m.model = ?2 AND c.retired_at IS NULL",
+        )?;
+        let mut rows = stmt.query(params![blob_param(backend.as_bytes()), model])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            if row.get::<_, bool>(1)? || configured.contains(&name) {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
     /// Insert or replace one backend's per-model metadata row.
     pub fn set_backend_model(&self, row: &BackendModelRow) -> KernelDbResult<()> {
         if row.model_id.trim().is_empty() {

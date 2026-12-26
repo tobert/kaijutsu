@@ -72,6 +72,10 @@ pub const DEFAULT_GUARDIAN_PROFILE_ASSISTANT: &str =
 pub const DEFAULT_GUARDIAN_PROFILE_REVIEWER: &str =
     include_str!("../../../assets/defaults/council/guardians/reviewer.md");
 
+/// Catalog checks for the on-demand configuration steward.
+pub const DEFAULT_GUARDIAN_PROFILE_STEWARD: &str =
+    include_str!("../../../assets/defaults/council/guardians/steward.md");
+
 /// Embedded council spec a director's seat is read under, seeded to
 /// `/config/kernel/council/direction-check.json` (`docs/council.md`,
 /// "Council contexts are kaijutsu contexts").
@@ -154,6 +158,7 @@ pub fn config_seed_files() -> Vec<(String, &'static str)> {
         (config_path("council/guardians/coder.md"), DEFAULT_GUARDIAN_PROFILE_CODER),
         (config_path("council/guardians/assistant.md"), DEFAULT_GUARDIAN_PROFILE_ASSISTANT),
         (config_path("council/guardians/reviewer.md"), DEFAULT_GUARDIAN_PROFILE_REVIEWER),
+        (config_path("council/guardians/steward.md"), DEFAULT_GUARDIAN_PROFILE_STEWARD),
         (config_path("continuation.toml"), DEFAULT_CONTINUATION_CONFIG),
         (config_path("distillation.md"), DEFAULT_DISTILLATION_PROMPT),
         (config_path("continuation.md"), DEFAULT_CONTINUATION_PROMPT),
@@ -586,6 +591,12 @@ mod tests {
     }
 
     #[test]
+    fn steward_guardian_profile_is_available_for_reset() {
+        let body = config_seed_body(&config_path("council/guardians/steward.md")).unwrap();
+        assert!(body.contains("kj backend model set") && body.contains("kj price"));
+    }
+
+    #[test]
     fn guardian_profiles_are_seeded_and_available_for_reset() {
         let dir = tempfile::tempdir().unwrap();
         let tree = kaijutsu_types::paths::CONFIG_ROOT;
@@ -597,6 +608,7 @@ mod tests {
             ("council/guardians/coder.md", DEFAULT_GUARDIAN_PROFILE_CODER),
             ("council/guardians/assistant.md", DEFAULT_GUARDIAN_PROFILE_ASSISTANT),
             ("council/guardians/reviewer.md", DEFAULT_GUARDIAN_PROFILE_REVIEWER),
+            ("council/guardians/steward.md", DEFAULT_GUARDIAN_PROFILE_STEWARD),
         ] {
             assert_eq!(config_seed_body(&config_path(rel)), Some(body), "{rel}");
             let seeded = std::fs::read_to_string(dir.path().join(rel)).unwrap();

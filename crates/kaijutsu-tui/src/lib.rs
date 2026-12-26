@@ -28,6 +28,7 @@ pub mod present;
 pub mod render;
 pub mod run;
 pub mod status;
+pub mod diagnostics;
 pub mod diff;
 pub mod editor;
 pub mod kitty;

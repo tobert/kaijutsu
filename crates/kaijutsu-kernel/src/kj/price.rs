@@ -4,9 +4,8 @@
 //! adds a row, and the row in force when a turn started prices that turn.
 //! Rates are dollars per million tokens, written as decimals (`3`, `0.30`,
 //! `3.75`) and stored as integer micro-dollars. `list`, `history` and
-//! `tool-history` read; `set`, `set-tool` and `import` need the `config-write`
-//! capability, which the root, director, console and mcp loadouts hold,
-//! because a price changes what every cost figure says.
+//! `tool-history` read; `set`, `set-tool` and live `import` need `catalog`
+//! or `config-write`, because a price changes what every cost figure says.
 //!
 //! A model with no price has an unknown cost. It is shown as unknown and never
 //! as free: a free model is a price of zero (`set --free`).
@@ -140,6 +139,13 @@ enum PriceCommand {
 }
 
 impl KjDispatcher {
+    fn require_price_write(&self, caller: &KjCaller) -> Result<(), KjResult> {
+        use crate::mcp::Capability;
+        self.require_cap(caller, Capability::ConfigWrite, "price").or_else(|denied| {
+            self.require_cap(caller, Capability::Catalog, "price").map_err(|_| denied)
+        })
+    }
+
     pub(crate) async fn dispatch_price(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         let parsed = match super::parse_or_help::<PriceArgs>("price", argv) {
             Ok(parsed) => parsed,
@@ -152,7 +158,7 @@ impl KjDispatcher {
                 Err(e) => KjResult::Err(e),
             },
             PriceCommand::Set { model, input, output, cache_read, cache_write_5m, cache_write_1h, free, from, source } => {
-                if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "price") {
+                if let Err(denied) = self.require_price_write(caller) {
                     return denied;
                 }
                 let (provider, model) = match self.price_target(&model).await {
@@ -170,7 +176,7 @@ impl KjDispatcher {
                 Err(e) => KjResult::Err(e),
             },
             PriceCommand::SetTool { backend, tool, per_call, free, from, source } => {
-                if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "price") {
+                if let Err(denied) = self.require_price_write(caller) {
                     return denied;
                 }
                 let provider = match self.price_backend(&backend) {
@@ -189,7 +195,7 @@ impl KjDispatcher {
             }
             PriceCommand::Import { path, dry_run, backdate } => {
                 use crate::vfs::VfsOps;
-                if !dry_run && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "price") {
+                if !dry_run && let Err(denied) = self.require_price_write(caller) {
                     return denied;
                 }
                 let read = self.kernel().vfs().read_all(std::path::Path::new(&path)).await;

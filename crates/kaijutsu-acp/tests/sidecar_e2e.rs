@@ -45,6 +45,7 @@ impl TestKernel {
     fn start(script: Vec<Vec<StreamEvent>>, ask_everything: bool) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let key_path = dir.path().join("root_key");
+        let gemini_key_path = dir.path().join("gemini_key");
         let (ready_tx, ready_rx) = channel::<(u16, Db, Arc<Kernel>)>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (kj_tx, kj_rx) = tokio::sync::mpsc::unbounded_channel::<KjCmd>();
@@ -60,6 +61,7 @@ impl TestKernel {
                 script,
                 ask_everything,
                 key_path,
+                gemini_key_path,
                 ready_tx,
                 stop_rx,
                 kj_rx,
@@ -84,6 +86,10 @@ impl TestKernel {
 
     fn key_path(&self) -> PathBuf {
         self.dir.path().join("root_key")
+    }
+
+    fn gemini_key_path(&self) -> PathBuf {
+        self.dir.path().join("gemini_key")
     }
 
     /// Run a `kj` command as the root console principal on the kernel thread.
@@ -243,6 +249,7 @@ async fn serve_kernel(
     script: Vec<Vec<StreamEvent>>,
     ask_everything: bool,
     key_path: PathBuf,
+    gemini_key_path: PathBuf,
     ready: std::sync::mpsc::Sender<(u16, Db, Arc<Kernel>)>,
     stop: tokio::sync::oneshot::Receiver<()>,
     mut kj_rx: tokio::sync::mpsc::UnboundedReceiver<KjCmd>,
@@ -250,6 +257,7 @@ async fn serve_kernel(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("local addr").port();
     let config = SshServerConfig::ephemeral_with_root(port, ROOT);
+    let auth_db_path = config.auth_db_path.clone().expect("ephemeral auth db path");
     let opts = BootstrapOptions {
         root: ROOT.to_string(),
         root_key: config.root_key().public_key().clone(),
@@ -286,7 +294,7 @@ async fn serve_kernel(
     });
     let shared = kernel_rx.await.expect("kernel sink");
 
-    let (root_ctx, root_principal) = {
+    let (root_ctx, root_principal, gemini_principal) = {
         let db = shared.kernel_db.lock();
         let root_char = db.get_character_by_name(ROOT).unwrap().expect("root sheet");
         let root_ctx = root_char.root_ctx.expect("root ctx");
@@ -307,8 +315,36 @@ async fn serve_kernel(
                 .expect("insert client character");
             }
         }
-        (root_ctx, root_char.principal_id)
+        let gemini_principal = db
+            .get_character_by_name("gemini")
+            .unwrap()
+            .expect("gemini sheet")
+            .principal_id;
+        (root_ctx, root_char.principal_id, gemini_principal)
     };
+
+    // Provision a non-root enrolled SSH key bound to `gemini`.
+    {
+        use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
+        let gemini_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .expect("generate gemini key");
+        let auth = kaijutsu_server::AuthDb::open(&auth_db_path).expect("open auth db");
+        let fp = auth
+            .add_key(gemini_principal, gemini_key.public_key(), Some("gemini"))
+            .expect("add gemini key");
+        auth.set_key_role(&fp, kaijutsu_server::KeyRole::Unknown)
+            .expect("set gemini key role");
+        auth.enroll_agent_key(&fp, root_principal)
+            .expect("enroll gemini key");
+        let openssh = gemini_key.to_openssh(LineEnding::LF).expect("serialize gemini key");
+        std::fs::write(&gemini_key_path, openssh.as_bytes()).expect("write gemini key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&gemini_key_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod gemini key");
+        }
+    }
 
     let mock = MockClient::new("").with_scripted_stream(script);
     shared
@@ -757,4 +793,94 @@ fn ouroboros_sidecar_drives_kaijutsu_acp_with_two_hop_ledger_and_cancel() {
         approval_ledger::types::ApprovalStatus::Abandoned
     );
     assert!(!cwd.path().join("never-runs").exists(), "cancelled command must not run");
+}
+
+#[test]
+fn enrolled_performer_key_queues_concurrent_drives_and_preserves_reattach_history() {
+    let kernel = TestKernel::start(vec![], false);
+    let cwd = workspace();
+
+    let spawn_enrolled = || {
+        let mut cmd = Command::new(ACP_BIN);
+        cmd.args(["sidecar", "--connect", "--host", "127.0.0.1", "--port"])
+            .arg(kernel.port.to_string())
+            .args(["--insecure", "--user", "gemini", "--key-file"])
+            .arg(kernel.gemini_key_path())
+            .args([
+                "--character", "gemini", "--backend", "agy", "--label", "enrolled-work", "--cwd",
+            ])
+            .arg(cwd.path())
+            .args(["--no-mcp", "--", ACP_FIXTURE, "--flavor", "agy"])
+            .env("RUST_LOG", "info")
+            .env_remove("KAIJUTSU_KEY_FILE")
+            .env_remove("KAIJUTSU_KEY_FINGERPRINT");
+        SidecarProc::spawn(cmd)
+    };
+
+    // 1. Enrolled non-root `gemini` key attaches and queues concurrent drives in FIFO order.
+    let mut sidecar = spawn_enrolled();
+    let ctx = kernel.wait_for_driver("enrolled-work");
+
+    kernel.kj_ok(&["drive", "enrolled-work", "--prompt", "HOLD_250MS FIRST_TURN"]);
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline && !kernel.kernel.turn_in_flight(ctx) {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(kernel.kernel.turn_in_flight(ctx), "first turn must be active before queueing second");
+    kernel.kj_ok(&["drive", "enrolled-work", "--prompt", "SECOND_QUEUED_TURN"]);
+
+    let _ = kernel.wait_for_block_containing(ctx, "FIRST_TURN");
+    let _ = kernel.wait_for_block_containing(ctx, "SECOND_QUEUED_TURN");
+    kernel.wait_for_idle(ctx);
+
+    let blocks = kernel.blocks(ctx);
+    assert!(
+        !blocks.iter().any(|b| b.status == kaijutsu_types::Status::Error),
+        "queued concurrent drive must not produce an error block: {blocks:?}"
+    );
+    let pos1 = blocks
+        .iter()
+        .position(|b| b.content.contains("ECHO:") && b.content.contains("FIRST_TURN"))
+        .expect("first ECHO block");
+    let pos2 = blocks
+        .iter()
+        .position(|b| b.content.contains("ECHO:") && b.content.contains("SECOND_QUEUED_TURN"))
+        .expect("second ECHO block");
+    assert!(pos1 < pos2, "queued turns must complete in FIFO order");
+
+    // 2. Restart sidecar after an offline drift: prior turns are NOT re-sent,
+    //    offline drift IS delivered, and `<prior_context_tail>` lands in `_meta`.
+    sidecar.kill_and_wait();
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline && kernel.kernel.sidecars().is_attached(ctx) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!kernel.kernel.sidecars().is_attached(ctx));
+
+    kernel.kj_ok(&["drift", "push", "enrolled-work", "offline-drift-payload"]);
+
+    let _sidecar2 = spawn_enrolled();
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline && !kernel.kernel.sidecars().is_attached(ctx) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(kernel.kernel.sidecars().is_attached(ctx), "reattached sidecar must attach");
+
+    kernel.kj_ok(&["drive", "enrolled-work", "--prompt", "REPORT_STATE THIRD_AFTER_REATTACH"]);
+    let text = kernel.wait_for_block_containing(ctx, "STATE:");
+    kernel.wait_for_idle(ctx);
+    let report = parse_prefixed_json(&text, "STATE:");
+    let prompt = report["prompt"].as_str().expect("prompt string");
+    assert!(prompt.contains("offline-drift-payload"), "missing offline drift: {prompt}");
+    assert!(prompt.contains("THIRD_AFTER_REATTACH"), "missing third prompt: {prompt}");
+    assert!(!prompt.contains("FIRST_TURN"), "must not re-send answered first turn: {prompt}");
+    assert!(!prompt.contains("SECOND_QUEUED_TURN"), "must not re-send answered second turn: {prompt}");
+
+    let card = report["meta"]["antigravity"]["systemPrompt"]["append"]
+        .as_str()
+        .expect("agy systemPrompt.append from agentCapabilities._meta");
+    assert!(card.contains("<kaijutsu_sidecar>"), "{card}");
+    assert!(card.contains("<prior_context_tail>"), "{card}");
+    assert!(card.contains("FIRST_TURN"), "{card}");
+    assert!(card.contains("SECOND_QUEUED_TURN"), "{card}");
 }

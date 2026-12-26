@@ -59,6 +59,12 @@ pub(crate) fn is_supervisor_verb(word: &str) -> bool {
 /// their own capability and target constraints.
 pub(crate) fn allows(binding: &ContextToolBinding, word: &str) -> bool {
     let verb = canonical(word);
+    allows_without_catalog(binding, verb)
+        || (matches!(verb, "price" | "backend" | "character" | "rc" | "config" | "gate")
+            && binding.allows(&Capability::Catalog))
+}
+
+fn allows_without_catalog(binding: &ContextToolBinding, verb: &str) -> bool {
     if binding.allows(&Capability::House) {
         return true;
     }
@@ -74,6 +80,21 @@ pub(crate) fn allows(binding: &ContextToolBinding, word: &str) -> bool {
     }
     !is_supervisor_verb(verb) || binding.allows(&Capability::Supervise)
         || (matches!(verb, "drive" | "interrupt") && binding.allows(&Capability::Drive))
+}
+
+impl super::KjDispatcher {
+    // For parsed subcommands outside the catalog, require the entry point
+    // independently of catalog. In particular, adding `config-write` alone
+    // must not turn a catalog entry point into the whole house verb.
+    pub(super) fn require_non_catalog_entry(&self, caller: &super::KjCaller, verb: &str) -> Result<(), super::KjResult> {
+        match self.verb_restrictions(caller) {
+            Ok(Some(binding)) if !allows_without_catalog(&binding, verb) => Err(super::KjResult::Err(format!(
+                "kj {verb}: this operation is outside the catalog grant; nothing was run"
+            ))),
+            Err(e) => Err(super::KjResult::Err(format!("kj {verb}: authorization unavailable: {e}"))),
+            _ => Ok(()),
+        }
+    }
 }
 
 pub(crate) fn filter_help(help: &str, binding: &ContextToolBinding) -> String {
@@ -138,6 +159,9 @@ impl Group {
         *self = Group::default();
     }
 }
+
+#[cfg(test)]
+mod catalog_tests;
 
 #[cfg(test)]
 mod tests {

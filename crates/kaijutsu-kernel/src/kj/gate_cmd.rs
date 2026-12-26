@@ -117,6 +117,11 @@ impl KjDispatcher {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
         };
+        if !matches!(parsed.command, GateCommand::Status { .. } | GateCommand::Check { .. })
+            && let Err(denied) = self.require_non_catalog_entry(caller, "gate")
+        {
+            return denied;
+        }
         match parsed.command {
             GateCommand::Status { context, character } => {
                 self.gate_status(context.as_deref(), character.as_deref(), caller).await

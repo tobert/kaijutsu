@@ -175,6 +175,9 @@ impl KjDispatcher {
         if let Err(denied) = self.require_drive_scope(caller, target, "drive") {
             return denied;
         }
+        if let Err(why) = self.check_context_input(target, caller.inv.actor_id, caller).await {
+            return KjResult::Err(format!("kj drive: {why}"));
+        }
 
         // A context a person performs runs no model turns; refuse with the
         // turn's own text before the seed is written.
@@ -296,7 +299,7 @@ impl KjDispatcher {
                     kaijutsu_types::Status::Done,
                     ContentType::Plain,
                     Some(caller.inv.actor_id),
-                    caller.inv.context_id.map(crate::blocks::InsertMark::Drive),
+                    caller.inv.context_id.map(|id| crate::blocks::InsertMark { drive: Some(id), ..Default::default() }),
                 ) {
                     Ok(id) => {
                         if !is_client

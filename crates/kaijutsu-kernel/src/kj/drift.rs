@@ -352,6 +352,7 @@ impl KjDispatcher {
         author: PrincipalId,
         caller: &KjCaller,
     ) -> Result<DriftDeliveryOutcome, String> {
+        self.check_context_input(target_ctx, author, caller).await?;
         let admission = self.kernel().admit_context(target_ctx)?;
         let held = {
             let db = self.kernel_db().lock();
@@ -781,6 +782,10 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj drift push: {why}{}", self.archived_supervisor_way_out(context_id, target_id)));
         }
 
+        if let Err(why) = self.check_context_input(target_id, caller.inv.actor_id, caller).await {
+            return KjResult::Err(format!("kj drift push: {why}"));
+        }
+
         // Determine content and drift kind
         let (content, drift_kind) = if summarize {
             // LLM-distill the caller's context
@@ -1019,6 +1024,10 @@ impl KjDispatcher {
             return KjResult::Err("kj drift merge: cannot merge into self".to_string());
         }
         if let Some(why) = self.drift_target_refusal(target_id) {
+            return KjResult::Err(format!("kj drift merge: {why}"));
+        }
+
+        if let Err(why) = self.check_context_input(target_id, caller.inv.actor_id, caller).await {
             return KjResult::Err(format!("kj drift merge: {why}"));
         }
 
@@ -1641,6 +1650,75 @@ mod tests {
         caller.inv.principal_id = actor;
         d.kernel().register_session_user_key(caller.inv.session_id, std::sync::Arc::new(|| true));
         caller
+    }
+
+    #[tokio::test]
+    async fn human_only_refuses_model_push_ping_and_drive_before_any_write() {
+        let h = root_house().await;
+        perform_with_rc_dir(&h.d, h.lane, "private");
+        install_rc_script_file(&h.d, "/config/rc/private/rc.toml", "[input]\nhuman_only = true\n").await;
+        let tail = insert_text_block(&h.d, h.lane, "seed");
+        let mut turns = h.d.kernel().turn_flows().subscribe("turn.requested");
+        let mut model = human_seat(&h.d, h.console, h.ann);
+        model.inv.actor_id = h.rootbot; // A model may run on the person's request.
+        let mut bridge = seat(h.root, h.ann);
+        bridge.inv.principal_id = h.ann;
+        let mut turn = human_seat(&h.d, h.root, h.ann);
+        turn.inv.turn = Some(kaijutsu_types::TurnId::new());
+        let mut lifecycle = human_seat(&h.d, h.root, h.ann);
+        lifecycle.inv.rc_depth = 1;
+        let mut unexpected = Vec::new();
+        for caller in [&model, &bridge, &turn, &lifecycle] {
+            for cmd in [
+                &["drift", "push", "lane", "change"][..], &["drift", "push", "--stage", "lane", "later"],
+                &["drift", "push", "--summarize", "lane"], &["drift", "notify", "lane", "notice"],
+                &["drift", "merge", "lane"], &["ping", "lane"], &["drive", "lane", "--prompt", "change"],
+                &["drive", "lane", "--if-idle"],
+            ] {
+                let r = h.d.dispatch(&argv(cmd), caller).await;
+                if r.is_ok() || !r.message().contains("human_only") {
+                    unexpected.push(format!("{cmd:?}: {r:?}"));
+                }
+            }
+        }
+        assert!(unexpected.is_empty(), "{unexpected:#?}");
+        assert_eq!(h.d.block_store().last_block_id(h.lane), Some(tail));
+        assert!(turns.try_recv().is_none());
+        assert!(h.d.drift_router().read().queue().is_empty());
+    }
+
+    #[tokio::test]
+    async fn human_only_allows_the_person_with_the_normal_sender_grants() {
+        for cmd in [
+            &["drift", "push", "lane", "from person"][..], &["ping", "lane"], &["drive", "lane", "--prompt", "from person"],
+        ] {
+            let h = root_house().await;
+            perform_with_rc_dir(&h.d, h.lane, "private");
+            install_rc_script_file(&h.d, "/config/rc/private/rc.toml", "[input]\nhuman_only = true\n").await;
+            let tail = insert_text_block(&h.d, h.lane, "seed");
+            let mut turns = h.d.kernel().turn_flows().subscribe("turn.requested");
+            let r = h.d.dispatch(&argv(cmd), &human_seat(&h.d, h.root, h.ann)).await;
+            assert!(r.is_ok(), "{cmd:?}: {r:?}");
+            assert_ne!(h.d.block_store().last_block_id(h.lane), Some(tail), "{cmd:?}");
+            assert_eq!(turns.try_recv().is_some(), cmd[0] != "drift", "{cmd:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn human_only_rechecks_the_stager_not_just_the_person_flushing() {
+        let h = root_house().await;
+        perform_with_rc_dir(&h.d, h.lane, "private");
+        let path = "/config/rc/private/rc.toml";
+        install_rc_script_file(&h.d, path, "[input]\nhuman_only = false\n").await;
+        let r = h.d.dispatch(&argv(&["drift", "push", "--stage", "lane", "later"]), &seat(h.console, h.rootbot)).await;
+        assert!(r.is_ok(), "{r:?}");
+        install_rc_script_file(&h.d, path, "[input]\nhuman_only = true\n").await;
+        let flushed = h.d.dispatch(&argv(&["drift", "flush"]), &human_seat(&h.d, h.console, h.ann)).await;
+        assert!(flushed.message().contains("1 requeued"), "{flushed:?}");
+        assert!(h.d.block_store().last_block_id(h.lane).is_none());
+        install_rc_script_file(&h.d, path, "[input]\nhuman_only = 'yes'\n").await;
+        let r = h.d.dispatch(&argv(&["ping", "lane"]), &seat(h.console, h.rootbot)).await;
+        assert!(!r.is_ok() && r.message().contains(path), "{r:?}");
     }
 
     fn drift_in(d: &crate::kj::KjDispatcher, context: kaijutsu_types::ContextId) -> kaijutsu_types::BlockSnapshot {

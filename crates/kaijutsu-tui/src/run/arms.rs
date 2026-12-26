@@ -22,7 +22,7 @@ use crate::render;
 use crate::editor;
 
 use super::{Frame, LoopState};
-use super::act::{Acted, act, handle_boards_key, handle_picker_key, handle_stage_key, paste_text, refresh_boards_after_editor};
+use super::act::{Acted, act, handle_boards_key, handle_diagnostics_key, handle_picker_key, handle_stage_key, paste_text, refresh_boards_after_editor};
 use super::overlay_io::{OverlayLanded, land_overlay};
 use super::asks_io::{AskLanded, AskReadFor, raise_card, spawn_ask_read, spawn_ask_work};
 use super::draw::{observe_beat_sync, present, rearm_beat_wake};
@@ -77,6 +77,8 @@ pub(super) async fn on_input(
                 handle_boards_key(app, key, ls.key_state.keys.armed());
             } else if !app.screen.is_full_screen() && app.overlay.stage().is_some() && !ls.key_state.keys.claims(&key) {
                 handle_stage_key(bridge, app, key, feeds).await?;
+            } else if !app.screen.is_full_screen() && app.overlay.diagnostics().is_some() && !ls.key_state.keys.claims(&key) {
+                handle_diagnostics_key(app, key, ls.key_state.keys.armed());
             } else if !app.screen.is_full_screen() && app.repl.is_some() && !ls.key_state.keys.claims(&key) {
                 let outcome = app.repl.as_mut().expect("checked").handle_key(key);
                 match outcome {
@@ -156,7 +158,7 @@ pub(super) async fn on_input(
             ls.frame.dirty = true;
             ls.frame.answer = true;
             app.saw_input();
-            if !app.screen.is_full_screen() && app.repl.is_some() {
+            if paste_targets_repl(app) {
                 if let Some(ref mut repl) = app.repl {
                     repl.paste(&text);
                 }
@@ -193,6 +195,13 @@ pub(super) async fn on_input(
         _ => {}
     }
     Ok(())
+}
+
+/// Whether a bracketed paste belongs to the REPL surface. A full-screen
+/// overlay over a parked REPL (`Ctrl+A t`) owns its keys and refuses paste
+/// rather than leaking text into the REPL's prompt.
+fn paste_targets_repl(app: &App) -> bool {
+    !app.screen.is_full_screen() && app.repl.is_some() && !app.overlay.is_open()
 }
 
 /// Ask the kernel to interrupt the REPL's command without blocking the loop;
@@ -568,6 +577,20 @@ mod tests {
         let mut app = App::new("ann");
         app.repl = Some(crate::repl::ReplState::from_snapshot(snapshot, "kaijutsu-tui".into()));
         app
+    }
+
+    /// A paste over the Diagnostics overlay is refused rather than leaking
+    /// into a parked REPL prompt underneath.
+    #[test]
+    fn paste_over_diagnostics_never_leaks_into_a_parked_repl() {
+        let mut app = app_with_repl(1);
+        assert!(paste_targets_repl(&app), "without an overlay paste belongs to the REPL");
+        app.overlay = crate::app::Overlay::Diagnostics(crate::diagnostics::DiagnosticsModel::new());
+        assert!(!paste_targets_repl(&app), "the diagnostics overlay owns paste");
+        paste_text(&mut app, "leak".into());
+        let repl = app.repl.as_ref().expect("repl stays parked");
+        assert_eq!(repl.input, "", "paste did not leak into the parked REPL");
+        assert!(app.notice().is_some(), "the refusal is surfaced");
     }
 
     #[test]

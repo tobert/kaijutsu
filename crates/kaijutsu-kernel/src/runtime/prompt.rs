@@ -107,7 +107,7 @@ pub async fn submit(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| crate::blocks::InsertMark::InputSource(s.to_string()));
+                .map(|s| crate::blocks::InsertMark { input_source: Some(s.to_string()), ..Default::default() });
             let block = documents
                 .insert_block_marked(
                     context,

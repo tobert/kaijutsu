@@ -1075,6 +1075,7 @@ mod tests {
             include_str!("../../../../assets/defaults/council/guardians/coder.md"),
             include_str!("../../../../assets/defaults/council/guardians/reviewer.md"),
             include_str!("../../../../assets/defaults/council/guardians/supervisor.md"),
+            crate::config_seed::DEFAULT_GUARDIAN_PROFILE_STEWARD,
         ] {
             let role = role_line(text).expect("a role line");
             assert!(role.len() < 300 && role.ends_with('.'), "{role}");

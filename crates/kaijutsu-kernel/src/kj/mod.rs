@@ -133,6 +133,14 @@ impl KjCaller {
         self.inv = self.inv.with_actor(actor_id, reviewer_id);
         self
     }
+    /// No model turn, delegation or rc lifecycle acts for this requester.
+    /// The caller still needs the right session key and a live character.
+    fn is_direct_request(&self) -> bool {
+        let inv = &self.inv;
+        !self.privileged && inv.principal_id == inv.actor_id && inv.turn.is_none() && inv.tool_call.is_none()
+            && inv.rc_depth == 0 && inv.shell_origin.is_none() && inv.continuation.is_none()
+    }
+
     pub(crate) fn require_context(&self) -> Result<ContextId, KjResult> {
         self.inv.context_id.ok_or_else(|| {
             KjResult::Err(
@@ -483,7 +491,10 @@ impl KjDispatcher {
         // loadout it does not hold, with exactly the `session` and
         // `character show` shapes the wire admits (`effect::seat_bootstrap`);
         // the handlers narrow it to that one seat (`enrolled_bootstrap`).
-        if (house::is_house_verb(cmd) || house::is_supervisor_verb(cmd)) && !self.is_enrolled_seat_bootstrap(argv, caller) {
+        if (house::is_house_verb(cmd) || house::is_supervisor_verb(cmd))
+            && !self.is_enrolled_seat_bootstrap(argv, caller)
+            && !self.is_sidecar_driver_call(argv, caller)
+        {
             match self.verb_restrictions(caller) {
                 Ok(Some(binding)) if !house::allows(&binding, cmd) => return KjResult::Err(format!(
                     "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
@@ -869,6 +880,25 @@ impl KjDispatcher {
         Ok(self.owns_with_user_key(caller, ctx))
     }
 
+    /// Check the recipient's live declaration, not the sender's directory or
+    /// the label used to address it. A flush must account for the original
+    /// author as well: the person flushing a queue does not endorse its text.
+    async fn check_context_input(&self, target: ContextId, author: PrincipalId, caller: &KjCaller) -> Result<(), String> {
+        let performer = gate_policy::performer_of(&self.kernel_db().lock(), Some(target))?;
+        let Some(dir) = performer.and_then(|p| p.rc_dir) else { return Ok(()) };
+        if !crate::rc::rc_toml::declaration(self, &dir).await?.human_only {
+            return Ok(());
+        }
+        let inv = &caller.inv;
+        if caller.is_direct_request() && author == inv.actor_id && self.kernel().session_acts_as_owner(inv.session_id)
+            && self.kernel_db().lock().get_character(author).map_err(|e| e.to_string())?.is_some_and(|c| c.is_live_root())
+        {
+            return Ok(());
+        }
+        Err(format!("context {} accepts input only from a person ({}: input.human_only = true)",
+            target.short(), crate::rc::rc_toml::rc_toml_path(&dir)))
+    }
+
     /// The authority of an agent key an operator enrolled to work for a person,
     /// to make and end its own seat from that person's root console: nothing
     /// else, and no loadout, role or operator. `Some` only when the caller is
@@ -908,6 +938,24 @@ impl KjDispatcher {
             effect::seat_bootstrap(argv, &bootstrap.agent_name),
             Some(effect::SeatBootstrap::SessionAttach | effect::SeatBootstrap::SessionRead | effect::SeatBootstrap::CharacterShow)
         ))
+    }
+
+    /// Whether `argv` is one of the five `kj session` sidecar-driver verbs run
+    /// inside a client-placed context by its attached driver principal (or
+    /// live lineage root). A sidecar context holds no `supervise` capability,
+    /// so these five shapes pass the top-level supervisor-verb filter and
+    /// still meet [`Self::require_sidecar_caller`] in `session.rs`.
+    fn is_sidecar_driver_call(&self, argv: &[String], caller: &KjCaller) -> bool {
+        let Some(sub) = argv.get(1).map(String::as_str) else { return false };
+        if argv.first().map(String::as_str) != Some("session")
+            || !matches!(sub, "claim-turn" | "wait-interrupt" | "settle-turn" | "gate-tool" | "abandon-ask")
+        {
+            return false;
+        }
+        let Some(ctx) = caller.inv.context_id else { return false };
+        let db = self.kernel_db().lock();
+        matches!(db.context_placement(ctx), Ok(crate::kernel_db::ContextPlacement::Client))
+            && self.kernel().sidecars().is_driver_principal(&db, ctx, caller.inv.principal_id)
     }
 
     /// Whether `ctx`'s live lineage root is the caller's principal, on a session

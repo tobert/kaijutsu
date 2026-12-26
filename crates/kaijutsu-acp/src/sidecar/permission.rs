@@ -146,6 +146,7 @@ async fn wait_for_ask_decision(
             }
             changed = ledger_rx.changed() => {
                 if changed.is_err() {
+                    abandon_ask(actor, context_id, ask_id).await;
                     return RequestPermissionOutcome::Cancelled;
                 }
                 let still_open = ledger_rx.borrow().open.contains_key(ask_id);

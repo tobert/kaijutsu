@@ -451,10 +451,19 @@ impl KjDispatcher {
             Ok(ctx) => ctx,
             Err(e) => return e,
         };
+        let last_settled = self
+            .kernel()
+            .sidecars()
+            .last_settled_after_block(ctx)
+            .map(|id| id.to_key());
         let Some(turn) = self.kernel().sidecars().claim_turn(ctx) else {
-            return KjResult::ok_with_data("no active turn", serde_json::json!({ "active": false }));
+            let mut data = serde_json::json!({ "active": false });
+            if let Some(key) = last_settled {
+                data["last_settled_block_key"] = serde_json::Value::String(key);
+            }
+            return KjResult::ok_with_data("no active turn", data);
         };
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "active": true,
             "turn_id": turn.turn_id.to_string(),
             "after_block_key": turn.after_block_key,
@@ -462,6 +471,9 @@ impl KjDispatcher {
             "effort": turn.effort,
             "reset_effort": turn.reset_effort,
         });
+        if let Some(key) = last_settled {
+            data["last_settled_block_key"] = serde_json::Value::String(key);
+        }
         KjResult::ok_with_data(format!("claimed turn {}", turn.turn_id), data)
     }
 
@@ -589,6 +601,7 @@ impl KjDispatcher {
                 "max-iterations" => crate::flows::TurnStopReason::MaxIterations,
                 other => return KjResult::Err(format!("kj session settle-turn: unknown stop reason '{other}'")),
             };
+            self.kernel().sidecars().record_settled_anchor(ctx, request.after_block_id);
             self.kernel().turn_flows().publish(crate::flows::TurnFlow::Completed {
                 turn_id,
                 context_id: ctx,
@@ -2520,8 +2533,13 @@ mod tests {
             })
             .await
             .unwrap();
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::Drift);
+        binding.grant(crate::mcp::Capability::Drive);
+        d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
         let base = caller_with_context(ctx);
         let sidecar_caller = KjCaller {
+            privileged: false,
             inv: crate::invocation::Invocation { principal_id: agent, actor_id: agent, ..base.inv.clone() },
             ..base
         };
@@ -2566,7 +2584,7 @@ mod tests {
     #[tokio::test]
     async fn sidecar_verbs_refuse_unauthorized_and_kernel_callers() {
         let d = test_dispatcher().await;
-        let (ctx, _ann, _sidecar, _seed) = setup_sidecar(&d, "auth-check").await;
+        let (ctx, _ann, sidecar, _seed) = setup_sidecar(&d, "auth-check").await;
         let stranger = PrincipalId::new();
         let base = caller_with_context(ctx);
         let stranger_caller = KjCaller {
@@ -2589,6 +2607,19 @@ mod tests {
         ] {
             assert!(!d.dispatch(&argv(&args), &stranger_caller).await.is_ok(), "stranger: {args:?}");
             assert!(!d.dispatch(&argv(&args), &kernel_caller).await.is_ok(), "kernel ctx: {args:?}");
+        }
+
+        // Unprivileged driver performer without supervise/house is still refused
+        // non-driver `kj session` verbs (`list`, `show`, `attach`).
+        let ctx_hex = ctx.to_hex();
+        for args in [
+            vec!["session", "list"],
+            vec!["session", "show", ctx_hex.as_str()],
+            vec!["session", "attach", "--agent", "agy-acp", "--session", "nope"],
+        ] {
+            let res = d.dispatch(&argv(&args), &sidecar).await;
+            assert!(!res.is_ok(), "sidecar non-driver verb allowed: {args:?}");
+            assert!(res.message().contains("not part of this context's work"), "{args:?}: {}", res.message());
         }
     }
 
@@ -2699,6 +2730,7 @@ mod tests {
         .unwrap();
         assert_eq!(claimed2["reset_effort"], true);
         assert!(claimed2["effort"].is_null());
+        assert_eq!(claimed2["last_settled_block_key"], seed_block.id.to_key());
         let tid2 = claimed2["turn_id"].as_str().unwrap();
         let failed = data(
             &d.dispatch(

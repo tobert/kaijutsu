@@ -69,6 +69,7 @@ pub const KNOWN_AUTHORITIES: &[&str] = &[
     "render",
     "operator",
     "config-write",
+    "catalog",
     "exec",
     "editor",
     "system",
@@ -197,6 +198,9 @@ pub enum Capability {
     /// holds `builtin.file:write`, and `kj config reset` is deliberately
     /// ungated for the same reason (`kj/config.rs`).
     ConfigWrite,
+    /// Inspect catalog and configuration, append prices and tune existing
+    /// non-guardian models. Does not grant `house` or `config-write`.
+    Catalog,
     /// May spawn host subprocesses from the context shell (kaish external
     /// commands). Enforced at kaish materialization, not per-call: a context
     /// without this authority gets a shell with external execution disabled
@@ -336,6 +340,7 @@ impl Capability {
             Capability::Render => "render",
             Capability::Operator => "operator",
             Capability::ConfigWrite => "config-write",
+            Capability::Catalog => "catalog",
             Capability::Exec => "exec",
             Capability::Editor => "editor",
             Capability::System => "system",
@@ -359,6 +364,7 @@ impl Capability {
             "render" => Capability::Render,
             "operator" => Capability::Operator,
             "config-write" => Capability::ConfigWrite,
+            "catalog" => Capability::Catalog,
             "exec" => Capability::Exec,
             "editor" => Capability::Editor,
             "system" => Capability::System,
@@ -628,6 +634,7 @@ impl ContextToolBinding {
             | Capability::Render
             | Capability::Operator
             | Capability::ConfigWrite
+            | Capability::Catalog
             | Capability::Exec
             | Capability::Editor
             | Capability::System
@@ -676,6 +683,7 @@ impl ContextToolBinding {
             | Capability::Render
             | Capability::Operator
             | Capability::ConfigWrite
+            | Capability::Catalog
             | Capability::Exec
             | Capability::Editor
             | Capability::System
@@ -755,6 +763,7 @@ impl ContextToolBinding {
             | Capability::Render
             | Capability::Operator
             | Capability::ConfigWrite
+            | Capability::Catalog
             | Capability::Exec
             | Capability::Editor
             | Capability::System
@@ -1080,6 +1089,7 @@ mod tests {
             Capability::Render,
             Capability::Operator,
             Capability::ConfigWrite,
+            Capability::Catalog,
             Capability::Exec,
             Capability::Editor,
             Capability::System,
@@ -1107,6 +1117,7 @@ mod tests {
             Capability::Render,
             Capability::Operator,
             Capability::ConfigWrite,
+            Capability::Catalog,
             Capability::Exec,
             Capability::Editor,
             Capability::System,

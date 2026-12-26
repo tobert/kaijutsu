@@ -33,10 +33,25 @@ surfaces keep the standard vi keys. These chords open full-screen surfaces.
 | Open the Roster and recent Boards dashboard; the same chord closes it | `Ctrl+A` then `"` | `TogglePicker` |
 | Open the Neo Boards browser; the same chord closes it | `Ctrl+A` then `b` | `ToggleBoards` |
 | Open Live Music / Stage; the same chord closes it | `Ctrl+A` then `m` | `ToggleStage` |
+| Open the Context Diagnostics / RC trace log for the current context; the same chord closes it | `Ctrl+A` then `t` | `ToggleDiagnostics` |
 | Open the ABC sheet music viewer for the nearest ABC score block at or above the reader's line | `Ctrl+A` then `s` | `OpenScore` |
 
 `Ctrl+A s` does not toggle. With no ABC score block in reach, a note says why
 and the screen stays as it was.
+
+### Context Diagnostics and trace log
+
+`BlockKind::Trace` blocks (successful RC lifecycle runs and other
+operator-facing diagnostics) stay out of the conversation transcript, except a
+typed diff authored as a `Trace` (`ContentType::Diff`, the workbench's live
+diff), which stays inline so `Ctrl+A v` can open it; failed RC runs land as
+`BlockKind::Error` and still show inline. `Ctrl+A t` opens the
+current context's full-screen Diagnostics view: the health summary
+(performer, model, cwd, placement, state, tokens, cache, costs and guardian
+state) above every `Trace` and `Error` block in document order, unfolded.
+`j`/`k` and the arrows scroll, `PageUp`/`PageDown` page, `g`/`G` jump to the
+top or bottom, `/` filters the trace text, and `Esc`, `q`, or `Ctrl+A t`
+closes it.
 
 ### Roster and Boards dashboard
 
