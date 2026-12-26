@@ -354,22 +354,22 @@ fn write_event(builder: context_event::Builder<'_>, flow: &BlockFlow) {
             let mut b = builder.init_block_inserted();
             b.set_has_after_id(after_id.is_some());
             if let Some(after) = after_id {
-                crate::rpc::set_block_id_builder(&mut b.reborrow().init_after_id(), after);
+                kaijutsu_wire::set_block_id(&mut b.reborrow().init_after_id(), after);
             }
-            crate::rpc::set_block_snapshot(&mut b.reborrow().init_block(), block);
+            kaijutsu_wire::set_block_snapshot(&mut b.reborrow().init_block(), block);
         }
         BlockFlow::Deleted { block_id, .. } => {
             let mut b = builder.init_block_deleted();
-            crate::rpc::set_block_id_builder(&mut b, block_id);
+            kaijutsu_wire::set_block_id(&mut b, block_id);
         }
         BlockFlow::Moved {
             block_id, after_id, ..
         } => {
             let mut b = builder.init_block_moved();
             b.set_has_after_id(after_id.is_some());
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
             if let Some(after) = after_id {
-                crate::rpc::set_block_id_builder(&mut b.reborrow().init_after_id(), after);
+                kaijutsu_wire::set_block_id(&mut b.reborrow().init_after_id(), after);
             }
         }
         BlockFlow::TextAppended {
@@ -377,50 +377,50 @@ fn write_event(builder: context_event::Builder<'_>, flow: &BlockFlow) {
         } => {
             let mut b = builder.init_text_appended();
             b.set_suffix(suffix);
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
         }
         BlockFlow::TextReplaced {
             block_id, content, ..
         } => {
             let mut b = builder.init_text_replaced();
             b.set_content(content);
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
         }
         BlockFlow::StatusChanged {
             block_id, status, ..
         } => {
             let mut b = builder.init_status_changed();
-            b.set_status(crate::rpc::status_to_capnp(*status));
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
+            b.set_status((*status).into());
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
         }
         BlockFlow::CollapsedChanged {
             block_id, collapsed, ..
         } => {
             let mut b = builder.init_collapsed_changed();
             b.set_value(*collapsed);
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
         }
         BlockFlow::ExcludedChanged {
             block_id, excluded, ..
         } => {
             let mut b = builder.init_excluded_changed();
             b.set_value(*excluded);
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
         }
         BlockFlow::MetadataChanged {
             block_id, metadata, ..
         } => {
             let mut b = builder.init_metadata_changed();
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
-            crate::rpc::build_block_metadata(b.reborrow().init_metadata(), metadata);
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
+            kaijutsu_wire::set_block_metadata(b.reborrow().init_metadata(), metadata);
         }
         BlockFlow::OutputChanged {
             block_id, output, ..
         } => {
             let mut b = builder.init_output_changed();
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
             if let Some(data) = output {
-                crate::rpc::build_output_data(b.reborrow().init_output(), data);
+                kaijutsu_wire::set_output_data(b.reborrow().init_output(), data);
             }
         }
         BlockFlow::SpansChanged {
@@ -430,12 +430,12 @@ fn write_event(builder: context_event::Builder<'_>, flow: &BlockFlow) {
             ..
         } => {
             let mut b = builder.init_spans_changed();
-            crate::rpc::set_block_id_builder(&mut b.reborrow().init_block_id(), block_id);
+            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
             if let Some(tag) = provenance {
                 b.set_provenance_transform(&tag.transform);
                 b.set_provenance_version(tag.version);
             }
-            crate::rpc::set_style_spans(
+            kaijutsu_wire::set_style_spans(
                 b.reborrow().init_style_spans(style_spans.len() as u32),
                 style_spans,
             );

@@ -3,60 +3,7 @@
 //! filter and a remember request. Every match is total, so a new variant
 //! fails to compile here instead of arriving as a neighbouring one.
 
-use crate::kaijutsu_capnp::{
-    ask_answer_outcome, ask_detail, ask_filter, ask_summary, principal_ref, remember, AskAnswerFailureKind,
-    AskOrigin, AskStatus, AskVerdict, AskView, RememberScope,
-};
-
-pub(crate) fn wire_ask_status(status: kaijutsu_types::AskStatus) -> AskStatus {
-    use kaijutsu_types::AskStatus as S;
-    match status {
-        S::Pending => AskStatus::Pending,
-        S::Claimed => AskStatus::Claimed,
-        S::Allowed => AskStatus::Allowed,
-        S::Denied => AskStatus::Denied,
-        S::Expired => AskStatus::Expired,
-        S::Abandoned => AskStatus::Abandoned,
-    }
-}
-
-fn ask_status(status: AskStatus) -> kaijutsu_types::AskStatus {
-    use kaijutsu_types::AskStatus as S;
-    match status {
-        AskStatus::Pending => S::Pending,
-        AskStatus::Claimed => S::Claimed,
-        AskStatus::Allowed => S::Allowed,
-        AskStatus::Denied => S::Denied,
-        AskStatus::Expired => S::Expired,
-        AskStatus::Abandoned => S::Abandoned,
-    }
-}
-
-fn wire_origin(origin: kaijutsu_types::AskOrigin) -> AskOrigin {
-    use kaijutsu_types::AskOrigin as O;
-    match origin {
-        O::Hook => AskOrigin::Hook,
-        O::HookResult => AskOrigin::HookResult,
-        O::ShellGate => AskOrigin::ShellGate,
-        O::KjVerb => AskOrigin::KjVerb,
-        O::Drift => AskOrigin::Drift,
-        O::Refusal => AskOrigin::Refusal,
-        O::Board => AskOrigin::Board,
-    }
-}
-
-fn origin(origin: AskOrigin) -> kaijutsu_types::AskOrigin {
-    use kaijutsu_types::AskOrigin as O;
-    match origin {
-        AskOrigin::Hook => O::Hook,
-        AskOrigin::HookResult => O::HookResult,
-        AskOrigin::ShellGate => O::ShellGate,
-        AskOrigin::KjVerb => O::KjVerb,
-        AskOrigin::Drift => O::Drift,
-        AskOrigin::Refusal => O::Refusal,
-        AskOrigin::Board => O::Board,
-    }
-}
+use crate::kaijutsu_capnp::{ask_answer_outcome, ask_detail, ask_filter, ask_summary, principal_ref, remember};
 
 fn set_principal(mut builder: principal_ref::Builder<'_>, principal: &kaijutsu_types::PrincipalRef) {
     builder.set_id(principal.id.as_bytes());
@@ -65,8 +12,8 @@ fn set_principal(mut builder: principal_ref::Builder<'_>, principal: &kaijutsu_t
 
 pub(crate) fn set_ask_summary(mut builder: ask_summary::Builder<'_>, ask: &kaijutsu_types::AskSummary) {
     builder.set_request_id(&ask.request_id);
-    builder.set_status(wire_ask_status(ask.status));
-    builder.set_origin(wire_origin(ask.origin));
+    builder.set_status(ask.status.into());
+    builder.set_origin(ask.origin.into());
     if let Some(context) = ask.context_id {
         builder.set_context_id(context.as_bytes());
     }
@@ -90,7 +37,7 @@ pub(crate) fn set_ask_summary(mut builder: ask_summary::Builder<'_>, ask: &kaiju
         builder.set_has_decided_at(true);
     }
     if let Some(block) = &ask.tool_call_block_id {
-        crate::rpc::set_block_id_builder(&mut builder.reborrow().init_tool_call_block_id(), block);
+        kaijutsu_wire::set_block_id(&mut builder.reborrow().init_tool_call_block_id(), block);
     }
     if let Some(p) = &ask.lineage_root {
         set_principal(builder.reborrow().init_lineage_root(), p);
@@ -144,7 +91,6 @@ pub(crate) fn set_answer_outcome(
     builder: ask_answer_outcome::Builder<'_>,
     outcome: &Result<kaijutsu_types::AskAnswered, kaijutsu_types::AskAnswerFailure>,
 ) {
-    use kaijutsu_types::AskAnswerFailureKind as K;
     match outcome {
         Ok(answered) => {
             let mut a = builder.init_answered();
@@ -157,13 +103,7 @@ pub(crate) fn set_answer_outcome(
         }
         Err(failure) => {
             let mut f = builder.init_failed();
-            f.set_kind(match failure.kind {
-                K::NotFound => AskAnswerFailureKind::NotFound,
-                K::NotReviewer => AskAnswerFailureKind::NotReviewer,
-                K::AlreadyAnswered => AskAnswerFailureKind::AlreadyAnswered,
-                K::Archived => AskAnswerFailureKind::Archived,
-                K::Refused => AskAnswerFailureKind::Refused,
-            });
+            f.set_kind(failure.kind.into());
             f.set_message(&failure.message);
         }
     }
@@ -171,32 +111,17 @@ pub(crate) fn set_answer_outcome(
 
 pub(crate) fn read_ask_filter(reader: ask_filter::Reader<'_>) -> capnp::Result<kaijutsu_types::AskFilter> {
     Ok(kaijutsu_types::AskFilter {
-        view: match reader.get_view()? {
-            AskView::Queue => kaijutsu_types::AskView::Queue,
-            AskView::History => kaijutsu_types::AskView::History,
-        },
-        status: if reader.get_has_status() { Some(ask_status(reader.get_status()?)) } else { None },
-        origin: if reader.get_has_origin() { Some(origin(reader.get_origin()?)) } else { None },
+        view: reader.get_view()?.into(),
+        status: if reader.get_has_status() { Some(reader.get_status()?.into()) } else { None },
+        origin: if reader.get_has_origin() { Some(reader.get_origin()?.into()) } else { None },
         since_ms: reader.get_has_since().then(|| reader.get_since_ms()),
         limit: reader.get_has_limit().then(|| reader.get_limit()),
     })
 }
 
-pub(crate) fn read_verdict(verdict: AskVerdict) -> kaijutsu_types::AskVerdict {
-    match verdict {
-        AskVerdict::Allow => kaijutsu_types::AskVerdict::Allow,
-        AskVerdict::Deny => kaijutsu_types::AskVerdict::Deny,
-        AskVerdict::PromptCancelled => kaijutsu_types::AskVerdict::PromptCancelled,
-    }
-}
-
 pub(crate) fn read_remember(reader: remember::Reader<'_>) -> capnp::Result<kaijutsu_types::Remember> {
     Ok(kaijutsu_types::Remember {
-        scope: match reader.get_scope()? {
-            RememberScope::Session => kaijutsu_types::RememberScope::Session,
-            RememberScope::Always => kaijutsu_types::RememberScope::Always,
-            RememberScope::Character => kaijutsu_types::RememberScope::Character,
-        },
+        scope: reader.get_scope()?.into(),
         family: reader.get_family(),
     })
 }

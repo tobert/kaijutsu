@@ -21,10 +21,7 @@ pub mod sftp;
 pub mod share;
 pub mod ssh;
 
-// Generated Cap'n Proto code
-pub mod kaijutsu_capnp {
-    include!(concat!(env!("OUT_DIR"), "/kaijutsu_capnp.rs"));
-}
+pub use kaijutsu_wire::kaijutsu_capnp;
 
 pub use auth_db::{AgentEnrollment, AuthDb, EnrollRefusal, EnrollRefusalOrDb, KeyRole, SshKeyRecord};
 pub use kaijutsu_kernel::runtime::docs_filesystem::KaijutsuFilesystem;
