@@ -10,8 +10,9 @@ For a pipeline or other kaish syntax, pass one command string to `kjc sh`
 Luna judges proposed actions. A character can keep its current chat model.
 The `decisions` backend uses an OpenAI API key and separate billing from
 `gpt-plan`. Review what may leave the host before binding a guardian.
-Evidence can include workspace `AGENTS.md`, recent conversation, the proposed
-command and program text. See [guardian policy and evidence](approval-identity.md#guardian-characters-and-model-judges).
+Evidence can include recent conversation and commands, the proposed command
+and its stdin, script text, and the values of `PATH` and of the variables the
+command names (secret-looking ones withheld). See [guardian policy and evidence](approval-identity.md#guardian-characters-and-model-judges).
 
 ## Inspect before changing anything
 
