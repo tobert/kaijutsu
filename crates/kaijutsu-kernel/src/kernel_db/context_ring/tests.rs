@@ -490,7 +490,7 @@ fn promoting_an_archived_context_with_no_supervisor_refuses() {
     db.archive_context(bare.context_id).unwrap();
 
     let error = db.promote_context(bare.context_id).unwrap_err().to_string();
-    assert!(error.contains("has no senpai"), "{error}");
+    assert!(error.contains("has no supervisor"), "{error}");
     assert!(db.get_context(bare.context_id).unwrap().unwrap().is_archived(), "it stays archived");
 
     // A root console whose `root_ctx` was cleared, as retirement clears it,
@@ -500,7 +500,7 @@ fn promoting_an_archived_context_with_no_supervisor_refuses() {
     db.set_character_root_ctx(amy, None).unwrap();
     db.archive_context(console).unwrap();
     let error = db.promote_context(console).unwrap_err().to_string();
-    assert!(error.contains("has no senpai"), "{error}");
+    assert!(error.contains("has no supervisor"), "{error}");
 }
 
 /// No archive path archives a root console: `archive_context` and the
