@@ -613,12 +613,13 @@ impl Broker {
         let id = server.instance_id().clone();
         let permits = policy.max_concurrency;
 
-        self.instances.write().await.insert(id.clone(), server.clone());
+        // The limits first: an instance a call can find has them.
         self.policies.write().await.insert(id.clone(), policy);
         self.semaphores
             .write()
             .await
             .insert(id.clone(), Arc::new(Semaphore::new(permits)));
+        self.instances.write().await.insert(id.clone(), server.clone());
 
         // Snapshot the initial tool list for future diffs. A list that cannot be
         // fetched is unknown, not empty: announce nothing, and keep what a
@@ -1796,7 +1797,7 @@ impl Broker {
             .await
             .get(&params.instance)
             .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| McpError::InstanceNotFound(params.instance.clone()))?;
 
         let sem = self
             .semaphores
@@ -8734,6 +8735,18 @@ mod tests {
             );
         }
         assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    /// An instance with no policy is one being unregistered. The call is
+    /// refused: there are no limits to run it under.
+    #[tokio::test]
+    async fn a_call_with_no_policy_for_its_instance_is_refused() {
+        let broker = Arc::new(Broker::new());
+        let server = Arc::new(MockServer::new("s").with_tool("t"));
+        broker.register_silently(server, InstancePolicy::default()).await.unwrap();
+        broker.policies.write().await.remove(&InstanceId::new("s"));
+        let outcome = broker.call_tool(params("s", "t"), &CallContext::test(), CancellationToken::new()).await;
+        assert!(matches!(outcome, Err(McpError::InstanceNotFound(_))), "{outcome:?}");
     }
 
     /// A `PreCall` short circuit is still a result `PostCall` can refuse.
