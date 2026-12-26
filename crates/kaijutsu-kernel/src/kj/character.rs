@@ -231,6 +231,35 @@ impl KjDispatcher {
         }
     }
 
+    /// What `kj character retire` refuses before it asks to confirm.
+    pub(super) fn character_destroy_refusal(&self, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
+        let CharacterCommand::Retire { name } =
+            super::try_parse_cached::<CharacterArgs, _, _>(argv).ok()?.command
+        else {
+            return None;
+        };
+        if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "character") {
+            return Some(denied);
+        }
+        self.character_retire_check(&name, caller).err().map(KjResult::Err)
+    }
+
+    /// The live contexts retiring `name` archives, or why `caller` may not.
+    /// A missing or retired character has none; the commit reports it.
+    fn character_retire_check(&self, name: &str, caller: &KjCaller) -> Result<Vec<ContextRow>, String> {
+        let db = self.kernel_db().lock();
+        match db.get_character_by_name(name) {
+            Ok(Some(row)) if row.retired_at.is_none() => {
+                match retire_refusal(&db, &row, caller.inv.actor_id) {
+                    Ok(Ok(live)) => Ok(live),
+                    Ok(Err(why)) => Err(format!("kj character retire: refused — {why}")),
+                    Err(e) => Err(format!("kj character retire: {e}")),
+                }
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// Validate rc directory name against `/config/rc` (when non-empty).
     /// `lib` is reserved; `person` requires `root == true`.
     async fn check_rc_dir(&self, rc_dir: &str, root: bool) -> Result<(), String> {
@@ -1343,18 +1372,9 @@ impl KjDispatcher {
 
     /// Stamp `retired_at` and archive every live context the character performs.
     async fn character_retire(&self, name: &str, caller: &KjCaller) -> KjResult {
-        let live = {
-            let db = self.kernel_db().lock();
-            match db.get_character_by_name(name) {
-                Ok(Some(row)) if row.retired_at.is_none() => {
-                    match retire_refusal(&db, &row, caller.inv.actor_id) {
-                        Ok(Ok(live)) => live,
-                        Ok(Err(why)) => return KjResult::Err(format!("kj character retire: refused — {why}")),
-                        Err(e) => return KjResult::Err(format!("kj character retire: {e}")),
-                    }
-                }
-                _ => Vec::new(),
-            }
+        let live = match self.character_retire_check(name, caller) {
+            Ok(live) => live,
+            Err(why) => return KjResult::Err(why),
         };
         for ctx in &live {
             if let Err(e) = self.run_archive_lifecycle(ctx.context_id, caller).await {

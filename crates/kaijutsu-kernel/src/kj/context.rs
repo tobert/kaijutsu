@@ -768,45 +768,8 @@ impl KjDispatcher {
             }
         };
 
-        // Mutating an existing context requires Operator. `scratch` (bootstrap
-        // entry point), read/navigation verbs, and `rebind` (re-runs rc lifecycle
-        // to assign loadouts; gating it behind Operator would lock out the repair
-        // it exists to provide) stay ungated. `conclude`/`promote`/`demote`
-        // check per-target authority in `require_placement_authority`; bulk
-        // `archive`/`rotate` take Operator or a live root character; single
-        // `archive` checks the direct-supervisor exception after target resolution.
-        let changes_controls = matches!(&parsed.command, ContextCommand::Control(c) if c.changes_list());
-        if (changes_controls || matches!(
-            parsed.command,
-            ContextCommand::Create { .. }
-                | ContextCommand::Set { .. }
-                | ContextCommand::Unset { .. }
-                | ContextCommand::Rename { .. }
-                | ContextCommand::Archive { children: true, .. }
-                | ContextCommand::Rotate { .. }
-                | ContextCommand::Retag { .. }
-                | ContextCommand::Hydrate { .. }
-        )) && let Err(denied) =
-            self.require_cap(caller, crate::mcp::Capability::Operator, "context")
-        {
-            let supervisor_seat = self.require_cap(caller, crate::mcp::Capability::Supervise, "context").is_ok();
-            let supervisor_allowed = matches!(
-                parsed.command,
-                ContextCommand::Create { .. } | ContextCommand::Rotate { .. }
-            ) && supervisor_seat;
-            let human = matches!(parsed.command, ContextCommand::Archive { .. } | ContextCommand::Rotate { .. })
-                && match self.caller_is_live_root(caller) {
-                    Ok(human) => human,
-                    Err(e) => return KjResult::Err(format!("kj context: {e}")),
-                };
-            // An enrolled agent key may create a context performed by its own
-            // character from the person's root console; `context_create` then
-            // holds the create to that key's own seat.
-            let own_seat = matches!(&parsed.command, ContextCommand::Create { character, .. }
-                if self.enrolled_bootstrap(caller).is_some_and(|bootstrap| bootstrap.agent_name == *character));
-            if !supervisor_allowed && !human && !own_seat {
-                return denied;
-            }
+        if let Err(refused) = self.require_context_mutation(&parsed.command, caller) {
+            return refused;
         }
 
         match parsed.command {
@@ -918,6 +881,51 @@ impl KjDispatcher {
             } => self.context_hydrate(context.as_deref(), window, mark.as_deref(), clear, caller),
             ContextCommand::Control(command) => self.context_control(command, caller),
         }
+    }
+
+    /// The capability `command` needs before it runs.
+    fn require_context_mutation(&self, command: &ContextCommand, caller: &KjCaller) -> Result<(), KjResult> {
+        // Mutating an existing context requires Operator. `scratch` (bootstrap
+        // entry point), read/navigation verbs, and `rebind` (re-runs rc lifecycle
+        // to assign loadouts; gating it behind Operator would lock out the repair
+        // it exists to provide) stay ungated. `conclude`/`promote`/`demote`
+        // check per-target authority in `require_placement_authority`; bulk
+        // `archive`/`rotate` take Operator or a live root character; single
+        // `archive` checks the direct-supervisor exception after target resolution.
+        let changes_controls = matches!(command, ContextCommand::Control(c) if c.changes_list());
+        if (changes_controls || matches!(
+            command,
+            ContextCommand::Create { .. }
+                | ContextCommand::Set { .. }
+                | ContextCommand::Unset { .. }
+                | ContextCommand::Rename { .. }
+                | ContextCommand::Archive { children: true, .. }
+                | ContextCommand::Rotate { .. }
+                | ContextCommand::Retag { .. }
+                | ContextCommand::Hydrate { .. }
+        )) && let Err(denied) =
+            self.require_cap(caller, crate::mcp::Capability::Operator, "context")
+        {
+            let supervisor_seat = self.require_cap(caller, crate::mcp::Capability::Supervise, "context").is_ok();
+            let supervisor_allowed = matches!(
+                command,
+                ContextCommand::Create { .. } | ContextCommand::Rotate { .. }
+            ) && supervisor_seat;
+            let human = matches!(command, ContextCommand::Archive { .. } | ContextCommand::Rotate { .. })
+                && match self.caller_is_live_root(caller) {
+                    Ok(human) => human,
+                    Err(e) => return Err(KjResult::Err(format!("kj context: {e}"))),
+                };
+            // An enrolled agent key may create a context performed by its own
+            // character from the person's root console; `context_create` then
+            // holds the create to that key's own seat.
+            let own_seat = matches!(&command, ContextCommand::Create { character, .. }
+                if self.enrolled_bootstrap(caller).is_some_and(|bootstrap| bootstrap.agent_name == *character));
+            if !supervisor_allowed && !human && !own_seat {
+                return Err(denied);
+            }
+        }
+        Ok(())
     }
 
     async fn context_list(&self, tree: bool, supervisor: Option<&str>, caller: &KjCaller) -> KjResult {
@@ -2262,6 +2270,66 @@ impl KjDispatcher {
     /// transaction archives. Other children keep their `forked_from` and
     /// their own state, so a lineage stays walkable after most of it is
     /// archived (`docs/issues.md`, "Managing roots").
+    /// Everything that refuses an archive of `target_id` before its lifecycle
+    /// runs.
+    fn context_archive_check(&self, target_id: ContextId, target_label: &str, caller: &KjCaller) -> Result<(), KjResult> {
+        let person = match self.caller_is_live_root(caller) {
+            Ok(person) => person,
+            Err(e) => return Err(KjResult::Err(format!("kj context archive: {e}"))),
+        };
+        if !person && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, "context") {
+            let direct_actor = self.kernel_db().lock().may_archive_direct_actor(target_id, caller.inv.context_id, caller.inv.actor_id);
+            match direct_actor {
+                Ok(true) => {}
+                Ok(false) if self.is_enrolled_own_seat(caller, target_id) => {}
+                Ok(false) => return Err(denied),
+                Err(e) => return Err(KjResult::Err(format!("kj context archive: could not check the supervisor edge: {e}"))),
+            }
+        }
+        if let Err(why) = self.archive_refusal(target_id) {
+            return Err(KjResult::Err(format!("kj context archive: {why}")));
+        }
+        // Only the person whose console it is archives the console, while
+        // that person is a live root; after that, any live person may. The
+        // archive write checks it again and clears the pointer.
+        match self.kernel_db().lock().console_archive_refusal(target_id, caller.inv.actor_id) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Err(KjResult::Err(format!("kj context archive: refused — {why}"))),
+            Err(e) => return Err(KjResult::Err(format!("kj context archive: {e}"))),
+        }
+        // A nested archive from an rc lifecycle (an archive bucket retiring
+        // its context's actor) is checked with the seat — the context whose
+        // lifecycle runs — as the actor, not whoever started the lifecycle:
+        // the seat may archive only its own actor.
+        let in_rc_lifecycle = caller.privileged && caller.inv.rc_depth > 0;
+        let authority = if in_rc_lifecycle {
+            self.require_lifecycle_authority(target_id, caller, crate::kernel_db::GovernedAct::Archive)
+        } else {
+            self.require_authority(target_id, caller, crate::kernel_db::GovernedAct::Archive).map(|_| ())
+        };
+        // A lineage with no live root has nobody above it to archive it, so
+        // any live person may. A broken lineage (a supervisor cycle, a missing
+        // supervisor) is a fault and refuses.
+        let authority = match authority {
+            Err(refusal) if person && !in_rc_lifecycle => match self.kernel_db().lock().live_lineage_root(target_id) {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => Err(refusal),
+                Err(e) => Err(format!("could not read the lineage root of {target_label}: {e}")),
+            },
+            other => other,
+        };
+        if let Err(refusal) = authority {
+            return Err(KjResult::Err(format!("kj context archive: {refusal}")));
+        }
+
+        match self.kernel_db().lock().held_drift_refusal(target_id) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Err(KjResult::Err(format!("kj context archive: {why}"))),
+            Err(e) => return Err(KjResult::Err(format!("kj context archive: {e}"))),
+        }
+        Ok(())
+    }
+
     async fn context_archive(&self, ctx_ref: &str, caller: &KjCaller) -> KjResult {
         let (target_id, target_label) = {
             let db = self.kernel_db().lock();
@@ -2287,59 +2355,8 @@ impl KjDispatcher {
             };
             (target_id, label)
         };
-        let person = match self.caller_is_live_root(caller) {
-            Ok(person) => person,
-            Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
-        };
-        if !person && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, "context") {
-            let direct_actor = self.kernel_db().lock().may_archive_direct_actor(target_id, caller.inv.context_id, caller.inv.actor_id);
-            match direct_actor {
-                Ok(true) => {}
-                Ok(false) if self.is_enrolled_own_seat(caller, target_id) => {}
-                Ok(false) => return denied,
-                Err(e) => return KjResult::Err(format!("kj context archive: could not check the supervisor edge: {e}")),
-            }
-        }
-        if let Err(why) = self.archive_refusal(target_id) {
-            return KjResult::Err(format!("kj context archive: {why}"));
-        }
-        // Only the person whose console it is archives the console, while
-        // that person is a live root; after that, any live person may. The
-        // archive write checks it again and clears the pointer.
-        match self.kernel_db().lock().console_archive_refusal(target_id, caller.inv.actor_id) {
-            Ok(None) => {}
-            Ok(Some(why)) => return KjResult::Err(format!("kj context archive: refused — {why}")),
-            Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
-        }
-        // A nested archive from an rc lifecycle (an archive bucket retiring
-        // its context's actor) is checked with the seat — the context whose
-        // lifecycle runs — as the actor, not whoever started the lifecycle:
-        // the seat may archive only its own actor.
-        let in_rc_lifecycle = caller.privileged && caller.inv.rc_depth > 0;
-        let authority = if in_rc_lifecycle {
-            self.require_lifecycle_authority(target_id, caller, crate::kernel_db::GovernedAct::Archive)
-        } else {
-            self.require_authority(target_id, caller, crate::kernel_db::GovernedAct::Archive).map(|_| ())
-        };
-        // A lineage with no live root has nobody above it to archive it, so
-        // any live person may. A broken lineage (a supervisor cycle, a missing
-        // supervisor) is a fault and refuses.
-        let authority = match authority {
-            Err(refusal) if person && !in_rc_lifecycle => match self.kernel_db().lock().live_lineage_root(target_id) {
-                Ok(None) => Ok(()),
-                Ok(Some(_)) => Err(refusal),
-                Err(e) => Err(format!("could not read the lineage root of {target_label}: {e}")),
-            },
-            other => other,
-        };
-        if let Err(refusal) = authority {
-            return KjResult::Err(format!("kj context archive: {refusal}"));
-        }
-
-        match self.kernel_db().lock().held_drift_refusal(target_id) {
-            Ok(None) => {}
-            Ok(Some(why)) => return KjResult::Err(format!("kj context archive: {why}")),
-            Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
+        if let Err(refused) = self.context_archive_check(target_id, &target_label, caller) {
+            return refused;
         }
         if let Err(e) = self.run_archive_lifecycle(target_id, caller).await {
             return KjResult::Err(format!("kj context archive: {target_label} stays live: {e}"));
@@ -2417,33 +2434,63 @@ impl KjDispatcher {
     /// archive each live child of the parent (a context forked from it),
     /// optionally only those one character performs, each through
     /// [`Self::context_archive`].
+    /// The live children `kj context archive --children` archives.
+    fn archive_children_targets(
+        &self,
+        parent_ref: Option<&str>,
+        performer: Option<&str>,
+        caller: &KjCaller,
+    ) -> Result<Vec<ContextRow>, String> {
+        let db = self.kernel_db().lock();
+        let performer = match performer.map(|name| db.get_character_by_name(name).map(|row| (name, row))).transpose() {
+            Ok(None) => None,
+            Ok(Some((_, Some(row)))) => Some(row.principal_id),
+            Ok(Some((name, None))) => return Err(format!(
+                "kj context archive --children: no character named '{name}'; `kj character list` names them"
+            )),
+            Err(e) => return Err(format!("kj context archive --children: {e}")),
+        };
+        let parent = super::refs::resolve_context_arg(parent_ref, caller, &db)
+            .map_err(|e| format!("kj context archive --children: {e}"))?;
+        let children = db.fork_children(parent).map_err(|e| format!("kj context archive --children: {e}"))?;
+        Ok(children.into_iter().filter(|c| performer.is_none_or(|p| c.performer == Some(p))).collect())
+    }
+
+    /// What `kj context archive` and `retag` refuse before they ask to confirm.
+    pub(super) fn context_destroy_refusal(&self, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
+        let command = super::try_parse_cached::<ContextArgs, _, _>(argv).ok()?.command;
+        if let Err(refused) = self.require_context_mutation(&command, caller) {
+            return Some(refused);
+        }
+        let targets = match command {
+            ContextCommand::Archive { context: Some(context), children: false, .. } => {
+                let db = self.kernel_db().lock();
+                let id = super::refs::resolve_context_arg(Some(context.as_str()), caller, &db).ok()?;
+                vec![db.get_context(id).ok()??]
+            }
+            ContextCommand::Archive { context, children: true, performer } => {
+                self.archive_children_targets(context.as_deref(), performer.as_deref(), caller).ok()?
+            }
+            _ => return None,
+        };
+        targets.into_iter().find_map(|row| {
+            let label = row.label.clone().unwrap_or_else(|| row.context_id.short());
+            self.context_archive_check(row.context_id, &label, caller).err()
+        })
+    }
+
     async fn context_archive_children(
         &self,
         parent_ref: Option<&str>,
         performer: Option<&str>,
         caller: &KjCaller,
     ) -> KjResult {
-        let (children, performer) = {
-            let db = self.kernel_db().lock();
-            let performer = match performer.map(|name| db.get_character_by_name(name).map(|row| (name, row))).transpose() {
-                Ok(None) => None,
-                Ok(Some((_, Some(row)))) => Some(row.principal_id),
-                Ok(Some((name, None))) => return KjResult::Err(format!(
-                    "kj context archive --children: no character named '{name}'; `kj character list` names them"
-                )),
-                Err(e) => return KjResult::Err(format!("kj context archive --children: {e}")),
-            };
-            let parent = match super::refs::resolve_context_arg(parent_ref, caller, &db) {
-                Ok(id) => id,
-                Err(e) => return KjResult::Err(format!("kj context archive --children: {e}")),
-            };
-            match db.fork_children(parent) {
-                Ok(children) => (children, performer),
-                Err(e) => return KjResult::Err(format!("kj context archive --children: {e}")),
-            }
+        let children = match self.archive_children_targets(parent_ref, performer, caller) {
+            Ok(children) => children,
+            Err(why) => return KjResult::Err(why),
         };
         let mut archived = Vec::new();
-        for child in children.into_iter().filter(|c| performer.is_none_or(|p| c.performer == Some(p))) {
+        for child in children {
             let result = Box::pin(self.context_archive(&child.context_id.to_hex(), caller)).await;
             if !result.is_ok() {
                 return result;
@@ -5030,9 +5077,12 @@ pub(crate) mod tests {
     async fn context_archive_requires_latch() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
-        let ctx = register_context(&d, Some("doomed"), None, principal);
+        let parent = register_context(&d, Some("parent"), None, principal);
+        register_context(&d, Some("doomed"), Some(parent), principal);
 
-        let c = caller_with_context(ctx);
+        // A caller who may archive it, and has not confirmed.
+        let mut c = crate::kj::test_helpers::confirmed_holder_caller(&d, parent);
+        c.confirmed = false;
         let result = d
             .dispatch(&[s("context"), s("archive"), s("doomed")], &c)
             .await;
