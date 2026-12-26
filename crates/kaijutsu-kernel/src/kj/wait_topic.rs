@@ -76,7 +76,7 @@ impl KjDispatcher {
             if caller.cancel.is_cancelled() {
                 return cancelled();
             }
-            let mut result = self.board_read(topic, 0, Some(after), false, caller);
+            let mut result = self.board_read(topic, super::board::ReadPosts::After(after), false, caller);
             let KjResult::Ok { message, data: Some(data), .. } = &mut result else {
                 return result;
             };

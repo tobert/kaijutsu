@@ -320,6 +320,111 @@ async fn create_list_post_reply_read_and_backref() {
     assert!(recent.message().contains("council-v2"), "{}", recent.message());
 }
 
+async fn board_shell(d: &Arc<KjDispatcher>, caller: &KjCaller) -> crate::runtime::embedded_kaish::EmbeddedKaish {
+    use crate::runtime::context_shell::{ShellCwd, ShellIdentity, ShellPolicy};
+    d.set_self_arc();
+    let identity = ShellIdentity {
+        requester: caller.inv.principal_id, performer: caller.inv.actor_id, reviewer: None,
+        context: caller.inv.context_id.unwrap(), session: caller.inv.session_id,
+    };
+    crate::runtime::embedded_kaish::EmbeddedKaish::for_context(
+        d, "board", identity, ShellPolicy::Agent, ShellCwd::Context, None,
+        Arc::new(crate::runtime::synthesis::NoopBlockSource),
+    ).await.unwrap()
+}
+
+#[tokio::test]
+async fn board_read_filters_use_stable_post_numbers_and_preserve_the_topic() {
+    let d = Arc::new(test_dispatcher().await);
+    d.board_rate_limiter().configure(22, 60_000);
+    let (_, root) = seed_root(&d);
+    let author = create_character(&d, "writer", false).await;
+    let ctx = register_bound_context(&d, "desk", author, Some(root), &worker_binding());
+    let caller = caller_as(author, Some(ctx));
+    let posted = d.dispatch(&["board", "post", ".", "--title", "Notes", "first"].map(s), &caller).await;
+    assert!(posted.is_ok(), "{posted:?}");
+    for n in 2..=8 {
+        let reply = d.dispatch(&["board", "reply", "./notes", "--to", "1", &format!("body {n}")].map(s), &caller).await;
+        assert!(reply.is_ok(), "{reply:?}");
+    }
+    assert!(d.dispatch(&["board", "hide", "./notes#3"].map(s), &caller).await.is_ok());
+    let read = async |flags: &[&str]| {
+        let mut args = vec![s("board"), s("read"), s("./notes")];
+        args.extend(flags.iter().map(|v| s(v)));
+        let result = d.dispatch(&args, &caller).await;
+        assert!(result.is_ok(), "{args:?}: {result:?}");
+        result
+    };
+    let all = data_of(&read(&[]).await);
+    assert_eq!(all["post_count"], 7);
+    let check = |data: serde_json::Value, numbers: &[usize]| {
+        let mut expected = all.clone();
+        expected["posts"].as_array_mut().unwrap().retain(|p| numbers.contains(&(p["number"].as_u64().unwrap() as usize)));
+        assert_eq!(data, expected);
+    };
+    let since = read(&["--since", "5"]).await;
+    assert!(since.message().starts_with("# Notes [open]"));
+    assert!(since.message().contains("7 visible posts"), "{}", since.message());
+    assert!(!since.message().contains("body 5"));
+    assert!(since.message().contains("#6 @writer"));
+    assert!(since.message().contains("[re #1 @writer"));
+    check(data_of(&since), &[6, 7, 8]);
+    for n in ["8", "99"] {
+        let empty = read(&["--since", n]).await;
+        assert!(empty.message().contains(&format!("no posts after #{n}")), "{}", empty.message());
+        check(data_of(&empty), &[]);
+    }
+    let selected = read(&["--seqs", "8,3,4,1,4,99"]).await;
+    assert!(selected.message().contains("7 visible posts"));
+    assert!(!selected.message().contains("body 3"));
+    check(data_of(&selected), &[1, 4, 8]);
+    check(data_of(&read(&["--seqs", "99"]).await), &[]);
+    let hidden = data_of(&read(&["--seqs", "3", "--include-hidden"]).await);
+    assert_eq!(hidden["posts"][0]["number"], 3);
+    assert_eq!(hidden["posts"][0]["excluded"], true);
+    check(data_of(&read(&["--tail", "2"]).await), &[7, 8]);
+    check(data_of(&read(&["--after", "5", "--tail", "1"]).await), &[6, 7, 8]);
+    assert!(read(&["--after", "8"]).await.message().ends_with("(no matching posts)"));
+
+    let shell = board_shell(&d, &caller).await;
+    for (flags, numbers) in [("--since 5", vec![6, 7, 8]), ("--since 8", vec![]), ("--seqs 1,4,8", vec![1, 4, 8])] {
+        let code = format!("kj board read './notes' {flags} --json");
+        let result = shell.execute_with_options(&code, kaish_kernel::ExecuteOptions::default()).await.unwrap();
+        assert!(result.ok(), "{code}: {result:?}");
+        check(serde_json::from_str(&result.text_out()).unwrap(), &numbers);
+    }
+
+    for _ in 9..=22 {
+        let res = d.dispatch(&["board", "reply", "./notes", "later"].map(s), &caller).await;
+        assert!(res.is_ok(), "{res:?}");
+    }
+    assert_eq!(data_of(&read(&[]).await)["posts"][0]["number"], 2);
+    assert_eq!(data_of(&read(&["--since", "0"]).await)["posts"].as_array().unwrap().len(), 21);
+    assert_eq!(data_of(&read(&["--seqs", "1"]).await)["posts"][0]["number"], 1);
+}
+
+#[test]
+fn board_read_filters_validate_lists_and_conflicts_in_clap() {
+    for list in ["", "0", "1,0", "1,,3", "2,", "1,x", "1,-2", "18446744073709551616"] {
+        let err = BoardArgs::try_parse_from(["read", "./notes", "--seqs", list]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{err}");
+    }
+    for other in ["--since", "--after", "--tail"] {
+        let err = BoardArgs::try_parse_from(["read", "./notes", "--seqs", "1,4", other, "3"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{err}");
+    }
+    for flag in ["--since", "--seqs"] {
+        assert_eq!(classify(&["board", "read", "./notes", flag, "1", "--json"].map(s)).unwrap(), Effect::Read);
+    }
+    for flag in ["--after", "--tail"] {
+        let err = BoardArgs::try_parse_from(["read", "./notes", "--since", "5", flag, "2"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{err}");
+    }
+    let help = crate::kj::effect::render_help(&["board", "read", "--help"].map(s)).unwrap();
+    println!("{help}");
+    assert!(help.contains("--since <POST_NUMBER>") && help.contains("--seqs <LIST>"));
+}
+
 #[tokio::test]
 async fn context_board_lazy_creation_and_supervisor_coordination_across_rotate() {
     let d = test_dispatcher().await;

@@ -298,10 +298,17 @@ overriding moderation require `supervise` or `house`.
 kj board list ['<character>']
 kj board notes [--topic '<topic>' | --track '<track>' --performer '<character>'] [--after 5 | --before 5] [--limit 4] [--json]
 kj board topics '<board>' [--status open|resolved|pinned|all] [--tag '<tag>'] [--limit 20] [--include-hidden]
-kj board read '<topic>' [--tail 20] [--after 5] [--include-hidden]
+kj board read '<topic>' [--tail 20 | --after 5 | --since 5 | --seqs '1,4,8'] [--include-hidden] [--json]
 kj board recent [--board '<board>'] [--since '24h'] [--limit 20] [--include-hidden]
 kj board search '<query>' [--board '<board>'] [--semantic | --regex] [--limit 10]
 ```
+
+`read` defaults to the last 20 visible posts. `--since 5` returns every post
+numbered above 5, like `--after 5`. `--seqs '1,4,8'` selects positive post
+numbers in ascending order, skipping duplicates and missing posts. Both filters
+show the topic's visible count and cannot be combined with each other, `--after`,
+or `--tail`. Hidden posts keep their numbers. Use the last `number`,
+not `post_count`, for the next `--since`.
 
 ### Write verbs (`Effect::Write` — meets `gate.toml`)
 

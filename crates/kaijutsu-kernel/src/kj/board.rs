@@ -170,12 +170,18 @@ enum BoardCommand {
     Read {
         /// Topic ref: './<slug>', '.supervisor/<slug>', '@track/<track>/<topic>', '<character>/<board>/<topic>', or '<hex-prefix>'.
         topic: String,
-        /// Show the last N visible posts (ignored when --after is set). Default 20.
+        /// Show the last N visible posts (ignored when --after is set).
         #[arg(long, default_value_t = 20)]
         tail: usize,
         /// Show visible posts strictly after 1-based post number N.
         #[arg(long)]
         after: Option<usize>,
+        /// Show all posts after this number and the topic's visible post count. Use 0 to start at #1.
+        #[arg(long, value_name = "POST_NUMBER", conflicts_with_all = ["after", "tail"])]
+        since: Option<usize>,
+        /// Show these 1-based post numbers once each, in order (e.g. '1,4,8'). Missing posts are skipped.
+        #[arg(long, value_name = "LIST", value_delimiter = ',', conflicts_with_all = ["since", "after", "tail"])]
+        seqs: Vec<std::num::NonZeroUsize>,
         /// Include posts hidden by moderation.
         #[arg(long = "include-hidden")]
         include_hidden: bool,
@@ -387,6 +393,13 @@ impl Classify for BoardCommand {
     }
 }
 
+pub(super) enum ReadPosts {
+    Tail(usize),
+    After(usize),
+    Since(usize),
+    Seqs(Vec<std::num::NonZeroUsize>),
+}
+
 /// Outcome of resolving a board ref for reading.
 enum ReadBoard {
     Found(BoardRow),
@@ -413,8 +426,14 @@ impl KjDispatcher {
             BoardCommand::Topics { board, status, tag, limit, include_hidden } => {
                 self.board_topics(&board, status.as_deref(), tag.as_deref(), limit, include_hidden, caller)
             }
-            BoardCommand::Read { topic, tail, after, include_hidden } => {
-                self.board_read(&topic, tail, after, include_hidden, caller)
+            BoardCommand::Read { topic, tail, after, since, seqs, include_hidden } => {
+                let posts = match (since, after) {
+                    (Some(n), _) => ReadPosts::Since(n),
+                    (_, Some(n)) => ReadPosts::After(n),
+                    _ if !seqs.is_empty() => ReadPosts::Seqs(seqs),
+                    _ => ReadPosts::Tail(tail),
+                };
+                self.board_read(&topic, posts, include_hidden, caller)
             }
             BoardCommand::Recent { board, since, limit, include_hidden, others } => {
                 self.board_recent(board.as_deref(), &since, limit, include_hidden, others, caller)
