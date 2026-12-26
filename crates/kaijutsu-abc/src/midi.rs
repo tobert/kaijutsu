@@ -48,7 +48,9 @@ pub(crate) fn pitch_offset(header: &crate::ast::Header, voice: &Voice) -> i16 {
 /// Play a run of gracenotes just before their principal note, stealing their
 /// time from it so the beat grid is preserved (ABC v2.1 §4.20). Each grace gets
 /// ~1/8 of a unit note, but the run is capped at half the principal's duration.
-/// Returns the ticks stolen (to subtract from the principal).
+/// Returns the ticks stolen (to subtract from the principal). Each grace lasts
+/// at least one tick, so a run before a principal of a tick or two can take more
+/// than the principal has; the principal then lasts no time.
 // MIDI-emission state falls into three groups (the writer + notes to emit,
 // bar timing/key context, and per-call MIDI knobs) with no natural shared
 // owner — a params struct would just rename this list.
@@ -346,7 +348,7 @@ impl VoiceWalker<'_> {
                 Element::Chord(chord) => {
                     let mut ticks = scaled(chord.duration.to_ticks(self.unit_ticks), tuplets);
                     // Gracenotes ornament the chord too; steal from its duration.
-                    ticks -= self.grace(ticks);
+                    ticks = ticks.saturating_sub(self.grace(ticks));
                     play_chord(
                         self.writer,
                         chord,
@@ -426,7 +428,7 @@ impl VoiceWalker<'_> {
         let midi_pitch = apply_pitch_offset(base_pitch, self.pitch_offset);
 
         // Gracenotes take their time from this note so the beat grid stays intact.
-        ticks -= self.grace(ticks);
+        ticks = ticks.saturating_sub(self.grace(ticks));
 
         if let Some(held_ticks) = self.held_notes.remove(&midi_pitch) {
             // Continue a tied note - add duration, advance time
