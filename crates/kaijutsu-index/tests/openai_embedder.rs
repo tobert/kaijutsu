@@ -252,29 +252,52 @@ async fn a_bad_configuration_is_refused_before_any_request() {
 async fn the_request_deadline_includes_waiting_for_capacity() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    // Set when either request settles. Until then the one permit is held, so
+    // a second connection means the limit let both requests out.
+    let settled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (finish, mut finished) = tokio::sync::oneshot::channel::<()>();
+    let seen = settled.clone();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buffer = [0; 4096];
         let _ = stream.read(&mut buffer).await.unwrap();
         stream.write_all(probe_reply(2).as_bytes()).await.unwrap();
         stream.shutdown().await.unwrap();
-        let (first, _) = listener.accept().await.unwrap();
-        // With one permit, the queued call must time out without opening a
-        // second request while the first response is stalled.
-        let second = tokio::time::timeout(Duration::from_millis(40), listener.accept()).await;
-        assert!(second.is_err(), "concurrency limit allowed a second in-flight request");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        drop(first);
+        // Both responses stall until the client is done with them.
+        let (_first, _) = listener.accept().await.unwrap();
+        let mut others = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                other = listener.accept() => {
+                    assert!(seen.load(std::sync::atomic::Ordering::SeqCst),
+                        "concurrency limit allowed a second in-flight request");
+                    others.push(other.unwrap());
+                }
+                _ = &mut finished => break,
+            }
+        }
     });
     let mut config = config(&base_url, 2, EmbeddingProfile::Plain);
-    config.timeout = Duration::from_millis(100);
+    config.timeout = Duration::from_millis(500);
     config.max_in_flight = 1;
     let client = std::sync::Arc::new(OpenAiEmbedder::connect(config).await.unwrap());
-    let (a, b) = tokio::time::timeout(Duration::from_millis(170), async {
-        tokio::join!(client.embed("first", EmbeddingPurpose::Document), client.embed("second", EmbeddingPurpose::Document))
-    }).await.expect("queue time must be covered by the request deadline");
+    let embed = |text: &'static str| {
+        let (client, settled) = (client.clone(), settled.clone());
+        async move {
+            let result = client.embed(text, EmbeddingPurpose::Document).await;
+            settled.store(true, std::sync::atomic::Ordering::SeqCst);
+            result
+        }
+    };
+    // Below two deadlines, so a second request that starts its own only once
+    // it has a permit is caught.
+    let (a, b) = tokio::time::timeout(Duration::from_millis(900), async { tokio::join!(embed("first"), embed("second")) })
+        .await
+        .expect("queue time must be covered by the request deadline");
     assert!(a.is_err());
     assert!(b.is_err());
+    finish.send(()).unwrap();
     server.await.unwrap();
 }
 
