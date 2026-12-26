@@ -355,42 +355,19 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Symlink hops chased while resolving a dangling link before giving up.
-const MAX_LINK_HOPS: usize = 40;
-
 /// The host file `host` names, following links. With [`Reach::Name`] only the
 /// parent is resolved. A dangling link is chased by hand, so a create through
 /// it is judged where it would land. A path that cannot be resolved (a `..`
 /// after a missing name) is an error: there is nothing to judge.
 pub(crate) fn resolve_host(host: &Path, reach: Reach) -> VfsResult<PathBuf> {
     use super::backends::LocalBackend;
-    let resolved = follow_host(host, reach);
+    let resolved = match (reach, host.parent(), host.file_name()) {
+        (Reach::Name, Some(parent), Some(name)) => LocalBackend::canonicalize_deepest_existing(parent).join(name),
+        (Reach::Name, ..) => host.to_path_buf(),
+        _ => LocalBackend::follow_links(host, host)?,
+    };
     LocalBackend::refuse_unresolved_parent(&resolved, host)?;
     Ok(resolved)
-}
-
-fn follow_host(host: &Path, reach: Reach) -> PathBuf {
-    use super::backends::LocalBackend;
-    if reach == Reach::Name {
-        return match (host.parent(), host.file_name()) {
-            (Some(parent), Some(name)) => LocalBackend::canonicalize_deepest_existing(parent).join(name),
-            _ => host.to_path_buf(),
-        };
-    }
-    let mut current = LocalBackend::canonicalize_deepest_existing(host);
-    for _ in 0..MAX_LINK_HOPS {
-        let Ok(meta) = std::fs::symlink_metadata(&current) else { break };
-        if !meta.file_type().is_symlink() {
-            break;
-        }
-        let Ok(target) = std::fs::read_link(&current) else { break };
-        let next = match current.parent() {
-            Some(parent) => parent.join(target),
-            None => target,
-        };
-        current = LocalBackend::canonicalize_deepest_existing(&next);
-    }
-    current
 }
 
 /// Parse a grant file's text into the VFS paths it lists.
@@ -683,5 +660,16 @@ mod tests {
         ] {
             assert!(parse_grants(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_followed_to_its_end_is_not_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("b", dir.path().join("a")).unwrap();
+        std::os::unix::fs::symlink("a", dir.path().join("b")).unwrap();
+        let judged = resolve_host(&dir.path().join("a"), Reach::Follow);
+        assert!(judged.is_err(), "judged as {judged:?}");
+        // The name itself is still judged, so the link can be removed.
+        resolve_host(&dir.path().join("a"), Reach::Name).unwrap();
     }
 }

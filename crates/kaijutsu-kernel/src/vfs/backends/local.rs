@@ -13,6 +13,9 @@ use crate::vfs::error::{VfsError, VfsResult};
 use crate::vfs::ops::{FilePreimage, VfsOps};
 use crate::vfs::types::{DirEntry, FileAttr, FileType, SetAttr, StatFs};
 
+/// Symlink hops chased while resolving a dangling link before giving up.
+pub(crate) const MAX_LINK_HOPS: usize = 40;
+
 /// Longest file name component the host accepts.
 const NAME_MAX: usize = 255;
 
@@ -184,6 +187,31 @@ impl LocalBackend {
             tail.push(name);
             cursor = parent;
         }
+    }
+
+    /// The host file `full` names, following links. A link whose target is
+    /// missing canonicalizes as itself, so it is chased by hand: a create
+    /// through it lands on the target. A chain that cannot be followed to its
+    /// end is an error naming `asked`.
+    pub(crate) fn follow_links(full: &Path, asked: &Path) -> VfsResult<PathBuf> {
+        let mut current = Self::canonicalize_deepest_existing(full);
+        let mut hops = 0;
+        while let Ok(meta) = std::fs::symlink_metadata(&current) {
+            if !meta.file_type().is_symlink() {
+                break;
+            }
+            hops += 1;
+            if hops > MAX_LINK_HOPS {
+                return Err(VfsError::permission_denied(format!("{}: too many symbolic links", asked.display())));
+            }
+            let target = std::fs::read_link(&current).map_err(VfsError::from)?;
+            let next = match current.parent() {
+                Some(parent) => parent.join(target),
+                None => target,
+            };
+            current = Self::canonicalize_deepest_existing(&next);
+        }
+        Ok(current)
     }
 
     /// Refuse a path that climbs above the mount root — lexically, before any
