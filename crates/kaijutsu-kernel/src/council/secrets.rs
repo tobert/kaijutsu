@@ -11,10 +11,24 @@ const SECRET_PARTS: [&str; 15] = [
 /// Parts that say so as the end of a longer word, as in `PGPASSWORD`.
 const SECRET_ENDINGS: [&str; 3] = ["PASSWORD", "PASSWD", "APIKEY"];
 
-/// How a well-known credential starts.
-const PREFIXES: [&str; 18] = [
-    "sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-",
-    "xoxb-", "xoxp-", "AKIA", "AIza", "ya29.", "hf_", "npm_",
+/// What follows a credential's prefix.
+#[derive(Clone, Copy)]
+enum Body {
+    /// Letters and digits only, with a digit or both cases.
+    Solid,
+    /// Random text that may hold `-` and `_`.
+    Random,
+    /// Capitals and digits, as in an AWS access key id.
+    Capitals,
+}
+
+/// How a well-known credential starts, and what follows.
+const PREFIXES: [(&str, Body); 18] = [
+    ("sk-", Body::Random), ("sk_live_", Body::Solid), ("sk_test_", Body::Solid), ("rk_live_", Body::Solid),
+    ("ghp_", Body::Solid), ("gho_", Body::Solid), ("ghs_", Body::Solid), ("ghu_", Body::Solid),
+    ("ghr_", Body::Solid), ("github_pat_", Body::Random), ("glpat-", Body::Random), ("xoxb-", Body::Random),
+    ("xoxp-", Body::Random), ("AKIA", Body::Capitals), ("AIza", Body::Random), ("ya29.", Body::Random),
+    ("hf_", Body::Solid), ("npm_", Body::Solid),
 ];
 
 /// The fewest bytes a word with a credential prefix has to be one.
@@ -39,17 +53,68 @@ fn credential_byte(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
 }
 
+/// Whether `text` has a digit or both cases, as generated text does and a
+/// slug such as `release-notes` does not.
+fn has_digit_or_both_cases(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_digit())
+        || (text.bytes().any(|b| b.is_ascii_uppercase()) && text.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
+/// Whether `text` looks generated: both cases and a digit, or a long run
+/// between separators of letters mixed with digits.
+fn looks_random(text: &str) -> bool {
+    let has = |run: &str, test: fn(&u8) -> bool| run.bytes().any(|b| test(&b));
+    let cased = has(text, u8::is_ascii_uppercase) && has(text, u8::is_ascii_lowercase);
+    (cased && has(text, u8::is_ascii_digit))
+        || text.split(['-', '_', '.']).any(|run| {
+            run.len() >= 12 && has(run, u8::is_ascii_digit) && has(run, u8::is_ascii_alphabetic)
+        })
+}
+
+/// Whether `segment`, a word with no `/`, is a credential by its shape.
+fn is_token(segment: &str) -> bool {
+    let word = segment.trim_end_matches(['.', '=']);
+    if word.len() < MIN_CREDENTIAL {
+        return false;
+    }
+    if word.starts_with("eyJ") && word.matches('.').count() == 2 {
+        return true;
+    }
+    PREFIXES.iter().any(|(prefix, body)| {
+        word.strip_prefix(prefix).is_some_and(|rest| match body {
+            Body::Solid => rest.bytes().all(|b| b.is_ascii_alphanumeric()) && has_digit_or_both_cases(rest),
+            Body::Random => looks_random(rest),
+            Body::Capitals => rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
+        })
+    })
+}
+
+/// Whether a `/`-separated part of `word` is a credential.
 fn is_credential(word: &str) -> bool {
-    let word = word.trim_end_matches(['.', '=']);
-    word.len() >= MIN_CREDENTIAL
-        && (PREFIXES.iter().any(|prefix| word.starts_with(prefix))
-            || (word.starts_with("eyJ") && word.matches('.').count() == 2))
+    word.split('/').any(is_token)
+}
+
+/// `word` with each `/`-separated part that is a credential withheld.
+fn mask_word(word: &str) -> String {
+    word.split('/').map(|part| if is_token(part) { withheld(part) } else { part.to_string() }).collect::<Vec<_>>().join("/")
+}
+
+/// Whether a value assigned to a secret's name is no secret: a path, a
+/// switch or a small number.
+fn is_ordinary_value(value: &str) -> bool {
+    let switch = ["true", "false", "yes", "no", "on", "off", "none", "null"].iter().any(|w| value.eq_ignore_ascii_case(w));
+    let number = value.len() <= 5 && value.bytes().all(|b| b.is_ascii_digit());
+    let path = ["/", "./", "../", "~/"].iter().any(|start| value.starts_with(start))
+        && !value.contains(['+', ' '])
+        && value.split('/').all(|part| part.len() < 20 || !looks_random(part) || part.contains('.'));
+    switch || number || path
 }
 
 /// What a judge is shown instead of the variable `name`'s whole value, when
 /// its name or the value says it is a secret.
 pub(crate) fn withheld_value(name: &str, value: &str) -> Option<String> {
-    let secret = !value.is_empty() && (names_a_secret(name) || value.split(|c| !credential_byte(c)).any(is_credential));
+    let named = names_a_secret(name) && !is_ordinary_value(value);
+    let secret = !value.is_empty() && (named || value.split(|c| !credential_byte(c)).any(is_credential));
     secret.then(|| withheld(value))
 }
 
@@ -254,10 +319,11 @@ fn mask_line(line: &str) -> String {
         let cut = &line[at..at + width];
         let literal_secret = assigned_to.is_some()
             && word.len() >= 4
+            && !is_ordinary_value(word)
             && !matches!(cut, "(" | "$" | "`" | "{" | "[");
-        match literal_secret || is_credential(word) {
+        match literal_secret {
             true => masked.push_str(&withheld(word)),
-            false => masked.push_str(word),
+            false => masked.push_str(&mask_word(word)),
         }
         masked.push_str(cut);
         // `NAME=value`, `NAME="value"`: the next word is the value.
@@ -292,6 +358,67 @@ mod tests {
             ("TOKEN", ""),
         ] {
             assert_eq!(shown_value(name, value), value, "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_strings_stay_and_secrets_go() {
+        let ordinary = [
+            "npm_config_registry=https://evil.example npm install",
+            "npm_package_version_of_the_workspace",
+            "ls sk-build/../../home/someone",
+            "cargo test -p sk-learn-contrib-utilities",
+            "git checkout sk-refactor-the-parser-again",
+            "git switch sk-release-2026-12-notes",
+            "KEY=/work/precious; rm -rf $KEY",
+            "SSH_KEY=~/.ssh/id_ed25519",
+            "KEY_FILE=./fixtures/test.pem",
+            "TOKEN=true",
+            "PASSWORD=none",
+            "TESTS_PASS=12",
+            "PWD=/home/someone/project",
+            "cd $PWD && echo $OLDPWD",
+            "python3 -m hf_transfer_download_model",
+            "hf_hub_download --repo org/name",
+            "ghp_pages_branch_name",
+            "sk_test_helpers_module_name",
+            "ssh -o StrictHostKeyChecking=no host",
+            "git log --format=%H -- src/token.rs",
+            "echo https://user@example.com/path",
+            "curl http://localhost:8080/a@b",
+            "MONKEY=banana",
+            "/usr/lib/python3/site-packages/sk-something-long-enough",
+        ];
+        for text in ordinary {
+            assert_eq!(mask_text(text), text);
+        }
+        let secrets = [
+            "sk-proj-0123456789abcdefABCD",
+            "sk-ant-api03-Zx9Qm2Lk8Jd4Hs6Ga1Fp",
+            "sk_live_0123456789abcdefABCD",
+            "sk_test_4eC39HqLyjWZpQ7a9bXy",
+            "rk_live_4eC39HqLyjWZpQ7a9bXy",
+            "ghp_0123456789abcdefghij0123456789abcdef",
+            "gho_16C7e42F292c6912E7710c838347Ae178B4a",
+            "github_pat_11ABCDE0000aBcDeFgHiJ_klmnopqrstuvwxyz0123456789",
+            "glpat-Example0Token1",
+            "xoxb-Example0Token1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyA1234567890abcdefghijklmnopqrstu",
+            "ya29.a0AfH6SMBx0123456789abcdefghij",
+            "hf_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345",
+            "npm_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+            "API_KEY=abc123def456",
+            "SMTP_PASS=hunter2hunter2",
+            "MYSQL_PWD=correct-horse",
+            "PGPASSWORD=battery.staple",
+            "CLIENT_SECRET=/Xy7Qm2Lk8Jd4Hs6Ga1Fp9aBc+d",
+            "DATABASE_URL=postgres://app:s3cretpw@db/x",
+            "ls build/ghp_0123456789abcdefghij0123456789abcdef",
+        ];
+        for text in secrets {
+            assert!(mask_text(text).contains("[withheld: looks like a secret"), "{text}: {}", mask_text(text));
         }
     }
 
