@@ -402,7 +402,8 @@ pub(crate) fn window_cells(blocks: &[BlockSnapshot], playhead: i64, span: i64) -
 
 /// One committed cell of a track's score: its notation, and the CAS hash of
 /// the artifact it was played from when the score holds one under it. A cell
-/// that repeats an earlier phrase holds an artifact and no notation.
+/// that repeats an earlier phrase holds that notation again, and an artifact
+/// of its own written at the tempo of the repeat.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Cell<'a> {
     pub(crate) tick: i64,
@@ -428,8 +429,7 @@ pub(crate) fn cell_offset_samples(
 
 /// The beat period a cell's stored MIDI records for its track: its first
 /// tempo, when the notation named none of its own and the track's was written
-/// in. A cell with its own `Q:`, or with no notation, says nothing about the
-/// track.
+/// in. A cell with its own `Q:` says nothing about the track.
 fn written_beat_period(abc: &str, midi: &[u8], current: Duration) -> Option<Duration> {
     if !matches!(kaijutsu_abc::with_default_tempo(abc, current), Cow::Owned(_)) {
         return None;
@@ -494,7 +494,7 @@ pub(crate) fn track_parts(
     let mut labels = Vec::new();
     // A cell renders from the MIDI it was played from, which is what the
     // track sounded like at the track's tempo. Without one, its notation is
-    // rendered; a cell with neither played nothing.
+    // rendered.
     // The clip starts at the first cell that played, with no silence before it.
     let mut grid = beat_period;
     // The tick and sample offset of the cell placed last.
@@ -505,17 +505,6 @@ pub(crate) fn track_parts(
             Some(hash) => load_midi(hash)?,
             None => None,
         };
-        if played.is_none() && cell.abc.trim().is_empty() {
-            match cell.midi {
-                // A cell that repeats a phrase holds only its artifact.
-                Some(hash) => {
-                    return Err(format!(
-                        "kj audio render: {label}: the cell holds no notation and the CAS does not hold its MIDI artifact {hash}"
-                    ));
-                }
-                None => continue,
-            }
-        }
         let offset_samples = last.map_or(0, |(tick, offset)| {
             offset.saturating_add(cell_offset_samples(cell.tick, tick, grid, rate))
         });
@@ -1744,16 +1733,14 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_renders_from_its_midi_artifact_and_an_empty_cell_without_one_is_left_out() {
+    fn a_cell_renders_from_its_midi_artifact_and_from_its_notation_without_one() {
         let abc = one_note_abc("C");
-        // A fallback cell repeats a phrase: it holds no notation, only the MIDI it played.
-        let repeat = abc_block(1, 32, "");
+        // A repeated phrase: the notation again, under an artifact of its own.
+        let repeat = abc_block(1, 32, &abc);
         let written = abc_block(3, 48, &abc);
-        let nothing = abc_block(5, 40, "");
         let blocks = vec![
             repeat.clone(), midi_asset(2, &repeat, "aaaa"),
             written.clone(), midi_asset(4, &written, "bbbb"),
-            nothing,
         ];
         let beat = Duration::from_millis(500);
         let load = |hash: &str| -> Result<Option<Vec<u8>>, String> {
@@ -1767,27 +1754,16 @@ mod tests {
         let (parts, _) = track_parts("bass", &blocks, 64, 16, beat, 1, 16000, &|_| Ok(None)).unwrap();
         assert_eq!(parts.len(), 1, "the written cell's own notation");
         assert_ne!(parts[0].midi, vec![2]);
-
-        // Only empty cells with no artifact: nothing was committed.
-        let silent = vec![abc_block(1, 32, ""), abc_block(2, 48, "  ")];
-        let err = track_parts("bass", &silent, 64, 16, beat, 2, 16000, &|_| Ok(None)).unwrap_err();
-        assert_eq!(err, "kj audio render: track 'bass' committed nothing in the last 2 phrase(s)");
     }
 
     #[test]
-    fn a_clip_starts_at_its_first_cell_and_a_lost_artifact_is_refused() {
+    fn a_clip_starts_at_its_first_cell() {
         let abc = one_note_abc("C");
         let beat = Duration::from_millis(500);
         // The playhead is mid-phrase: the window is [40, 72) and the cells start at 48 and 64.
         let blocks = vec![abc_block(1, 48, &abc), abc_block(2, 64, &abc)];
         let (parts, _) = track_parts("bass", &blocks, 72, 32, beat, 1, 16000, &|_| Ok(None)).unwrap();
         assert_eq!(parts.iter().map(|p| p.offset_samples).collect::<Vec<_>>(), vec![0, 128_000], "no silence before the first cell");
-
-        // A repeat cell whose MIDI the CAS no longer holds played something we cannot render.
-        let repeat = abc_block(1, 48, "");
-        let blocks = vec![repeat.clone(), midi_asset(2, &repeat, "gone")];
-        let err = track_parts("bass", &blocks, 72, 32, beat, 1, 16000, &|_| Ok(None)).unwrap_err();
-        assert!(err.contains("bass@48") && err.contains("gone") && !err.contains("committed nothing"), "{err}");
     }
 
     /// Cells keep the spacing they were written at when the track's tempo has
@@ -2431,7 +2407,7 @@ mod tests {
         let score = ContextId::new();
         d.block_store().create_document(score, crate::DocumentKind::Conversation, None).unwrap();
         let writer = PrincipalId::new();
-        let mut cell = abc_block(1, 32, "");
+        let mut cell = abc_block(1, 32, &one_note_abc("C"));
         cell.id = kaijutsu_types::BlockId::new(score, writer, 1);
         let mut asset = midi_asset(2, &cell, &midi_hash);
         asset.id = kaijutsu_types::BlockId::new(score, writer, 2);
