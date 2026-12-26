@@ -7,6 +7,7 @@ mod alt_decorations;
 mod chord_midi;
 mod broken_rhythm;
 mod continuation_lines;
+mod default_tempo;
 mod drums_chair;
 mod engraving;
 mod file_header_inheritance;
@@ -18,12 +19,15 @@ mod lyrics;
 mod nth_ending;
 mod parse_mode;
 mod reflow;
+mod repeat_sections;
 mod robustness;
 mod score;
 mod spec_fixtures;
 mod time_map;
 mod symbol_lines;
 mod transcribe;
+mod tuplet_members;
+mod tuplet_playback;
 mod voice_overlay;
 
 /// Every `tests/*.rs` file is either a `mod` above or a `[[test]]` path in `Cargo.toml`.

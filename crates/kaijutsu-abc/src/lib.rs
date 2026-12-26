@@ -26,6 +26,8 @@
 //! }
 //! ```
 
+use std::borrow::Cow;
+
 pub mod ast;
 pub mod engrave;
 pub mod feedback;
@@ -97,6 +99,44 @@ impl Default for MidiParams {
             channel: 0,
             program: None, // No program change by default (uses synth's default)
         }
+    }
+}
+
+/// `abc` with a `Q:` header that plays a quarter note every `quarter`, when its
+/// first tune names no tempo of its own. A `Q:` with a number is left alone;
+/// words alone (`Q:"Freely"`) name no tempo. A source without a `K:` line is
+/// returned unchanged.
+pub fn with_default_tempo(abc: &str, quarter: std::time::Duration) -> Cow<'_, str> {
+    let named = parse(abc)
+        .value
+        .first()
+        .is_none_or(|tune| tune.header.tempo.as_ref().is_some_and(|tempo| !tempo.assumed));
+    if named {
+        return Cow::Borrowed(abc);
+    }
+    let mut at = 0;
+    for line in abc.split_inclusive('\n') {
+        if line.trim_start().starts_with("K:") {
+            let field = tempo_field(quarter);
+            return Cow::Owned(format!("{}{field}\n{}", &abc[..at], &abc[at..]));
+        }
+        at += line.len();
+    }
+    Cow::Borrowed(abc)
+}
+
+/// The `Q:` field for one quarter note every `quarter`. `Q:` counts whole beats,
+/// so a tempo that is not a whole number of quarters per minute counts in
+/// 1/200 notes, which holds it to 0.01 quarter per minute.
+fn tempo_field(quarter: std::time::Duration) -> String {
+    let us = quarter.as_micros().max(1) as f64;
+    let whole = (60_000_000.0 / us).round();
+    let fine = (3_000_000_000.0 / us).round();
+    let exact = whole >= 1.0 && (60_000_000.0 / whole - us).abs() < 1.0;
+    if exact || fine > f64::from(u16::MAX) {
+        format!("Q:1/4={}", whole.clamp(1.0, f64::from(u16::MAX)) as u16)
+    } else {
+        format!("Q:1/200={}", fine.max(1.0) as u16)
     }
 }
 

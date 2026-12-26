@@ -30,6 +30,19 @@ pub use kaijutsu_hyoushigi::{Body, Cell, ContentRef, ResolverId, Span, TickClock
 use crate::block_store::SharedBlockStore;
 use crate::kernel::Kernel;
 
+/// The beat period of `bpm` beats per minute, to the nanosecond. `bpm` must be
+/// positive.
+pub fn period_for_bpm(bpm: u64) -> Duration {
+    Duration::from_nanos((60_000_000_000 + bpm / 2) / bpm)
+}
+
+/// The nearest whole number of beats per minute for a beat `period`; 0 for a
+/// zero period.
+pub fn bpm_for_period(period: Duration) -> u64 {
+    let ns = period.as_nanos();
+    (60_000_000_000 + ns / 2).checked_div(ns).map_or(0, |bpm| bpm as u64)
+}
+
 /// Track-level musical clock parameters (tempo period and phrase length).
 #[derive(Debug, Clone, Copy)]
 pub struct BeatPolicy {
@@ -148,7 +161,8 @@ pub enum ClockKind {
 }
 
 /// Outcome of a [`BeatCommand`]: `Ok(Some(detail))` carries a command-specific
-/// detail (e.g. `Delete`'s tombstone name).
+/// detail: `Delete`'s tombstone name, or why a `Detach` that happened could not
+/// save its track.
 pub type BeatAck = Result<Option<String>, String>;
 
 /// Live in-memory snapshot of a track from the beat scheduler.
@@ -296,7 +310,8 @@ fn publish_prepare_cue(kernel: &Kernel, media: ContentHash) {
 /// Fast, deterministic projection run at the write barrier under the timeline lock.
 pub trait Deriver: Send + Sync {
     fn source_mime(&self) -> &'static str;
-    fn derive(&self, bytes: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, String)>>;
+    /// `beat` is the track's beat period, one quarter note.
+    fn derive(&self, bytes: &[u8], beat: Duration) -> anyhow::Result<Vec<(Vec<u8>, String)>>;
 }
 
 /// Mime-keyed derivation registry run at the write barrier.
@@ -330,8 +345,11 @@ impl Deriver for AbcToMidiDeriver {
         ABC_MIME
     }
 
-    fn derive(&self, bytes: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, String)>> {
-        let tunes = validate_abc(bytes).map_err(|e| {
+    fn derive(&self, bytes: &[u8], beat: Duration) -> anyhow::Result<Vec<(Vec<u8>, String)>> {
+        let abc = std::str::from_utf8(bytes)
+            .map_err(|e| anyhow::anyhow!("abc→midi derive: committed ABC is not UTF-8: {e}"))?;
+        let at_tempo = kaijutsu_abc::with_default_tempo(abc, beat);
+        let tunes = validate_abc(at_tempo.as_bytes()).map_err(|e| {
             anyhow::anyhow!("abc→midi derive: committed ABC failed to re-parse: {e}")
         })?;
         let tune = tunes
@@ -365,6 +383,7 @@ pub fn materialize_committed(
     context_id: ContextId,
     cursor: &mut MaterializeCursor,
     derivers: &DeriverRegistry,
+    beat: Duration,
 ) -> anyhow::Result<Vec<BlockId>> {
     let guard = timeline.lock();
     let committed = guard.committed();
@@ -396,7 +415,7 @@ pub fn materialize_committed(
 
         // Derive before any insert so a failure leaves no half-cell.
         let derived = match derivers.get(&cref.mime) {
-            Some(d) => d.derive(&src_bytes).map_err(|e| {
+            Some(d) => d.derive(&src_bytes, beat).map_err(|e| {
                 anyhow::anyhow!(
                     "materialize: deriver for mime {} failed (invariant violation — \
                      committed content must derive): {e}",
@@ -638,7 +657,7 @@ mod tests {
         let derivers = DeriverRegistry::empty();
 
         let inserted =
-            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
         assert_eq!(inserted.len(), 1, "one committed cell → one block");
         assert_eq!(cursor.high_water, 1, "high-water advances past the materialized cell");
 
@@ -677,7 +696,7 @@ mod tests {
 
         // Idempotent: nothing new on a second pass.
         let again =
-            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
         assert!(again.is_empty(), "no new committed cells → no new blocks");
         assert_eq!(blocks.block_snapshots(ctx).unwrap().len(), 1);
     }
@@ -726,7 +745,7 @@ mod tests {
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::empty();
         let inserted =
-            materialize_committed(&tl1, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+            materialize_committed(&tl1, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
         assert_eq!(inserted.len(), 1);
         let pre_seq = inserted[0].seq;
         assert_eq!(inserted[0].principal_id, PrincipalId::beat(), "shim cell plays under beat()");
@@ -747,7 +766,7 @@ mod tests {
         let mut cursor2 = MaterializeCursor::default();
 
         // THE hazard pin: must be Ok (NOT DuplicateBlock swallowed at beat.rs:234).
-        let inserted2 = materialize_committed(&tl2, &cas, &blocks2, ctx, &mut cursor2, &derivers)
+        let inserted2 = materialize_committed(&tl2, &cas, &blocks2, ctx, &mut cursor2, &derivers, std::time::Duration::from_millis(500))
             .expect("post-restart materialization must not DuplicateBlock");
         assert_eq!(inserted2.len(), 1, "post-restart cell → one fresh block");
         assert_eq!(
@@ -810,7 +829,7 @@ mod tests {
 
         let t22 = std::time::Instant::now();
         let inserted =
-            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
         let t22_elapsed = t22.elapsed();
         println!(
             "T22 derive+insert per cell (ABC parse + to_midi + CAS + 2 inserts): {:?} \
@@ -848,7 +867,7 @@ mod tests {
 
         // Idempotent: a second pass inserts nothing (siblings included).
         let again =
-            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
         assert!(again.is_empty(), "second pass is a no-op");
         assert_eq!(blocks.block_snapshots(ctx).unwrap().len(), 2);
     }
@@ -868,7 +887,7 @@ mod tests {
         assert!(timeline.content_bytes(&hash).is_none());
         let tl = Arc::new(Mutex::new(timeline));
         let mut cursor = MaterializeCursor::default();
-        materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &DeriverRegistry::production()).unwrap();
+        materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &DeriverRegistry::production(), std::time::Duration::from_millis(500)).unwrap();
 
         let snaps = blocks.block_snapshots(ctx).unwrap();
         assert_eq!(snaps.len(), 2);
@@ -892,7 +911,7 @@ mod tests {
         // insert #2) so the source lands and the cell faults mid-group — the REAL
         // boundary, same seam as T13.
         blocks.arm_insert_fault(2);
-        let r1 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers);
+        let r1 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500));
         assert!(r1.is_err(), "the injected sibling fault surfaces as Err");
         assert_eq!(cursor.artifacts_done, 1, "the source landed; resume at the sibling");
         let source_id = blocks.block_snapshots(ctx).unwrap()[0].id;
@@ -926,7 +945,7 @@ mod tests {
 
         // The retry beat resumes the SAME cell at the MIDI sibling (fault spent).
         let inserted =
-            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
         assert_eq!(inserted.len(), 1, "resume inserts exactly the missing MIDI sibling");
 
         let sib = blocks.get_block_snapshot(ctx, &inserted[0]).unwrap().unwrap();
@@ -1016,7 +1035,7 @@ mod tests {
         // Pre-restart: a phrase at tick 10 materializes the ABC+MIDI pair.
         let tl1 = timeline_with_committed_abc_at(&cas, VAMP_ABC, 10).await;
         let mut cursor1 = MaterializeCursor::default();
-        let pre = materialize_committed(&tl1, &cas, &blocks, ctx, &mut cursor1, &derivers).unwrap();
+        let pre = materialize_committed(&tl1, &cas, &blocks, ctx, &mut cursor1, &derivers, std::time::Duration::from_millis(500)).unwrap();
         assert_eq!(pre.len(), 2, "pre-restart phrase → ABC source + MIDI sibling");
         let pre_max_seq = pre.iter().map(|id| id.seq).max().unwrap();
 
@@ -1033,7 +1052,7 @@ mod tests {
         // back to 0 (it counts this-process materialization only).
         let tl2 = timeline_with_committed_abc_at(&cas, VAMP_ABC, 26).await;
         let mut cursor2 = MaterializeCursor::default();
-        let post = materialize_committed(&tl2, &cas, &blocks2, ctx, &mut cursor2, &derivers)
+        let post = materialize_committed(&tl2, &cas, &blocks2, ctx, &mut cursor2, &derivers, std::time::Duration::from_millis(500))
             .expect("post-restart materialization must not DuplicateBlock");
         assert_eq!(post.len(), 2, "post-restart phrase → its own ABC+MIDI pair");
 
@@ -1141,7 +1160,7 @@ mod tests {
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::production();
         let inserted =
-            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
         // Two cells × (ABC + MIDI) = 4 blocks.
         assert_eq!(inserted.len(), 4, "both phrases materialize ABC + MIDI");
 
@@ -1200,7 +1219,7 @@ mod tests {
 
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::production();
-        let r1 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers);
+        let r1 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500));
         assert!(r1.is_err(), "unparseable committed ABC must bail at derive");
         assert_eq!(cursor.high_water, 0, "high_water unchanged — no half-cell");
         assert_eq!(
@@ -1210,7 +1229,7 @@ mod tests {
         );
 
         // Retry errs again (a loud head-of-line wedge, never a silent skip).
-        let r2 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers);
+        let r2 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500));
         assert!(r2.is_err(), "the wedge persists across beats");
         assert_eq!(blocks.block_snapshots(ctx).unwrap().len(), 0);
     }
@@ -1259,7 +1278,7 @@ mod tests {
 
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::production();
-        let r = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers);
+        let r = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500));
         assert!(r.is_err(), "missing bytes must bail loudly, never a dangling-hash block");
         assert_eq!(blocks.block_snapshots(ctx).unwrap().len(), 0, "no block inserted");
         assert_eq!(cursor.high_water, 0);
@@ -1300,7 +1319,7 @@ mod tests {
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::production();
         let inserted =
-            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+            materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
         assert_eq!(inserted.len(), 1, "unregistered mime → exactly one block, no sibling");
         assert_eq!(blocks.block_snapshots(ctx).unwrap().len(), 1);
     }
@@ -1311,7 +1330,7 @@ mod tests {
         let tl = timeline_with_committed_abc(&cas, VAMP_ABC).await;
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::production();
-        materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
+        materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500)).unwrap();
 
         let g = tl.lock();
         for cell in g.committed() {
@@ -1344,7 +1363,7 @@ mod tests {
         // Fault the SECOND insert (artifact list is [source, sibling]; the sibling is
         // insert #2). The source lands, the sibling faults → Err.
         blocks.arm_insert_fault(2);
-        let r1 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers);
+        let r1 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500));
         assert!(r1.is_err(), "the injected sibling fault surfaces as Err");
         assert_eq!(cursor.artifacts_done, 1, "the source landed; resume at the sibling");
         assert_eq!(cursor.high_water, 0, "the cell has NOT fully crossed");
@@ -1357,7 +1376,7 @@ mod tests {
 
         // Second call: the fault is spent; only the sibling inserts (the source is NOT
         // re-inserted — its id is unchanged). No DuplicateBlock, no doubled source.
-        let r2 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers);
+        let r2 = materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500));
         assert!(r2.is_ok(), "the resume succeeds once the fault clears");
         let snaps = blocks.block_snapshots(ctx).unwrap();
         assert_eq!(snaps.len(), 2, "source + sibling, no doubled source");
@@ -1770,7 +1789,7 @@ mod tests {
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::production(); // no clip deriver — pass-through (§9)
         let inserted =
-            materialize_committed(&tl, kernel.cas().as_ref(), &blocks, ctx, &mut cursor, &derivers)
+            materialize_committed(&tl, kernel.cas().as_ref(), &blocks, ctx, &mut cursor, &derivers, std::time::Duration::from_millis(500))
                 .unwrap();
         assert_eq!(inserted.len(), 1, "no deriver for CLIP_MIME → one block, no sibling");
 

@@ -497,7 +497,8 @@ pub(crate) fn track_parts(
         match played {
             Some(midi) => parts.push(RenderPart { offset_samples, midi }),
             None => {
-                for midi in abc_to_midis(cell.abc, &label)? {
+                let abc = kaijutsu_abc::with_default_tempo(cell.abc, beat_period);
+                for midi in abc_to_midis(&abc, &label)? {
                     parts.push(RenderPart { offset_samples, midi });
                 }
             }
@@ -1679,6 +1680,17 @@ mod tests {
         assert!(!missing.is_ok());
         assert!(missing.message().contains(&gone.to_string()), "{}", missing.message());
         assert!(missing.message().contains("not found"), "{}", missing.message());
+    }
+
+    #[test]
+    fn notation_rendered_without_an_artifact_takes_the_tracks_tempo() {
+        let blocks = vec![abc_block(1, 0, "X:1\nL:1/4\nK:C\nCDEF|\n")];
+        // 90 BPM.
+        let beat = Duration::from_micros(666_666);
+        let (parts, _) = track_parts("bass", &blocks, 16, 16, beat, 1, 16000, &|_| Ok(None)).unwrap();
+        let midi = &parts[0].midi;
+        let at = midi.windows(3).position(|w| w == [0xFF, 0x51, 0x03]).expect("a tempo");
+        assert_eq!(u32::from_be_bytes([0, midi[at + 3], midi[at + 4], midi[at + 5]]), 666_666);
     }
 
     fn abc_block(seq: u64, tick: i64, abc: &str) -> BlockSnapshot {

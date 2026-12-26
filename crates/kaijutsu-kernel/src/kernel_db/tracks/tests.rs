@@ -295,6 +295,51 @@ fn track_clock_kind_defaults_to_system_on_a_pre_stage3_row() {
 }
 
 
+#[test]
+fn a_database_with_millisecond_periods_converts_once_and_keeps_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    drop(KernelDb::open(&path).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE tracks DROP COLUMN period_ns;
+             INSERT INTO tracks (track_id, period_ms, beats_per_phrase) VALUES ('bass', 461, 16);
+             INSERT INTO tracks (track_id, period_ms, beats_per_phrase) VALUES ('keys', 500, 32);",
+        )
+        .unwrap();
+    }
+    let stored = |path: &std::path::Path| {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut rows = conn.prepare("SELECT track_id, period_ms, period_ns FROM tracks ORDER BY track_id").unwrap();
+        rows.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let converted = [
+        ("bass".to_string(), 461, 461_000_000),
+        ("keys".to_string(), 500, 500_000_000),
+    ];
+
+    drop(KernelDb::open(&path).unwrap());
+    assert_eq!(stored(&path), converted);
+    let db = KernelDb::open(&path).unwrap();
+    assert_eq!(stored(&path), converted, "a second open changes nothing");
+    assert_eq!(db.track_period("bass").unwrap(), Some(std::time::Duration::from_millis(461)));
+
+    // A finer period survives the next open.
+    let exact = std::time::Duration::from_nanos(461_538_462);
+    let row = db.get_track("bass").unwrap().unwrap();
+    db.upsert_track_with_period(&row, exact).unwrap();
+    drop(db);
+    let db = KernelDb::open(&path).unwrap();
+    assert_eq!(db.track_period("bass").unwrap(), Some(exact));
+    assert_eq!(db.get_track("bass").unwrap().unwrap().period_ms, 462, "rounded, for readers in milliseconds");
+}
+
 // ── Attachments CRUD ──────────────────────────────────────────────
 
 #[test]

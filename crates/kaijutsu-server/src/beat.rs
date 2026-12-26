@@ -20,7 +20,7 @@ use kaijutsu_kernel::flows::BlockFlow;
 use kaijutsu_kernel::hyoushigi::{
     Attachment, BeatAck, BeatCommand, BeatPolicy, BeatRequest, Body, Cadence, Cell, ClockKind,
     ContentRef, DeriverRegistry, MaterializeCursor, ResolverId, Span, TickClock, TrackSnapshot,
-    materialize_committed,
+    bpm_for_period, materialize_committed,
 };
 use kaijutsu_kernel::kernel_db::{
     ContextRow, PersistedAttachment, PersistedTrack,
@@ -163,10 +163,7 @@ fn poison_action(failures: u32) -> PoisonAction {
 fn transport_vars(playhead: Tick, beat_count: u64, policy: &BeatPolicy) -> [(String, String); 3] {
     // 0 beats_per_phrase means unphrased -> phrase 0.
     let phrase = beat_count.checked_div(policy.beats_per_phrase).unwrap_or(0);
-    // BPM from the beat period. Tempos are whole numbers in practice (the
-    // `kj transport tempo` verb takes integer BPM); round to the nearest.
-    let secs = policy.period.as_secs_f64();
-    let bpm = if secs > 0.0 { (60.0 / secs).round() as u64 } else { 0 };
+    let bpm = bpm_for_period(policy.period);
     [
         ("KJ_TICK".to_string(), playhead.get().to_string()),
         ("KJ_PHRASE".to_string(), phrase.to_string()),
@@ -271,6 +268,10 @@ pub struct BeatScheduler {
     /// there again. An attach never rewinds `KJ_PULSE`, and a page turn that
     /// cannot run puts its context back with the attachment it left with.
     departed: HashMap<(TrackId, ContextId), Attachment>,
+    /// The first write that failed since the last command began.
+    /// [`Self::apply_command`] reports it to the command's caller; a beat path
+    /// has no caller and leaves the log as the report.
+    unsaved: Option<String>,
 }
 
 impl BeatScheduler {
@@ -284,6 +285,7 @@ impl BeatScheduler {
             context_track: HashMap::new(),
             derivers: DeriverRegistry::production(),
             departed: HashMap::new(),
+            unsaved: None,
         }
     }
 
@@ -356,8 +358,15 @@ impl BeatScheduler {
     /// Rebuild committed `ContentType::Abc` cells from the score context for `UseLastGood`
     /// rehydration on restart (derived MIDI siblings are re-derived at the barrier).
     fn reconstruct_score_cells(&self, score_ctx: ContextId, track_id: &TrackId) -> Vec<Cell> {
-        let Ok(blocks) = self.documents.block_snapshots(score_ctx) else {
-            return Vec::new();
+        let blocks = match self.documents.block_snapshots(score_ctx) {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                log::error!(
+                    "beat: track {} starts with no committed phrases: reading its score context {score_ctx} failed: {e}",
+                    track_id.as_str()
+                );
+                return Vec::new();
+            }
         };
         blocks
             .into_iter()
@@ -430,11 +439,14 @@ impl BeatScheduler {
             let persisted_score = persisted.as_ref().and_then(|t| t.score_context_id);
             let seed = ctx_from_log.max(persisted_playhead.map(Tick::new).unwrap_or(Tick::ZERO));
             // Recover persisted clock/tempo on restart; `policy` only seeds a brand-new track.
-            let active_policy = match persisted.as_ref() {
-                Some(t) => BeatPolicy {
-                    period: Duration::from_millis(t.period_ms),
-                    beats_per_phrase: t.beats_per_phrase,
-                },
+            let persisted_period = match self.documents.db() {
+                Some(db) => db.lock().track_period(track_id.as_str()).map_err(|e| {
+                    format!("beat: attach to {}: reading persisted tempo: {e}", track_id.as_str())
+                })?,
+                None => None,
+            };
+            let active_policy = match persisted.as_ref().zip(persisted_period) {
+                Some((t, period)) => BeatPolicy { period, beats_per_phrase: t.beats_per_phrase },
                 None => policy,
             };
             let active_clock = match persisted.as_ref() {
@@ -494,7 +506,13 @@ impl BeatScheduler {
         {
             self.detach(&old, context_id);
             if let Some(db) = self.documents.db() {
-                let _ = db.lock().delete_attachment(old.as_str(), context_id);
+                let deleted = db.lock().delete_attachment(old.as_str(), context_id);
+                if let Err(e) = deleted {
+                    self.note_unsaved(format!(
+                        "beat: failed to delete the attachment {} / {context_id} the context moved from: {e}",
+                        old.as_str()
+                    ));
+                }
             }
         }
         // Register/update the binding (re-attach refreshes the announced attachment).
@@ -511,8 +529,8 @@ impl BeatScheduler {
             })
             .or_insert_with(|| AttachedContext::new(Attachment { pulse: attachment.pulse.max(departed_pulse), ..attachment }));
         self.context_track.insert(context_id, track_id.clone());
-        let _ = self.persist_track(&track_id);
-        let _ = self.persist_attachment(&track_id, context_id);
+        self.persist_track(&track_id);
+        self.persist_attachment(&track_id, context_id);
 
         Ok(())
     }
@@ -549,13 +567,19 @@ impl BeatScheduler {
         Ok(())
     }
 
+    /// Log a failed write and keep it for the command that caused it.
+    fn note_unsaved(&mut self, message: String) {
+        log::error!("{message}");
+        self.unsaved.get_or_insert(message);
+    }
+
     /// Mirror a track's clock state into the `tracks` row.
-    fn persist_track(&self, track_id: &TrackId) -> Result<(), String> {
+    fn persist_track(&mut self, track_id: &TrackId) {
         let Some(track) = self.tracks.get(track_id) else {
-            return Ok(()); // unknown track: nothing to mirror
+            return; // unknown track: nothing to mirror
         };
         let Some(db) = self.documents.db() else {
-            return Ok(()); // db-less store (embedded/test): nothing to persist to.
+            return; // db-less store (embedded/test): nothing to persist to.
         };
         // Playhead is forward-only from `Tick::ZERO`, so the i64 coordinate is
         // non-negative; `Some(..)` once the track exists (it has a real playhead).
@@ -568,24 +592,23 @@ impl BeatScheduler {
             score_context_id: Some(track.score_context),
             clock_kind: track.clock.kind_str().to_string(),
         };
-        db.lock().upsert_track(&row).map_err(|e| {
-            let msg = format!("beat: failed to persist track {}: {e}", track_id.as_str());
-            log::error!("{msg}");
-            msg
-        })
+        let saved = db.lock().upsert_track_with_period(&row, track.clock.period());
+        if let Err(e) = saved {
+            self.note_unsaved(format!("beat: failed to persist track {}: {e}", track_id.as_str()));
+        }
     }
 
     /// Mirror one context's binding into the `attachments` row — the durable copy a
-    /// fork or rotation successor inherits and a restart re-announces. db-less = no-op; write failure loud-but-tolerable.
-    fn persist_attachment(&self, track_id: &TrackId, context_id: ContextId) -> Result<(), String> {
+    /// fork or rotation successor inherits and a restart re-announces. db-less = no-op.
+    fn persist_attachment(&mut self, track_id: &TrackId, context_id: ContextId) {
         let Some(track) = self.tracks.get(track_id) else {
-            return Ok(());
+            return;
         };
         let Some(ac) = track.attached.get(&context_id) else {
-            return Ok(()); // not attached: nothing to mirror
+            return; // not attached: nothing to mirror
         };
         let Some(db) = self.documents.db() else {
-            return Ok(());
+            return;
         };
         let row = PersistedAttachment {
             track_id: track_id.as_str().to_string(),
@@ -594,14 +617,13 @@ impl BeatScheduler {
             rotate_every_phrases: ac.attachment.rotate.map(|c| c.every),
             ooda_armed: ac.attachment.ooda_armed,
         };
-        db.lock().upsert_attachment(&row).map_err(|e| {
-            let msg = format!(
+        let saved = db.lock().upsert_attachment(&row);
+        if let Err(e) = saved {
+            self.note_unsaved(format!(
                 "beat: failed to persist attachment {} / {context_id}: {e}",
                 track_id.as_str()
-            );
-            log::error!("{msg}");
-            msg
-        })
+            ));
+        }
     }
 
     /// Start or resume a track's clock (`generation` bump invalidates stale heap entries).
@@ -611,6 +633,8 @@ impl BeatScheduler {
             return;
         };
         if track.playing {
+            // A retry after a failed save must not report success unsaved.
+            self.persist_track(track_id);
             return;
         }
         track.playing = true;
@@ -621,7 +645,7 @@ impl BeatScheduler {
         let last = track.last_fire_scheduled;
         let next = track.clock.next_fire(last, now);
         self.heap.push(Reverse((next, track_id.clone(), generation)));
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
     }
 
     /// Publish a contentless `RENDER_FLUSH_MIME` cue to drop buffered speculation-lead
@@ -650,7 +674,7 @@ impl BeatScheduler {
         if let Some(ctx) = flush_ctx {
             self.publish_render_flush(ctx);
         }
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
     }
 
     /// `kj transport pause` — see [`Self::hold`].
@@ -679,7 +703,7 @@ impl BeatScheduler {
                 ),
             }
         }
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
     }
 
     /// Switch the track's beat driver, carrying over the current period.
@@ -703,7 +727,7 @@ impl BeatScheduler {
                 );
             }
         }
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
     }
 
     /// Apply an observer clock reference to the sender's track (drops stale >5s stamps).
@@ -776,7 +800,7 @@ impl BeatScheduler {
         {
             ac.attachment.ooda_armed = armed;
         }
-        let _ = self.persist_attachment(track_id, context_id);
+        self.persist_attachment(track_id, context_id);
     }
 
     /// Set (or clear) an attached context's rotate cadence in phrases (`0` -> `None`).
@@ -791,7 +815,7 @@ impl BeatScheduler {
         {
             ac.attachment.rotate = every.filter(|c| c.every > 0);
         }
-        let _ = self.persist_attachment(track_id, context_id);
+        self.persist_attachment(track_id, context_id);
     }
 
     /// Unbind a context from a track in memory only.
@@ -804,7 +828,7 @@ impl BeatScheduler {
             self.departed.insert((track_id.clone(), context_id), left.attachment);
         }
         // Persist playhead on detach so a rotation gap crash doesn't re-seed stale.
-        let _ = self.persist_track(track_id);
+        self.persist_track(track_id);
         let other = self
             .tracks
             .iter()
@@ -1189,7 +1213,7 @@ impl BeatScheduler {
             }
         }
         let cas = self.kernel.cas().clone();
-        let Some(mut cursor) = self.tracks.get(track_id).map(|t| t.cursor) else {
+        let Some((mut cursor, period)) = self.tracks.get(track_id).map(|t| (t.cursor, t.clock.period())) else {
             return;
         };
         let hw_before = cursor.high_water;
@@ -1200,6 +1224,7 @@ impl BeatScheduler {
             score_ctx,
             &mut cursor,
             &self.derivers,
+            period,
         );
         // Set when the SAME cell exhausts MATERIALIZE_RETRY_BUDGET and is skipped:
         // (skipped high_water index, last error). Surfaced once after the borrow ends.
@@ -1359,6 +1384,13 @@ impl BeatScheduler {
                     );
                     continue;
                 }
+            };
+            // A phrase that names no tempo plays at the track's.
+            let bytes = match (cref.mime.as_str(), std::str::from_utf8(&bytes)) {
+                (kaijutsu_audio::ABC_MIME, Ok(abc)) => {
+                    kaijutsu_abc::with_default_tempo(abc, period).into_owned().into_bytes()
+                }
+                _ => bytes,
             };
             rendered.push((cref.mime, bytes, render_instant(base, period, start, playhead), start));
         }
@@ -1677,6 +1709,27 @@ impl BeatScheduler {
 
     /// Apply one transport command synchronously (nonblocking; rc runs on the kernel runtime).
     fn apply_command(&mut self, command: BeatCommand) -> BeatAck {
+        self.unsaved = None;
+        // Delete reports its own write failures; the saves it makes on the
+        // way are of a track it then removes.
+        let deletes = matches!(command, BeatCommand::Delete { .. });
+        let detaches = matches!(command, BeatCommand::Detach { .. });
+        let ack = self.run_command(command);
+        let Some(failure) = self.unsaved.take().filter(|_| !deletes) else {
+            return ack;
+        };
+        let report = format!(
+            "the change is in effect but was not saved, so a kernel restart would lose it: {failure}"
+        );
+        match ack {
+            // A rotation detaches too, and must see the detach that happened.
+            Ok(_) if detaches => Ok(Some(report)),
+            Ok(_) => Err(report),
+            Err(refusal) => Err(refusal),
+        }
+    }
+
+    fn run_command(&mut self, command: BeatCommand) -> BeatAck {
         match command {
             BeatCommand::Attach { track, context_id, attachment, policy } => {
                 self.attach(track, context_id, attachment, policy).map(|()| None)
@@ -1823,6 +1876,8 @@ impl BeatScheduler {
             if live_attachments.is_empty() {
                 continue;
             }
+            // An attach reads the stored period; this policy only seeds a track
+            // with no row.
             let policy = BeatPolicy {
                 period: Duration::from_millis(row.period_ms),
                 beats_per_phrase: row.beats_per_phrase,
@@ -2957,7 +3012,8 @@ mod tests {
             ))
             .unwrap();
         }
-        let abc = "X:1\nK:C\nCDEF|\n"; // what ValidAbc resolves to
+        // What ValidAbc resolves to, at the track's one beat per second.
+        let abc = "X:1\nQ:1/4=60\nK:C\nCDEF|\n";
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -2986,13 +3042,108 @@ mod tests {
                 );
                 match cue.payload {
                     kaijutsu_audio::CuePayload::Inline(bytes) => {
-                        assert_eq!(bytes, abc.as_bytes(), "the resolved ABC rides inline");
+                        assert_eq!(bytes, abc.as_bytes(), "the resolved ABC rides inline, at the track's tempo");
                     }
                     other => panic!("expected Inline payload, got {other:?}"),
                 }
             }
             other => panic!("expected RenderCue, got {other:?}"),
         }
+    }
+
+    /// Commits the ABC named in its params.
+    struct GivenAbc;
+    impl Resolver for GivenAbc {
+        fn id(&self) -> ResolverId { ResolverId::new("given_abc") }
+        fn estimate_cost(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> Duration { Duration::ZERO }
+        fn compute_basis(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> ContextHash { ContextHash::of(b"stable") }
+        fn resolve(&self, params: &serde_json::Value, _: &dyn ResolverCtx) -> kaijutsu_hyoushigi::ResolveFuture {
+            let abc = params.as_str().unwrap().to_string();
+            Box::pin(std::future::ready(Ok(Resolution::new(abc, "text/vnd.abc"))))
+        }
+    }
+
+    /// Microseconds per quarter note named by a MIDI event or file.
+    fn midi_tempo(bytes: &[u8]) -> u32 {
+        let at = bytes.windows(3).position(|w| w == [0xFF, 0x51, 0x03]).expect("a tempo");
+        u32::from_be_bytes([0, bytes[at + 3], bytes[at + 4], bytes[at + 5]])
+    }
+
+    #[tokio::test]
+    async fn a_phrase_without_a_tempo_plays_at_the_tracks_tempo() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let track = TrackId::solo();
+        let timeline = kernel.arm_track_timeline(
+            track.clone(),
+            TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(0) },
+            Tick::ZERO,
+        );
+        let plain = "X:1\nL:1/4\nK:C\nCDEF|\n";
+        let named = "X:1\nL:1/4\nQ:1/4=150\nK:C\nCDEF|\n";
+        {
+            let mut g = timeline.lock();
+            g.register_resolver(Box::new(GivenAbc));
+            for (tick, abc) in [(1, plain), (2, named), (3, plain)] {
+                g.schedule(Cell::deferred_on(
+                    Span::instant(Tick::new(tick)),
+                    Recipe {
+                        resolver: ResolverId::new("given_abc"),
+                        params: serde_json::json!(abc),
+                        query: ContextQuery::default(),
+                        fallback: Fallback::Skip,
+                    },
+                    track.clone(),
+                    PrincipalId::beat(),
+                ))
+                .unwrap();
+            }
+        }
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        // 90 BPM.
+        let period = Duration::from_micros(666_666);
+        let policy = BeatPolicy { period, beats_per_phrase: 1_000_000 };
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        let score = sched.score_context(&track);
+        let mut sub = kernel.block_flows().subscribe("block.render_cue");
+        let base = Instant::now();
+        sched.play(&track, base);
+        sched.fire_due(base + period);
+        sched.fire_due(base + period * 2);
+        sched.set_tempo(&track, Duration::from_millis(500));
+        sched.fire_due(base + period * 3);
+
+        let mut cues = Vec::new();
+        while let Some(msg) = sub.try_recv() {
+            if let BlockFlow::RenderCue { cue, .. } = msg.payload
+                && let kaijutsu_audio::CuePayload::Inline(bytes) = cue.payload
+            {
+                cues.push(String::from_utf8(bytes).unwrap());
+            }
+        }
+        // What a sink reads from each cue, as it parses it.
+        let played: Vec<u32> = cues
+            .iter()
+            .map(|abc| {
+                let tune = kaijutsu_abc::parse(abc).value.remove(0);
+                let events = kaijutsu_abc::midi::events(&tune, &Default::default());
+                midi_tempo(&events.iter().find(|e| e.data.starts_with(&[0xFF, 0x51])).unwrap().data)
+            })
+            .collect();
+        assert_eq!(played, [666_666, 400_000, 500_000], "live playback: {cues:?}");
+
+        let stored: Vec<u32> = documents
+            .block_snapshots(score)
+            .unwrap()
+            .iter()
+            .filter(|b| b.role == kaijutsu_types::Role::Asset)
+            .map(|b| {
+                let hash = b.content.parse().unwrap();
+                midi_tempo(&kaijutsu_cas::ContentStore::retrieve(kernel.cas().as_ref(), &hash).unwrap().unwrap())
+            })
+            .collect();
+        assert_eq!(stored, [666_666, 400_000, 500_000], "stored artifacts");
     }
 
     /// A resolver that commits a fixed, structurally-valid Shape A clip record
@@ -3729,13 +3880,23 @@ mod tests {
         kaijutsu_kernel::block_store::DbHandle,
         ContextId,
     ) {
+        db_backed_kernel_and_docs_in(kaijutsu_kernel::kernel_db::KernelDb::temporary().unwrap()).await
+    }
+
+    async fn db_backed_kernel_and_docs_in(
+        db: kaijutsu_kernel::kernel_db::KernelDb,
+    ) -> (
+        Arc<Kernel>,
+        SharedBlockStore,
+        kaijutsu_kernel::block_store::DbHandle,
+        ContextId,
+    ) {
         use kaijutsu_kernel::block_store::shared_block_store_with_db;
-        use kaijutsu_kernel::kernel_db::{ContextRow, KernelDb};
+        use kaijutsu_kernel::kernel_db::ContextRow;
         use kaijutsu_types::ContextState;
 
         let kernel = Arc::new(Kernel::new_ephemeral("test").await);
-        let db: kaijutsu_kernel::block_store::DbHandle =
-            Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()));
+        let db: kaijutsu_kernel::block_store::DbHandle = Arc::new(parking_lot::Mutex::new(db));
         let principal = PrincipalId::new();
         let ctx = ContextId::new();
         let ws_id = {
@@ -4494,6 +4655,161 @@ mod tests {
         db.lock().archive_context(ctx).unwrap();
         sched.fire_rotate(&track_id, ctx);
         assert!(sched.track_of(ctx).is_none(), "an archived context is not attached again");
+    }
+
+    /// Make every write to the tracks and attachments tables of the database at
+    /// `path` fail, as a full disk would. Reads keep working.
+    fn refuse_saves(path: &std::path::Path) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        for table in ["tracks", "attachments"] {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER refuse_{table}_{op} BEFORE {op} ON {table}
+                     BEGIN SELECT RAISE(ABORT, 'save refused'); END;"
+                ))
+                .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kj_transport_reports_a_track_it_could_not_save() {
+        use kaijutsu_kernel::kj::KjCaller;
+        use kaijutsu_kernel::invocation::Invocation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        let (kernel, documents, db, ctx) =
+            db_backed_kernel_and_docs_in(kaijutsu_kernel::kernel_db::KernelDb::open(&path).unwrap()).await;
+        let dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new(
+            kernel.drift().clone(),
+            documents.clone(),
+            db.clone(),
+            kernel.clone(),
+        ));
+        dispatcher.set_self_arc();
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let track = TrackId::new("bass").unwrap();
+        sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        kernel.set_beat_ingress(tx);
+        refuse_saves(&path);
+
+        let principal = PrincipalId::new();
+        let mut caller = KjCaller::new(Invocation::new(principal, Some(ctx), kaijutsu_types::SessionId::new()));
+        caller.privileged = true;
+        let commands = async {
+            for line in [
+                "play --track bass",
+                // Already playing: the retry must not claim the save worked.
+                "play --track bass",
+                "tempo 90 --track bass",
+                "pause --track bass",
+                "stop --track bass",
+                "clock modeled --track bass",
+                "ooda off --track bass",
+                "rotate --every 4 --track bass",
+                "attach --track bass",
+                "detach --track bass",
+            ] {
+                let argv: Vec<String> = std::iter::once("transport")
+                    .chain(line.split(' '))
+                    .map(str::to_string)
+                    .collect();
+                let result = dispatcher.dispatch(&argv, &caller).await;
+                assert!(!result.is_ok(), "{line} claimed success: {}", result.message());
+                assert!(
+                    result.message().contains("not saved") && result.message().contains("save refused"),
+                    "{line}: {}",
+                    result.message()
+                );
+            }
+        };
+        tokio::select! {
+            _ = sched.run(rx) => panic!("the scheduler stopped"),
+            _ = commands => {}
+        }
+    }
+
+    /// `kj transport <line>` as the context's own privileged caller.
+    async fn transport(dispatcher: &kaijutsu_kernel::KjDispatcher, ctx: ContextId, line: &str) -> String {
+        let principal = PrincipalId::new();
+        let invocation = kaijutsu_kernel::invocation::Invocation::new(
+            principal, Some(ctx), kaijutsu_types::SessionId::new(),
+        );
+        let mut caller = kaijutsu_kernel::kj::KjCaller::new(invocation);
+        caller.privileged = true;
+        let argv: Vec<String> =
+            std::iter::once("transport").chain(line.split(' ')).map(str::to_string).collect();
+        let result = dispatcher.dispatch(&argv, &caller).await;
+        assert!(result.is_ok(), "{line}: {}", result.message());
+        result.message().to_string()
+    }
+
+    /// The BPM column of the `bass` row of `kj transport list`.
+    fn listed_bpm(table: &str) -> String {
+        let at = table.lines().next().unwrap().split_whitespace().position(|h| h == "BPM").unwrap();
+        let row = table.lines().find(|l| l.starts_with("bass")).expect("a bass row");
+        row.split_whitespace().nth(at).unwrap().to_string()
+    }
+
+    /// The clock, the stored row and `kj transport list` all keep the tempo
+    /// that was set, across a restart too.
+    #[tokio::test]
+    async fn a_tempo_is_played_stored_and_listed_as_set() {
+        let track = TrackId::new("bass").unwrap();
+        for bpm in [130u64, 174] {
+            let exact = Duration::from_nanos((60_000_000_000f64 / bpm as f64).round() as u64);
+            let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
+            let dispatcher_for = |kernel: &Arc<Kernel>| {
+                let dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new(
+                    kernel.drift().clone(),
+                    documents.clone(),
+                    db.clone(),
+                    kernel.clone(),
+                ));
+                dispatcher.set_self_arc();
+                dispatcher
+            };
+            let dispatcher = dispatcher_for(&kernel);
+            let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+            sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            kernel.set_beat_ingress(tx);
+            let live = tokio::select! {
+                _ = sched.run(rx) => panic!("the scheduler stopped"),
+                table = async {
+                    transport(&dispatcher, ctx, &format!("tempo {bpm} --track bass")).await;
+                    transport(&dispatcher, ctx, "list").await
+                } => table,
+            };
+            assert_eq!(listed_bpm(&live), bpm.to_string(), "{live}");
+
+            // A new kernel holds no live track: it reads the stored row.
+            let cold = Arc::new(Kernel::new_ephemeral("restarted").await);
+            let dormant = transport(&dispatcher_for(&cold), ctx, "list").await;
+            assert_eq!(listed_bpm(&dormant), bpm.to_string(), "{dormant}");
+            let mut restarted = BeatScheduler::new(cold, documents.clone());
+            restarted.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+            assert_eq!(restarted.snapshot_tracks()[0].period, exact, "{bpm} BPM");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_does_not_stop_the_beat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        let (kernel, documents, _db, ctx) =
+            db_backed_kernel_and_docs_in(kaijutsu_kernel::kernel_db::KernelDb::open(&path).unwrap()).await;
+        let mut sched = BeatScheduler::new(kernel, documents);
+        let track = TrackId::new("bass").unwrap();
+        sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+        refuse_saves(&path);
+        let now = Instant::now();
+        sched.play(&track, now);
+        sched.fire_due(now + Duration::from_secs(1));
+        assert!(sched.snapshot_tracks()[0].playing);
+        assert_eq!(sched.snapshot_tracks()[0].beat_count, 1);
     }
 
     /// A move to a new track that fails leaves the context on its old track,

@@ -1019,7 +1019,10 @@ CREATE TABLE IF NOT EXISTS tracks (
     -- Opt-in restart recovery (`kj transport autostart on`): when 1 and
     -- `playing = 1`, the beat scheduler re-attaches live contexts and resumes
     -- the clock on boot. Default 0 keeps ordinary and musician tracks dormant.
-    autostart         INTEGER NOT NULL DEFAULT 0
+    autostart         INTEGER NOT NULL DEFAULT 0,
+    -- The beat period in nanoseconds. `period_ms` holds it rounded to whole
+    -- milliseconds, and is read only where this column is NULL.
+    period_ns         INTEGER
 );
 
 -- ── Attachments (context → track binding — docs/tracks.md §2+3) ─

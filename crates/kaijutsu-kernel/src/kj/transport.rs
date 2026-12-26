@@ -456,18 +456,17 @@ impl KjDispatcher {
                                 .to_string(),
                         );
                     };
-                    // A BPM above the 1 ms beat floor truncates to a zero period under
-                    // integer division, and a zero period spins `fire_due` forever
-                    // (it re-pushes the same instant and never advances past `now`),
-                    // freezing the whole transport thread. Reject loudly rather than
-                    // silently clamp — a sub-millisecond beat is never what was meant.
+                    // A period near zero spins `fire_due` without advancing past
+                    // `now`, freezing the whole transport thread. Reject loudly
+                    // rather than silently clamp — a sub-millisecond beat is never
+                    // what was meant.
                     if bpm > 60_000 {
                         return KjResult::Err(format!(
                             "kj transport tempo: {bpm} BPM exceeds the 1 ms beat floor (max 60000); \
                              a sub-millisecond period would freeze the beat scheduler"
                         ));
                     }
-                    let period = Duration::from_millis(60_000 / bpm);
+                    let period = crate::hyoushigi::period_for_bpm(bpm);
                     let track = match self.resolve_track_for_ctx(track_name, ctx) {
                         Ok(t) => t,
                         Err(e) => return KjResult::Err(e),
@@ -578,6 +577,8 @@ impl KjDispatcher {
                 }
             };
 
+        let detaches = matches!(cmd, BeatCommand::Detach { .. });
+
         // Send and AWAIT the scheduler's verdict so the report reflects what
         // actually happened — not a blind "playing" after a fire-and-forget send
         // that the scheduler silently dropped on an un-attached context.
@@ -588,6 +589,8 @@ impl KjDispatcher {
             );
         };
         match ack_rx.await {
+            // The context is detached, but the track's row was not written.
+            Ok(Ok(Some(reason))) if detaches => KjResult::Err(format!("kj transport: {reason}")),
             // `detail` is `Some(..)` only for a command that carries extra
             // success info the caller couldn't otherwise learn — today,
             // `Delete`'s tombstone name (the scheduler computed it inside the
@@ -711,14 +714,15 @@ impl KjDispatcher {
                 Some(_) => TrackListState::Stopped,
                 None => TrackListState::Dormant,
             };
-            // Effective period: live wins, else persisted. BPM is the integer
-            // inverse (matching `tempo`'s `period = 60000/bpm`); 0 ms → 0 (never
-            // divide by zero — a corrupt row would already have been rejected).
-            let period_ms = live
-                .map(|l| l.period.as_millis() as u64)
-                .or_else(|| pers.map(|p| p.period_ms))
-                .unwrap_or(0);
-            let bpm = 60_000u64.checked_div(period_ms).unwrap_or(0);
+            // Effective period: live wins, else persisted.
+            let period = match live {
+                Some(l) => Some(l.period),
+                None => match self.kernel_db().lock().track_period(id) {
+                    Ok(period) => period,
+                    Err(e) => return KjResult::Err(format!("kj transport list: reading track {id}: {e}")),
+                },
+            };
+            let bpm = period.map_or(0, crate::hyoushigi::bpm_for_period);
             let beats_per_phrase = live
                 .map(|l| l.beats_per_phrase)
                 .or_else(|| pers.map(|p| p.beats_per_phrase))
@@ -965,14 +969,13 @@ impl KjDispatcher {
         };
 
         // 2. Resolve the policy (real tempo/cadence on a restart; else musician default).
-        let policy = db
-            .get_track(track.as_str())
-            .map_err(|e| format!("kj transport attach: reading track: {e}"))?
-            .map(|t| BeatPolicy {
-                period: Duration::from_millis(t.period_ms),
-                beats_per_phrase: t.beats_per_phrase,
-            })
-            .unwrap_or_else(BeatPolicy::musician_default);
+        let read = |e| format!("kj transport attach: reading track: {e}");
+        let row = db.get_track(track.as_str()).map_err(read)?;
+        let period = db.track_period(track.as_str()).map_err(read)?;
+        let policy = match row.zip(period) {
+            Some((t, period)) => BeatPolicy { period, beats_per_phrase: t.beats_per_phrase },
+            None => BeatPolicy::musician_default(),
+        };
 
         // 3. Resolve the attachment (persisted row → musician default, then CLI wins).
         let persisted = db
