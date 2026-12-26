@@ -1214,11 +1214,13 @@ impl FileDocumentCache {
         let disk_attr = self.vfs.getattr(vfs_path).await.ok();
         let disk_generation = disk_attr.as_ref().map(|a| a.generation);
         // `getattr` stamps a link, not its target, so a link's target is
-        // judged by content. A target that cannot be read counts as changed.
+        // judged by content. A target that cannot be read, or a buffer with no
+        // record of the text it came from, counts as changed.
         let target_moved = match (&disk_attr, &base_hash) {
             (Some(attr), Some(base)) if attr.kind.is_symlink() => {
                 self.read_disk_text(path).await.map_or(true, |disk| text_hash(&disk) != *base)
             }
+            (Some(attr), None) => attr.kind.is_symlink(),
             _ => false,
         };
         // Combine sticky flag with live check since LocalBackend mtime-based generations can step backward.
@@ -1818,6 +1820,37 @@ mod tests {
 
         vfs.write_all(p("/linked/target.md"), b"theirs").await.unwrap();
 
+        let outcome = cache.flush_one_guarded("/linked/view.md", false).await;
+        assert!(matches!(outcome, Err(FlushError::DiskChanged { .. })), "{outcome:?}");
+        assert_eq!(vfs.read_all(p("/linked/target.md")).await.unwrap(), b"theirs");
+        cache.flush_one_guarded("/linked/view.md", true).await.unwrap();
+        assert_eq!(vfs.read_all(p("/linked/target.md")).await.unwrap(), b"mine");
+    }
+
+    /// A buffer recovered from a swap with no record of the disk text it came
+    /// from cannot vouch for a link's target, so only `:w!` writes it.
+    #[tokio::test]
+    async fn a_recovered_link_buffer_with_no_base_counts_as_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/linked", crate::vfs::LocalBackend::new(root.path())).await;
+        let blocks = shared_block_store(PrincipalId::system());
+        let db = tmp_db();
+        let open = || FileDocumentCache::with_buffers(
+            blocks.clone(), vfs.clone(), db.clone(), BuffersDb::open_in_memory().unwrap(),
+        );
+        vfs.write_all(p("/linked/target.md"), b"before").await.unwrap();
+        vfs.symlink(p("/linked/view.md"), p("target.md")).await.unwrap();
+        let first = open();
+        first.try_read_content("/linked/view.md").await.unwrap();
+        first.create_or_replace("/linked/view.md", "mine", PrincipalId::system()).await.unwrap();
+        first.mark_dirty("/linked/view.md").unwrap();
+        vfs.write_all(p("/linked/target.md"), b"theirs").await.unwrap();
+
+        // A cold cache whose buffers.db lost the row.
+        let cache = open();
+        assert_eq!(cache.try_read_content("/linked/view.md").await.unwrap(), "mine");
+        cache.acknowledge_swap("/linked/view.md");
         let outcome = cache.flush_one_guarded("/linked/view.md", false).await;
         assert!(matches!(outcome, Err(FlushError::DiskChanged { .. })), "{outcome:?}");
         assert_eq!(vfs.read_all(p("/linked/target.md")).await.unwrap(), b"theirs");
