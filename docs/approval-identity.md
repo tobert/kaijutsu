@@ -297,9 +297,11 @@ One user message of named sections, in this order, the ones that change least fi
 | `# Transcript` | One JSON line per block, described below |
 | `# Recent commands` | The context's latest ten gated submissions, oldest first: how long ago, the decision and who made it, how it ended, and the text, shortened and marked when long. Bumps are listed without text, which is not kept |
 | `# Submission` | The command, and the shell tool's `stdin` |
-| `# Resolved by the kernel` | What each command name runs, the paths and redirect targets with their mounts, the value of `PATH` and of each variable the command names, and repository facts for `git commit` and `git push` |
+| `# Resolved by the kernel` | What each command name runs, the paths and redirect targets with their mounts, the value of `PATH`, of each variable the command or a shown script names, and of each set variable that loads code (`LD_PRELOAD`, `BASH_ENV` and the like), and repository facts for `git commit` and `git push` |
 | `# Script: <path>` | One per program text |
 | `# Not shown` | Each thing left out and why; absent when nothing is |
+
+A script is shown whether a word names its file or a host program's name finds it, outside the system's program directories, and so is the file `BASH_ENV` names. What runs and is not shown gets one line under `# Not shown`: a binary named by path or planted beside the work, a program not known to treat files as data that is given one, a Makefile or package.json its tool reads, and a script an earlier program may change first. A judge's allow holds the run to the values of the variables above, set or unset.
 
 A context bound to a remote workspace runs its programs through kaishd, so for such a command `# Stated bounds` says that, with the workspace root there, whether it may run programs, how the provider says it is confined, or that it is offline and the command cannot run now. No script is read from the kernel's host for it; each is named under `# Not shown`. Today the gate refuses a bound context's command that no rule allows before any judge is asked, so this is what a judge would read.
 

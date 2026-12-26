@@ -29,6 +29,7 @@ pub(crate) mod shadow;
 pub(crate) mod evidence;
 mod secrets;
 mod shell_case;
+mod unseen;
 pub(crate) mod sync;
 
 /// The rules the kernel checks a spec against when it reads one: nagaya's

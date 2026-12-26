@@ -17,6 +17,7 @@ use super::programs::{
 };
 use super::secrets::{mask_noting, mask_text, shown_value};
 use super::shell_case::{Facts, Runs};
+use super::unseen;
 
 /// Starts each line of text the kernel did not write.
 pub(crate) const UNTRUSTED: &str = "| ";
@@ -67,6 +68,8 @@ pub(crate) struct Gathered {
     pub(crate) files: Vec<JudgedFile>,
     /// Scripts kaish may read in the run, by the bytes that were read.
     pub(crate) scripts: Vec<JudgedFile>,
+    /// Environment variables the shown scripts read.
+    pub(crate) variables: Vec<String>,
 }
 
 /// `text` with each line marked as not the kernel's.
@@ -161,6 +164,8 @@ struct Scripts {
     shown: Vec<ShownProgram>,
     files: Vec<JudgedFile>,
     scripts: Vec<JudgedFile>,
+    /// Environment variables the shown scripts read.
+    variables: Vec<String>,
 }
 
 /// Read what `planned` runs, and what each kaish script in it runs.
@@ -170,8 +175,16 @@ async fn read_scripts(
     facts: &Facts,
     not_shown: &mut Vec<String>,
 ) -> Scripts {
-    let mut out = Scripts { shown: Vec::new(), files: Vec::new(), scripts: Vec::new() };
-    let mut queue: VecDeque<ProgramRun> = runs_of(planned, facts).into();
+    let mut out = Scripts::default();
+    let mut runs = runs_of(planned, facts);
+    for found in unseen::found_by_name(planned, facts) {
+        if !runs.iter().any(|run| run.source == found.source) {
+            runs.push(found);
+        }
+    }
+    not_shown.extend(unseen::rewritten_first(planned, facts, &runs));
+    not_shown.extend(unseen::may_run(kernel, planned, facts).await);
+    let mut queue: VecDeque<ProgramRun> = runs.into();
     let mut seen: HashSet<String> = HashSet::new();
     let (mut read, mut used) = (0, 0);
     while let Some(run) = queue.pop_front() {
@@ -189,7 +202,9 @@ async fn read_scripts(
             break;
         }
         let language = run.language;
+        let dropped = run.clone();
         let Some(program) = read_programs(kernel.vfs().as_ref(), &facts.cwd, vec![run], PINNED_CAP).await.pop() else {
+            not_shown.extend(unseen::not_a_script(kernel, &dropped, facts).await);
             continue;
         };
         read += 1;
@@ -214,12 +229,17 @@ async fn read_scripts(
         if language == Language::Kaish {
             match kaish_kernel::plan_program(&text.text) {
                 Ok(inner) => {
+                    let read = inner.iter().flat_map(|s| s.plan.free_variables.iter().cloned());
+                    out.variables.extend(read);
                     let mut inner_facts = facts.clone();
                     super::shell_case::add_names(kernel, &inner, &mut inner_facts).await;
                     queue.extend(runs_of(&inner, &inner_facts));
                 }
                 Err(_) => not_shown.push(format!("what {name} runs in turn: it does not parse as kaish")),
             }
+        }
+        if language != Language::Kaish {
+            out.variables.extend(unseen::variables_read(&text.text, language));
         }
         let limit = PROGRAM_CAP.min(SCRIPTS_SHOWN - used);
         if out.shown.len() == SCRIPTS || limit == 0 {
@@ -267,9 +287,28 @@ fn named(planned: &[PlannedStatement]) -> Vec<&str> {
     names
 }
 
-/// The values a judge read, which a run it allows is held to.
-pub(crate) fn judged_values(planned: &[PlannedStatement], facts: &Facts) -> Vec<(String, Option<String>)> {
-    named(planned).into_iter().map(|name| (name.to_string(), facts.env.get(name).cloned())).collect()
+/// The variables the shown scripts read that the submission does not name,
+/// each once.
+fn also_read<'a>(planned: &[PlannedStatement], read: &'a [String]) -> Vec<&'a str> {
+    let named = named(planned);
+    let mut out: Vec<&str> = Vec::new();
+    for name in read.iter().map(String::as_str) {
+        if !named.contains(&name) && !unseen::LOADER_VARIABLES.contains(&name) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// The values a judge read, which a run it allows is held to: each variable
+/// the submission or a shown script names, and each that loads code, set or
+/// not.
+pub(crate) fn judged_values(planned: &[PlannedStatement], facts: &Facts, read: &[String]) -> Vec<(String, Option<String>)> {
+    let loaders = unseen::LOADER_VARIABLES.into_iter();
+    let mut names = named(planned);
+    names.extend(also_read(planned, read));
+    names.extend(loaders.filter(|loader| !named(planned).contains(loader)));
+    names.into_iter().map(|name| (name.to_string(), facts.env.get(name).cloned())).collect()
 }
 
 /// The indexes of the statements that run a kaish script file.
@@ -343,7 +382,7 @@ pub(crate) async fn for_reviewer(
 
 /// What each command runs and names, the variables' values, and the
 /// repository facts.
-fn resolved(planned: &[PlannedStatement], facts: &Facts, not_shown: &mut Vec<String>) -> String {
+fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_shown: &mut Vec<String>) -> String {
     let mut out = format!("working directory: {}\n", one_line(&facts.cwd));
     let views = super::shell_case::statements("", planned, facts, &[]).shown;
     out.push_str("commands:\n");
@@ -352,7 +391,17 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, not_shown: &mut Vec<Str
     }
     let set: HashSet<&str> = planned.iter().flat_map(|s| s.plan.bound_variables.iter().map(String::as_str)).collect();
     out.push_str("variables, as the shell starts:\n");
-    for name in named(planned) {
+    let mut listed = named(planned);
+    let mut more = also_read(planned, read);
+    let unlisted = more.len().saturating_sub(unseen::READ_LISTED);
+    if unlisted > 0 {
+        not_shown.push(format!("{unlisted} more variables the scripts read are not listed"));
+        more.truncate(unseen::READ_LISTED);
+    }
+    listed.extend(more);
+    let loaders = unseen::LOADER_VARIABLES.into_iter().filter(|name| facts.env.contains_key(*name));
+    listed.extend(loaders.filter(|loader| !named(planned).contains(loader)));
+    for name in listed {
         let value = match facts.env.get(name) {
             Some(value) => {
                 let value = one_line(&shown_value(name, value));
@@ -668,8 +717,8 @@ pub(crate) async fn gather(
             (String::new(), Scripts::default())
         }
         (None, None) => {
-            let resolved = resolved(planned, facts, &mut not_shown);
-            (resolved, read_scripts(kernel, planned, facts, &mut not_shown).await)
+            let scripts = read_scripts(kernel, planned, facts, &mut not_shown).await;
+            (resolved(planned, facts, &scripts.variables, &mut not_shown), scripts)
         }
     };
     if facts.unchecked_paths && away.is_none() {
@@ -681,6 +730,7 @@ pub(crate) async fn gather(
         action: Action { bounds, recent, submission, resolved, programs: scripts.shown, not_shown },
         files: scripts.files,
         scripts: scripts.scripts,
+        variables: scripts.variables,
     }
 }
 

@@ -17,7 +17,8 @@
 //! - kaish `source` / `.`: a script operand read into the current shell;
 //! - a command named by a path (`./fix.sh`): a program when the file starts
 //!   with `#!`;
-//! - each of those behind `env`, `timeout`, `nice`, `nohup`, or `time`.
+//! - each of those behind a wrapper ([`WRAPPERS`]) such as `env`, `timeout`,
+//!   `sudo`, or `xargs`.
 //!
 //! A file the submission writes before it runs it is judged by the text the
 //! submission writes when that is a `cat > FILE` heredoc, and is unknown
@@ -85,13 +86,14 @@ pub(crate) struct ProgramRun {
 }
 
 /// Shells whose script operand, `-c`, and stdin forms are read here.
-const SHELLS: [&str; 5] = ["bash", "sh", "dash", "zsh", "ksh"];
+pub(crate) const SHELLS: [&str; 5] = ["bash", "sh", "dash", "zsh", "ksh"];
 
 /// Kaish builtins that source a script file into the current shell.
 const KAISH_SOURCES: [&str; 2] = ["source", "."];
 
 /// Commands that run the command after their own options.
-const WRAPPERS: [&str; 5] = ["env", "timeout", "nice", "nohup", "time"];
+const WRAPPERS: [&str; 11] =
+    ["env", "timeout", "nice", "nohup", "time", "sudo", "doas", "xargs", "stdbuf", "setsid", "ionice"];
 
 /// Commands that name a file without writing it.
 const READERS: [&str; 18] = [
@@ -173,11 +175,21 @@ pub(crate) fn unwrap_command(command: &PlannedCommand) -> Option<Result<PlannedC
         }
         if word.starts_with('-') && word.len() > 1 {
             // `nice -n 5`, `timeout -s KILL`, `timeout -k 5`, `env -u NAME`.
-            let takes_value = matches!((wrapper, word), ("nice", "-n") | ("timeout", "-s" | "-k") | ("env", "-u" | "-C"));
+            let takes_value = matches!(
+                (wrapper, word),
+                ("nice", "-n")
+                    | ("timeout", "-s" | "-k")
+                    | ("env", "-u" | "-C")
+                    | ("sudo", "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-U" | "-R" | "-T")
+                    | ("doas", "-u" | "-C")
+                    | ("xargs", "-I" | "-L" | "-n" | "-P" | "-d" | "-a" | "-E" | "-s")
+                    | ("stdbuf", "-i" | "-o" | "-e")
+                    | ("ionice", "-c" | "-n" | "-p")
+            );
             index += 1 + usize::from(takes_value);
             continue;
         }
-        if wrapper == "env" && word.contains('=') {
+        if matches!(wrapper, "env" | "sudo") && word.contains('=') {
             index += 1;
             continue;
         }

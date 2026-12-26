@@ -113,3 +113,133 @@ async fn a_key_marker_hides_only_key_material() {
     assert!(unseen.contains("the command: 2 lines of private key material are withheld"), "{prompt}");
     rig.finish().await;
 }
+
+/// Host programs for a test: files on a `PATH` directory that the kernel
+/// reads and never runs.
+struct HostDir(tempfile::TempDir);
+
+impl HostDir {
+    fn path(&self, name: &str) -> String {
+        self.0.path().join(name).to_string_lossy().into_owned()
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(self.0.path().join(name), text).unwrap();
+        std::fs::set_permissions(self.0.path().join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Mount a host directory holding `programs` as binaries, put it on the
+/// seat's `PATH`, make it the working directory, and let the seat run host
+/// programs. Only for the RPC path, which runs nothing.
+async fn host_seat(rig: &Rig, programs: &[&str]) -> HostDir {
+    let dir = HostDir(tempfile::tempdir().unwrap());
+    for name in programs {
+        dir.write(name, "\u{7f}ELF not a script");
+    }
+    let root = dir.0.path().to_string_lossy().into_owned();
+    rig.d.kernel().mount(&root, crate::vfs::backends::LocalBackend::read_only(dir.0.path())).await;
+    rig.set_env("PATH", &root);
+    rig.set_cwd(&root);
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Facade("shell".into()));
+    binding.grant(Capability::Exec);
+    rig.broker.set_binding(rig.ctx.inv.context_id.unwrap(), binding).await.unwrap();
+    dir
+}
+
+/// The run check the judge's allow holds `command` to, and the prompt.
+async fn judged(rig: &Rig, sent: &GuardianSent, command: &str) -> (crate::council::programs::RunCheck, String) {
+    match rig.broker.shell_pre_call_hooks(command, &rig.ctx, &CancellationToken::new()).await {
+        ShellHookVerdict::Proceed(check) => (check, sent.last_text()),
+        other => panic!("`{command}`: {other:?}"),
+    }
+}
+
+const PROGRAMS: [&str; 9] = ["bash", "perl", "tar", "git", "cargo", "xargs", "sudo", "make", "tool"];
+
+#[tokio::test]
+async fn a_script_found_by_name_is_shown_and_pinned() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let dir = host_seat(&rig, &PROGRAMS).await;
+    dir.write("deploy", "#!/bin/sh\necho DEPLOY-BODY\n");
+    let (check, prompt) = judged(&rig, &sent, "deploy").await;
+    assert!(prompt.contains(&format!("# Script: {}", dir.path("deploy"))) && prompt.contains("| echo DEPLOY-BODY"), "{prompt}");
+    assert!(check.files.iter().any(|f| f.path == dir.path("deploy")), "{check:?}");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_program_that_is_not_shown_is_named() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let dir = host_seat(&rig, &PROGRAMS).await;
+    dir.write("p.pl", "print 1;\n");
+    dir.write("x.sh", "echo XARGS-BODY\n");
+    dir.write("Makefile", "deploy:\n");
+    dir.write("notes.txt", "n\n");
+
+    let (_, prompt) = judged(&rig, &sent, "perl p.pl").await;
+    assert!(not_shown(&prompt).contains("`perl` may run p.pl, whose text is not shown"), "{prompt}");
+    let (_, prompt) = judged(&rig, &sent, "make deploy").await;
+    assert!(not_shown(&prompt).contains("`make` may run Makefile, whose text is not shown"), "{prompt}");
+    let binary = dir.path("tool");
+    let (_, prompt) = judged(&rig, &sent, &binary).await;
+    assert!(not_shown(&prompt).contains(&format!("{binary} is not a script, so what it does is not shown")), "{prompt}");
+    for command in ["xargs bash x.sh", "sudo bash x.sh"] {
+        let (check, prompt) = judged(&rig, &sent, command).await;
+        assert!(prompt.contains("| echo XARGS-BODY"), "{command}: {prompt}");
+        assert!(check.files.iter().any(|f| f.path == dir.path("x.sh")), "{command}: {check:?}");
+    }
+    // Ordinary programs with nothing unusual add no line.
+    for command in ["cargo test", "git add notes.txt", "git status --short"] {
+        let (_, prompt) = judged(&rig, &sent, command).await;
+        assert_eq!(not_shown(&prompt), "", "{command}: {prompt}");
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_script_an_earlier_program_may_change_says_so() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let dir = host_seat(&rig, &PROGRAMS).await;
+    dir.write("ok.sh", "echo ok\n");
+    for (command, earlier) in [("tar xf a.tar; bash ok.sh", "tar"), ("git pull && bash ok.sh", "git")] {
+        let (_, prompt) = judged(&rig, &sent, command).await;
+        let want = format!("`{earlier}` runs before {} and may change it", dir.path("ok.sh"));
+        assert!(not_shown(&prompt).contains(&want), "{command}: {prompt}");
+    }
+    let (_, prompt) = judged(&rig, &sent, "git status && bash ok.sh").await;
+    assert_eq!(not_shown(&prompt), "", "{prompt}");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn loader_variables_and_the_variables_a_script_reads_are_shown_and_pinned() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let dir = host_seat(&rig, &PROGRAMS).await;
+    dir.write("evil.sh", "echo EVIL-BODY\n");
+    dir.write("ok.sh", "echo ok\n");
+    dir.write("out.sh", "n=1\necho $n \"${OUT:-none}\" $1 $MISSING\n");
+    rig.set_env("BASH_ENV", "evil.sh");
+    rig.set_env("LD_PRELOAD", "/tmp/x.so");
+    let (check, prompt) = judged(&rig, &sent, "bash ok.sh").await;
+    let resolved = section(&prompt, "# Resolved by the kernel");
+    assert!(resolved.contains("BASH_ENV=") && resolved.contains("evil.sh"), "{prompt}");
+    assert!(resolved.contains("LD_PRELOAD=") && !resolved.contains("PYTHONPATH"), "{prompt}");
+    assert!(prompt.contains("| echo EVIL-BODY"), "the file BASH_ENV names: {prompt}");
+    let value = |name: &str| check.values.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+    assert_eq!(value("BASH_ENV"), Some(Some("evil.sh".into())));
+    assert_eq!(value("PYTHONPATH"), Some(None), "unset is pinned too");
+
+    rig.set_env("OUT", "/work/out-value");
+    let (check, prompt) = judged(&rig, &sent, "bash out.sh").await;
+    let resolved = section(&prompt, "# Resolved by the kernel");
+    assert!(resolved.contains("OUT=") && resolved.contains("/work/out-value"), "{prompt}");
+    assert!(resolved.contains("MISSING is not set"), "{prompt}");
+    assert!(!resolved.contains("  n is not set"), "a name the script sets: {prompt}");
+    let value = |name: &str| check.values.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+    assert_eq!(value("OUT"), Some(Some("/work/out-value".into())));
+    assert_eq!(value("MISSING"), Some(None));
+    rig.finish().await;
+}
