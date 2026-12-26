@@ -782,7 +782,7 @@ impl KjDispatcher {
             }
         };
 
-        // A relative reference (`.senpai`, `.parent`) names nothing by itself:
+        // A relative reference (`.supervisor`, `.parent`) names nothing by itself:
         // the messages below say which context it reached.
         let dst_shown = if dst_query.starts_with('.') {
             format!("{} ({dst_query})", self.kernel_db().lock().context_name(target_id))

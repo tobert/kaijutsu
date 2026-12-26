@@ -59,7 +59,7 @@ impl McpServerLike for KernelInfoServer {
         Ok(vec![KernelTool {
             instance: self.instance_id.clone(),
             name: "whoami".to_string(),
-            description: Some("Show current context identity: ID, label, model, provider, performer, senpai, trace, parent.".to_string()),
+            description: Some("Show current context identity: ID, label, model, provider, performer, supervisor, trace, parent.".to_string()),
             input_schema: tool_input_schema::<WhoamiParams>(),
         }])
     }

@@ -107,7 +107,7 @@ async fn context_move_moves_a_actor_under_the_rule_and_reroutes_its_asks() {
 }
 
 /// A root character's console is the top of its lineage, and a judge
-/// shadow answers to the context it shadows: `kj context set --senpai` moves
+/// shadow answers to the context it shadows: `kj context set --supervisor` moves
 /// neither, even for the lineage root. A judge shadow is a context the
 /// council made as one, whose parent is its supervisor.
 ///
@@ -197,7 +197,7 @@ async fn context_move_moves_a_actor_whose_character_has_a_council_model() {
 
 /// `kj context archive` of a context archives its judge shadow in the same
 /// transaction, says so, and marks the shadow archived in the drift router,
-/// which frees its label there. A actor the same character performs, which
+/// which frees its label there. An actor the same character performs, which
 /// the council did not make, stays live.
 ///
 /// Falsified by archiving the shadow's row and leaving the router holding it
@@ -223,7 +223,7 @@ async fn archiving_a_context_archives_its_judge_shadow_in_the_row_and_the_router
     assert!(router.resolve_context("judge-lane").is_err(), "the router frees the label");
 }
 
-/// `kj context set --senpai` refuses the context itself and a sibling (the rule), a
+/// `kj context set --supervisor` refuses the context itself and a sibling (the rule), a
 /// cycle, a supervisor with no live holder, and a context with pending asks.
 #[tokio::test]
 async fn context_move_refuses_the_rule_a_cycle_a_holderless_supervisor_and_pending_asks() {
@@ -361,7 +361,7 @@ async fn context_create_makes_a_context_character_under_the_callers_context() {
     assert_eq!(d.kernel().resolve_context_review(fresh.context_id).await.unwrap().reviewer.name, "banto");
 }
 
-/// `--senpai` names any context it is given, and only when the caller's
+/// `--supervisor` names any context it is given, and only when the caller's
 /// character is that context's character or its lineage root; `--parent` is provenance only and may differ.
 #[tokio::test]
 async fn context_create_supervisor_needs_the_caller_to_hold_it_or_be_its_root() {
@@ -393,7 +393,7 @@ async fn context_create_supervisor_needs_the_caller_to_hold_it_or_be_its_root() 
     assert_eq!(d.kernel_db().lock().supervisor_of(row.context_id).unwrap(), Some(h.seat));
 }
 
-/// `kj drift push .senpai` lands the text in the supervisor's log as a drift
+/// `kj drift push .supervisor` lands the text in the supervisor's log as a drift
 /// block from the reporting context, with no context id to type. A
 /// context with no supervisor, an archived supervisor and an empty report are
 /// refused, and nothing lands.
@@ -450,7 +450,7 @@ async fn context_create_needs_a_live_character_caller() {
     assert!(d.kernel_db().lock().find_context_by_label("orphan").unwrap().is_none());
 }
 
-/// A fork is a actor of the context it forked from: the verbs read the
+/// A fork is an actor of the context it forked from: the verbs read the
 /// edge of the context they name, and moving a fork moves that fork only.
 #[tokio::test]
 async fn the_edge_verbs_read_the_edge_of_the_context_they_name() {
@@ -487,7 +487,7 @@ async fn the_edge_verbs_read_the_edge_of_the_context_they_name() {
 }
 
 /// Archiving a context archives that context only. A push to it and a
-/// `kj context set --senpai` onto it refuse, and the contexts that answer to it stay live. Promoting it
+/// `kj context set --supervisor` onto it refuse, and the contexts that answer to it stay live. Promoting it
 /// makes both work again.
 #[tokio::test]
 async fn an_archived_supervisor_refuses_pushes_and_sets_until_promoted() {
@@ -546,7 +546,7 @@ async fn context_move_refuses_while_a_fork_of_the_context_has_a_pending_ask() {
     assert!(!pending.is_ok() && pending.message().contains("pending asks of lane"), "{}", pending.message());
 }
 
-/// `.senpai` follows `senpai_ctx` and `.parent` follows `forked_from`, in any
+/// `.supervisor` follows `senpai_ctx` and `.parent` follows `forked_from`, in any
 /// order. A step with nothing to follow names the context and the step.
 #[tokio::test]
 async fn the_supervisor_ref_chain_follows_supervisor_and_parent_steps_in_any_order() {
@@ -576,11 +576,11 @@ async fn the_supervisor_ref_chain_follows_supervisor_and_parent_steps_in_any_ord
     // Not exactly a chain of those segments: a label or prefix query, which finds nothing.
     for query in [".senpaifoo", ".senpai.", ".senpai..parent", ".parent.foo", "senpai"] {
         let error = resolve(h.lane, query).unwrap_err();
-        assert!(!error.contains("has no senpai") && !error.contains("has no parent"), "{query}: a query, not a chain: {error}");
+        assert!(!error.contains("has no supervisor") && !error.contains("has no parent"), "{query}: a query, not a chain: {error}");
     }
 }
 
-/// `kj context set --senpai` is one act per call: it names no other option.
+/// `kj context set --supervisor` is one act per call: it names no other option.
 #[tokio::test]
 async fn context_set_supervisor_conflicts_with_the_other_set_options() {
     let d = test_dispatcher().await;
@@ -600,8 +600,8 @@ async fn context_set_supervisor_conflicts_with_the_other_set_options() {
     assert_eq!(d.kernel_db().lock().supervisor_of(h.lane).unwrap(), Some(h.seat), "a conflict changed nothing");
 }
 
-/// `kj context set --senpai <ctx>` with no context names the current one, and
-/// `kj context list --senpai` refuses `--tree`.
+/// `kj context set --supervisor <ctx>` with no context names the current one, and
+/// `kj context list --supervisor` refuses `--tree`.
 #[tokio::test]
 async fn context_set_supervisor_defaults_to_the_current_context_and_list_supervisor_refuses_tree() {
     let d = test_dispatcher().await;
@@ -613,7 +613,7 @@ async fn context_set_supervisor_defaults_to_the_current_context_and_list_supervi
     assert!(!tree.is_ok() && tree.message().contains("cannot be used with"), "{}", tree.message());
 }
 
-/// `kj context list --senpai` names an archived supervisor by label or by the
+/// `kj context list --supervisor` names an archived supervisor by label or by the
 /// short id `kj context info` prints, and still lists its live contexts.
 #[tokio::test]
 async fn list_supervisor_finds_the_contexts_stranded_under_an_archived_supervisor() {
@@ -643,7 +643,7 @@ async fn list_supervisor_refuses_an_ambiguous_archived_supervisor() {
     assert!(result.message().contains("old-a") && result.message().contains("old-b"), "{}", result.message());
 }
 
-/// An empty `--senpai` is a refusal, not the current context.
+/// An empty `--supervisor` is a refusal, not the current context.
 #[tokio::test]
 async fn an_empty_supervisor_value_refuses_on_set_and_create() {
     let d = test_dispatcher().await;

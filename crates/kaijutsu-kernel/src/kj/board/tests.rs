@@ -360,7 +360,7 @@ async fn context_board_lazy_creation_and_supervisor_coordination_across_rotate()
     let actor_a = caller_as(terra_a_id, Some(actor_a_ctx));
     let actor_b = caller_as(terra_b_id, Some(actor_b_ctx));
 
-    // Reading `.` or `.senpai` before any write returns clean empty result and creates no board.
+    // Reading `.` or `.supervisor` before any write returns clean empty result and creates no board.
     let empty_dot = d.dispatch(&[s("board"), s("topics"), s(".")], &banto).await;
     assert!(empty_dot.is_ok(), "{}", empty_dot.message());
     assert!(empty_dot.message().contains("no topics"), "{}", empty_dot.message());
@@ -370,7 +370,7 @@ async fn context_board_lazy_creation_and_supervisor_coordination_across_rotate()
     assert!(empty_supervisor.is_ok(), "{}", empty_supervisor.message());
     assert_eq!(d.kernel_db().lock().get_context(banto_ctx).unwrap().unwrap().board_id, None);
 
-    // Actor A writes to `.senpai` -> lazily creates banto's working board.
+    // Actor A writes to `.supervisor` -> lazily creates banto's working board.
     let post_a = d
         .dispatch(
             &[
@@ -394,7 +394,7 @@ async fn context_board_lazy_creation_and_supervisor_coordination_across_rotate()
         .board_id
         .expect("banto context board must be lazily created");
 
-    // Actor B replies via `.senpai/ci-failures` and banto reads via `./ci-failures`.
+    // Actor B replies via `.supervisor/ci-failures` and banto reads via `./ci-failures`.
     let reply_b = d
         .dispatch(
             &[s("board"), s("reply"), s(".supervisor/ci-failures"), s("reproduced locally")],
@@ -416,7 +416,7 @@ async fn context_board_lazy_creation_and_supervisor_coordination_across_rotate()
     }
     let banto_v2 = caller_as(banto_id, Some(banto_v2_ctx));
 
-    // Successor sees the same board via `.` and un-reparented actor still reaches it via `.senpai`!
+    // Successor sees the same board via `.` and un-reparented actor still reaches it via `.supervisor`!
     assert_eq!(
         d.kernel_db().lock().get_context(banto_v2_ctx).unwrap().unwrap().board_id,
         Some(board_id)

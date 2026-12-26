@@ -2041,7 +2041,7 @@ fn decide_ask_with_reason(
                         let name = character_name(&db, row.actor_id.as_deref());
                         result.note.push_str(&if allow {
                             format!(" for {name}, in any context it performs in; kj drive, kj interrupt \
-                                     and kj context archive are covered only on contexts whose senpai \
+                                     and kj context archive are covered only on contexts whose supervisor \
                                      {name} holds, and kj context create only under a context {name} holds")
                         } else {
                             format!(" for {name}, in any context it performs in")
@@ -2185,7 +2185,7 @@ pub fn escalate_ask(
             let root_name = root_authority.map_or_else(|| "none".to_string(), |root| db.name_for(root));
             return Err(failure(AskAnswerFailureKind::NotReviewer, format!(
                 "only the lineage root ({root_name}) of ask {request_id}'s context may name its next reviewer with --to or take it over; \
-                 omit --to to climb the senpai chain"
+                 omit --to to climb the supervisor chain"
             )));
         }
         let assigned = row.reviewer_id.as_deref() == Some(caller.as_bytes().as_slice());
@@ -2278,7 +2278,7 @@ fn next_reviewer_above(
         Err(crate::kernel_db::KernelDbError::NoReviewerAbove(reason)) => Err(refuse(format!(
             "{current_name} is at the top: {reason}"
         ))),
-        Err(e) => Err(refuse(format!("could not climb the senpai chain: {e}"))),
+        Err(e) => Err(refuse(format!("could not climb the supervisor chain: {e}"))),
     }
 }
 
@@ -4150,7 +4150,7 @@ mod tests {
         assert!(learned.is_ok(), "{learned:?}");
         assert!(
             learned.message().contains("standing character family rule for kj drive")
-                && learned.message().contains("only on contexts whose senpai banto holds"),
+                && learned.message().contains("only on contexts whose supervisor banto holds"),
             "{}",
             learned.message()
         );
@@ -4187,9 +4187,9 @@ mod tests {
     }
 
     /// A character family rule for `kj context create` covers a bare create
-    /// (the new context answers to the caller's own), `--senpai` naming a
+    /// (the new context answers to the caller's own), `--supervisor` naming a
     /// context the character holds, and any `--parent` (provenance only),
-    /// and still asks for `--senpai` naming a context it does not hold.
+    /// and still asks for `--supervisor` naming a context it does not hold.
     #[tokio::test]
     async fn a_character_create_rule_covers_actor_of_what_it_holds() {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
@@ -4282,7 +4282,7 @@ mod tests {
         let own = fork("own-fork", seat, banto);
         let person = fork("person-fork", seat, amy);
         let grandchild = fork("own-grandchild", own, banto);
-        // A fork of a actor is two hops from the seat.
+        // A fork of an actor is two hops from the seat.
         fork("lane-fork", house.lane_a, banto);
         let from = |context| crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(context), ..house.banto.inv.clone() }, ..house.banto.clone() };
         let cases: &[(kaijutsu_types::ContextId, &str, crate::kj::gate::GateVerdict)] = &[

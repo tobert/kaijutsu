@@ -2011,7 +2011,7 @@ enum CharacterTarget {
     /// current context, which the verb resolves the same way. Covered when
     /// the actor holds that context's supervisor.
     Context(Option<String>),
-    /// `kj context create --senpai <ctx>`: the new context answers to this
+    /// `kj context create --supervisor <ctx>`: the new context answers to this
     /// one. Covered when the actor holds it.
     NewUnder(String),
     /// `kj context create` under the caller's current context: the new
@@ -2083,7 +2083,7 @@ fn wraps_kj(cmd: &PlannedCommand) -> bool {
 ///
 /// Covers non-`kj` commands (except `kj`/`kjc` binaries), builtin-allowed `kj` reads,
 /// `kj drive`/`interrupt`/`context archive` when the actor holds the target's supervisor,
-/// `kj context create --senpai <ctx>` when the actor holds `<ctx>`, and bare `kj context create`.
+/// `kj context create --supervisor <ctx>` when the actor holds `<ctx>`, and bare `kj context create`.
 pub(crate) fn serves_character(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller) -> bool {
     if spells_kj(cmd) {
         return false;

@@ -141,7 +141,7 @@ async fn ping_attaches_recent_shared_board_pointers_without_post_body() {
     let alice = register_live_context(&d, "hint-alice-ctx", Some(supervisor), alice_id);
     let bob = register_live_context(&d, "hint-bob-ctx", Some(supervisor), bob_id);
 
-    // Alice posts a topic to `.senpai` (the shared coordination board).
+    // Alice posts a topic to `.supervisor` (the shared coordination board).
     let alice_caller = caller_with_context(alice).with_actor(alice_id, Some(banto_id));
     let post = d
         .dispatch(

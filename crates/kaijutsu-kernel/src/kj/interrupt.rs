@@ -290,7 +290,7 @@ mod tests {
     }
 
     /// A seat holding `drive` without `operator` interrupts itself, its
-    /// supervisor, and (with `senpai`) its direct actor, as `kj drive` reaches.
+    /// supervisor, and (with `supervise`) its direct actor, as `kj drive` reaches.
     #[tokio::test]
     async fn interrupt_is_scoped_like_drive() {
         use crate::mcp::Capability;
@@ -330,7 +330,7 @@ mod tests {
         assert!(result.is_ok(), "`operator` reaches any context: {}", result.message());
     }
 
-    /// A actor (`drive` alone) interrupts itself and its supervisor, not a peer.
+    /// An actor (`drive` alone) interrupts itself and its supervisor, not a peer.
     #[tokio::test]
     async fn a_actor_with_drive_interrupts_itself_and_its_supervisor() {
         let d = test_dispatcher().await;

@@ -971,7 +971,7 @@ mod tests {
         assert!(result.is_ok(), "drive with the `drive` cap should pass: {}", result.message());
     }
 
-    /// A seat that holds `drive` without `operator` (a actor) may drive itself
+    /// A seat that holds `drive` without `operator` (an actor) may drive itself
     /// and the context it answers to, and no other context. `operator` reaches
     /// any context.
     #[tokio::test]
@@ -1013,7 +1013,7 @@ mod tests {
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
 
-    /// A seat that holds `drive` + `senpai` (without `operator` or `house`)
+    /// A seat that holds `drive` + `supervise` (without `operator` or `house`)
     /// may drive itself, its supervisor, and any direct actor that answers to it,
     /// and no unrelated context.
     #[tokio::test]
@@ -1063,7 +1063,7 @@ mod tests {
         assert!(help.message().contains("direct actors"), "{}", help.message());
     }
 
-    /// A actor holding `drive` (without `house` or `senpai`) can wake `.senpai`.
+    /// An actor holding `drive` (without `house` or `supervise`) can wake `.supervisor`.
     #[tokio::test]
     async fn actor_with_drive_can_drive_supervisor_without_house_or_supervisor() {
         let d = test_dispatcher().await;
@@ -1164,7 +1164,7 @@ mod tests {
     }
 
     /// A turn that fails before it starts still tells the `done` verb, so a
-    /// supervisor hears about a actor that never got going.
+    /// supervisor hears about an actor that never got going.
     #[tokio::test]
     async fn a_turn_that_fails_to_start_runs_the_done_verb_as_failed() {
         let d = std::sync::Arc::new(test_dispatcher().await);

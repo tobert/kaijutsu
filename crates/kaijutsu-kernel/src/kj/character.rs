@@ -3255,7 +3255,7 @@ mod tests {
     }
 
     /// Promoting a context whose supervisor is archived refuses and names `promote`
-    /// and `set --senpai`.
+    /// and `set --supervisor`.
     #[tokio::test]
     async fn promote_onto_an_archived_supervisor_refuses_naming_the_remedies() {
         let (d, [root_ctx, con, _hub]) = demotion_fixture().await;
