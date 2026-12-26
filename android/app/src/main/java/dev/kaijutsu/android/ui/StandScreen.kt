@@ -7,6 +7,7 @@ import android.view.WindowManager
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -63,7 +65,9 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -72,6 +76,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -516,7 +521,8 @@ fun StandScreen(
                 HorizontalDivider()
             }
 
-            // 3. HIGH-POWERED BOTTOM CONTROL DECK (sits right above Android nav bar & stand ledge!)
+            // 3. SINGLE-ROW BOTTOM CONTROL DECK (back + context name combined directly with
+            // controls on one tight line above the Android nav bar & physical stand ledge).
             Surface(
                 tonalElevation = 6.dp,
                 shadowElevation = 6.dp,
@@ -524,230 +530,292 @@ fun StandScreen(
                     .fillMaxWidth()
                     .navigationBarsPadding(),
             ) {
-                FlowRow(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    // Exit Stand back to Chat
-                    FilledTonalButton(
+                    // Pinned Back arrow + active context name (stays visible even on narrow phones).
+                    FilledTonalIconButton(
                         onClick = onExitStand,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.size(40.dp),
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Chat", modifier = Modifier.size(18.dp))
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to Chat",
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
-
-                    // Active context jump (subtly notes offline/cached mode without touching the score canvas)
-                    AssistChip(
+                    Surface(
                         onClick = onOpenContexts,
-                        leadingIcon = if (isOffline) {
-                            {
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.widthIn(max = 156.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (isOffline) {
                                 Icon(
                                     imageVector = Icons.Default.CloudOff,
                                     contentDescription = "Offline cached score",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(14.dp),
                                 )
                             }
-                        } else {
-                            null
-                        },
-                        label = {
                             Text(
-                                text = buildString {
-                                    append(contextLabel.ifBlank { "Context" })
-                                    if (isOffline) append(" · cached")
-                                },
+                                text = contextLabel.ifBlank { "Context" },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                        },
-                    )
-
-                    // Live 60 fps BeatSync + Hardware Latency Pill (taps open A/V Sync & Telemetry sheet)
-                    BeatSyncPill(
-                        active = beatSnapshot.active,
-                        bpm = beatSnapshot.bpm,
-                        visualBeat = visualBeat,
-                        latencyMs = hardwareMetrics.measuredLatencyMs + manualNudgeMs,
-                        onClick = {
-                            onRefreshTelemetry()
-                            showSyncSheet = true
-                        },
-                    )
-
-                    // Primary voice Listen / Finish control (on-device STT -> text)
-                    val isRecordingClip = clipState is ClipCaptureState.Recording
-                    val clipSending = clipState is ClipCaptureState.Sending
-                    if (isListening) {
-                        Button(
-                            onClick = onFinishListening,
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Finish")
-                        }
-                    } else {
-                        Button(
-                            onClick = onStartListening,
-                            enabled = !isRecordingClip && !clipSending,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Listen")
                         }
                     }
 
-                    // Explicit raw WAV Record Clip control (separate from STT Listen)
-                    if (isRecordingClip) {
-                        Button(
-                            onClick = onStopClipRecording,
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Stop clip")
-                        }
-                    } else {
-                        OutlinedButton(
-                            onClick = onStartClipRecording,
-                            enabled = !clipSending,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FiberManualRecord,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Rec")
-                        }
-                    }
-
-                    // Toggle keyboard draft drawer
-                    IconButton(onClick = { showTypeBar = !showTypeBar }) {
-                        Icon(Icons.Default.Keyboard, contentDescription = "Type direction")
-                    }
-
-                    // Send draft
-                    val canSend = draftText.isNotBlank() && draftPhase !is DraftPhaseUi.Sending
-                    FilledTonalButton(
-                        onClick = {
-                            onSendDraft()
-                            showTypeBar = false
-                        },
-                        enabled = canSend,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    // Controls share the exact same bottom row (scrollable only on narrow phones).
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Send")
-                    }
+                        // Live 60 fps BeatSync + Hardware Latency Pill (taps open A/V Sync & Telemetry sheet)
+                        BeatSyncPill(
+                            active = beatSnapshot.active,
+                            bpm = beatSnapshot.bpm,
+                            visualBeat = visualBeat,
+                            latencyMs = hardwareMetrics.measuredLatencyMs + manualNudgeMs,
+                            onClick = {
+                                onRefreshTelemetry()
+                                showSyncSheet = true
+                            },
+                        )
 
-                    // Quiet local audio/TTS (distinct from Interrupt turn)
-                    if (isSpeaking || isAudioPlaying) {
-                        FilledTonalButton(
-                            onClick = onStopAllAudio,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Quiet")
+                        // Primary voice Listen / Finish control (on-device STT -> text)
+                        val isRecordingClip = clipState is ClipCaptureState.Recording
+                        val clipSending = clipState is ClipCaptureState.Sending
+                        if (isListening) {
+                            Button(
+                                onClick = onFinishListening,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.height(40.dp),
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Finish", maxLines = 1, softWrap = false)
+                            }
+                        } else {
+                            Button(
+                                onClick = onStartListening,
+                                enabled = !isRecordingClip && !clipSending,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.height(40.dp),
+                            ) {
+                                Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Listen", maxLines = 1, softWrap = false)
+                            }
                         }
-                    }
 
-                    // Interrupt remote model turn
-                    if (turnInFlight) {
-                        OutlinedButton(
-                            onClick = onInterruptModelTurn,
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        ) {
-                            Text("Stop turn")
+                        // Explicit raw WAV Record Clip control (separate from STT Listen)
+                        if (isRecordingClip) {
+                            Button(
+                                onClick = onStopClipRecording,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier.height(40.dp),
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Stop clip", maxLines = 1, softWrap = false)
+                            }
+                        } else {
+                            OutlinedIconButton(
+                                onClick = onStartClipRecording,
+                                enabled = !clipSending,
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FiberManualRecord,
+                                    contentDescription = "Record audio clip",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                         }
-                    }
 
-                    // USB MIDI capture pill (only visible when a class-compliant keyboard like RD-2000 is plugged in)
-                    if (midiState.connectedDeviceName != null) {
-                        AssistChip(
-                            onClick = { onCaptureMidiWindow(30) },
-                            enabled = midiState.bufferedNoteCount > 0,
+                        // Toggle keyboard draft drawer
+                        IconButton(
+                            onClick = { showTypeBar = !showTypeBar },
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(Icons.Default.Keyboard, contentDescription = "Type direction", modifier = Modifier.size(20.dp))
+                        }
+
+                        // Send draft
+                        val canSend = draftText.isNotBlank() && draftPhase !is DraftPhaseUi.Sending
+                        FilledIconButton(
+                            onClick = {
+                                onSendDraft()
+                                showTypeBar = false
+                            },
+                            enabled = canSend,
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send draft", modifier = Modifier.size(18.dp))
+                        }
+
+                        // Quiet local audio/TTS (distinct from Interrupt turn)
+                        if (isSpeaking || isAudioPlaying) {
+                            FilledTonalButton(
+                                onClick = onStopAllAudio,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.height(40.dp),
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Quiet", maxLines = 1, softWrap = false)
+                            }
+                        }
+
+                        // Interrupt remote model turn
+                        if (turnInFlight) {
+                            OutlinedButton(
+                                onClick = onInterruptModelTurn,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.height(40.dp),
+                            ) {
+                                Text("Stop turn", maxLines = 1, softWrap = false)
+                            }
+                        }
+
+                        // USB MIDI capture pill (only visible when a class-compliant keyboard like RD-2000 is plugged in)
+                        if (midiState.connectedDeviceName != null) {
+                            AssistChip(
+                                onClick = { onCaptureMidiWindow(30) },
+                                enabled = midiState.bufferedNoteCount > 0,
+                                leadingIcon = {
+                                    Icon(Icons.Default.Piano, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                label = {
+                                    val notePart = midiState.lastNoteName?.let { " $it" } ?: ""
+                                    val countPart = if (midiState.bufferedNoteCount > 0) " · ${midiState.bufferedNoteCount}n" else ""
+                                    Text(
+                                        text = "MIDI$notePart$countPart",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                            )
+                        }
+
+                        // Audio Monitor toggle (compact icon)
+                        if (audioMonitorEnabled) {
+                            FilledTonalIconButton(
+                                onClick = onToggleAudioMonitor,
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Headphones,
+                                    contentDescription = "Audio monitor on — tap to mute",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        } else {
+                            OutlinedIconButton(
+                                onClick = onToggleAudioMonitor,
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.HeadsetOff,
+                                    contentDescription = "Audio monitor off — tap to enable",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+
+                        // TTS toggle (compact icon)
+                        if (speakerEnabled) {
+                            FilledTonalIconButton(
+                                onClick = onToggleSpeaker,
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                    contentDescription = "TTS on — tap to mute",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        } else {
+                            OutlinedIconButton(
+                                onClick = onToggleSpeaker,
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.VolumeOff,
+                                    contentDescription = "TTS off — tap to enable",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+
+                        // Feed side drawer toggle (wide tablet, compact icon)
+                        if (isWideTablet && subMode == StandSubMode.Music) {
+                            if (feedOpen) {
+                                FilledTonalIconButton(
+                                    onClick = { feedOpen = false },
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Chat,
+                                        contentDescription = "Hide live feed",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            } else {
+                                OutlinedIconButton(
+                                    onClick = { feedOpen = true },
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Chat,
+                                        contentDescription = "Show live feed",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Sub-mode toggle: Music Stand vs Agent Watch
+                        FilterChip(
+                            selected = subMode == StandSubMode.Watch,
+                            onClick = {
+                                subMode = if (subMode == StandSubMode.Music) StandSubMode.Watch else StandSubMode.Music
+                            },
                             leadingIcon = {
-                                Icon(Icons.Default.Piano, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(
+                                    imageVector = if (subMode == StandSubMode.Music) Icons.Default.Visibility else Icons.Default.MusicNote,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
                             },
                             label = {
-                                val notePart = midiState.lastNoteName?.let { " $it" } ?: ""
-                                val countPart = if (midiState.bufferedNoteCount > 0) " · ${midiState.bufferedNoteCount}n" else ""
                                 Text(
-                                    text = "MIDI$notePart$countPart",
+                                    text = if (subMode == StandSubMode.Music) "Watch" else "Score",
                                     maxLines = 1,
+                                    softWrap = false,
                                 )
                             },
                         )
                     }
-
-                    // Audio Monitor toggle
-                    FilterChip(
-                        selected = audioMonitorEnabled,
-                        onClick = onToggleAudioMonitor,
-                        leadingIcon = {
-                            Icon(
-                                imageVector = if (audioMonitorEnabled) Icons.Default.Headphones else Icons.Default.HeadsetOff,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        label = { Text(if (audioMonitorEnabled) "Audio" else "Audio off") },
-                    )
-
-                    // TTS toggle
-                    FilterChip(
-                        selected = speakerEnabled,
-                        onClick = onToggleSpeaker,
-                        leadingIcon = {
-                            Icon(
-                                imageVector = if (speakerEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        label = { Text("TTS") },
-                    )
-
-                    // Feed side drawer toggle (wide tablet)
-                    if (isWideTablet && subMode == StandSubMode.Music) {
-                        FilterChip(
-                            selected = feedOpen,
-                            onClick = { feedOpen = !feedOpen },
-                            leadingIcon = {
-                                Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
-                            },
-                            label = { Text("Feed") },
-                        )
-                    }
-
-                    // Sub-mode toggle: Music Stand vs Agent Watch
-                    FilterChip(
-                        selected = subMode == StandSubMode.Watch,
-                        onClick = {
-                            subMode = if (subMode == StandSubMode.Music) StandSubMode.Watch else StandSubMode.Music
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = if (subMode == StandSubMode.Music) Icons.Default.Visibility else Icons.Default.MusicNote,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        label = { Text(if (subMode == StandSubMode.Music) "Watch" else "Score") },
-                    )
                 }
             }
         }
@@ -794,20 +862,20 @@ private fun BeatSyncPill(
     ) {
         Row(
             modifier = Modifier
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .widthIn(min = 178.dp),
+                .padding(horizontal = 8.dp, vertical = 7.dp)
+                .widthIn(min = 148.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Text(
-                text = if (rolling) "${bpm.roundToInt()} · B$barNumber" else "Sync · idle",
+                text = if (rolling) "${bpm.roundToInt()} · B$barNumber" else "Sync",
                 style = MaterialTheme.typography.labelMedium,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = if (rolling) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (rolling) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 softWrap = false,
-                modifier = Modifier.widthIn(min = 78.dp),
+                modifier = Modifier.widthIn(min = 48.dp),
             )
             // Fixed 10dp slots so pulsing never shifts layout width by even 1px.
             Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
