@@ -233,7 +233,24 @@ impl KernelDb {
         Self::migrate_context_shadows(conn)?;
         Self::migrate_shell_facade_swap(conn)?;
         Self::drop_retired_gate_slots(conn)?;
+        Self::migrate_pinned_slots(conn)?;
         Self::ensure_context_guards(conn)?;
+        Ok(())
+    }
+
+    // Freeze the digits the roster already shows. A database that already
+    // has the column can still have promotions without pins.
+    fn migrate_pinned_slots(conn: &Connection) -> KernelDbResult<()> {
+        let tx = conn.unchecked_transaction()?;
+        for (slot, id) in Self::promoted_slots(&tx)?.into_iter().enumerate() {
+            if let Some(id) = id {
+                tx.execute(
+                    "UPDATE contexts SET pinned_slot = ?1 WHERE context_id = ?2 AND pinned_slot IS NULL",
+                    params![slot as u8, blob_param(id.as_bytes())],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -4,25 +4,29 @@ use super::*;
 fn legacy_promotions_gain_nullable_unique_live_slots_on_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kernel.db");
-    let old = make_context_row(Some("legacy"));
     let other = make_context_row(Some("other"));
-    {
+    let [third, first, second] = {
         let db = KernelDb::open(&path).unwrap();
         let ws = setup_test_db(&db);
-        insert_context_with_doc(&db, &old, ws);
+        let ids = [30, 10, 20].map(|stamp| {
+            let mut row = make_context_row(None);
+            row.promoted_at = Some(stamp);
+            insert_context_with_doc(&db, &row, ws);
+            row.context_id
+        });
         insert_context_with_doc(&db, &other, ws);
         db.conn.execute_batch(
             "DROP INDEX idx_contexts_pinned_slot;
-             ALTER TABLE contexts DROP COLUMN pinned_slot;
-             UPDATE contexts SET promoted_at = 42 WHERE label = 'legacy';",
+             ALTER TABLE contexts DROP COLUMN pinned_slot;",
         ).unwrap();
-    }
+        ids
+    };
     let db = KernelDb::open(&path).unwrap();
-    let row = db.get_context(old.context_id).unwrap().unwrap();
-    assert_eq!((row.promoted_at, row.pinned_slot), (Some(42), None));
-    db.promote_context(old.context_id).unwrap();
-    let row = db.get_context(old.context_id).unwrap().unwrap();
-    assert_eq!((row.promoted_at, row.pinned_slot), (Some(42), Some(0)));
+    for (id, stamp, slot) in [(first, 10, 0), (second, 20, 1), (third, 30, 2)] {
+        let row = db.get_context(id).unwrap().unwrap();
+        assert_eq!((row.promoted_at, row.pinned_slot), (Some(stamp), Some(slot)));
+    }
+    assert_eq!(db.promote_context_to_slot(other.context_id, None).unwrap().slot, 3);
     let update = |slot| db.conn.execute(
         "UPDATE contexts SET pinned_slot = ?1, promoted_at = 43 WHERE label = 'other'", [slot],
     );
@@ -33,7 +37,42 @@ fn legacy_promotions_gain_nullable_unique_live_slots_on_open() {
     assert_eq!(update(0).unwrap(), 1, "archived rows do not claim live digits");
     drop(db);
     let db = KernelDb::open(&path).unwrap();
-    assert_eq!(db.get_context(old.context_id).unwrap().unwrap().pinned_slot, Some(0));
+    assert_eq!(db.get_context(first).unwrap().unwrap().pinned_slot, Some(0));
+}
+
+#[test]
+fn legacy_promotions_fill_only_gaps_in_id_order_for_tied_stamps() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let mut pinned = make_context_row(None);
+    pinned.promoted_at = Some(30);
+    pinned.pinned_slot = Some(1);
+    insert_context_with_doc(&db, &pinned, ws);
+    for n in (1..=10).rev() {
+        let mut row = make_context_row(None);
+        row.context_id = ContextId::from_bytes([n; 16]);
+        row.promoted_at = Some(20);
+        insert_context_with_doc(&db, &row, ws);
+    }
+    let mut archived = make_context_row(None);
+    archived.archived_at = Some(15);
+    archived.promoted_at = Some(10);
+    insert_context_with_doc(&db, &archived, ws);
+    let mut demoted = make_context_row(None);
+    demoted.demoted_at = Some(15);
+    demoted.promoted_at = Some(10);
+    insert_context_with_doc(&db, &demoted, ws);
+
+    KernelDb::apply_additive_migrations(&db.conn).unwrap();
+    let slot = |id| db.get_context(id).unwrap().unwrap().pinned_slot;
+    assert_eq!(slot(pinned.context_id), Some(1));
+    assert_eq!(slot(archived.context_id), None);
+    assert_eq!(slot(demoted.context_id), None);
+    assert_eq!(slot(ContextId::from_bytes([1; 16])), Some(0));
+    for n in 2..=9 {
+        assert_eq!(slot(ContextId::from_bytes([n; 16])), Some(n));
+    }
+    assert_eq!(slot(ContextId::from_bytes([10; 16])), None, "leave overflow unpinned");
 }
 
 /// A DB whose `hooks` table predates `action_kaish_path` still opens:

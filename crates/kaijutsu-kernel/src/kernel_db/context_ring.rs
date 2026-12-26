@@ -691,14 +691,35 @@ impl KernelDb {
         self.atomically(|db| db.promote_context_writes(id, requested))
     }
 
+    // Match the roster: reserve pins first, then place legacy promotions in
+    // the gaps. Migration, displacement authority and the write must agree
+    // on who owns a digit even before a legacy promotion has a stored pin.
+    pub(super) fn promoted_slots(conn: &Connection) -> KernelDbResult<[Option<ContextId>; kaijutsu_types::RING_SLOTS]> {
+        let mut slots = [None; kaijutsu_types::RING_SLOTS];
+        let mut stmt = conn.prepare(
+            "SELECT context_id, pinned_slot FROM contexts
+             WHERE archived_at IS NULL
+               AND (pinned_slot IS NOT NULL OR (promoted_at IS NOT NULL AND demoted_at IS NULL))
+             ORDER BY pinned_slot IS NULL, promoted_at, context_id
+             LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([ACTIVE_RING_CAPACITY])?;
+        while let Some(row) = rows.next()? {
+            let pin: Option<u8> = row.get(1)?;
+            let slot = match pin {
+                Some(digit) => slots.get_mut(usize::from(digit)),
+                None => slots.iter_mut().find(|slot| slot.is_none()),
+            }.ok_or_else(|| KernelDbError::Corrupt(format!("invalid roster pin {pin:?}")))?;
+            *slot = Some(read_context_id(row, 0)?);
+        }
+        Ok(slots)
+    }
+
     pub(crate) fn pinned_context(&self, slot: u8) -> KernelDbResult<Option<ContextId>> {
         if usize::from(slot) >= kaijutsu_types::RING_SLOTS {
             return Err(KernelDbError::Validation(format!("slot {slot} is outside 0–9")));
         }
-        Ok(self.conn.query_row(
-            "SELECT context_id FROM contexts WHERE pinned_slot = ?1 AND archived_at IS NULL",
-            [slot], |row| read_context_id(row, 0),
-        ).optional()?)
+        Ok(Self::promoted_slots(&self.conn)?[usize::from(slot)])
     }
 
     fn promote_context_writes(&self, id: ContextId, requested: Option<u8>) -> KernelDbResult<Promotion> {
@@ -714,16 +735,12 @@ impl KernelDb {
         let (slot, displaced) = if let Some(slot) = requested {
             (slot, self.pinned_context(slot)?.filter(|old| *old != id))
         } else {
-            let mut used = [false; kaijutsu_types::RING_SLOTS];
-            let mut stmt = self.conn.prepare(
-                "SELECT pinned_slot FROM contexts WHERE pinned_slot IS NOT NULL AND archived_at IS NULL",
-            )?;
-            for digit in stmt.query_map([], |r| r.get::<_, u8>(0))? {
-                used[usize::from(digit?)] = true;
-            }
-            let slot = used.iter().position(|taken| !taken).ok_or_else(|| KernelDbError::Validation(format!(
-                "active ring full ({ACTIVE_RING_CAPACITY} slots) — demote a context or specify --slot to replace a pin"
-            )))?;
+            let slots = Self::promoted_slots(&self.conn)?;
+            let slot = slots.iter().position(|owner| *owner == Some(id))
+                .or_else(|| slots.iter().position(Option::is_none))
+                .ok_or_else(|| KernelDbError::Validation(format!(
+                    "active ring full ({ACTIVE_RING_CAPACITY} slots) — demote a context or specify --slot to replace a pin"
+                )))?;
             (slot as u8, None)
         };
 

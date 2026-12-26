@@ -270,6 +270,45 @@ fn set_context_paused_roundtrip() {
 }
 
 #[test]
+fn legacy_promotions_count_toward_capacity_and_require_explicit_displacement() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let mut legacy = make_context_row(Some("legacy"));
+    legacy.promoted_at = Some(10);
+    insert_context_with_doc(&db, &legacy, ws);
+    for slot in 1..ACTIVE_RING_CAPACITY as u8 {
+        let mut row = make_context_row(None);
+        row.promoted_at = Some(20);
+        row.pinned_slot = Some(slot);
+        insert_context_with_doc(&db, &row, ws);
+    }
+    let next = make_context_row(Some("next"));
+    insert_context_with_doc(&db, &next, ws);
+    let err = db.promote_context(next.context_id).unwrap_err();
+    assert!(matches!(err, KernelDbError::Validation(msg) if msg.contains("active ring full")));
+    assert!(db.get_context(next.context_id).unwrap().unwrap().promoted_at.is_none());
+    assert_eq!(db.pinned_context(0).unwrap(), Some(legacy.context_id));
+    let moved = db.promote_context_to_slot(next.context_id, Some(0)).unwrap();
+    assert_eq!(moved.displaced, Some(legacy.context_id));
+    assert!(db.get_context(legacy.context_id).unwrap().unwrap().promoted_at.is_none());
+}
+
+#[test]
+fn legacy_promotions_keep_their_order_when_the_later_one_is_pinned_first() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let [later, earlier] = [20, 10].map(|stamp| {
+        let mut row = make_context_row(None);
+        row.promoted_at = Some(stamp);
+        insert_context_with_doc(&db, &row, ws);
+        row.context_id
+    });
+    assert_eq!(db.promote_context_to_slot(later, None).unwrap().slot, 1);
+    assert_eq!(db.promote_context_to_slot(earlier, None).unwrap().slot, 0);
+    assert_eq!(db.get_context(later).unwrap().unwrap().promoted_at, Some(20));
+}
+
+#[test]
 fn active_ring_cap_refuses_an_eleventh_seat_until_a_demote() {
     let db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
