@@ -418,64 +418,27 @@ impl KjDispatcher {
             .map_err(|e| format!("could not read the context that pays for the distillation: {e}"))?
             .and_then(|row| row.performer)
             .ok_or_else(|| format!("cannot distill: context {} has no performer to record the call against", caller.short()))?;
-        let turn_id = kaijutsu_types::TurnId::new();
-        let row = db.lock().begin_turn(&crate::TurnStart {
-            turn_id,
-            context_id: caller,
+        let call = OneShot {
+            provider: &provider,
+            bound: &bound,
+            context: caller,
             performer,
-            role: purpose.turn_role().to_string(),
-            provider: provider_name.clone(),
-            model: model.clone(),
-            started_at: kaijutsu_types::now_millis() as i64,
-        }).map(|()| OpenTurnRow { db: db.clone(), turn_id, open: true })
-            .map_err(|e| format!("could not write the distillation's turn record: {e}. The call was not made."))?;
-
-        // The slot's tunables ride on the request; with no effort and no
-        // thinking style, the one-shot turns thinking off.
-        let slot = &bound.slot;
-        let tunables = crate::llm::SlotTunables {
-            hosted: Vec::new(),
-            max_tokens: None,
-            temperature: slot.temperature,
-            top_p: slot.top_p,
-            effort: slot.effort.clone(),
-            thinking_budget: slot.thinking_budget.and_then(|v| u64::try_from(v).ok()),
-            thinking_style: slot.thinking_style.clone(),
-            verbosity: None,
-            reasoning_summary: None, replay_phase: None,
-            decide: None,
+            role: purpose.turn_role(),
+            spend: "distill",
+            what: "distillation",
+            max_tokens,
+            system: &system_prompt,
+            messages: vec![Message::user(&user_prompt)],
+            timeout: None,
         };
-        let opts = crate::llm::apply_tunables(
-            crate::llm::BuildOpts::with_output_limit(&model, max_tokens)
-                .with_system(&system_prompt)
-                .with_origin(crate::llm::session::Origin::turn(caller, turn_id)),
-            &tunables,
-        );
-        let reply = provider.prompt_with_system(opts, &user_prompt).await;
-        // A failed call that reported counts still spent them.
-        let (usage, stop_reason) = match &reply {
-            Ok(reply) => (
-                Some(&reply.usage),
-                crate::runtime::llm_stream::turn_stop_reason(reply.stop_reason.as_deref()).as_str(),
-            ),
-            Err(failed) => (failed.usage.as_ref(), "failed"),
-        };
-        let recorded = usage.map_or(Ok(()), |usage| {
-            crate::runtime::llm_stream::record_turn_spend(
-                &db, Some(turn_id), "distill", provider.name(), &model,
-                usage.input_tokens, usage.output_tokens, &usage.extra,
-            ).map(|_| ())
-        });
-        let finished = row.finish(stop_reason);
-        let record = recorded
-            .and(finished)
-            .map_err(|e| format!("could not write the distillation's turn record: {e}"));
-        if let Err(error) = &record {
-            tracing::error!(context = %caller, turn = %turn_id, "{error}");
-        }
-        let reply = reply.map_err(|e| format!("LLM summarization failed on {provider_name}/{model}: {e}"))?;
-        record?;
-        Ok((reply.text, omitted))
+        let failed = |why: String| format!("LLM summarization failed on {provider_name}/{model}: {why}");
+        let summary = self.one_shot_turn(call).await.map_err(|failure| match failure {
+            OneShotFailure::Record(e) => e,
+            OneShotFailure::Call(e) => failed(e.to_string()),
+            OneShotFailure::TimedOut(limit) => failed(format!("no reply within {limit:?}")),
+            OneShotFailure::Empty => failed("the reply was empty".to_string()),
+        })?;
+        Ok((summary, omitted))
     }
 
     fn distillation_limits(

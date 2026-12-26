@@ -3783,6 +3783,29 @@ mod tests {
         assert!(err.contains("content_filter"), "{err}");
     }
 
+    /// A reply with no text is not a summary: the pull fails, nothing lands in
+    /// the caller's context, and the turn ends `failed` with what it spent.
+    #[tokio::test]
+    async fn an_empty_summary_fails_the_pull_and_its_turn() {
+        let d = test_dispatcher().await;
+        distilling_context(&d, vec![reply_with_usage("  \n")]).await;
+        let dest = register_context_with_models(
+            &d, Some("dest"), None, PrincipalId::new(), &[("distill", "deepseek", "deepseek-flash")],
+        );
+        d.block_store().create_document(dest, crate::DocumentKind::Conversation, None).unwrap();
+
+        let c = performer_caller(&d, dest);
+        let result = d.dispatch(&[s("drift"), s("pull"), s("payer")], &c).await;
+
+        let blocks = d.block_store().block_snapshots(dest).unwrap();
+        assert!(!result.is_ok(), "an empty summary was delivered: {} {blocks:?}", result.message());
+        assert!(result.message().contains("empty"), "{}", result.message());
+        assert!(!blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Drift), "{blocks:?}");
+        let turns = d.kernel_db().lock().list_turns(dest, 10).unwrap();
+        assert_eq!((turns[0].input_tokens, turns[0].output_tokens), (1000, 500), "{turns:?}");
+        assert_eq!(turns[0].stop_reason.as_deref(), Some("failed"), "{turns:?}");
+    }
+
     /// A summary whose caller drops it mid-call still closes its turn: the row
     /// ends cancelled instead of running forever.
     ///
