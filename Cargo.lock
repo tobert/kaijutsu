@@ -1666,7 +1666,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1946,7 +1946,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2638,7 +2638,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a791e6620676a875f362f3156ed213e73ca099a09bf992c18812abe65cc37b1"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -4606,8 +4606,8 @@ dependencies = [
 
 [[package]]
 name = "kaish-glob"
-version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
+version = "0.20.0"
+source = "git+https://github.com/tobert/kaish?rev=aa287ecc78743eea030d9476eed81711a8fd439b#aa287ecc78743eea030d9476eed81711a8fd439b"
 dependencies = [
  "async-trait",
  "ignore",
@@ -4617,16 +4617,16 @@ dependencies = [
 
 [[package]]
 name = "kaish-help"
-version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
+version = "0.20.0"
+source = "git+https://github.com/tobert/kaish?rev=aa287ecc78743eea030d9476eed81711a8fd439b#aa287ecc78743eea030d9476eed81711a8fd439b"
 dependencies = [
  "kaish-types",
 ]
 
 [[package]]
 name = "kaish-kernel"
-version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
+version = "0.20.0"
+source = "git+https://github.com/tobert/kaish?rev=aa287ecc78743eea030d9476eed81711a8fd439b#aa287ecc78743eea030d9476eed81711a8fd439b"
 dependencies = [
  "anyhow",
  "ariadne",
@@ -4677,8 +4677,8 @@ dependencies = [
 
 [[package]]
 name = "kaish-tool-api"
-version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
+version = "0.20.0"
+source = "git+https://github.com/tobert/kaish?rev=aa287ecc78743eea030d9476eed81711a8fd439b#aa287ecc78743eea030d9476eed81711a8fd439b"
 dependencies = [
  "async-trait",
  "clap",
@@ -4688,7 +4688,7 @@ dependencies = [
 [[package]]
 name = "kaish-tools-curl"
 version = "0.1.0"
-source = "git+https://github.com/tobert/kaish-extras?rev=7954260c28536ca3d09217d854a95eff37976c87#7954260c28536ca3d09217d854a95eff37976c87"
+source = "git+https://github.com/tobert/kaish-extras?rev=fb5d6cfb146b7f8cbae09cc8694d2d99439bda10#fb5d6cfb146b7f8cbae09cc8694d2d99439bda10"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4707,7 +4707,7 @@ dependencies = [
 [[package]]
 name = "kaish-tools-git"
 version = "0.10.0"
-source = "git+https://github.com/tobert/kaish-extras?rev=7954260c28536ca3d09217d854a95eff37976c87#7954260c28536ca3d09217d854a95eff37976c87"
+source = "git+https://github.com/tobert/kaish-extras?rev=fb5d6cfb146b7f8cbae09cc8694d2d99439bda10#fb5d6cfb146b7f8cbae09cc8694d2d99439bda10"
 dependencies = [
  "async-trait",
  "clap",
@@ -4742,8 +4742,8 @@ dependencies = [
 
 [[package]]
 name = "kaish-types"
-version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
+version = "0.20.0"
+source = "git+https://github.com/tobert/kaish?rev=aa287ecc78743eea030d9476eed81711a8fd439b#aa287ecc78743eea030d9476eed81711a8fd439b"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4755,8 +4755,8 @@ dependencies = [
 
 [[package]]
 name = "kaish-vfs"
-version = "0.19.0"
-source = "git+https://github.com/tobert/kaish?rev=8593e573bc72433cc8146a15ffd58b40e78fffba#8593e573bc72433cc8146a15ffd58b40e78fffba"
+version = "0.20.0"
+source = "git+https://github.com/tobert/kaish?rev=aa287ecc78743eea030d9476eed81711a8fd439b#aa287ecc78743eea030d9476eed81711a8fd439b"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",
@@ -5453,7 +5453,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6665,7 +6665,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7546,7 +7546,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7605,7 +7605,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7626,7 +7626,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8819,10 +8819,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8844,7 +8844,7 @@ dependencies = [
  "parking_lot",
  "rustix 1.1.6",
  "signal-hook",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -10065,7 +10065,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

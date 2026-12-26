@@ -671,6 +671,11 @@ Folds and the reader's block landed. Left from the survey:
 
 ## Next kaish pass — file activity
 
+kaish 0.20 added the kaish side of the next three entries:
+`ExecuteOptions::with_invocation` with `current_invocation`,
+`ExecResult::background_jobs` with `JobManager::wait_jobs`, and
+`KernelBackend::read_with_purpose`. kaijutsu uses none of them yet.
+
 - **Carry host invocation identity to backend calls.** In kaish 0.19.0,
   `kaish-types/src/kernel.rs` exposes tracing baggage on `ExecuteOptions`.
   The pipeline, scatter, and job schedulers propagate it with

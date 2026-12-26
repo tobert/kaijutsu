@@ -350,7 +350,8 @@ pub async fn run_into_blocks(
     let job = manager.register(code.to_owned(), receiver).await;
     let cancel = run.cancel.clone().unwrap_or_default();
     manager.set_cancel_token(job, cancel.clone()).await;
-    let mut options = kaish_kernel::ExecuteOptions { cancel_token: Some(cancel), ..Default::default() }
+    let mut options = kaish_kernel::ExecuteOptions::new()
+        .with_cancel_token(cancel)
         .with_vars(call_ctx.inv.shell_vars());
     if let Some(stdin) = run.stdin.take() { options = options.with_stdin(stdin); }
     let prepared = async {

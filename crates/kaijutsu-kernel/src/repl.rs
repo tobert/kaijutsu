@@ -267,7 +267,7 @@ impl ReplSession {
             *self.active_cancel.lock() = None;
             return Err(refusal);
         }
-        let opts = ExecuteOptions { cancel_token: Some(cancel), ..Default::default() };
+        let opts = ExecuteOptions::new().with_cancel_token(cancel);
 
         let started = Instant::now();
         let outcome = self.kaish.execute_with_options(code, opts).await;

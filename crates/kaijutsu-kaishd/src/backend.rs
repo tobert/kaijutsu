@@ -598,11 +598,10 @@ pub(crate) async fn execute_kaish(
             .await;
     }
 
-    let exec_opts = kaish_kernel::ExecuteOptions {
-        stdin: req.stdin,
-        timeout: Some(timeout_dur),
-        ..Default::default()
-    };
+    let mut exec_opts = kaish_kernel::ExecuteOptions::new().with_timeout(timeout_dur);
+    if let Some(stdin) = req.stdin {
+        exec_opts = exec_opts.with_stdin(stdin);
+    }
 
     // 3. Run with timeout + explicit cancellation.
     let exec_fut = kernel.execute_with_options(&req.program, exec_opts);
