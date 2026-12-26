@@ -114,6 +114,8 @@ pub struct FileToolsServer {
     config_db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
     /// Where `view_image` attaches its image.
     images: super::block::ImageStore,
+    /// Optional remote execution registry for contexts bound to `kaijutsu-kaishd`.
+    execution: Option<Arc<crate::execution::Registry>>,
     notif_tx: broadcast::Sender<ServerNotification>,
     /// Runs once between planning an edit and applying it, so a test can
     /// write the file the way a concurrent caller would.
@@ -139,10 +141,120 @@ impl FileToolsServer {
             guard,
             config_db,
             images,
+            execution: None,
             notif_tx,
             #[cfg(test)]
             after_plan: parking_lot::Mutex::new(None),
         }
+    }
+
+    pub fn with_execution(mut self, execution: Arc<crate::execution::Registry>) -> Self {
+        self.execution = Some(execution);
+        self
+    }
+
+    async fn call_remote_tool(
+        &self,
+        execution: &crate::execution::Registry,
+        binding: &crate::execution::Binding,
+        rel_cwd: String,
+        params: KernelCallParams,
+    ) -> McpResult<KernelToolResult> {
+        let exec = match params.tool.as_str() {
+            "read" => {
+                let p: ReadParams =
+                    serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
+                let req = kaijutsu_types::kaishd::FileReadRequest {
+                    workspace: binding.workspace.clone(),
+                    generation: binding.generation.clone(),
+                    cwd: rel_cwd,
+                    path: p.path,
+                    offset: p.offset.unwrap_or(1),
+                    limit: p.limit.unwrap_or(0),
+                };
+                match execution.file_read(binding, req).await {
+                    Ok(kaijutsu_types::kaishd::FileReadReply::Ok(o)) => {
+                        let mut out = o.content;
+                        if o.truncated {
+                            out.push_str(&format!(
+                                "\n[showing lines {}-{} of {}]\n",
+                                o.shown_from, o.shown_to, o.total_lines
+                            ));
+                        }
+                        ExecResult::success(out)
+                    }
+                    Ok(kaijutsu_types::kaishd::FileReadReply::Rejected(r)) => {
+                        ExecResult::failure(1, r.message)
+                    }
+                    Err(msg) => ExecResult::failure(1, msg),
+                }
+            }
+            "edit" => {
+                let p: EditParams =
+                    serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
+                let mode = match (p.old_string, p.anchor) {
+                    (Some(old_string), None) => kaijutsu_types::kaishd::FileEditMode::OldString {
+                        old_string,
+                        replace_all: p.replace_all,
+                    },
+                    (None, Some(anchor)) => kaijutsu_types::kaishd::FileEditMode::Anchor { anchor },
+                    (Some(_), Some(_)) => {
+                        return Ok(from_exec_result(ExecResult::failure(
+                            1,
+                            "edit: pass either `old_string` or `anchor`, not both",
+                        )));
+                    }
+                    (None, None) => {
+                        return Ok(from_exec_result(ExecResult::failure(
+                            1,
+                            "edit: pass one of `old_string` or `anchor`",
+                        )));
+                    }
+                };
+                let req = kaijutsu_types::kaishd::FileEditRequest {
+                    workspace: binding.workspace.clone(),
+                    generation: binding.generation.clone(),
+                    cwd: rel_cwd,
+                    path: p.path,
+                    mode,
+                    new_string: p.new_string,
+                };
+                match execution.file_edit(binding, req).await {
+                    Ok(kaijutsu_types::kaishd::FileEditReply::Ok(o)) => {
+                        ExecResult::success(o.message)
+                    }
+                    Ok(kaijutsu_types::kaishd::FileEditReply::Rejected(r)) => {
+                        ExecResult::failure(1, r.message)
+                    }
+                    Err(msg) => ExecResult::failure(1, msg),
+                }
+            }
+            "write" => {
+                let p: WriteParams =
+                    serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
+                let req = kaijutsu_types::kaishd::FileWriteRequest {
+                    workspace: binding.workspace.clone(),
+                    generation: binding.generation.clone(),
+                    cwd: rel_cwd,
+                    path: p.path,
+                    content: p.content.into_bytes(),
+                };
+                match execution.file_write(binding, req).await {
+                    Ok(kaijutsu_types::kaishd::FileWriteReply::Ok(o)) => {
+                        ExecResult::success(format!("wrote {} bytes to {}", o.bytes_written, o.path))
+                    }
+                    Ok(kaijutsu_types::kaishd::FileWriteReply::Rejected(r)) => {
+                        ExecResult::failure(1, r.message)
+                    }
+                    Err(msg) => ExecResult::failure(1, msg),
+                }
+            }
+            other => ExecResult::failure(
+                1,
+                format!("{other}: unsupported on a bound remote workspace (use `shell` for glob/find)"),
+            ),
+        };
+        Ok(from_exec_result(exec))
     }
 }
 
@@ -192,6 +304,41 @@ impl McpServerLike for FileToolsServer {
         _cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
         let tool_ctx = ctx.clone();
+
+        // Bound execution contexts route typed file tools directly to `kaijutsu-kaishd`,
+        // never touching local `FileDocumentCache` or the kernel host filesystem.
+        if let Some(context) = tool_ctx.inv.context_id {
+            let bound = {
+                let db = self.config_db.lock();
+                match db.execution_binding(context) {
+                    Ok(Some(binding)) => {
+                        let rel_cwd = db
+                            .execution_rel_cwd(context)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        Some((binding, rel_cwd))
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        return Err(McpError::Protocol(format!(
+                            "failed to read execution binding: {e}"
+                        )));
+                    }
+                }
+            };
+            if let Some((binding, rel_cwd)) = bound {
+                let Some(execution) = &self.execution else {
+                    return Ok(from_exec_result(ExecResult::failure(
+                        1,
+                        "execution registry unavailable for bound file tool",
+                    )));
+                };
+                return self
+                    .call_remote_tool(execution, &binding, rel_cwd, params)
+                    .await;
+            }
+        }
 
         // Every arm below resolves a path against `tool_ctx.cwd` — even the
         // ones with an optional `path` param fall back to it. A `None` cwd

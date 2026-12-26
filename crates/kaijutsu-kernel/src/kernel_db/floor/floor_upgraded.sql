@@ -713,7 +713,7 @@ CREATE TABLE context_execution (
     workspace   TEXT NOT NULL,
     generation  TEXT NOT NULL,
     fingerprint TEXT NOT NULL
-);
+, rel_cwd TEXT NOT NULL DEFAULT '');
 CREATE TABLE context_hydration (
     context_id  BLOB    NOT NULL PRIMARY KEY
         REFERENCES contexts(context_id) ON DELETE CASCADE,

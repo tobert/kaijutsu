@@ -1,8 +1,8 @@
 //! The schema floor: the oldest `kernel.db` this build opens.
 //!
-//! A database passes when it carries [`FLOOR_MARKER`] and none of
-//! [`LEGACY_TABLES`]. `contrib/check-schema-floor.sh` applies the same two
-//! rules read-only.
+//! A database passes when it carries [`FLOOR_MARKER`] and
+//! [`REQUIRED_COLUMNS`] and none of [`LEGACY_TABLES`].
+//! `contrib/check-schema-floor.sh` applies the same rules read-only.
 //!
 //! A migration that lands below the floor needs the `last-migrations` tag on
 //! a commit that has it, and a regenerated `floor/floor.sql`
@@ -27,6 +27,10 @@ pub(super) const LEGACY_TABLES: &[&str] = &[
     "approval_reviewer_delegation_events",
     "llm_defaults",
 ];
+
+/// Columns the ladder gained after builds that already wrote the marker, as
+/// `(table, column)`. A database marked by such a build lacks them.
+pub(super) const REQUIRED_COLUMNS: &[(&str, &str)] = &[("context_execution", "rel_cwd")];
 
 impl KernelDb {
     /// Whether the database behind `conn` holds no table yet. Refuses one
@@ -53,6 +57,16 @@ impl KernelDb {
         for table in LEGACY_TABLES {
             if Self::has_table(conn, table)? {
                 reasons.push(format!("the old table {table} is still there"));
+            }
+        }
+        for (table, column) in REQUIRED_COLUMNS {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [table, column],
+                |r| r.get(0),
+            )?;
+            if !present {
+                reasons.push(format!("the column {table}.{column} is missing"));
             }
         }
         if reasons.is_empty() {

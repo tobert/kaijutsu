@@ -626,13 +626,13 @@ mod tests {
             let id = row.id;
             app.set_contexts(vec![row]);
             app.open_picker(5_000);
-            assert!(!app.overlay.picker().unwrap().active[0].running);
+            assert!(!app.overlay.picker().unwrap().roster[0].running);
 
             let (mut frame, mut refresh) = (frame(), refresh_state());
             let turn_id = kaijutsu_types::TurnId::new();
             let started = ServerEvent::TurnStarted { turn_id, context_id: id, principal_id: PrincipalId::new() };
             on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(started)).await;
-            assert!(app.overlay.picker().unwrap().active[0].running, "the `running` flag is live");
+            assert!(app.overlay.picker().unwrap().roster[0].running, "the `running` flag is live");
 
             let done = ServerEvent::TurnCompleted {
                 turn_id,
@@ -643,7 +643,7 @@ mod tests {
                 origin: kaijutsu_client::TurnOrigin::Interactive,
             };
             on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(done)).await;
-            assert!(!app.overlay.picker().unwrap().active[0].running);
+            assert!(!app.overlay.picker().unwrap().roster[0].running);
         });
     }
 
@@ -672,7 +672,7 @@ mod tests {
             let (mut frame, mut refresh) = (frame(), refresh_state());
             let event = ServerEvent::BlockInserted { context_id: id, block: Box::new(block) };
             on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(event)).await;
-            let row = app.overlay.picker().unwrap().active.iter().find(|r| r.context_id == id).unwrap().clone();
+            let row = app.overlay.picker().unwrap().roster.iter().find(|r| r.context_id == id).unwrap().clone();
             assert_eq!(row.tail.as_deref(), Some("✦ hello there"));
             assert!(row.activity, "the `@` flag came with the tail");
             assert!(frame.dirty);

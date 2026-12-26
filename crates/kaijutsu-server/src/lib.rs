@@ -20,9 +20,10 @@ pub mod sftp;
 pub mod share;
 pub mod ssh;
 
-pub use kaijutsu_wire::kaijutsu_capnp;
+pub use kaijutsu_wire::{kaijutsu_capnp, kaishd_capnp};
 
 pub use auth_db::{AgentEnrollment, AuthDb, EnrollRefusal, EnrollRefusalOrDb, KeyRole, SshKeyRecord};
+pub use kaishd::kaishd_reader_options;
 pub use kaijutsu_kernel::runtime::docs_filesystem::KaijutsuFilesystem;
 pub use kaijutsu_kernel::runtime::embedded_kaish::EmbeddedKaish;
 pub use kaijutsu_kernel::runtime::kaish_backend::KaijutsuBackend;

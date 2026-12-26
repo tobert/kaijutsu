@@ -119,52 +119,387 @@ pub(crate) fn check_before_ask(params: &KernelCallParams) -> McpResult<bool> {
 
 const YIELD_NOT_SOLE_CALL: &str = "kj yield requires a sole foreground model shell call; nothing was run";
 
-pub(crate) enum BoundCommand {
-    Info,
-    Probe(String),
-}
-
 pub(crate) fn rejected(reason: &str) -> KernelToolResult {
     let mut env = ShellEnvelope::new(ShellStatus::Rejected);
     env.error = Some(reason.into());
     envelope_result(env)
 }
 
-impl BoundCommand {
-    pub(crate) fn parse(params: &KernelCallParams) -> McpResult<Option<Self>> {
-        let input = ShellParams::decode(&params.arguments)?;
-        if input.run_in_background || input.stdin.is_some() || input.timeout_ms.is_some() {
-            return Ok(None);
+/// Validate `ShellParams` JSON arguments before hooks run.
+pub(crate) fn validate_shell_params(params: &KernelCallParams) -> McpResult<()> {
+    let _ = ShellParams::decode(&params.arguments)?;
+    Ok(())
+}
+
+/// Execute a shell call on a context bound to a remote `kaijutsu-kaishd` provider.
+///
+/// Runs inside `ShellServer::call_tool` so `kj yield` retains its sole-call turn
+/// semantics, standalone `kj` dispatches directly through `KjDispatcher` without
+/// mounting host files, and whole workspace programs route to `kernel.execution()`.
+async fn run_bound_shell(
+    server: &ShellServer,
+    dispatcher: &Arc<crate::kj::KjDispatcher>,
+    binding: crate::execution::Binding,
+    params: &KernelCallParams,
+    parsed: ShellParams,
+    ctx: &CallContext,
+    cancel: CancellationToken,
+) -> McpResult<KernelToolResult> {
+    let context = ctx.require_context()?;
+    let kernel = dispatcher.kernel();
+    let _admission = kernel.admit_context(context).map_err(McpError::Protocol)?;
+
+    // 1. Handle standalone `kj yield` identically to unbound contexts.
+    let yielding = match standalone_yield(&parsed.command) {
+        None if yield_intent::in_source(&parsed.command) => {
+            return Ok(rejected(
+                "kj yield must be the whole command: one literal call with no pipe, redirect, \
+                 background, flag before `yield` or other command; nothing was run",
+            ));
         }
-        // Match the complete source, never words recovered from a larger program.
-        Ok(match input.command.as_str() {
-            "kj context info ." => Some(Self::Info),
-            "pwd" | "cat .kaishd-sentinel" | "git rev-parse HEAD" => Some(Self::Probe(input.command)),
-            _ => None,
-        })
+        None => None,
+        Some(args) => match yield_intent::parse(&args) {
+            Ok(intent) => {
+                if let Some(reason) = server
+                    .yield_refusal(&parsed, &intent, ctx, kernel, context, &cancel)
+                    .await
+                {
+                    return Ok(rejected(reason));
+                }
+                Some(Ok(intent))
+            }
+            Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => Some(Err(e.to_string())),
+            Err(e) => return Ok(rejected(&format!("kj yield: {e}"))),
+        },
+    };
+    if let Some(yielding) = yielding {
+        let mut env = ShellEnvelope::new(ShellStatus::Done);
+        let intent = match yielding {
+            Ok(intent) => intent,
+            Err(help) => {
+                env.stdout = help;
+                return Ok(envelope_result(env));
+            }
+        };
+        let Some(sink) = ctx.yield_intent.as_ref() else {
+            return Ok(rejected(YIELD_NOT_SOLE_CALL));
+        };
+        let mut staged = sink.lock();
+        if staged.is_some() || cancel.is_cancelled() {
+            return Ok(rejected("kj yield: duplicate or interrupted call"));
+        }
+        *staged = Some(intent);
+        env.exit_code = Some(0);
+        return Ok(envelope_result(env));
     }
 
-    pub(crate) async fn run(self, broker: &Broker, binding: crate::execution::Binding,
-        ctx: &CallContext, cancel: CancellationToken) -> McpResult<KernelToolResult> {
-        let dispatcher = broker.kj_dispatcher().await.ok_or_else(|| McpError::Protocol("execution dispatcher unavailable".into()))?;
-        let kernel = dispatcher.kernel();
-        kernel.admit_context(ctx.require_context()?).map_err(McpError::Protocol)?;
-        let mut env = ShellEnvelope::new(ShellEnvelope::status_for_exit(0));
-        env.exit_code = Some(0);
-        env.stdout = match self {
-            Self::Probe(command) => match kernel.execution().run(&binding, &command).await {
-                Ok(stdout) => stdout,
-                Err(reason) => return Ok(rejected(&reason)),
-            },
-            Self::Info => {
-                let caller = crate::kj::KjCaller { cancel, ..crate::kj::KjCaller::new(ctx.inv.clone()) };
-                match dispatcher.dispatch(&["context".into(), "info".into(), ".".into()], &caller).await {
-                    crate::kj::KjResult::Ok { message, data, .. } => { env.data = data; message }
+    // 2. Classify the parsed kaish program.
+    match crate::execution::classify_bound_program(&parsed.command) {
+        crate::execution::ProgramTarget::Refused(reason) => Ok(rejected(&reason)),
+        crate::execution::ProgramTarget::KernelKj(argvs) => {
+            if parsed.run_in_background {
+                return Ok(rejected(
+                    "background `kj` commands are not supported on a bound execution context",
+                ));
+            }
+            if parsed.stdin.is_some() {
+                return Ok(rejected(
+                    "stdin on standalone `kj` commands is not supported on a bound execution context",
+                ));
+            }
+            if server.read_only {
+                for argv in &argvs {
+                    if !matches!(
+                        crate::kj::effect::classify(argv),
+                        Ok(crate::kj::effect::Effect::Read)
+                    ) {
+                        return Ok(rejected(
+                            "mutating `kj` command is not available in `shell_readonly`",
+                        ));
+                    }
+                }
+            }
+            let caller = crate::kj::KjCaller {
+                cancel,
+                ..crate::kj::KjCaller::new(ctx.inv.clone())
+            };
+            let mut combined_out = String::new();
+            let mut last_data = None;
+            for argv in &argvs {
+                match dispatcher.dispatch(argv, &caller).await {
+                    crate::kj::KjResult::Ok { message, data, .. } => {
+                        if !combined_out.is_empty() && !combined_out.ends_with('\n') {
+                            combined_out.push('\n');
+                        }
+                        combined_out.push_str(&message);
+                        last_data = data;
+                    }
                     other => return Ok(rejected(other.message())),
                 }
             }
-        };
-        Ok(envelope_result(env))
+            let mut env = ShellEnvelope::new(ShellStatus::Done);
+            env.exit_code = Some(0);
+            env.stdout = combined_out;
+            env.data = last_data;
+            Ok(envelope_result(env))
+        }
+        crate::execution::ProgramTarget::Workspace => {
+            let Some(info) = kernel.execution().info_for_binding(&binding) else {
+                return Ok(rejected(
+                    "execution environment unavailable or generation mismatch",
+                ));
+            };
+            let timeout = match resolve_command_timeout(parsed.timeout_ms, kernel.timeouts()) {
+                Ok(t) => t,
+                Err(msg) => return Ok(rejected(&msg)),
+            };
+            let (prev_rel_cwd, env_vars) = {
+                let db = dispatcher.kernel_db().lock();
+                let rel_cwd = db
+                    .execution_rel_cwd(context)
+                    .map_err(|e| McpError::Protocol(e.to_string()))?
+                    .unwrap_or_default();
+                let vars = db
+                    .get_context_env(context)
+                    .map_err(|e| McpError::Protocol(e.to_string()))?;
+                (rel_cwd, vars)
+            };
+
+            if parsed.run_in_background {
+                let wake = crate::runtime::completion_notice::wake_on_completion_from_arguments(
+                    &params.arguments,
+                );
+                let deliver_notice =
+                    wake != crate::runtime::completion_notice::WakeOnCompletion::False;
+                let receipt = crate::runtime::tool_command::create_background_operation_with(
+                    kernel,
+                    ctx,
+                    &parsed.command,
+                    wake,
+                )
+                .map_err(McpError::Protocol)?;
+
+                let op_id = receipt.operation_id.clone();
+                let req = kaijutsu_types::kaishd::RunKaishRequest {
+                    op_id: op_id.clone(),
+                    workspace: binding.workspace.clone(),
+                    generation: binding.generation.clone(),
+                    cwd: prev_rel_cwd.clone(),
+                    program: parsed.command,
+                    stdin: parsed.stdin.map(String::into_bytes),
+                    env: env_vars
+                        .into_iter()
+                        .map(|row| kaijutsu_types::kaishd::EnvVar {
+                            name: row.key,
+                            value: row.value,
+                        })
+                        .collect(),
+                    timeout_ms: 0,
+                    output_limit_bytes: kaijutsu_types::kaishd::DEFAULT_OUTPUT_LIMIT_BYTES,
+                    read_only: server.read_only
+                        || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
+                    background: true,
+                };
+
+                let task_cancel = CancellationToken::new();
+                let cancel_trigger = task_cancel.clone();
+                let exec_for_cancel = kernel.execution_arc();
+                let binding_for_cancel = binding.clone();
+                let op_id_for_cancel = op_id.clone();
+                kernel.shell_operations().attach_remote_cancel(
+                    &op_id,
+                    Box::new(move || {
+                        cancel_trigger.cancel();
+                        tokio::spawn(async move {
+                            let _ = exec_for_cancel
+                                .cancel(&binding_for_cancel, &op_id_for_cancel)
+                                .await;
+                        });
+                    }),
+                );
+
+                let bg_kernel = Arc::clone(kernel);
+                let bg_binding = binding.clone();
+                let bg_receipt = receipt.clone();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => {
+                            let _ = bg_kernel.execution().cancel(&bg_binding, &bg_receipt.operation_id).await;
+                            Err(crate::execution::RunError::StreamClosed("canceled by caller".into()))
+                        }
+                        res = bg_kernel.execution().run_kaish(&bg_binding, req) => res,
+                    };
+
+                    let mut env = match result {
+                        Err(crate::execution::RunError::Unavailable(msg)) => {
+                            let mut e = ShellEnvelope::new(ShellStatus::Rejected);
+                            e.error = Some(msg);
+                            e
+                        }
+                        Err(crate::execution::RunError::StreamClosed(msg)) => {
+                            let mut e = ShellEnvelope::new(ShellStatus::StreamClosed);
+                            e.error = Some(msg);
+                            e
+                        }
+                        Ok(kaijutsu_types::kaishd::RunKaishReply::Rejected(rej)) => {
+                            let mut e = ShellEnvelope::new(ShellStatus::Rejected);
+                            e.error = Some(rej.message);
+                            e
+                        }
+                        Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(outcome)) => {
+                            let status = match outcome.termination {
+                                kaijutsu_types::kaishd::Termination::Normal => {
+                                    ShellEnvelope::status_for_exit(outcome.exit_code as i64)
+                                }
+                                kaijutsu_types::kaishd::Termination::TimedOut => {
+                                    ShellStatus::Timeout
+                                }
+                                kaijutsu_types::kaishd::Termination::Canceled => ShellStatus::Error,
+                            };
+                            let mut e = ShellEnvelope::new(status);
+                            e.exit_code = Some(outcome.exit_code as i64);
+                            e.stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+                            e.stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+                            e.data = outcome
+                                .data_json
+                                .as_deref()
+                                .and_then(|s| serde_json::from_str(s).ok());
+                            e.content_type = outcome.content_type;
+                            e.did_spill = Some(outcome.truncated);
+                            e.elapsed_ms = Some(outcome.duration_us / 1000);
+                            e
+                        }
+                    };
+                    env.operation_id = Some(bg_receipt.operation_id.clone());
+                    env.block_id = Some(bg_receipt.output_block_id.to_key());
+
+                    let rendered = kaijutsu_types::shell_envelope::join_streams(
+                        &env.stdout,
+                        &env.stderr,
+                    );
+                    let block_status = if env.status == ShellStatus::Done {
+                        kaijutsu_types::Status::Done
+                    } else {
+                        kaijutsu_types::Status::Error
+                    };
+                    let _ = bg_kernel.blocks().edit_text(
+                        bg_receipt.context_id,
+                        &bg_receipt.output_block_id,
+                        0,
+                        &rendered,
+                        0,
+                    );
+                    let _ = bg_kernel.blocks().set_status(
+                        bg_receipt.context_id,
+                        &bg_receipt.output_block_id,
+                        block_status,
+                    );
+                    if let Err(err) = bg_kernel
+                        .shell_operations()
+                        .complete_remote(&bg_receipt.operation_id, env)
+                    {
+                        tracing::error!(
+                            "remote background shell operation {} settlement failed: {err}",
+                            bg_receipt.operation_id
+                        );
+                    } else if deliver_notice {
+                        let shutdown = CancellationToken::new();
+                        if let Err(err) = crate::runtime::completion_notice::deliver(
+                            &bg_kernel,
+                            &crate::runtime::completion_notice::Source::Shell(
+                                bg_receipt.operation_id.clone(),
+                            ),
+                            &shutdown,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                "remote shell completion notification failed: {err}"
+                            );
+                        }
+                    }
+                });
+
+                let mut running_env = ShellEnvelope::new(ShellStatus::Running);
+                running_env.operation_id = Some(receipt.operation_id);
+                running_env.block_id = Some(receipt.output_block_id.to_key());
+                return Ok(envelope_result(running_env));
+            }
+
+            let req = kaijutsu_types::kaishd::RunKaishRequest {
+                op_id: uuid::Uuid::now_v7().to_string(),
+                workspace: binding.workspace.clone(),
+                generation: binding.generation.clone(),
+                cwd: prev_rel_cwd.clone(),
+                program: parsed.command,
+                stdin: parsed.stdin.map(String::into_bytes),
+                env: env_vars
+                    .into_iter()
+                    .map(|row| kaijutsu_types::kaishd::EnvVar {
+                        name: row.key,
+                        value: row.value,
+                    })
+                    .collect(),
+                timeout_ms: timeout.as_millis() as u64,
+                output_limit_bytes: kaijutsu_types::kaishd::DEFAULT_OUTPUT_LIMIT_BYTES,
+                read_only: server.read_only
+                    || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
+                background: false,
+            };
+
+            match kernel.execution().run_kaish(&binding, req).await {
+                Err(crate::execution::RunError::Unavailable(msg)) => Ok(rejected(&msg)),
+                Err(crate::execution::RunError::StreamClosed(msg)) => {
+                    let mut env = ShellEnvelope::new(ShellStatus::StreamClosed);
+                    env.error = Some(msg);
+                    Ok(envelope_result(env))
+                }
+                Ok(kaijutsu_types::kaishd::RunKaishReply::Rejected(rej)) => {
+                    Ok(rejected(&rej.message))
+                }
+                Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(outcome)) => {
+                    let cwd_changed = if !server.read_only && outcome.cwd != prev_rel_cwd {
+                        let _ = dispatcher
+                            .kernel_db()
+                            .lock()
+                            .set_execution_rel_cwd(context, &outcome.cwd);
+                        let display = if outcome.cwd.is_empty() {
+                            info.workspace_root.clone()
+                        } else {
+                            format!(
+                                "{}/{}",
+                                info.workspace_root.trim_end_matches('/'),
+                                outcome.cwd
+                            )
+                        };
+                        Some(display)
+                    } else {
+                        None
+                    };
+                    let status = match outcome.termination {
+                        kaijutsu_types::kaishd::Termination::Normal => {
+                            ShellEnvelope::status_for_exit(outcome.exit_code as i64)
+                        }
+                        kaijutsu_types::kaishd::Termination::TimedOut => ShellStatus::Timeout,
+                        kaijutsu_types::kaishd::Termination::Canceled => ShellStatus::Error,
+                    };
+                    let mut env = ShellEnvelope::new(status);
+                    env.exit_code = Some(outcome.exit_code as i64);
+                    env.stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+                    env.stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+                    env.data = outcome
+                        .data_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok());
+                    env.content_type = outcome.content_type;
+                    env.did_spill = Some(outcome.truncated);
+                    env.elapsed_ms = Some(outcome.duration_us / 1000);
+                    env.cwd = cwd_changed;
+                    Ok(envelope_result(env))
+                }
+            }
+        }
     }
 }
 
@@ -409,7 +744,14 @@ impl McpServerLike for ShellServer {
                 reason: "kj dispatcher not wired (Broker::set_kj_dispatcher)".to_string(),
             })?;
 
-        dispatcher.kernel_db().lock().require_local_execution(context).map_err(|e| McpError::Protocol(e.to_string()))?;
+        let execution_binding = dispatcher
+            .kernel_db()
+            .lock()
+            .execution_binding(context)
+            .map_err(|e| McpError::Protocol(e.to_string()))?;
+        if let Some(binding) = execution_binding {
+            return run_bound_shell(self, &dispatcher, binding, &params, parsed, ctx, cancel).await;
+        }
 
         // Refuse a yield that could not end this turn before the gate, so it
         // leaves no ask and no receipt. PreCall has already applied a deny.
@@ -621,20 +963,18 @@ mod tests {
     }
 
     #[test]
-    fn a_bound_probe_takes_a_false_background_flag_but_no_foreground_wake() {
+    fn bound_shell_params_rejects_foreground_wake() {
         for arguments in [
             serde_json::json!({"command": "pwd"}),
             serde_json::json!({"command": "pwd", "run_in_background": false}),
             serde_json::json!({"command": "pwd", "run_in_background": false, "wake_on_completion": false}),
         ] {
             let params = KernelCallParams { arguments: arguments.clone(), ..call_write("pwd") };
-            assert!(matches!(BoundCommand::parse(&params), Ok(Some(BoundCommand::Probe(_)))), "{arguments}");
+            assert!(validate_shell_params(&params).is_ok(), "{arguments}");
         }
         let mut params = call_write("pwd");
         params.arguments["wake_on_completion"] = true.into();
-        assert!(matches!(BoundCommand::parse(&params), Err(McpError::InvalidParams(_))));
-        params.arguments["run_in_background"] = true.into();
-        assert!(matches!(BoundCommand::parse(&params), Ok(None)), "a bound shell has no background calls");
+        assert!(matches!(validate_shell_params(&params), Err(McpError::InvalidParams(_))));
     }
 
     /// Omitting `run_in_background` must deserialize to `false` — the model
@@ -2377,17 +2717,28 @@ mod tests {
         };
         let local = list().await;
         assert_eq!(local.input_schema["properties"]["wake_on_completion"]["type"], "boolean");
-        let (placement, _jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
-            version: 1, provider: "key".into(), workspace: "project".into(), generation: "one".into(),
-        }).unwrap();
-        d.kernel_db().lock().insert_execution_binding(context, &placement).unwrap();
+        let (info, _jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
+            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            provider: "key".into(),
+            workspace: "project".into(),
+            workspace_root: "/work/project".into(),
+            generation: "one".into(),
+            boot_id: [1u8; 16],
+            conn_seq: 1,
+            profile: kaijutsu_types::kaishd::Profile::ReadOnly,
+            max_concurrent_ops: 4,
+            confinement_backend: "none".into(),
+            label: None,
+        }).await.unwrap();
+        d.kernel_db().lock().insert_execution_binding(context, &info.binding).unwrap();
         let bound = list().await;
-        assert!(bound.description.as_deref().unwrap().contains("Pass only command"));
+        let desc = bound.description.as_deref().unwrap();
+        assert!(desc.contains("read-only remote workspace"), "{desc}");
+        assert!(desc.contains("NO system commands"), "{desc}");
+        assert!(desc.contains("Local `/v/cas` paths do not exist"), "{desc}");
         let schema = &bound.input_schema;
         assert_eq!(schema["properties"]["command"]["type"], "string");
-        assert_eq!(schema["properties"].as_object().unwrap().len(), 1, "{schema}");
-        assert_eq!(schema["required"], serde_json::json!(["command"]));
-        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["stdin"]["type"], "string");
     }
 
     #[tokio::test]
@@ -2396,23 +2747,44 @@ mod tests {
         let principal = PrincipalId::new();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("bound-wake"), principal);
         let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
-        let (placement, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
-            version: 1, provider: "key".into(), workspace: "project".into(), generation: "one".into(),
-        }).unwrap();
-        d.kernel_db().lock().insert_execution_binding(context, &placement).unwrap();
+        let (info, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
+            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            provider: "key".into(),
+            workspace: "project".into(),
+            workspace_root: "/work/provider".into(),
+            generation: "one".into(),
+            boot_id: [2u8; 16],
+            conn_seq: 1,
+            profile: kaijutsu_types::kaishd::Profile::ReadOnly,
+            max_concurrent_ops: 4,
+            confinement_backend: "none".into(),
+            label: None,
+        }).await.unwrap();
+        d.kernel_db().lock().insert_execution_binding(context, &info.binding).unwrap();
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell".into()));
-        binding.grant(Capability::Exec);
         broker.set_binding(context, binding).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(crate::kj::gate_policy::GATE_CONFIG_FILE),
-            "[global]\nallow = [\"pwd\"]\n").unwrap();
+        std::fs::write(dir.path().join(crate::kj::gate_policy::GATE_CONFIG_FILE), "[global]\n").unwrap();
         assert!(d.kernel().mount(kaijutsu_types::paths::CONFIG_ROOT, crate::vfs::LocalBackend::new(dir.path())).await);
         let control = broker.call_tool(call_write("pwd"), &cc, CancellationToken::new());
         let answer = async {
-            let probe = jobs.recv().await.expect("provider disconnected before control");
-            assert_eq!(probe.command, "pwd");
-            probe.reply.send(Ok("/work/provider".into())).unwrap();
+            let Some(crate::execution::ProviderCommand::RunKaish { request, reply }) = jobs.recv().await else {
+                panic!("provider disconnected before control");
+            };
+            assert_eq!(request.program, "pwd");
+            reply.send(Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(kaijutsu_types::kaishd::RunOutcome {
+                exit_code: 0,
+                termination: kaijutsu_types::kaishd::Termination::Normal,
+                stdout: b"/work/provider".to_vec(),
+                stderr: Vec::new(),
+                data_json: None,
+                content_type: None,
+                cwd: String::new(),
+                truncated: false,
+                duration_us: 10,
+                source_head: None,
+            }))).unwrap();
         };
         let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(control, answer)
@@ -2451,10 +2823,10 @@ mod tests {
         let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(crate::kj::gate_policy::GATE_CONFIG_FILE),
-            "[global]\nallow = [\"pwd\"]\nask = [\"git rev-parse\"]\ndeny = [\"cat\"]\n").unwrap();
+            "[global]\nask = [\"git push\"]\ndeny = [\"dd\"]\n").unwrap();
         assert!(d.kernel().mount(kaijutsu_types::paths::CONFIG_ROOT, crate::vfs::LocalBackend::new(dir.path())).await);
-        // S45's path is deliberately unmounted. Only a deterministic allow
-        // takes the ordinary fast path, without opening the local hook file.
+        // S45's path is deliberately unmounted. Uncovered read-only workspace commands
+        // must take the fast path without opening the local hook file.
         use crate::mcp::{HookAction, HookBody, HookEntry, HookId, GlobPattern};
         broker.hooks().write().await.pre_call.entries.push(HookEntry {
             id: HookId("shell-escape-guard".into()), match_instance: None,
@@ -2462,31 +2834,56 @@ mod tests {
             priority: 0, kaish_script_id: None,
             action: HookAction::Invoke(HookBody::KaishPath("/config/rc/lib/hooks/shell-guard.kai".into())),
         });
-        let (placement, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
-            version: 1, provider: "key".into(), workspace: "project".into(), generation: "one".into(),
-        }).unwrap();
-        d.kernel_db().lock().insert_execution_binding(context, &placement).unwrap();
+        let (info, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
+            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            provider: "key".into(),
+            workspace: "project".into(),
+            workspace_root: "/work/provider".into(),
+            generation: "one".into(),
+            boot_id: [3u8; 16],
+            conn_seq: 1,
+            profile: kaijutsu_types::kaishd::Profile::ReadOnly,
+            max_concurrent_ops: 4,
+            confinement_backend: "none".into(),
+            label: None,
+        }).await.unwrap();
+        d.kernel_db().lock().insert_execution_binding(context, &info.binding).unwrap();
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell".into()));
-        broker.set_binding(context, binding.clone()).await.unwrap();
-        let run = |params| broker.call_tool(params, &cc, CancellationToken::new());
-        assert!(matches!(run(call_write("pwd")).await, Err(McpError::CapabilityDenied { .. })));
-        binding.grant(Capability::Exec);
+        // No Capability::Exec needed for kaibo-style Profile::ReadOnly!
         broker.set_binding(context, binding).await.unwrap();
-        let mut input = call_write("pwd");
-        input.arguments["stdin"] = serde_json::json!("data");
-        for params in [call_write("pwd; pwd"), call_write("pwd > out"), call_write("pwd $(pwd)"),
-            call_write("kj context info . | cat"), call_write_async("pwd"), input] {
+        let run = |params| broker.call_tool(params, &cc, CancellationToken::new());
+        // Mixed programs and unsafe kj redirects are rejected before dispatch.
+        for params in [
+            call_write("pwd; kj context list"),
+            call_write("kj context info . | cat"),
+            call_write("kj context info $(cat .kaishd-sentinel)"),
+            call_write("kj context info . > /tmp/pwn"),
+        ] {
             assert!(run(params).await.unwrap().is_error);
         }
-        for command in ["git rev-parse HEAD", "cat .kaishd-sentinel"] {
-            assert!(run(call_write(command)).await.is_err());
+        // Explicit gate `ask` (`git push`) and `deny` (`dd`) still refuse at PreCall!
+        for command in ["git push origin main", "dd if=/dev/zero"] {
+            assert!(run(call_write(command)).await.is_err(), "{command} must be refused by gate");
         }
         assert!(jobs.try_recv().is_err());
         let answer = async {
-            let probe = jobs.recv().await.unwrap();
-            assert_eq!(probe.command, "pwd");
-            probe.reply.send(Ok("/work/provider".into())).unwrap();
+            let Some(crate::execution::ProviderCommand::RunKaish { request, reply }) = jobs.recv().await else {
+                panic!("expected RunKaish");
+            };
+            assert_eq!(request.program, "pwd");
+            reply.send(Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(kaijutsu_types::kaishd::RunOutcome {
+                exit_code: 0,
+                termination: kaijutsu_types::kaishd::Termination::Normal,
+                stdout: b"/work/provider".to_vec(),
+                stderr: Vec::new(),
+                data_json: None,
+                content_type: None,
+                cwd: String::new(),
+                truncated: false,
+                duration_us: 10,
+                source_head: None,
+            }))).unwrap();
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(run(call_write("pwd")), answer)

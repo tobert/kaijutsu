@@ -300,8 +300,11 @@ pub struct App {
     pub track_infos: Vec<kaijutsu_client::TrackInfo>,
     /// Per-track beat phasors fed from `ServerEvent::BeatSync`.
     pub beats: kaijutsu_present::beats::WellBeats,
-    /// Picker single-line tail buffer fed from the kernel-wide event stream.
+    /// Latest context tails fed from the kernel-wide event stream.
     pub tails: crate::picker::PickerTails,
+    /// Frozen fluid order reused by opens within the original dwell window.
+    picker_dwell: Option<(u64, Vec<ContextId>)>,
+    picker_generation: u64,
     /// Active transcript overlay. See the overlay chords in `docs/tui.md`.
     pub overlay: Overlay,
     /// A kj verb this client ran may have changed the roster: a placement
@@ -406,6 +409,8 @@ impl App {
             track_infos: Vec::new(),
             beats: kaijutsu_present::beats::WellBeats::default(),
             tails: crate::picker::PickerTails::new(),
+            picker_dwell: None,
+            picker_generation: 0,
             overlay: Overlay::None,
             track_pulse: false,
             focused: true,
@@ -439,16 +444,13 @@ impl App {
         self.open_asks.values().filter_map(|ask| ask.context_id).collect()
     }
 
-    /// Open-ask headline per context (`⏳ [git, rm] …`) for the picker's rows.
-    fn open_ask_headlines(&self) -> HashMap<ContextId, String> {
-        let mut out = HashMap::new();
+    /// All open asks per context; the first headline goes on the roster row.
+    fn open_ask_headlines(&self) -> HashMap<ContextId, Vec<crate::picker::AskPreview>> {
+        let mut out = HashMap::<_, Vec<_>>::new();
         for ask in self.open_asks.values() {
             let Some(ctx) = ask.context_id else {
                 continue;
             };
-            if out.contains_key(&ctx) {
-                continue;
-            }
             let stmt = ask
                 .statements
                 .first()
@@ -470,7 +472,9 @@ impl App {
             });
             let gloss = watched_gloss
                 .unwrap_or_else(|| kaijutsu_present::kaish::tier0_shell_command_gloss(stmt, 48).text);
-            out.insert(ctx, format!("⏳ {badge}{gloss}"));
+            let headline = format!("⏳ {badge}{gloss}");
+            let detail = if ask.statements.is_empty() { ask.description.clone() } else { ask.statements.join("\n") };
+            out.entry(ctx).or_default().push(crate::picker::AskPreview { headline, detail });
         }
         out
     }
@@ -479,29 +483,47 @@ impl App {
     fn picker_over(&self, previous: Option<&crate::picker::PickerModel>, now_millis: u64) -> crate::picker::PickerModel {
         let activity = self.activity_set();
         let asks = self.pending_ask_contexts();
+        let headlines = self.open_ask_headlines();
         let inputs = crate::picker::PickerInputs {
             contexts: &self.contexts,
             tracks: &self.tracks,
             activity: &activity,
             asks: &asks,
+            headlines: &headlines,
             tails: &self.tails,
             current: self.current,
             now_millis,
         };
-        let mut model = match previous {
+        match previous {
             Some(picker) => picker.refreshed(&inputs),
             None => crate::picker::PickerModel::build(&inputs),
-        };
-        if !self.open_asks.is_empty() {
-            model.set_ask_headlines(&self.open_ask_headlines());
         }
-        model
     }
 
     /// Open the picker over what the app holds now.
     pub fn open_picker(&mut self, now_millis: u64) {
-        let picker = self.picker_over(None, now_millis);
-        self.overlay = crate::app::Overlay::Picker(picker);
+        const DWELL: std::time::Duration = std::time::Duration::from_secs(300);
+        let mut picker = self.picker_over(None, now_millis);
+        let mut since = now_millis;
+        if let Some((at, order)) = &self.picker_dwell
+            && u128::from(now_millis.saturating_sub(*at)) < DWELL.as_millis()
+        {
+            picker.seed_fluid_order(order);
+            since = *at;
+        }
+        self.picker_dwell = Some((since, picker.sticky_order().to_vec()));
+        self.picker_generation += 1;
+        picker.generation = self.picker_generation;
+        self.overlay = Overlay::Picker(picker);
+        self.overlay_work.push(crate::overlay_work::OverlayWork::DashboardRecent { generation: self.picker_generation });
+    }
+
+    pub(crate) fn queue_picker_preview(&mut self) {
+        if let Some(picker) = self.overlay.picker_mut()
+            && let Some(topic_id) = picker.request_topic_preview()
+        {
+            self.overlay_work.push(crate::overlay_work::OverlayWork::DashboardPreview { generation: picker.generation, topic_id });
+        }
     }
 
     /// Rebuild an open picker over what the app holds now, keeping its
@@ -512,7 +534,12 @@ impl App {
     pub fn refresh_picker(&mut self, now_millis: u64) {
         if let Some(picker) = self.overlay.picker() {
             let refreshed = self.picker_over(Some(picker), now_millis);
+            if let Some((_, order)) = &mut self.picker_dwell {
+                order.clear();
+                order.extend_from_slice(refreshed.sticky_order());
+            }
             self.overlay = Overlay::Picker(refreshed);
+            self.queue_picker_preview();
         }
     }
 
@@ -1862,7 +1889,7 @@ mod tests {
         app.open_picker(5_000);
         let picker = app.overlay.picker().expect("open");
         assert_eq!(picker.selected_context(), Some(b), "the cursor starts on the attached context");
-        let row = |id| picker.active.iter().find(|r| r.context_id == id).expect("row");
+        let row = |id| picker.roster.iter().find(|r| r.context_id == id).expect("row");
         assert!(row(a).running && !row(b).running);
         assert!(row(b).ask && !row(a).ask);
 
@@ -1870,8 +1897,29 @@ mod tests {
         app.mark_turn_ended(a);
         app.refresh_picker(6_000);
         let picker = app.overlay.picker().expect("still open");
-        assert!(!picker.active.iter().any(|r| r.running));
+        assert!(!picker.roster.iter().any(|r| r.running));
         assert_eq!(picker.selected_context(), Some(b));
+    }
+
+    #[test]
+    fn reopening_the_picker_keeps_fluid_order_only_until_the_dwell_expires() {
+        let mut app = App::new("writer");
+        let mut a = ctx("older");
+        let mut b = ctx("newer");
+        a.last_activity_at = Some(100);
+        b.last_activity_at = Some(200);
+        app.set_contexts(vec![a.clone(), b.clone()]);
+        app.open_picker(1_000);
+        let order = |app: &App| app.overlay.picker().unwrap().sticky_order().to_vec();
+        assert_eq!(order(&app), [b.id, a.id]);
+        app.overlay.close();
+        a.last_activity_at = Some(2_000);
+        app.set_contexts(vec![a.clone(), b.clone()]);
+        app.open_picker(299_000);
+        assert_eq!(order(&app), [b.id, a.id]);
+        app.overlay.close();
+        app.open_picker(301_000);
+        assert_eq!(order(&app), [a.id, b.id]);
     }
 
     #[test]
@@ -1886,10 +1934,10 @@ mod tests {
         app.open_picker(5_000);
         let picker = app.overlay.picker().expect("open");
         for seat in &app.seats {
-            let row = picker.active.iter().chain(picker.recent.iter())
+            let row = picker.roster.iter()
                 .find(|r| r.context_id == seat.context_id).expect("a row per seat");
             assert_eq!(row.digit, seat.digit);
         }
-        assert!([a, b, rid].iter().all(|id| picker.active.iter().chain(picker.recent.iter()).any(|r| r.context_id == *id)));
+        assert!([a, b, rid].iter().all(|id| picker.roster.iter().any(|r| r.context_id == *id)));
     }
 }

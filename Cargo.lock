@@ -4189,16 +4189,29 @@ name = "kaijutsu-kaishd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
  "clap",
+ "futures",
  "kaijutsu-client",
+ "kaijutsu-confinement",
  "kaijutsu-telemetry",
  "kaijutsu-types",
+ "kaish-kernel",
+ "kaish-tools-git",
+ "kaish-types",
  "opentelemetry 0.33.1",
+ "parking_lot",
  "russh",
  "rustix 0.38.44",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

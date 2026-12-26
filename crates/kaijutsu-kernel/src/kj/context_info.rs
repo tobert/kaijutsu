@@ -786,12 +786,29 @@ fn environment(view: &InfoView<'_>) -> Result<Option<Section>, String> {
 
     let mut section = Section::new("Environment");
     if let Some(binding) = &execution {
-        let available = view.kernel.execution().available(binding);
+        let info = view.kernel.execution().info_for_binding(binding);
+        let available = info.is_some();
         let status = if available { "available" } else { "unavailable" };
+        let rel_cwd = db.execution_rel_cwd(id).ok().flatten().unwrap_or_default();
         section = section
             .line(format!("Execution: {} workspace: {} ({status})", binding.provider, binding.workspace))
             .field("execution", serde_json::json!(binding))
-            .field("execution_available", available.into());
+            .field("execution_available", available.into())
+            .field("execution_rel_cwd", rel_cwd.clone().into());
+        if let Some(live) = info {
+            let display_cwd = if rel_cwd.is_empty() {
+                live.workspace_root.clone()
+            } else {
+                format!("{}/{}", live.workspace_root.trim_end_matches('/'), rel_cwd)
+            };
+            section = section
+                .line(format!("Profile: {}", live.profile.as_str()))
+                .line(format!("Cwd:     {display_cwd}"))
+                .field("execution_profile", live.profile.as_str().into())
+                .field("execution_workspace_root", live.workspace_root.into());
+        } else if !rel_cwd.is_empty() {
+            section = section.line(format!("Cwd:     {rel_cwd} (workspace-relative)"));
+        }
     }
     if let Some(v) = version {
         section = section.line(format!("Version: {v}"));

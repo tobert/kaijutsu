@@ -169,7 +169,7 @@ impl Default for ContextStatusState {
 /// - Can mount worktrees, repos, other kernels
 /// - Holds contexts and their block logs
 pub struct Kernel {
-    execution: crate::execution::Registry,
+    execution: Arc<crate::execution::Registry>,
     /// Stable kernel identity — set at construction from KernelDb, immutable thereafter.
     id: kaijutsu_types::KernelId,
     /// VFS mount table.
@@ -354,6 +354,10 @@ impl Kernel {
         &self.execution
     }
 
+    pub fn execution_arc(&self) -> Arc<crate::execution::Registry> {
+        Arc::clone(&self.execution)
+    }
+
     /// Resolve the CAS base path from a data_dir.
     fn cas_for_data_dir(data_dir: &Path) -> Arc<FileStore> {
         Arc::new(FileStore::at_path(data_dir.join("cas")))
@@ -486,7 +490,7 @@ impl Kernel {
             runtime_threads, runtime_worker_shutdown.clone());
 
         let kernel = Self {
-            execution: Default::default(),
+            execution: Arc::new(crate::execution::Registry::default()),
             id,
             vfs,
             name: RwLock::new(name),
@@ -1155,13 +1159,16 @@ impl Kernel {
 
         self.broker
             .register_silently(
-                Arc::new(FileToolsServer::new(
-                    file_cache,
-                    self.vfs.clone(),
-                    workspace_guard,
-                    kernel_db.clone(),
-                    crate::mcp::servers::ImageStore { documents, cas: self.cas.clone(), turns: self.turn_state.clone() },
-                )),
+                Arc::new(
+                    FileToolsServer::new(
+                        file_cache,
+                        self.vfs.clone(),
+                        workspace_guard,
+                        kernel_db.clone(),
+                        crate::mcp::servers::ImageStore { documents, cas: self.cas.clone(), turns: self.turn_state.clone() },
+                    )
+                    .with_execution(Arc::clone(&self.execution)),
+                ),
                 InstancePolicy::for_kernel(self),
             )
             .await?;

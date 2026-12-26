@@ -67,11 +67,9 @@ fn compose_row(rows: &[String]) -> Option<usize> {
     rows.iter().position(|l| l.contains('❯'))
 }
 
-/// Row index of the picker's `ACTIVE` section header, the first line of its
-/// list under the one-row `CONTEXTS` header
-/// (`crates/kaijutsu-tui/src/picker.rs`'s `draw_fullscreen`).
+/// A dashboard heading, not a context label or a transcript preview.
 fn picker_row(rows: &[String]) -> Option<usize> {
-    rows.iter().position(|l| l.contains("ACTIVE"))
+    rows.iter().position(|l| l.starts_with("Roster ·"))
 }
 
 // a. Startup draws the transcript and the band at 80x24
@@ -249,13 +247,13 @@ fn the_picker_opens_as_an_overlay_and_leaves_the_transcript_intact() {
     // Ctrl+A, then `"` — opens the full-screen context browser.
     session.send("\x01\"");
     let opened = session.wait_until(Duration::from_secs(5), |screen| {
-        screen_contains_str(screen, "CONTEXTS") && screen_contains_str(screen, "ACTIVE")
+        screen_contains_str(screen, "Roster ·") && screen_contains_str(screen, "Boards ·")
     });
     assert!(opened, "picker never opened: {}", session.dump("picker open"));
 
     let open_rows = session.screen_text();
-    assert!(open_rows[0].contains("CONTEXTS"), "header is on row 0: {}", session.dump("picker open"));
-    assert!(picker_row(&open_rows).is_some(), "picker's ACTIVE header is drawn");
+    assert!(open_rows[0].starts_with("Roster ·"), "header is on row 0: {}", session.dump("picker open"));
+    assert!(picker_row(&open_rows).is_some(), "picker's Roster heading is drawn");
     assert!(compose_row(&open_rows).is_none(), "full-screen picker hides the compose band: {}", session.dump("picker open"));
     assert!(
         !open_rows[23].trim().is_empty(),
@@ -266,7 +264,7 @@ fn the_picker_opens_as_an_overlay_and_leaves_the_transcript_intact() {
     // Esc closes it (`picker.rs`: `KeyCode::Esc => Outcome::Dismiss`).
     session.send("\x1b");
     let closed = session.wait_until(Duration::from_secs(5), |screen| {
-        !screen_contains_str(screen, "ACTIVE") && screen_contains(screen, '\u{276f}')
+        !screen_contains_str(screen, "Roster ·") && screen_contains(screen, '\u{276f}')
     });
     assert!(closed, "picker never closed: {}", session.dump("picker close"));
 
@@ -278,7 +276,7 @@ fn the_picker_opens_as_an_overlay_and_leaves_the_transcript_intact() {
         session.dump("after closing picker")
     );
     assert_eq!(compose_row(&after), Some(22), "the band is where it was: {}", session.dump("after closing picker"));
-    for marker in ["ACTIVE", "RECENT", "TRACKS"] {
+    for marker in ["Roster ·", "Boards ·"] {
         assert!(
             !after.iter().any(|l| l.contains(marker)),
             "the picker's own UI (\"{marker}\") is still on screen after closing it:\n{}",
@@ -725,9 +723,15 @@ fn the_window_title_follows_the_context_and_is_given_back() {
     // The probe is a coder seat, which holds no `operator`; creating needs it.
     support::grant_operator(&_server, "probe");
     colon_line(&session, ":kj context create performer --name second");
-    clear_status_notice(&session);
-    let digit = seat_of(&session, "second");
-    session.send(&format!("\x01{digit}")); // Ctrl+A <digit>
+    // Activity may reorder fluid digits between a frame and the next key.
+    // This probe is about titles, so switch through a stable explicit pin.
+    colon_line(&session, ":kj context promote second --slot 7");
+    session.send("\x01\"");
+    assert!(session.wait_until(Duration::from_secs(20), |s| {
+        let rows: Vec<String> = s.rows(0, s.size().1).collect();
+        is_pinned(&rows, "second") == Some(true) && picker_seat_digit(&rows, "second") == Some(7)
+    }), "the title probe's context did not pin: {}", session.dump("pin second"));
+    session.send("\x017");
 
     let switched = session.wait_until(Duration::from_secs(10), |_| {
         session.titles().last().is_some_and(|t| t == "second — kaijutsu")
@@ -1301,14 +1305,39 @@ fn a_panic_inside_a_frame_ends_the_synchronized_update() {
     );
 }
 
+#[test]
+fn the_dashboard_reads_a_board_preview_quietly_and_opens_its_topic() {
+    let _serial = serial();
+    let (server, _key_dir, session) = spawn_session(24, 100);
+    wait_for_attach(&session);
+
+    session.send(":kj board post . --title 'Plan review' 'Preview from a board post'\r");
+    assert!(session.wait_until(Duration::from_secs(15), |s| screen_contains_str(s, "posted topic")),
+        "the fixture post did not land: {}", session.dump("post"));
+    let before = support::kernel_block_count(&server);
+    session.send("\x01\"");
+    assert!(session.wait_until(Duration::from_secs(10), |s| {
+        screen_contains_str(s, "Boards ·") && screen_contains_str(s, "Plan review")
+    }), "the dashboard never listed the topic: {}", session.dump("dashboard"));
+    session.send("\t");
+    assert!(session.wait_until(Duration::from_secs(10), |s| {
+        screen_contains_str(s, "Topic 1/") && screen_contains_str(s, "Preview from a board post")
+    }), "the topic preview did not land: {}", session.dump("preview"));
+    session.send("\r");
+    assert!(session.wait_until(Duration::from_secs(10), |s| {
+        !screen_contains_str(s, "Roster ·") && screen_contains_str(s, "Plan review")
+            && screen_contains_str(s, "Preview from a board post")
+    }), "Enter did not open the topic in Boards: {}", session.dump("board topic"));
+    assert_eq!(support::kernel_block_count(&server), before, "browsing authored a block");
+}
+
 // j2. The open picker follows a placement verb
 
-/// Which side of the `RECENT` divider `label`'s row is on: `Some(true)`
-/// for ACTIVE, `Some(false)` for RECENT, `None` when it is not listed.
-fn in_active(rows: &[String], label: &str) -> Option<bool> {
+/// `Some(true)` for an explicit pin, `Some(false)` for a fluid row.
+fn is_pinned(rows: &[String], label: &str) -> Option<bool> {
     let row = picker_row_for(rows, label)?;
-    let recent = rows.iter().position(|l| l.trim() == "RECENT")?;
-    Some(row < recent)
+    let (marker, _) = picker_context_cells(&rows[row])?;
+    Some(marker.ends_with('◆'))
 }
 
 /// Wait until the picker's cursor (`›`) is on `label`'s row. Typing a
@@ -1322,7 +1351,7 @@ fn wait_for_cursor_on(session: &TuiSession, label: &str) {
     assert!(landed, "the picker's cursor never reached {label}: {}", session.dump("cursor"));
 }
 
-/// `p` moves a RECENT row into ACTIVE while open, and `d` moves it back.
+/// `P` pins a fluid row at the requested digit and `d` releases it without closing the dashboard.
 #[test]
 fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
     let _serial = serial();
@@ -1337,42 +1366,32 @@ fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
     });
     assert!(listed, "the fork never reached the open picker: {}", session.dump("picker"));
 
-    // Filter by the fork's label; the filter survives every rebuild.
+    // The parent's tail may also match. Wait for the exact label selection,
+    // not for the parent to disappear from the results.
     session.send("/seatme\r");
-    let filtered = session.wait_until(Duration::from_secs(5), |screen| {
-        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-        picker_row_for(&rows, "seatme").is_some()
-            && picker_row_for(&rows, kaijutsu_server::SshServerConfig::EPHEMERAL_ROOT).is_none()
-    });
-    assert!(filtered, "the filter never narrowed to the fork: {}", session.dump("filter"));
-    // The parent's tail can match too. The filter selects the exact label;
-    // sending a movement key before that frame draws can skip past it.
+    assert!(session.wait_until(Duration::from_secs(5), |s| screen_contains_str(s, "filter: seatme")),
+        "the filter was not applied: {}", session.dump("filter"));
     wait_for_cursor_on(&session, "seatme");
 
-    // Whichever section the fork starts in, the verb that moves it out.
-    let started_active = in_active(&session.screen_text(), "seatme").expect("the fork is listed");
-    session.send(if started_active { "d" } else { "p" });
-    // Two refresh rounds: the picker follows the kernel on the 5 s timer,
-    // and a cold run can spend one of them building.
-    let moved = session.wait_until(Duration::from_secs(20), |screen| {
+    assert_eq!(is_pinned(&session.screen_text(), "seatme"), Some(false));
+    session.send("P");
+    assert!(session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "pin seatme to slot 0-9")
+    }), "the pin prompt did not open: {}", session.dump("pin prompt"));
+    session.send("7");
+    let pinned = session.wait_until(Duration::from_secs(20), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-        screen_contains_str(screen, "ACTIVE") && in_active(&rows, "seatme") == Some(!started_active)
+        is_pinned(&rows, "seatme") == Some(true) && picker_seat_digit(&rows, "seatme") == Some(7)
     });
-    assert!(
-        moved,
-        "the row did not cross the divider with the picker open (started in {}): {}",
-        if started_active { "ACTIVE" } else { "RECENT" },
-        session.dump("after the verb")
-    );
+    assert!(pinned, "the row never pinned at slot 7: {}", session.dump("after pin"));
 
-    // The cursor followed the row, so the opposite verb acts on it again.
     wait_for_cursor_on(&session, "seatme");
-    session.send(if started_active { "p" } else { "d" });
-    let back = session.wait_until(Duration::from_secs(20), |screen| {
+    session.send("d");
+    let unpinned = session.wait_until(Duration::from_secs(20), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-        screen_contains_str(screen, "ACTIVE") && in_active(&rows, "seatme") == Some(started_active)
+        is_pinned(&rows, "seatme") == Some(false)
     });
-    assert!(back, "the row did not cross back: {}", session.dump("after the second verb"));
+    assert!(unpinned, "the pin stayed in the roster: {}", session.dump("after unpin"));
 }
 
 /// A placement key is a UI gesture: it runs quiet and authors no tool-call
@@ -1394,13 +1413,13 @@ fn a_picker_placement_verb_authors_no_blocks() {
     wait_for_cursor_on(&session, "quietme");
 
     let before = support::kernel_block_count(&server);
-    let started_active = in_active(&session.screen_text(), "quietme").expect("the fork is listed");
-    session.send(if started_active { "d" } else { "p" });
+    assert_eq!(is_pinned(&session.screen_text(), "quietme"), Some(false));
+    session.send("p");
     let moved = session.wait_until(Duration::from_secs(20), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-        in_active(&rows, "quietme") == Some(!started_active)
+        is_pinned(&rows, "quietme") == Some(true)
     });
-    assert!(moved, "the row never crossed the divider: {}", session.dump("after the verb"));
+    assert!(moved, "the row never pinned: {}", session.dump("after the verb"));
     assert_eq!(
         support::kernel_block_count(&server),
         before,
@@ -1561,7 +1580,7 @@ fn the_client_never_asks_where_the_cursor_is() {
     assert!(typed, "the draft never showed: {}", session.dump("typing"));
 
     session.send("\x01\"");
-    let opened = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "ACTIVE"));
+    let opened = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "Roster ·"));
     assert!(opened, "picker never opened: {}", session.dump("picker"));
     session.send("\x1b");
 
@@ -1812,24 +1831,23 @@ fn ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation() {
 
 // j. A context switch takes the new context's draft with it
 
-/// Row index of the picker row whose label cell is `label` — a row below the
-/// `ACTIVE` header, never the `kj fork` output that named the same label in the
-/// transcript above it. The label cell is matched exactly (`[›| ] [<digit>]
-/// <label>[*| ] …`): a row's intent and tail previews are filterable and
-/// shown, so another context's row can mention `label` without being it.
+/// Context lines under the Roster heading carry a placement marker, then
+/// optional current/activity/ask flags, then the label. Never match a label
+/// mentioned in a preview, a board topic, or a transcript result.
+fn picker_context_cells(row: &str) -> Option<(&str, &str)> {
+    let mut cells = row.trim_start_matches(['›', ' ']).split_whitespace();
+    let marker = cells.next()?;
+    if marker != "·" && !marker.trim_end_matches('◆').chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let label = cells.find(|cell| !cell.chars().all(|c| matches!(c, '*' | '@' | '●' | '!')))?;
+    Some((marker, label))
+}
+
 fn picker_row_for(rows: &[String], label: &str) -> Option<usize> {
-    let active = picker_row(rows)?;
-    rows.iter().enumerate().position(|(i, l)| {
-        if i <= active {
-            return false;
-        }
-        let mut cells = l.trim_start_matches(['›', ' ']).split_whitespace();
-        let first = cells.next();
-        let cell = match first {
-            Some(f) if f.parse::<usize>().is_ok() => cells.next(),
-            other => other,
-        };
-        cell.is_some_and(|c| c.trim_end_matches('*') == label)
+    let start = picker_row(rows)? + 1;
+    rows.iter().enumerate().skip(start).take_while(|(_, l)| !l.starts_with('─')).find_map(|(i, line)| {
+        picker_context_cells(line).filter(|(_, cell)| *cell == label).map(|_| i)
     })
 }
 
@@ -1860,23 +1878,16 @@ fn switching_through_the_picker_loads_the_new_contexts_draft() {
     });
     assert!(listed, "the fork never reached the picker: {}", session.dump("picker"));
 
-    // Filter to the fork alone and close the filter: the cursor has moved
-    // onto the fork's row, whichever section it is in. Switch to it.
+    // The filter selects the exact context label even if a parent preview
+    // also mentions it. Wait for apply so the next Enter switches context.
     session.send("/altseat\r");
-    let filtered = session.wait_until(Duration::from_secs(5), |screen| {
-        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-        picker_row_for(&rows, "altseat").is_some()
-            && picker_row_for(&rows, kaijutsu_server::SshServerConfig::EPHEMERAL_ROOT).is_none()
-            // The filter line has closed: frames are drawn as keys land, so
-            // the list narrows while `/altseat` is still being typed.
-            && rows[0].contains("filter: altseat")
-    });
-    assert!(filtered, "the filter never narrowed to the fork: {}", session.dump("filter"));
+    assert!(session.wait_until(Duration::from_secs(5), |s| screen_contains_str(s, "filter: altseat")),
+        "the filter was not applied: {}", session.dump("filter"));
     wait_for_cursor_on(&session, "altseat");
     session.send("\r");
 
     let switched = session.wait_until(Duration::from_secs(10), |screen| {
-        !screen_contains_str(screen, "ACTIVE") && screen_contains(screen, '❯')
+        !screen_contains_str(screen, "Roster ·") && screen_contains(screen, '❯')
     });
     assert!(switched, "the picker never closed on the switch: {}", session.dump("switch"));
 
@@ -1891,29 +1902,11 @@ fn switching_through_the_picker_loads_the_new_contexts_draft() {
 
 // n. Per-context transcripts and the hot set
 
-/// The seat digit the picker (`Ctrl+A "`) gives `label` — what `Ctrl+A <digit>`
-/// switches to. Picker rows under `ACTIVE` / `RECENT` read
-/// `[›| ] <digit> <label>[*| ] …` (`picker::fullscreen_row_line`).
+/// Read the context's actual `Ctrl+A <digit>` address from its placement marker.
 fn picker_seat_digit(rows: &[String], label: &str) -> Option<usize> {
-    let start = picker_row(rows)? + 1;
-    for row in &rows[start..] {
-        let trimmed = row.trim_start_matches(['›', ' ']);
-        let mut parts = trimmed.split_whitespace();
-        let Some(first) = parts.next() else {
-            continue;
-        };
-        let Ok(digit) = first.parse::<usize>() else {
-            continue;
-        };
-        let Some(second) = parts.next() else {
-            continue;
-        };
-        let cell = second.trim_end_matches('*');
-        if cell == label {
-            return Some(digit);
-        }
-    }
-    None
+    let row = picker_row_for(rows, label)?;
+    let (marker, _) = picker_context_cells(&rows[row])?;
+    marker.trim_end_matches('◆').parse().ok()
 }
 
 /// Clear any standing status-line notice via a shell statement (`run::handle_colon_line`).
@@ -1936,7 +1929,7 @@ fn seat_of(session: &TuiSession, label: &str) -> usize {
     let digit = picker_seat_digit(&rows, label).expect("the seat was just seen");
     session.send("\x01\"");
     let closed = session.wait_until(Duration::from_secs(5), |screen| {
-        !screen_contains_str(screen, "CONTEXTS") && screen_contains(screen, '\u{276f}')
+        !screen_contains_str(screen, "Roster ·") && screen_contains(screen, '\u{276f}')
     });
     assert!(closed, "picker did not close after reading seat: {}", session.dump("seat close"));
     digit
@@ -2082,7 +2075,7 @@ fn the_prefix_pops_over_the_open_picker() {
 
     session.send("\x01\"");
     assert!(
-        session.wait_until(Duration::from_secs(10), |screen| screen_contains_str(screen, "ACTIVE")),
+        session.wait_until(Duration::from_secs(10), |screen| screen_contains_str(screen, "Roster ·")),
         "the picker never opened: {}",
         session.dump("picker")
     );
@@ -2091,7 +2084,7 @@ fn the_prefix_pops_over_the_open_picker() {
     session.send(&format!("{seat}"));
     assert_left_home(&session, "the chord did not switch over the picker");
     let rows = session.screen_text().join("\n");
-    assert!(!rows.contains("ACTIVE"), "the picker stayed up: {}", session.dump("picker"));
+    assert!(!rows.contains("Roster ·"), "the picker stayed up: {}", session.dump("picker"));
     assert!(!rows.contains("archive"), "a chord reached the picker as a verb: {}", session.dump("picker"));
 }
 
@@ -2234,24 +2227,21 @@ fn fork_and_seat(session: &TuiSession, label: &str) -> usize {
 /// that a round that would have hydrated something has run.
 const REFRESH_DWELL: Duration = Duration::from_secs(7);
 
-/// Assert which side of the picker's `RECENT` divider `label` sits on, then
-/// dismiss the picker. The band is not on the status row, and it is the fact
-/// that decides whether the hot set should have taken the context on.
-fn assert_band(session: &TuiSession, label: &str, active: bool) {
+/// Assert the roster reflects the explicit pin used in the residency probe.
+fn assert_pin(session: &TuiSession, label: &str, pinned: bool) {
     session.send("\x01\"");
     let landed = session.wait_until(Duration::from_secs(25), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-        in_active(&rows, label) == Some(active)
+        is_pinned(&rows, label) == Some(pinned)
     });
     assert!(
         landed,
-        "{label} is not in {}: {}",
-        if active { "ACTIVE" } else { "RECENT" },
-        session.dump("band")
+        "{label} does not have pinned={pinned}: {}",
+        session.dump("pin")
     );
     session.send("\x1b");
     let dismissed = session.wait_until(Duration::from_secs(5), |screen| {
-        !screen_contains_str(screen, "ACTIVE") && screen_contains(screen, '\u{276f}')
+        !screen_contains_str(screen, "Roster ·") && screen_contains(screen, '\u{276f}')
     });
     assert!(dismissed, "the picker never closed: {}", session.dump("band"));
 }
@@ -2341,7 +2331,7 @@ fn wait_for_watches(log: &std::path::Path, want: usize, timeout: Duration) -> us
     }
 }
 
-/// A context promoted into ACTIVE goes resident on the next refresh round
+/// A context explicitly pinned goes resident on the next refresh round
 /// without needing a switch; log lines verify hydrate vs. redraw.
 #[test]
 fn a_promoted_context_goes_resident_before_any_switch_to_it() {
@@ -2366,10 +2356,10 @@ fn a_promoted_context_goes_resident_before_any_switch_to_it() {
     );
 
     fork_and_seat(&session, "hotseat");
-    // The band is the fact, not the seat: a fork lands on RECENT, which is
+    // A fork starts fluid, in the recent band, which is
     // outside the hot set. Read it, then dwell a whole refresh period so a
     // round that would have hydrated it has had its chance.
-    assert_band(&session, "hotseat", false);
+    assert_pin(&session, "hotseat", false);
     std::thread::sleep(REFRESH_DWELL);
     assert_eq!(
         watches(&log),
@@ -2379,7 +2369,7 @@ fn a_promoted_context_goes_resident_before_any_switch_to_it() {
     );
 
     session.send(":kj context promote hotseat\r");
-    assert_band(&session, "hotseat", true);
+    assert_pin(&session, "hotseat", true);
     // Two refresh rounds: the rank the hot set reads is recomputed on the
     // 5 s timer, and a cold run can spend one of them building.
     assert_eq!(

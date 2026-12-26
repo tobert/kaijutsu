@@ -724,7 +724,8 @@ CREATE TABLE context_execution (
     provider    TEXT NOT NULL,
     workspace   TEXT NOT NULL,
     generation  TEXT NOT NULL,
-    fingerprint TEXT NOT NULL
+    fingerprint TEXT NOT NULL,
+    rel_cwd     TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE context_hydration (
     context_id  BLOB    NOT NULL PRIMARY KEY
@@ -1591,8 +1592,8 @@ INSERT INTO context_egress VALUES(X'01010101010101010101010101010101', 'host-1')
 INSERT INTO context_egress VALUES(X'02020202020202020202020202020202', 'host-2');
 INSERT INTO context_env VALUES(X'01010101010101010101010101010101', 'key-1', 'value-1');
 INSERT INTO context_env VALUES(X'02020202020202020202020202020202', 'key-2', 'value-2');
-INSERT INTO context_execution VALUES(X'01010101010101010101010101010101', 'provider-1', 'workspace-1', 'generation-1', 'fingerprint-1');
-INSERT INTO context_execution VALUES(X'02020202020202020202020202020202', 'provider-2', 'workspace-2', 'generation-2', 'fingerprint-2');
+INSERT INTO context_execution VALUES(X'01010101010101010101010101010101', 'provider-1', 'workspace-1', 'generation-1', 'fingerprint-1', 'rel_cwd-1');
+INSERT INTO context_execution VALUES(X'02020202020202020202020202020202', 'provider-2', 'workspace-2', 'generation-2', 'fingerprint-2', 'rel_cwd-2');
 INSERT INTO context_hydration VALUES(X'01010101010101010101010101010101', 'marker-1', 1);
 INSERT INTO context_hydration VALUES(X'02020202020202020202020202020202', 'marker-2', 2);
 INSERT INTO context_rotations VALUES(X'01010101010101010101010101010101', X'01010101010101010101010101010101', 1);

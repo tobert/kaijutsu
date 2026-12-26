@@ -400,6 +400,7 @@ impl KernelDb {
     /// committed before the block is settled, so a settled block always agrees
     /// with it: an `allowed` ask released the block, any other ending
     /// dismissed it.
+    #[cfg(test)]
     pub(crate) fn drift_block_released(&self, block: &BlockId) -> KernelDbResult<bool> {
         Ok(self.drift_block_release(block)?.unwrap_or(false))
     }

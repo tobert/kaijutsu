@@ -31,8 +31,31 @@ impl KernelDb {
 
     pub(crate) fn insert_execution_binding(&self, context: ContextId, binding: &crate::execution::Binding) -> KernelDbResult<()> {
         self.conn.execute(
-            "INSERT INTO context_execution (context_id, provider, workspace, generation, fingerprint) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO context_execution (context_id, provider, workspace, generation, fingerprint, rel_cwd) VALUES (?1, ?2, ?3, ?4, ?5, '')",
             params![blob_param(context.as_bytes()), binding.provider, binding.workspace, binding.generation, binding.fingerprint],
+        )?;
+        Ok(())
+    }
+
+    /// Read the workspace-relative cwd stored on a remotely bound context (`""` = workspace root).
+    pub fn execution_rel_cwd(&self, context: ContextId) -> KernelDbResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT rel_cwd FROM context_execution WHERE context_id = ?1",
+                params![blob_param(context.as_bytes())],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// Persist a validated workspace-relative cwd for a remotely bound context.
+    pub(crate) fn set_execution_rel_cwd(&self, context: ContextId, rel_cwd: &str) -> KernelDbResult<()> {
+        let norm = kaijutsu_types::kaishd::normalize_rel_cwd(rel_cwd)
+            .map_err(KernelDbError::Validation)?;
+        self.conn.execute(
+            "UPDATE context_execution SET rel_cwd = ?2 WHERE context_id = ?1",
+            params![blob_param(context.as_bytes()), norm],
         )?;
         Ok(())
     }

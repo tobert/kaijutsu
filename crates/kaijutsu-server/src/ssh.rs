@@ -1193,11 +1193,17 @@ impl server::Handler for ConnectionHandler {
 
         match name {
             SSH_KAISHD_SUBSYSTEM => {
-                tokio::spawn(crate::kaishd::run_session(
-                    chan.into_stream(), fingerprint, self.registry.kernel.kernel.clone(),
-                    self.auth_db.clone(), principal,
-                ));
-                session.channel_success(channel)?;
+                if crate::kaishd::spawn_session_thread(
+                    chan.into_stream(),
+                    fingerprint,
+                    self.registry.kernel.kernel.clone(),
+                    self.auth_db.clone(),
+                    principal,
+                ) {
+                    session.channel_success(channel)?;
+                } else {
+                    session.channel_failure(channel)?;
+                }
                 Ok(())
             }
             SSH_RPC_SUBSYSTEM => {

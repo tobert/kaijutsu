@@ -12,6 +12,7 @@
 marker='schema-floor-v1'
 tag='last-migrations'
 legacy_tables='casts cast_slots context_characters judge_shadows council_voice_skips approval_identity_config approval_reviewer_delegations approval_reviewer_delegation_events llm_defaults'
+required_columns='context_execution.rel_cwd'
 
 [ "$#" -gt 0 ] || { echo "usage: $0 <kernel.db> [<auth.db>]" >&2; exit 2; }
 
@@ -49,6 +50,11 @@ check_kernel() {
     [ -n "$recorded" ] || fail "the floor marker $marker is missing"
     for table in $legacy_tables; do
         if has "$table"; then fail "the old table $table is still there"; fi
+    done
+    for column in $required_columns; do
+        found=$(query "SELECT 1 FROM pragma_table_info('${column%.*}') WHERE name = '${column#*.}'") ||
+            { fail "cannot read it: $found"; return; }
+        [ -n "$found" ] || fail "the column $column is missing"
     done
 }
 

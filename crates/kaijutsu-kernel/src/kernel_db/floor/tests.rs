@@ -145,6 +145,7 @@ fn a_database_at_the_floor_opens_unchanged() {
 const BELOW: &[(&str, &str)] = &[
     (include_str!("below/missing_marker.sql"), "the floor marker schema-floor-v1 is missing"),
     (include_str!("below/legacy_table.sql"), "the old table casts is still there"),
+    (include_str!("below/missing_column.sql"), "the column context_execution.rel_cwd is missing"),
 ];
 
 /// The database file and, where there is one, its write-ahead log.

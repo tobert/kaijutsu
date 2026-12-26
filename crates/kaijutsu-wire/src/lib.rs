@@ -10,6 +10,10 @@ pub mod kaijutsu_capnp {
     include!(concat!(env!("OUT_DIR"), "/kaijutsu_capnp.rs"));
 }
 
+pub mod kaishd_capnp {
+    include!(concat!(env!("OUT_DIR"), "/kaishd_capnp.rs"));
+}
+
 mod block;
 mod enums;
 mod output;

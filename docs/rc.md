@@ -83,6 +83,14 @@ Houses compose and customize shipped archetypes in three ways:
   `$HOME/src/wt` at create unless the caller already set one. Override the root
   with `--env 'KJ_WORKTREE_ROOT=<dir>'` at create or by editing the installed
   `S31-worktree.kai`. Its `rc.toml` declares `[supervise] spawnable = true`.
+- `reviewer/`: `actor`'s read-only review specialization. It owns its review
+  stance and environment, binds only the read-only file tool alongside the
+  shell, task, search and turn capabilities (no `builtin.file:edit`,
+  `builtin.file:write`, or `editor`), links the shared `lib/` lifecycle
+  scripts and the actor `done` hook, and shares `S30-build-cache.kai` so
+  verification builds reuse `CARGO_TARGET_DIR`. It ships no `S31-worktree.kai`:
+  a reviewer inspects existing checkouts and sibling worktrees without
+  creating them. Its `rc.toml` declares `[supervise] spawnable = true`.
 - `astra/` shares the supervisor environment, loadout, and lifecycle scripts
   under its own stance. To personalize it, edit the installed
   `astra/create/S00-stance.md` and put a `S00-stance.md.keep` beside it so
@@ -137,7 +145,7 @@ Lifecycle events:
 | `tick` | Beat scheduler tick on an attached track | Musician phrase drive (`S10-drive.kai`), companion check-in/rotation, banto supervision (`S10-watch.kai`). Operators persist a watch track across restarts with `kj transport autostart on --track '<track>'`. The shell acts as the system principal for the context it serves; filters such as `kj ledger list --answerable` and `kj board recent --others` judge by that context's performer, and `privileged` grants no authority there. |
 | `rotate` | Beat scheduler page-turn | Periodic context rotation. |
 | `archive` | Before `kj context archive` or `kj character retire` commits | Leave the clock: the companion detaches from its track (`S10-detach.kai`). |
-| `done` | After an autonomous turn ends | Tell the supervisor how it ended and wake it (actor `S10-notify.kai`). Driven actor seats such as `actor` and `coder` ship this hook and load `builtin.turn:done`; interactive collaborator seats (`gemini`, `claude`, `astra`, `collaborator`) load no `done` tool and ship no hook. |
+| `done` | After an autonomous turn ends | Tell the supervisor how it ended and wake it (actor `S10-notify.kai`). Driven actor seats such as `actor`, `coder`, and `reviewer` ship this hook and load `builtin.turn:done`; interactive collaborator seats (`gemini`, `claude`, `astra`, `collaborator`) load no `done` tool and ship no hook. |
 
 For a worked example of how `create`, `tick` and `rotate` can give two
 players different views of a shared track, see [What can I still change?](musician.md).
@@ -177,9 +185,9 @@ spawnable = true
 with no `rc.toml`, or none with `[supervise]`, is spawnable only when its name
 is `actor` (backward compatibility). `spawnable = false` refuses; an unknown
 table or key, a missing `spawnable`, a non-boolean value, or any read or parse
-error refuses the create (fail closed), naming the file and key. `actor/` and
-`coder/` ship `spawnable = true`; `supervisor/`, `astra/`, `banto/`, `person/`,
-`mcp/`, and other non-worker seats stay non-spawnable.
+error refuses the create (fail closed), naming the file and key. `actor/`,
+`coder/`, and `reviewer/` ship `spawnable = true`; `supervisor/`, `astra/`,
+`banto/`, `person/`, `mcp/`, and other non-worker seats stay non-spawnable.
 
 `kj binding profile 'session'|'native'` exits 1 when the profile does not fit
 the stored placement, so a create script grants a profile only after the
@@ -225,7 +233,7 @@ nothing. The context stays live, so a supervisor that finds the work going well
 drives it again with `kj drive '<actor>' --prompt '<brief>'`. The actor seed pushes the
 report to `.supervisor` and runs `kj drive .supervisor --if-idle`: a supervisor in a turn
 reads the drift after its next tool round, and an idle supervisor takes a turn.
-The `done` tool and hook belong to driven actor seats such as `actor` and `coder`;
+The `done` tool and hook belong to driven actor seats such as `actor`, `coder`, and `reviewer`;
 interactive collaborator seats (`gemini`, `claude`, `astra`, which shares the supervisor
 binding, and the review-only `collaborator`) neither grant `builtin.turn` nor ship a
 `done/` script. Removed `gemini` and `claude` `done` hooks are named as retired seeds in

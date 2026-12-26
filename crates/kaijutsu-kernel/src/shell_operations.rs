@@ -204,6 +204,7 @@ pub struct ShellOperationRegistry {
     db: Arc<Mutex<KernelDb>>,
     managers: Mutex<HashMap<ContextId, Arc<JobManager>>>,
     jobs: Mutex<HashMap<String, (JobId, Arc<JobManager>)>>,
+    remote_cancels: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
     pending_retention: Mutex<HashMap<RetentionKey, PendingRetention>>,
 }
 
@@ -277,7 +278,7 @@ impl ShellOperationRegistry {
              CREATE UNIQUE INDEX IF NOT EXISTS shell_operations_ask ON shell_operations(ask_id);"
         ).map_err(|e| e.to_string())?;
         initialize_review_store(db.lock().conn_for_ledger())?;
-        Ok(Self { db, managers: Mutex::new(HashMap::new()), jobs: Mutex::new(HashMap::new()), pending_retention: Mutex::new(HashMap::new()) })
+        Ok(Self { db, managers: Mutex::new(HashMap::new()), jobs: Mutex::new(HashMap::new()), remote_cancels: Mutex::new(HashMap::new()), pending_retention: Mutex::new(HashMap::new()) })
     }
 
     pub fn context_job_manager(&self, context: ContextId) -> Arc<JobManager> {
@@ -321,6 +322,17 @@ impl ShellOperationRegistry {
         require_changed(changed, id)?;
         self.jobs.lock().insert(id.to_owned(), (job, manager));
         Ok(())
+    }
+
+    /// Register a cancellation callback for an active remote `kaijutsu-kaishd` operation.
+    pub fn attach_remote_cancel(&self, id: &str, cancel: Box<dyn FnOnce() + Send>) {
+        self.remote_cancels.lock().insert(id.to_owned(), cancel);
+    }
+
+    /// Settle a remote `kaijutsu-kaishd` background operation with its final envelope.
+    pub fn complete_remote(&self, id: &str, envelope: ShellEnvelope) -> OperationResult<bool> {
+        self.remote_cancels.lock().remove(id);
+        self.complete_record(id, envelope, None)
     }
 
     #[cfg(test)]
@@ -727,6 +739,10 @@ impl ShellOperationRegistry {
     pub async fn cancel(&self, id: &str, context: ContextId) -> OperationResult<bool> {
         let state = self.get(id, context)?.ok_or_else(|| format!("no shell operation {id} in this context"))?;
         if state.completed_at.is_some() { return Ok(false); }
+        if let Some(cancel_fn) = self.remote_cancels.lock().remove(id) {
+            cancel_fn();
+            return Ok(true);
+        }
         let (job, manager) = self.jobs.lock().get(id).cloned()
             .ok_or_else(|| format!("shell operation {id} has no cancellable kaish job; an ask can be denied through kj ledger"))?;
         Ok(manager.mark_killed_and_cancel(job, false).await)

@@ -2,8 +2,10 @@
 //! virtual MCP servers (`block_tools/`, `file_tools/`). They take the same
 //! `mcp::CallContext` the broker passes to every tool call.
 
+mod classify;
 mod provider;
-pub use provider::{Binding, Probe, Registry};
+pub use classify::{ProgramTarget, classify_bound_program, classify_planned};
+pub use provider::{Binding, ProviderCommand, ProviderInfo, ReconcileNotice, Registry, RunError};
 
 /// Result of an engine call. Mirrors the shape the virtual-server adapter
 /// needs to translate into a `KernelToolResult`.

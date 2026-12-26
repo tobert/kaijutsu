@@ -1394,3 +1394,39 @@ constraints folded directly into `docs/kaishd.md` before implementation:
 Wave 1 stays flat (`service/` + `exec/`) and defers character/context live
 priority tiers, per-job sub-cgroups, and `JobManager` consolidation until the
 delegated pilot is proved.
+
+## Reviewer role, explicit roster pins, and the `Ctrl+A "` dashboard (December 25)
+
+Three cross-family reviewed tracks landed cleanly on `main`:
+
+- **Shipped reviewer role and semantic guardian (`441470f94..427c85ad6`).**
+  Added `assets/defaults/rc/reviewer/` (read-only file binding: `builtin.file:read`
+  only, no edit/write or admin authorities), registered
+  `assets/defaults/council/guardians/reviewer.md` in `config_seed.rs`, and wired
+  `[rc.reviewer.guardian]` (`profile = "reviewer"`, `allow_at = 0.75`) in
+  `assets/defaults/gate.toml`. Cross-family review caught that static
+  `gate.toml` allows only inspect the first argument and would bypass review on
+  mutating flags (`git diff --output`, `cargo clippy --fix`, arbitrary drift
+  destinations), so `[rc.reviewer]` adds no extra static allows: supervisor
+  reporting rides `Layer::SupervisorEdge` while git, cargo, and `/tmp` scratch
+  commands go to the semantic reviewer guardian with the full command line.
+- **Explicit `0–9` roster slot pinning and TUI placement fixes (`a9444ce1f..d0b43bc9a`).**
+  Replaced implicit append-order shortcuts with nullable `contexts.pinned_slot`
+  (`0..=9`, live-unique partial index, `ContextHandleInfo.pinnedSlot` on the
+  wire, `kj context promote <ctx> [--slot 0-9]`). Pinned contexts hold their
+  exact digit when other pins are unpinned or archived, while fluid contexts
+  fill only the remaining gaps; migration backfills existing promotions in
+  observed seat order. Fixed two placement bugs: `kaijutsu-tui` now executes
+  quiet placement verbs on the attached context rather than the highlighted
+  target row (unbreaking remote, cold/horizon, and busy rows), and
+  `kj context demote` broadcasts `membership_changed()` on `Unpromoted` and
+  `Demoted`.
+- **Unified Roster and Boards dashboard at `Ctrl+A "` (`90278117a..073d5bb7f`).**
+  Collapsed `ACTIVE`, `RECENT`, guardians, and tracks into one scannable Roster
+  list with fixed left markers (`0◆` pinned, `3 ` fluid, `· ` overflow, `⚖ `
+  guardian aggregated from `ContextInfo.hud` + open asks, `▮`/`▯` tracks hidden
+  when empty), paired with a live `Boards` pane below (`kj board recent` via
+  quiet `OverlayWork`), an adaptive expandable `Preview` pane (`space`/`v`),
+  `z` pane zoom/restore (moving pause/resume to `Z`), frozen-while-open fluid
+  ordering + 5m dwell stickiness, explicit `s` sort, `P` + digit slot pinning,
+  and `m` mirror-session folding.

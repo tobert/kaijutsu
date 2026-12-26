@@ -1,0 +1,4 @@
+# An operator-less supervisor seat may spawn characters running this
+# directory (docs/rc.md, "`rc.toml`: what a directory declares").
+[supervise]
+spawnable = true

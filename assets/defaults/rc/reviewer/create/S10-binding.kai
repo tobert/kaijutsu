@@ -1,0 +1,31 @@
+# reviewer: what a read-only review requires, and nothing else. The binding
+# is what it may call; the loads at the end are what each request carries.
+set -e
+# One shell: the writable one, whose facade also projects the shell-operation
+# tools and opens the person's shell box (`Broker::check_shell_facade`).
+kj binding allow "facade:shell"
+# Reads only: `builtin.file:read` grants the read tool without the instance's
+# edit and write tools. `reviewer` is a cooperative read-only role: direct
+# `read` uses `WorkspaceGuard` (no reviewer-specific secret path filter),
+# while escalated shell commands and delegations are judged by the guardian.
+kj binding allow "builtin.file:read"
+kj binding allow "builtin.tasks"
+kj binding allow "builtin.tool_search"
+# `done` ends the task. In an autonomous turn, or on a headless kernel, a reply
+# with no tool call does not end the turn. `*` does not cover builtin.turn.
+kj binding allow "builtin.turn"
+# kj verb authorities a reviewer works with: fork a context, push and merge
+# drift, drive its supervisor, and run host commands for read-only checks.
+# `drive` without `operator` reaches only this context and its supervisor.
+kj binding allow "fork"
+kj binding allow "drift"
+kj binding allow "drive"
+kj binding allow "exec"
+# Deliberately NOT granted: builtin.file:edit, builtin.file:write, editor,
+# house (the kj administration verbs), operator, transport, system.
+# A reviewer inspects and reports; it does not alter the submission or the
+# kernel's own running.
+# Loaded tools: the definitions each request carries (docs/tools.md). Every
+# other bound tool stays callable through `shell` and findable with `tool_search`.
+kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.turn:done'
+kj tool load 'builtin.file:read'

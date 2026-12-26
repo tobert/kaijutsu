@@ -56,6 +56,7 @@ class CheckSchemaFloor(unittest.TestCase):
         for name, reason in (
             ("missing_marker.sql", "the floor marker schema-floor-v1 is missing"),
             ("legacy_table.sql", "the old table casts is still there"),
+            ("missing_column.sql", "the column context_execution.rel_cwd is missing"),
         ):
             with self.subTest(name):
                 verdict = self.check(self.fixture("floor.sql"), self.fixture(f"below/{name}"))
