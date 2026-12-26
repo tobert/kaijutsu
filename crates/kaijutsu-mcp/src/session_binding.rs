@@ -189,26 +189,11 @@ impl RemoteState {
         state.bound.get(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: Some(subagent_id.into()) }).cloned()
     }
 
-    /// Archive one subagent's context and drop its binding, bounded by
-    /// `timeout`.
-    pub async fn archive_subagent(
-        &self,
-        agent: &str,
-        session_id: &str,
-        subagent_id: &str,
-        context_id: ContextId,
-        timeout: std::time::Duration,
-    ) -> Result<(), String> {
-        {
-            let mut state = self.bindings.lock().await;
-            state.sync_epoch(self.actor.connection_epoch());
-            state.bound.remove(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: Some(subagent_id.into()) });
-        }
-        match tokio::time::timeout(timeout, self.actor.archive_context_from_parent(context_id)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(format!("could not archive subagent context {}: {e}", context_id.short())),
-            Err(_) => Err(format!("archiving subagent context {} timed out", context_id.short())),
-        }
+    /// Drop one subagent's binding, once its context is queued for archive.
+    pub async fn forget_subagent(&self, agent: &str, session_id: &str, subagent_id: &str) {
+        let mut state = self.bindings.lock().await;
+        state.sync_epoch(self.actor.connection_epoch());
+        state.bound.remove(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: Some(subagent_id.into()) });
     }
 
     /// Drop a session's bindings. Returns the top-level one and its
@@ -275,6 +260,12 @@ impl RemoteState {
             Some(e) => Err(e),
             None => Ok(top.or_else(|| cached.map(|(top, _)| top))),
         }
+    }
+
+    /// What the kernel holds for a session this connection has not cached:
+    /// `None` when it was never bound, else its context if still live.
+    pub(crate) async fn kernel_session(&self, agent: &str, session_id: &str) -> Result<Option<Option<Bound>>, String> {
+        Ok(self.kernel_bindings(agent, session_id).await?.map(|(top, _)| top))
     }
 
     /// The session's live bindings as the kernel holds them: its top-level

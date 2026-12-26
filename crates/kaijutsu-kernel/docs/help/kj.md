@@ -81,6 +81,8 @@ xr              headset cues
 
 ### Kernel administration
 
+Changing kaijutsu itself asks a person; rerun the command after the allow.
+
 ```
 actor           suspend, wake, and retire managed workers
 ledger          answer asks; list standing rules and rc lifecycle runs

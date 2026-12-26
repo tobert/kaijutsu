@@ -112,8 +112,8 @@ impl McpServerLike for BuiltinPolicyServer {
     async fn call_tool(
         &self,
         params: KernelCallParams,
-        _ctx: &CallContext,
-        _cancel: CancellationToken,
+        ctx: &CallContext,
+        cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
         let broker = self.broker()?;
         match params.tool.as_str() {
@@ -140,6 +140,15 @@ impl McpServerLike for BuiltinPolicyServer {
             "policy_set" => {
                 let parsed: PolicySetParams =
                     serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
+                let mut argv = vec!["policy".to_string(), "set".to_string(), parsed.instance.clone()];
+                for (flag, value) in [("--timeout-ms", parsed.call_timeout_ms), ("--max-result-bytes", parsed.max_result_bytes)] {
+                    if let Some(value) = value {
+                        argv.extend([flag.to_string(), value.to_string()]);
+                    }
+                }
+                if let Some(held) = broker.hold_for_person("builtin.policy:policy_set", argv, ctx, cancel).await {
+                    return Ok(KernelToolResult { is_error: true, content: vec![ToolContent::Text(held)], structured: None });
+                }
                 let id = InstanceId::new(parsed.instance);
                 let timeout = parsed.call_timeout_ms.map(Duration::from_millis);
                 let bytes = parsed.max_result_bytes.map(|b| b as usize);

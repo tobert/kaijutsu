@@ -698,6 +698,14 @@ async fn act_on_executable_answer(
         }
     };
 
+    // A failed read counts as no person: the call then asks for one.
+    let allowed_by_person = {
+        let db = kernel.kernel_db().lock();
+        db.get_approval(&answer.request_id).ok().flatten()
+            .and_then(|row| row.decided_by.as_deref().and_then(PrincipalId::try_from_slice))
+            .is_some_and(|who| db.is_live_person(who).unwrap_or(false))
+    };
+
     let mut preparation = ApprovalPreparation {
         kernel, context: context_id, actor: ask.actor,
         receipt: receipt.clone(), armed: true,
@@ -722,7 +730,8 @@ async fn act_on_executable_answer(
         if read_only {
             ShellPolicy::ReadOnly
         } else {
-            ShellPolicy::Approved(crate::runtime::kj_builtin::ApprovedKj::planned_in(source))
+            ShellPolicy::Approved(crate::runtime::kj_builtin::ApprovedKj::planned_in(source)
+                .allowed_by_person(allowed_by_person))
         },
         ShellCwd::Captured(ask.cwd.as_ref().map(std::path::PathBuf::from)),
         dispatcher.semantic_index(),

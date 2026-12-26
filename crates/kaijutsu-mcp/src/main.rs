@@ -274,6 +274,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // was recorded and never cleared; see
         // `HookListener::archive_if_session_ended`.
         if let Some(listener) = hook_listener.lock().ok().and_then(|g| g.clone()) {
+            listener.finish_subagent_mirrors().await;
             listener.archive_if_session_ended().await;
         }
 

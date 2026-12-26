@@ -254,9 +254,10 @@ pub fn note(response: &HookResponse) -> String {
     response.context.clone().unwrap_or_default()
 }
 
-/// A reply with no mirror error in it.
+/// A reply with no mirror error in it, from hook work that ran to its end.
 pub fn assert_mirrored(response: &HookResponse) {
-    assert!(!note(response).contains("mirror error"), "the event was not mirrored: {}", note(response));
+    let note = note(response);
+    assert!(!note.contains("mirror error") && !note.contains("was cut short"), "the event was not mirrored: {note}");
 }
 
 /// Every block in `ctx`, read from the kernel.

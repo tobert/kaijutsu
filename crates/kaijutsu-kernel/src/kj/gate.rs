@@ -769,7 +769,14 @@ async fn run_gate_once(
         }
         policy
     };
-    let verdict = policy.verdict();
+    // Only a person answers a change to kaijutsu itself (kj/person.rs): no
+    // rule or tier allows it, and it goes to the person at the top of the
+    // context's supervisor chain.
+    let for_a_person = spec.origin == Origin::KjVerb && spec.tool == super::person::PERSON_TOOL;
+    let verdict = match policy.verdict() {
+        AskVerdict::Allow if for_a_person => AskVerdict::Escalate,
+        verdict => verdict,
+    };
 
     // The policy may have changed since PreCall read it. Refuse here, before
     // an earlier answer is redeemed or an ask is stored.
@@ -937,9 +944,19 @@ async fn run_gate_once(
         // A self-confirmation names the actor as its own reviewer: the row
         // is raised, and only that actor may answer it
         // (`docs/approval-identity.md`).
-        let reviewer = match db.route_review(crate::kernel_db::ReviewQuery::ask(context, caller.inv.actor_id)) {
-            Ok(resolved) => resolved.reviewer(),
-            Err(error) => return GateOutcome::unavailable_without_row(format!("approval gate could not resolve reviewer: {error}")),
+        let reviewer = if for_a_person {
+            match db.live_lineage_root(context) {
+                Ok(Some(person)) => person,
+                Ok(None) => return GateOutcome::unavailable_without_row(format!(
+                    "context {context} has no person at the top of its supervisor chain, so nobody can allow this"
+                )),
+                Err(error) => return GateOutcome::unavailable_without_row(format!("approval gate could not find a person to ask: {error}")),
+            }
+        } else {
+            match db.route_review(crate::kernel_db::ReviewQuery::ask(context, caller.inv.actor_id)) {
+                Ok(resolved) => resolved.reviewer(),
+                Err(error) => return GateOutcome::unavailable_without_row(format!("approval gate could not resolve reviewer: {error}")),
+            }
         };
         // Another drive can own the context's current epoch before this call
         // reaches the gate. An unpinned ask still settles but cannot resume it.

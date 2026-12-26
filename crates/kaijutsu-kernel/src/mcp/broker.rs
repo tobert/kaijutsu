@@ -511,6 +511,32 @@ impl Broker {
         self.db.read().await.is_some()
     }
 
+    /// [`crate::kj::KjDispatcher::hold_tool_for_person`] for a builtin tool.
+    /// With no dispatcher there is no one to ask, so the change is refused to
+    /// everyone but the kernel itself.
+    pub(crate) async fn hold_for_person(
+        &self, tool: &str, argv: Vec<String>, ctx: &CallContext, cancel: CancellationToken,
+    ) -> Option<String> {
+        match self.kj_dispatcher().await {
+            Some(dispatcher) => Box::pin(dispatcher.hold_tool_for_person(tool, argv, &ctx.inv, cancel)).await,
+            None if ctx.inv.actor_id == kaijutsu_types::PrincipalId::system() => None,
+            None => Some(format!("{tool}: no kj dispatcher is wired, so a person cannot be asked; nothing changed")),
+        }
+    }
+
+    /// Every running external server by its `mcp.toml` name, with what it was
+    /// started from when the server records it.
+    pub(crate) async fn external_configs(
+        &self,
+    ) -> HashMap<String, Option<crate::mcp::servers::external::McpServerConfig>> {
+        self.instances.read().await.iter()
+            .filter_map(|(id, server)| {
+                let name = id.as_str().strip_prefix("external.")?;
+                Some((name.to_string(), server.started_from().cloned()))
+            })
+            .collect()
+    }
+
     /// Upgrade the stashed `Weak<KjDispatcher>` (`None` in bare-broker tests or after drop).
     pub async fn kj_dispatcher(&self) -> Option<Arc<crate::kj::KjDispatcher>> {
         self.kj_dispatcher
@@ -2637,7 +2663,7 @@ impl Broker {
                 requester: ctx.inv.principal_id, performer: ctx.inv.actor_id, reviewer: ctx.inv.reviewer_id,
                 context: context, session: ctx.inv.session_id,
             },
-            ShellPolicy::Internal, ShellCwd::Context,
+            ShellPolicy::Hook, ShellCwd::Context,
             None,
             Arc::new(crate::runtime::synthesis::NoopBlockSource),
         );
@@ -2875,7 +2901,7 @@ impl Broker {
     /// edit to the file reaches the running hook with no reinstall. Reached the same way
     /// `run_kaish_hook` reaches its `KjDispatcher`: upgrade the stashed
     /// `Weak`, then `dispatcher.kernel().vfs()`.
-    async fn read_kaish_hook_body(&self, path: &str) -> Result<String, String> {
+    pub(crate) async fn read_kaish_hook_body(&self, path: &str) -> Result<String, String> {
         use crate::vfs::VfsOps as _;
         let dispatcher = self
             .kj_dispatcher()

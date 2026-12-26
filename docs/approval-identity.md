@@ -34,6 +34,66 @@ Every context that does work answers to one other context: its **supervisor**. T
 
 Top wins. A learned person allow overrides config deny. Structural conditions (redirects, background flags, heredocs) drop family-keyed allows to Uncovered, whereas exact digest-keyed rules override them. Verbs decided by their target check literal arguments against the database (e.g., `kj drift push`, `kj context archive`, `kj context demote`, `kj character set --no-root`, and character retirement).
 
+## Changes to kaijutsu itself
+
+An agent does not change kaijutsu itself; a person does. This is the one fixed
+rule in the gate. The kernel applies it to the final argv of a `kj` verb, after
+the shell has expanded it and piped content is in it, so it does not depend on
+how the command was spelled or which gate keys exist.
+
+The verbs, listed in [`kj/person.rs`](../crates/kaijutsu-kernel/src/kj/person.rs):
+`rc add` and `rm`; `hook add` and `remove`; `backend set`, `remove`, `model`,
+`login` and `logout`; `alias set` and `remove`; `embedding set` and `off`; `mcp
+reload`, `restart`, `login` and `logout`; `policy set`; `binding allow` and
+`refresh`; `ledger allow --remember` and `forget`; `context set` with
+`--guardian`, `--no-guardian` or `--egress-allow`; `context set --supervisor`
+when the move changes which guardian is bound over that context or one below
+it, or which person is at the top of its chain; `context create --guardian`;
+`character create` with `--root`, `--rc`, `--model`, `--guardian` or `--from`, or a name
+that is an rc directory and so picks it; `character
+set` with `--root`, `--no-root`, `--rc`, `--console`, `--no-console`,
+`--guardian`, `--no-guardian`, `--cas` or `--no-cas`; and `character model` and
+`character slot` changes. `config reset` is covered by the caller's `/config`
+reach: a character without a grant is refused. The `builtin.bindings:bind` and
+`builtin.policy:policy_set` tools are checked as `binding allow` and `policy
+set`; an ask for a tool call allows that tool call only.
+
+- **Who passes.** A live root character, the rc lifecycle, the kernel, and the
+  host's offline `kj`. A connection whose key is not that character's `user` key
+  is a bridge or tool and does not pass.
+- **Who is asked.** The person at the top of the context's supervisor chain.
+  The ask records the exact argv and content. No rule, gate key, uncovered
+  tier, guardian or model supervisor answers it, and the answer needs the
+  person's `user` key, and it can be handed only to another person.
+- **What an allow does.** The same call, made again, runs once. The ask records the id of
+  each context and character the call names, so a moved label asks again. An
+  allow of command text does not cover a call that names a context by label. The ask
+  for `character create --from` lists what it copies, and a changed template asks
+  again. An allow of command text does not cover that call. It does
+  not cover `ledger allow --remember` either, whose ask shows what is learned.
+- **What MCP would start.** The ask for `mcp reload`, `restart` or `login`
+  lists the servers `mcp.toml` would add, change or remove, with their commands
+  and the names of their `env` and `headers`, and the file's digest. A changed
+  file asks again.
+- **A hook body in a file.** For a `hook add` whose body is a `kaish_path`, the
+  ask shows the file's text, the allow holds for that text only, and the hook
+  is installed with that text as its body. A person's own `hook add` still
+  reads the file at each fire.
+- **A command a person already allowed.** When a person allows a shell ask, the
+  literal `kj` calls its text held run without a second ask. Content that
+  arrived by pipe or stdin was not in the text, so that call asks. A model
+  reviewer's allow does not stand in for a person.
+- **Refusals stay refusals.** The verb's capability checks run first. A caller
+  who may not run the verb is told so and no ask opens.
+- **The catalog keeper.** Prepared, and nobody holds it yet: `backend model
+  set` that changes only `context_window`, `max_tokens`, `effort`,
+  `thinking_budget` or `thinking_style` on an existing row no guardian or judge
+  runs would open no ask for the human-only config agent.
+- **Written grants.** `kj rc add` and `rm` under a path the character's
+  `config-writes.toml` lists open no ask.
+- **Standing rules.** By the RPC that answers asks, only a person with a `user`
+  key can allow and remember.
+
 ## The council gate and Nagaya (/v1/nagaya) backend
 
 When enabled in `gate.toml`, the gate consults the council for statements left Uncovered by static rules when the context's bound guardian runs on a `council` backend. A context whose bound guardian runs on a chat model or a `decisions` backend is judged by a model judge instead (below).

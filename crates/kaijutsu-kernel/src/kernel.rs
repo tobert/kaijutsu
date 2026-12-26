@@ -245,6 +245,9 @@ pub struct Kernel {
     /// connection and asked at decision time, so a demotion takes effect on
     /// the next answer. A session nobody registered holds no user key.
     session_user_keys: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Sessions that run for another: a REPL's own session, and the
+    /// connection whose statement it last ran.
+    session_callers: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, kaijutsu_types::SessionId>>,
     /// Whether some key bound to an agent character is enrolled to work for a
     /// person right now: `(agent, owner)`. Registered once by the server and
     /// asked at each use, so a revocation, rebind or role change shows on the
@@ -536,6 +539,7 @@ impl Kernel {
             editor_flows: shared_editor_flow_bus(default_flow_capacity()),
             ledger_flows: shared_ledger_flow_bus(default_flow_capacity()),
             session_user_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            session_callers: Default::default(),
             agent_enrollment: parking_lot::RwLock::new(None),
             host_admin_sessions: parking_lot::Mutex::new(std::collections::HashSet::new()),
             shell_operations: {
@@ -1725,6 +1729,21 @@ impl Kernel {
         self.session_user_keys.lock().insert(session, check);
     }
 
+    /// `session` runs statements for the connection `caller` from here on:
+    /// what a key allows is asked of `caller`.
+    pub fn run_session_for(&self, session: kaijutsu_types::SessionId, caller: kaijutsu_types::SessionId) {
+        self.session_callers.lock().insert(session, caller);
+    }
+
+    /// Forget a session [`Self::run_session_for`] named.
+    pub fn end_session(&self, session: kaijutsu_types::SessionId) {
+        self.session_callers.lock().remove(&session);
+    }
+
+    fn caller_of(&self, session: kaijutsu_types::SessionId) -> kaijutsu_types::SessionId {
+        self.session_callers.lock().get(&session).copied().unwrap_or(session)
+    }
+
     /// Forget a closed connection's session.
     pub fn forget_session_user_key(&self, session: kaijutsu_types::SessionId) {
         self.session_user_keys.lock().remove(&session);
@@ -1748,8 +1767,18 @@ impl Kernel {
     /// `user` key at this moment. A session that is not registered, such as
     /// a model's turn or an rc script, holds none.
     pub fn session_holds_user_key(&self, session: kaijutsu_types::SessionId) -> bool {
+        let session = self.caller_of(session);
         let check = self.session_user_keys.lock().get(&session).cloned();
         check.is_some_and(|check| check())
+    }
+
+    /// Whether `session` is a connection whose key is not its principal's
+    /// `user` key now: a bridge or tool acting under that name. `false` for a
+    /// session no connection registered.
+    pub fn session_holds_other_key(&self, session: kaijutsu_types::SessionId) -> bool {
+        let session = self.caller_of(session);
+        let check = self.session_user_keys.lock().get(&session).cloned();
+        check.is_some_and(|check| !check())
     }
 
     /// Record `session` as the host's own offline `kj`: whoever can run it can

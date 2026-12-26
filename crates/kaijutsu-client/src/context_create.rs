@@ -293,24 +293,62 @@ impl ActorHandle {
     /// from [`archive_runs_from`] and authoring no blocks there. Its archive
     /// rc lifecycle runs. A refusal is an error carrying the kernel's
     /// message.
-    pub async fn archive_context_from_parent(&self, context_id: ContextId) -> Result<(), String> {
-        let contexts = self.list_contexts().await.map_err(|e| format!("could not list contexts: {e}"))?;
-        let from = archive_runs_from(context_id, &contexts)?;
+    pub async fn archive_context_from_parent(&self, context_id: ContextId) -> Result<(), ArchiveError> {
+        let contexts = self.list_contexts().await.map_err(ArchiveError::List)?;
+        let from = archive_runs_from(context_id, &contexts).map_err(ArchiveError::Refused)?;
         let result = self
             .execute_kj_quiet(from, context_archive_argv(context_id))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(ArchiveError::Call)?;
         if result.exit_code != 0 {
             let detail = if result.stderr.trim().is_empty() { &result.stdout } else { &result.stderr };
-            return Err(detail.trim().to_string());
+            return Err(ArchiveError::from_verb(detail.trim()));
         }
         Ok(())
+    }
+}
+
+/// Why [`ActorHandle::archive_context_from_parent`] failed. A caller that
+/// retries reads the [`CallError`] to tell a held or denied archive from a
+/// connection fault.
+#[derive(Debug, thiserror::Error)]
+pub enum ArchiveError {
+    /// Reading the contexts, to find where to run the verb, failed.
+    #[error("could not list contexts: {0}")]
+    List(CallError),
+    /// The `kj` call produced no result: a gate, the connection, a timeout.
+    #[error("{0}")]
+    Call(CallError),
+    /// The archive cannot run, or the verb ran and refused.
+    #[error("{0}")]
+    Refused(String),
+    /// The verb ran, but the context's archive rc lifecycle did not finish,
+    /// so it stays live and may be archived later.
+    #[error("{0}")]
+    Unsettled(String),
+}
+
+impl ArchiveError {
+    /// The error for the message of a `kj context archive` that failed.
+    fn from_verb(message: &str) -> Self {
+        if message.contains(kaijutsu_types::ARCHIVE_LIFECYCLE_FAULT) {
+            Self::Unsettled(message.to_string())
+        } else {
+            Self::Refused(message.to_string())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lifecycle_fault_reads_as_unsettled() {
+        let fault = format!("kj context archive: a stays live: {} could not settle: x", kaijutsu_types::ARCHIVE_LIFECYCLE_FAULT);
+        assert!(matches!(ArchiveError::from_verb(&fault), ArchiveError::Unsettled(_)));
+        assert!(matches!(ArchiveError::from_verb("kj context archive: refused — a drift is held"), ArchiveError::Refused(_)));
+    }
 
     #[test]
     fn an_archive_runs_from_the_parent_and_confirms() {

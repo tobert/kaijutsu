@@ -96,6 +96,9 @@ pub mod vfs;
 pub mod wait;
 pub(crate) mod yield_intent;
 pub mod workspace;
+pub(crate) mod person;
+#[cfg(test)]
+mod person_tests;
 
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -456,6 +459,13 @@ impl KjDispatcher {
         ),
     )]
     pub async fn dispatch(&self, argv: &[String], caller: &KjCaller) -> KjResult {
+        self.dispatch_allowed(argv, caller, false).await
+    }
+
+    /// [`Self::dispatch`], where `person_allowed` says a person allowed a
+    /// command whose text held this exact call, so it is not asked again
+    /// about anything that text showed.
+    pub(crate) async fn dispatch_allowed(&self, argv: &[String], caller: &KjCaller, person_allowed: bool) -> KjResult {
         if argv.is_empty() {
             return KjResult::Err(self.help_for(caller));
         }
@@ -525,6 +535,18 @@ impl KjDispatcher {
                 message,
             };
         }
+
+        // A change to kaijutsu itself waits for a person (kj/person.rs). The
+        // verb's capability checks have their say first.
+        let pinned;
+        let argv = match Box::pin(self.hold_for_person(argv, caller, None, person_allowed)).await {
+            person::Hold::Run => argv,
+            person::Hold::RunAs(words) => {
+                pinned = words;
+                pinned.as_slice()
+            }
+            person::Hold::Held(held) => return held,
+        };
 
         // Verbs that operate globally or take an explicit target without an active context.
         // Large handler futures are `Box::pin`'d to keep `dispatch`'s stack frame under 8 KB

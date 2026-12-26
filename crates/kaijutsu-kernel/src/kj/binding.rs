@@ -185,6 +185,20 @@ impl KjDispatcher {
         }
     }
 
+    /// What `kj binding allow` refuses `caller` before it writes, for
+    /// [`Self::hold_for_person`].
+    pub(super) async fn binding_allow_refusal(&self, cap: &str, ctx: Option<&str>, caller: &KjCaller) -> Result<(), KjResult> {
+        let cap = parse_capability(cap).map_err(KjResult::Err)?;
+        let target = {
+            let db = self.kernel_db().lock();
+            resolve_context_arg(ctx, caller, &db).map_err(KjResult::Err)?
+        };
+        if self.converted_widening(caller, target, &cap).map_err(KjResult::Err)?.is_none() {
+            self.authorize_binding_write(caller, target, true).await.map_err(KjResult::Err)?;
+        }
+        Ok(())
+    }
+
     /// `kj binding profile`: refuse a profile that does not fit the stored
     /// placement, so a forged environment cannot select another profile.
     fn binding_profile(&self, profile: &str, ctx: Option<&str>, caller: &KjCaller) -> KjResult {
@@ -1117,14 +1131,16 @@ mod tests {
         // Now act as the (non-privileged) admin context.
         let admin = performer_caller(&d, admin_ctx);
 
+        // A model's admin context still needs a person for each widening
+        // (kj/person.rs); what `admin` reaches is tested with that allow.
         // Widen self → allowed (admin).
-        let r = d.dispatch(&argv(&["binding", "allow", "*"]), &admin).await;
+        let r = d.dispatch_allowed(&argv(&["binding", "allow", "*"]), &admin, true).await;
         assert!(!matches!(r, KjResult::Err(_)), "admin self-widen failed: {r:?}");
         assert!(d.kernel().broker().binding(&admin_ctx).await.unwrap().all_instances);
 
         // Widen ANOTHER context → allowed (admin).
         let r = d
-            .dispatch(&argv(&["binding", "allow", "builtin.file:read", &target.to_hex()]), &admin)
+            .dispatch_allowed(&argv(&["binding", "allow", "builtin.file:read", &target.to_hex()]), &admin, true)
             .await;
         assert!(!matches!(r, KjResult::Err(_)), "admin cross-context write failed: {r:?}");
         assert!(

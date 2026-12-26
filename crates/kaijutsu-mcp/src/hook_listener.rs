@@ -26,6 +26,7 @@ use kaijutsu_kernel::SharedBlockStore;
 use kaijutsu_client::AuthorBlock;
 
 use crate::RemoteState;
+use crate::mirror_queue::MirrorQueue;
 use crate::hook_types::{HookEvent, HookResponse, PingResponse};
 use crate::session_binding::{BindError, Subagent};
 
@@ -43,15 +44,16 @@ const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// per session holds all their replies.
 const MISC_SUBAGENT: &str = "misc";
 
-/// How long closing a finished subagent's context may take.
-const SUBAGENT_ARCHIVE_TIMEOUT: Duration = tiers::PROBE;
+/// How long process exit waits for queued subagent writes and archives.
+const MIRROR_DRAIN_TIMEOUT: Duration = tiers::HANDSHAKE;
 
 /// What the listener has recorded of a typed subagent. Its context is
 /// archived once both the reply and the prompt are in, in either order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubagentMirror {
     Open { prompt: bool, reply: bool },
-    Closed,
+    /// The context whose archive is queued.
+    Closed(ContextId),
 }
 
 /// A subagent event with no agent type comes from a host helper, not from
@@ -139,6 +141,8 @@ pub struct HookListener {
     /// Typed subagents by `(session id, agent id)`, to close each one's
     /// context when its mirror is complete.
     subagents: Mutex<HashMap<(String, String), SubagentMirror>>,
+    /// Subagent blocks and archives on their way, off the hook path.
+    queue: MirrorQueue,
 }
 
 /// Whether `incoming`, carried by a hook event named `event`, replaces the
@@ -277,6 +281,7 @@ impl HookListener {
             session_end_recorded: Mutex::new(None),
             subscriptions: crate::subscriptions::SubscriptionHub::new(),
             subagents: Mutex::new(HashMap::new()),
+            queue: MirrorQueue::default(),
         }
     }
 
@@ -307,6 +312,7 @@ impl HookListener {
             session_end_recorded: Mutex::new(None),
             subscriptions,
             subagents: Mutex::new(HashMap::new()),
+            queue: MirrorQueue::default(),
         }
     }
 
@@ -660,6 +666,9 @@ impl HookListener {
             // The prompt a subagent was given arrives with the tool call that
             // started it, once the subagent has finished.
             "tool.after" => {
+                if let Err(e) = self.subagent_at_work(event).await {
+                    note(e);
+                }
                 if let Err(e) = self.subagent_prompt(event).await {
                     note(e);
                 }
@@ -667,7 +676,11 @@ impl HookListener {
 
             // Tool calls are not mirrored. `tool.before` still carries pending
             // drift back in the reply below.
-            "tool.before" | "tool.error" | "file.edit" => {}
+            "tool.before" | "tool.error" | "file.edit" => {
+                if let Err(e) = self.subagent_at_work(event).await {
+                    note(e);
+                }
+            }
 
             _ => {}
         }
@@ -713,12 +726,20 @@ impl HookListener {
             self.bind_subagent(event, MISC_SUBAGENT, Some(MISC_SUBAGENT)).await.map_err(Self::bind_failure)?;
             return Ok(());
         }
-        if self.subagent_closed(event, id) {
-            return Ok(());
-        }
+        self.reopen_subagent(event, id, false).await?;
         let (_, label) = self.bind_subagent(event, id, kind).await.map_err(Self::bind_failure)?;
         let content = format!("Subagent started: {label} ({})", kind.unwrap_or("subagent"));
         self.write_top(event, Role::System, &content).await
+    }
+
+    /// A tool event from inside a typed subagent: a closed one was resumed,
+    /// and is bound again.
+    async fn subagent_at_work(&self, event: &HookEvent) -> Result<(), String> {
+        let Some(id) = event.principal_id.as_deref().filter(|_| !is_helper(event)) else { return Ok(()) };
+        if self.reopen_subagent(event, id, false).await? {
+            self.bind_subagent(event, id, event.agent_type.as_deref()).await.map_err(Self::bind_failure)?;
+        }
+        Ok(())
     }
 
     /// `subagent.stop`: the subagent's last reply, in its own context (a
@@ -746,30 +767,71 @@ impl HookListener {
             .await
             .map_err(Self::bind_failure)?;
         match reply {
-            Some(text) => self.insert_text_block(ctx, Role::Model, &truncate(text, self.max_block_size)).await?,
-            None => self.insert_text_block(ctx, Role::System, "Subagent ended with no final message.").await?,
+            Some(text) => self.mirror_subagent_block(ctx, Role::Model, &truncate(text, self.max_block_size)).await?,
+            None => self.mirror_subagent_block(ctx, Role::System, "Subagent ended with no final message.").await?,
         }
         self.subagent_recorded(event, id, ctx, false).await
     }
 
-    /// Whether a typed subagent's context is already closed; a late event
+    /// Whether a typed subagent's context is already closed; a second stop
     /// for it is dropped rather than attaching a fresh context.
     fn subagent_closed(&self, event: &HookEvent, id: &str) -> bool {
-        let Ok(session) = self.session_for(event) else { return false };
-        let closed = self
-            .subagents
-            .lock()
-            .ok()
-            .is_some_and(|map| map.get(&(session, id.to_string())) == Some(&SubagentMirror::Closed));
+        let closed = self.closed_context(event, id).is_some();
         if closed {
             tracing::info!(subagent = id, event = %event.event, "event for a subagent whose context is closed; not mirrored");
         }
         closed
     }
 
+    fn closed_context(&self, event: &HookEvent, id: &str) -> Option<(String, ContextId)> {
+        let session = self.session_for(event).ok()?;
+        match self.subagents.lock().ok()?.get(&(session.clone(), id.to_string())) {
+            Some(SubagentMirror::Closed(ctx)) => Some((session, *ctx)),
+            _ => None,
+        }
+    }
+
+    /// A start, prompt or tool event for a closed subagent means the host
+    /// resumed it. Its queued archive is cancelled and it mirrors into the
+    /// same context; an archived one is replaced by a new child, which the
+    /// next attach makes. The bridge does not `kj context promote` the old
+    /// one: the gate holds that for a person. `replied` says the resumed run
+    /// already ended. `true` when the mirror was closed.
+    async fn reopen_subagent(&self, event: &HookEvent, id: &str, replied: bool) -> Result<bool, String> {
+        let Some((session, ctx)) = self.closed_context(event, id) else { return Ok(false) };
+        let Some(remote) = self.remote.as_ref() else { return Ok(false) };
+        if self.queue.cancel_archive(ctx).await {
+            tracing::info!(subagent = id, context = %ctx.short(), "a finished subagent was resumed; its context stays open");
+        } else {
+            tracing::info!(
+                subagent = id,
+                context = %ctx.short(),
+                "a finished subagent was resumed after its context was archived; mirroring into a new child, \
+                 since `kj context promote` of the old one is held for a person"
+            );
+        }
+        // Nothing is prompted again on a resume, so the prompt counts as in.
+        let open = SubagentMirror::Open { prompt: true, reply: replied };
+        self.subagents.lock().map_err(|_| "subagent state lock poisoned".to_string())?.insert((session.clone(), id.to_string()), open);
+        remote.forget_subagent(&self.agent_name_for(event), &session, id).await;
+        Ok(true)
+    }
+
+    /// Author a block in a typed subagent's context. Remote mode queues it,
+    /// before the context's archive, and awaits nothing, so the hook's budget
+    /// cannot lose it. A write that fails is logged, not noted in the reply.
+    async fn mirror_subagent_block(&self, ctx: ContextId, role: Role, content: &str) -> Result<(), String> {
+        let Some(remote) = &self.remote else {
+            return self.insert_text_block(ctx, role, content).await;
+        };
+        let block = AuthorBlock::text(ctx, self.author_principal(), role, content);
+        self.queue.write(remote.actor.clone(), block);
+        Ok(())
+    }
+
     /// Note a typed subagent's prompt (`prompt`) or reply (`!prompt`) as
-    /// recorded, and archive its context once both are in: append first,
-    /// archive second.
+    /// recorded, and queue its context's archive once both are in, behind
+    /// their writes. The hook waits for neither.
     async fn subagent_recorded(&self, event: &HookEvent, id: &str, ctx: ContextId, prompt: bool) -> Result<(), String> {
         let Some(remote) = self.remote.as_ref() else { return Ok(()) };
         let session = self.session_for(event).map_err(|e| e.message)?;
@@ -781,7 +843,7 @@ impl HookListener {
             if let SubagentMirror::Open { prompt: p, reply: r } = entry {
                 if prompt { *p = true } else { *r = true }
                 if *p && *r {
-                    *entry = SubagentMirror::Closed;
+                    *entry = SubagentMirror::Closed(ctx);
                     true
                 } else {
                     false
@@ -793,10 +855,18 @@ impl HookListener {
         if !complete {
             return Ok(());
         }
-        remote
-            .archive_subagent(&self.agent_name_for(event), &session, id, ctx, SUBAGENT_ARCHIVE_TIMEOUT)
-            .await
-            .inspect(|()| tracing::info!(subagent = id, context = %ctx.short(), "archived a finished subagent's context"))
+        // Queued with no await since the mirror closed: the hook's budget can
+        // end this future at any await, and a closed mirror is not queued again.
+        self.queue.archive(remote.actor.clone(), ctx);
+        remote.forget_subagent(&self.agent_name_for(event), &session, id).await;
+        Ok(())
+    }
+
+    /// Give queued subagent writes and archives a bounded time to finish
+    /// before the process exits; the rest are logged and lost. A later
+    /// `/clear` or ended session archives a context left live.
+    pub async fn finish_subagent_mirrors(&self) {
+        self.queue.drain(MIRROR_DRAIN_TIMEOUT).await;
     }
 
     /// `tool.after` for the subagent-launching tool (`Agent`, once called
@@ -823,12 +893,17 @@ impl HookListener {
             tracing::debug!("{} tool response names no agent id; its prompt is not mirrored", tool.name);
             return Ok(());
         };
-        if self.subagent_closed(event, &agent_id) {
-            return Ok(());
-        }
+        // A prompt after the close belongs to a resume. A launch that ran in
+        // the foreground has ended by the time it is reported.
+        let ended = tool
+            .output
+            .as_deref()
+            .and_then(|output| serde_json::from_str::<serde_json::Value>(output).ok())
+            .is_some_and(|response| response.get("status").and_then(|s| s.as_str()) == Some("completed"));
+        self.reopen_subagent(event, &agent_id, ended).await?;
         let kind = tool.input.get("subagent_type").and_then(|k| k.as_str());
         let (ctx, _) = self.bind_subagent(event, &agent_id, kind).await.map_err(Self::bind_failure)?;
-        self.insert_text_block(ctx, Role::User, &truncate(prompt, self.max_block_size)).await?;
+        self.mirror_subagent_block(ctx, Role::User, &truncate(prompt, self.max_block_size)).await?;
         self.subagent_recorded(event, &agent_id, ctx, true).await
     }
 
@@ -863,11 +938,21 @@ impl HookListener {
             return self.write_top(event, Role::System, &content).await;
         };
         let agent = self.agent_name_for(event);
-        let Some(bound) = remote.bound(&agent, &session_id).await else {
-            tracing::info!(session_id, "session.end for a session that was never bound; nothing to mirror");
-            return Ok(());
+        // An empty cache is not an unbound session: a reconnect clears it.
+        let top = match remote.bound(&agent, &session_id).await {
+            Some(bound) => Some(bound),
+            None => match remote.kernel_session(&agent, &session_id).await? {
+                Some(top) => top,
+                None => {
+                    tracing::info!(session_id, "session.end for a session that was never bound; nothing to mirror");
+                    return Ok(());
+                }
+            },
         };
-        let wrote = self.insert_text_block(bound.context_id, Role::System, &content).await;
+        let wrote = match &top {
+            Some(bound) => self.insert_text_block(bound.context_id, Role::System, &content).await,
+            None => Ok(()),
+        };
 
         if is_clear {
             remote
@@ -877,7 +962,7 @@ impl HookListener {
         } else {
             *self.session_end_recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(session_id);
             tracing::info!(
-                context = %bound.context_id.short(),
+                context = ?top.map(|bound| bound.context_id.short()),
                 "recorded session.end — archiving deferred until the process \
                  actually exits (archive_if_session_ended)"
             );

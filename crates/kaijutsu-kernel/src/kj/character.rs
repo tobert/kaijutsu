@@ -164,7 +164,7 @@ enum CharacterCommand {
     },
 }
 
-fn resolve_template(db: &KernelDb, query: &str) -> Result<CharacterRow, String> {
+pub(super) fn resolve_template(db: &KernelDb, query: &str) -> Result<CharacterRow, String> {
     if query.is_empty() {
         return Err("name a template character".to_string());
     }
@@ -313,7 +313,7 @@ impl KjDispatcher {
 
     /// Validate rc directory name against `/config/rc` (when non-empty).
     /// `lib` is reserved; `person` requires `root == true`.
-    async fn check_rc_dir(&self, rc_dir: &str, root: bool) -> Result<(), String> {
+    pub(super) async fn check_rc_dir(&self, rc_dir: &str, root: bool) -> Result<(), String> {
         if rc_dir == "lib" {
             return Err("'lib' holds shared fragments, not a directory a character runs".to_string());
         }
