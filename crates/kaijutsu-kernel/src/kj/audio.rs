@@ -446,8 +446,10 @@ fn written_beat_period(abc: &str, midi: &[u8], current: Duration) -> Option<Dura
 /// with no committed notation is refused.
 ///
 /// The gap after a cell is counted at the beat period that cell was written
-/// at, so a later tempo change does not move it. A cell that records none
-/// keeps the period before it, and `beat_period` when there is none.
+/// at, so a later tempo change does not move it. A cell that records none (its
+/// own `Q:`, or no artifact) keeps the period before it, and `beat_period`
+/// when there is none. The track keeps only its current period, so a tempo
+/// change at such a cell is not seen until the next cell that records one.
 pub(crate) type MidiLoader<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>, String>;
 
 #[allow(clippy::too_many_arguments)]

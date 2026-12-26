@@ -983,7 +983,7 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
   - Prior listening blocks in the context are now excluded (`KJ_LISTEN_KEEP`), but older WAV blobs still accumulate in CAS with no blob pruning (~250 KB a phrase at 16 kHz).
   - A decision turn with clips in its context took 18 to 32 s on `lfm3-omni`, against 4 s without, and it grows as the kept history holds more clips. Each of the 16 decisions reads the audio again. The lead adapts and phrases commit, with repeats between them; one committed with no margin left.
   - The render reads the whole score context (`window_cells` scans all document blocks per cell) and loads the soundfont file on every call; mixing, `encode_wav`, and CAS store run on `spawn_blocking`.
-  - Cells are placed with the track's current beat period, so a tempo change misplaces earlier phrases in a clip.
+  - `--track` spacing takes each period from the cell's MIDI; a cell with its own `Q:` or no artifact records none, and no history of the track's tempo is stored, so a change at that cell misplaces what follows until a cell records one.
   - A rate under 16 kHz is made by averaging sample pairs with no filter.
   - The render uses its own soundfont (`~/.local/share/kaijutsu/models/soundfont/default.sf2`); the speakers use the audio node's synth. They can differ.
   - The second source is not built: a clip taken from an audio node's buffer (microphone, eurorack) should feed the same step.
