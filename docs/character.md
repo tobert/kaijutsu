@@ -115,7 +115,7 @@ model assignments. Ask for the proposed diff before authorizing changes.
 
 - All `kj price` reads, `set`, `set-tool` and `import` (dry run or live).
 - `kj backend list` and `kj backend model set` for an existing model not used
-  by a guardian. Only `--context-window`, `--max-tokens`, `--effort`,
+  by a guardian or council judge. Only `--context-window`, `--max-tokens`, `--effort`,
   `--thinking-budget` and `--thinking-style` are available. `--clear` may
   unset the last four. No provider extras, embeddings or connection changes.
 - `kj character list|show`, `kj rc list|show|plan`, `kj config list|show`

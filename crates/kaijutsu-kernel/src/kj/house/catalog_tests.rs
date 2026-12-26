@@ -139,9 +139,11 @@ async fn catalog_refuses_guardians_by_rc_context_character_or_gate_file() {
         let db = d.kernel_db().lock();
         db.insert_character(&character_row(guard, "watch")).unwrap();
         db.seed_test_slots(guard, "local", "small", &["model"]).unwrap();
-        db.set_character_rc_dir(guard, Some("guardian")).unwrap();
     }
-    denied(&d, &caller, &set, "guardian").await;
+    for dir in ["guardian", "judge"] {
+        d.kernel_db().lock().set_character_rc_dir(guard, Some(dir)).unwrap();
+        denied(&d, &caller, &set, "guardian").await;
+    }
     {
         let db = d.kernel_db().lock();
         db.set_character_rc_dir(guard, Some("actor")).unwrap();
@@ -163,5 +165,33 @@ async fn catalog_refuses_guardians_by_rc_context_character_or_gate_file() {
     denied(&d, &caller, &set, "gate.toml").await;
     assert_eq!(d.kernel().llm().read().await.context_window_for("local", "small"), Some(8192));
     install_rc_script_file(&d, "/config/kernel/gate.toml", "").await;
+    ok(&d, &caller, &set).await;
+}
+
+#[tokio::test]
+async fn catalog_refuses_council_judges_even_without_a_guardian_binding() {
+    let (d, caller) = catalog().await;
+    let judge = PrincipalId::new();
+    {
+        let db = d.kernel_db().lock();
+        db.insert_character(&character_row(judge, "watch")).unwrap();
+        db.seed_test_slots(judge, "local", "small", &["model"]).unwrap();
+        db.set_character_rc_dir(judge, None).unwrap();
+    }
+    let path = "/config/kernel/gate.toml";
+    let council = "[council]\ncontexts = ['review']\ndeadline_ms = 700\n\
+        pool = { method = 'loglinear', weights = 'mass' }\n\
+        [[council.spec]]\nname = 'shell-gate'\ncase = 'shell'\n\
+        [[council.threshold]]\nspec = 'shell-gate'\nallow_at = 0.98\nmass_floor = -0.05\n";
+    let set = [MODEL_SET, &["--context-window", "16384"]].concat();
+    // The base table has no judge key. A misplaced key must fail closed.
+    install_rc_script_file(&d, path, &council.replace("[council]", "[council]\njudge = 'watch'")).await;
+    denied(&d, &caller, &set, "gate.toml").await;
+    for layer in ["rc.actor", "root", "character.ann"] {
+        install_rc_script_file(&d, path, &format!("{council}[{layer}.council]\nenabled = true\njudge = 'watch'\n")).await;
+        denied(&d, &caller, &set, "judge 'watch'").await;
+    }
+    assert_eq!(d.kernel().llm().read().await.context_window_for("local", "small"), Some(8192));
+    install_rc_script_file(&d, path, council).await;
     ok(&d, &caller, &set).await;
 }

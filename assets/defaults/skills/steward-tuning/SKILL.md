@@ -57,7 +57,7 @@ kj price list
 `kj backend list` identifies backends, not model defaults. Ask the person
 for the relevant row from `kj backend show 'local'` if the previous settings
 aren't known. Do not request credentials. Verify that the model exists and
-no guardian uses it. Compare the input plus expected output with the context
+no guardian or council judge uses it. Compare input plus expected output with the context
 window and budget; allow room for instructions, reasoning and tools.
 
 ```sh

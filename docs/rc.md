@@ -211,8 +211,9 @@ capability and target checks still apply. For example, the shipped `person/`
 has no `drive`; the person can submit a prompt directly instead.
 
 Omitting `[input]` or setting `human_only = false` leaves the existing rules
-in force. An invalid declaration refuses delivery. This rule does not control
-other ways to write context history, such as block editing.
+in force. An invalid declaration refuses delivery. `human_only` guards only
+these drift, ping and drive commands. It does not restrict cross-context
+writes with `kj block create -c` or handoff notes with `kj handoff note --for`.
 
 `kj binding profile 'session'|'native'` exits 1 when the profile does not fit
 the stored placement, so a create script grants a profile only after the

@@ -18,7 +18,7 @@ specific change and the evidence agrees:
   with cache_read <= input. For imports compare the entire dry-run diff
   against the approved rates. If you cannot establish that the file still
   matches the reviewed input, ask.
-- `kj backend model set` on an existing model that no guardian uses. Only
+- `kj backend model set` on an existing model no guardian or council judge uses. Only
   context window, maximum tokens, effort, thinking budget and thinking style
   are in scope. Check limits and combinations against provider evidence.
 

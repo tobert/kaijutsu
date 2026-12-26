@@ -276,17 +276,17 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Protect the live judging model, not just characters using the shipped
-    /// guardian rc directory. A supervisor's binding can judge other contexts;
-    /// the gate file can name a character no database binding refers to.
-    pub(crate) fn guardian_using_model(
+    /// Protect judging models beyond the shipped guardian and judge roles.
+    /// A supervisor's binding can judge other contexts, and gate.toml can
+    /// name a character no database binding refers to.
+    pub(crate) fn judge_using_model(
         &self,
         backend: BackendId,
         model: &str,
         configured: &[String],
     ) -> KernelDbResult<Option<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.name, c.rc_dir IS 'guardian'
+            "SELECT c.name, COALESCE(c.rc_dir IN ('guardian', 'judge'), 0)
                     OR EXISTS (SELECT 1 FROM characters WHERE guardian_id = c.principal_id)
                     OR EXISTS (SELECT 1 FROM contexts WHERE guardian_id = c.principal_id)
              FROM character_models m JOIN characters c ON c.principal_id = m.principal_id
