@@ -261,7 +261,8 @@ key's shell or MCP session, the file tools, vi, `kj cp`, the RPC `Vfs`
 capability and SFTP all refuse a change there and still read. The person
 writes through their own client with their `user` key, not a bridge key; the
 rc lifecycle writes as before. `kj rc add` and `kj rc rm`, for a `house`
-holder, write canonical rc script paths and nothing else; `kj config reset`
+holder, write canonical rc script paths and nothing else, after a person
+allows the call unless a written grant covers the path; `kj config reset`
 meets the caller's reach. To let a character write named trees or paths,
 write `<config-root>/rc/<character>/config-writes.toml` on the host
 (`docs/character-authority.md`, Config writes). No context, verb or rc

@@ -315,16 +315,16 @@ drops it. No production code stages a peer-origin drift today.
 - **Denial lines run together.** `authority_denial_lines` (`kj/session.rs`)
   ends without a newline, so the create reply appends the next warning to
   the last refusal (`kj/context.rs`).
+- **After the person-only rule** (`docs/approval-identity.md`, Changes to
+  kaijutsu itself). `gate.toml`'s `kj rc add`, `kj rc rm` and `kj config
+  reset` ask keys are redundant. The `mcp` rc stance still calls `kj rc add`
+  its own route; the call now waits for a person.
 - **`/config` writes: what read-only leaves open.** Every tree is read-only
   to a character unless `rc/<character>/config-writes.toml` grants it
   (`docs/character-authority.md`, Config writes). Open:
   - `exec` reaches the host as the service's Unix user, past every check.
-  - Owner question: `kj rc add` lets a `house` holder install a script the
-    rc lifecycle later runs privileged, with `ConfigWrites::Open`; a
-    `config-writes.toml` grant covering `/config/rc` is equivalent. The
-    shipped `mcp` producer holds `house` and `operator`. `rc add`/`rm` now
-    take only canonical script paths, but which characters may install
-    lifecycle scripts at all is Amy's call.
+  - A `config-writes.toml` grant covering `/config/rc` lets a character
+    install a script the rc lifecycle later runs privileged, with no ask.
   - The checks judge a path, then write it. A link already inside a tree,
     or a directory renamed between the check and the write, is not seen.
     Characters can no longer make or move in links there, but a person's
