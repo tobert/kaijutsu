@@ -26,6 +26,7 @@ use kaijutsu_kernel::SharedBlockStore;
 use kaijutsu_client::AuthorBlock;
 
 use crate::RemoteState;
+use crate::archive_queue::ArchiveQueue;
 use crate::hook_types::{HookEvent, HookResponse, PingResponse};
 use crate::session_binding::{BindError, Subagent};
 
@@ -43,8 +44,8 @@ const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// per session holds all their replies.
 const MISC_SUBAGENT: &str = "misc";
 
-/// How long closing a finished subagent's context may take.
-const SUBAGENT_ARCHIVE_TIMEOUT: Duration = tiers::PROBE;
+/// How long process exit waits for queued subagent archives.
+const ARCHIVE_DRAIN_TIMEOUT: Duration = tiers::HANDSHAKE;
 
 /// What the listener has recorded of a typed subagent. Its context is
 /// archived once both the reply and the prompt are in, in either order.
@@ -139,6 +140,8 @@ pub struct HookListener {
     /// Typed subagents by `(session id, agent id)`, to close each one's
     /// context when its mirror is complete.
     subagents: Mutex<HashMap<(String, String), SubagentMirror>>,
+    /// Finished subagents' contexts being archived, off the hook path.
+    archives: ArchiveQueue,
 }
 
 /// Whether `incoming`, carried by a hook event named `event`, replaces the
@@ -277,6 +280,7 @@ impl HookListener {
             session_end_recorded: Mutex::new(None),
             subscriptions: crate::subscriptions::SubscriptionHub::new(),
             subagents: Mutex::new(HashMap::new()),
+            archives: ArchiveQueue::default(),
         }
     }
 
@@ -307,6 +311,7 @@ impl HookListener {
             session_end_recorded: Mutex::new(None),
             subscriptions,
             subagents: Mutex::new(HashMap::new()),
+            archives: ArchiveQueue::default(),
         }
     }
 
@@ -768,8 +773,8 @@ impl HookListener {
     }
 
     /// Note a typed subagent's prompt (`prompt`) or reply (`!prompt`) as
-    /// recorded, and archive its context once both are in: append first,
-    /// archive second.
+    /// recorded, and queue its context's archive once both are in: append
+    /// first, archive second. The hook does not wait for the archive.
     async fn subagent_recorded(&self, event: &HookEvent, id: &str, ctx: ContextId, prompt: bool) -> Result<(), String> {
         let Some(remote) = self.remote.as_ref() else { return Ok(()) };
         let session = self.session_for(event).map_err(|e| e.message)?;
@@ -793,10 +798,16 @@ impl HookListener {
         if !complete {
             return Ok(());
         }
-        remote
-            .archive_subagent(&self.agent_name_for(event), &session, id, ctx, SUBAGENT_ARCHIVE_TIMEOUT)
-            .await
-            .inspect(|()| tracing::info!(subagent = id, context = %ctx.short(), "archived a finished subagent's context"))
+        remote.forget_subagent(&self.agent_name_for(event), &session, id).await;
+        self.archives.push(remote.actor.clone(), ctx);
+        Ok(())
+    }
+
+    /// Give queued subagent archives a bounded time to finish before the
+    /// process exits; the ones that do not are logged and stay live. A later
+    /// `/clear` or ended session archives them with the session's context.
+    pub async fn finish_subagent_archives(&self) {
+        self.archives.drain(ARCHIVE_DRAIN_TIMEOUT).await;
     }
 
     /// `tool.after` for the subagent-launching tool (`Agent`, once called

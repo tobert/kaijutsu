@@ -15,6 +15,7 @@
 //! - `helpers`: Parsing and utility functions
 //! - `tree`: DAG visualization as ASCII tree
 
+mod archive_queue;
 mod helpers;
 pub mod hook_listener;
 pub mod hook_adapter;
