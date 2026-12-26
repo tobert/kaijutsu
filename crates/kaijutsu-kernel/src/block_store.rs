@@ -6818,16 +6818,30 @@ mod tests {
 
     #[test]
     fn concurrent_writers_lose_nothing_and_keep_their_own_order() {
-        const WRITERS: usize = 4;
-        // Each writer makes two writes a round, so one document passes
-        // `COMPACTION_OP_THRESHOLD` while the others are still writing.
-        const ROUNDS: usize = 80;
+        const DOCUMENTS: usize = 3;
+        // Two writers a document, so writers meet both within one document and
+        // across documents.
+        const WRITERS: usize = 2 * DOCUMENTS;
+        // Each writer makes two writes a round, so every document passes
+        // `COMPACTION_OP_THRESHOLD` while others are still writing.
+        const ROUNDS: usize = 140;
 
         let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, ws) = fresh_db_store(dir.path());
-        let shared = store
-            .insert_block(ctx, None, None, Role::User, BlockKind::Text, "", Status::Done, ContentType::Plain)
-            .unwrap();
+        let (db, store, first, ws) = fresh_db_store(dir.path());
+        let mut documents = vec![first];
+        for _ in 1..DOCUMENTS {
+            let ctx = ContextId::new();
+            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            documents.push(ctx);
+        }
+        let shared: Vec<BlockId> = documents
+            .iter()
+            .map(|&ctx| {
+                store
+                    .insert_block(ctx, None, None, Role::User, BlockKind::Text, "", Status::Done, ContentType::Plain)
+                    .unwrap()
+            })
+            .collect();
 
         let start = std::sync::Barrier::new(WRITERS + 1);
         let done = std::sync::atomic::AtomicBool::new(false);
@@ -6835,6 +6849,7 @@ mod tests {
             let writers: Vec<_> = (0..WRITERS)
                 .map(|w| {
                     let (store, start) = (&store, &start);
+                    let (ctx, shared) = (documents[w % DOCUMENTS], shared[w % DOCUMENTS]);
                     scope.spawn(move || {
                         start.wait();
                         let mut after = shared;
@@ -6850,11 +6865,13 @@ mod tests {
                 .collect();
             scope.spawn(|| {
                 start.wait();
-                let mut seen = 0;
+                let mut seen = [0; DOCUMENTS];
                 while !done.load(Ordering::SeqCst) {
-                    let blocks = store.block_snapshots(ctx).unwrap();
-                    assert!(blocks.len() >= seen, "a reader saw a block disappear");
-                    seen = blocks.len();
+                    for (ctx, seen) in documents.iter().zip(&mut seen) {
+                        let blocks = store.block_snapshots(*ctx).unwrap();
+                        assert!(blocks.len() >= *seen, "a reader saw a block disappear");
+                        *seen = blocks.len();
+                    }
                 }
             });
             let results: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
@@ -6865,30 +6882,34 @@ mod tests {
         });
 
         let check = |store: &BlockStore| {
-            let blocks = store.block_snapshots(ctx).unwrap();
-            assert_eq!(blocks.len(), 1 + WRITERS * ROUNDS);
-            let text = &blocks.iter().find(|b| b.id == shared).unwrap().content;
-            assert_eq!(text.matches('<').count(), WRITERS * ROUNDS);
-            for w in 0..WRITERS {
-                let appended: Vec<usize> = text
-                    .split(['<', '>'])
-                    .filter_map(|token| token.strip_prefix(&format!("{w}:")))
-                    .map(|n| n.parse().unwrap())
-                    .collect();
-                assert_eq!(appended, (0..ROUNDS).collect::<Vec<_>>(), "writer {w} appends");
-                let inserted: Vec<usize> = blocks
-                    .iter()
-                    .filter_map(|b| b.content.strip_prefix(&format!("{w}:")))
-                    .map(|n| n.parse().unwrap())
-                    .collect();
-                assert_eq!(inserted, (0..ROUNDS).collect::<Vec<_>>(), "writer {w} inserts");
+            for (d, &ctx) in documents.iter().enumerate() {
+                let blocks = store.block_snapshots(ctx).unwrap();
+                assert_eq!(blocks.len(), 1 + 2 * ROUNDS, "document {d}");
+                let text = &blocks.iter().find(|b| b.id == shared[d]).unwrap().content;
+                assert_eq!(text.matches('<').count(), 2 * ROUNDS, "document {d}");
+                for w in [d, d + DOCUMENTS] {
+                    let appended: Vec<usize> = text
+                        .split(['<', '>'])
+                        .filter_map(|token| token.strip_prefix(&format!("{w}:")))
+                        .map(|n| n.parse().unwrap())
+                        .collect();
+                    assert_eq!(appended, (0..ROUNDS).collect::<Vec<_>>(), "writer {w} appends");
+                    let inserted: Vec<usize> = blocks
+                        .iter()
+                        .filter_map(|b| b.content.strip_prefix(&format!("{w}:")))
+                        .map(|n| n.parse().unwrap())
+                        .collect();
+                    assert_eq!(inserted, (0..ROUNDS).collect::<Vec<_>>(), "writer {w} inserts");
+                }
             }
         };
         check(&store);
-        assert!(
-            db.lock().load_latest_snapshot(ctx).unwrap().is_some(),
-            "the run is meant to cross a compaction"
-        );
+        for &ctx in &documents {
+            assert!(
+                db.lock().load_latest_snapshot(ctx).unwrap().is_some(),
+                "the run is meant to cross a compaction"
+            );
+        }
         drop(store);
         check(&drop_and_reload(db, ws));
     }
