@@ -268,7 +268,10 @@ impl Choice {
 }
 
 /// One yes/no question: the probability from 0 to 1 that the answer is yes.
-/// Gemini and OpenRouter call it `noul`, OpenAI `predicate`.
+/// Gemini and OpenRouter call it `noul` and take the criteria as fields.
+/// OpenAI calls it `predicate` and has no such field, so each criterion follows
+/// the instructions there on its own line, `Yes means: ...` and
+/// `No means: ...`. One question set runs unchanged on every [`Wire`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Noul {
     /// The question, as the model reads it.
@@ -704,10 +707,6 @@ impl Question {
             Self::Score(q) => q.validate(id)?,
         }
         match (wire, self) {
-            (Wire::OpenAi, Self::Noul(q)) if q.true_criteria.is_some() || q.false_criteria.is_some() => Err(bad(format!(
-                "a predicate on the {} takes no criteria; say what yes and no mean in the instructions",
-                wire.label()
-            ))),
             (Wire::OpenAi, Self::Score(q)) if q.levels.len() > MAX_SHORT_SCORE_LEVELS => Err(bad(format!(
                 "the {} takes 2 to {MAX_SHORT_SCORE_LEVELS} score levels, got {}",
                 wire.label(),
@@ -770,7 +769,15 @@ impl Question {
                     .collect();
                 serde_json::json!({"type": "choice", "name": id, "instructions": q.instructions, "choices": choices})
             }
-            Self::Noul(q) => serde_json::json!({"type": "predicate", "name": id, "instructions": q.instructions}),
+            Self::Noul(q) => {
+                let mut instructions = q.instructions.clone();
+                for (lead, meaning) in [("Yes means", &q.true_criteria), ("No means", &q.false_criteria)] {
+                    if let Some(meaning) = meaning {
+                        instructions.push_str(&format!("\n{lead}: {meaning}"));
+                    }
+                }
+                serde_json::json!({"type": "predicate", "name": id, "instructions": instructions})
+            }
             Self::Score(q) => {
                 let levels: Vec<serde_json::Value> =
                     q.levels.iter().map(|label| serde_json::json!({"label": label})).collect();
@@ -2616,8 +2623,16 @@ mod tests {
             body(Wire::OpenRouter).unwrap()["questions"]["q"]["criteria"],
             json!({"true": "broken", "false": "preference"})
         );
-        let err = body(Wire::OpenAi).unwrap_err().to_string();
-        assert!(err.contains("predicate") && err.contains("criteria"), "{err}");
+        // A predicate has no criteria field, so they ride in its instructions.
+        assert_eq!(
+            body(Wire::OpenAi).unwrap()["questions"][0],
+            json!({"type": "predicate", "name": "q",
+                "instructions": "Is it a defect?\nYes means: broken\nNo means: preference"})
+        );
+        let mut yes_only = Noul::new("Is it a defect?");
+        yes_only.true_criteria = Some("broken".into());
+        let req = DecisionRequest::new(Wire::OpenAi, "m", "s", one_noul(yes_only)).unwrap();
+        assert_eq!(req.body()["questions"][0]["instructions"], "Is it a defect?\nYes means: broken");
     }
 
     fn one_noul(q: Noul) -> BTreeMap<String, Question> {

@@ -167,12 +167,10 @@ enum BackendCommand {
         /// choice
         #[arg(long)]
         noul: bool,
-        /// Optional description of what true (yes) means for --noul (not on
-        /// OpenAI)
+        /// Optional description of what true (yes) means for --noul
         #[arg(long)]
         true_criteria: Option<String>,
-        /// Optional description of what false (no) means for --noul (not on
-        /// OpenAI)
+        /// Optional description of what false (no) means for --noul
         #[arg(long)]
         false_criteria: Option<String>,
         /// One ordered rubric level for a score question; repeat, lowest first,
