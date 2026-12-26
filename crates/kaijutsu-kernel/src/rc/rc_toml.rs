@@ -221,6 +221,7 @@ mod tests {
         let d = test_dispatcher_rc().await;
         assert_eq!(supervise_spawnable(&d, "actor").await, Ok(true));
         assert_eq!(supervise_spawnable(&d, "coder").await, Ok(true));
+        assert_eq!(supervise_spawnable(&d, "reviewer").await, Ok(true));
         assert_eq!(supervise_spawnable(&d, "supervisor").await, Ok(false));
 
         install_rc_script_file(&d, "/config/rc/custom-on/rc.toml", "[supervise]\nspawnable = true\n").await;

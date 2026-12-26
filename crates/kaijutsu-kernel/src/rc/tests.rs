@@ -113,7 +113,7 @@
 
     async fn shipped_instruction_scripts_preserve_order_and_rendered_prompt_body() {
         use crate::vfs::VfsOps;
-        for dir in ["astra", "banto", "toolie", "musician", "council", "supervisor", "actor", "coder", "companion"] {
+        for dir in ["astra", "banto", "toolie", "musician", "council", "supervisor", "actor", "coder", "reviewer", "companion"] {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let prefix = format!("/config/rc/{dir}/create/");
@@ -2789,7 +2789,7 @@ esac
     }
 
     async fn create_seeds_datetime_notification_for_time_aware_types_body() {
-        for dir in ["actor", "coder", "banto", "mcp"] {
+        for dir in ["actor", "coder", "reviewer", "banto", "mcp"] {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let caller = console_caller(&d);
@@ -5223,6 +5223,44 @@ esac
         });
     }
 
+    /// The reviewer's loadout reads and checks inside the shell without
+    /// editing or writing repository files: the shell and input facades,
+    /// `builtin.file:read` only, the task, search and turn instances, and
+    /// loaded read/shell/search/done tools.
+    #[test]
+    fn reviewer_loadout_is_read_only_shell_and_read_tool() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            let caller = console_caller(&d);
+            let args: Vec<String> = ["context", "create", rc_performer(&d, "reviewer").as_str(), "--name", "loadout"].map(String::from).to_vec();
+            let r = d.dispatch(&args, &caller).await;
+            assert!(r.is_ok(), "create failed: {}", r.message());
+            let ctx = lookup_context_id(&d, "loadout");
+            let binding = d.kernel().broker().binding(&ctx).await.expect("the reviewer rc binds the context");
+            assert_eq!(binding.allowed_facades, ["shell", "edit_input", "submit_input", "commit_capture"], "facades");
+            let instances: Vec<&str> = binding.allowed_instances.iter().map(|i| i.as_str()).collect();
+            assert_eq!(instances, ["builtin.tasks", "builtin.tool_search", "builtin.turn"], "instances");
+            let tools: Vec<String> = binding.allowed_tools.iter().map(|(i, t)| format!("{}:{t}", i.as_str())).collect();
+            assert_eq!(tools, ["builtin.file:read"], "tools");
+            assert_eq!(
+                binding.authorities.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["drift", "drive", "exec", "fork"],
+                "authorities"
+            );
+            let file = crate::mcp::InstanceId::new("builtin.file");
+            assert!(binding.allows_tool(&file, "read"), "read is allowed");
+            assert!(!binding.allows_tool(&file, "edit") && !binding.allows_tool(&file, "write"), "edit and write are denied");
+            // The create script loads its starting set into the log.
+            let loaded = crate::mcp::loaded::loaded_set(&d.block_store().block_snapshots(ctx).unwrap());
+            let loaded: Vec<String> = loaded.iter().map(|(i, t)| format!("{}:{t}", i.as_str())).collect();
+            assert_eq!(loaded, [
+                "builtin.file:read", "builtin.shell:shell",
+                "builtin.tool_search:tool_search", "builtin.turn:done",
+            ], "loaded");
+        });
+    }
+
     #[test]
     fn council_chat_has_input_facades_and_its_own_stance() {
         crate::on_rc_thread(|| async {
@@ -5254,7 +5292,7 @@ esac
     fn coder_create_runs_no_recall_script() {
         let dir = tempfile::tempdir().unwrap();
         crate::seed_scripts::ensure_rc_seed_files(dir.path()).unwrap();
-        for sub in ["actor/create", "coder/create"] {
+        for sub in ["actor/create", "coder/create", "reviewer/create"] {
             let create = dir.path().join(sub);
             let scripts: Vec<String> = std::fs::read_dir(&create).unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -5839,6 +5877,11 @@ esac
         crate::on_rc_thread(|| assert_create_loads_stance_and_env("coder"));
     }
 
+    #[test]
+    fn reviewer_create_loads_stance_and_env() {
+        crate::on_rc_thread(|| assert_create_loads_stance_and_env("reviewer"));
+    }
+
     /// A coder create sets the shared build cache and worktree root, an
     /// explicit caller env wins, and the arrival card omits admin counts.
     #[test]
@@ -5867,6 +5910,36 @@ esac
         assert!(errors.is_empty(), "{errors:?}");
         let env = context_env(&d, ctx);
         assert_eq!(env.get("KJ_WORKTREE_ROOT").map(String::as_str), Some("/custom/wt"));
+        assert_eq!(env.get("CARGO_TARGET_DIR").map(String::as_str), Some("/custom/target"));
+    }
+
+    /// A reviewer create sets the shared build cache but creates no worktree
+    /// root, an explicit caller env wins, and the arrival card omits admin
+    /// counts.
+    #[test]
+    fn reviewer_create_sets_build_cache_respects_override_and_omits_worker_counts() {
+        crate::on_rc_thread(reviewer_create_sets_build_cache_respects_override_and_omits_worker_counts_body);
+    }
+
+    async fn reviewer_create_sets_build_cache_respects_override_and_omits_worker_counts_body() {
+        let d = std::sync::Arc::new(test_dispatcher_rc().await);
+        d.set_self_arc();
+        let caller = console_caller(&d);
+        let (cards, errors, ctx) = arrival_card_for(&d, &caller, "reviewer", "r-default", &[]).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let env = context_env(&d, ctx);
+        assert!(env.get("KJ_WORKTREE_ROOT").is_none(), "a reviewer creates no worktree root: {env:?}");
+        let target = env.get("CARGO_TARGET_DIR").unwrap_or_else(|| panic!("no CARGO_TARGET_DIR: {env:?}"));
+        assert!(target.ends_with("/.cache/kaijutsu/cargo-target"), "shared build cache: {target}");
+        let text = &cards[0].content;
+        assert!(!text.contains("pending_asks:"), "a reviewer gets no kernel ask/worker line:\n{text}");
+        assert!(!text.contains("routes:"), "a reviewer ships no routes:\n{text}");
+
+        let (_, errors, ctx) = arrival_card_for(&d, &caller, "reviewer", "r-override", &[
+            "--env", "CARGO_TARGET_DIR=/custom/target",
+        ]).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let env = context_env(&d, ctx);
         assert_eq!(env.get("CARGO_TARGET_DIR").map(String::as_str), Some("/custom/target"));
     }
 
@@ -6048,17 +6121,18 @@ esac
         });
     }
 
-    /// The shipped set: the supervisor, actor, coder, and banto directories
-    /// link the shared card, and only the supervisor ships a route.
+    /// The shipped set: the supervisor, actor, coder, reviewer, and banto
+    /// directories link the shared card, and only the supervisor ships a route.
     #[test]
     fn the_arrival_card_ships_to_supervisor_actor_and_banto() {
-        for dir in ["supervisor", "actor", "coder", "banto"] {
+        for dir in ["supervisor", "actor", "coder", "reviewer", "banto"] {
             let link = crate::seed_scripts::seed_body(&format!("/config/rc/{dir}/create/S18-arrival.kai")).expect(dir);
             assert_eq!(link.trim(), "/config/rc/lib/create/S18-arrival.kai");
         }
         assert_eq!(crate::seed_scripts::seed_body("/config/rc/supervisor/create/S18-arrival.md").unwrap().trim(), "Work monitoring: banto");
         assert!(crate::seed_scripts::seed_body("/config/rc/actor/create/S18-arrival.md").is_none());
         assert!(crate::seed_scripts::seed_body("/config/rc/coder/create/S18-arrival.md").is_none());
+        assert!(crate::seed_scripts::seed_body("/config/rc/reviewer/create/S18-arrival.md").is_none());
         assert!(crate::seed_scripts::seed_body("/config/rc/banto/create/S18-arrival.md").is_none());
     }
 

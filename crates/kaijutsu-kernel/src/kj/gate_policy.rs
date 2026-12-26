@@ -3737,6 +3737,54 @@ uncovered = "allow"
         );
     }
 
+    /// The shipped `[rc.reviewer]` allows read-only inspection and
+    /// verification without an ask, and keeps mutating forms that share a key
+    /// under a firm ask. A gate key reads only the first argument, so without
+    /// that ask `cargo clippy` would silently cover `--fix`.
+    #[test]
+    fn the_shipped_reviewer_verifies_read_only_and_asks_for_mutating_forms() {
+        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        let reviewer = dir("reviewer");
+        for (source, key) in [
+            ("git status", "git status"),
+            ("git diff HEAD", "git diff"),
+            ("git log --oneline", "git log"),
+            ("git rev-parse HEAD", "git rev-parse"),
+            ("git show HEAD", "git show"),
+            ("git blame src/lib.rs", "git blame"),
+            ("cargo check --workspace", "cargo check"),
+            ("cargo test -p kaijutsu-kernel --lib", "cargo test"),
+            ("kj drift push .reply-to 'looks good'", "kj drift push"),
+        ] {
+            let v = first_verdict_for(source, &cfg, Some(&reviewer));
+            assert_eq!(
+                allow_keys(&v),
+                vec![(Layer::Config(Section::Rc("reviewer".into())), key.to_string())],
+                "{source}"
+            );
+        }
+        for source in ["cargo clippy", "cargo clippy --fix", "cargo clippy --fix --allow-dirty"] {
+            let v = first_verdict_for(source, &cfg, Some(&reviewer));
+            assert!(matches!(v, PolicyVerdict::Ask(_)), "{source} must ask: {v:?}");
+        }
+        // `git branch` is not allowed, so branch mutation stays uncovered.
+        for source in ["git branch", "git branch -D old", "git branch -m old new", "git branch -f old HEAD"] {
+            assert_eq!(
+                first_verdict_for(source, &cfg, Some(&reviewer)),
+                PolicyVerdict::Uncovered,
+                "{source}"
+            );
+        }
+        let guardian = cfg.guardian_for(Some(&reviewer)).expect("reviewer guardian block");
+        assert_eq!(guardian.profile.as_deref(), Some("reviewer"));
+        assert_eq!(guardian.allow_at, 0.75);
+        assert!(
+            cfg.referenced_guardian_profiles().contains(&("[rc.reviewer.guardian]".into(), "reviewer".into())),
+            "{:?}",
+            cfg.referenced_guardian_profiles()
+        );
+    }
+
     /// The shipped default's `kj` allow keys, seat by seat: board writes and
     /// `kj ping` are global; rotate, board archive, and board set belong to
     /// the seats that moderate; context archive belongs to the mcp seat, which

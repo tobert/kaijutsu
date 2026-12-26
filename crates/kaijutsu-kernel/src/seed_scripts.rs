@@ -1098,7 +1098,7 @@ mod tests {
     #[test]
     fn each_character_directory_ships_a_character() {
         let shipped = shipped_characters();
-        for name in ["astra", "supervisor", "actor", "coder", "banto", "judge", "toolie"] {
+        for name in ["astra", "supervisor", "actor", "coder", "reviewer", "banto", "judge", "toolie"] {
             assert!(shipped.contains(&name), "{name} ships: {shipped:?}");
         }
         assert!(!shipped.contains(&"sol"), "sol is retired: {shipped:?}");
@@ -1117,7 +1117,7 @@ mod tests {
     fn coder_ships_as_actors_coding_specialization() {
         let shipped = shipped_characters();
         assert!(shipped.contains(&"coder"), "coder ships: {shipped:?}");
-        for dir in ["actor", "coder"] {
+        for dir in ["actor", "coder", "reviewer"] {
             let path = format!("/config/rc/{dir}/rc.toml");
             let body = seed_body(&path).unwrap_or_else(|| panic!("missing {path}"));
             assert!(body.contains("[supervise]") && body.contains("spawnable = true"), "{path}: {body}");
@@ -1164,6 +1164,89 @@ mod tests {
                 assert!(!flat.contains(coding), "{path} stays general-purpose, found {coding:?}");
             }
         }
+    }
+
+    /// `reviewer/` ships as the read-only review specialization: its own
+    /// stance and environment, a binding with no edit/write/editor, the shared
+    /// build cache and lifecycle scripts, and no worktree creation.
+    #[test]
+    fn reviewer_ships_as_a_read_only_reviewer() {
+        let shipped = shipped_characters();
+        assert!(shipped.contains(&"reviewer"), "reviewer ships: {shipped:?}");
+        assert!(
+            seed_body("/config/rc/reviewer/rc.toml").unwrap().contains("[supervise]\nspawnable = true"),
+            "reviewer declares itself spawnable"
+        );
+        for path in [
+            "/config/rc/reviewer/create/S30-build-cache.kai",
+            "/config/rc/reviewer/create/S45-shell-guard.kai",
+            "/config/rc/reviewer/create/S46-commit-guard.kai",
+            "/config/rc/reviewer/create/S50-council-seats.kai",
+            "/config/rc/reviewer/done/S10-notify.kai",
+        ] {
+            assert!(seed_body(path).is_some(), "missing {path}");
+        }
+        assert!(
+            seed_body("/config/rc/reviewer/create/S31-worktree.kai").is_none(),
+            "a reviewer inspects existing checkouts and worktrees without creating new ones"
+        );
+        for (path, target) in [
+            ("/config/rc/reviewer/create/S18-arrival.kai", "/config/rc/lib/create/S18-arrival.kai"),
+            ("/config/rc/reviewer/create/S30-build-cache.kai", "/config/rc/lib/create/S30-build-cache.kai"),
+            ("/config/rc/reviewer/done/S10-notify.kai", "/config/rc/actor/done/S10-notify.kai"),
+        ] {
+            assert_eq!(seed_body(path).unwrap().trim(), target, "{path}");
+        }
+        let binding = seed_body("/config/rc/reviewer/create/S10-binding.kai").unwrap();
+        for granted in [
+            "facade:shell",
+            "builtin.file:read",
+            "builtin.tasks",
+            "builtin.tool_search",
+            "builtin.turn",
+            "fork",
+            "drift",
+            "drive",
+            "exec",
+        ] {
+            assert!(
+                binding.contains(&format!("kj binding allow \"{granted}\"\n")),
+                "reviewer grants {granted}"
+            );
+        }
+        for denied in [
+            "builtin.file:edit",
+            "builtin.file:write",
+            "\"editor\"",
+            "\"house\"",
+            "\"operator\"",
+            "\"transport\"",
+            "\"system\"",
+        ] {
+            assert!(
+                !binding.contains(&format!("kj binding allow \"{denied}\"")),
+                "reviewer must not grant {denied}"
+            );
+        }
+        let loaded: String = binding
+            .lines()
+            .filter(|l| l.trim_start().starts_with("kj tool load"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for tool in ["builtin.shell:shell", "builtin.tool_search:tool_search", "builtin.turn:done", "builtin.file:read"] {
+            assert!(loaded.contains(tool), "reviewer loads {tool}: {loaded}");
+        }
+        assert!(
+            !loaded.contains("builtin.file:edit") && !loaded.contains("builtin.file:write"),
+            "reviewer loads no edit or write tool: {loaded}"
+        );
+        let stance = seed_body("/config/rc/reviewer/create/S00-stance.md").unwrap();
+        let words = stance.split_whitespace().count();
+        assert!((80..=160).contains(&words), "reviewer stance is {words} words");
+        assert_ne!(stance, seed_body("/config/rc/coder/create/S00-stance.md").unwrap());
+        assert_ne!(stance, seed_body("/config/rc/actor/create/S00-stance.md").unwrap());
+        let env = seed_body("/config/rc/reviewer/create/S05-env.md").unwrap();
+        assert!(env.contains("review-by-counterexample") && env.contains("no edit or write tool"), "{env}");
     }
 
     /// The collaborator rc directory is seeded and reseedable without becoming
@@ -1299,7 +1382,7 @@ mod tests {
     /// contexts created for it have a loadout.
     #[test]
     fn every_shipped_character_directory_binds_a_loadout_except_judge() {
-        for dir in ["astra", "banto", "companion", "actor", "coder", "musician", "supervisor", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
+        for dir in ["astra", "banto", "companion", "actor", "coder", "reviewer", "musician", "supervisor", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
             let path = format!("/config/rc/{dir}/create/S10-binding.kai");
             assert!(
                 seed_body(&path).is_some(),
@@ -1935,7 +2018,7 @@ mod tests {
             "a type that selects",
             "seat",
         ];
-        for dir in ["banto", "supervisor", "actor", "coder"] {
+        for dir in ["banto", "supervisor", "actor", "coder", "reviewer"] {
             let script_path = format!("/config/rc/{dir}/create/S00-stance.kai");
             let script = seed_body(&script_path).unwrap_or_else(|| panic!("missing {script_path}"));
             assert!(
@@ -1975,7 +2058,7 @@ mod tests {
         }
         let shared_input = seed_body("/config/rc/lib/create/S11-person-input.kai").expect("shared person input");
         assert!(shared_input.contains("kj binding allow \"facade:submit_input\"\n"));
-        for dir in ["assistant", "astra", "banto", "companion", "council", "actor", "person", "supervisor", "storyteller", "toolie"] {
+        for dir in ["assistant", "astra", "banto", "companion", "council", "actor", "coder", "reviewer", "person", "supervisor", "storyteller", "toolie"] {
             let link = seed_body(&format!("/config/rc/{dir}/create/S11-person-input.kai"))
                 .unwrap_or_else(|| panic!("{dir}/create/S11-person-input.kai missing"));
             if dir == "toolie" {

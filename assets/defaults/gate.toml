@@ -112,7 +112,7 @@
 #
 #   [guardian]                              # optional; these are the defaults
 #   character = "guardian"                  # optional default guardian character for all non-console contexts
-#   # profile = "assistant"                 # unset by default (falls back to <guardian_name>.md); shipped shared profiles: supervisor, coder, assistant
+#   # profile = "assistant"                 # unset by default (falls back to <guardian_name>.md); shipped shared profiles: supervisor, coder, assistant, reviewer
 #   deadline_ms = 30000                     # integer > 0; bounds all model attempts and waits together
 #   max_attempts = 3                        # 1..=3 including the first call; 1 disables retries
 #   transcript_tokens = 8000                # the transcript tail it reads, at four bytes a token
@@ -209,6 +209,31 @@ allow = [
   "git show",
   "git branch",
 ]
+
+# A reviewer verifies without editing repository files; git inspection and
+# read-only builds run without asking. `cargo clippy` asks: a gate key sees
+# the first argument only, so allowing the key would silently cover
+# `cargo clippy --fix`, which edits source files. `git branch` is not allowed
+# for the same reason (`-D`, `-f`, `-m`).
+[rc.reviewer]
+allow = [
+  "kj drift push",
+  "git status",
+  "git diff",
+  "git log",
+  "git rev-parse",
+  "git show",
+  "git blame",
+  "cargo check",
+  "cargo test",
+]
+ask = [
+  "cargo clippy",
+]
+
+[rc.reviewer.guardian]
+profile = "reviewer"
+allow_at = 0.75
 
 [rc.banto]
 allow = [

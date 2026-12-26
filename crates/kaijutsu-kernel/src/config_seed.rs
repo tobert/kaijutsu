@@ -67,6 +67,11 @@ pub const DEFAULT_GUARDIAN_PROFILE_CODER: &str =
 pub const DEFAULT_GUARDIAN_PROFILE_ASSISTANT: &str =
     include_str!("../../../assets/defaults/council/guardians/assistant.md");
 
+/// Embedded guardian role profile for read-only reviewers, seeded to
+/// `/config/kernel/council/guardians/reviewer.md`.
+pub const DEFAULT_GUARDIAN_PROFILE_REVIEWER: &str =
+    include_str!("../../../assets/defaults/council/guardians/reviewer.md");
+
 /// Embedded council spec a director's seat is read under, seeded to
 /// `/config/kernel/council/direction-check.json` (`docs/council.md`,
 /// "Council contexts are kaijutsu contexts").
@@ -142,6 +147,7 @@ pub fn config_seed_files() -> Vec<(String, &'static str)> {
         (config_path("council/guardians/supervisor.md"), DEFAULT_GUARDIAN_PROFILE_SUPERVISOR),
         (config_path("council/guardians/coder.md"), DEFAULT_GUARDIAN_PROFILE_CODER),
         (config_path("council/guardians/assistant.md"), DEFAULT_GUARDIAN_PROFILE_ASSISTANT),
+        (config_path("council/guardians/reviewer.md"), DEFAULT_GUARDIAN_PROFILE_REVIEWER),
         (config_path("continuation.toml"), DEFAULT_CONTINUATION_CONFIG),
         (config_path("distillation.md"), DEFAULT_DISTILLATION_PROMPT),
         (config_path("continuation.md"), DEFAULT_CONTINUATION_PROMPT),
@@ -584,6 +590,7 @@ mod tests {
             ("council/guardians/supervisor.md", DEFAULT_GUARDIAN_PROFILE_SUPERVISOR),
             ("council/guardians/coder.md", DEFAULT_GUARDIAN_PROFILE_CODER),
             ("council/guardians/assistant.md", DEFAULT_GUARDIAN_PROFILE_ASSISTANT),
+            ("council/guardians/reviewer.md", DEFAULT_GUARDIAN_PROFILE_REVIEWER),
         ] {
             assert_eq!(config_seed_body(&config_path(rel)), Some(body), "{rel}");
             let seeded = std::fs::read_to_string(dir.path().join(rel)).unwrap();
