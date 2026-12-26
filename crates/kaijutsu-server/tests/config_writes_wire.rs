@@ -154,21 +154,21 @@ fn the_editor_saves_config_only_for_the_persons_user_key() {
     });
 }
 
-/// SFTP changes nothing under `/config` for an agent's key; the person's
-/// `user` key writes there as before.
+/// SFTP changes nothing under `/config` for an agent's key or the person's
+/// bridge key; the person's `user` key writes there.
 #[test]
 fn sftp_writes_config_only_for_the_persons_user_key() {
     run_local(|| async {
         let rig = Rig::new().await;
-        {
-            let (_ssh, sftp) = rig.sftp("agent").await;
-            assert!(sftp.read("/config/kernel/theme.toml").await.is_ok(), "reads stay open");
+        for who in ["agent", "mcp"] {
+            let (_ssh, sftp) = rig.sftp(who).await;
+            assert!(sftp.read("/config/kernel/theme.toml").await.is_ok(), "{who}: reads stay open");
             let created = sftp.create("/config/kernel/from-sftp.txt").await;
-            assert!(created.is_err(), "create: {:?}", created.map(|_| ()));
-            assert!(sftp.create_dir("/config/kernel/fresh").await.is_err(), "mkdir");
-            assert!(sftp.remove_file("/config/kernel/theme.toml").await.is_err(), "remove");
-            assert!(sftp.rename("/config/kernel/theme.toml", "/config/kernel/moved-theme.toml").await.is_err(), "rename");
-            assert!(sftp.symlink("/tmp", "/config/kernel/link").await.is_err(), "symlink");
+            assert!(created.is_err(), "{who} create: {:?}", created.map(|_| ()));
+            assert!(sftp.create_dir("/config/kernel/fresh").await.is_err(), "{who} mkdir");
+            assert!(sftp.remove_file("/config/kernel/theme.toml").await.is_err(), "{who} remove");
+            assert!(sftp.rename("/config/kernel/theme.toml", "/config/kernel/moved-theme.toml").await.is_err(), "{who} rename");
+            assert!(sftp.symlink("/tmp", "/config/kernel/link").await.is_err(), "{who} symlink");
         }
         assert_eq!(rig.read("/config/kernel/from-sftp.txt").await, None);
         assert!(rig.read("/config/kernel/theme.toml").await.is_some());
