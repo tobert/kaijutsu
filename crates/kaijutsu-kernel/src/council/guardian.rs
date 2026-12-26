@@ -857,6 +857,9 @@ fn entry(
     if body.is_empty() {
         return None;
     }
+    // Masked before it is cut, so a cut cannot part a secret from its mark.
+    let body = super::secrets::mask_text(body);
+    let body = body.as_str();
     let text = match body.len() > BLOCK_BYTES {
         true => format!("{}<truncated {} bytes />", head(body, BLOCK_BYTES), body.len() - BLOCK_BYTES),
         false => body.to_string(),

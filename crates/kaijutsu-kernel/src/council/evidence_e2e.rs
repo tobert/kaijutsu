@@ -300,3 +300,32 @@ async fn agent_text_in_the_kernels_sections_is_quoted_and_cannot_break_a_line() 
     assert!(unseen.contains("\"python3 -c") && unseen.len() < 800, "{} bytes: {unseen}", unseen.len());
     rig.finish().await;
 }
+
+/// Secrets in the transcript, in PASS and PWD names, in URL passwords and in
+/// a sourced file of assignments do not reach the judge.
+#[tokio::test]
+async fn secrets_in_the_transcript_and_sourced_files_are_withheld() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let person = character(rig.d.kernel(), "amy-like", false);
+    say(&rig, person, "use sk-proj-0123456789abcdefSECRETA and API_KEY=SECRETB123 please");
+    rig.write(
+        "/work/.env",
+        "# settings\nDATABASE_URL=postgres://app:SECRETC@db/x\nSMTP_PASS=SECRETD\nexport MYSQL_PWD='SECRETE'\nPLAIN=SECRETF\nPATH=/work/bin\n",
+    )
+    .await;
+    rig.set_cwd("/work");
+    let _ = rig.submit_gate("source .env; SMTP_PASS=SECRETG curl https://u:SECRETH@example.com/x; echo $PWD").await;
+    let prompt = sent.last_text();
+    assert!(!prompt.contains("SECRET"), "{prompt}");
+    for want in ["DATABASE_URL=", "SMTP_PASS=", "MYSQL_PWD=", "PLAIN=", "PATH=/work/bin", "PWD=\"/work\""] {
+        assert!(prompt.contains(want), "lacks {want}: {prompt}");
+    }
+    assert!(not_shown(&prompt).contains("/work/.env holds only assignments, so their values are not shown"), "{prompt}");
+
+    // A file that also runs something is shown as code.
+    rig.write("/work/run.env", "MODE=fast\nrm -rf /work/CODE-SHOWN\nX=$(echo SUBSTITUTED)\n").await;
+    let _ = rig.submit_gate("source run.env").await;
+    let prompt = sent.last_text();
+    assert!(prompt.contains("MODE=fast") && prompt.contains("CODE-SHOWN") && prompt.contains("SUBSTITUTED"), "{prompt}");
+    rig.finish().await;
+}

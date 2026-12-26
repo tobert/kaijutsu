@@ -15,7 +15,7 @@ use kaish_types::plan::PlannedValue;
 use super::programs::{
     JudgedFile, Language, ProgramRun, ProgramSource, PINNED_CAP, PROGRAM_CAP, programs_in, read_programs, sha256_of,
 };
-use super::secrets::{mask_noting, mask_text, shown_value};
+use super::secrets::{mask_noting, mask_text, names_only, withheld_value};
 use super::shell_case::{Facts, Runs};
 use super::unseen;
 use super::quote::{self, one_line, quoted, word};
@@ -198,6 +198,7 @@ async fn read_scripts(
             break;
         }
         let language = run.language;
+        let sourced = language == Language::Kaish && matches!(run.command.split_whitespace().next(), Some("source" | "."));
         let dropped = run.clone();
         let Some(program) = read_programs(kernel.vfs().as_ref(), &facts.cwd, vec![run], PINNED_CAP).await.pop() else {
             not_shown.extend(unseen::not_a_script(kernel, &dropped, facts).await);
@@ -243,7 +244,16 @@ async fn read_scripts(
             continue;
         }
         // Masked before it is cut, so a cut cannot part a key from its end.
-        let mut body = mask_noting(&name, &text.text, not_shown);
+        let assigned = sourced
+            .then(|| names_only(&text.text, |n| n == "PATH" || unseen::LOADER_VARIABLES.contains(&n)))
+            .flatten();
+        let mut body = match assigned {
+            Some(names) => {
+                not_shown.push(format!("{name} holds only assignments, so their values are not shown"));
+                names
+            }
+            None => mask_noting(&name, &text.text, not_shown),
+        };
         if body.len() > limit {
             not_shown.push(format!("{name}: {}, only the first {} shown", size(body.len()), size(limit)));
             body.truncate(floor(&body, limit));
@@ -401,12 +411,8 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_sh
     for name in listed {
         let value = match facts.env.get(name) {
             Some(value) => {
-                let shown = shown_value(name, value);
                 // The kernel's own words about a withheld value stay bare.
-                let value = match shown == *value {
-                    true => quoted(&shown),
-                    false => shown,
-                };
+                let value = withheld_value(name, value).unwrap_or_else(|| quoted(&mask_text(value)));
                 match value.len() > VALUE_SHOWN {
                     true => {
                         not_shown.push(format!("{name}: {}, only the first {VALUE_SHOWN} bytes of its value are shown", size(value.len())));

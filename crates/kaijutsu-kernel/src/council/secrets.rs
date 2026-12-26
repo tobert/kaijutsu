@@ -3,10 +3,13 @@
 //! every secret.
 
 /// Parts of a variable name that say its value is a secret.
-const SECRET_PARTS: [&str; 12] = [
+const SECRET_PARTS: [&str; 15] = [
     "TOKEN", "KEY", "APIKEY", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "COOKIE",
-    "AUTHORIZATION", "PAT",
+    "AUTHORIZATION", "PAT", "PASS", "PWD", "SSHPASS",
 ];
+
+/// Parts that say so as the end of a longer word, as in `PGPASSWORD`.
+const SECRET_ENDINGS: [&str; 3] = ["PASSWORD", "PASSWD", "APIKEY"];
 
 /// How a well-known credential starts.
 const PREFIXES: [&str; 18] = [
@@ -22,8 +25,14 @@ fn withheld(value: &str) -> String {
 }
 
 fn names_a_secret(name: &str) -> bool {
-    name.split(['_', '-', '.'])
-        .any(|part| SECRET_PARTS.iter().any(|secret| part.eq_ignore_ascii_case(secret)))
+    // The shell's working directory, which is not a password.
+    if name == "PWD" {
+        return false;
+    }
+    name.split(['_', '-', '.']).any(|part| {
+        let part = part.to_ascii_uppercase();
+        SECRET_PARTS.contains(&part.as_str()) || SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
+    })
 }
 
 fn credential_byte(c: char) -> bool {
@@ -37,12 +46,16 @@ fn is_credential(word: &str) -> bool {
             || (word.starts_with("eyJ") && word.matches('.').count() == 2))
 }
 
+/// What a judge is shown instead of the variable `name`'s whole value, when
+/// its name or the value says it is a secret.
+pub(crate) fn withheld_value(name: &str, value: &str) -> Option<String> {
+    let secret = !value.is_empty() && (names_a_secret(name) || value.split(|c| !credential_byte(c)).any(is_credential));
+    secret.then(|| withheld(value))
+}
+
 /// The value of the variable `name` as a judge is shown it.
 pub(crate) fn shown_value(name: &str, value: &str) -> String {
-    if !value.is_empty() && (names_a_secret(name) || value.split(|c| !credential_byte(c)).any(is_credential)) {
-        return withheld(value);
-    }
-    value.to_string()
+    withheld_value(name, value).unwrap_or_else(|| mask_text(value))
 }
 
 /// `text` with each word that starts like a credential, each literal
@@ -50,7 +63,79 @@ pub(crate) fn shown_value(name: &str, value: &str) -> String {
 /// private key block withheld. A value that expands or substitutes when it
 /// runs stays, so no code is hidden.
 pub(crate) fn mask_text(text: &str) -> String {
-    withhold_keys(text).0.split_inclusive('\n').map(mask_line).collect()
+    withhold_keys(text).0.split_inclusive('\n').map(|line| mask_line(&mask_urls(line))).collect()
+}
+
+/// `line` with the password of each URL that carries one withheld.
+fn mask_urls(line: &str) -> String {
+    let (mut out, mut copied) = (String::with_capacity(line.len()), 0);
+    for (at, mark) in line.match_indices("://") {
+        let start = at + mark.len();
+        if start < copied {
+            continue;
+        }
+        let authority = &line[start..];
+        let end = authority.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '`')).unwrap_or(authority.len());
+        let Some((user, _)) = authority[..end].rsplit_once('@') else { continue };
+        let Some(colon) = user.find(':') else { continue };
+        let password = &user[colon + 1..];
+        // One that expands when it runs stays.
+        if password.is_empty() || password.starts_with('$') {
+            continue;
+        }
+        out.push_str(&line[copied..start + colon + 1]);
+        out.push_str(&withheld(password));
+        copied = start + user.len();
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+/// The variable and value of `line` when it only assigns: nothing in it runs.
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    let (name, rest) = line.split_once('=')?;
+    let identifier = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !name.is_empty();
+    let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let end = match quote {
+        Some(quote) => {
+            let close = rest[1..].find(quote)? + 1;
+            let inside = &rest[1..close];
+            if quote == '"' && (inside.contains("$(") || inside.contains('`') || inside.ends_with('\\')) {
+                return None;
+            }
+            close + 1
+        }
+        None => {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if rest[..end].contains([';', '&', '|', '<', '>', '(', ')', '`', '"', '\'', '\\']) {
+                return None;
+            }
+            end
+        }
+    };
+    let after = rest[end..].trim_start();
+    (identifier && (after.is_empty() || (after.starts_with('#') && after.len() < rest[end..].len()))).then(|| (name, &rest[..end]))
+}
+
+/// A file that holds only assignments, such as `.env`, as its names without
+/// their values; a variable `shown` picks keeps its value. `None` when the
+/// file holds anything else.
+pub(crate) fn names_only(text: &str, shown: impl Fn(&str) -> bool) -> Option<String> {
+    let mut out = String::new();
+    let mut any = false;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = assignment(line)?;
+        any = true;
+        match shown(name) {
+            true => out.push_str(&format!("{name}={}\n", mask_text(value))),
+            false => out.push_str(&format!("{name}=[value not shown]\n")),
+        }
+    }
+    any.then_some(out)
 }
 
 /// [`mask_text`], with the key lines withheld from `what` named in

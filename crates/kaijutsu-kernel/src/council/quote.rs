@@ -63,6 +63,7 @@ pub(crate) fn word(text: &str) -> String {
 
 /// A command as the kernel names it: quoted, and cut short when long.
 pub(crate) fn command(text: &str) -> String {
+    let text = &super::secrets::mask_text(text);
     if text.len() <= COMMAND_NAMED {
         return quoted(text);
     }
