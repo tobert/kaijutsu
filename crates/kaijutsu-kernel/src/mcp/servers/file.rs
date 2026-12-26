@@ -300,10 +300,12 @@ impl McpServerLike for FileToolsServer {
                 // The walk starts in the pattern's literal directories and
                 // matches the rest of the pattern beneath them.
                 let (prefix, glob_path) = glob_path.split_static_dir();
-                let mut search_root = std::path::PathBuf::from(&base);
-                if !prefix.as_os_str().is_empty() {
-                    search_root.push(prefix);
-                }
+                // Resolved, so the workspace check below sees where a prefix
+                // with `..` leads and not the path it was written as.
+                let search_root = match resolve_str(std::path::Path::new(&base), &prefix.to_string_lossy()) {
+                    Ok(root) => std::path::PathBuf::from(root),
+                    Err(e) => return Ok(from_exec_result(ExecResult::failure(1, e.to_string()))),
+                };
                 // Checked on `search_root`, NOT on `base`: `PathBuf::push`
                 // REPLACES the whole path when the pushed component is
                 // absolute, so a pattern whose static prefix starts with `/`
@@ -1282,6 +1284,7 @@ mod tests {
             ("read", serde_json::json!({ "path": "/tmp/out/a.txt" }), outside),
             ("view_image", serde_json::json!({ "path": "/tmp/out/a.png" }), outside),
             ("glob", serde_json::json!({ "pattern": "*.txt", "path": "/tmp/out" }), outside),
+            ("glob", serde_json::json!({ "pattern": "../out/*.txt", "path": "/tmp/ro" }), outside),
             ("edit", edit("/tmp/out/a.txt"), outside),
             ("write", write("/tmp/out/a.txt"), outside),
             ("edit", edit("/tmp/ro/a.txt"), read_only),
@@ -1292,6 +1295,11 @@ mod tests {
             let text = format!("{:?}", result.content);
             assert!(result.is_error && text.contains(refusal), "{tool} {args}: {text}");
         }
+
+        // `..` behind a wildcard names no directory the walk visits.
+        let hidden = serde_json::json!({ "pattern": "*/../../out/*.txt", "path": "/tmp/ro" });
+        let result = call_with_ctx(&broker, "glob", hidden, &ctx).await;
+        assert!(!format!("{:?}", result.content).contains("/out/"), "{:?}", result.content);
 
         for path in ["/tmp/ro/a.txt", "/tmp/out/a.txt"] {
             assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"before\n", "{path}");
