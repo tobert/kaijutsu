@@ -50,21 +50,18 @@ enum Status {
   done @2;
   error @3;
   # An unsubmitted compose draft. A draft is a real block owned by one
-  # principal; submitting it flips this status rather than copying the text
-  # into a new block, which is what makes submit incapable of losing what you
-  # typed. Never hydrated, never counted as live work.
+  # principal; submitting it flips this status and keeps the block and its
+  # text. Never hydrated, never counted as live work.
   draft @4;
   # Started, then stopped, and cannot advance without a decision from someone
   # else — distinct from `pending`, which never started. The gate is the one
   # producer: a call that recorded a durable ask and ran nothing settles here
   # rather than `error`, because an unanswered question is not a refusal.
   # Live work but not active work; never a source of turn liveness.
-  # Ordinal appended, not inserted, so the rank in the Rust enum (which is
-  # declaration order) and the wire value are deliberately different numbers.
   waiting @5;
 }
 
-# Block content type — 10 variants covering what a block *is*.
+# Block content type: what a block *is*.
 # Mechanism metadata lives in companion enums:
 # - ToolKind on ToolCall/ToolResult: which execution engine (Shell, Mcp, Builtin)
 # - DriftKind on Drift: how content transferred (Push, Pull, Merge, Distill)
@@ -123,7 +120,7 @@ struct InputEdge {
   hasShown @2 :Bool;
 }
 
-# One styled range over a block's STRIPPED content (docs/ansi-and-beyond.md).
+# One styled range over a block's STRIPPED content.
 # Byte-addressed into `content`, always on UTF-8 char boundaries. Colors are
 # semantic (palette index or raw truecolor), resolved at draw time — themes
 # apply to terminal output.
@@ -222,7 +219,7 @@ struct BlockSnapshot {
 
   # Reasoning-continuity token for Thinking blocks — opaque, provider-agnostic
   # "rehydratable" marker: verbatim Anthropic/Gemini signature, or a provider
-  # nonce. Absent on non-reasoning and legacy/older-wire blocks.
+  # nonce. Absent on non-reasoning blocks.
   signature @39 :Text;
   hasSignature @40 :Bool;        # True if signature is set (distinguishes "" from unset)
 
@@ -230,7 +227,7 @@ struct BlockSnapshot {
   # "empty = default" convention as contentType (no dedicated capnp enum).
   taskStatus @41 :Text;
 
-  # Styled spans + ingest provenance (docs/ansi-and-beyond.md). Empty list =
+  # Styled spans + ingest provenance. Empty list =
   # no spans; empty provenanceTransform = no provenance tag (the "empty =
   # unset" convention, like contentType/taskStatus). The byte-exact original
   # never rides the wire — `kj block original` reads it from the kernel.
@@ -238,16 +235,14 @@ struct BlockSnapshot {
   provenanceTransform @43 :Text;
   provenanceVersion @44 :UInt32;
 
-  # Kernel-derived one-line summary of a completed Thinking block's text
-  # (docs/issues.md, "Thinking folds to a summary line once the player has
-  # moved on"). "" falls back to "none" — same "empty = unset" convention as
+  # Kernel-derived one-line summary of a completed Thinking block's text.
+  # "" falls back to "none" — same "empty = unset" convention as
   # contentType/taskStatus. Display only: never fed back into hydration.
   summary @45 :Text;
 
-  # The player's edge at submit time (docs/prompts.md, "The submit verb"):
-  # the newest block a client had
-  # shown, and how much of it if it was still streaming. Set on a user block
-  # promoted from a draft that carried an edge; absent otherwise.
+  # The player's edge at submit time: the newest block a client had shown, and
+  # how much of it if it was still streaming. Set on a user block promoted from
+  # a draft that carried an edge; absent otherwise.
   edgeBlockId @46 :BlockId;
   hasEdgeBlockId @47 :Bool;
   edgeShown @48 :UInt64;
@@ -263,8 +258,7 @@ struct BlockSnapshot {
 #
 # These fields are set (typically once) after a block is inserted — e.g. the
 # real exit code and stderr written when a shell command finishes. They are
-# NOT DTE-tracked (unlike content), so they ride this event and are applied
-# directly to the client's store replica, independent of the text frontier.
+# separate from the block's text, and a client applies them as they arrive.
 struct BlockMetadata {
   exitCode @0 :Int32;
   hasExitCode @1 :Bool;       # True if exitCode is set
@@ -333,13 +327,10 @@ enum BlockFlowKind {
   # so the two never drift silently out of sync.
   renderCue @9;
   # A low-rate beat reference for the sink's continuous timebase (the metronome
-  # phasor, docs/midi.md "The relative-lead timebase, analyzed"). Also a
-  # directive — bypasses `matches_filter` like `renderCue`.
+  # phasor). Also a directive — bypasses `matches_filter` like `renderCue`.
   beatSync @10;
-  # Classified text changes (docs/change-feed.md). The kernel decides append
-  # vs replace inside its mutation lock and publishes one of these instead of
-  # opaque operation bytes (the raw-ops wire event these replaced was deleted
-  # in the 2026-08-15 flag day). Filterable like any other block-level event.
+  # Classified text changes. The kernel decides append vs replace inside its
+  # mutation lock. Filterable like any other block-level event.
   textAppended @11;
   textReplaced @12;
   # style_spans/provenance changed after insert — reprojection
@@ -364,8 +355,7 @@ enum ErrorCategory {
   context @7;
 }
 
-# Why a VFS operation refused, carried as a RESULT rather than thrown
-# (`docs/error-chain.md`). POSIX semantics with a stable wire encoding: a
+# Why a VFS operation refused, carried as a RESULT rather than thrown. POSIX semantics with a stable wire encoding: a
 # raw errno cannot cross this wire, because the numbers differ by platform
 # (ENOTEMPTY is 39 on Linux and 66 on macOS) and a macOS client talks to a
 # Linux kernel. Each side maps this to its own platform's numbers.
@@ -382,16 +372,15 @@ enum VfsErrorKind {
   crossDevice @9;        # EXDEV
   tooManySymlinks @10;   # ELOOP
   nameTooLong @11;       # ENAMETOOLONG
-  # A `/r` client share's session is gone — somebody's laptop went away
-  # (`docs/slash-r.md`). Distinct from `io`: the mount itself vanished.
+  # A `/r` client share's session is gone — somebody's laptop went away.
+  # Distinct from `io`: the mount itself vanished.
   disconnected @12;      # ENOTCONN
   timedOut @13;          # ETIMEDOUT — the session may live; this op did not answer
   io @14;                # EIO, and anything with no better name
 }
 
 # Why a call was refused because of the CALLER'S STANDING — a gate verdict
-# or a capability decision, carried as a RESULT rather than thrown
-# (`docs/error-chain.md`). The transport cannot express this: capnp's error
+# or a capability decision, carried as a RESULT rather than thrown. The transport cannot express this: capnp's error
 # kinds are failed/overloaded/disconnected/unimplemented, and none of them
 # means "denied".
 #
@@ -643,8 +632,6 @@ struct AskAnswerOutcome {
 # The methods a gate or a capability can refuse. Each returns one of
 # these instead of a bare value, so a refusal cannot be missed by a caller
 # that forgot to check a flag: the union makes the match exhaustive.
-#
-# Method ordinals are unchanged — only the return TYPES moved.
 
 struct ShellExecuteOutcome {
   union {
@@ -797,16 +784,12 @@ struct ResourcePayload {
 }
 
 # ============================================================================
-# The context change feed (docs/change-feed.md)
+# The context change feed
 # ============================================================================
 #
-# One ordered feed per context, replacing the thirteen separate `BlockEvents`
-# methods and — the point of the exercise — the serialized diamond-types
-# operations they carried. A client applies domain facts here; it never decodes
-# a storage engine's encoding of them, and therefore never links a text engine.
-#
-# `BlockEvents` still exists while the clients migrate. It goes away with them,
-# in a flag day; see the "Deleted by this change" table in the design.
+# One ordered feed per context. A client applies domain facts here; it never
+# decodes a storage engine's encoding of them, and therefore never links a
+# text engine.
 
 # Text added at the END of a block's text. The kernel decided this was an
 # append while it held the mutation lock — coordinates only, never the name of
@@ -819,9 +802,8 @@ struct TextAppend {
 
 # A block's text changed in a way that was not an append. Carries the whole
 # after-text: an insert in the middle, a delete, and a splice are all this.
-# NEVER compare character counts to decide whether anything changed — a replace
-# can keep the count, and ACP rendered corrupted text by making exactly that
-# assumption.
+# NEVER compare character counts to decide whether anything changed: a replace
+# can keep the count.
 struct TextReplace {
   blockId @0 :BlockId;
   content @1 :Text;
@@ -930,8 +912,7 @@ interface ContextObserver {
   # earlier event for another. A delivery is a window, never a reordering.
   #
   # Timing artifacts (render cues, beat sync) do NOT ride this feed. Batching
-  # trades latency for fewer messages and docs/midi.md forbids that trade for
-  # anything on the musical timebase.
+  # trades latency for fewer messages, which the musical timebase cannot take.
   onContextChanged @0 (contextId :Data, events :List(ContextEvent),
                        version :UInt64);
 
@@ -952,7 +933,7 @@ enum SubscriptionEndReason {
   # Replaced by a newer subscription from the same client instance.
   superseded @2;
   # The server cannot produce a correct stream and is ending it rather than
-  # sending one it knows is wrong (docs/change-feed.md). Nothing is wrong with
+  # sending one it knows is wrong. Nothing is wrong with
   # the client; recovery is the same refetch as any other ending.
   internalFault @3;
 }
@@ -960,11 +941,11 @@ enum SubscriptionEndReason {
 # ============================================================================
 # Block events
 # ============================================================================
-# The BlockEvents push channel — superseded by the change feed above, still live until every client migrates.
+# The BlockEvents push channel, kernel-wide with a server-side filter.
 
 # Callback for receiving block updates from server
 #
-# # Delivery contract (2026-08-05 backpressure rework)
+# # Delivery contract
 #
 # Every method carries `subSeq`: a per-SUBSCRIPTION monotonic counter starting
 # at 1, incremented once per callback the server issues on this subscription.
@@ -979,10 +960,9 @@ enum SubscriptionEndReason {
 # It can NEVER mean "the server quietly lost an event". A client that sees a
 # gap without a termination has found a kernel bug and should say so loudly.
 #
-# `subSeq` is 0 on a peer that predates the rework; treat 0 as "not reporting".
 # Methods on the musical-time lane (`onRenderCue`, `onBeatSync`) count on their
-# OWN sequence, because a missed beat is missed on purpose (docs/midi.md) and
-# must not look like a hole in the block stream.
+# OWN sequence, because a missed beat is missed on purpose and must not look
+# like a hole in the block stream.
 interface BlockEvents {
   # Next free ordinal: 13. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
@@ -1000,41 +980,33 @@ interface BlockEvents {
   # Block excluded flag changed (staging curation)
   onBlockExcludedChanged @6 (contextId :Data, blockId :BlockId, excluded :Bool, subSeq :UInt64);
 
-  # Scalar metadata changed (exit code, stderr, content type, …). Applied
-  # directly to the client store — frontier-independent, so it survives a
-  # reconnect even when text ops are gated behind a full resync.
+  # Scalar metadata changed (exit code, stderr, content type, …).
   onBlockMetadataChanged @7 (contextId :Data, blockId :BlockId, metadata :BlockMetadata, subSeq :UInt64);
 
   # Structured output changed independently of block text. An absent output
   # pointer clears it; a present empty value remains structured output.
   onBlockOutputChanged @8 (contextId :Data, blockId :BlockId, output :OutputData, subSeq :UInt64);
 
-  # Render a cue (docs/pcm.md, docs/midi.md "Render is a wire cue"). A kernel
-  # directive (from `kj play`, later the track render seam), not a block change
-  # — carried on this channel because it already fans out to every attached
-  # client. `contextId` is the originating context (reserved for future
-  # per-listener routing); the standalone slice forwards unconditionally.
+  # Render a cue. A kernel directive (`kj play`, a track render), not a block
+  # change, carried on this channel because it already fans out to every
+  # attached client. `contextId` is the originating context.
   #
   # Musical-time lane: `subSeq` counts separately from the block stream and a
-  # gap is legitimate — a stalled sink misses cues rather than replaying stale
+  # gap is legitimate: a stalled sink misses cues rather than replaying stale
   # ones.
   onRenderCue @9 (contextId :Data, cue :RenderCue, subSeq :UInt64);
 
-  # A beat reference for the sink's continuous timebase (docs/midi.md "The
-  # relative-lead timebase, analyzed"). Emitted at a low rate while a track's
-  # clock rolls; the sink's phasor extrapolates the beats between and slews
-  # toward each reference. Like onRenderCue, a directive that fans out to every
-  # attached client, on the musical-time lane. `contextId` is the track's score
-  # context (the same key onRenderCue uses), so a sink can associate a beat
-  # with its track.
+  # A beat reference for the sink's continuous timebase. Emitted at a low rate
+  # while a track's clock rolls; the sink's phasor extrapolates the beats
+  # between and slews toward each reference. Like onRenderCue, a directive that
+  # fans out to every attached client, on the musical-time lane. `contextId` is
+  # the track's score context (the same key onRenderCue uses), so a sink can
+  # associate a beat with its track.
   onBeatSync @10 (contextId :Data, beatRef :BeatRef, subSeq :UInt64);
 
-  # A bounded MIDI request/reply at one sink (docs/midi-next.md "SysEx: the
-  # exchange pattern"). The FIRST round-trip member of this otherwise
-  # fire-and-forget set: onRenderCue/onBeatSync push, this one *calls*. Cap'n
-  # Proto is bidirectional and promise-returning, so the kernel asks a
-  # specific sink a question and awaits its answer over the connection that
-  # sink already holds.
+  # A bounded MIDI request/reply at one sink. The one round-trip member of this
+  # otherwise fire-and-forget set: the kernel asks a specific sink a question
+  # and awaits its answer over the connection that sink already holds.
   #
   # Unlike every method above, this is NOT a fan-out: the kernel picks the ONE
   # connection whose sink reported the device present (the presence store's
@@ -1047,7 +1019,7 @@ interface BlockEvents {
   #   is) or a backend port address (`"24:0"`) when the caller already knows
   #   the port. The kernel sends the device name; it never learns ALSA
   #   numbers.
-  # - `payload` — complete MIDI bytes to send (a whole F0…F7 SysEx today).
+  # - `payload` — complete MIDI bytes to send (a whole F0…F7 SysEx).
   # - `replyMatch` — leading bytes the reply must start with (`F0 7E` for a
   #   universal Identity Reply); traffic that doesn't match is ignored, so a
   #   chatty device can't answer the wrong question.
@@ -1060,13 +1032,12 @@ interface BlockEvents {
   exchange @11 (portOrDevice :Text, payload :Data, replyMatch :Data, timeoutMs :UInt32)
       -> (reply :Data);
 
-  # THE LAG KICK. This subscription is over: the client could not drain its
+  # The lag kick. This subscription is over: the client could not drain its
   # per-subscriber queue fast enough, so the kernel terminated it rather than
-  # let it keep a hole-punched view of the log (Amy, 2026-08-05: "I'd rather be
-  # disconnected"). Sent best-effort with a short deadline, immediately before
-  # the server tears the RPC connection down — so a client that never
-  # implements this method still recovers, via the ordinary reconnect path,
-  # just without knowing why.
+  # let it keep a view of the log with holes in it. Sent best-effort with a
+  # short deadline, immediately before the server tears the RPC connection
+  # down, so a client that never implements this method still recovers by the
+  # ordinary reconnect path, without knowing why.
   #
   # The contract for the client: this is NOT a resumable gap. Reconnect,
   # re-subscribe, and re-fetch a snapshot (`Kernel.getBlocks` for the block
@@ -1085,10 +1056,10 @@ interface BlockEvents {
 # ============================================================================
 # Editor
 # ============================================================================
-# Renderer-facing state for the in-app vi editor (docs/vi.md).
+# Renderer-facing state for the in-app vi editor.
 
 # Renderer-facing snapshot of an in-app editor session (the vi/edit builtin).
-# Carries everything a renderer draws; see docs/vi.md.
+# Carries everything a renderer draws.
 struct EditorState {
   session @0 :UInt64;
   text @1 :Text;
@@ -1144,8 +1115,7 @@ enum RegisterShape {
 
 # One write an editor made to its text registers. A store applies it with
 # the same put the editor used, so stores that apply the same writes in the
-# same order hold the same text registers (docs/vi.md, "A kernel-owned
-# register store").
+# same order hold the same text registers.
 struct RegisterWrite {
   union {
     yank @0 :Void;     # the unnamed register and "0 take the text
@@ -1248,7 +1218,7 @@ interface TurnEvents {
 # ============================================================================
 # Contexts
 # ============================================================================
-# A context's identity and metadata, plus staged and dead-lettered cross-context drift.
+# A context's identity and metadata, plus staged cross-context drift.
 
 # What the provider calls made about a context outside its turns have cost, for one role.
 # The three figures read as `costMicros`, `costPricedCalls` and `costUnpricedCalls` do.
@@ -1296,15 +1266,9 @@ struct ContextHandleInfo {
                                          # default is -1.0 (not capnp's usual 0), so a builder that never calls
                                          # setContextUsedPct decodes as "unknown", never a false Some(0.0).
 
-  # Background-process ambient state — the app's visibility into
-  # `background_exec.rs`'s host-process registry (docs/issues.md
-  # "Background shell + process management"). Kernel-derived from
-  # `BackgroundRegistry::summary_by_context`, scoped to exactly the
-  # processes THIS context started (same isolation the
-  # `list_background_processes`/`read_background_output`/
-  # `kill_background_process` MCP tools already enforce). This is the
-  # aggregate ambient signal for a human glancing at the dock, not the
-  # per-process detail those tools return.
+  # Background-process state, from the host-process registry, scoped to the
+  # processes THIS context started. An aggregate for an ambient display; the
+  # background-process tools return the per-process detail.
   backgroundRunningCount @22 :UInt32;           # 0 = none running right now
   backgroundOldestRunningStartedAt @23 :UInt64; # Unix ms of the OLDEST still-running process; 0 = nothing running
   backgroundLastFinishedAt @24 :UInt64;         # Unix ms the most-recently-finished process ended; 0 = none finished yet
@@ -1313,35 +1277,23 @@ struct ContextHandleInfo {
   backgroundLastFinishedStatus @25 :Text;       # "exited"/"killed" for the process backgroundLastFinishedAt describes;
                                                  # empty = none finished yet
   backgroundLastExitCode @26 :Int32 = -1;       # exit code for an "exited" finish; -1 sentinel = "killed" or none
-                                                 # (real exit codes, incl. 128+signal, are never negative — see
-                                                 # background_exec.rs's exit_code_from_status)
-
+                                                 # (real exit codes, incl. 128+signal, are never negative)
 
   # Advisory hostname the registering client self-reported (`kj session
-  # attach --host`) — set ONCE at creation, never overwritten on a later
-  # resume/attach from a different machine (mirrors `createdAt`/`createdBy`:
-  # an origin fact, not a "last seen from" one). Empty = unknown: a creation path
-  # with no client to ask (genesis bootstrap, fork), or a pre-migration row.
-  # Shared-trust model — this is observability, not auth; the server trusts
-  # the client's self-report (docs/issues.md "cc-* hook re-registration
-  # mints a new context per MCP relaunch"). `kj context info`/`list` render
-  # empty as "-".
+  # attach --host`), set once at creation and never overwritten by a later
+  # attach from another machine. Empty = unknown: a creation path with no
+  # client to ask. The server trusts the self-report: this is observability,
+  # not authentication. `kj context info`/`list` render empty as "-".
   originHost @27 :Text;
 
-  # Durable working directory (`context_shell.cwd`, `kj/context_shell.rs`) —
-  # the same fact `getContextCwd`/`setContextCwd` read and write, carried
-  # here so a listing caller (ACP's `session/list`, `kj context list`) never
-  # has to loop a per-context RPC just to learn it. Empty = none recorded
-  # (a context nobody has run a shell command against yet), same
-  # absence-is-the-wire-sentinel convention as `castLabel`/`originHost`
-  # above.
+  # Durable working directory, the same fact `getContextCwd`/`setContextCwd`
+  # read and write, carried here so a listing caller never has to loop a
+  # per-context RPC. Empty = none recorded.
   cwd @28 :Text;
 
-  # Cache health (docs/tui.md "Cache health") — the rest of `ContextUsageRow`
-  # (`kernel_db.rs`) not already carried by `contextWindow`/`contextUsedTokens`
-  # above. Resolved from the SAME `KernelDb::get_context_usage` row, so a
-  # listing caller never has to loop a per-context RPC for it. 0 = unknown/
-  # none on every field below — never a guessed value.
+  # Cache health: the rest of the context's last-call usage record, beside
+  # `contextWindow`/`contextUsedTokens` above. 0 = unknown or none on every
+  # field below, never a guessed value.
   lastCallAt @29 :UInt64;       # Unix MILLISECONDS `context_usage.updated_at` of the last completed call; 0 = never
   cacheReadTokens @30 :UInt64;  # `context_usage.cache_read_tokens` of the last completed call
   cacheWriteTokens @31 :UInt64; # `context_usage.cache_write_tokens` of the last completed call
@@ -1352,7 +1304,7 @@ struct ContextHandleInfo {
   inputTokens @33 :UInt64;      # `context_usage.input_tokens`: the last call's whole prompt, cache reads and
                                  # writes included for every provider; `contextUsedTokens` is this plus the
                                  # completion. The cache share's denominator. 0 = unknown/none
-  # What this context's turns have cost (`kj price`, `pricing.rs`): micro-dollars over the calls a
+  # What this context's turns have cost (`kj price`): micro-dollars over the calls a
   # price covered, and how many calls were and were not priced. A call is unpriced when no price was
   # in force when its turn started or the price lacks a rate the call needed. Both counts 0 = the
   # context has no recorded calls; priced 0 with unpriced > 0 = every call's cost is unknown.
@@ -1411,14 +1363,12 @@ struct StagedDriftInfo {
 # ============================================================================
 # Music and time
 # ============================================================================
-# Wire types for the render-cue / beat-sync musical timebase (docs/midi.md) and live track state.
+# Wire types for the render-cue / beat-sync musical timebase and live track state.
 
-# A render directive crossing the seam to an off-box sink (docs/midi.md
-# "Render is a wire cue"; docs/pcm.md "How it converges"). Mirrors
+# A render directive crossing the seam to an off-box sink. Mirrors
 # kaijutsu_audio::RenderCue: mime-keyed symbolic content (or a CAS hash the
-# sink resolves), scheduled at receipt + lead. Generalizes the slice-3
-# play-now audio directive — audio samples, clip records, MIDI, and ABC all
-# ride this one struct and the sink dispatches on `mime`.
+# sink resolves), scheduled at receipt + lead. Audio samples, clip records,
+# MIDI and ABC all ride this one struct and the sink dispatches on `mime`.
 struct RenderCue {
   mime @0 :Text;          # dispatch key: audio/wav, audio/midi, text/vnd.abc, …
   leadNanos @1 :UInt64;   # relative schedule lead; sink fires at receipt+lead. 0 = now.
@@ -1426,42 +1376,33 @@ struct RenderCue {
     inline @2 :Data;      # inline symbolic content / tiny sample bytes
     casHash @3 :Text;     # hex ContentHash — resolved from CAS at the sink
   }
-  # Sender wallclock (ns since UNIX_EPOCH) at emission — mirrors BeatRef.epochNs
-  # below (phase-align Slice 2). 0 = unstamped (an old peer, or a synthetic cue
-  # with no meaningful emission instant, e.g. a RENDER_FLUSH directive). A sink
-  # back-dates `leadNanos` by however old the cue reads on receipt, so per-cue
-  # transfer latency can't walk the render out of phase with the click
-  # (`docs/midi.md`).
+  # Sender wallclock (ns since UNIX_EPOCH) at emission, as BeatRef.epochNs.
+  # 0 = unstamped: a cue with no meaningful emission instant, such as a flush
+  # directive. A sink back-dates `leadNanos` by the age of the cue on receipt,
+  # so transfer latency cannot walk the render out of phase with the click.
   epochNs @4 :UInt64;
-  # The beat coordinate this cue is placed at (1 tick == 1 beat; see
-  # `docs/midi.md`, "The one timebase"), stamped by the kernel for a
-  # track-committed cell (phase-align Slice 2). Unset for directive cues with
-  # no track/beat association (transport flush, kj play's play-now, the
-  # PREPARE_MIME cache-warm directive) — those always dispatch immediately
-  # regardless of a sink's clock mode.
+  # The beat coordinate this cue is placed at (1 tick == 1 beat), stamped by
+  # the kernel for a track-committed cell. Unset for directive cues with no
+  # track or beat (transport flush, `kj play`'s play-now, cache warming), which
+  # dispatch immediately whatever the sink's clock mode.
   onsetBeat @5 :Float64;
   hasOnsetBeat @6 :Bool;  # True if onsetBeat is set (distinguishes 0.0 from unset)
 }
 
-# A low-rate beat reference for a sink's continuous local timebase (docs/midi.md
-# "The relative-lead timebase, analyzed"). Mirrors kaijutsu_audio::BeatRef: the
-# fractional beat coordinate at emission plus the tempo, PLUS the sender's
-# wallclock at emission (epochNs) — mirroring reportClockEstimate's epochNs
-# (the reverse-direction ClockEstimate path this mirrors forward). The sink
-# back-dates each reference to its own emission instant (BeatRef::backdated_at)
-# rather than folding every buffered reference at one receipt-time now — a
-# delivery flood (refs queued behind a turn's streamed output) would otherwise
-# walk the phasor several beats. epochNs == 0 means unstamped (an old peer) —
-# the sink falls back to receipt time, the old behavior. The phasor still never
-# hard-resyncs: a fresh reference nudges it, it doesn't snap.
+# A low-rate beat reference for a sink's continuous local timebase. Mirrors
+# kaijutsu_audio::BeatRef: the fractional beat coordinate at emission, the
+# tempo, and the sender's wallclock at emission (epochNs). The sink back-dates
+# each reference to its own emission instant rather than folding every buffered
+# reference at one receipt time, which would walk the phasor several beats
+# after a delivery flood. epochNs == 0 means unstamped: the sink uses receipt
+# time. The phasor never hard-resyncs: a fresh reference nudges it.
 struct BeatRef {
   beat @0 :Float64;       # fractional beat coordinate at emission; integers are onsets
   tempoBps @1 :Float64;   # tempo in beats per second (120 BPM == 2.0)
   epochNs @2 :UInt64;     # sender wallclock (ns since UNIX_EPOCH) at emission; 0 = unstamped
 }
 
-# One MIDI port as a reporting sink sees it (docs/midi-next.md "Presence is
-# sink-fed"). Backend-neutral by construction: `name` is the port's display
+# One MIDI port as a reporting sink sees it. Backend-neutral by construction: `name` is the port's display
 # name — what profile match strings match on — and `address` is the backend's
 # own handle for it ("client:port" under ALSA, a unique id under CoreMIDI),
 # opaque to the kernel and carried for logs/disambiguation only. No ALSA
@@ -1472,7 +1413,7 @@ struct MidiPortFact {
 }
 
 # Live state of one track (a clock domain: named cadence + score + attached
-# contexts — docs/tracks.md). Answered from the beat scheduler's IN-MEMORY
+# contexts). Answered from the beat scheduler's IN-MEMORY
 # truth: the persisted `tracks` row's playhead lags (written only on transport
 # transitions), so the wire never reads the row. Used by listTracks.
 struct TrackInfo {
@@ -1503,7 +1444,7 @@ struct SkillMetadata {
 # ============================================================================
 # Kernel configuration
 # ============================================================================
-# Kernel identity, mount policy, and timeout defaults.
+# Kernel identity.
 
 struct KernelInfo {
   id @0 :Data;                    # 16-byte KernelId (UUIDv7)
@@ -1531,36 +1472,29 @@ struct FileAttr {
   mtimeSecs @3 :UInt64;        # Seconds since UNIX epoch
   mtimeNanos @4 :UInt32;       # Nanoseconds
   nlink @5 :UInt32;            # Hard links; 0 when the backend does not track them
-  generation @6 :UInt64;       # Content version — the coherence primitive
-                                # (kernel FileAttr::generation). A client
-                                # compares this, not mtimeSecs/mtimeNanos, to
-                                # decide whether to re-read; 0 means unknown.
-                                # A host-backed file has no counter, so
-                                # LocalBackend derives it from mtime-nanos:
-                                # equal means unchanged, but a deliberately
-                                # rewound mtime moves it backwards.
+  generation @6 :UInt64;       # Content version, the coherence primitive. A client
+                                # compares this, not the mtime, to decide whether to
+                                # re-read; 0 means unknown. A host-backed file has no
+                                # counter, so it is derived from mtime nanoseconds:
+                                # equal means unchanged, and a rewound mtime moves it
+                                # backwards.
 }
 
-# One node of a recursive `Vfs.snapshot` walk — the FSN world's stage-0/1
-# kernel plumbing (docs/scenes/vfs.md "Kernel plumbing: enumeration +
-# fsnotify"). Self-recursive via `children`; capnp handles this natively
-# (a List(SnapshotNode) is a pointer, no size-upfront problem).
+# One node of a recursive `Vfs.snapshot` walk. Self-recursive via `children`.
 struct SnapshotNode {
   name @0 :Text;
   kind @1 :FileType;
   size @2 :UInt64;
   mtimeSecs @3 :UInt64;        # Seconds since UNIX epoch
   childCount @4 :UInt32;       # Real child count, even when `children` is cut by depth/cap
-  ignored @5 :Bool;            # gitignore CLASSIFICATION — metadata, never a filter; the
-                                # world renders ignored entries, just differently (target/ is
-                                # not skipped, it "fractures and glows its district")
+  ignored @5 :Bool;            # gitignore classification: metadata, never a filter
   generation @6 :UInt64;       # Per-directory listing-generation stamp; 0 for files
   children @7 :List(SnapshotNode);
   truncatedHere @8 :Bool;      # This node's children were cut (depth or entry cap)
   denied @9 :Bool;             # The walk was REFUSED here (permission denied on the
                                # listing/attributes) — distinct from truncatedHere: a cut
                                # is the walker's budget, a denial is the filesystem saying
-                               # no, rendered as a seam rather than failing the walk
+                               # no, reported on the node without failing the walk
 }
 
 interface Vfs {
@@ -1571,7 +1505,7 @@ interface Vfs {
   # `error` is `ok` on success. A refused read is a RESULT, not a transport
   # fault: a read-only mount or an unreadable directory is the filesystem
   # answering, and the caller must be able to tell it from a broken
-  # connection without reading prose (`docs/error-chain.md`).
+  # connection without reading prose.
   #
   # Zero-length `data` with `error = ok` is EOF, unchanged. A short read is
   # not EOF — the next request resumes at the advanced offset.
@@ -1582,8 +1516,7 @@ interface Vfs {
   write @1 (path :Text, offset :UInt64, data :Data) -> (written :UInt32);
   create @2 (path :Text, mode :UInt32) -> (attr :FileAttr);
 
-  # FSN world stage-0/1 plumbing (docs/scenes/vfs.md). Recursive listing walk
-  # with generation stamps, VFS-mediated (never touches the host filesystem
+  # Recursive listing walk with generation stamps, VFS-mediated (never touches the host filesystem
   # directly) so nested mounts and virtual backends compose correctly.
   # `depth` (0 = just `root`, no children walked) and `maxEntries` (total
   # node count in the reply tree, root included) are both caller-supplied but
@@ -1597,13 +1530,9 @@ interface Vfs {
   snapshot @3 (path :Text, depth :UInt32, maxEntries :UInt32)
       -> (root :SnapshotNode, generation :UInt64, truncated :Bool);
 
-  # Attributes only, no data — lets a client compare `attr.generation`
-  # against a cached value and skip a `read` entirely when it hasn't moved
-  # (`docs/issues.md`, "The wire `FileAttr` carries no `generation`"). A
-  # refused lookup is a transport fault here (unlike `read`'s `VfsErrorKind`
-  # result): the only caller (a coherence poll) has no fallback path that
-  # would benefit from a distinguishable refusal today, and stat calls are
-  # rare enough that this can grow a result type later if that changes.
+  # Attributes only, no data: a client compares `attr.generation` against a
+  # cached value and skips `read` when it has not moved. A refused lookup is a
+  # transport fault here, unlike `read`'s `VfsErrorKind` result.
   getattr @4 (path :Text) -> (attr :FileAttr);
 }
 
@@ -1706,14 +1635,14 @@ struct ReplExecReply {
 # ============================================================================
 # Peers
 # ============================================================================
-# Named roster entries for attached clients (the app, TUI, MCP servers). The
+# Named roster entries for attached clients (the TUI, MCP servers). The
 # kernel never calls a peer back: a peer is presence, not an endpoint.
 
 # Configuration for attaching a peer.
 struct PeerConfig {
-  nick @0 :Text;              # Stable role (e.g. "kaijutsu-app"); shared across windows of one principal.
+  nick @0 :Text;              # Stable role (e.g. "kaijutsu-tui"); shared across windows of one principal.
   instance @1 :Text;          # Unique-per-process token (a UUID the peer mints once), so two
-                              # windows of the same nick coexist. Empty → keyed by nick (back-compat).
+                              # windows of the same nick coexist. Empty → keyed by nick.
 }
 
 # Information about an attached peer.
@@ -1786,13 +1715,11 @@ interface World {
   whoami @0 () -> (identity :Identity);
 
   retired1 @1 ();
-  # `wireVersion` is the client's `kaijutsu_types::WIRE_VERSION`. An old
-  # client that predates this field sends capnp's struct default (0), which
-  # is below any real version and is refused — this is what makes the
-  # handshake a hard flag day rather than a silent downgrade. The kernel
-  # returns its own `wireVersion` in the results so a client can name both
-  # numbers in its error even when the kernel is the older side. See
-  # docs/issues.md, "The ACP binary can silently outlive a wire change".
+
+  # `wireVersion` is the client's `kaijutsu_types::WIRE_VERSION`. A client
+  # whose version differs is refused; a client that sends none sends 0, which
+  # is below any real version. The kernel returns its own `wireVersion` so a
+  # client can name both numbers in its error even when the kernel is older.
   bindKernel @2 (trace :TraceContext, wireVersion :UInt32)
       -> (kernel :Kernel, kernelId :Data, wireVersion :UInt32);
 }
@@ -1802,8 +1729,7 @@ interface World {
 # operation, and only the person's own call approves it. The kernel answers
 # these calls only for the owner's SSH key whose role is `user` in auth.db,
 # read at the time of the call. A client calls them on demand; they are not
-# part of connecting, subscribing or reconnecting. A kernel without the
-# methods answers Unimplemented, which the client reports as an old kernel.
+# part of connecting, subscribing or reconnecting.
 # A client that cannot decode a result must treat the assist as unavailable.
 
 enum ConsoleAssistRefusal {
@@ -1933,7 +1859,7 @@ interface Kernel {
   # reply, as milliseconds and as nanoseconds since the Unix epoch. The
   # kernel's clock is the one timebase: a client samples its own clock
   # around the round trip and models its offset from these
-  # (docs/midi.md, "The one timebase"). Handler must not take any
+  # Handler must not take any
   # per-context locks — this exists to detect liveness, not to validate
   # kernel state.
   ping @1 (trace :TraceContext) -> (kernelId :Data, serverTimeMs :UInt64, serverTimeNs :UInt64);
@@ -1980,37 +1906,20 @@ interface Kernel {
   # Get this kernel's context ID and label
   getContextId @8 (trace :TraceContext) -> (id :Data, label :Text);
 
-  # ── Label resolution (DB-driven — deliberately NOT `listContexts`) ──
+  # ── Label resolution ──
 
-  # Resolve a label straight against KernelDb::find_context_by_label, bypassing
-  # the in-memory DriftRouter entirely. `listContexts` reads the DriftRouter,
-  # which `create_shared_kernel`'s boot-time recovery already re-registers
-  # every NON-ARCHIVED context into on every restart (KernelDb is the
-  # recovery source) — so for the common live/concluded case, `listContexts`
-  # and this call agree. The gap is narrower than "never rehydrated": an
-  # ARCHIVED context's DriftRouter entry does NOT survive a restart (recovery
-  # filters `archived_at IS NULL`), so it stays durable (KernelDb row +
-  # BlockStore document both survive) but invisible to listContexts until
-  # something re-registers it (see joinContext's registry-heal). More to the
-  # point for callers that must decide attach vs. suffix vs. create (the tui,
-  # acp, cli and audio runtime): even WITHOUT any restart, a label a live
-  # context already holds needs resolving here rather than through
-  # listContexts, which would mean scanning + label-matching every context in
-  # the kernel instead of one indexed lookup. `found = false` means no
-  # context currently holds this label.
+  # Resolve a label against the kernel database. Use it to decide whether to
+  # attach, suffix or create: it also finds an archived context that
+  # `listContexts` does not show after a restart, and it is one indexed lookup.
+  # `found = false` means no context holds this label.
   resolveContextLabel @39 (label :Text, trace :TraceContext) -> (found :Bool, info :ContextHandleInfo);
 
-  # ── Time-well ring placement (docs/timewell.md) ──
+  # ── Per-client durable view state ──
+  # "Reopen the context this window was last looking at" on reconnect, keyed by
+  # a stable per-installation client id.
 
-  # ── Per-client durable view state (docs/shared-state.md "Retiring KV") ──
-  # The kernel-managed replacement for the app's one production KV use:
-  # "reopen the context this window was last looking at" on reconnect. Backed
-  # by a small normalized `client_views` KernelDb row keyed by the app's
-  # stable per-installation client id — not a stringly KV namespace.
-
-  # Record the last-viewed context for `clientId`. Idempotent re-write on the
-  # same value is harmless (the app fires this on every context switch,
-  # including the restore itself).
+  # Record the last-viewed context for `clientId`. Writing the same value again
+  # is harmless.
   setLastContext @32 (clientId :Text, contextId :Text);
 
   # Read back the last-viewed context for `clientId`. `found = false` when no
@@ -2027,22 +1936,20 @@ interface Kernel {
   # were read** — both come from one guard, so no mutation can slip between
   # them. It is what joins a snapshot to the change feed: a client subscribes,
   # fetches here, then discards every buffered delivery at or below this
-  # version and applies the rest (docs/change-feed.md rules 21-26). Without it
+  # version and applies the rest. Without it
   # a client cannot tell whether a buffered append is already included, and
   # applying one twice corrupts the text.
   getBlocks @9 (contextId :Data, query :BlockQuery, trace :TraceContext) -> (blocks :List(BlockSnapshot), version :UInt64);
 
-  # Projected revision of a context's block document, with no oplog bytes:
-  # clients use it for staleness/gap detection without decoding DTE.
+  # The revision of a context's block document, with no content: clients use it
+  # for staleness and gap detection.
   getContextVersion @10 (contextId :Data, trace :TraceContext) -> (version :UInt64);
 
   # Whether a context has a turn executing right now. An agentic turn
   # alternates model block → tool_call(running) → tool_result(done) → model
   # block; between a tool result landing and the next model block appearing
   # is a live LLM round trip during which nothing is Running or Pending, so
-  # block status alone cannot answer this (`Kernel::turn_in_flight`). A
-  # frontend without access to the kernel's turn-liveness registry — ACP's
-  # quiet-poll fallback, once per quiet window — asks here instead of
+  # block status alone cannot answer this. A frontend asks here instead of
   # inferring liveness from block state.
   turnInFlight @47 (contextId :Data, trace :TraceContext) -> (inFlight :Bool);
 
@@ -2055,9 +1962,7 @@ interface Kernel {
   # CPU during high-throughput streaming.
   subscribeBlocksFiltered @11 (callback :BlockEvents, filter :BlockEventFilter, instance :Text);
 
-  # Subscribe to ONE context's change feed (docs/change-feed.md). The
-  # replacement for the method above, and for the raw-operation events
-  # they carry; they remain only until the in-repo clients migrate.
+  # Subscribe to ONE context's change feed.
   #
   # Ordering with the snapshot matters and is the client's job: subscribe
   # FIRST, buffer what arrives, then `getBlocks` and read the version it
@@ -2087,38 +1992,24 @@ interface Kernel {
   # Blocks: timeline & lineage
   # ==========================================================================
 
-  # The past is read-only, but forking is ubiquitous.
+  # ── RPC authoring ───────────────────────────────────────────────────────
+  #
+  # These let a client author blocks without being a storage replica. There is
+  # no client-facing RPC for editing block text, so concurrent merge into kernel
+  # documents cannot happen.
+  #
+  # A tool call and its result are independent: authoring is a reservation, not
+  # a transaction. `authorBlock` is short and returns an id; the result arrives
+  # later as its own `authorBlock` (parented to the call) plus a `completeBlock`
+  # on the call. Concurrent tool calls share nothing but their own ids, and a
+  # ToolCall at `running` is a legitimate pending state: the tool is still
+  # running. A tool that needs serialization arranges it itself. Every tool
+  # field is a first-class parameter.
 
-  # ── RPC authoring (docs/change-feed.md, "The feed is read-only, and that
-  # is the whole client contract") ────────────────────────────────────────
-  #
-  # The verbs that let a client author blocks WITHOUT being a storage replica.
-  # There is no client-facing RPC for editing block text; concurrent merge
-  # into kernel documents is structurally impossible, not merely unused.
-  #
-  # Why not the existing `block_create` MCP tool: it hardcodes `after`,
-  # `Status::Done` and `ContentType::Plain`, and its `metadata` argument is
-  # parsed and then never read — so tool blocks routed through it arrive with
-  # no name and no input, and NOTHING errors. That silent-drop is exactly
-  # what these verbs exist to avoid, which is why every tool field below is
-  # a first-class parameter.
-  #
-  # Shape follows Amy's ruling (2026-08-13): a tool call and its result take
-  # "a quick lock at startup, then run independently … so the async result
-  # can flow when it's ready." So authoring is a RESERVATION, not a
-  # transaction. `authorBlock` is short and returns an id; the result arrives
-  # later as its own `authorBlock` (parented to the call) plus a
-  # `completeBlock` on the call. Concurrent tool calls share nothing but their
-  # own ids, and a ToolCall sitting at `running` is a legitimate pending state
-  # — the tool really is still running — not an orphan. Serialization, where a
-  # tool needs it, is that tool's choice rather than a property baked in here.
-
-  # Author one block. `principalId` is supplied by the caller: shared-trust
-  # model, same as the self-reported origin host, and the
-  # kernel-side `insert_block_as` this lands on already takes an explicit
-  # principal. Callers pass their agent-session principal
-  # (`PrincipalId::for_agent_session`) so a block names the agent that caused
-  # it and keeps naming it across process restarts.
+  # Author one block. `principalId` is supplied by the caller (shared-trust
+  # model). Callers pass their agent-session principal
+  # (`PrincipalId::for_agent_session`) so a block names the agent that caused it
+  # and keeps naming it across process restarts.
   #
   # Empty `Data`/`Text` means absent: no `parentId` = root, no `afterId` =
   # append, no `toolName`/`toolInput` = not a tool block. `contentType` is the
@@ -2160,9 +2051,10 @@ interface Kernel {
   # Turn control
   # ==========================================================================
 
-  # Interrupt a running LLM stream or shell jobs for a context.
-  # immediate=false → soft interrupt (stop agentic loop after current tool turn).
-  # immediate=true  → hard interrupt (abort LLM stream + kill all kaish jobs).
+  # Interrupt a context's turns.
+  # immediate=false → soft interrupt (stop the agentic loop after the current tool turn).
+  # immediate=true  → hard interrupt (abort the LLM stream).
+  # A command started with `shellExecute` is not cancelled.
   # Returns success=false when context has no active interrupt state (i.e. nothing running).
   interruptContext @15 (contextId :Data, immediate :Bool, trace :TraceContext) -> (success :Bool);
 
@@ -2231,7 +2123,7 @@ interface Kernel {
   # Peer roster
   # ==========================================================================
 
-  # Peers are named roster entries (the Bevy app, TUI, MCP servers). A nick
+  # Peers are named roster entries (the TUI, MCP servers). A nick
   # belongs to the principal holding it: an attach under a held nick by a
   # different principal is refused, and only the owner detaches it. The same
   # principal re-attaching replaces its own entry. Nicks starting `audio/` are
@@ -2249,7 +2141,7 @@ interface Kernel {
   detachPeer @25 (nick :Text);
 
   # ==========================================================================
-  # In-app editor sessions (the vi/edit builtin; see docs/vi.md)
+  # In-app editor sessions (the vi/edit builtin)
   # ==========================================================================
 
   # A kernel-owned vi session bound to the block that owns a path's text.
@@ -2266,7 +2158,7 @@ interface Kernel {
   editorSave @29 (sessionId :UInt64, trace :TraceContext) -> (state :EditorState);
   editorQuit @30 (sessionId :UInt64, trace :TraceContext) -> ();
 
-  # Push channel: server streams editor state changes (incl. future remote merges).
+  # Push channel: server streams editor state changes, including other writers' edits.
   subscribeEditor @31 (callback :EditorEvents);
 
   # Insert `text` at the session's cursor — a paste, not keystrokes:
@@ -2290,36 +2182,31 @@ interface Kernel {
   # Transport and time (tracks, MIDI capture/presence, clock estimates)
   # ==========================================================================
 
-  # ── Tracks (docs/tracks.md; the time well's Stage 3 wire slice) ──
+  # ── Tracks ──
 
   # Enumerate every track's live state, straight from the beat scheduler's
   # in-memory TrackState (see TrackInfo). Empty when no tracks exist or no
   # scheduler is wired (embedded/test kernels).
   listTracks @34 (trace :TraceContext) -> (tracks :List(TrackInfo));
 
-  # Commit a captured-MIDI batch onto the track `contextId` is attached to
-  # (docs/midi.md M2, "the ear is the sink's twin" — the structural reverse
-  # of RenderCue: the app hears, collates on its musical timer, and pushes;
-  # the kernel quantizes to the track grid and lands one data-only block in
-  # the score context). `mime` must be the MIDI_CAPTURE_MIME batch record.
-  # `casHash` "" = `payload` carries the record inline (the only form built
-  # today; a non-empty casHash is the reserved CAS arm, mirroring
-  # RenderCue's union — rejected until the client→kernel CAS write surface
-  # lands, docs/issues.md).
+  # Commit a captured-MIDI batch onto the track `contextId` is attached to: the
+  # sink hears, collates on its musical timer and pushes; the kernel quantizes
+  # to the track grid and lands one data-only block in the score context.
+  # `mime` must be the MIDI_CAPTURE_MIME batch record. `casHash` "" = `payload`
+  # carries the record inline; a non-empty `casHash` is rejected.
   commitCapture @35 (contextId :Data, mime :Text, payload :Data, casHash :Text, trace :TraceContext) -> (outcome :CommitCaptureOutcome);
 
-  # One clock reference from an edge observer (docs/midi.md M3, "distribute
-  # tempo, not pulses" — the reverse of the BeatSync push, third mirror in
-  # the set): the observed master's beat coordinate + tempo, stamped with
+  # One clock reference from an edge observer, the reverse of the BeatSync
+  # push: the observed master's beat coordinate + tempo, stamped with
   # the observer's wallclock. ~2 Hz fire-and-forget; the kernel resolves the
   # sender's track and slaves it only when that track's clock is `modeled`
   # (`kj transport clock <track> modeled`). `source` is the observed ALSA
   # port ("client:port"), for logs/attribution.
   reportClockEstimate @36 (contextId :Data, beat :Float64, tempoBps :Float64, epochNs :UInt64, source :Text, trace :TraceContext) -> ();
 
-  # ── Sink-fed MIDI presence (docs/midi-next.md "Presence is sink-fed") ──
+  # ── Sink-fed MIDI presence ──
 
-  # The app matches, the kernel records. A sink watches platform hotplug,
+  # The sink matches, the kernel records. A sink watches platform hotplug,
   # matches port facts against the backend-neutral match strings in
   # /etc/midi/devices/<name>, and reports here; the kernel writes the report
   # into its EPHEMERAL /run/midi/<device> store as provenance-tagged facts
@@ -2329,7 +2216,7 @@ interface Kernel {
   # than going quiet. `backend` is the reporting sink's platform backend
   # ("alsa", "coremidi"); `epochNs` is its wallclock at observation, and a
   # report older than the one on file is dropped (latest timestamp wins).
-  # No facade gate, on purpose (the reportClockEstimate stance): presence is
+  # No facade gate, as for `reportClockEstimate`: presence is
   # inert sensor data, and every player is inside the trust boundary.
   # `sinkHost` is the reporting sink's own name for its machine — display and
   # provenance only, so `kj midi list` can answer "live, but WHERE?" across a
@@ -2337,7 +2224,7 @@ interface Kernel {
   # *connection* the report arrived on (the kernel attaches its own
   # per-connection id and drops every record attributed to a connection when
   # it dies), because a sink that crashes cannot send an unplug and cannot be
-  # trusted to identify itself honestly either. Empty from an older peer.
+  # trusted to identify itself honestly either.
   reportMidiPresence @37 (device :Text, present :Bool, backend :Text, ports :List(MidiPortFact), epochNs :UInt64, trace :TraceContext, sinkHost :Text) -> ();
 
   # Kernel-wide: a ledger change can originate from any call path, so one
@@ -2354,8 +2241,7 @@ interface Kernel {
   # Run one context-addressed kj invocation through the materialized kaish
   # builtin. argv excludes the leading "kj". Keeping argv structured prevents
   # command text from becoming an unintended general shell surface. The latch
-  # fields reserve the confirmation round trip even though the first ACP
-  # catalog is deliberately read-mostly.
+  # fields carry the confirmation round trip.
   #
   # quiet: run the verb but author no blocks for it. For a client's own
   # bookkeeping, never for a player's command.
@@ -2366,7 +2252,7 @@ interface Kernel {
   # every frontend observes the same loadout-aware surface.
   getKjCommandCatalog @45 (contextId :Data, trace :TraceContext) -> (commands :List(KjCommand));
 
-  # ── Sink-fed audio inventory (docs/audio-daemon.md "One inventory owner") ──
+  # ── Sink-fed audio inventory ──
 
   # An audio daemon's full inventory report: every ALSA endpoint and wire it
   # observes, plus its own plumbing client ids. Chatty and connection-bound,
@@ -2389,7 +2275,7 @@ interface Kernel {
   # live character of exactly that name, as for `attachAudioNode`.
   reportAudioInventory @48 (node :Text, revision :UInt64, observedEpochNs :UInt64, report :Data) -> ();
 
-  # ── Client-declared MCP servers (docs/acp.md, "Client-declared MCP servers") ──
+  # ── Client-declared MCP servers ──
 
   # Replace this connection's MCP servers for one context with `servers`;
   # an empty list withdraws them. The kernel starts each new or changed
