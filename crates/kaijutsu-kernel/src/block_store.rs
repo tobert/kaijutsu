@@ -2212,7 +2212,10 @@ impl BlockStore {
                 content_type,
                 Some(ContentType::Abc) | Some(ContentType::Svg) | Some(ContentType::Diff)
             ) {
-                let _ = self.validate_content_and_attach_errors(context_id, block_id);
+                // The status change has committed; only the report on the content is lost.
+                if let Err(e) = self.validate_content_and_attach_errors(context_id, block_id) {
+                    tracing::error!(%context_id, %block_id, error = %e, "content validation did not record its result");
+                }
             }
         }
 
@@ -3212,7 +3215,10 @@ impl BlockStore {
             Ok((ops, events, (draft_id, text, content_type)))
         })?;
         if matches!(content_type, ContentType::Abc | ContentType::Svg | ContentType::Diff) {
-            let _ = self.validate_content_and_attach_errors(context_id, &id);
+            // The submit has committed; only the report on the content is lost.
+            if let Err(e) = self.validate_content_and_attach_errors(context_id, &id) {
+                tracing::error!(%context_id, block_id = %id, error = %e, "content validation did not record its result");
+            }
         }
         Ok((id, text))
     }
@@ -4288,7 +4294,7 @@ impl BlockStore {
                 let line = e.span.as_ref().map(|s| s.line).unwrap_or(0);
                 let key = (e.code.as_deref(), line, existing.content.as_str());
                 if !new_keys.contains(&key) {
-                    let _ = self.delete_block(context_id, &existing.id);
+                    self.delete_block(context_id, &existing.id)?;
                 }
             }
         }
@@ -4298,13 +4304,13 @@ impl BlockStore {
             let line = payload.span.as_ref().map(|s| s.line).unwrap_or(0);
             let key = (payload.code.as_deref(), line, summary.as_str());
             if !existing_keys.contains(&key) {
-                let _ = self.insert_error_block_as(
+                self.insert_error_block_as(
                     context_id,
                     block_id,
                     payload,
                     summary.clone(),
                     Some(PrincipalId::system()),
-                );
+                )?;
             }
         }
 
@@ -7820,6 +7826,22 @@ mod tests {
             errors[0].error.as_ref().unwrap().code.as_deref(),
             Some("diff.BinaryPatch"),
         );
+    }
+
+    /// A validation whose Error block cannot be written says so.
+    #[test]
+    fn a_refused_error_block_fails_validation() {
+        let store = BlockStore::new(test_agent());
+        let ctx = ContextId::new();
+        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let block = store
+            .insert_block(ctx, None, None, Role::Tool, BlockKind::Text, "not a diff\n", Status::Done, ContentType::Diff)
+            .unwrap();
+
+        store.arm_accept_fault(1);
+        let result = store.validate_content_and_attach_errors(ctx, &block);
+
+        assert!(result.is_err(), "the Error block was not written: {result:?}");
     }
 
     /// Re-running the validator over an unchanged bad block must not stack a
