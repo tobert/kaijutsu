@@ -1,8 +1,8 @@
 //! What `kj fork --drop` removes from the child's copy of a conversation.
 //!
-//! A drop keeps every turn's shape. Images and thinking blocks leave the
-//! child, except thinking in the conversation's last turn. A tool result
-//! stays, paired with its call, but loses its bulk. A shell result keeps the
+//! A drop keeps every turn's shape. Media leaves the child, with a stub if
+//! a cached summary is available. Thinking leaves except in the last turn.
+//! A tool result stays paired with its call but loses its bulk. A shell result keeps the
 //! bracketed fact lines a model reads (`[exit 1]`, `[cwd now ...]`, small
 //! `[data]`), with one `[dropped: ...]` line in place of its output. A JSON
 //! result keeps its small fields and names the fields it lost under
@@ -12,6 +12,7 @@
 
 use std::collections::HashSet;
 
+use kaijutsu_cas::{CasReference, ContentStore, FileStore};
 use kaijutsu_types::{BlockKind, BlockSnapshot, ContentType, Role};
 use serde_json::{Map, Value};
 
@@ -51,7 +52,7 @@ impl DropReport {
             parts.push(format!("{} tool result bodies ({} bytes)", self.tool_results, self.bytes));
         }
         if self.images > 0 {
-            parts.push(format!("{} images", self.images));
+            parts.push(format!("{} media blocks", self.images));
         }
         if self.thinking > 0 {
             parts.push(format!("{} thinking blocks", self.thinking));
@@ -67,16 +68,50 @@ impl DropReport {
 }
 
 impl DropSpec {
-    /// Whether the block leaves the child entirely.
+    /// Whether the block is selected to drop. Copying protects last-turn
+    /// thinking and can replace dropped media with text.
     pub fn drops_block(&self, snap: &BlockSnapshot) -> bool {
-        (self.images && snap.role == Role::Asset && snap.content_type == ContentType::Media)
-            || (self.thinking && snap.kind == BlockKind::Thinking)
+        (self.images && is_media(snap)) || (self.thinking && snap.kind == BlockKind::Thinking)
     }
 
     /// Whether a tool result whose call is named `tool_name` is slimmed.
     pub fn slims_result_of(&self, tool_name: Option<&str>) -> bool {
         self.tool_results || tool_name.is_some_and(|name| self.tool_names.contains(name))
     }
+}
+
+pub(crate) fn is_media(snap: &BlockSnapshot) -> bool {
+    snap.role == Role::Asset && snap.content_type == ContentType::Media
+}
+
+/// Read only the metadata; neither copying nor estimating needs the blob.
+pub(crate) fn media_reference(cas: Option<&FileStore>, snap: &BlockSnapshot) -> Option<CasReference> {
+    if !is_media(snap) {
+        return None;
+    }
+    let hash = snap.content.parse().ok()?;
+    cas?.inspect(&hash).ok().flatten()
+}
+
+/// Keep the cached description as a user-side notice. Asset text that is
+/// not Media is skipped by hydration, and system text would become instructions.
+pub(crate) fn stub_media(snap: &mut BlockSnapshot, cas: Option<&FileStore>) -> bool {
+    let Some(summary) = snap.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let (mime, size) = media_reference(cas, snap)
+        .map_or(("media".to_string(), "size unknown".to_string()), |r| (r.mime_type, format!("{} bytes", r.size_bytes)));
+    let quoted = serde_json::Value::String(summary.to_string());
+    snap.content = format!("[dropped {mime} ({size}, block {}): {quoted}]", snap.id.to_key());
+    snap.kind = BlockKind::Notification;
+    snap.content_type = ContentType::Plain;
+    snap.output = None;
+    snap.style_spans.clear();
+    snap.summary = None;
+    if snap.provenance.is_some() {
+        snap.edited_since_ingest = true;
+    }
+    true
 }
 
 /// The command that reads a dropped block's original text.

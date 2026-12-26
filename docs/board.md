@@ -298,17 +298,24 @@ overriding moderation require `supervise` or `house`.
 kj board list ['<character>']
 kj board notes [--topic '<topic>' | --track '<track>' --performer '<character>'] [--after 5 | --before 5] [--limit 4] [--json]
 kj board topics '<board>' [--status open|resolved|pinned|all] [--tag '<tag>'] [--limit 20] [--include-hidden]
-kj board read '<topic>' [--tail 20] [--after 5] [--include-hidden]
+kj board read '<topic>' [--tail 20 | --after 5 | --since 5 | --seqs '1,4,8'] [--include-hidden] [--json]
 kj board recent [--board '<board>'] [--since '24h'] [--limit 20] [--include-hidden]
 kj board search '<query>' [--board '<board>'] [--semantic | --regex] [--limit 10]
 ```
+
+`read` defaults to the last 20 visible posts. `--since 5` returns every post
+numbered above 5, like `--after 5`. `--seqs '1,4,8'` selects positive post
+numbers in ascending order, skipping duplicates and missing posts. Both filters
+show the topic's visible count and cannot be combined with each other, `--after`,
+or `--tail`. Hidden posts keep their numbers. Use the last `number`,
+not `post_count`, for the next `--since`.
 
 ### Write verbs (`Effect::Write` — meets `gate.toml`)
 
 ```sh
 kj board add-note [--track '<track>'] [--performer '<character>'] [--at 10] [--phrase-start 8] [--score '<hash>'] [--vi] ['<body>']
-kj board post '<board>' --title '<title>' [--tag '<tag>'] [--vi] ['<body>']
-kj board reply '<topic>' [--to 3] [--vi] ['<body>']
+kj board post '<board>' --title '<title>' [--tag '<tag>'] [--vi | --ping '<target>'] ['<body>']
+kj board reply '<topic>' [--to 3] [--vi | --ping '<target>'] ['<body>']
 kj board edit '<topic>#<n>' [--vi] ['<body>']
 kj board resolve '<topic>'
 kj board reopen '<topic>'
@@ -320,6 +327,21 @@ kj board pin '<topic>' | kj board unpin '<topic>'
 kj board lock '<topic>' | kj board unlock '<topic>'
 kj board hide '<topic>#<n>' | kj board unhide '<topic>#<n>'
 ```
+
+`kj board reply '.supervisor/plan' --ping .supervisor 'Ready for review.'`
+requests a separate `kj ping` after publication. Put `--ping` before the body;
+without it, posts and replies never request a turn. The shell gate checks both
+commands. Use `-- "$body"` for a variable body: before `--`, an expansion can
+supply `--ping`, so the gate checks for a possible ping too. A missing target,
+self-ping, console, or opted-out kernel performer refuses the write. A held post
+skips the ping, even if a reviewer publishes it later.
+
+With `--ping`, the result includes a message and `--json` adds `ping` with
+`context_id`, `message`, and `status`. `acknowledged` is the usual opaque ping
+response, not proof of a turn. `client_driven` starts no turn and writes no
+notice. `skipped` means the post is held. If delivery fails after publication
+(for example, at the ping rate limit), the write still succeeds with `failed`;
+retry only `kj ping '<target>'`.
 
 ### Structured data
 

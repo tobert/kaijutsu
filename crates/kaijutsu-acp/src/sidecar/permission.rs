@@ -1,0 +1,229 @@
+//! Bridges ACP `session/request_permission` requests to Kaijutsu's approval ledger.
+
+use agent_client_protocol::v1::schema::{
+    PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome,
+};
+use kaijutsu_client::ActorHandle;
+use kaijutsu_types::{AskStatus, ContextId};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+/// Select the best option ID for an allow or deny outcome by `kind`.
+pub fn select_permission_outcome(
+    options: &[PermissionOption],
+    allow: bool,
+) -> RequestPermissionOutcome {
+    let preferred = if allow {
+        [PermissionOptionKind::AllowOnce, PermissionOptionKind::AllowAlways]
+    } else {
+        [PermissionOptionKind::RejectOnce, PermissionOptionKind::RejectAlways]
+    };
+    preferred
+        .iter()
+        .find_map(|kind| {
+            options
+                .iter()
+                .find(|opt| opt.kind == *kind)
+                .map(|opt| RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(opt.option_id.clone())))
+        })
+        .unwrap_or(RequestPermissionOutcome::Cancelled)
+}
+
+/// Evaluate one ACP permission request via `kj session gate-tool` and, if
+/// pending, wait on the approval ledger until decided or cancelled.
+pub async fn handle_permission_request(
+    actor: &ActorHandle,
+    context_id: ContextId,
+    instance: &str,
+    req: &RequestPermissionRequest,
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+) -> RequestPermissionResponse {
+    let tool = req
+        .tool_call
+        .fields
+        .name
+        .as_deref()
+        .or(req.tool_call.fields.title.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool");
+    let description = req
+        .tool_call
+        .fields
+        .title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tool);
+    let args_value = req
+        .tool_call
+        .fields
+        .raw_input
+        .clone()
+        .unwrap_or_else(|| json!({}));
+    let args_json = serde_json::to_string(&args_value).unwrap_or_else(|_| "{}".to_string());
+
+    let argv = vec![
+        "session".to_string(),
+        "gate-tool".to_string(),
+        "--instance".to_string(),
+        instance.to_string(),
+        "--tool".to_string(),
+        tool.to_string(),
+        "--args-json".to_string(),
+        args_json,
+        "--description".to_string(),
+        description.to_string(),
+    ];
+
+    let result = match actor.execute_kj_quiet(context_id, argv).await {
+        Ok(res) if res.exit_code == 0 => res,
+        Ok(res) => {
+            let detail = if res.stderr.trim().is_empty() { &res.stdout } else { &res.stderr };
+            tracing::warn!(instance, tool, detail = %detail.trim(), "kj session gate-tool refused; denying");
+            return RequestPermissionResponse::new(select_permission_outcome(&req.options, false));
+        }
+        Err(err) => {
+            tracing::warn!(instance, tool, error = %err, "kj session gate-tool failed; denying");
+            return RequestPermissionResponse::new(select_permission_outcome(&req.options, false));
+        }
+    };
+
+    let data = result.data.unwrap_or(Value::Null);
+    let verdict = data.get("verdict").and_then(Value::as_str).unwrap_or("unavailable");
+    match verdict {
+        "allowed" => RequestPermissionResponse::new(select_permission_outcome(&req.options, true)),
+        "denied" | "unavailable" => {
+            let reason = data.get("reason").and_then(Value::as_str).unwrap_or("");
+            tracing::info!(
+                instance,
+                tool,
+                verdict,
+                reason,
+                "permission gate declined tool call"
+            );
+            RequestPermissionResponse::new(select_permission_outcome(&req.options, false))
+        }
+        "pending" => {
+            let Some(ask_id) = data.get("ask_id").and_then(Value::as_str) else {
+                tracing::warn!(instance, tool, "pending gate-tool verdict had no ask_id; denying");
+                return RequestPermissionResponse::new(select_permission_outcome(&req.options, false));
+            };
+            let outcome = wait_for_ask_decision(actor, context_id, ask_id, &req.options, cancel, shutdown).await;
+            RequestPermissionResponse::new(outcome)
+        }
+        other => {
+            tracing::warn!(instance, tool, verdict = other, "unknown gate-tool verdict; denying");
+            RequestPermissionResponse::new(select_permission_outcome(&req.options, false))
+        }
+    }
+}
+
+async fn wait_for_ask_decision(
+    actor: &ActorHandle,
+    context_id: ContextId,
+    ask_id: &str,
+    options: &[PermissionOption],
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+) -> RequestPermissionOutcome {
+    let mut ledger_rx = actor.ledger();
+
+    // Check immediately in case the ask was decided before we subscribed.
+    if let Some(outcome) = check_ask_status(actor, ask_id, options).await {
+        return outcome;
+    }
+
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                abandon_ask(actor, context_id, ask_id).await;
+                return RequestPermissionOutcome::Cancelled;
+            }
+            () = shutdown.cancelled() => {
+                abandon_ask(actor, context_id, ask_id).await;
+                return RequestPermissionOutcome::Cancelled;
+            }
+            changed = ledger_rx.changed() => {
+                if changed.is_err() {
+                    return RequestPermissionOutcome::Cancelled;
+                }
+                let still_open = ledger_rx.borrow().open.contains_key(ask_id);
+                if !still_open
+                    && let Some(outcome) = check_ask_status(actor, ask_id, options).await
+                {
+                    return outcome;
+                }
+            }
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                if let Some(outcome) = check_ask_status(actor, ask_id, options).await {
+                    return outcome;
+                }
+            }
+        }
+    }
+}
+
+async fn check_ask_status(
+    actor: &ActorHandle,
+    ask_id: &str,
+    options: &[PermissionOption],
+) -> Option<RequestPermissionOutcome> {
+    match actor.get_ask(ask_id.to_string()).await {
+        Ok(Some(detail)) => match detail.summary.status {
+            AskStatus::Pending | AskStatus::Claimed => None,
+            AskStatus::Allowed => Some(select_permission_outcome(options, true)),
+            AskStatus::Denied | AskStatus::Expired | AskStatus::Abandoned => {
+                Some(select_permission_outcome(options, false))
+            }
+        },
+        Ok(None) => Some(RequestPermissionOutcome::Cancelled),
+        Err(err) => {
+            tracing::warn!(ask_id, error = %err, "failed to read ask status from kernel");
+            None
+        }
+    }
+}
+
+async fn abandon_ask(actor: &ActorHandle, context_id: ContextId, ask_id: &str) {
+    let argv = vec![
+        "session".to_string(),
+        "abandon-ask".to_string(),
+        "--ask-id".to_string(),
+        ask_id.to_string(),
+    ];
+    if let Err(err) = actor.execute_kj_quiet(context_id, argv).await {
+        tracing::warn!(ask_id, error = %err, "failed to abandon ask after cancellation");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opt(id: &str, kind: PermissionOptionKind) -> PermissionOption {
+        PermissionOption::new(id.to_string(), id, kind)
+    }
+
+    #[test]
+    fn prefers_once_over_always_and_cancels_when_missing() {
+        let options = vec![
+            opt("aa", PermissionOptionKind::AllowAlways),
+            opt("ao", PermissionOptionKind::AllowOnce),
+            opt("ra", PermissionOptionKind::RejectAlways),
+            opt("ro", PermissionOptionKind::RejectOnce),
+        ];
+        match select_permission_outcome(&options, true) {
+            RequestPermissionOutcome::Selected(sel) => assert_eq!(sel.option_id.0.as_ref(), "ao"),
+            other => panic!("expected Selected(ao), got {other:?}"),
+        }
+        match select_permission_outcome(&options, false) {
+            RequestPermissionOutcome::Selected(sel) => assert_eq!(sel.option_id.0.as_ref(), "ro"),
+            other => panic!("expected Selected(ro), got {other:?}"),
+        }
+        assert!(matches!(
+            select_permission_outcome(&[], true),
+            RequestPermissionOutcome::Cancelled
+        ));
+    }
+}

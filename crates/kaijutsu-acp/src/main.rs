@@ -15,17 +15,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 use kaijutsu_acp::bridge::KernelBridge;
+use kaijutsu_acp::sidecar::{SidecarArgs, run_sidecar};
 use kaijutsu_acp::{AcpBridge, serve_stdio};
 use kaijutsu_client::{KeyArgs, KeySource, SshConfig};
 
 #[derive(Parser, Debug)]
 #[command(name = "kaijutsu-acp")]
-#[command(about = "Agent Client Protocol (v1) bridge for the kaijutsu kernel")]
+#[command(about = "Agent Client Protocol (v1) bridge and sidecar for the kaijutsu kernel")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    bridge: BridgeArgs,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run a 1:1 managed ACP sidecar driving a stock coding agent for one Kaijutsu context.
+    Sidecar(SidecarArgs),
+}
+
+#[derive(Args, Debug)]
+struct BridgeArgs {
     /// Connect to kaijutsu-server via SSH (agent auth unless `--key-file` or `--key-fingerprint` is given).
     #[arg(short, long)]
     connect: bool,
@@ -174,6 +190,10 @@ fn ssh_dir() -> Option<PathBuf> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(Command::Sidecar(args)) = cli.command {
+        return run_sidecar(args).await;
+    }
+    let cli = cli.bridge;
     if !cli.connect {
         anyhow::bail!(
             "kaijutsu-acp requires --connect: there is no embedded kernel mode. \

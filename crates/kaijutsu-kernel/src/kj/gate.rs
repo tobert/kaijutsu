@@ -2720,6 +2720,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_learned_board_family_does_not_authorize_a_ping() {
+        let d = gate_dispatcher().await;
+        let caller = registered_caller(&d);
+        seed_family_allow(&d.kernel_db, &["kj board post", "kj board reply"]);
+        let config = "[global]\ndeny = ['kj ping']\n";
+        for source in ["kj board post . --title Ready", "kj board reply './ready'"] {
+            let plain = verdict_of(&d, &caller, &format!("{source} text"), config).await;
+            assert_eq!(plain.verdict, GateVerdict::Allowed, "{}", plain.reason);
+            let ping = verdict_of(&d, &caller, &format!("{source} --ping desk text"), config).await;
+            assert_eq!(ping.verdict, GateVerdict::Denied, "{}", ping.reason);
+        }
+    }
+
+    #[tokio::test]
     async fn the_performer_layers_apply_to_the_calling_context_s_performer() {
         let d = gate_dispatcher().await;
         let principal = kaijutsu_types::PrincipalId::new();

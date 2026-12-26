@@ -47,80 +47,90 @@ impl Classify for PingArgs {
     }
 }
 
+enum PingDisposition {
+    Client,
+    Quiet,
+    Wake,
+}
+
+struct PingRecipient {
+    row: crate::kernel_db::ContextRow,
+    name: String,
+    disposition: PingDisposition,
+}
+
 impl KjDispatcher {
     pub(crate) async fn dispatch_ping(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         let parsed = match super::parse_args::<PingArgs>("ping", argv) {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
         };
-
-        let target = {
-            let db = self.kernel_db().lock();
-            // Control verb: it reads no content, and an assist context refuses it
-            // itself, so the name resolves without the private-context read gate.
-            match refs::resolve_context_arg_from(Some(&parsed.target), caller.inv.context_id, &db) {
-                Ok(id) => id,
-                Err(e) => return KjResult::Err(format!("kj ping: {e}")),
-            }
-        };
-
-        if Some(target) == caller.inv.context_id {
-            return KjResult::Err("kj ping: cannot ping your own context".to_string());
+        match self.resolve_ping_target(&parsed.target, caller) {
+            Ok(target) => self.ping_context(target, caller),
+            Err(answer) => answer,
         }
+    }
 
-        let (target_row, target_name, can_run_turns) = {
-            let db = self.kernel_db().lock();
-            let row = match db.get_context(target) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    return KjResult::Err(format!("kj ping: context {} not found", target.short()));
-                }
-                Err(e) => {
-                    return KjResult::Err(format!(
-                        "kj ping: could not read context {}: {e}",
-                        target.short()
-                    ));
-                }
-            };
-            let name = row
-                .label
-                .clone()
-                .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| target.short());
-            // An external client drives the context: no turn starts and
-            // nothing is written, whatever its performer's ping setting or the
-            // rate limit, and the reply says so rather than claim delivery.
-            match db.context_placement(target) {
-                Ok(crate::kernel_db::ContextPlacement::Client) => return Self::client_driven_ack(target, &name),
-                Ok(crate::kernel_db::ContextPlacement::Kernel) => {}
-                Err(e) => return KjResult::Err(format!("kj ping: {e}")),
-            }
-            let facts = match db.context_facts(target) {
-                Ok(facts) => facts,
-                Err(e) => return KjResult::Err(format!("kj ping: {e}")),
-            };
-            if facts.is_root_console || facts.is_console {
-                return KjResult::Err(format!(
-                    "kj ping: '{name}' is a console and does not accept pings"
-                ));
-            }
-            if let Some(performer) = row.performer {
-                match db.character_accepts_pings(performer) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let performer_name = db.name_for(performer);
-                        return KjResult::Err(format!(
-                            "kj ping: '{performer_name}' does not accept pings"
-                        ));
-                    }
-                    Err(e) => return KjResult::Err(format!("kj ping: {e}")),
-                }
-            }
-            let is_live = !row.is_archived() && row.context_state == ContextState::Live;
-            let not_person = crate::runtime::turn_identity::refuse_a_persons_context(&db, target).is_ok();
-            let has_performer = row.performer.is_some();
-            (row, name, is_live && not_person && has_performer)
+    fn resolve_ping_target(&self, query: &str, caller: &KjCaller) -> Result<ContextId, KjResult> {
+        let source = caller.require_context()?;
+        // A ping reads no content, so it resolves without the private-context read gate.
+        let target = refs::resolve_context_arg_from(Some(query), Some(source), &self.kernel_db().lock())
+            .map_err(|e| KjResult::Err(format!("kj ping: {e}")))?;
+        if target == source {
+            return Err(KjResult::Err("kj ping: cannot ping your own context".to_string()));
+        }
+        Ok(target)
+    }
+
+    // Pin the ID before the write. Check again at delivery: the recipient may
+    // have opted out, or the post may have created its first working board.
+    pub(super) fn prepare_board_ping(&self, query: &str, caller: &KjCaller) -> Result<ContextId, KjResult> {
+        let target = self.resolve_ping_target(query, caller)?;
+        self.ping_recipient(target)?;
+        Ok(target)
+    }
+
+    fn ping_recipient(&self, target: ContextId) -> Result<PingRecipient, KjResult> {
+        let db = self.kernel_db().lock();
+        let row = db.get_context(target)
+            .map_err(|e| KjResult::Err(format!("kj ping: could not read context {}: {e}", target.short())))?
+            .ok_or_else(|| KjResult::Err(format!("kj ping: context {} not found", target.short())))?;
+        let name = row.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| target.short());
+        let error = |e| KjResult::Err(format!("kj ping: {e}"));
+        // Client placement wins even over opt-out and the rate limit, unless a
+        // 1:1 sidecar driver is attached to run turns for it.
+        if db.context_placement(target).map_err(error)? == crate::kernel_db::ContextPlacement::Client
+            && !self.kernel().sidecars().is_attached(target)
+        {
+            return Ok(PingRecipient { row, name, disposition: PingDisposition::Client });
+        }
+        let facts = db.context_facts(target).map_err(error)?;
+        if facts.is_root_console || facts.is_console {
+            return Err(KjResult::Err(format!("kj ping: '{name}' is a console and does not accept pings")));
+        }
+        if let Some(performer) = row.performer
+            && !db.character_accepts_pings(performer).map_err(error)?
+        {
+            return Err(KjResult::Err(format!("kj ping: '{}' does not accept pings", db.name_for(performer))));
+        }
+        let disposition = if !row.is_archived() && row.context_state == ContextState::Live
+            && row.performer.is_some() && crate::runtime::turn_identity::refuse_a_persons_context(&db, target).is_ok()
+        {
+            PingDisposition::Wake
+        } else {
+            PingDisposition::Quiet
         };
+        Ok(PingRecipient { row, name, disposition })
+    }
+
+    pub(super) fn ping_context(&self, target: ContextId, caller: &KjCaller) -> KjResult {
+        let PingRecipient { row: target_row, name: target_name, disposition } = match self.ping_recipient(target) {
+            Ok(recipient) => recipient,
+            Err(answer) => return answer,
+        };
+        if matches!(disposition, PingDisposition::Client) {
+            return Self::client_driven_ack(target, &target_name);
+        }
 
         if let Err(e) = self
             .ping_rate_limiter()
@@ -135,7 +145,7 @@ impl KjDispatcher {
         // Contexts that cannot run turns (archived, concluded, staging, person,
         // no performer, refusal-held, or empty) accept the ping as a no-op
         // without leaking their state to the caller.
-        if !can_run_turns || self.kernel().refusal_hold(target).is_err() {
+        if matches!(disposition, PingDisposition::Quiet) || self.kernel().refusal_hold(target).is_err() {
             return Self::ping_ack(target, &target_name);
         }
         if !self.block_store().contains(target)
@@ -407,12 +417,12 @@ impl KjDispatcher {
             let Ok(snaps) = self.block_store().non_draft_snapshots(doc_id) else {
                 continue;
             };
-            let visible: Vec<_> = snaps.into_iter().filter(|b| !b.excluded).collect();
-            if let Some((idx, _)) = visible
+            // Number before filtering, just like `kj board read`.
+            if let Some((idx, _)) = snaps
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, b)| b.id.principal_id == caller.inv.actor_id && b.created_at as i64 >= cutoff)
+                .find(|(_, b)| !b.excluded && b.id.principal_id == caller.inv.actor_id && b.created_at as i64 >= cutoff)
             {
                 hints.push(format!(
                     "- \"{title}\" #{} — `kj board read '{}'`",

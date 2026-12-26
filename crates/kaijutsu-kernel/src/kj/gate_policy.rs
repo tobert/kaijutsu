@@ -1935,23 +1935,23 @@ fn family_layer_per_gated_statement(
                 all_allowed = false;
                 continue;
             };
-            // One lookup per command: the character condition is a fact
-            // about this command's own target.
-            let wanted: Vec<&str> = keys.candidates.iter().map(String::as_str).collect();
             let scope = caller.rule_match(context, serves_character(db, cmd, caller));
-            let rows = approval_ledger::rules::family_coverage_scoped(db.conn_for_ledger(), &wanted, &scope)?;
-            let hit: Option<&FamilyRuleRow> = rows.iter().find_map(Option::as_ref);
-            match hit {
-                Some(row) if !row.allow => {
-                    deny.get_or_insert(Decision { layer: Layer::UserFamily, key: family_rule_key(row) });
-                }
-                Some(row) if keys.structural_ok => {
-                    let d = Decision { layer: Layer::UserFamily, key: family_rule_key(row) };
-                    if !decisions.contains(&d) {
-                        decisions.push(d);
+            for candidates in keys.actions() {
+                let wanted: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                let rows = approval_ledger::rules::family_coverage_scoped(db.conn_for_ledger(), &wanted, &scope)?;
+                let hit: Option<&FamilyRuleRow> = rows.iter().find_map(Option::as_ref);
+                match hit {
+                    Some(row) if !row.allow => {
+                        deny.get_or_insert(Decision { layer: Layer::UserFamily, key: family_rule_key(row) });
                     }
+                    Some(row) if keys.structural_ok => {
+                        let d = Decision { layer: Layer::UserFamily, key: family_rule_key(row) };
+                        if !decisions.contains(&d) {
+                            decisions.push(d);
+                        }
+                    }
+                    _ => all_allowed = false,
                 }
-                _ => all_allowed = false,
             }
         }
         out.push(match deny {
@@ -1974,7 +1974,7 @@ impl std::fmt::Display for FamilyRefusal {
     }
 }
 
-/// The family keys a planned program teaches — one per command, most
+/// The family keys a planned program teaches — one per action, most
 /// specific form — or the refusal: a family allow covers a key and never
 /// arguments, so a command with a redirect, a background flag, a heredoc
 /// or an argument that is neither literal nor plain, or a `kj` argv that does not classify, would
@@ -2000,9 +2000,14 @@ pub(crate) fn family_keys_for_program(statements: &[PlannedStatement]) -> Result
         if !k.structural_ok {
             return Err(refuse("does not parse as a kj command"));
         }
-        let key = k.candidates.into_iter().next().expect("candidates are never empty");
-        if !keys.contains(&key) {
-            keys.push(key);
+        if k.additional.is_some() && has_dynamic_option(cmd) {
+            return Err(refuse("can expand an option; use literal options and put `--` before a variable body"));
+        }
+        for candidates in k.actions() {
+            let key = candidates.first().expect("candidates are never empty");
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
         }
     }
     if keys.is_empty() {
@@ -2396,29 +2401,12 @@ fn command_key(cmd: &PlannedCommand) -> String {
 /// [`command_verdict`] without the uncovered tier: the keyed layers alone.
 fn keyed_command_verdict(cmd: &PlannedCommand, layers: Layers<'_>) -> PolicyVerdict {
     if let Some(keys) = command_keys(cmd, layers.config.ignore_inert_redirects) {
-        // The performer's sections, latest first, then `[global]`: the
-        // first deny, ask or usable allow for any of the command's keys
-        // decides, most specific key first within a table.
-        let tables = layers
-            .config
-            .performer_tables(layers.performer)
-            .into_iter()
-            .chain([(Section::Global, &layers.config.global)]);
-        for (section, table) in tables {
-            for (key, verdict) in table.lookup(&keys.candidates) {
-                let decision = Decision { layer: Layer::Config(section.clone()), key };
-                match verdict {
-                    TierVerdict::Deny => return PolicyVerdict::Deny(decision),
-                    TierVerdict::Ask => return PolicyVerdict::Ask(decision),
-                    TierVerdict::Allow if keys.structural_ok => return PolicyVerdict::Allow(vec![decision]),
-                    // An allow that cannot cover this command decides
-                    // nothing, for this key or this table: the walk goes on,
-                    // so a deny or ask in an earlier layer still fires and
-                    // the builtin layer can still decide (`--help` on an
-                    // allowed verb stays help).
-                    TierVerdict::Allow => {}
-                }
-            }
+        let primary = config_verdict(&keys.candidates, keys.structural_ok, layers);
+        if let Some(additional) = &keys.additional {
+            return fold_verdicts(vec![primary, config_verdict(additional, keys.structural_ok, layers)]);
+        }
+        if !matches!(primary, PolicyVerdict::Uncovered) {
+            return primary;
         }
     }
     if let Some(key) = builtin_key(cmd) {
@@ -2430,13 +2418,40 @@ fn keyed_command_verdict(cmd: &PlannedCommand, layers: Layers<'_>) -> PolicyVerd
     PolicyVerdict::Uncovered
 }
 
+fn config_verdict(candidates: &[String], structural_ok: bool, layers: Layers<'_>) -> PolicyVerdict {
+    // Resolve each action independently, most specific key first within a table.
+    let tables = layers.config.performer_tables(layers.performer).into_iter()
+        .chain([(Section::Global, &layers.config.global)]);
+    for (section, table) in tables {
+        for (key, verdict) in table.lookup(candidates) {
+            let decision = Decision { layer: Layer::Config(section.clone()), key };
+            match verdict {
+                TierVerdict::Deny => return PolicyVerdict::Deny(decision),
+                TierVerdict::Ask => return PolicyVerdict::Ask(decision),
+                TierVerdict::Allow if structural_ok => return PolicyVerdict::Allow(vec![decision]),
+                // An unusable allow must not mask a lower deny or ask, or the builtin help exemption.
+                TierVerdict::Allow => {}
+            }
+        }
+    }
+    PolicyVerdict::Uncovered
+}
+
 /// A command's config keys, most specific first, and whether an allow may
 /// cover it.
 struct CommandKeys {
     candidates: Vec<String>,
+    // A second action needs its own allow, not a fallback key for the first.
+    additional: Option<Vec<String>>,
     /// No redirect, background flag or heredoc; for `kj`, the argv also
     /// classifies.
     structural_ok: bool,
+}
+
+impl CommandKeys {
+    fn actions(&self) -> impl Iterator<Item = &[String]> {
+        std::iter::once(self.candidates.as_slice()).chain(self.additional.as_deref())
+    }
 }
 
 /// True for redirects that never touch the filesystem: fd merges (`2>&1`,
@@ -2449,6 +2464,13 @@ fn is_inert_redirect(r: &kaish_types::plan::PlannedRedirect) -> bool {
     }
 }
 
+// An expansion before `--` can become a flag even when the unexpanded
+// word parses as body text. After `--` only operands remain.
+fn has_dynamic_option(cmd: &PlannedCommand) -> bool {
+    cmd.args.iter().take_while(|arg| arg.literal_value() != Some("--"))
+        .any(|arg| arg.literal_value().is_none())
+}
+
 /// The config keys one command can match. `None` when an argument is not
 /// plain text (nothing to key on) or a `kj` call names no verb.
 fn command_keys(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> Option<CommandKeys> {
@@ -2457,6 +2479,7 @@ fn command_keys(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> Option<Co
     if super::yield_intent::is_yield(cmd) {
         return Some(CommandKeys {
             candidates: vec![super::yield_intent::POLICY_KEY.to_string()],
+            additional: None,
             structural_ok: super::yield_intent::allow_may_cover(cmd),
         });
     }
@@ -2484,9 +2507,13 @@ fn command_keys(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> Option<Co
             candidates.push(format!("{verb_key} {}", sub.get_name()));
         }
         candidates.push(verb_key);
+        let command = super::effect::parse_command(&args);
+        let explicit_ping = matches!(&command, Ok(super::effect::KjCommand::Board(board)) if board.ping_target().is_some());
+        let possible_ping = matches!(candidates[0].as_str(), "kj board post" | "kj board reply") && has_dynamic_option(cmd);
         return Some(CommandKeys {
             candidates,
-            structural_ok: plain_shape && super::effect::classify(&args).is_ok(),
+            additional: (explicit_ping || possible_ping).then(|| vec!["kj ping".into()]),
+            structural_ok: plain_shape && command.is_ok(),
         });
     }
     // The two-token key needs a first argument that is not a flag: `git
@@ -2498,6 +2525,7 @@ fn command_keys(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> Option<Co
     candidates.push(cmd.name.clone());
     Some(CommandKeys {
         candidates,
+        additional: None,
         structural_ok: plain_shape,
     })
 }
@@ -2939,6 +2967,25 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_session_verbs_key_as_verb_and_subcommand() {
+        let e = unconfigured("kj session settle-turn --turn-id 019a --stop-reason end-turn");
+        assert_eq!(builtin_key_of(&e.per_statement[0]), "kj session settle-turn");
+        assert_eq!(e.verdict(), AskVerdict::Allow);
+
+        let e = unconfigured("kj --json session gate-tool --tool Bash --args-json '{}' --description 'run'");
+        assert_eq!(builtin_key_of(&e.per_statement[0]), "kj session gate-tool");
+        assert_eq!(e.verdict(), AskVerdict::Allow);
+
+        let e = unconfigured("kj session abandon-ask --ask-id ask-1");
+        assert_eq!(builtin_key_of(&e.per_statement[0]), "kj session abandon-ask");
+        assert_eq!(e.verdict(), AskVerdict::Allow);
+
+        let e = unconfigured("kj session attach --agent agy-acp --session s1");
+        assert_eq!(e.per_statement[0], PolicyVerdict::Uncovered);
+        assert_eq!(e.verdict(), AskVerdict::Escalate);
+    }
+
+    #[test]
     fn a_pipeline_of_reads_keys_every_command_once() {
         let e = unconfigured("kj block list | kj block list");
         assert_eq!(builtin_key_of(&e.per_statement[0]), "kj block list");
@@ -3358,6 +3405,43 @@ deny = ["kj context create"]
         assert_eq!(allow_keys(&v), vec![(Layer::Config(Section::Global), "kj handoff note".to_string())]);
         let v = first_verdict("rg -n foo src", &cfg, Some("coder"));
         assert_eq!(allow_keys(&v), vec![(Layer::Config(Section::Global), "rg".to_string())]);
+    }
+
+    #[test]
+    fn a_board_write_cannot_expand_an_unchecked_ping_option() {
+        let deny = config("[global]\nallow = ['kj board']\ndeny = ['kj ping']\n");
+        let dynamic = "kj board reply './ready' $option desk text";
+        assert!(matches!(first_verdict(dynamic, &deny, None), PolicyVerdict::Deny(d) if d.key == "kj ping"));
+        assert!(family_keys_for_program(&plan(dynamic)).is_err(), "a possible ping cannot teach a ping allow");
+        let body = "kj board reply './ready' -- $text";
+        assert!(matches!(first_verdict(body, &deny, None), PolicyVerdict::Allow(_)));
+        assert_eq!(family_keys_for_program(&plan(body)).unwrap(), ["kj board reply"]);
+    }
+
+    #[test]
+    fn a_board_write_with_ping_needs_both_policy_keys() {
+        let board_only = config("[global]\nallow = ['kj board post', 'kj board reply']\n");
+        let rc_deny = config("[global]\nallow = ['kj board', 'kj ping']\n[rc.coder]\ndeny = ['kj ping']\n");
+        let global_ask = config("[global]\nask = ['kj ping']\n[rc.coder]\nallow = ['kj board']\n");
+        let deny_board = config("[global]\ndeny = ['kj board']\nallow = ['kj ping']\n");
+        let defaults = config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        for (source, key) in [
+            ("kj board post . --title Ready --ping .supervisor text", "kj board post"),
+            ("kj --json board reply './ready' --ping=desk text", "kj board reply"),
+        ] {
+            let verdict = |cfg| first_verdict(source, cfg, Some("coder"));
+            assert_eq!(verdict(&board_only), PolicyVerdict::Uncovered, "{source}");
+            assert!(matches!(verdict(&rc_deny), PolicyVerdict::Deny(d) if d.key == "kj ping"), "{source}");
+            assert!(matches!(verdict(&global_ask), PolicyVerdict::Ask(d) if d.key == "kj ping"), "{source}");
+            assert!(matches!(verdict(&deny_board), PolicyVerdict::Deny(d) if d.key == "kj board"), "{source}");
+            assert_eq!(allow_keys(&verdict(&defaults)), vec![
+                (Layer::Config(Section::Global), key.into()), (Layer::Config(Section::Global), "kj ping".into()),
+            ]);
+            assert_eq!(family_keys_for_program(&plan(source)).unwrap(), [key, "kj ping"]);
+        }
+        for source in ["kj board reply './ready' literal --ping desk", "kj board post . --title Ready -- --ping desk"] {
+            assert!(matches!(first_verdict(source, &rc_deny, Some("coder")), PolicyVerdict::Allow(_)), "{source}");
+        }
     }
 
     #[test]

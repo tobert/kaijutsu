@@ -295,12 +295,15 @@ enum ContextCommand {
         /// lifecycle writes fresh ones. Sets `ROTATED_MIGRATED=1`.
         #[arg(long)]
         migrate: bool,
-        /// With --migrate, drop bulk from the carried conversation, as
-        /// `kj fork --drop` does: `images`, `thinking`, `tool_results`, or
-        /// `mcp:<server>`, comma-separated or repeated. Defaults to
-        /// `images,tool_results,thinking`; `none` carries everything
-        #[arg(long, value_delimiter = ',', requires = "migrate")]
+        /// Migrate and drop bulk: `media` (image, audio, video; alias `images`),
+        /// `thinking`, `tool_results`, or `mcp:<server>`, comma-separated or
+        /// repeated. Bare --migrate defaults to `media,tool_results,thinking`;
+        /// `none` keeps all conversation bulk.
+        #[arg(long, value_delimiter = ',')]
         drop: Vec<String>,
+        /// Estimate carried history and savings without rotating or calling a model.
+        #[arg(long, visible_alias = "estimate")]
+        dry_run: bool,
         /// Carry a summary and the recent conversation into the successor,
         /// not the whole conversation, without the predecessor's system
         /// instructions: the successor's create lifecycle writes fresh ones.
@@ -836,17 +839,18 @@ impl KjDispatcher {
                 ))
                 .await
             }
-            ContextCommand::Rotate { context, migrate, drop, compact, keep, handoff, continue_work } => {
+            ContextCommand::Rotate { context, migrate, drop, dry_run, compact, keep, handoff, continue_work } => {
                 let compact = compact.then(|| keep.map_or(DEFAULT_ROTATE_KEEP, |keep| keep as usize));
                 // Boxed, as create and archive are: the rotation carries the
                 // successor's create lifecycle and its own archive lifecycle,
                 // and every `kj context` dispatch future would hold them.
                 boxed(|| self.context_rotate(
                     context.as_deref(),
-                    migrate.then_some(drop.as_slice()),
+                    (migrate || !drop.is_empty()).then_some(drop.as_slice()),
                     compact,
                     handoff.as_deref(),
                     continue_work,
+                    dry_run,
                     caller,
                 ))
                 .await
@@ -3276,7 +3280,8 @@ impl Classify for ContextCommand {
             | Self::Turns { .. }
             | Self::Prompt { .. }
             | Self::Current
-            | Self::Log { .. } => Effect::Read,
+            | Self::Log { .. }
+            | Self::Rotate { dry_run: true, .. } => Effect::Read,
             Self::Create { .. }
             | Self::Switch { .. }
             | Self::Scratch

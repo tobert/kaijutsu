@@ -647,6 +647,11 @@ impl HydrationState {
                     self.messages.push(standalone_error(block, envelope));
                 }
             }
+            (BlockRole::Asset, BlockKind::Notification) => {
+                // A dropped-media description occupies the same place as the asset:
+                // after any open tool batch, never between a call and its result.
+                self.push_after_open_batch(Message::user(kaijutsu_types::format_notification_for_llm(block)));
+            }
             (_, BlockKind::Notification) if is_kernel_instruction(block) || is_turn_scoped_instruction(block) => {
                 // A kernel instruction to the model, such as a completion
                 // notice, is never a user message, and neither is a
