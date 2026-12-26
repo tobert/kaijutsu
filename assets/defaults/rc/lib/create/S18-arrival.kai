@@ -80,9 +80,9 @@ cwd: none (no working directory; shell starts where the kernel runs)"
 fi
 
 # Only contexts with coordination/admin roles need ask and worker counts;
-# worker roles (actor, coder) omit them.
+# worker roles (actor, coder, reviewer) omit them.
 case "${KJ_RC_DIR:-}" in
-  actor|coder) ;;
+  actor|coder|reviewer) ;;
   *)
     asks="unknown"
     set +e
