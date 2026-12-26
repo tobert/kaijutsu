@@ -49,7 +49,7 @@ pub use rpc::{
     ReplEntry, ReplExecReply, ReplJobInfo, ReplJobKind, ReplSnapshot,
     RpcClient, RpcError, ShellSubmission, ShellValue, SimilarContext, SkillMetadata,
     SnapshotNode, SnapshotResult, StagedDriftInfo, SubmitResult, ToolSchema, TrackInfo,
-    VersionSnapshot, VfsActivityEntry, VfsFileType,
+    VersionSnapshot, VfsFileType,
 };
 pub use context_feed::{
     ContextChange, ContextDelivery, ContextMirror, FeedEvent, HydrateError, MAX_BUFFERED_DELIVERIES, MirrorError,
@@ -80,7 +80,7 @@ pub use ssh::{HostKeyPolicy, KeySource, SshClient, SshConfig, SshError};
 pub use subscriptions::{
     ConnectionStatus, ServerEvent, TurnCompletedStopReason, TurnOrigin,
     block_events_channel, editor_events_channel, ledger_events_channel, turn_events_channel,
-    vfs_activity_events_channel,
+    
 };
 pub use midi_exchange::{
     MidiExchangeReceiver, MidiExchangeRequest, MidiExchangeSender, MidiExchangeSlot,

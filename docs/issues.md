@@ -714,7 +714,7 @@ Folds and the reader's block landed in both clients (`docs/input.md`). Left from
   `KernelBackend::read` receives a path and byte range. Count repeated reads
   of a path once in the summary and keep the count for detail. Exercise
   `cat`, input redirection, and path discovery in one test. Kaijutsu's
-  existing VFS activity digest counts mutations per directory across all
+  existing VFS activity counters (`kj vfs activity`) count mutations per directory across all
   callers and serves a different purpose.
 
 ## `kj watch`: what the first build leaves open (2026-11-08)

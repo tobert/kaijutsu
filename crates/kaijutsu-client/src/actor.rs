@@ -42,7 +42,7 @@ use crate::rpc::{
 };
 use crate::subscriptions::{
     BlockEventsForwarder, ConnectionStatus, EditorEventsForwarder, LedgerEventsForwarder,
-    ServerEvent, TurnEventsForwarder, VfsActivityEventsForwarder,
+    ServerEvent, TurnEventsForwarder,
 };
 use crate::{ConnectError, KernelHandle, RpcClient, SshConfig, connect_ssh};
 
@@ -308,11 +308,6 @@ enum RpcCommand {
         depth: u32,
         max_entries: u32,
         reply: oneshot::Sender<Result<crate::rpc::SnapshotResult, CallError>>,
-    },
-    /// Handled inline by `RpcActor::dispatch` (needs `event_tx`).
-    SubscribeVfsActivity {
-        interval_ms: u32,
-        reply: oneshot::Sender<Result<(), CallError>>,
     },
     RenameContext {
         context_id: ContextId,
@@ -727,7 +722,6 @@ impl RpcCommand {
             Self::ListSkills { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ReadSkill { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::VfsSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SubscribeVfsActivity { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::RenameContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::AuthorBlock { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::CompleteBlock { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -1053,14 +1047,6 @@ impl ActorHandle {
     ) -> Result<crate::rpc::SnapshotResult, CallError> {
         let path = path.to_string();
         self.send(|reply| RpcCommand::VfsSnapshot { path, depth, max_entries, reply }).await
-    }
-
-    /// Start the VFS activity digest push subscription ([`ServerEvent::VfsActivity`]).
-    /// Idempotent on a live connection; best-effort re-subscribed on reconnect.
-    #[tracing::instrument(skip(self))]
-    pub async fn subscribe_vfs_activity(&self, interval_ms: u32) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::SubscribeVfsActivity { interval_ms, reply })
-            .await
     }
 
     /// Rename a context's human-friendly label.
@@ -2111,8 +2097,6 @@ struct RpcActor {
     peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
     /// True if peer intent changed after the current handshake snapshot; replayed on Connected.
     peer_attach_pending: bool,
-    /// Requested VFS activity digest tick interval; also guards duplicate subscribes.
-    vfs_activity_interval_ms: Option<u32>,
     /// Shared with `ActorHandle` and block-events forwarders so sink survives reconnects.
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     /// Persistent sender behind `ActorHandle::ledger`; reseeded on every reconnect.
@@ -2268,7 +2252,6 @@ impl RpcActor {
             joined_context_id: None,
             peer_registration: None,
             peer_attach_pending: false,
-            vfs_activity_interval_ms: None,
             midi_exchange,
             ledger_tx,
             clock,
@@ -2361,7 +2344,6 @@ impl RpcActor {
             watched,
             self.event_tx.clone(),
             peer_registration,
-            self.vfs_activity_interval_ms,
             self.midi_exchange.clone(),
             self.ledger_tx.clone(),
         );
@@ -2720,34 +2702,6 @@ impl RpcActor {
                 // re-issuing on every watch-set change safe.
                 self.resubscribe_blocks();
                 let _ = reply.send(Ok(watched));
-            }
-            RpcCommand::SubscribeVfsActivity { interval_ms, reply } => {
-                // Guard duplicate subscribes: only the first ask on a live
-                // connection actually issues the RPC. There is no wire method
-                // to "change interval" on an existing bridge, so a repeat
-                // call is a harmless no-op rather than stacking a second
-                // server-side timer task.
-                if self.vfs_activity_interval_ms.is_some() {
-                    let _ = reply.send(Ok(()));
-                    return;
-                }
-                self.vfs_activity_interval_ms = Some(interval_ms);
-                let kernel = conn.kernel.clone();
-                let event_tx = self.event_tx.clone();
-                tokio::task::spawn_local(
-                    async move {
-                        let forwarder = VfsActivityEventsForwarder { event_tx };
-                        let client: crate::kaijutsu_capnp::vfs_activity_events::Client =
-                            capnp_rpc::new_client(forwarder);
-                        let result = run_rpc_call(
-                            kernel.subscribe_vfs_activity(client, interval_ms),
-                            &close_tx,
-                        )
-                        .await;
-                        let _ = reply.send(result);
-                    }
-                    .instrument(span),
-                );
             }
             RpcCommand::AttachPeer {
                 config,
@@ -3183,7 +3137,6 @@ fn spawn_handshake(
     watched: Vec<ContextId>,
     event_tx: broadcast::Sender<ServerEvent>,
     peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
-    vfs_activity_interval_ms: Option<u32>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
 ) -> JoinHandle<ConnectOutcome> {
@@ -3195,7 +3148,6 @@ fn spawn_handshake(
             watched,
             event_tx,
             peer_registration,
-            vfs_activity_interval_ms,
             midi_exchange,
             ledger_tx,
         )
@@ -3298,7 +3250,6 @@ async fn connect_handshake(
     watched: Vec<ContextId>,
     event_tx: broadcast::Sender<ServerEvent>,
     peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
-    vfs_activity_interval_ms: Option<u32>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
 ) -> ConnectOutcome {
@@ -3382,26 +3333,7 @@ async fn connect_handshake(
         return outcome;
     }
 
-    // 3.6. Re-subscribe to the VFS activity digest stream if previously requested (best-effort).
-    if let Some(interval_ms) = vfs_activity_interval_ms {
-        let vfs_activity_fwd = VfsActivityEventsForwarder {
-            event_tx: event_tx.clone(),
-        };
-        let vfs_activity_client: crate::kaijutsu_capnp::vfs_activity_events::Client =
-            capnp_rpc::new_client(vfs_activity_fwd);
-        match tokio::time::timeout(
-            RPC_CALL_TIMEOUT,
-            kernel.subscribe_vfs_activity(vfs_activity_client, interval_ms),
-        )
-        .await
-        {
-            Ok(Ok(())) => log::info!("Re-subscribed vfs activity on connect"),
-            Ok(Err(e)) => log::warn!("vfs activity re-subscribe failed (non-fatal): {e}"),
-            Err(_) => log::warn!("vfs activity re-subscribe timed out (non-fatal)"),
-        }
-    }
-
-    // 3.7. Reseed the open asks and subscribe to the ledger push from the
+    // 3.6. Reseed the open asks and subscribe to the ledger push from the
     //      generation the listing was read at, so nothing between the two
     //      is lost. BEST-EFFORT: a failure leaves the state unsynced and
     //      must not abort an otherwise-healthy handshake.
@@ -3998,13 +3930,6 @@ async fn dispatch_kernel_command(
         RpcCommand::WatchContexts { reply, .. } => {
             let _ = reply.send(Err(CallError::Rpc(
                 "watch_contexts leaked into kernel dispatch (bug)".into(),
-            )));
-        }
-
-        // ── SubscribeVfsActivity handled inline by RpcActor::dispatch (needs event_tx) ──
-        RpcCommand::SubscribeVfsActivity { reply, .. } => {
-            let _ = reply.send(Err(CallError::Rpc(
-                "subscribe_vfs_activity leaked into kernel dispatch (bug)".into(),
             )));
         }
 
@@ -4985,7 +4910,7 @@ mod tests {
         }
     }
 
-    /// Persistent reconnect state (`peer_registration`, `vfs_activity_interval_ms`, `context_id`)
+    /// Persistent reconnect state (`peer_registration`, `context_id`)
     /// survives a close -> cooldown cycle so `connect_handshake` can replay it.
     #[test]
     fn reconnect_state_survives_a_full_close_cooldown_cycle() {
@@ -4998,7 +4923,6 @@ mod tests {
             },
             Some(peer_tx),
         ));
-        actor.vfs_activity_interval_ms = Some(500);
         actor.context_id = Some(ContextId::new());
         actor.state = ActorState::Connected {
             since: Instant::now(),
@@ -5017,11 +4941,6 @@ mod tests {
             "peer registration must survive close→cooldown so connect_handshake re-attaches"
         );
         assert_eq!(actor.peer_registration.as_ref().unwrap().0.nick, "amy");
-        assert_eq!(
-            actor.vfs_activity_interval_ms,
-            Some(500),
-            "VFS activity subscription request must survive close→cooldown"
-        );
         assert!(
             actor.context_id.is_some(),
             "context_id must survive close→cooldown so connect_handshake re-joins it"

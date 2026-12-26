@@ -44,7 +44,6 @@ use kaijutsu_kernel::{
     SharedBlockFlowBus,
     SharedBlockStore,
     VfsOps,
-    ActivityCursor,
     block_store::BlockStore,
     flows::EditorFlow,
     flows::FlowMessage,
@@ -1360,7 +1359,7 @@ pub async fn create_shared_kernel_in(
         kernel.mount(&src_dir, guarded(LocalBackend::new(&src_dir).workspace())).await;
     }
 
-    // Read-write /tmp (tests/vfs_activity_wire.rs relies on this mount).
+    // Read-write /tmp.
     kernel.mount("/tmp", guarded(LocalBackend::new("/tmp"))).await;
 
     // Mount /config/<name> trees (`docs/rc.md`); seed from embedded defaults only if empty.
@@ -2609,84 +2608,6 @@ impl kernel::Server for KernelImpl {
                 log::debug!("turn-events bridge task for kernel {} ended", kernel_id);
             });
         }
-        Promise::ok(())
-    }
-
-    /// Server-ticked timer streaming `VfsActivityEvents` digests to the subscriber.
-    fn subscribe_vfs_activity(
-        self: Rc<Self>,
-        params: kernel::SubscribeVfsActivityParams,
-        _results: kernel::SubscribeVfsActivityResults,
-    ) -> Promise<(), capnp::Error> {
-        let _span = tracing::info_span!("rpc", method = "subscribe_vfs_activity").entered();
-        let p = pry!(params.get());
-        let callback = pry!(p.get_callback());
-        let requested_ms = p.get_interval_ms();
-        let interval_ms = if requested_ms == 0 {
-            VFS_ACTIVITY_DEFAULT_INTERVAL_MS
-        } else {
-            requested_ms.max(VFS_ACTIVITY_MIN_INTERVAL_MS)
-        };
-
-        let vfs = self.kernel.kernel.vfs().clone();
-        let kernel_id = self.kernel.id;
-        let conn_cancel = self.connection.borrow().cancel_token();
-
-        tokio::task::spawn_local(async move {
-            let mut cursor = ActivityCursor::default();
-            let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
-            const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(interval_ms as u64));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            log::debug!(
-                "Started vfs activity subscription for kernel {} (interval {}ms)",
-                kernel_id,
-                interval_ms
-            );
-
-            loop {
-                tokio::select! {
-                    _ = conn_cancel.cancelled() => {
-                        log::debug!("vfs activity bridge cancelled with connection");
-                        break;
-                    }
-                    _ = ticker.tick() => {
-                        let Some(digest) = vfs.activity_digest(&cursor, VFS_ACTIVITY_DIGEST_MAX_ENTRIES) else {
-                            continue;
-                        };
-
-                        let mut req = callback.on_activity_digest_request();
-                        {
-                            let mut entries = req.get().init_entries(digest.entries.len() as u32);
-                            for (i, (path, total)) in digest.entries.iter().enumerate() {
-                                let mut entry = entries.reborrow().get(i as u32);
-                                entry.set_path(path.to_string_lossy());
-                                entry.set_total(*total);
-                                entry.set_generation(vfs.generation_of(path));
-                            }
-                        }
-                        req.get().set_global_total(digest.global_total);
-
-                        let success = await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await;
-                        // Commit cursor only after delivery succeeds.
-                        if success {
-                            cursor.commit(&digest);
-                        }
-
-                        if !health.record(success) {
-                            log::warn!(
-                                "vfs activity bridge for kernel {} stopping: callback \
-                                 failures continuous for over {:?} — reaping subscriber",
-                                kernel_id,
-                                SUBSCRIBER_FAILURE_STREAK_TIMEOUT,
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-            log::debug!("vfs activity bridge task for kernel {} ended", kernel_id);
-        });
         Promise::ok(())
     }
 
@@ -7941,14 +7862,6 @@ impl SubscriberHealth {
 }
 
 const SUBSCRIBER_FAILURE_STREAK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Floor on `subscribeVfsActivity`'s tick interval (tighter requests clamp up).
-const VFS_ACTIVITY_MIN_INTERVAL_MS: u32 = 500;
-
-const VFS_ACTIVITY_DEFAULT_INTERVAL_MS: u32 = 1000;
-
-/// Cap on entries per activity digest tick (excess entries defer via cursor).
-const VFS_ACTIVITY_DIGEST_MAX_ENTRIES: usize = 256;
 
 pub(crate) fn status_to_capnp(status: kaijutsu_types::Status) -> crate::kaijutsu_capnp::Status {
     match status {

@@ -2631,23 +2631,6 @@ impl KernelHandle {
         let response = request.send().promise.await?;
         Ok(response.get()?.get_written())
     }
-
-    /// Subscribe to VFS activity digests (`interval_ms = 0` uses server default, floored below min).
-    #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_vfs_activity")]
-    pub async fn subscribe_vfs_activity(
-        &self,
-        callback: crate::kaijutsu_capnp::vfs_activity_events::Client,
-        interval_ms: u32,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_vfs_activity_request();
-        {
-            let mut p = request.get();
-            p.set_callback(callback);
-            p.set_interval_ms(interval_ms);
-        }
-        request.send().promise.await?;
-        Ok(())
-    }
 }
 
 /// File type of a [`SnapshotNode`].
@@ -2749,27 +2732,6 @@ fn parse_snapshot_node(
         children,
         truncated_here: reader.get_truncated_here(),
         denied: reader.get_denied(),
-    })
-}
-
-/// One directory entry in a VFS activity digest tick.
-/// `total` is an absolute monotonic count since kernel boot (safe across dropped ticks).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VfsActivityEntry {
-    pub path: String,
-    pub total: u64,
-    pub generation: u64,
-}
-
-/// Parse a capnp `VfsActivityEntry` reader into the owned client struct.
-/// Shared by the push forwarder (`subscriptions.rs`).
-pub(crate) fn parse_vfs_activity_entry(
-    r: crate::kaijutsu_capnp::vfs_activity_entry::Reader<'_>,
-) -> Result<VfsActivityEntry, RpcError> {
-    Ok(VfsActivityEntry {
-        path: r.get_path()?.to_string()?,
-        total: r.get_total(),
-        generation: r.get_generation(),
     })
 }
 
