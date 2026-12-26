@@ -1224,10 +1224,9 @@ impl Broker {
     /// D-56: walk `list_tools` hook entries and strip any `KernelTool`
     /// whose `(instance, name)` matches a `Deny` entry. `Log` fires a
     /// `tracing::event!` and keeps the tool. `BuiltinInvoke` /
-    /// `ShortCircuit` / `Kaish` are rejected at `hook_add` time (D-56,
-    /// `validate_action_for_phase`) so they never reach this path;
-    /// unreachable arms are skipped here rather than panicking, since
-    /// a broker loaded with pre-D-56 state could in principle carry one.
+    /// `ShortCircuit` / `Kaish` are rejected by `kj hook add`
+    /// (`validate_action_for_phase`); a stored row that carries one anyway is
+    /// skipped here rather than panicking.
     async fn apply_list_tools_filter(&self, ctx: &CallContext, tools: &mut Vec<KernelTool>) {
         let entries = {
             let guard = self.hooks.read().await;
@@ -2887,9 +2886,8 @@ impl Broker {
     //
     // Runtime shell owners call these methods around captured kaish execution
     // because that execution does not enter `Broker::call_tool`. They receive
-    // the same PreCall/PostCall/OnError verdict as a `shell_write` tool call,
-    // matched as `instance: builtin.shell_write, tool: shell_write,
-    // args: {command}`.
+    // the same PreCall/PostCall/OnError verdict as a `shell` tool call,
+    // matched as `instance: builtin.shell, tool: shell, args: {command}`.
     //
     // Deliberately NOT a full reroute through `call_tool`: these RPC paths
     // stream output, register a cancel token, and write directly to context
@@ -2899,9 +2897,8 @@ impl Broker {
     // integration this shape calls for.
 
     /// Instance/tool identity used to match a direct kaish exec against the
-    /// broker's hook tables — the same identity `builtin.shell_write`'s real
-    /// tool call presents, so a hook written against `shell_write` fires on
-    /// both paths without change.
+    /// broker's hook tables — the identity `builtin.shell`'s real tool call
+    /// presents, so a hook written against `shell` fires on both paths.
     const SHELL_INSTANCE: &'static str = "builtin.shell";
     const SHELL_TOOL: &'static str = "shell";
 
@@ -2924,8 +2921,7 @@ impl Broker {
         }
     }
 
-    /// Run `PreCall` against `command` as if it were a `shell_write` tool
-    /// call. The caller must honor the verdict before running anything:
+    /// Run `PreCall` against `command` as if it were a `shell` tool call. The caller must honor the verdict before running anything:
     /// `Proceed` runs the command normally, `ShortCircuit` substitutes the
     /// synthetic result and never runs the command, `Denied` refuses the
     /// call outright (a real "no" or a broken control — see
@@ -5109,9 +5105,9 @@ mod tests {
 
     /// The RPC shell (the human shell box, `kaijutsu-mcp`'s `shell`) runs for
     /// a context holding either shell facade, while the model's roster still
-    /// follows each facade alone: a coder with only `shell_write` keeps its
+    /// follows each facade alone: a coder with only `facade:shell` keeps its
     /// person's shell box and gets one shell tool. The facade chooses the
-    /// shell: `shell` alone is read-only, `shell_write` is writable.
+    /// shell: `shell_readonly` alone is read-only, `shell` is writable.
     #[tokio::test]
     async fn the_rpc_shell_accepts_either_shell_facade() {
         use crate::runtime::context_shell::ShellPolicy;

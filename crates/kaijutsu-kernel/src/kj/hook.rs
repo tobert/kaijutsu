@@ -63,7 +63,8 @@ enum HookCommand {
         /// `{"type":"short_circuit","result_text":"...","is_error":false}`, or
         /// `{"type":"builtin_invoke","name":"tracing_audit"}`. A `kaish` body continues on
         /// exit 0, asks for approval on 3, 124 or a runtime fault, and denies on other exits.
-        /// `kaish_path` is read at each fire; `kaish_script` is copied when added.
+        /// `kaish_path` is read at each fire. `kaish_script` copies a script already stored in the
+        /// kernel; no command creates one.
         /// `list_tools` accepts only `deny` and `log`.
         action_json: String,
     },
