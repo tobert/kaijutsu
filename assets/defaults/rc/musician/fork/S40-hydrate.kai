@@ -14,15 +14,13 @@
 #    pin the lean seed (the blocks this fork carried)
 #    and slide a window over the phrases that follow. A thin child makes
 #    re-anchor-at-tail right with no need to read the parent's marker.
-#  • FULL fork (regular `kj fork`) — the powerful path: take the whole context
-#    (optionally minus a few explicitly-excluded blocks) into a fresh lineage = a
-#    NEW KV cache (resume a session as another model, orchestrator repair, drift a
-#    summary back, …). Windowing is a thin-fork concern, NOT this one: a full fork
-#    is by definition "take it all, fresh start", so we do NOT auto-window it. (The
-#    only marker available here is the tail — `[0, tail]` = the entire log — which
-#    isn't what a full-fork caller wants anyway.) An operator who later arms a full
-#    clone and wants it windowed runs `kj context hydrate --window N` by hand.
-# See docs/chameleon.md, "Players".
+#  • FULL fork (regular `kj fork`) — take the whole context (optionally minus a
+#    few explicitly-excluded blocks) into a new KV cache (resume a session as
+#    another model, orchestrator repair, drift a summary back, …). This script
+#    sets no window on it. The kernel does, before this script runs: the
+#    parent's window carries over, and a fork that is attached to a track and
+#    has none gets the default window, marked at its own tail. That default
+#    keeps the inherited history and slides over the blocks added after it.
 #
 # KJ_FORK_INFO is {"kind":"full|filtered|compact","parent":"<hex>"}. Match
 # the kind field precisely. Runs privileged in the fork lifecycle, so it clears
@@ -30,7 +28,7 @@
 set -e
 case "$KJ_FORK_INFO" in
   *'"kind":"full"'*)
-    echo "fork: full clone — hydration window left unset (full history stays live; arm + `kj context hydrate` to window it)"
+    echo "fork: full clone — no window set here. A parent window carries over; with none, a fork attached to a track gets the default 16-block window over later blocks. Change it with \`kj context hydrate --window N\`."
     ;;
   *)
     kj context hydrate --window 16
