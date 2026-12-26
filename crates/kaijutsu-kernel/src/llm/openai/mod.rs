@@ -155,8 +155,9 @@ impl Client {
     }
 
     /// Models surfaced by default. Config-driven for generic OpenAI-compatible
-    /// servers (the registry sources models from `default_model` + aliases),
-    /// so the base client advertises none; presets like DeepSeek override.
+    /// servers (the registry sources models from a backend's model rows and
+    /// aliases), so the base client advertises none; presets like DeepSeek
+    /// override.
     pub fn available_models(&self) -> Vec<&'static str> {
         Vec::new()
     }

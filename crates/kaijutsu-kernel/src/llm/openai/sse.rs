@@ -9,7 +9,7 @@ use crate::llm::stream::{StreamError, StreamErrorKind};
 /// The SSE `data: [DONE]` terminator literal.
 const DONE_SENTINEL: &str = "[DONE]";
 
-/// A decoded DeepSeek streaming event.
+/// A decoded chat-completions streaming event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpenAiSseEvent {
     /// A `chat.completion.chunk` payload (content / reasoning / tool-call
