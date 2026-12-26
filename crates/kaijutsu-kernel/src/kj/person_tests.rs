@@ -553,3 +553,36 @@ async fn a_rebind_asks_nobody() {
     assert_eq!(read(), before);
 }
 
+/// `config-write` makes no root without a person, by either route.
+#[tokio::test]
+async fn config_write_alone_makes_no_root() {
+    let rig = rig(SHIPPED_GATE, false).await;
+    let sheet = |name: &str| rig.d.kernel_db().lock().get_character_by_name(name).unwrap();
+    let outputs = [
+        rig.shell("kj character create newroot --root --rc person").await,
+        rig.rpc(&["character", "create", "rpcroot", "--root", "--rc", "person"]).await,
+        rig.shell("kj character set worker --root").await,
+        rig.rpc(&["character", "set", "worker", "--root"]).await,
+    ];
+    assert!(sheet("newroot").is_none() && sheet("rpcroot").is_none(), "{outputs:?}");
+    assert!(!sheet("worker").unwrap().root, "{outputs:?}");
+}
+
+/// `house` writes no rc script outside the character's written grant without a
+/// person: not by the verb, from either route, and not by writing the file.
+#[tokio::test]
+async fn house_alone_writes_no_rc_outside_its_grant() {
+    let rig = rig(&gate_without_text_keys(), false).await;
+    let vfs = rig.d.kernel().vfs();
+    rig.d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::from_mounts(vfs.clone())));
+    let rc_host = vfs.real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("a host rc tree");
+    std::fs::create_dir_all(rc_host.join("worker")).unwrap();
+    std::fs::write(rc_host.join("worker").join("config-writes.toml"), "version = 1\nwrite = [\"/config/rc/coder\"]\n").unwrap();
+    let outside = "/config/rc/actor/create/S50-marker.kai";
+    let outputs = [
+        rig.shell(&format!("kj rc add {outside} --content '# x'")).await,
+        rig.rpc(&["rc", "add", outside, "--content", "# x"]).await,
+        rig.shell(&format!("echo '# x' > {outside}")).await,
+    ];
+    assert!(!rig.installed(outside).await, "{outputs:?}");
+}
