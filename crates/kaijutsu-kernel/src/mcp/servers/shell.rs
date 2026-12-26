@@ -554,7 +554,7 @@ fn result_contract(limit: PreviewLimit) -> String {
          - `[exit N]`: the command failed.\n\
          - `[rejected: the program did not run]`: kaish refused it.\n\
          - `[running in the background: operation ID]`: \
-          `kj wait --operation '<id>' --timeout <secs>` (0 polls); \
+          `kj wait --operation '<id>' --timeout '<secs>'` (0 polls); \
           a timeout exits 0, `running`.\n\
          - `[cwd now DIR]`\n\
          - `[warning: …]`: fix it first.\n\
