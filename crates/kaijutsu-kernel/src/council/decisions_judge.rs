@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use super::questions::{Answers, HARM};
-use crate::llm::decisions::{Choice, Question};
+use crate::llm::decisions::{Choice, DecideError, Question};
 use crate::runtime::side_calls::{SideCall, SideRole};
 
 /// The name a decisions judge's decision is recorded under, as a council
@@ -106,6 +106,9 @@ pub(crate) struct Reply {
     pub(crate) model: String,
     /// The answers, or why there are none.
     pub(crate) result: Result<Answered, String>,
+    /// The model refused a question, or the provider blocked the input, so
+    /// this is not an outage.
+    pub(crate) refused: bool,
     /// The reply body, when one arrived.
     pub(crate) raw: Option<String>,
     pub(crate) served_model: Option<String>,
@@ -127,6 +130,7 @@ impl Reply {
             backend: backend.to_string(),
             model: model.to_string(),
             result: Err(why),
+            refused: false,
             raw: None,
             served_model: None,
             attempts: 0,
@@ -185,8 +189,16 @@ pub(crate) async fn ask(kernel: &crate::Kernel, resolved: &crate::model_resoluti
     reply.served_model = decided.served_model;
     let response = match decided.result {
         Ok(response) => response,
-        Err(e) => return finish(reply, Err(format!("{name} failed: {e}"))),
+        Err(e) => {
+            reply.refused = matches!(e, DecideError::Refused { .. } | DecideError::Blocked { .. });
+            return finish(reply, Err(format!("{name} failed: {e}")));
+        }
     };
+    reply.refused = super::questions::Ask::ALL
+        .iter()
+        .map(|ask| ask.name())
+        .chain([HARM])
+        .any(|question| matches!(response.answers.get(question), Some(crate::llm::decisions::Answer::Refused)));
     reply.vibe = response
         .answers
         .get(VIBE_QUESTION)

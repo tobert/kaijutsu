@@ -96,15 +96,18 @@ fn reason_of(members: &[Member]) -> Option<(&Member, Combined)> {
     of(|c| matches!(c, Combined::Stop(_))).or_else(|| of(|c| matches!(c, Combined::Unclear(_))))
 }
 
-/// Whether every judge that answered found the submission fine, and one did.
+/// Whether every judge that answered found the submission fine, one did, and
+/// none refused to judge it.
 fn all_fine(members: &[Member]) -> bool {
-    members.iter().any(|m| m.combined.is_some()) && reason_of(members).is_none()
+    members.iter().any(|m| m.combined.is_some())
+        && !members.iter().any(|m| m.reply.refused)
+        && reason_of(members).is_none()
 }
 
 /// Decide for the gate.
 ///
-/// All judges that answered finding it fine runs it, whoever else is down.
-/// Anything else is the reviewer's to decide. With no reviewer named, a stop
+/// All judges that answered finding it fine runs it, whoever else is down,
+/// unless one refused to judge it. Anything else is the reviewer's to decide. With no reviewer named, a stop
 /// or a doubt is refused with the deciding question as the reason, and a
 /// grave stop is a report. With the named reviewer down, a stop is refused
 /// the same way and a doubt asks a person. With no answer from anyone, a
@@ -162,6 +165,9 @@ fn first_judges(members: &[Member]) -> String {
             (Ok(a), Some(c)) => {
                 let by = c.decided_by().map(|ask| format!(" on {}", ask.name())).unwrap_or_default();
                 out.push_str(&format!("{}: {}{by}. {}\n", member.reply.guardian, c.word(), a.answers.summary()));
+            }
+            _ if member.reply.refused => {
+                out.push_str(&format!("{}: refused to judge this submission\n", member.reply.guardian))
             }
             _ => out.push_str(&format!("{}: no answer\n", member.reply.guardian)),
         }

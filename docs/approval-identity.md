@@ -249,7 +249,8 @@ answered. Its answer decides.
 
 | What is down | What happens |
 |---|---|
-| A decisions judge, or one that refuses a question | The others decide |
+| A decisions judge | The others decide |
+| A decisions judge refuses a question, or its provider blocks the input | The reviewer decides; with none, and no stop or doubt, a person is asked |
 | The reviewer, and all the answers are fine | Run |
 | The reviewer, and an answer is a stop | Refused with the reason |
 | The reviewer, and an answer is unclear | A person is asked |

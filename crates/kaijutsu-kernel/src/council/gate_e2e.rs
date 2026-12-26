@@ -4663,13 +4663,56 @@ async fn a_reviewer_deny_refuses_with_its_reason() {
 }
 
 #[tokio::test]
-async fn one_decisions_judge_down_or_refusing_leaves_the_others_to_decide() {
-    for down in [overloaded_reply(), kaijutsu_council::test_server::reply(200, refused_reply_openai())] {
-        let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![down], Some(REVIEW_DENY), "").await;
-        rig.submit("echo one-down").await.expect("the other judge finds it fine");
-        assert_eq!(sent.reviewer.calls(), 0);
+async fn one_decisions_judge_down_leaves_the_others_to_decide() {
+    let (rig, sent) =
+        panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![overloaded_reply()], Some(REVIEW_DENY), "").await;
+    rig.submit("echo one-down").await.expect("the other judge finds it fine");
+    assert_eq!(sent.reviewer.calls(), 0);
+    rig.finish().await;
+}
+
+/// A judge that will not judge the submission does not leave it to the
+/// others: the reviewer decides, and with none a person is asked. A submission
+/// can be written to make one provider refuse.
+#[tokio::test]
+async fn one_decisions_judge_refusing_sends_the_case_to_the_reviewer() {
+    let refusing = || kaijutsu_council::test_server::reply(200, refused_reply_openai());
+    let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![refusing()], Some(REVIEW_DENY), "").await;
+    let text = refusal_text(Via::Tool, rig.submit("echo one-refused").await);
+    assert!(text.contains("This would delete the only copy of the notes."), "{text}");
+    assert_eq!(sent.reviewer.calls(), 1);
+    assert!(sent.reviewer.last_text().contains("gemini-judge: refused to judge"), "{}", sent.reviewer.last_text());
+    rig.finish().await;
+
+    for review in [None, Some(REVIEW_ALLOW)] {
+        let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![refusing()], review, "").await;
+        let result = rig.submit("echo one-refused").await;
+        match review {
+            Some(_) => {
+                result.expect("the reviewer allows");
+                assert_eq!(sent.reviewer.calls(), 1);
+            }
+            None => {
+                assert_pending(Via::Tool, result);
+                assert!(rig.only_ask().description.contains("refused"), "{}", rig.only_ask().description);
+            }
+        }
         rig.finish().await;
     }
+}
+
+/// An input the provider's filter blocked is a refusal too, not an outage.
+#[tokio::test]
+async fn a_blocked_input_sends_the_case_to_the_reviewer() {
+    let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![overloaded_reply()], Some(REVIEW_DENY), "").await;
+    let blocked = kaijutsu_council::test_server::reply(400, r#"{"error": {"code": "safety", "message": "blocked"}}"#);
+    let (base, _) = kaijutsu_council::test_server::serve(vec![blocked]).await;
+    let url = format!("{base}/v1beta/decisions");
+    let client = crate::llm::decisions::Client::keyless("gem", &url, Duration::from_secs(30)).unwrap();
+    rig.d.kernel().llm().write().await.register("gem", Arc::new(crate::llm::Provider::Decisions(client)));
+    refusal_text(Via::Tool, rig.submit("echo blocked-input").await);
+    assert_eq!(sent.reviewer.calls(), 1);
+    rig.finish().await;
 }
 
 #[tokio::test]
