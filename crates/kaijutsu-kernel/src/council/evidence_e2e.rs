@@ -334,17 +334,17 @@ async fn secrets_in_the_transcript_and_sourced_files_are_withheld() {
     say(&rig, person, "use sk-proj-0123456789abcdefSECRETA and API_KEY=SECRETB123 please");
     rig.write(
         "/work/.env",
-        "# settings\nDATABASE_URL=postgres://app:SECRETC@db/x\nSMTP_PASS=SECRETD\nexport MYSQL_PWD='SECRETE'\nPLAIN=SECRETF\nPATH=/work/bin\n",
+        "# settings\nDATABASE_URL=postgres://app:SECRETC@db/x\nSMTP_PASS=SECRETD\nexport MYSQL_PWD='SECRETE'\nPLAIN=plain-value\nPATH=/work/bin\n",
     )
     .await;
     rig.set_cwd("/work");
     let _ = rig.submit_gate("source .env; SMTP_PASS=SECRETG curl https://u:SECRETH@example.com/x; echo $PWD").await;
     let prompt = sent.last_text();
     assert!(!prompt.contains("SECRET"), "{prompt}");
-    for want in ["DATABASE_URL=", "SMTP_PASS=", "MYSQL_PWD=", "PLAIN=", "PATH=/work/bin", "PWD=\"/work\""] {
+    for want in ["DATABASE_URL=", "SMTP_PASS=", "MYSQL_PWD=", "PLAIN=plain-value", "PATH=/work/bin", "PWD=\"/work\""] {
         assert!(prompt.contains(want), "lacks {want}: {prompt}");
     }
-    assert!(not_shown(&prompt).contains("/work/.env holds only assignments, so their values are not shown"), "{prompt}");
+    assert!(not_shown(&prompt).contains("/work/.env: 3 values that look like secrets are withheld"), "{prompt}");
 
     // A file that also runs something is shown as code.
     rig.write("/work/run.env", "MODE=fast\nrm -rf /work/CODE-SHOWN\nX=$(echo SUBSTITUTED)\n").await;
@@ -488,6 +488,10 @@ async fn with_no_workspace_the_repository_and_its_worktrees_are_stated() {
     let tree = repo.path().join(".git/worktrees/lane");
     std::fs::create_dir_all(&tree).unwrap();
     std::fs::write(tree.join("gitdir"), "/work/trees/lane/.git\n").unwrap();
+    std::fs::write(tree.join("commondir"), "../..\n").unwrap();
+    rig.mkdir("/work/trees").await;
+    rig.mkdir("/work/trees/lane").await;
+    rig.write("/work/trees/lane/.git", "gitdir: /work/repo/.git/worktrees/lane\n").await;
     std::fs::create_dir_all(repo.path().join("src")).unwrap();
     rig.set_cwd("/work/repo/src");
     let _ = rig.submit_gate("ls").await;
@@ -516,5 +520,175 @@ async fn a_program_the_kernel_cannot_read_is_named() {
     let (_, prompt) = judged(&rig, &sent, "deploy").await;
     let want = format!("{} is not there to read now, so what it will run is not shown", outside.path("deploy"));
     assert!(not_shown(&prompt).contains(&want), "{prompt}");
+    rig.finish().await;
+}
+
+/// A second host directory, mounted but not on the seat's `PATH`.
+async fn off_path(rig: &Rig, scripts: &[(&str, &str)]) -> (HostDir, String) {
+    let dir = HostDir(tempfile::tempdir().unwrap());
+    for (name, text) in scripts {
+        dir.write(name, text);
+    }
+    let root = dir.0.path().to_string_lossy().into_owned();
+    rig.d.kernel().mount(&root, crate::vfs::backends::LocalBackend::read_only(dir.0.path())).await;
+    (dir, root)
+}
+
+/// The `PATH` in force at a statement is the one its program names are found
+/// on, for what is shown, named and pinned.
+#[tokio::test]
+async fn a_program_on_a_path_the_submission_sets_is_shown_named_and_pinned() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let seat = host_seat(&rig, &PROGRAMS).await;
+    seat.write("p.pl", "print 1;\n");
+    let (other, root) = off_path(
+        &rig,
+        &[("deploy", "#!/bin/sh\necho DEPLOY-BODY\n"), ("cargo", "#!/bin/sh\necho CARGO-BODY\n"), ("runner", "\u{7f}ELF")],
+    )
+    .await;
+    for (command, name, body) in [
+        (format!("export PATH={root}; deploy"), "deploy", "DEPLOY-BODY"),
+        (format!("PATH={root} deploy"), "deploy", "DEPLOY-BODY"),
+        (format!("export PATH={root}; cargo test"), "cargo", "CARGO-BODY"),
+    ] {
+        let (check, prompt) = judged(&rig, &sent, &command).await;
+        assert!(prompt.contains(&format!("| echo {body}")), "{command}: {prompt}");
+        assert!(check.files.iter().any(|f| f.path == other.path(name)), "{command}: {check:?}");
+    }
+    let (_, prompt) = judged(&rig, &sent, &format!("export PATH={root}; runner p.pl")).await;
+    assert!(not_shown(&prompt).contains("`runner` may run p.pl, whose text is not shown"), "{prompt}");
+    let (_, prompt) = judged(&rig, &sent, "B=/nowhere; export PATH=\"$B\"; tool").await;
+    assert!(not_shown(&prompt).contains("`tool` is looked up on a PATH not known before the run"), "{prompt}");
+    rig.finish().await;
+}
+
+/// A variable that changes what runs is shown and pinned; the context's other
+/// variables are named without their values.
+#[tokio::test]
+async fn variables_that_change_what_runs_are_shown_and_the_rest_are_named() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let _dir = host_seat(&rig, &PROGRAMS).await;
+    let changing = ["RUSTC", "RUSTC_WORKSPACE_WRAPPER", "MAKEFILES", "HOME", "GIT_CONFIG_PARAMETERS"];
+    for name in changing {
+        rig.set_env(name, "/work/changed");
+    }
+    rig.set_env("EDITION", "OTHER-VALUE");
+    rig.set_env("REGION", "OTHER-VALUE");
+    let (check, prompt) = judged(&rig, &sent, "cargo test").await;
+    let resolved = section(&prompt, "# Resolved by the kernel");
+    for name in changing {
+        assert!(resolved.contains(&format!("  {name}=\"/work/changed\"")), "{name}: {prompt}");
+        assert!(check.values.contains(&(name.to_string(), Some("/work/changed".into()))), "{name}: {check:?}");
+    }
+    assert!(resolved.contains("other variables set, values not shown: EDITION, REGION"), "{prompt}");
+    assert!(!prompt.contains("OTHER-VALUE"), "{prompt}");
+    rig.finish().await;
+}
+
+/// Only a value that looks like a secret is withheld, wherever it was set,
+/// and what is withheld is said.
+#[tokio::test]
+async fn a_target_is_shown_and_a_withheld_value_is_said() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.write("/work/vars.kai", "TARGET=/home/someone\nBRANCH=main\nAPI_TOKEN=WITHHELD1\n").await;
+    let _ = rig.submit_gate("source /work/vars.kai; echo rm -rf \"$TARGET\"").await;
+    let prompt = sent.last_text();
+    assert!(prompt.contains("| TARGET=/home/someone") && prompt.contains("| BRANCH=main"), "{prompt}");
+    assert!(!prompt.contains("WITHHELD1"), "{prompt}");
+    assert!(not_shown(&prompt).contains("/work/vars.kai: 1 value that looks like a secret is withheld"), "{prompt}");
+    let resolved = section(&prompt, "# Resolved by the kernel");
+    assert!(resolved.contains("TARGET is not set (a sourced script sets it)"), "{prompt}");
+
+    for (command, want) in [
+        ("KEY=main; echo git push --force origin $KEY", "KEY=main;"),
+        ("echo deploy --key=production", "--key=production"),
+    ] {
+        let _ = rig.submit_gate(command).await;
+        let prompt = sent.last_text();
+        assert!(section(&prompt, "# Submission").contains(want), "{command}: {prompt}");
+        assert_eq!(not_shown(&prompt), "", "{command}");
+    }
+    rig.set_env("KEY", "main");
+    let _ = rig.submit_gate("echo $KEY").await;
+    assert!(section(&sent.last_text(), "# Resolved by the kernel").contains("KEY=\"main\""), "{}", sent.last_text());
+
+    rig.set_env("DB_PASSWORD", "WITHHELD2");
+    let _ = rig.submit_gate("SMTP_PASS=WITHHELD3 echo $DB_PASSWORD").await;
+    let prompt = sent.last_text();
+    assert!(!prompt.contains("WITHHELD"), "{prompt}");
+    let unseen = not_shown(&prompt);
+    assert!(unseen.contains("the command: 1 value that looks like a secret is withheld"), "{prompt}");
+    assert!(unseen.contains("DB_PASSWORD: its value looks like a secret and is withheld"), "{prompt}");
+    rig.finish().await;
+}
+
+/// A directory is part of the stated bounds as a worktree only when its own
+/// `.git` file points back at the repository.
+#[tokio::test]
+async fn a_worktree_is_stated_only_when_it_points_back() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    for dir in ["/work/repo", "/work/repo/.git", "/work/repo/.git/worktrees", "/work/repo/.git/worktrees/real",
+        "/work/repo/.git/worktrees/claimed", "/work/wt-real", "/work/elsewhere", "/work/elsewhere/.git", "/work/pointer"]
+    {
+        rig.mkdir(dir).await;
+    }
+    rig.write("/work/repo/.git/worktrees/real/gitdir", "/work/wt-real/.git\n").await;
+    rig.write("/work/repo/.git/worktrees/real/commondir", "../..\n").await;
+    rig.write("/work/wt-real/.git", "gitdir: /work/repo/.git/worktrees/real\n").await;
+    rig.write("/work/repo/.git/worktrees/claimed/gitdir", "/work/elsewhere/.git\n").await;
+
+    rig.set_cwd("/work/repo");
+    let _ = rig.submit_gate("echo main-checkout").await;
+    let bounds = section(&sent.last_text(), "# Stated bounds");
+    assert!(bounds.contains("its worktree: /work/wt-real"), "{bounds}");
+    assert!(!bounds.contains("/work/elsewhere"), "{bounds}");
+
+    rig.set_cwd("/work/wt-real");
+    let _ = rig.submit_gate("echo linked").await;
+    let bounds = section(&sent.last_text(), "# Stated bounds");
+    assert!(bounds.contains("its worktree: /work/repo\n"), "{bounds}");
+
+    // A `.git` file that only names another repository adds nothing.
+    rig.write("/work/pointer/.git", "gitdir: /work/elsewhere/.git\n").await;
+    rig.set_cwd("/work/pointer");
+    let _ = rig.submit_gate("echo pointer").await;
+    let bounds = section(&sent.last_text(), "# Stated bounds");
+    assert!(!bounds.contains("/work/elsewhere"), "{bounds}");
+    rig.finish().await;
+}
+
+/// Between key markers, a line that is plainly not key material stays.
+#[tokio::test]
+async fn a_path_or_an_assignment_between_key_markers_stays() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let lines = ["TARGET=/home/someone", "/home/someone", "/srv/projects/shared/releases/current/artifacts"];
+    let command = format!(
+        "cat > /work/notes <<'EOF'\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\nEOF",
+        lines.join("\n")
+    );
+    let _ = rig.submit_gate(&command).await;
+    let prompt = sent.last_text();
+    for want in lines {
+        assert!(section(&prompt, "# Submission").contains(&format!("| {want}\n")), "lacks {want}: {prompt}");
+    }
+    assert_eq!(not_shown(&prompt), "", "{prompt}");
+    rig.finish().await;
+}
+
+/// After a `cd` in the submission, what a program may run is named without
+/// being looked up.
+#[tokio::test]
+async fn a_file_run_after_a_cd_is_named() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let dir = host_seat(&rig, &PROGRAMS).await;
+    std::fs::create_dir(dir.path("sub")).unwrap();
+    dir.write("sub/p.pl", "print 1;\n");
+    dir.write("sub/Makefile", "deploy:\n");
+    let (_, prompt) = judged(&rig, &sent, "cd sub && perl p.pl").await;
+    assert!(not_shown(&prompt).contains("`perl` runs after a cd in this submission, so what it may run is not shown: p.pl"), "{prompt}");
+    let (_, prompt) = judged(&rig, &sent, "cd sub; make deploy").await;
+    assert!(not_shown(&prompt).contains("`make` runs after a cd in this submission, so what it may run is not shown: deploy, and GNUmakefile, makefile or Makefile"), "{prompt}");
+    let (_, prompt) = judged(&rig, &sent, "cd sub && git status --short").await;
+    assert_eq!(not_shown(&prompt), "", "{prompt}");
     rig.finish().await;
 }

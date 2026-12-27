@@ -184,24 +184,37 @@ async fn named_directory(kernel: &crate::Kernel, file: &Path, from: &str, prefix
     (!target.is_empty()).then(|| resolve(from, target))
 }
 
+/// Whether the worktree whose `.git` file is `git_file` names `entry`, its
+/// directory under a repository's `worktrees`, as its own.
+async fn points_back(kernel: &crate::Kernel, git_file: &str, entry: &str) -> bool {
+    let named = named_directory(kernel, Path::new(git_file), &parent(git_file), "gitdir:").await;
+    named.as_deref() == Some(entry)
+}
+
 /// The lines stating the checkout the working directory is in and its other
-/// worktrees; `None` when it is in none.
+/// worktrees; `None` when it is in none. A directory is listed only when its
+/// own `.git` and the repository each name the other.
 pub(crate) async fn place_of_work(kernel: &crate::Kernel, cwd: &str) -> Option<String> {
     let root = root_of(kernel, cwd).await?;
     let dot_git = PathBuf::from(&root).join(".git");
+    let linked_checkout = kernel.vfs().getattr(&dot_git).await.ok()?.kind.is_file();
+    let mut others = Vec::new();
     // A linked worktree's `.git` is a file naming its directory under the
     // main checkout's, whose `commondir` leads back.
-    let common = match kernel.vfs().getattr(&dot_git).await.ok()?.kind.is_file() {
+    let common = match linked_checkout {
         false => dot_git.to_string_lossy().into_owned(),
         true => {
             let own = named_directory(kernel, &dot_git, &root, "gitdir:").await?;
-            named_directory(kernel, &Path::new(&own).join("commondir"), &own, "").await.unwrap_or(own)
+            let common = named_directory(kernel, &Path::new(&own).join("commondir"), &own, "").await.unwrap_or_else(|| own.clone());
+            // The repository names this checkout as one of its worktrees.
+            let back = named_directory(kernel, &Path::new(&own).join("gitdir"), &own, "").await;
+            let ours = parent(&own) == format!("{common}/worktrees") && back.as_deref() == Some(&*dot_git.to_string_lossy());
+            if ours && common.ends_with("/.git") {
+                others.push(parent(&common));
+            }
+            common
         }
     };
-    let mut others = Vec::new();
-    if common.ends_with("/.git") {
-        others.push(parent(&common));
-    }
     let linked = Path::new(&common).join("worktrees");
     let mut names: Vec<String> =
         kernel.vfs().readdir(&linked).await.map(|entries| entries.into_iter().map(|e| e.name).collect()).unwrap_or_default();
@@ -209,7 +222,9 @@ pub(crate) async fn place_of_work(kernel: &crate::Kernel, cwd: &str) -> Option<S
     for name in names {
         let entry = linked.join(name);
         let under = entry.to_string_lossy().into_owned();
-        if let Some(git_file) = named_directory(kernel, &entry.join("gitdir"), &under, "").await {
+        if let Some(git_file) = named_directory(kernel, &entry.join("gitdir"), &under, "").await
+            && points_back(kernel, &git_file, &under).await
+        {
             others.push(parent(&git_file));
         }
     }

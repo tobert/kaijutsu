@@ -12,24 +12,28 @@ use std::path::Path;
 use kaish_kernel::PlannedStatement;
 use kaish_types::plan::{PlannedCommand, PlannedValue};
 
-use super::programs::{Language, ProgramRun, ProgramSource, SHELLS, resolve};
+use super::programs::{Language, MOVERS, ProgramRun, ProgramSource, SHELLS, resolve};
 use super::quote::{self, word};
 use super::shell_case::{Facts, Runs, and_wrapped};
 use crate::runtime::python_tool::python_argv;
 
-/// Variables that make a program load code or run another program. Each is
-/// shown when set, and held to what was judged whether set or not.
-pub(crate) const LOADER_VARIABLES: [&str; 33] = [
+/// Variables that change what a program loads or runs. Each is shown when
+/// set, and held to what was judged whether set or not.
+pub(crate) const LOADER_VARIABLES: [&str; 38] = [
     "BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS", "PROMPT_COMMAND", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
     "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "NODE_OPTIONS", "NODE_PATH", "PERL5OPT",
     "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "GIT_SSH", "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_COUNT", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "RUSTC_WRAPPER",
+    "GIT_CONFIG_COUNT", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "RUSTC_WRAPPER", "RUSTC", "RUSTC_WORKSPACE_WRAPPER", "MAKEFILES", "HOME",
+    "GIT_CONFIG_PARAMETERS",
 ];
 
 /// Variables read by shown scripts that are listed before the rest are only
 /// counted.
 pub(crate) const READ_LISTED: usize = 32;
+
+/// Names of other set variables listed before the rest are only counted.
+pub(crate) const OTHERS_NAMED: usize = 64;
 
 /// Programs that take a file as data and do not run it.
 const TAKES_DATA: [&str; 56] = [
@@ -94,7 +98,7 @@ pub(crate) fn found_by_name(planned: &[PlannedStatement], facts: &Facts) -> Vec<
     let mut runs = Vec::new();
     let mut host = false;
     for (statement, command) in commands(planned) {
-        let Runs::Host(path) = facts.runs(&command.name) else { continue };
+        let Runs::Host(path) = facts.runs_at(statement, &command.name) else { continue };
         host = true;
         if !command.name.contains('/') && !installed(&path) {
             runs.push(ProgramRun {
@@ -148,6 +152,14 @@ fn given(command: &PlannedCommand) -> impl Iterator<Item = &str> {
     args.chain(stdin)
 }
 
+/// `names` as alternatives, the last after "or".
+fn listed(names: &[&str]) -> String {
+    match names {
+        [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
 /// A line for each program that may run a file whose text is not shown: a
 /// host program that is not known to take files as data, given an existing
 /// file, or one that runs a file of a fixed name.
@@ -155,8 +167,22 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
     use crate::vfs::VfsOps;
     let is_file = async |path: &str| kernel.vfs().getattr(Path::new(path)).await.is_ok_and(|a| a.kind.is_file());
     let mut notes: Vec<String> = Vec::new();
-    for (_, command) in commands(planned) {
-        let Runs::Host(_) = facts.runs(&command.name) else { continue };
+    // Past a `cd`, which directory a relative name is in is not known.
+    let mut moved = false;
+    for (statement, command) in commands(planned) {
+        moved |= MOVERS.contains(&base(&command.name));
+        let runs = facts.runs_at(statement, &command.name);
+        if matches!(facts.paths.get(&statement), Some(None))
+            && !command.name.contains('/')
+            && matches!(runs, Runs::Host(_) | Runs::NotFound | Runs::Unresolved(_))
+        {
+            let note = format!("`{}` is looked up on a PATH not known before the run, so what it runs is not shown", word(&command.name));
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+            continue;
+        }
+        let Runs::Host(_) = runs else { continue };
         let name = base(&command.name);
         // A wrapper's own inner command is looked at in its turn; a shell's
         // and python's programs are read.
@@ -167,13 +193,31 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
         {
             continue;
         }
+        let implicit = IMPLICIT.iter().find(|(program, _)| *program == name).map(|(_, names)| *names);
+        if moved {
+            let mut may: Vec<String> = given(&command).take(16).filter(|w| !w.is_empty()).map(word).collect();
+            if let Some(names) = implicit {
+                may.push(format!("and {}", listed(names)));
+            }
+            if !may.is_empty() {
+                let note = format!(
+                    "`{}` runs after a cd in this submission, so what it may run is not shown: {}",
+                    word(name),
+                    may.join(", ")
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            continue;
+        }
         let mut ran: Vec<&str> = Vec::new();
         for word in given(&command).take(16) {
             if is_file(&resolve(&facts.cwd, word)).await {
                 ran.push(word);
             }
         }
-        if let Some((_, names)) = IMPLICIT.iter().find(|(program, _)| *program == name) {
+        if let Some(names) = implicit {
             for file in names.iter().copied() {
                 if is_file(&resolve(&facts.cwd, file)).await {
                     ran.push(file);
@@ -201,8 +245,8 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
 }
 
 /// Whether running `command` may change a file.
-fn may_rewrite(command: &PlannedCommand, facts: &Facts) -> bool {
-    if !matches!(facts.runs(&command.name), Runs::Host(_)) {
+fn may_rewrite(statement: usize, command: &PlannedCommand, facts: &Facts) -> bool {
+    if !matches!(facts.runs_at(statement, &command.name), Runs::Host(_)) {
         return false;
     }
     let name = base(&command.name);
@@ -230,7 +274,7 @@ pub(crate) fn rewritten_first(planned: &[PlannedStatement], facts: &Facts, runs:
                 notes.push(note);
             }
         }
-        if may_rewrite(&command, facts) {
+        if may_rewrite(statement, &command, facts) {
             earlier.get_or_insert_with(|| base(&command.name).to_string());
         }
     }

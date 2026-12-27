@@ -16,7 +16,7 @@ use kaish_types::plan::PlannedValue;
 use super::programs::{
     JudgedFile, Language, ProgramRun, ProgramSource, PINNED_CAP, PROGRAM_CAP, programs_in, read_programs, sha256_of,
 };
-use super::secrets::{mask_noting, mask_text, names_only, withheld_value};
+use super::secrets::{WITHHELD_MARK, mask_noting, mask_sourced, mask_text, withheld_value};
 use super::shell_case::{Facts, Runs};
 use super::unseen;
 use super::checkout;
@@ -170,6 +170,8 @@ struct Scripts {
     scripts: Vec<JudgedFile>,
     /// Environment variables the shown scripts read.
     variables: Vec<String>,
+    /// Variables a sourced script sets in the submission's own shell.
+    sourced: HashSet<String>,
 }
 
 /// Read what `planned` runs, and what each kaish script in it runs.
@@ -235,6 +237,9 @@ async fn read_scripts(
         if language == Language::Kaish {
             match kaish_kernel::plan_program(&text.text) {
                 Ok(inner) => {
+                    if sourced {
+                        out.sourced.extend(inner.iter().flat_map(|s| s.plan.bound_variables.iter().cloned()));
+                    }
                     let read = inner.iter().flat_map(|s| s.plan.free_variables.iter().cloned());
                     out.variables.extend(read);
                     let mut inner_facts = facts.clone();
@@ -259,15 +264,9 @@ async fn read_scripts(
             continue;
         }
         // Masked before it is cut, so a cut cannot part a key from its end.
-        let assigned = sourced
-            .then(|| names_only(&text.text, |n| n == "PATH" || unseen::LOADER_VARIABLES.contains(&n)))
-            .flatten();
-        let mut body = match assigned {
-            Some(names) => {
-                not_shown.push(format!("{name} holds only assignments, so their values are not shown"));
-                names
-            }
-            None => mask_noting(&name, &text.text, not_shown),
+        let mut body = match sourced {
+            true => mask_sourced(&name, &text.text, not_shown),
+            false => mask_noting(&name, &text.text, not_shown),
         };
         if body.len() > limit {
             not_shown.push(format!("{name}: {}, only the first {} shown", size(body.len()), size(limit)));
@@ -401,9 +400,18 @@ pub(crate) async fn for_reviewer(
     (text, read)
 }
 
+/// Say under `# Not shown` that the variable `name`'s value, as `shown`, has
+/// something withheld from it.
+fn note_withheld_value(name: &str, shown: &str, not_shown: &mut Vec<String>) {
+    if shown.contains(WITHHELD_MARK) {
+        not_shown.push(format!("{}: its value looks like a secret and is withheld", word(name)));
+    }
+}
+
 /// What each command runs and names, the variables' values, and the
 /// repository facts.
-fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_shown: &mut Vec<String>) -> String {
+fn resolved(planned: &[PlannedStatement], facts: &Facts, scripts: &Scripts, not_shown: &mut Vec<String>) -> String {
+    let read = &scripts.variables;
     let mut out = format!("working directory: {}\n", word(&facts.cwd));
     let statements = super::shell_case::statements("", planned, facts, &[]);
     not_shown.extend(statements.left_out());
@@ -423,11 +431,16 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_sh
     listed.extend(more);
     let loaders = unseen::LOADER_VARIABLES.into_iter().filter(|name| facts.env.contains_key(*name));
     listed.extend(loaders.filter(|loader| !named(planned).contains(loader)));
+    // Every other variable is named, so a setting nothing here lists is not
+    // missed altogether. `PWD` is the working directory, stated above.
+    let mut others: Vec<&str> = facts.env.keys().map(String::as_str).filter(|name| *name != "PWD" && !listed.contains(name)).collect();
+    others.sort_unstable();
     for name in listed {
         let value = match facts.env.get(name) {
             Some(value) => {
                 // The kernel's own words about a withheld value stay bare.
                 let value = withheld_value(name, value).unwrap_or_else(|| quoted(&mask_text(value)));
+                note_withheld_value(name, &value, not_shown);
                 match value.len() > VALUE_SHOWN {
                     true => {
                         not_shown.push(format!("{name}: {}, only the first {VALUE_SHOWN} bytes of its value are shown", size(value.len())));
@@ -438,8 +451,22 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_sh
             }
             None => " is not set".to_string(),
         };
-        let changes = if set.contains(name) { " (the submission also sets it)" } else { "" };
+        let changes = if set.contains(name) {
+            " (the submission also sets it)"
+        } else if scripts.sourced.contains(name) {
+            " (a sourced script sets it)"
+        } else {
+            ""
+        };
         out.push_str(&format!("  {}{value}{changes}\n", word(name)));
+    }
+    if !others.is_empty() {
+        let names: Vec<String> = others.iter().take(unseen::OTHERS_NAMED).map(|name| word(name)).collect();
+        out.push_str(&format!("other variables set, values not shown: {}\n", names.join(", ")));
+        let unnamed = others.len().saturating_sub(unseen::OTHERS_NAMED);
+        if unnamed > 0 {
+            not_shown.push(format!("the names of {unnamed} more variables"));
+        }
     }
     if let Some(git) = &facts.git {
         out.push_str(&format!("git repository: {}\n", word(&git.repo)));
@@ -543,6 +570,7 @@ impl Remote {
             format!("the command runs on the execution provider, in {}\nvariables sent with it:\n", word(&self.cwd()));
         for (name, value) in &self.env {
             let value = withheld_value(name, value).unwrap_or_else(|| word(&mask_text(value)));
+            note_withheld_value(name, &value, not_shown);
             out.push_str(&format!("  {}={value}\n", word(name)));
         }
         if self.env.is_empty() {
@@ -800,7 +828,7 @@ pub(crate) async fn gather(
         }
         (None, None) => {
             let scripts = read_scripts(kernel, planned, facts, &mut not_shown).await;
-            let mut resolved = resolved(planned, facts, &scripts.variables, &mut not_shown);
+            let mut resolved = resolved(planned, facts, &scripts, &mut not_shown);
             resolved.push_str(&checkout::state(kernel, planned, facts).await);
             (resolved, scripts)
         }
