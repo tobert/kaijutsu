@@ -15,7 +15,7 @@ capnp-rpc.workspace = true
 clap.workspace = true
 futures.workspace = true
 kaish-kernel.workspace = true
-kaish-tools-git = { git = "https://github.com/tobert/kaish-extras", rev = "7954260c28536ca3d09217d854a95eff37976c87" }
+kaish-tools-git = { git = "https://github.com/tobert/kaish-extras", rev = "fb5d6cfb146b7f8cbae09cc8694d2d99439bda10" }
 kaish-types.workspace = true
 kaijutsu-client.workspace = true
 kaijutsu-confinement.workspace = true

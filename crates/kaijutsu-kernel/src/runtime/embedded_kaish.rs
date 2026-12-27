@@ -1202,6 +1202,19 @@ mod tests {
         assert_eq!(kaish.name(), "test-kernel");
     }
 
+    /// `kaish-clear` inside a loop, or with per-call variables, once popped the
+    /// shell's last scope frame and panicked the worker (kaish #560).
+    #[tokio::test]
+    async fn clearing_the_shell_inside_a_frame_leaves_it_usable() {
+        let blocks = shared_block_store(kaijutsu_types::PrincipalId::system());
+        let kernel = test_kernel("clear").await;
+        let kaish = EmbeddedKaish::new("clear", blocks, kernel, None).unwrap();
+        let cleared = kaish.execute_with_options("for i in 1 2; do kaish-clear; done; echo after", ExecuteOptions::default()).await.unwrap();
+        assert!(cleared.text_out().ends_with("after\n"), "{cleared:?}");
+        let next = kaish.execute_with_options("echo next", ExecuteOptions::default()).await.unwrap();
+        assert_eq!(next.text_out().trim(), "next", "{next:?}");
+    }
+
     /// Canary for kaish #367/#368. A command substitution in a NON-LAST
     /// pipeline stage must keep that stage's output; losing it silently at
     /// exit 0 would hand a model an empty string from

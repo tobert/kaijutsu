@@ -280,7 +280,7 @@ impl ReplSession {
             *self.active_cancel.lock() = None;
             return Err(refusal);
         }
-        let opts = ExecuteOptions { cancel_token: Some(cancel), ..Default::default() };
+        let opts = ExecuteOptions::new().with_cancel_token(cancel);
 
         // An approved run gets the values the ask recorded, for this
         // statement; the REPL has its own again afterwards.

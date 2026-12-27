@@ -49,7 +49,7 @@ kaijutsu-hyoushigi.workspace = true
 dashmap = { workspace = true }
 parking_lot = { workspace = true }
 
-# Read call baggage from kaish 0.19's OpenTelemetry context.
+# Read call baggage from kaish's OpenTelemetry context.
 kaish-opentelemetry = { package = "opentelemetry", version = "0.31" }
 
 # Price files (`src/price_csv.rs`)
@@ -107,17 +107,17 @@ kaish-help.workspace = true
 # crates.io, so this is a git dep — pinned by rev, never a path dep: a rev
 # resolves for anyone who clones, a path dep resolves only on a machine
 # holding that worktree (see the kaish-kernel comment above this block for
-# the cost of getting that wrong). The kaish-extras rev must pin the same
-# kaish minor as the workspace pins above, so the `Tool` trait objects
+# the cost of getting that wrong). The kaish-extras rev must accept the kaish
+# minor the workspace pins above name, so the `Tool` trait objects
 # unify: `cargo tree -i kaish-types` must show exactly one version.
-kaish-tools-curl = { git = "https://github.com/tobert/kaish-extras", rev = "7954260c28536ca3d09217d854a95eff37976c87" }
+kaish-tools-curl = { git = "https://github.com/tobert/kaish-extras", rev = "fb5d6cfb146b7f8cbae09cc8694d2d99439bda10" }
 
 # Read-only `git` tool for the read-only context shell (docs/kaish-integration.md,
 # runtime/git_tool.rs) — same rev as kaish-tools-curl above, same reasoning.
 # Default features: `textdiff` (`git diff --patch`) and no `commit`, so this
 # build links no write verbs and no `GitHooks`. See kaish-extras'
 # docs/embedding-git.md for the read-only guarantees and containment story.
-kaish-tools-git = { git = "https://github.com/tobert/kaish-extras", rev = "7954260c28536ca3d09217d854a95eff37976c87" }
+kaish-tools-git = { git = "https://github.com/tobert/kaish-extras", rev = "fb5d6cfb146b7f8cbae09cc8694d2d99439bda10" }
 
 # gitignore classification for Vfs.snapshot's `ignored` flag (docs/scenes/vfs.md)
 ignore.workspace = true
