@@ -94,7 +94,7 @@ pub(crate) fn found_by_name(planned: &[PlannedStatement], facts: &Facts) -> Vec<
     let mut runs = Vec::new();
     let mut host = false;
     for (statement, command) in commands(planned) {
-        let Runs::Host(path) = facts.runs(&command.name) else { continue };
+        let Runs::Host(path) = facts.runs_at(statement, &command.name) else { continue };
         host = true;
         if !command.name.contains('/') && !installed(&path) {
             runs.push(ProgramRun {
@@ -155,8 +155,19 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
     use crate::vfs::VfsOps;
     let is_file = async |path: &str| kernel.vfs().getattr(Path::new(path)).await.is_ok_and(|a| a.kind.is_file());
     let mut notes: Vec<String> = Vec::new();
-    for (_, command) in commands(planned) {
-        let Runs::Host(_) = facts.runs(&command.name) else { continue };
+    for (statement, command) in commands(planned) {
+        let runs = facts.runs_at(statement, &command.name);
+        if matches!(facts.paths.get(&statement), Some(None))
+            && !command.name.contains('/')
+            && matches!(runs, Runs::Host(_) | Runs::NotFound | Runs::Unresolved(_))
+        {
+            let note = format!("`{}` is looked up on a PATH not known before the run, so what it runs is not shown", word(&command.name));
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+            continue;
+        }
+        let Runs::Host(_) = runs else { continue };
         let name = base(&command.name);
         // A wrapper's own inner command is looked at in its turn; a shell's
         // and python's programs are read.
@@ -201,8 +212,8 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
 }
 
 /// Whether running `command` may change a file.
-fn may_rewrite(command: &PlannedCommand, facts: &Facts) -> bool {
-    if !matches!(facts.runs(&command.name), Runs::Host(_)) {
+fn may_rewrite(statement: usize, command: &PlannedCommand, facts: &Facts) -> bool {
+    if !matches!(facts.runs_at(statement, &command.name), Runs::Host(_)) {
         return false;
     }
     let name = base(&command.name);
@@ -230,7 +241,7 @@ pub(crate) fn rewritten_first(planned: &[PlannedStatement], facts: &Facts, runs:
                 notes.push(note);
             }
         }
-        if may_rewrite(&command, facts) {
+        if may_rewrite(statement, &command, facts) {
             earlier.get_or_insert_with(|| base(&command.name).to_string());
         }
     }

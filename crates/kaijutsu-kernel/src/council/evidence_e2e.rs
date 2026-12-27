@@ -518,3 +518,42 @@ async fn a_program_the_kernel_cannot_read_is_named() {
     assert!(not_shown(&prompt).contains(&want), "{prompt}");
     rig.finish().await;
 }
+
+/// A second host directory, mounted but not on the seat's `PATH`.
+async fn off_path(rig: &Rig, scripts: &[(&str, &str)]) -> (HostDir, String) {
+    let dir = HostDir(tempfile::tempdir().unwrap());
+    for (name, text) in scripts {
+        dir.write(name, text);
+    }
+    let root = dir.0.path().to_string_lossy().into_owned();
+    rig.d.kernel().mount(&root, crate::vfs::backends::LocalBackend::read_only(dir.0.path())).await;
+    (dir, root)
+}
+
+/// The `PATH` in force at a statement is the one its program names are found
+/// on, for what is shown, named and pinned.
+#[tokio::test]
+async fn a_program_on_a_path_the_submission_sets_is_shown_named_and_pinned() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let seat = host_seat(&rig, &PROGRAMS).await;
+    seat.write("p.pl", "print 1;\n");
+    let (other, root) = off_path(
+        &rig,
+        &[("deploy", "#!/bin/sh\necho DEPLOY-BODY\n"), ("cargo", "#!/bin/sh\necho CARGO-BODY\n"), ("runner", "\u{7f}ELF")],
+    )
+    .await;
+    for (command, name, body) in [
+        (format!("export PATH={root}; deploy"), "deploy", "DEPLOY-BODY"),
+        (format!("PATH={root} deploy"), "deploy", "DEPLOY-BODY"),
+        (format!("export PATH={root}; cargo test"), "cargo", "CARGO-BODY"),
+    ] {
+        let (check, prompt) = judged(&rig, &sent, &command).await;
+        assert!(prompt.contains(&format!("| echo {body}")), "{command}: {prompt}");
+        assert!(check.files.iter().any(|f| f.path == other.path(name)), "{command}: {check:?}");
+    }
+    let (_, prompt) = judged(&rig, &sent, &format!("export PATH={root}; runner p.pl")).await;
+    assert!(not_shown(&prompt).contains("`runner` may run p.pl, whose text is not shown"), "{prompt}");
+    let (_, prompt) = judged(&rig, &sent, "B=/nowhere; export PATH=\"$B\"; tool").await;
+    assert!(not_shown(&prompt).contains("`tool` is looked up on a PATH not known before the run"), "{prompt}");
+    rig.finish().await;
+}
