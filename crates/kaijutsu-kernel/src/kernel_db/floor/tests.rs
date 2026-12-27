@@ -141,6 +141,24 @@ fn a_database_at_the_floor_opens_unchanged() {
     }
 }
 
+/// A database from before `approval_person_asks` gains it on opening and
+/// keeps everything else.
+#[test]
+fn a_database_without_the_person_ask_table_gains_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    load(&path, FLOOR);
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch("DROP TABLE approval_person_asks").unwrap();
+    let before = kept(&raw);
+    drop(raw);
+    drop(KernelDb::open(&path).unwrap());
+    let after = Connection::open(&path).unwrap();
+    assert_eq!(after.query_row("SELECT count(*) FROM approval_person_asks", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    after.execute_batch("DROP TABLE approval_person_asks").unwrap();
+    assert_eq!(kept(&after), before);
+}
+
 /// Changes to `floor.sql` that put it below the floor, and why each is.
 const BELOW: &[(&str, &str)] = &[
     (include_str!("below/missing_marker.sql"), "the floor marker schema-floor-v1 is missing"),
