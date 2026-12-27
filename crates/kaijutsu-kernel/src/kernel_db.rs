@@ -66,6 +66,8 @@ mod documents;
 mod blocks;
 mod lineage;
 mod llm_backends;
+#[cfg(test)]
+pub(crate) mod steward_config;
 mod hosted_tools;
 mod llm_characters;
 mod approvals;
