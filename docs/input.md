@@ -69,6 +69,10 @@ and across reopens for five minutes. Digits still reflect the current
 `p` pins to the lowest free slot, `P` prompts for a slot from `0` to `9`,
 `d` demotes or unpins, and `Z` pauses or resumes. `a` archives and `c` concludes.
 
+The [dashboard timeline proposal](dashboard.md) shows how to follow
+an exchange from the Roster to a report, its tests and the discussion
+that led to it. The timeline is not available in the TUI yet.
+
 ## The vi editor and registers
 
 `vi` opens a real vi-like editor on a file or configuration block. The editor is a kernel-owned session driven through a tool-shaped surface; a client, a model, and headless tests all act as drivers of the same `EditorCore` engine (`kaijutsu-editor` crate).

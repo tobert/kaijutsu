@@ -32,10 +32,43 @@ execution provider's own timeout.
 
 ## End a turn with `kj yield`
 
-`kj yield` ends the model's turn. Send it as the only tool call of a reply,
-as one foreground `shell` command with literal arguments. Add no pipe,
-redirect, stdin, second command, or flag before `yield`. `--done`, `--blocked`,
-`--gave-up`, and `--refused` also need `builtin.turn:done`; `--inert` does not.
+**Wait** to get a result in this turn. **Yield** to end this turn.
+Neither cancels a job. A timeout returns to the caller. A successful
+`kj yield` takes effect in the turn loop without another model reply.
+Only the model's own turn can use it. To stop a running turn from
+outside it, use `kj interrupt`.
+
+If you own the work but need someone to call you back explicitly:
+
+```sh
+kj yield --inert --reason 'Waiting for the owner to pick a target'
+```
+
+This schedules no wake and sends no completion report. To report an
+outcome to the supervisor, use the `done` tool or its shell form:
+
+```sh
+kj yield --done --feedback 'Reproduced the bug. Both controls passed.'
+```
+
+`--done`, `--blocked`, `--gave-up` and `--refused` take `--feedback`
+and require `builtin.turn:done`. They use the same reporting route as
+`done`. `--inert` takes `--reason` and doesn't require that tool.
+
+A supervisor report doesn't close a tracked assignment. If you owe a
+result to `.reply-to`, send it before ending the turn. The sender and
+the supervisor may be different. See `kj drift push --help`.
+
+Both inert and reporting yields end automatic resumes for the current
+continuation chain, including earlier turns' work. If you're relying
+on a background completion to wake you, **don't yield**. End the turn
+normally where allowed. Keep the operation ID either way.
+
+Send `kj yield` as the only tool call of a reply, as one foreground
+`shell` command with literal arguments. Add no pipe, redirect, stdin,
+second command or flag before `yield`. Run `kj yield --help` alone
+for the available modes. The [dashboard proposal](dashboard.md)
+describes a separate `--wake-on` mode that isn't available yet.
 
 A yield only ends the caller's own turn, so it needs no gate key and no
 judge is asked about it. A `deny` or `ask` entry for `kj yield` in

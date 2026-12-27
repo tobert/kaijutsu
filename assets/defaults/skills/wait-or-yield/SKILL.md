@@ -9,7 +9,7 @@ description: Choose between a bounded wait, ending a turn with a way back, and h
 
 ## Make one decision before you stop
 
-Complete this sentence: "I still own ___; when ___ changes, I will ___." If you no longer own the work, report the outcome and what remains unverified through the assignment's completion route, such as `done` for a worker that has it. If you own a decision you can make now, make it first.
+Complete this sentence: "I still own ___; when ___ changes, I will ___." If you own a decision you can make now, make it first. If you owe a tracked result, check `kj drift assignments` and send it to `.reply-to` before ending the turn. `done` reports to the supervisor. It doesn't close the tracked assignment, whose sender may be someone else.
 
 | Situation | Choice |
 |---|---|
@@ -53,14 +53,19 @@ If the connection breaks after submission, mark the outcome unknown. Check the o
 
 Prefer the cheapest wake mechanism that can still fire:
 
-1. **Yield idle (0 tokens):** Once independent work is running and an event wake is armed (`done`, pending ask, `wake_on_completion: true`, or `kj drive .supervisor --if-idle`), end the turn cleanly instead of waiting in-turn.
-2. **Delta-filtered wait (bounded, inside cache TTL):** When monitoring several contexts in-turn, prefer `kj context status --supervisor . --delta --wait --timeout 180 --min-change attention` over full status polls; for peer/board replies, prefer `--adaptive` (1/1/4/4/40m backoff). Never loop short `sleep` or repeated full reads.
-3. **Zero-LLM `tick` guard (>30m / overnight):** Beyond the 30-minute continuation window, pair a slow autostart watch track (`kj transport autostart on --track '<track>'`) with a kaish `tick` script that checks delta status / asks / fill thresholds and calls `kj drive '<ctx>' --if-idle` only on real state changes (0 tokens when nothing changed).
-4. **Slim before sleeping and fence the run:** Rotate high-fill contexts with `--migrate --drop images,tool_results,thinking` before a long quiet stretch so cold wakes stay cheap. State a stop condition, a max-wake budget, and any no-push/no-deploy fence before leaving an autonomous loop running.
+1. **Let a confirmed event bring you back.** A worker's `done`, an ask assigned to you or a background completion can wake you. If relying on `wake_on_completion: true`, end the turn normally where allowed. Don't call `kj yield`.
+2. **Wait in this turn.** `kj context status --supervisor . --wait --timeout 180` returns the baseline if needed, then on later calls waits for attention. For just the changes and cursor, use `kj context status --supervisor . --delta --json | jq '{cursor,changed}'`. For one peer, use `kj wait --from` with that character's cursor.
+3. **Past the continuation window.** Arrange a confirmed pickup with an authorized owner. Don't build a wake budget from separate status checks and drives. Two overlapping checks can spend the same wake twice.
+4. **Before leaving.** Record the receipt, stop condition, wake limit and any no-push or no-deploy restriction. If the context is nearly full, plan a handoff before sleeping.
 
 ## End a turn deliberately
 
-When available, `kj yield` runs alone in a foreground shell call. Inert keeps responsibility without scheduling a wake. Reporting needs `builtin.turn:done`. Both a successful report and an inert yield end automatic resumes for the current continuation chain, including work started by earlier turns. Jobs keep running. If you rely on their wake, end the turn normally instead. It needs no gate key and never waits for approval.
+`kj yield` must be the only tool call of a reply. Use a single literal foreground shell command. Check `kj yield --help` on its own.
+
+- Keep the work without scheduling a wake: `kj yield --inert --reason 'Waiting for an explicit choice'`.
+- Return a report through `builtin.turn:done`: call `done` or use `kj yield --blocked --feedback 'Need the target revision'`. The other report modes are `--done`, `--gave-up` and `--refused`.
+
+Both an inert yield and a successful report end automatic resumes for the current continuation chain, including earlier turns' work. Jobs keep running. A yield never waits for approval. If refused, the turn continues.
 
 ## Rehearsal
 
