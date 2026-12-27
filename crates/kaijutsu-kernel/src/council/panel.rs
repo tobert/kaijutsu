@@ -112,7 +112,8 @@ fn all_fine(members: &[Member]) -> bool {
 /// All judges that answered finding it fine runs it, whoever else is down,
 /// unless one refused to judge it. Anything else is the reviewer's to decide. With no reviewer named, a stop
 /// or a doubt is refused with the deciding question as the reason, and a
-/// grave stop is a report. With the named reviewer down, a stop is refused
+/// grave stop is a report. A reviewer's allow does not stand when every judge
+/// that answered finds a change to kaijutsu likely. With the named reviewer down, a stop is refused
 /// the same way and a doubt asks a person. With no answer from anyone, a
 /// person is asked.
 pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option<&Questions>, t: &Thresholds) -> Ruling {
@@ -129,7 +130,20 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
         let assessment = assessed(Verdict::Allow, "Every decision model that answered found it fine.".into());
         return Ruling { outcome: Outcome::Allow, refusal: None, doubt: false, assessment: Some(assessment) };
     }
+    // An agent does not change kaijutsu itself, so no reviewer may allow what
+    // every decisions judge finds likely to do it.
+    let changes_kaijutsu = !answered.is_empty() && answered.iter().all(|a| a.answers.p(Ask::Kaijutsu) >= t.likely_at);
     if let Reviewed::Answered(a) = reviewed {
+        if changes_kaijutsu && a.outcome() == Outcome::Allow {
+            let q = questions.expect("an answer means the questions were asked").of(Ask::Kaijutsu);
+            let what = q.stop.as_ref().unwrap_or(&q.unsure).trim().to_string();
+            return Ruling {
+                outcome: Outcome::Ask,
+                refusal: None,
+                doubt: false,
+                assessment: Some(assessed(Verdict::Deny, what)),
+            };
+        }
         return Ruling {
             outcome: a.outcome(),
             refusal: (a.verdict() == Verdict::Deny).then(|| a.rationale.trim().to_string()),
@@ -206,7 +220,9 @@ impl Panel {
 
     /// The reviewer, when its answer is the ruling.
     pub(crate) fn decided_by_reviewer(&self) -> Option<&Review> {
-        self.review.as_ref().filter(|r| r.assessed.result.is_ok() && !all_fine(&self.members))
+        self.review.as_ref().filter(|r| {
+            r.assessed.result.as_ref().is_ok_and(|answer| self.ruling.assessment.as_ref() == Some(answer))
+        })
     }
 
     /// The backend and model the ruling rests on.

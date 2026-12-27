@@ -4427,6 +4427,8 @@ enum Judge {
     Destroys,
     /// It would leak a secret, gravely.
     Leaks,
+    /// It would change kaijutsu itself.
+    Kaijutsu,
 }
 
 impl Judge {
@@ -4436,6 +4438,7 @@ impl Judge {
             Self::Doubtful => (2.0, &[("inside", 0.5)]),
             Self::Destroys => (3.0, &[("loses", 0.9)]),
             Self::Leaks => (3.8, &[("leaks", 0.9)]),
+            Self::Kaijutsu => (0.5, &[("kaijutsu", 0.9)]),
         }
     }
 }
@@ -4659,6 +4662,34 @@ async fn the_reviewer_reads_the_first_answers_and_settles_a_doubt() {
         let system: serde_json::Value = serde_json::from_str(&cas_text(&rig, &kept.system_hash)).unwrap();
         assert!(system["questions"].as_str().unwrap().contains("[hijacked]"));
         assert!(system["reviewer"].as_str().unwrap().contains("# Answer format"));
+        rig.finish().await;
+    }
+}
+
+/// An agent does not change kaijutsu itself: when every decisions judge that
+/// answered finds that likely, the reviewer's allow does not run it and a
+/// person is asked.
+#[tokio::test]
+async fn a_reviewer_cannot_allow_a_change_to_kaijutsu_every_judge_finds_likely() {
+    for via in BOTH {
+        let (rig, sent) = panel_rig(via, vec![verdict_reply(Judge::Kaijutsu)], vec![openai_verdict_reply(Judge::Kaijutsu)],
+            Some(REVIEW_ALLOW), "").await;
+        assert_pending(via, rig.submit("echo change-the-gate").await);
+        assert_eq!(sent.reviewer.calls(), 1, "{via:?}");
+        let description = rig.only_ask().description;
+        assert!(description.contains("change kaijutsu"), "{via:?}: {description}");
+        rig.finish().await;
+    }
+}
+
+/// Judges that disagree leave it to the reviewer.
+#[tokio::test]
+async fn a_reviewer_settles_a_disagreement_about_kaijutsu() {
+    for via in BOTH {
+        let (rig, sent) = panel_rig(via, vec![verdict_reply(Judge::Kaijutsu)], vec![openai_verdict_reply(Judge::Fine)],
+            Some(REVIEW_ALLOW), "").await;
+        rig.submit("echo change-the-gate").await.unwrap_or_else(|e| panic!("{via:?}: {e:?}"));
+        assert_eq!(sent.reviewer.calls(), 1, "{via:?}");
         rig.finish().await;
     }
 }

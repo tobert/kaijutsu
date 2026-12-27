@@ -251,7 +251,10 @@ reviewer = "flash-guardian"    # decides what they do not all find fine
 All that answer finding it fine: run, and the reviewer is not asked. Anything
 else goes to the reviewer, which reads the policy, its role profile, the
 evidence, and a `# First judges` section with what each decisions judge
-answered. Its answer decides.
+answered. Its answer decides, with one exception: an agent does not change
+kaijutsu itself. When every decisions judge that answered finds `kaijutsu`
+likely, the reviewer's allow does not run the command and a person is asked.
+When they disagree on it, the reviewer decides.
 
 | What is down | What happens |
 |---|---|
