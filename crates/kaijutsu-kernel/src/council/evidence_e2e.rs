@@ -557,3 +557,26 @@ async fn a_program_on_a_path_the_submission_sets_is_shown_named_and_pinned() {
     assert!(not_shown(&prompt).contains("`tool` is looked up on a PATH not known before the run"), "{prompt}");
     rig.finish().await;
 }
+
+/// A variable that changes what runs is shown and pinned; the context's other
+/// variables are named without their values.
+#[tokio::test]
+async fn variables_that_change_what_runs_are_shown_and_the_rest_are_named() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let _dir = host_seat(&rig, &PROGRAMS).await;
+    let changing = ["RUSTC", "RUSTC_WORKSPACE_WRAPPER", "MAKEFILES", "HOME", "GIT_CONFIG_PARAMETERS"];
+    for name in changing {
+        rig.set_env(name, "/work/changed");
+    }
+    rig.set_env("EDITION", "OTHER-VALUE");
+    rig.set_env("REGION", "OTHER-VALUE");
+    let (check, prompt) = judged(&rig, &sent, "cargo test").await;
+    let resolved = section(&prompt, "# Resolved by the kernel");
+    for name in changing {
+        assert!(resolved.contains(&format!("  {name}=\"/work/changed\"")), "{name}: {prompt}");
+        assert!(check.values.contains(&(name.to_string(), Some("/work/changed".into()))), "{name}: {check:?}");
+    }
+    assert!(resolved.contains("other variables set, values not shown: EDITION, REGION"), "{prompt}");
+    assert!(!prompt.contains("OTHER-VALUE"), "{prompt}");
+    rig.finish().await;
+}

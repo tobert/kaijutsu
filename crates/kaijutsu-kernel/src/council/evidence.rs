@@ -423,6 +423,10 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_sh
     listed.extend(more);
     let loaders = unseen::LOADER_VARIABLES.into_iter().filter(|name| facts.env.contains_key(*name));
     listed.extend(loaders.filter(|loader| !named(planned).contains(loader)));
+    // Every other variable is named, so a setting nothing here lists is not
+    // missed altogether. `PWD` is the working directory, stated above.
+    let mut others: Vec<&str> = facts.env.keys().map(String::as_str).filter(|name| *name != "PWD" && !listed.contains(name)).collect();
+    others.sort_unstable();
     for name in listed {
         let value = match facts.env.get(name) {
             Some(value) => {
@@ -440,6 +444,14 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, read: &[String], not_sh
         };
         let changes = if set.contains(name) { " (the submission also sets it)" } else { "" };
         out.push_str(&format!("  {}{value}{changes}\n", word(name)));
+    }
+    if !others.is_empty() {
+        let names: Vec<String> = others.iter().take(unseen::OTHERS_NAMED).map(|name| word(name)).collect();
+        out.push_str(&format!("other variables set, values not shown: {}\n", names.join(", ")));
+        let unnamed = others.len().saturating_sub(unseen::OTHERS_NAMED);
+        if unnamed > 0 {
+            not_shown.push(format!("the names of {unnamed} more variables"));
+        }
     }
     if let Some(git) = &facts.git {
         out.push_str(&format!("git repository: {}\n", word(&git.repo)));

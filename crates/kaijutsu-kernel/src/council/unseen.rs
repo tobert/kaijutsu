@@ -17,19 +17,23 @@ use super::quote::{self, word};
 use super::shell_case::{Facts, Runs, and_wrapped};
 use crate::runtime::python_tool::python_argv;
 
-/// Variables that make a program load code or run another program. Each is
-/// shown when set, and held to what was judged whether set or not.
-pub(crate) const LOADER_VARIABLES: [&str; 33] = [
+/// Variables that change what a program loads or runs. Each is shown when
+/// set, and held to what was judged whether set or not.
+pub(crate) const LOADER_VARIABLES: [&str; 38] = [
     "BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS", "PROMPT_COMMAND", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
     "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "NODE_OPTIONS", "NODE_PATH", "PERL5OPT",
     "PERL5LIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "GIT_SSH", "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_COUNT", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "RUSTC_WRAPPER",
+    "GIT_CONFIG_COUNT", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "RUSTC_WRAPPER", "RUSTC", "RUSTC_WORKSPACE_WRAPPER", "MAKEFILES", "HOME",
+    "GIT_CONFIG_PARAMETERS",
 ];
 
 /// Variables read by shown scripts that are listed before the rest are only
 /// counted.
 pub(crate) const READ_LISTED: usize = 32;
+
+/// Names of other set variables listed before the rest are only counted.
+pub(crate) const OTHERS_NAMED: usize = 64;
 
 /// Programs that take a file as data and do not run it.
 const TAKES_DATA: [&str; 56] = [
