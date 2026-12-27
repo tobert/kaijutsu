@@ -516,7 +516,7 @@ pub(crate) async fn judge(
     if let Err(cause) = super::guardian::within_prompt_cap("", &evidence) {
         return judged.missed(started, cause);
     }
-    let questions = super::questions::load(kernel).await;
+    let questions = super::questions::load(kernel).await.map(|loaded| loaded.questions);
     if let Err(why) = &questions {
         tracing::warn!(target: "kaijutsu::council", error = %why, "the decisions judges cannot be asked");
     }

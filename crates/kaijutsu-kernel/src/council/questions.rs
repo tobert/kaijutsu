@@ -207,21 +207,36 @@ impl Answers {
     }
 }
 
-/// The question set as it stands at [`QUESTIONS_PATH`]. `Err` names the file
-/// and how to restore it.
-pub(crate) async fn load(kernel: &crate::Kernel) -> Result<Questions, String> {
+/// The question set in use, and how to install the file when there is none.
+#[derive(Debug)]
+pub(crate) struct Loaded {
+    pub(crate) questions: Questions,
+    /// Why the shipped questions are in use.
+    pub(crate) missing: Option<String>,
+}
+
+/// The question set as it stands at [`QUESTIONS_PATH`]. With no file there the
+/// shipped questions are used, since an installed config directory is not
+/// seeded again. `Err` names a file that does not load and how to restore it.
+pub(crate) async fn load(kernel: &crate::Kernel) -> Result<Loaded, String> {
     use crate::vfs::VfsOps as _;
     let path = kaijutsu_types::paths::config_path(QUESTIONS_PATH);
-    kernel
-        .vfs()
-        .read_all(std::path::Path::new(&path))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| String::from_utf8(bytes).map_err(|e| format!("not valid UTF-8: {e}")))
-        .and_then(|text| Questions::parse(&text))
-        .map_err(|why| {
-            format!("the judge's questions {path} could not be loaded ({why}); `kj config reset '{QUESTIONS_PATH}'` restores the shipped ones")
-        })
+    let refused = |why: String| {
+        format!("the judge's questions {path} could not be loaded ({why}); `kj config reset '{QUESTIONS_PATH}'` restores the shipped ones")
+    };
+    let (text, missing) = match kernel.vfs().read_all(std::path::Path::new(&path)).await {
+        Ok(bytes) => (String::from_utf8(bytes).map_err(|e| refused(format!("not valid UTF-8: {e}")))?, None),
+        Err(e) if e.is_not_found() || matches!(e, crate::vfs::VfsError::NoMountPoint(_)) => {
+            let notice = format!(
+                "{path} is not installed, so the judges ask the shipped questions; \
+                 `kj config reset '{QUESTIONS_PATH}'` installs the file"
+            );
+            tracing::warn!(target: "kaijutsu::council", "{notice}");
+            (crate::config_seed::DEFAULT_COUNCIL_QUESTIONS.to_string(), Some(notice))
+        }
+        Err(e) => return Err(refused(e.to_string())),
+    };
+    Ok(Loaded { questions: Questions::parse(&text).map_err(refused)?, missing })
 }
 
 #[cfg(test)]

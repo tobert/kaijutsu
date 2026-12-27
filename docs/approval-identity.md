@@ -198,9 +198,11 @@ a long policy, so it is asked the set in
 
 Each question is complete by itself, since a model is shown no name, and the
 file also holds what yes and no mean and the sentences the gate answers with.
-A file that does not load fails `kj gate check`, and until it does no
-decisions judge can allow anything. `kj config reset
-council/questions.toml` restores it.
+With no file, the judges ask the shipped questions, and `kj gate check` and
+the log say so: an installed config directory is not seeded again. A file
+that does not load fails `kj gate check`, and until it does no decisions
+judge can allow anything. `kj config reset council/questions.toml` installs
+or restores it.
 
 #### Combining the answers
 

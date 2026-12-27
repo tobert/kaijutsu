@@ -427,9 +427,10 @@ impl KjDispatcher {
         };
         // A question set that does not load leaves every decisions judge
         // unable to answer, so it fails the check as a bad file does.
-        if let Err(e) = crate::council::questions::load(self.kernel()).await {
-            return KjResult::Err(format!("kj gate check: {e}"));
-        }
+        let shipped_questions = match crate::council::questions::load(self.kernel()).await {
+            Ok(loaded) => loaded.missing,
+            Err(e) => return KjResult::Err(format!("kj gate check: {e}")),
+        };
         if let Some(why) = cfg.guardian_config().thresholds_refused {
             return KjResult::Err(format!("kj gate check: {why}"));
         }
@@ -533,6 +534,7 @@ impl KjDispatcher {
         if !nobody.is_empty() {
             msg.push_str(&format!("\nwarning: sections applying to nobody: {}", nobody.join(", ")));
         }
+        guardian_warnings.extend(shipped_questions);
         for w in &guardian_warnings {
             msg.push_str(&format!("\nwarning: {w}"));
         }
@@ -660,7 +662,7 @@ impl KjDispatcher {
             false => Default::default(),
         };
         let questions = match decisions {
-            true => Some(crate::council::questions::load(self.kernel()).await?),
+            true => Some(crate::council::questions::load(self.kernel()).await?.questions),
             false => None,
         };
         // The system text of a chat judge: the bound one, or the reviewer.
@@ -1141,6 +1143,27 @@ mod tests {
         let bad = d.dispatch(&check, &caller).await;
         assert!(!bad.is_ok(), "{}", bad.message());
         assert!(bad.message().contains("questions.toml") && bad.message().contains("kj config reset"), "{}", bad.message());
+    }
+
+    /// A missing question file passes the check, which says the shipped
+    /// questions are in use and how to install the file.
+    #[tokio::test]
+    async fn gate_check_says_when_the_shipped_questions_are_in_use() {
+        use crate::vfs::VfsOps;
+        let (d, caller) = with_gate_toml(b"").await;
+        let path = kaijutsu_types::paths::config_path(crate::council::questions::QUESTIONS_PATH);
+        let path = std::path::Path::new(&path);
+        if d.kernel().vfs().getattr(path).await.is_ok() {
+            d.kernel().vfs().unlink(path).await.unwrap();
+        }
+        let missing = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(missing.is_ok(), "{}", missing.message());
+        let message = missing.message();
+        assert!(message.contains("shipped questions") && message.contains("kj config reset 'council/questions.toml'"), "{message}");
+        let installed = d.dispatch(&argv(&["config", "reset", "council/questions.toml"]), &caller).await;
+        assert!(installed.is_ok(), "{}", installed.message());
+        let checked = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(!checked.message().contains("shipped questions"), "{}", checked.message());
     }
 
     #[tokio::test]

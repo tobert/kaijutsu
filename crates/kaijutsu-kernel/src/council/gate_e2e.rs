@@ -4716,6 +4716,26 @@ async fn likely_loss_with_some_chance_of_severe_harm_goes_to_the_reviewer() {
     }
 }
 
+/// An install that predates the questions file has none. The judges ask the
+/// shipped questions; a file that does not load still asks them nothing.
+#[tokio::test]
+async fn a_missing_questions_file_asks_the_shipped_questions() {
+    use crate::vfs::VfsOps;
+    let path = std::path::Path::new("/config/kernel/council/questions.toml");
+    for via in BOTH {
+        let (rig, seen) = decisions_rig(via, vec![verdict_reply(Judge::Fine)]).await;
+        let vfs = rig.d.kernel().vfs();
+        if vfs.getattr(path).await.is_ok() {
+            vfs.unlink(path).await.unwrap();
+        }
+        rig.submit("echo after-an-upgrade").await.unwrap_or_else(|e| panic!("{via:?}: {e:?}"));
+        assert_eq!(calls(&seen), 1, "{via:?}");
+        let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
+        assert!(body["questions"]["kaijutsu"].is_object(), "{via:?}: {body}");
+        rig.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn a_reviewer_deny_refuses_with_its_reason() {
     for via in BOTH {
