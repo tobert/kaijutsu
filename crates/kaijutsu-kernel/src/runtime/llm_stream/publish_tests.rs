@@ -1051,6 +1051,17 @@ async fn yield_turn_in_epoch(
     origin: TurnOrigin, grant_done: bool, first: Vec<StreamEvent>, expected_requests: usize,
     expected_report: Option<&str>, superseded: bool, gate: YieldGate,
 ) -> Vec<kaijutsu_types::BlockSnapshot> {
+    yield_turn_with_evidence(origin, grant_done, first, expected_requests, expected_report, superseded, gate)
+        .await.0
+}
+
+/// [`yield_turn_in_epoch`], also returning the kernel and context so a test
+/// can assert what the turn wrote outside the block log (asks, approvals,
+/// receipts, continuation state).
+async fn yield_turn_with_evidence(
+    origin: TurnOrigin, grant_done: bool, first: Vec<StreamEvent>, expected_requests: usize,
+    expected_report: Option<&str>, superseded: bool, gate: YieldGate,
+) -> (Vec<kaijutsu_types::BlockSnapshot>, Arc<Kernel>, ContextId) {
     use crate::kj::test_helpers::{install_rc_script_file, perform_with_rc_dir, register_rooted_context,
         test_dispatcher_persistent, test_reviewer_principal};
     use crate::mcp::{Capability, ContextToolBinding, InstanceId, InstancePolicy};
@@ -1158,7 +1169,7 @@ async fn yield_turn_in_epoch(
         assert_eq!(asks.len(), 1, "{asks:?}");
         assert!(command.is_some() && asks[0].exec_source == command, "{asks:?}");
         assert_eq!(sent.lock().len(), expected_requests, "wrong number of model requests");
-        return documents.block_snapshots(ctx).unwrap();
+        return (documents.block_snapshots(ctx).unwrap(), kernel, ctx);
     }
     let finished = tokio::time::timeout(std::time::Duration::from_secs(10), turn).await;
     if gate == YieldGate::NarrowAllow && expected_requests == 1 && finished.is_ok() {
@@ -1215,7 +1226,7 @@ async fn yield_turn_in_epoch(
         .map(|b| b.content.as_str()).collect();
     assert_eq!(reports, expected_report.into_iter().collect::<Vec<_>>());
     assert_eq!(blocks.iter().any(|b| b.content == "still usable"), expected_requests == 2);
-    blocks
+    (blocks, kernel, ctx)
 }
 
 async fn rejected_yield_under_ask(grant_done: bool, commands: &[&str], gate: YieldGate) {
@@ -1397,6 +1408,72 @@ async fn yield_mixed_spoofed_denied_and_invalid_calls_leave_the_turn_usable() {
             }
         }
     }).await;
+}
+
+// An unsupported flag can fail before reaching the gate. Check the caller's
+// next inference and the absence of effects, not which layer refused it.
+// These controls do not prove a successful registration is atomic.
+#[tokio::test]
+async fn refused_wake_requests_leave_the_turn_usable_without_side_effects() {
+    tokio::task::LocalSet::new().run_until(async {
+        // Normal yield-permitted gate: refusal here must come from the
+        // request itself, not from a blanket ask policy.
+        let prohibited = [
+            "kj yield --wake-on '@actors' --expires 2h --inert --reason wait",
+            "kj yield --wake-on '@actors' --expires 2h --done --feedback checked",
+            "kj yield --wake-on '@actors'",
+            "kj yield --wake-on '@actors' --since not-a-cursor --expires 2h",
+            // The binding grants shell and builtin.turn:done, not a separate
+            // wake authority; a wake can spend inference and needs one.
+            "kj yield --wake-on '@actors' --expires 2h",
+            // A recurring budget and long window need their own authorization.
+            "kj yield --wake-on '@actors' --expires 8h --max-wakes 6",
+        ];
+        for command in prohibited {
+            let (blocks, kernel, ctx) = yield_turn_with_evidence(TurnOrigin::Interactive, true,
+                yield_shell_batch(&[command]), 2, None, false, YieldGate::Allow).await;
+            assert_refused_wake_is_quiet(&kernel, ctx, &blocks, command, "allow");
+        }
+        // An ask policy must not turn the refusal into an executable ask.
+        let command = "kj yield --wake-on '@actors' --expires 2h";
+        let (blocks, kernel, ctx) = yield_turn_with_evidence(TurnOrigin::Interactive, true,
+            yield_shell_batch(&[command]), 2, None, false, YieldGate::AskYield).await;
+        assert_refused_wake_is_quiet(&kernel, ctx, &blocks, command, "ask");
+    }).await;
+}
+
+fn assert_refused_wake_is_quiet(
+    kernel: &Kernel, ctx: ContextId, blocks: &[kaijutsu_types::BlockSnapshot],
+    command: &str, gate: &str,
+) {
+    let results: Vec<_> = blocks.iter().filter(|b| b.kind == BlockKind::ToolResult).collect();
+    let [result] = results.as_slice() else { panic!("{command} under {gate}: {results:?}") };
+    assert!(result.is_error && result.status != Status::Waiting,
+        "{command} under {gate}: a refused wake must not wait or succeed: {result:?}");
+    assert!(result.content.contains("kj yield"),
+        "{command} under {gate}: the refusal must name the command: {}", result.content);
+    assert!(blocks.iter().any(|b| b.content == "still usable"),
+        "{command} under {gate}: the later sentinel was not delivered");
+    assert!(!blocks.iter().any(|b| b.kind == BlockKind::Text && b.content.starts_with("report:")),
+        "{command} under {gate}: the wake request staged a report: {blocks:?}");
+    let user_prompts: Vec<_> = blocks.iter()
+        .filter(|b| b.kind == BlockKind::Text && b.role == Role::User)
+        .map(|b| b.content.as_str()).collect();
+    assert_eq!(user_prompts, ["review this"],
+        "{command} under {gate}: the wake request wrote a prompt: {blocks:?}");
+    assert!(!blocks.iter().any(|b| b.kind == BlockKind::Notification),
+        "{command} under {gate}: the wake request wrote a notice: {blocks:?}");
+    let (unresolved, history, epoch) = {
+        let db = kernel.kernel_db().lock();
+        (db.list_unresolved_asks().unwrap(),
+         approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap(),
+         db.continuation_epoch(ctx).unwrap())
+    };
+    assert!(unresolved.is_empty(), "{command} under {gate}: opened an ask: {unresolved:?}");
+    assert!(history.is_empty(), "{command} under {gate}: recorded an approval: {history:?}");
+    assert!(kernel.shell_operations().list_for_context(ctx).unwrap().is_empty(),
+        "{command} under {gate}: recorded a shell receipt");
+    assert!(epoch.is_some(), "{command} under {gate}: closed the continuation chain");
 }
 
 /// An autonomous turn in a context offered `done`, as `kj drive` starts one.
