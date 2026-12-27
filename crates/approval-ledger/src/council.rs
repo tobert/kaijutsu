@@ -862,36 +862,49 @@ pub struct ReplayEvidenceRow {
     pub recorded_outcome: String,
     pub created_at: i64,
     pub evidence: CouncilEvidence,
-    /// `"allowed"` or `"denied"` when a human decided the linked ask; `None` otherwise.
+    /// `"allowed"` or `"denied"` when a person decided the linked ask; `None` otherwise.
     pub human_status: Option<String>,
+    /// The context whose submission was judged.
+    pub context_id: Vec<u8>,
 }
 
 /// List recent model-judge decisions with CAS evidence, newest first.
-/// When `labeled_only` is true, returns only decisions whose linked ask has a
-/// human `allowed` or `denied` decision (`auto_reason IS NULL`).
+/// When `labeled_only` is true, returns only decisions whose linked ask one of
+/// `people` allowed or denied. An answer by anyone else, or by a rule
+/// (`auto_reason`), is no label: the ledger does not know who is a person.
 pub fn list_replay_evidence(
     conn: &Connection,
     since_ms: Option<i64>,
     labeled_only: bool,
     limit: u32,
+    people: &[Vec<u8>],
 ) -> Result<Vec<ReplayEvidenceRow>> {
-    let mut stmt = conn.prepare(
+    let people_in = match people.is_empty() {
+        true => "0".to_string(),
+        false => format!("a.decided_by IN ({})", (4..4 + people.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ")),
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT d.decision_id, d.request_id, d.spec_name, d.engine, d.server_model,
                 d.outcome, d.created_at,
                 e.system_hash, e.prompt_hash, e.reply_hash, e.served_model,
-                a.status
+                a.status, d.context_id
            FROM council_evidence e
            JOIN council_decisions d ON d.decision_id = e.decision_id
            LEFT JOIN approvals a ON a.request_id = d.request_id
                                 AND a.auto_reason IS NULL
                                 AND a.status IN ('allowed', 'denied')
+                                AND {people_in}
           WHERE (?1 IS NULL OR d.created_at >= ?1)
             AND (?2 = 0 OR a.status IS NOT NULL)
           ORDER BY d.created_at DESC
-          LIMIT ?3",
-    )?;
+          LIMIT ?3"
+    ))?;
+    let labeled = i64::from(labeled_only);
+    let limit = i64::from(limit);
+    let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&since_ms, &labeled, &limit];
+    bound.extend(people.iter().map(|person| person as &dyn rusqlite::ToSql));
     let rows = stmt
-        .query_map(params![since_ms, i64::from(labeled_only), i64::from(limit)], |row| {
+        .query_map(bound.as_slice(), |row| {
             Ok(ReplayEvidenceRow {
                 decision_id: row.get(0)?,
                 request_id: row.get(1)?,
@@ -907,6 +920,7 @@ pub fn list_replay_evidence(
                     served_model: row.get(10)?,
                 },
                 human_status: row.get(11)?,
+                context_id: row.get(12)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

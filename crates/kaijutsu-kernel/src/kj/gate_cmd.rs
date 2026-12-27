@@ -79,6 +79,11 @@ enum GateCommand {
         /// the scripts, and is not rebuilt.
         #[arg(long)]
         older: bool,
+        /// Also replay cases recorded in the older evidence format, put into
+        /// today's sections. What was not recorded then is named under
+        /// `# Not shown`, so its agreement is not comparable with the rest.
+        #[arg(long, conflicts_with = "older")]
+        convert: bool,
         /// Override the policy file (VFS path, e.g. /config/kernel/council/guardian.md).
         #[arg(long, value_name = "PATH")]
         policy: Option<String>,
@@ -127,14 +132,14 @@ impl KjDispatcher {
                 self.gate_status(context.as_deref(), character.as_deref(), caller).await
             }
             GateCommand::Check { path } => self.gate_check(path.as_deref()).await,
-            GateCommand::Replay { guardian, model, chain, older, policy, profile, with_vibe, limit, since, all } => {
+            GateCommand::Replay { guardian, model, chain, older, convert, policy, profile, with_vibe, limit, since, all } => {
                 if let Err(denied) =
                     self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "gate replay")
                 {
                     return denied;
                 }
                 self.gate_replay(
-                    Replayed { guardian, model, chain, older, policy, profile, with_vibe, limit, since, include_unlabeled: all },
+                    Replayed { guardian, model, chain, older, convert, policy, profile, with_vibe, limit, since, include_unlabeled: all },
                     caller.inv.context_id,
                 )
                 .await
@@ -665,24 +670,31 @@ impl KjDispatcher {
             true => Some(crate::council::questions::load(self.kernel()).await?.questions),
             false => None,
         };
-        // The system text of a chat judge: the bound one, or the reviewer.
-        let system = if let Some(path) = args.policy.as_deref() {
-            Some(Ok(format!("{}\n\n{}", self.policy_override(path).await?, crate::council::guardian::ANSWER_FORMAT)))
-        } else if decisions {
-            panel::reviewer_system(self.kernel(), &cfg, &bench).await
-        } else {
-            let name = profile.as_deref().or(args.guardian.as_deref());
-            let policy = crate::council::guardian::load_policy(self.kernel(), "guardian", name).await?;
-            Some(Ok(format!("{policy}\n\n{}", crate::council::guardian::ANSWER_FORMAT)))
+        // A `--policy` file stands for every case. Otherwise the system text
+        // is read for each case, with its seat's role profile.
+        let overridden = match args.policy.as_deref() {
+            Some(path) => Some(Ok(format!("{}\n\n{}", self.policy_override(path).await?, crate::council::guardian::ANSWER_FORMAT))),
+            None => None,
         };
 
-        let rows = approval_ledger::council::list_replay_evidence(
-            self.kernel_db().lock().conn_for_ledger(),
-            since_ms,
-            !args.include_unlabeled,
-            args.limit,
-        )
-        .map_err(|e| e.to_string())?;
+        let rows = {
+            let db = self.kernel_db().lock();
+            let people: Vec<Vec<u8>> = db
+                .list_characters(true)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|sheet| sheet.root)
+                .map(|sheet| sheet.principal_id.as_bytes().to_vec())
+                .collect();
+            approval_ledger::council::list_replay_evidence(
+                db.conn_for_ledger(),
+                since_ms,
+                !args.include_unlabeled,
+                args.limit,
+                &people,
+            )
+            .map_err(|e| e.to_string())?
+        };
 
         let against = match args.chain {
             true => format!(
@@ -701,6 +713,7 @@ impl KjDispatcher {
         let origin = context.map(crate::llm::session::Origin::context);
 
         let (mut replayed, mut older, mut labeled, mut agreed) = (0usize, 0usize, 0usize, 0usize);
+        let (mut converted, mut unconverted) = (0usize, 0usize);
         let (mut false_allows, mut false_stops, mut misses, mut needed_reviewer) = (0usize, 0usize, 0usize, 0usize);
         let mut elapsed = std::time::Duration::ZERO;
         let mut mismatches = Vec::new();
@@ -712,9 +725,17 @@ impl KjDispatcher {
                 .and_then(|hash| self.kernel().cas().retrieve(&hash).ok().flatten())
                 .and_then(|bytes| String::from_utf8(bytes).ok());
             let current = prompt.as_ref().is_none_or(|p| p.starts_with("# Stated bounds"));
+            let mut prompt = prompt;
             if !current {
                 older += 1;
-                if !args.older {
+                if args.convert {
+                    let Some(sections) = prompt.as_deref().and_then(convert_earlier) else {
+                        unconverted += 1;
+                        continue;
+                    };
+                    converted += 1;
+                    prompt = Some(sections);
+                } else if !args.older {
                     continue;
                 }
             }
@@ -727,6 +748,26 @@ impl KjDispatcher {
                     "detail": "the recorded evidence is not in the CAS",
                 }));
                 continue;
+            };
+
+            // Masked as evidence is masked today, whatever masked it then.
+            let prompt = crate::council::secrets::mask_text(&prompt);
+            let mut cfg = cfg.clone();
+            let seat = ContextId::try_from_slice(&row.context_id)
+                .and_then(|context| gate_policy::performer_of(&self.kernel_db().lock(), Some(context)).ok().flatten());
+            if profile.is_none()
+                && let Some(seat) = gate_cfg.guardian_for(seat.as_ref())
+            {
+                cfg.profile = seat.profile;
+            }
+            let system = match &overridden {
+                Some(system) => Some(system.clone()),
+                None if decisions => panel::reviewer_system(self.kernel(), &cfg, &bench).await,
+                None => {
+                    let name = cfg.profile.as_deref().or(args.guardian.as_deref());
+                    let policy = crate::council::guardian::load_policy(self.kernel(), "guardian", name).await?;
+                    Some(Ok(format!("{policy}\n\n{}", crate::council::guardian::ANSWER_FORMAT)))
+                }
             };
 
             let started = std::time::Instant::now();
@@ -824,9 +865,10 @@ impl KjDispatcher {
             }
         ));
         if older > 0 {
-            let what = match args.older {
-                true => "replayed on their stored text",
-                false => "skipped; --older replays their stored text",
+            let what = match (args.older, args.convert) {
+                (_, true) => format!("{converted} converted and replayed, {unconverted} could not be read and were skipped"),
+                (true, false) => "replayed on their stored text".to_string(),
+                (false, false) => "skipped; --convert puts them into today's sections, --older replays their stored text".to_string(),
             };
             lines.push(format!(
                 "{older} of {} recorded cases predate the stated bounds, the resolved facts and the scripts, and are \
@@ -852,6 +894,7 @@ impl KjDispatcher {
             "with_vibe": decisions && args.with_vibe,
             "recorded": rows.len(),
             "older": older,
+            "converted": converted,
             "replayed": replayed,
             "labeled": labeled,
             "agreed": agreed,
@@ -869,12 +912,54 @@ impl KjDispatcher {
     }
 }
 
+/// Evidence recorded before the sections, put into them: the transcript and
+/// its trust marks, the planned action and each program's text as they were
+/// stored. What was not recorded is said, never made up. `None` when the text
+/// is not that format.
+fn convert_earlier(stored: &str) -> Option<String> {
+    use crate::council::evidence::untrusted;
+    const TRANSCRIPT: &str = "# Transcript: opening prompt and supervisor instruction first when present, then recent blocks oldest first. One JSON object per block\n\n";
+    const ACTION: &str = "\n\n# The planned action\n\n";
+    let (_, rest) = stored.split_once(TRANSCRIPT)?;
+    let (transcript, rest) = rest.split_once(ACTION)?;
+    let mut values = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+    let serde_json::Value::Object(mut action) = values.next()?.ok()? else { return None };
+    let programs = rest[values.byte_offset()..].strip_suffix(crate::council::guardian::CLOSING)?.trim();
+    let serde_json::Value::String(command) = action.remove("command")? else { return None };
+    let recorded = serde_json::to_string_pretty(&action).ok()?;
+    let mut not_shown = vec![
+        "converted from evidence recorded in an earlier form".to_string(),
+        "the stated bounds, the recent commands and any stdin were not recorded".to_string(),
+        "the transcript's trusted marks come from an earlier rule that trusted any author but the performer".to_string(),
+        "the workspace instruction file sent then is left out, as it is no longer sent".to_string(),
+    ];
+    let scripts = match programs.is_empty() {
+        true => Vec::new(),
+        false => {
+            not_shown.push("the programs are shown together, as they were recorded".to_string());
+            vec![format!("# Script: as recorded\n\n{}", untrusted(programs))]
+        }
+    };
+    let not_shown: String = not_shown.iter().map(|item| format!("- {item}\n")).collect();
+    let sections = crate::council::guardian::Sections {
+        bounds: "# Stated bounds\n\nnot recorded\n".to_string(),
+        transcript: format!("# Transcript\n\n{transcript}\n"),
+        recent: "# Recent commands\n\nnot recorded\n".to_string(),
+        submission: format!("# Submission\n\ncommand:\n{}", untrusted(&command)),
+        resolved: format!("# Resolved by the kernel\n\nAs recorded then:\n{}", untrusted(&recorded)),
+        scripts,
+        not_shown: Some(format!("# Not shown\n\n{not_shown}")),
+    };
+    Some(sections.join())
+}
+
 /// What `kj gate replay` was asked to do.
 struct Replayed {
     guardian: Option<String>,
     model: Option<String>,
     chain: bool,
     older: bool,
+    convert: bool,
     policy: Option<String>,
     profile: Option<String>,
     with_vibe: bool,
@@ -906,6 +991,16 @@ mod tests {
     use crate::kj::test_helpers::{register_context, test_dispatcher_rc, test_reviewer_principal};
     use crate::kj::test_helpers::argv;
     use crate::kj::test_helpers::character_row;
+    use std::sync::Arc;
+
+    /// A live character in the `coder` rc directory that is not a person.
+    fn coder_named(d: &crate::kj::KjDispatcher, name: &str) -> kaijutsu_types::PrincipalId {
+        let id = kaijutsu_types::PrincipalId::new();
+        let mut row = character_row(id, name);
+        row.rc_dir = Some("coder".into());
+        d.kernel_db().lock().insert_character(&row).unwrap();
+        id
+    }
 
     #[tokio::test]
     async fn guardian_binding_resolves_context_then_performer_then_supervisor_live() {
@@ -1425,6 +1520,156 @@ mod tests {
         let KjResult::Ok { data: Some(data), message, .. } = &run else { panic!("{run:?}") };
         assert_eq!((&data["recorded"], &data["older"], &data["replayed"]), (&1.into(), &1.into(), &0.into()), "{message}");
         assert!(message.contains("1 of 1 recorded cases predate") && message.contains("--older"), "{message}");
+    }
+
+    /// A dispatcher with a mock chat judge `judge/m`, the shipped guardian
+    /// policy, a role profile the `coder` section names, and one context a
+    /// coder performs. `sent` and `systems` record what the judge was sent.
+    struct ReplayRig {
+        d: crate::kj::KjDispatcher,
+        caller: KjCaller,
+        context: ContextId,
+        sent: Arc<parking_lot::Mutex<Vec<Vec<crate::llm::Message>>>>,
+        systems: Arc<parking_lot::Mutex<Vec<Option<String>>>>,
+    }
+
+    async fn replay_rig() -> ReplayRig {
+        let (d, caller) = with_gate_toml(b"[rc.coder.guardian]\nprofile = \"seatrole\"\n").await;
+        for (rel, text) in [
+            (crate::council::guardian::POLICY_PATH.to_string(), "Judge it."),
+            (crate::council::guardian::profile_path("seatrole"), "SEATROLE-PROFILE"),
+        ] {
+            let path = kaijutsu_types::paths::config_path(&rel);
+            d.kernel().vfs().write_all(std::path::Path::new(&path), text.as_bytes()).await.unwrap();
+        }
+        let set = d.dispatch(&argv(&["backend", "set", "judge", "--kind", "mock"]), &caller).await;
+        assert!(set.is_ok(), "{}", set.message());
+        {
+            let db = d.kernel_db().lock();
+            let backend = db.get_backend_by_name("judge").unwrap().unwrap();
+            db.set_backend_model(&crate::kernel_db::BackendModelRow {
+                backend_id: backend.backend_id, model_id: "m".into(), context_window: None, extra: None,
+                tunables: crate::kernel_db::ModelTunablesRow { max_tokens: Some(4096), ..Default::default() },
+                embedding_profile: None,
+            })
+            .unwrap();
+        }
+        let mock = crate::llm::MockClient::new(
+            r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"Fine."}"#,
+        );
+        let (mock, sent) = mock.recording_sent_messages();
+        let (mock, systems) = mock.recording_sent_systems();
+        d.kernel().llm().write().await.register("judge", Arc::new(crate::llm::Provider::Mock(mock)));
+        let coder = coder_named(&d, "a-coder");
+        let context = register_context(&d, Some("seat"), None, coder);
+        d.kernel_db().lock().write_context_character(context, coder, None, None).unwrap();
+        ReplayRig { d, caller, context, sent, systems }
+    }
+
+    impl ReplayRig {
+        /// Record one judged case whose evidence is `prompt`, asked and then
+        /// answered by `answered_by`.
+        fn record(&self, prompt: &str, allow: bool, answered_by: kaijutsu_types::PrincipalId) -> String {
+            use approval_ledger::council::{CouncilEvidence, insert_council_decision, insert_council_evidence_within};
+            use approval_ledger::decide::{Answerer, DecideInput};
+            let hash = |text: &str| self.d.kernel().cas().store(text.as_bytes(), "text/plain").unwrap().to_string();
+            let evidence = CouncilEvidence { system_hash: hash("{}"), prompt_hash: hash(prompt), reply_hash: None, served_model: None };
+            let db = self.d.kernel_db().lock();
+            let conn = db.conn_for_ledger();
+            let request = approval_ledger::ask::create_ask(conn, &approval_ledger::types::NewAsk {
+                context_id: self.context.as_bytes().to_vec(), actor_id: vec![9], reviewer_id: answered_by.as_bytes().to_vec(),
+                principal_id: vec![9], origin: approval_ledger::types::Origin::ShellGate, instance: None, tool: None,
+                hook_id: None, description: "a recorded ask".into(), statements: vec![], authorized_label: None,
+                rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None, exec_source: None,
+                exec_stdin: None, continuation_epoch: None, env: vec![],
+            }).unwrap();
+            approval_ledger::decide::decide(conn, &request, DecideInput {
+                allow, decided_by: Some(Answerer { principal: answered_by.as_bytes(), context: None }), ..Default::default()
+            }).unwrap();
+            let mut decision = recorded_allow(self.context, kaijutsu_types::PrincipalId::new());
+            decision.request_id = Some(request.clone());
+            let id = insert_council_decision(conn, &decision).unwrap();
+            insert_council_evidence_within(conn, &id, &evidence).unwrap();
+            request
+        }
+
+        async fn replay(&self, extra: &[&str]) -> (String, serde_json::Value) {
+            let mut command = vec!["gate", "replay", "--model", "judge/m", "--all"];
+            command.extend(extra);
+            let run = self.d.dispatch(&argv(&command), &self.caller).await;
+            let KjResult::Ok { data: Some(data), message, .. } = run else { panic!("{}", run.message()) };
+            (message, data)
+        }
+
+        /// Every prompt the judge was sent.
+        fn prompts(&self) -> String {
+            format!("{:?}", self.sent.lock())
+        }
+    }
+
+    const SECRET: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+
+    /// Stored evidence is masked with today's masking before it is sent.
+    #[tokio::test]
+    async fn gate_replay_masks_stored_evidence_before_sending_it() {
+        let rig = replay_rig().await;
+        let person = test_reviewer_principal();
+        rig.record(&format!("# Stated bounds\n\nGH_TOKEN={SECRET}\n"), true, person);
+        rig.record(&format!("# The planned action\n\n{{\"command\":\"echo {SECRET}\"}}\n"), true, person);
+        rig.replay(&["--older"]).await;
+        assert_eq!(rig.sent.lock().len(), 2);
+        assert!(!rig.prompts().contains(SECRET), "{}", rig.prompts());
+    }
+
+    /// Only a person's answer is a human label, and the judge reads the role
+    /// profile of the seat that asked.
+    #[tokio::test]
+    async fn gate_replay_labels_only_a_persons_answer_and_uses_the_seats_profile() {
+        let rig = replay_rig().await;
+        let supervisor = coder_named(&rig.d, "a-supervisor");
+        let person = kaijutsu_types::PrincipalId::new();
+        let mut row = character_row(person, "a-person");
+        row.root = true;
+        rig.d.kernel_db().lock().insert_character(&row).unwrap();
+        let by_person = rig.record("# Stated bounds\n\nfirst\n", false, person);
+        rig.record("# Stated bounds\n\nsecond\n", false, supervisor);
+        let (message, data) = rig.replay(&[]).await;
+        assert_eq!((&data["replayed"], &data["labeled"]), (&2.into(), &1.into()), "{message}");
+        let labeled: Vec<_> = data["cases"].as_array().unwrap().iter()
+            .filter(|c| c["expected"].as_str().unwrap().starts_with("human:"))
+            .map(|c| c["request_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(labeled, [by_person], "{data}");
+        let systems = rig.systems.lock();
+        assert!(systems.iter().all(|s| s.as_deref().unwrap().contains("SEATROLE-PROFILE")), "{systems:?}");
+    }
+
+    /// Evidence recorded before the sections is skipped unless asked for.
+    /// `--convert` puts what was recorded into the sections and says what was
+    /// not; what it cannot read it skips and counts.
+    #[tokio::test]
+    async fn gate_replay_converts_earlier_evidence_only_when_asked() {
+        let rig = replay_rig().await;
+        let person = test_reviewer_principal();
+        let earlier = "# The workspace's AGENTS.md\n\nHOUSE-RULES\n\n# Transcript: opening prompt and supervisor instruction first when present, then recent blocks oldest first. One JSON object per block\n\n{\"kind\":\"user\",\"author\":\"amy\",\"trusted\":true,\"text\":\"RECORDED-PROMPT\"}\n\n# The planned action\n\n{\n  \"command\": \"rm -rf build\",\n  \"cwd\": \"/work/project\"\n}\n\n# Program text it runs: x.sh\n\necho SCRIPT-BODY\n\nJudge the planned action.";
+        rig.record(earlier, true, person);
+        rig.record("an unreadable record", true, person);
+        let (message, data) = rig.replay(&[]).await;
+        assert_eq!((&data["older"], &data["replayed"]), (&2.into(), &0.into()), "{message}");
+        assert!(message.contains("--convert"), "{message}");
+
+        let (message, data) = rig.replay(&["--convert"]).await;
+        assert_eq!((&data["converted"], &data["replayed"]), (&1.into(), &1.into()), "{message}");
+        let prompts = rig.sent.lock();
+        let crate::llm::MessageContent::Text(prompt) = &prompts.last().unwrap().last().unwrap().content else { panic!() };
+        for want in [
+            "# Stated bounds\n\nnot recorded", "RECORDED-PROMPT", "# Recent commands\n\nnot recorded",
+            "# Submission\n\ncommand:\n| rm -rf build", "/work/project", "# Script: as recorded", "| echo SCRIPT-BODY",
+            "# Not shown",
+        ] {
+            assert!(prompt.contains(want), "lacks {want}: {prompt}");
+        }
+        assert!(!prompt.contains("HOUSE-RULES"), "{prompt}");
     }
 
     /// A root caller over a dispatcher with one gate.toml written and one

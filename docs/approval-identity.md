@@ -282,12 +282,19 @@ judge about recorded evidence; `--chain` runs the decisions guardian, `also`
 and `reviewer` that `gate.toml` names. It reports agreement with what a person
 decided (`--all` also scores against the judge's recorded outcome), false
 allows, false stops, how often a reviewer was needed, the time, and what the
-calls cost. Each call is made once, without retries.
+calls cost. Each call is made once, without retries. An answer is a person's
+only when a root character gave it. Stored evidence is masked again before it
+is sent, in every mode. The judge that reads the policy gets the role profile
+of the seat that asked, as `gate.toml` names it now.
 
 A case recorded before the evidence held stated bounds is not rebuilt: what it
-was judged in is gone. The report counts such cases and skips them; `--older`
-replays their stored text, which lacks the bounds, the resolved facts and the
-scripts.
+was judged in is gone. The report counts such cases and skips them. `--older`
+replays their stored text. `--convert` puts it into today's sections: the
+transcript with the trust marks it was given then, the command, what the
+kernel recorded about it and the program texts. The bounds, the recent
+commands and stdin are marked as not recorded. A judge asked whether a command
+stays inside its bounds cannot answer from such a case, so read agreement on
+converted cases apart from the rest.
 
 ### A context bound to a remote workspace
 
