@@ -23,6 +23,12 @@ pub(crate) fn record_approval_tool_call(
     Ok(())
 }
 
+/// Mark an ask as one only a person answers, in the ask's transaction.
+pub(crate) fn record_approval_person_ask(conn: &Connection, request: &str) -> KernelDbResult<()> {
+    conn.execute("INSERT INTO approval_person_asks(request_id) VALUES (?1)", [request])?;
+    Ok(())
+}
+
 /// Record the held drift block a drift ask answers for, in the ask's
 /// transaction.
 pub(crate) fn record_approval_drift_block(conn: &Connection, request: &str, block: &BlockId) -> KernelDbResult<()> {
@@ -451,6 +457,12 @@ impl KernelDb {
             [block.to_key()],
             |row| row.get(0),
         ).optional()?)
+    }
+
+    /// Whether the ask was marked as one only a person answers.
+    pub(crate) fn approval_person_ask(&self, request: &str) -> KernelDbResult<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM approval_person_asks WHERE request_id=?1)",
+            [request], |row| row.get(0))?)
     }
 
     pub(crate) fn approval_pair_expected(&self, request: &str) -> KernelDbResult<bool> {

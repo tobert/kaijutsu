@@ -913,10 +913,11 @@ async fn run_gate_once(
         }
         policy
     };
-    // Only a person answers a change to kaijutsu itself (kj/person.rs): no
-    // rule or tier allows it, and it goes to the person at the top of the
-    // context's supervisor chain.
-    let for_a_person = spec.origin == Origin::KjVerb && spec.tool == super::person::PERSON_TOOL;
+    // Only a person answers a change to kaijutsu itself, whether a verb raised
+    // it (kj/person.rs) or every judge found it: no rule or tier allows it,
+    // and it goes to the person at the top of the context's supervisor chain.
+    let judged_for_a_person = judge.is_some_and(|judge| judge.for_a_person);
+    let for_a_person = judged_for_a_person || (spec.origin == Origin::KjVerb && spec.tool == super::person::PERSON_TOOL);
     let verdict = match policy.verdict() {
         AskVerdict::Allow if for_a_person => AskVerdict::Escalate,
         verdict => verdict,
@@ -1120,6 +1121,9 @@ async fn run_gate_once(
             }
             if let Some(judge) = judge {
                 decision_id = Some(judge.insert_within(conn, Some(request))?);
+            }
+            if judged_for_a_person {
+                crate::kernel_db::record_approval_person_ask(conn, request)?;
             }
             record(conn, request)?;
             if let (Some(allow), Some(auto_reason)) = (decided, auto_reason.as_deref()) {

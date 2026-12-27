@@ -789,6 +789,8 @@ pub(crate) struct JudgeVerdict {
     evidence: Option<super::guardian::JudgeEvidence>,
     /// The files a model judge read, by the hash of the bytes it was shown.
     held: super::programs::RunCheck,
+    /// An ask this decision opens is one only a person answers.
+    pub(crate) for_a_person: bool,
     /// A guardian allow's key: the guardian and the risk it named.
     allow_by: Option<String>,
     /// Operational weather glyphs from a `decisions` judge.
@@ -1485,6 +1487,7 @@ fn build_verdict(
         (other, None) => format!("council ({}) answered {}", spec.name, other_word(other)),
     };
     JudgeVerdict {
+        for_a_person: false,
         spec: spec.name.clone(),
         outcome: classification.outcome,
         p_allow,
@@ -2122,6 +2125,7 @@ pub(crate) fn model_judge_verdict(
     let assessment = judged.assessment().cloned();
     let evidence = judged.evidence.clone();
     JudgeVerdict {
+        for_a_person: panel.is_some_and(|panel| panel.ruling.for_a_person),
         spec: spec.to_string(),
         outcome: judged.outcome,
         p_allow: None,

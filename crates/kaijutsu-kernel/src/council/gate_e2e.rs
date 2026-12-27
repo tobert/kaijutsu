@@ -4666,20 +4666,81 @@ async fn the_reviewer_reads_the_first_answers_and_settles_a_doubt() {
     }
 }
 
+/// Put a person at the top of the rig seat's supervisor chain, above the
+/// agent that reviews the seat.
+fn seat_under_a_person(rig: &Rig) -> PrincipalId {
+    let root = crate::kj::test_helpers::register_root_context(&rig.d);
+    let db = rig.d.kernel_db().lock();
+    let reviews = db.get_context(rig.ctx.inv.context_id.unwrap()).unwrap().unwrap().supervisor_ctx.unwrap();
+    db.set_context_supervisor(reviews, Some(root)).unwrap();
+    db.live_lineage_root(rig.ctx.inv.context_id.unwrap()).unwrap().expect("a person at the top")
+}
+
+/// The pending ask goes to the person at the top of the chain, and no other
+/// character allows it, by either route, or takes it over.
+async fn assert_only_a_person_answers(rig: &Rig, person: PrincipalId, ask: &ApprovalRow) {
+    let supervisor = rig.ctx.inv.reviewer_id.unwrap();
+    assert_eq!(ask.reviewer_id.as_deref(), Some(person.as_bytes().as_slice()), "{ask:?}");
+    let kernel = rig.d.kernel();
+    let allow = |who, user_key| {
+        crate::kj::ledger::decide_ask(kernel, who, None, &ask.request_id, kaijutsu_types::AskVerdict::Allow, None, user_key)
+    };
+    for user_key in [false, true] {
+        let refused = allow(supervisor, user_key).expect_err("an agent allowed it");
+        assert!(format!("{refused:?}").contains("only a person allows it"), "{refused:?}");
+    }
+    allow(person, false).expect_err("a person's other key allowed it");
+    let caller = crate::kj::KjCaller::new(
+        crate::invocation::Invocation::new(supervisor, rig.ctx.inv.context_id, SessionId::new()),
+    );
+    let argv: Vec<String> = ["ledger", "allow", &ask.request_id].into_iter().map(String::from).collect();
+    let said = rig.d.dispatch(&argv, &caller).await;
+    assert!(!said.is_ok(), "{}", said.message());
+    let moved = crate::kj::ledger::escalate_ask(kernel, person, &ask.request_id, Some(supervisor), true);
+    assert!(format!("{moved:?}").contains("stays where it is"), "{moved:?}");
+    allow(person, true).unwrap_or_else(|e| panic!("the person allows it: {e:?}"));
+}
+
 /// An agent does not change kaijutsu itself: when every decisions judge that
 /// answered finds that likely, the reviewer's allow does not run it and a
-/// person is asked.
+/// person is asked, whom no agent can answer for.
 #[tokio::test]
 async fn a_reviewer_cannot_allow_a_change_to_kaijutsu_every_judge_finds_likely() {
     for via in BOTH {
         let (rig, sent) = panel_rig(via, vec![verdict_reply(Judge::Kaijutsu)], vec![openai_verdict_reply(Judge::Kaijutsu)],
             Some(REVIEW_ALLOW), "").await;
+        let person = seat_under_a_person(&rig);
         assert_pending(via, rig.submit("echo change-the-gate").await);
         assert_eq!(sent.reviewer.calls(), 1, "{via:?}");
-        let description = rig.only_ask().description;
-        assert!(description.contains("change kaijutsu"), "{via:?}: {description}");
+        let ask = rig.only_ask();
+        assert!(ask.description.contains("change kaijutsu"), "{via:?}: {}", ask.description);
+        assert_only_a_person_answers(&rig, person, &ask).await;
         rig.finish().await;
     }
+}
+
+/// With no reviewer named, the stop is refused; the ask a repeat opens is a
+/// person's too.
+#[tokio::test]
+async fn a_repeated_change_to_kaijutsu_asks_a_person_only() {
+    let replies = vec![verdict_reply(Judge::Kaijutsu), verdict_reply(Judge::Kaijutsu)];
+    let (rig, _) = decisions_rig(Via::Tool, replies).await;
+    let person = seat_under_a_person(&rig);
+    refusal_text(Via::Tool, rig.submit("echo change-the-gate").await);
+    assert_pending(Via::Tool, rig.submit("echo change-the-gate").await);
+    assert_only_a_person_answers(&rig, person, &rig.only_ask()).await;
+    rig.finish().await;
+}
+
+/// With no person above the seat, nothing can allow it and no ask opens.
+#[tokio::test]
+async fn a_change_to_kaijutsu_with_no_person_to_ask_is_refused() {
+    let (rig, _) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Kaijutsu)], vec![openai_verdict_reply(Judge::Kaijutsu)],
+        Some(REVIEW_ALLOW), "").await;
+    let refused = rig.submit("echo change-the-gate").await.expect_err("it ran").to_string();
+    assert!(refused.contains("nobody can allow this"), "{refused}");
+    assert!(rig.asks().is_empty(), "{:?}", rig.asks());
+    rig.finish().await;
 }
 
 /// Judges that disagree leave it to the reviewer.

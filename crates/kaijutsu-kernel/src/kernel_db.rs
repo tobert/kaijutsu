@@ -111,7 +111,7 @@ pub use llm_backends::{BackendRow, BackendModelRow, ModelTunablesRow, ModelAlias
 pub use llm_characters::{CharacterRow, CharacterSlotRow, CharacterModelRow, REASONING_SUMMARIES, REPLAY_PHASES, VERBOSITIES};
 pub use approvals::{ApprovalBoardPost, ContinuationOrigin};
 pub use console_assist::{ConsoleAssistRow, ConsoleDecided, ConsoleDecideError, ConsoleProposal, ConsoleRefusal, ProposalOutcome, payload_digest, ProposalRunState, StoppedAssist};
-pub(crate) use approvals::{HeldAskEnd, record_approval_tool_call, record_approval_drift_block, record_approval_board_post, record_approval_refusal_turn};
+pub(crate) use approvals::{HeldAskEnd, record_approval_person_ask, record_approval_tool_call, record_approval_drift_block, record_approval_board_post, record_approval_refusal_turn};
 pub use review::{ReviewFrom, GovernedAct, Authority, ReviewQuery, EffectiveReviewer};
 pub use contexts::ContextRow;
 pub use boards::{BoardRow, BoardTopicRow};

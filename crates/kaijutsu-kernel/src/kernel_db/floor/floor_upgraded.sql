@@ -145,6 +145,9 @@ CREATE TABLE approval_pair_handoffs (
     released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
     abandoned_reason TEXT
 );
+CREATE TABLE approval_person_asks (
+    request_id TEXT NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE
+);
 CREATE TABLE approval_redemptions (
     request_id  TEXT    NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,
     redeemed_at INTEGER NOT NULL

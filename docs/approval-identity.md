@@ -260,6 +260,12 @@ kaijutsu itself. When every decisions judge that answered finds `kaijutsu`
 likely, the reviewer's allow does not run the command and a person is asked.
 When they disagree on it, the reviewer decides.
 
+Any ask opened for such a submission, with or without a reviewer, is marked as
+a person's, like the ask of [a covered `kj` verb](#changes-to-kaijutsu-itself):
+it goes to the person at the top of the supervisor chain, only their `user` key
+allows it, it can be handed only to another person, and with nobody there it is
+refused.
+
 | What is down | What happens |
 |---|---|
 | A decisions judge | The others decide |

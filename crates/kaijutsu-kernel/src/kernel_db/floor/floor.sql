@@ -146,6 +146,9 @@ CREATE TABLE approval_pair_handoffs (
     released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
     abandoned_reason TEXT
 );
+CREATE TABLE approval_person_asks (
+    request_id TEXT NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE
+);
 CREATE TABLE approval_redemptions (
     request_id  TEXT    NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,
     redeemed_at INTEGER NOT NULL
@@ -1494,6 +1497,8 @@ INSERT INTO approval_options VALUES('request_id-1', 1, 'option_id-1', 'label-1',
 INSERT INTO approval_options VALUES('request_id-2', 2, 'option_id-2', 'label-2', 'kind-2');
 INSERT INTO approval_pair_handoffs VALUES('request_id-1', 1, 'abandoned_reason-1');
 INSERT INTO approval_pair_handoffs VALUES('request_id-2', 2, 'abandoned_reason-2');
+INSERT INTO approval_person_asks VALUES('request_id-1');
+INSERT INTO approval_person_asks VALUES('request_id-2');
 INSERT INTO approval_redemptions VALUES('request_id-1', 1);
 INSERT INTO approval_redemptions VALUES('request_id-2', 2);
 INSERT INTO approval_refusal_turns VALUES('request_id-1', X'01010101010101010101010101010101');

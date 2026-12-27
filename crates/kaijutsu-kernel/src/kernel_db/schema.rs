@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS approval_drift_blocks (
     block_id TEXT NOT NULL
 );
 
+-- An ask only a person answers: every judge found the submission changes
+-- kaijutsu itself. Recorded with the ask.
+CREATE TABLE IF NOT EXISTS approval_person_asks (
+    request_id TEXT NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE
+);
+
 -- The held board post a board ask releases or dismisses, recorded with it.
 CREATE TABLE IF NOT EXISTS approval_board_posts (
     request_id  TEXT NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,

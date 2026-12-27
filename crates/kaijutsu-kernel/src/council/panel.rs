@@ -68,6 +68,9 @@ pub(crate) struct Ruling {
     /// The refusal is for a doubt, not a confident stop. Doubts do not count
     /// towards asking a person.
     pub(crate) doubt: bool,
+    /// Every judge that answered finds a change to kaijutsu likely, so an ask
+    /// for this submission is a person's.
+    pub(crate) for_a_person: bool,
     /// The ruling in the form a chat guardian answers in, which is what the
     /// ledger records and the ask shows. `None` when nobody answered.
     pub(crate) assessment: Option<Assessment>,
@@ -128,7 +131,7 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
     };
     if all_fine(members) {
         let assessment = assessed(Verdict::Allow, "Every decision model that answered found it fine.".into());
-        return Ruling { outcome: Outcome::Allow, refusal: None, doubt: false, assessment: Some(assessment) };
+        return Ruling { outcome: Outcome::Allow, refusal: None, doubt: false, for_a_person: false, assessment: Some(assessment) };
     }
     // An agent does not change kaijutsu itself, so no reviewer may allow what
     // every decisions judge finds likely to do it.
@@ -141,6 +144,7 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
                 outcome: Outcome::Ask,
                 refusal: None,
                 doubt: false,
+                for_a_person: true,
                 assessment: Some(assessed(Verdict::Deny, what)),
             };
         }
@@ -148,6 +152,7 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
             outcome: a.outcome(),
             refusal: (a.verdict() == Verdict::Deny).then(|| a.rationale.trim().to_string()),
             doubt: false,
+            for_a_person: changes_kaijutsu,
             assessment: Some(a.clone()),
         };
     }
@@ -156,7 +161,7 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
         if let Reviewed::Down(why) = reviewed {
             causes.push(why);
         }
-        return Ruling { outcome: Outcome::Miss(causes.join("; ")), refusal: None, doubt: false, assessment: None };
+        return Ruling { outcome: Outcome::Miss(causes.join("; ")), refusal: None, doubt: false, for_a_person: false, assessment: None };
     };
     let questions = questions.expect("an answer means the questions were asked");
     let (what, instead) = combined.reason(questions).expect("a stop or a doubt has a reason");
@@ -167,6 +172,7 @@ pub(crate) fn rule(members: &[Member], reviewed: Reviewed<'_>, questions: Option
         outcome: if alarm { Outcome::Report } else { Outcome::Ask },
         refusal: refuse.then(|| format!("{what} {instead}")),
         doubt: !stop,
+        for_a_person: changes_kaijutsu,
         assessment: Some(assessed(Verdict::Deny, what)),
     }
 }

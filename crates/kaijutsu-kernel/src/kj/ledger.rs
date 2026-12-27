@@ -1935,14 +1935,20 @@ pub fn decide_ask(
     decide_ask_with_reason(kernel, answerer, answerer_context, request_id, verdict, remember, None, answered_with_user_key)
 }
 
-/// An ask a `kj` verb or admin tool raised for a person (`kj/person.rs`).
-fn is_person_verb_ask(row: &approval_ledger::types::ApprovalRow) -> bool {
-    row.origin == Origin::KjVerb && row.tool.as_deref() == Some(super::person::PERSON_TOOL)
+/// An ask only a person answers: one a `kj` verb or admin tool raised
+/// (`kj/person.rs`), or one marked when every judge found the submission
+/// changes kaijutsu.
+fn is_person_ask(
+    db: &crate::kernel_db::KernelDb,
+    row: &approval_ledger::types::ApprovalRow,
+) -> Result<bool, AskAnswerFailure> {
+    let verb_ask = row.origin == Origin::KjVerb && row.tool.as_deref() == Some(super::person::PERSON_TOOL);
+    Ok(verb_ask || db.approval_person_ask(&row.request_id).map_err(refused)?)
 }
 
 /// Who may allow an ask that stands for a change to kaijutsu itself
-/// (`kj/person.rs`). The verb's own ask takes a person's `user` key and no one
-/// else. A shell ask holding such a verb takes anyone who may answer it, but a
+/// (`kj/person.rs`). An ask only a person answers takes their `user` key and no
+/// one else. A shell ask holding such a verb takes anyone who may answer it, but a
 /// person's allow runs the verb, so a person's other key does not give it.
 fn person_answer_refusal(
     db: &crate::kernel_db::KernelDb,
@@ -1951,9 +1957,9 @@ fn person_answer_refusal(
     answered_with_user_key: bool,
 ) -> Result<(), AskAnswerFailure> {
     let person = db.is_live_person(answerer).map_err(refused)?;
-    let verb_ask = is_person_verb_ask(row);
+    let person_ask = is_person_ask(db, row)?;
     let holds_verb = || row.exec_source.as_deref().is_some_and(super::person::plans_a_gated_verb);
-    let allowed = if verb_ask {
+    let allowed = if person_ask {
         person && answered_with_user_key
     } else {
         !person || answered_with_user_key || !holds_verb()
@@ -2249,7 +2255,7 @@ pub fn escalate_ask(
             },
             None => next_reviewer_above(&db, request_id, &row)?,
         };
-        if is_person_verb_ask(&row) && !db.is_live_person(target).map_err(refused)? {
+        if is_person_ask(&db, &row)? && !db.is_live_person(target).map_err(refused)? {
             return Err(failure(AskAnswerFailureKind::Refused, format!(
                 "ask {request_id} changes kaijutsu itself, which only a person allows; {} is not one, so it stays where it is",
                 db.name_for(target)
