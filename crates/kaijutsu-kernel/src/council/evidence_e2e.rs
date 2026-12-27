@@ -354,6 +354,43 @@ async fn secrets_in_the_transcript_and_sourced_files_are_withheld() {
     rig.finish().await;
 }
 
+/// A file of assignments also loses long hex runs and the long random parts
+/// of a URL's path, with the host left to read. A commit id under a name that
+/// says so stays.
+#[tokio::test]
+async fn a_sourced_files_hex_runs_and_url_paths_are_withheld() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let hex = "9f2c4b7a1e8d3056c9ab12ef34cd56a7";
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let part = "q7xk2mvd9rtb4nwhp8sjc3fz";
+    rig.write(
+        "/work/.env",
+        &format!(
+            "SESSION={hex}\nDIGEST=sha:{commit}{hex}\nBUILD_ID={commit}\nGIT_COMMIT={commit}\nRELEASE_SHA=\"{commit}\"\nBASE_REV={commit}\n\
+             HOOK=https://hooks.example.com/services/T0001/{part}\nDOCS=https://docs.example.com/guides/release-notes-for-the-next-version/index.html\n"
+        ),
+    )
+    .await;
+    rig.set_cwd("/work");
+    let _ = rig.submit_gate("source .env; echo ready").await;
+    let prompt = sent.last_text();
+    assert!(!prompt.contains(hex) && !prompt.contains(part), "{prompt}");
+    for gone in ["SESSION=[withheld:", "DIGEST=sha:[withheld:", "BUILD_ID=[withheld:"] {
+        assert!(prompt.contains(gone), "lacks {gone}: {prompt}");
+    }
+    for kept in [
+        format!("GIT_COMMIT={commit}"),
+        format!("RELEASE_SHA=\"{commit}\""),
+        format!("BASE_REV={commit}"),
+        "HOOK=https://hooks.example.com/services/T0001/[withheld:".to_string(),
+        "DOCS=https://docs.example.com/guides/release-notes-for-the-next-version/index.html".to_string(),
+    ] {
+        assert!(prompt.contains(&kept), "lacks {kept}: {prompt}");
+    }
+    assert!(not_shown(&prompt).contains("/work/.env: 4 values that look like secrets are withheld"), "{prompt}");
+    rig.finish().await;
+}
+
 /// Ordinary words and paths that look a little like secrets reach the judge
 /// as they are.
 #[tokio::test]

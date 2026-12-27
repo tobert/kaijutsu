@@ -222,6 +222,61 @@ fn looks_generated(value: &str) -> bool {
         && has(u8::is_ascii_lowercase)
 }
 
+/// The shortest run of hex digits a file of assignments loses.
+const HEX_RUN: usize = 32;
+
+/// Whether `value`, assigned to `name`, is a git commit id by both.
+fn is_commit_id(name: &str, value: &str) -> bool {
+    value.len() == 40
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && name.split(['_', '-', '.']).any(|part| {
+            ["COMMIT", "SHA", "SHA1", "REV", "REVISION"].iter().any(|word| part.eq_ignore_ascii_case(word))
+        })
+}
+
+/// `value` with each run of [`HEX_RUN`] or more hex digits withheld.
+fn withhold_hex(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+        let end = rest[start..].find(|c: char| !c.is_ascii_hexdigit()).map_or(rest.len(), |at| start + at);
+        out.push_str(&rest[..start]);
+        let run = &rest[start..end];
+        match run.len() >= HEX_RUN {
+            true => out.push_str(&withheld(run)),
+            false => out.push_str(run),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether a part of a URL's path looks like a token rather than a name:
+/// long, with a long run between separators that mixes letters and digits.
+fn is_random_part(part: &str) -> bool {
+    part.len() >= 20
+        && part.split(['-', '_', '.', '~']).any(|run| {
+            run.len() >= 16
+                && run.bytes().any(|b| b.is_ascii_digit())
+                && run.bytes().any(|b| b.is_ascii_alphabetic())
+        })
+}
+
+/// `value` with each random part of a URL's path withheld. The scheme and
+/// host stay, to say where it points.
+fn withhold_url_parts(value: &str) -> String {
+    let Some((scheme, rest)) = value.split_once("://") else { return value.to_string() };
+    let Some(slash) = rest.find('/') else { return value.to_string() };
+    let (host, path) = rest.split_at(slash);
+    let end = path.find(['?', '#', '"', '\'']).unwrap_or(path.len());
+    let (path, after) = path.split_at(end);
+    let parts: Vec<String> = path.split('/')
+        .map(|part| if is_random_part(part) { withheld(part) } else { part.to_string() })
+        .collect();
+    format!("{scheme}://{host}{}{after}", parts.join("/"))
+}
+
 /// A file that holds only assignments, such as `.env`, with each value that
 /// looks like a secret withheld. `None` when the file holds anything else.
 fn withhold_assigned(text: &str) -> Option<String> {
@@ -235,7 +290,11 @@ fn withhold_assigned(text: &str) -> Option<String> {
         any = true;
         let bare = value.trim_matches(['"', '\'']);
         let marker = withheld_value(name, bare).or_else(|| looks_generated(bare).then(|| withheld(bare)));
-        out.push_str(&format!("{name}={}\n", marker.as_deref().unwrap_or(value)));
+        let shown = marker.unwrap_or_else(|| match is_commit_id(name, bare) {
+            true => value.to_string(),
+            false => withhold_hex(&withhold_url_parts(value)),
+        });
+        out.push_str(&format!("{name}={shown}\n"));
     }
     any.then_some(out)
 }
