@@ -917,7 +917,7 @@ fn changed_by(
 }
 
 /// Name each message of a person or the supervisor that someone else deleted,
-/// emptied or moved out of the transcript by its status. An excluded one is
+/// emptied, left out of a fork or moved out of the transcript by its status. An excluded one is
 /// named by [`name_withheld`].
 fn name_changed(
     outline: &Outline,
@@ -935,7 +935,8 @@ fn name_changed(
         }
         let who = |change| changed_by(&read.changes, id, change, performer, names);
         let how = match blocks.get(id) {
-            None => who(BlockChange::Deleted).map(|by| format!("deleted by {by}")),
+            None => who(BlockChange::Deleted).map(|by| format!("deleted by {by}"))
+                .or_else(|| who(BlockChange::LeftOut).map(|by| format!("left out of this context by {by}"))),
             Some((_, 0)) => who(BlockChange::Edited).map(|by| format!("emptied by {by}")),
             Some((header, _)) if header.status != Status::Done => who(BlockChange::Status)
                 .map(|by| format!("its status set to {} by {by}", header.status.as_str())),

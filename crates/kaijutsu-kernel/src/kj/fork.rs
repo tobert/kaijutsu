@@ -407,6 +407,31 @@ impl KjDispatcher {
         })
     }
 
+    /// Record on `child` each message `--exclude` named that someone other
+    /// than its author left out, so a judge there is told of it.
+    fn note_left_out(
+        &self,
+        source: ContextId,
+        child: ContextId,
+        keys: &std::collections::HashSet<String>,
+        by: PrincipalId,
+    ) -> Result<(), String> {
+        use kaijutsu_types::{BlockId, BlockKind, Role};
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let blocks = self.block_store().block_snapshots(source).map_err(|e| e.to_string())?;
+        let db = self.kernel_db().lock();
+        for block in blocks.iter().filter(|b| keys.contains(&b.id.to_key())) {
+            let message = matches!((block.kind, block.role), (BlockKind::Text, Role::User) | (BlockKind::Drift, _));
+            if message && block.id.principal_id != by {
+                let id = BlockId::new(child, block.id.principal_id, block.id.seq);
+                db.record_block_change(&id, by, crate::kernel_db::BlockChange::LeftOut).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Fail fast when a fork's requested `--name` is already taken — BEFORE any
     /// context/document/LLM work — so a conflict can't strand a half-built child
     /// (an orphan distilled document) and the caller gets an actionable message
@@ -605,6 +630,10 @@ impl KjDispatcher {
             Ok(report) => report,
             Err(e) => return KjResult::Err(format!("kj fork: failed to copy document: {e}")),
         };
+
+        if let Err(e) = self.note_left_out(source_id, new_id, &selection.exclude_block_ids, caller.inv.actor_id) {
+            return KjResult::Err(format!("kj fork: child {new_id} could not record what was left out: {e}"));
+        }
 
         // A block still `Running` or `Waiting` in the parent was copied as
         // such, and nothing in the child will ever finish it — the parent's

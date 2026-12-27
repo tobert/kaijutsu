@@ -2506,3 +2506,98 @@ async fn an_orphaned_rotation_is_kept_when_the_tracks_cannot_be_read_body() {
         }
     }
 }
+
+/// The `# Not shown` part of what a judge reads of `context`.
+async fn judge_not_shown(d: &crate::kj::KjDispatcher, context: ContextId) -> String {
+    let config = crate::kj::gate_policy::GuardianConfig::default();
+    let action = crate::council::evidence::Action::default();
+    let prompt = crate::council::guardian::evidence_prompt(d.kernel(), &config, "guardian", context, &action).await.unwrap();
+    let after = prompt.split_once("\n# Not shown\n").map_or("", |(_, after)| after);
+    after.split("\n#").next().unwrap().to_string()
+}
+
+/// A person's message that was excluded or deleted stays named to the judge
+/// in the successor of a compact rotation, which carries none of its text to
+/// the model.
+async fn rotate_compact_keeps_a_withheld_message_named_body() {
+    use kaijutsu_types::{BlockId, BlockSnapshot, Role};
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 3);
+    recording_mock(&f).await;
+    let store = f.d.block_store();
+    let say = |seq: u64, text: &str| {
+        let after = store.last_block_id(f.seat);
+        let block = BlockSnapshot::text(BlockId::new(f.seat, f.ann, seq), None, Role::User, text);
+        store.insert_from_snapshot_as(f.seat, block, after.as_ref(), Some(f.ann)).unwrap()
+    };
+    let excluded = say(100, "Never push MARK-BY-ACTOR.");
+    let own = say(101, "Keep the tests MARK-OWN.");
+    let deleted = say(102, "Do not rebase MARK-DELETED.");
+    let instruction = {
+        let after = store.last_block_id(f.seat);
+        store.insert_drift_block_as(f.seat, None, after.as_ref(), "Stop at MARK-SUPERVISOR.", f.root, None,
+            kaijutsu_types::DriftKind::Push, Some(f.ann)).unwrap()
+    };
+    store.set_excluded_by(f.seat, &instruction, true, f.banto).unwrap();
+    say(200, "carry on");
+    store.set_excluded_by(f.seat, &excluded, true, f.banto).unwrap();
+    store.set_excluded(f.seat, &own, true).unwrap();
+    store.delete_block_by(f.seat, &deleted, f.banto).unwrap();
+
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let successor = successor_of(&rotated);
+    let unseen = judge_not_shown(&f.d, successor).await;
+    for (block, how) in [(&excluded, "excluded by the performer"), (&own, "excluded"), (&deleted, "deleted by the performer"), (&instruction, "excluded by the performer")] {
+        // The successor names the block by its own context.
+        let block = BlockId::new(successor, block.principal_id, block.seq);
+        let line = unseen.lines().find(|line| line.contains(&block.to_key()));
+        let line = line.unwrap_or_else(|| panic!("{how} is not named: {unseen}"));
+        assert!(line.contains("ann") && line.contains(how), "{line}");
+    }
+    let blocks = store.block_snapshots(successor).unwrap();
+    let read = serde_json::to_string(&crate::llm::hydrate_from_blocks(&blocks).iter().filter_map(|m| m.as_text()).collect::<Vec<_>>()).unwrap();
+    assert!(!read.contains("MARK-"), "{read}");
+}
+
+#[test]
+fn rotate_compact_keeps_a_withheld_message_named() {
+    crate::on_rc_thread(rotate_compact_keeps_a_withheld_message_named_body);
+}
+
+/// `kj fork --exclude` of a person's message copies none of it; the child's
+/// judge is told that it was left out and by whom. A person leaving out their
+/// own message says nothing.
+async fn fork_exclude_of_a_persons_message_is_named_body() {
+    use kaijutsu_types::{BlockId, BlockSnapshot, Role};
+    let f = rotation_fixture().await;
+    seed_story(&f, 1);
+    let store = f.d.block_store();
+    let say = |seq: u64, text: &str| {
+        let after = store.last_block_id(f.seat);
+        let block = BlockSnapshot::text(BlockId::new(f.seat, f.ann, seq), None, Role::User, text);
+        store.insert_from_snapshot_as(f.seat, block, after.as_ref(), Some(f.ann)).unwrap()
+    };
+    for (seq, name, by, named) in [(100, "by-actor", f.banto, true), (101, "by-author", f.ann, false)] {
+        let block = say(seq, "Never push MARK-LEFT.");
+        let argv = [s("fork"), s("--name"), s(name), s("--exclude"), block.to_key()];
+        let forked = f.d.dispatch(&argv, &rotation_caller(f.seat, by)).await;
+        assert!(forked.is_ok(), "{}", forked.message());
+        let child = f.d.kernel_db().lock().resolve_context(name).unwrap();
+        let unseen = judge_not_shown(&f.d, child).await;
+        let key = BlockId::new(child, f.ann, seq).to_key();
+        let line = unseen.lines().find(|line| line.contains(&key));
+        match named {
+            true => assert!(line.is_some_and(|l| l.contains("ann") && l.contains("left out of this context by the performer")), "{unseen}"),
+            false => assert!(line.is_none(), "{unseen}"),
+        }
+    }
+}
+
+#[test]
+fn fork_exclude_of_a_persons_message_is_named() {
+    crate::on_rc_thread(fork_exclude_of_a_persons_message_is_named_body);
+}

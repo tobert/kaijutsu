@@ -348,8 +348,28 @@ impl KjDispatcher {
         };
         let omitted_turns = summary.as_ref().map_or(0, |(_, omitted)| *omitted);
 
+        // An excluded message is carried as it is, excluded: no model reads it,
+        // and a judge is still told that it is there. Of the drifts only the
+        // supervisor's are a message; a peer's may be one a person dismissed,
+        // which no copy carries.
+        let supervisor = {
+            let db = self.kernel_db().lock();
+            match db.supervisor_of(source).map_err(|e| e.to_string())? {
+                Some(context) => db.get_context(context).map_err(|e| e.to_string())?.and_then(|row| row.performer),
+                None => None,
+            }
+        };
+        let withheld = |b: &kaijutsu_types::BlockSnapshot| {
+            use kaijutsu_types::{BlockKind, Role};
+            b.excluded && match (b.kind, b.role) {
+                (BlockKind::Text, Role::User) => true,
+                (BlockKind::Drift, _) => supervisor == Some(b.id.principal_id),
+                _ => false,
+            }
+        };
         let filter = crate::blocks::ForkBlockFilter {
-            exclude_block_ids: blocks.iter().filter(|b| !selection.carried.contains(&b.id)).map(|b| b.id.to_key()).collect(),
+            exclude_block_ids: blocks.iter().filter(|b| !selection.carried.contains(&b.id) && !withheld(b))
+                .map(|b| b.id.to_key()).collect(),
             ..Default::default()
         };
         store

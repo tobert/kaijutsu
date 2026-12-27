@@ -11,10 +11,12 @@ pub(crate) enum BlockChange {
     Excluded,
     /// Its status was set to something other than done.
     Status,
+    /// A fork named it and copied none of it.
+    LeftOut,
 }
 
 impl BlockChange {
-    const ALL: [Self; 4] = [Self::Edited, Self::Deleted, Self::Excluded, Self::Status];
+    const ALL: [Self; 5] = [Self::Edited, Self::Deleted, Self::Excluded, Self::Status, Self::LeftOut];
 
     fn prefix(self) -> &'static str {
         match self {
@@ -22,6 +24,7 @@ impl BlockChange {
             Self::Deleted => "deleted-by:",
             Self::Excluded => "excluded-by:",
             Self::Status => "status-by:",
+            Self::LeftOut => "left-out-by:",
         }
     }
 }
