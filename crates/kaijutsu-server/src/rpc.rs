@@ -4966,7 +4966,8 @@ impl kernel::Server for KernelImpl {
             return Promise::ok(());
         }
 
-        match store.set_status(context_id, &block_id, status) {
+        let by = self.connection.borrow().principal;
+        match store.set_status_by(context_id, &block_id, status, Some(by)) {
             Ok(()) => results.get().set_success(true),
             Err(e) => {
                 results.get().set_success(false);
@@ -5204,7 +5205,7 @@ impl kernel::Server for KernelImpl {
         if let Err(e) = self
             .kernel
             .documents
-            .set_excluded(context_id, &block_id, excluded)
+            .set_excluded_by(context_id, &block_id, excluded, self.connection.borrow().principal)
         {
             return Promise::err(capnp::Error::failed(e.to_string()));
         }

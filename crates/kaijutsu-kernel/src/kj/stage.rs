@@ -82,8 +82,8 @@ impl KjDispatcher {
         match command {
             StageCommand::Commit => self.stage_commit(context_id).await,
             StageCommand::Status => self.stage_status(context_id),
-            StageCommand::Include { block_key } => self.stage_toggle(&block_key, context_id, false),
-            StageCommand::Exclude { block_key } => self.stage_toggle(&block_key, context_id, true),
+            StageCommand::Include { block_key } => self.stage_toggle(&block_key, context_id, false, caller.inv.actor_id),
+            StageCommand::Exclude { block_key } => self.stage_toggle(&block_key, context_id, true, caller.inv.actor_id),
         }
     }
 
@@ -181,7 +181,7 @@ impl KjDispatcher {
         KjResult::ok_ephemeral(lines.join("\n"), ContentType::Markdown)
     }
 
-    fn stage_toggle(&self, block_key: &str, context_id: ContextId, excluded: bool) -> KjResult {
+    fn stage_toggle(&self, block_key: &str, context_id: ContextId, excluded: bool, by: kaijutsu_types::PrincipalId) -> KjResult {
         if let Err(e) = self.drift_router().read().require_curatable(context_id) {
             return KjResult::Err(format!("kj stage: {e}"));
         }
@@ -217,7 +217,7 @@ impl KjDispatcher {
                         block_id.to_key()
                     ));
                 }
-                if let Err(e) = self.block_store().set_excluded(context_id, &block_id, excluded) {
+                if let Err(e) = self.block_store().set_excluded_by(context_id, &block_id, excluded, by) {
                     return KjResult::Err(format!("kj stage: {e}"));
                 }
                 let verb = if excluded { "excluded" } else { "included" };

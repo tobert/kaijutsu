@@ -715,7 +715,7 @@ impl McpServerLike for BlockToolsServer {
                 }
 
                 self.documents
-                    .set_status(context_id, &block_id, status)
+                    .set_status_by(context_id, &block_id, status, Some(tool_ctx.inv.actor_id))
                     .map_err(|e| McpError::Protocol(e.to_string()))?;
 
                 let version = self.documents.get(context_id).map(|c| c.version()).unwrap_or(0);

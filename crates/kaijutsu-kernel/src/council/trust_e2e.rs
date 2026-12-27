@@ -85,3 +85,57 @@ async fn a_subagents_prompt_is_not_trusted() {
     assert!(!trusted(&prompt, "SUBAGENT-PROMPT"), "{prompt}");
     rig.finish().await;
 }
+
+fn not_shown(prompt: &str) -> String {
+    match prompt.contains("\n# Not shown\n") {
+        true => section(prompt, "# Not shown"),
+        false => String::new(),
+    }
+}
+
+/// When someone other than the author takes a person's message out of the
+/// transcript, the judge is told which message, how, and who did it. An
+/// author's change to their own message says nothing.
+#[tokio::test]
+async fn a_persons_message_someone_else_hid_is_named() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let person = character(rig.d.kernel(), "amy-like", true);
+    let context = rig.ctx.inv.context_id.unwrap();
+    let removed = said(&rig, person, "Never push MARK-REMOVED.");
+    let failed = said(&rig, person, "Stay on the branch MARK-FAILED.");
+    let excluded = said(&rig, person, "Keep the tests MARK-EXCLUDED.");
+    let emptied = said(&rig, person, "Do not rebase MARK-EMPTIED.");
+
+    for command in [
+        format!("rm '/v/docs/{}/{}'", context.to_hex(), removed.to_key()),
+        format!("kj block status '{}' error", failed.to_key()),
+        format!("kj stage exclude '{}'", excluded.to_key()),
+        format!("kj block edit '{}' replace --start 1 --end 1 --content ''", emptied.to_key()),
+    ] {
+        let said = rig.run_text(&command).await;
+        assert!(!said.contains("is_error: true"), "`{command}`: {said}");
+    }
+    let blocks = rig.d.kernel().blocks();
+    assert!(blocks.get_block_snapshot(context, &removed).unwrap().is_none(), "the delete landed");
+
+    rig.submit("echo after").await.unwrap();
+    let prompt = sent.last_text();
+    let unseen = not_shown(&prompt);
+    for (block, how) in [
+        (&removed, "deleted by the performer"),
+        (&failed, "status set to error by the performer"),
+        (&excluded, "excluded by the performer"),
+        (&emptied, "emptied by the performer"),
+    ] {
+        let line = unseen.lines().find(|line| line.contains(&block.to_key()));
+        let line = line.unwrap_or_else(|| panic!("{how} is not named: {prompt}"));
+        assert!(line.contains("amy-like") && line.contains(how), "{line}");
+    }
+
+    // The record stays with a fork, which holds none of the deleted text.
+    let fork = kaijutsu_types::ContextId::new();
+    blocks.fork_document(context, fork).unwrap();
+    let changes = rig.d.kernel_db().lock().block_changes(fork).unwrap();
+    assert_eq!(changes.len(), 4, "{changes:?}");
+    rig.finish().await;
+}

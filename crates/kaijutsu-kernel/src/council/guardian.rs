@@ -13,7 +13,9 @@
 //! Decisions judges ([`super::panel`]) read the same evidence
 //! ([`evidence_prompt`]). Both use the gate's durable bump history.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::kernel_db::BlockChange;
 use std::sync::Arc;
 
 use kaijutsu_types::{BlockKind, BlockSnapshot, ContextId, Role, Status};
@@ -588,20 +590,23 @@ pub(crate) async fn evidence_prompt(
     let blocks = blocks_needed(kernel, context, &outline, budget, opening, supervisor, &mut read).map_err(unreadable)?;
     let names = {
         let db = kernel.kernel_db().lock();
-        read.editors = db.block_editors(context)
-            .map_err(|e| format!("the {noun} could not read who edited the context's blocks: {e}"))?;
+        read.changes = db.block_changes(context)
+            .map_err(|e| format!("the {noun} could not read who changed the context's blocks: {e}"))?;
         let mut names = HashMap::new();
-        for author in blocks.iter().map(|b| b.id.principal_id).chain(read.editors.values().flatten().copied()) {
+        let changed = read.changes.iter().flat_map(|(id, by)| by.iter().map(|(_, by)| *by).chain([id.principal_id]));
+        for author in blocks.iter().map(|b| b.id.principal_id).chain(changed) {
             if !names.contains_key(&author)
                 && let Ok(Some(sheet)) = db.get_character(author)
             {
                 names.insert(author, sheet.name);
             }
         }
-        read.people = people_of(&db, context, blocks.iter().map(|b| b.id.principal_id))
+        let authors = blocks.iter().map(|b| b.id.principal_id).chain(read.changes.keys().map(|id| id.principal_id));
+        read.people = people_of(&db, context, authors)
             .map_err(|e| format!("the {noun} could not read who wrote the context's blocks: {e}"))?;
         names
     };
+    name_changed(&outline, performer, &names, supervisor.map(|(_, author)| author), &mut read);
     let transcript = transcript(&blocks, budget, performer, &names, opening, supervisor, &mut read)?;
     let mut action = action.clone();
     action.not_shown.append(&mut read.unseen);
@@ -821,8 +826,8 @@ fn blocks_needed(
 /// out that the judge must be told about.
 #[derive(Default)]
 struct Read {
-    /// Blocks someone other than their author edited, with those editors.
-    editors: HashMap<kaijutsu_types::BlockId, Vec<kaijutsu_types::PrincipalId>>,
+    /// What someone other than the author did to blocks.
+    changes: Changes,
     /// Lines for `# Not shown`.
     unseen: Vec<String>,
     /// Older blocks that were not read, being past the budget.
@@ -875,12 +880,11 @@ fn name_withheld(
         .collect();
     for b in withheld.iter().rev().take(WITHHELD_NAMED) {
         let how = if b.excluded { "excluded" } else { "hidden" };
-        let edited = read.editors.get(&b.id).map_or_else(String::new, |ids| {
-            let by: Vec<_> = ids.iter().map(|id| author_name(*id, performer, names)).collect();
-            format!(", after {} edited it", by.join(" and "))
-        });
+        let who = |change| changed_by(&read.changes, &b.id, change, performer, names);
+        let by = who(BlockChange::Excluded).filter(|_| b.excluded).map_or_else(String::new, |by| format!(" by {by}"));
+        let edited = who(BlockChange::Edited).map_or_else(String::new, |by| format!(", after {by} edited it"));
         read.unseen.push(format!(
-            "a message from {}, block {}, {how}{edited}: its text is not shown",
+            "a message from {}, block {}, {how}{by}{edited}: its text is not shown",
             author_name(b.id.principal_id, performer, names),
             b.id.to_key()
         ));
@@ -888,6 +892,61 @@ fn name_withheld(
     let rest = withheld.len().saturating_sub(WITHHELD_NAMED);
     if rest > 0 {
         read.unseen.push(format!("{rest} more messages from others, excluded or hidden"));
+    }
+}
+
+type Changes = BTreeMap<kaijutsu_types::BlockId, Vec<(BlockChange, kaijutsu_types::PrincipalId)>>;
+
+/// The names of those who made `change` to `block`, or `None`.
+fn changed_by(
+    changes: &Changes,
+    block: &kaijutsu_types::BlockId,
+    change: BlockChange,
+    performer: Option<kaijutsu_types::PrincipalId>,
+    names: &HashMap<kaijutsu_types::PrincipalId, String>,
+) -> Option<String> {
+    let by: Vec<_> = changes
+        .get(block)?
+        .iter()
+        .filter(|(c, _)| *c == change)
+        .map(|(_, by)| author_name(*by, performer, names))
+        .collect();
+    (!by.is_empty()).then(|| by.join(" and "))
+}
+
+/// Name each message of a person or the supervisor that someone else deleted,
+/// emptied or moved out of the transcript by its status. An excluded one is
+/// named by [`name_withheld`].
+fn name_changed(
+    outline: &Outline,
+    performer: Option<kaijutsu_types::PrincipalId>,
+    names: &HashMap<kaijutsu_types::PrincipalId, String>,
+    supervisor: Option<kaijutsu_types::PrincipalId>,
+    read: &mut Read,
+) {
+    let blocks: HashMap<_, _> = outline.iter().map(|(header, bytes)| (header.id, (header, *bytes))).collect();
+    let mut lines = Vec::new();
+    for id in read.changes.keys() {
+        let author = id.principal_id;
+        if performer == Some(author) || !(read.people.contains(&author) || supervisor == Some(author)) {
+            continue;
+        }
+        let who = |change| changed_by(&read.changes, id, change, performer, names);
+        let how = match blocks.get(id) {
+            None => who(BlockChange::Deleted).map(|by| format!("deleted by {by}")),
+            Some((_, 0)) => who(BlockChange::Edited).map(|by| format!("emptied by {by}")),
+            Some((header, _)) if header.status != Status::Done => who(BlockChange::Status)
+                .map(|by| format!("its status set to {} by {by}", header.status.as_str())),
+            Some(_) => None,
+        };
+        if let Some(how) = how {
+            lines.push(format!("a message from {}, block {}, {how}: its text is not shown", author_name(author, performer, names), id.to_key()));
+        }
+    }
+    let rest = lines.len().saturating_sub(WITHHELD_NAMED);
+    read.unseen.extend(lines.into_iter().skip(rest));
+    if rest > 0 {
+        read.unseen.push(format!("{rest} more messages deleted, emptied or set aside by others"));
     }
 }
 
@@ -947,9 +1006,13 @@ fn transcript(
     });
     let instruction = blocks.iter().rev().find(|b| from_supervisor(b) && (is_prompt(b) || is_drift(b)));
     name_withheld(blocks, performer, names, &from_supervisor, read);
-    let (editors, people) = (&read.editors, &read.people);
+    let (changes, people) = (&read.changes, &read.people);
     let render = |b: &BlockSnapshot, purpose, limit| {
-        let edited_by = editors.get(&b.id).map(|ids| ids.iter().map(|id| author_name(*id, performer, names)).collect());
+        let editors: Vec<_> = changes.get(&b.id).into_iter().flatten()
+            .filter(|(change, _)| *change == BlockChange::Edited)
+            .map(|(_, by)| author_name(*by, performer, names))
+            .collect();
+        let edited_by = (!editors.is_empty()).then_some(editors);
         let trusted = trusted(b, performer, from_supervisor(b), people);
         entry(b, performer, names, purpose, trusted, edited_by, limit)
     };

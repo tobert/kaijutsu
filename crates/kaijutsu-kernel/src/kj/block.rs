@@ -1444,7 +1444,7 @@ impl KjDispatcher {
         if status == Status::Draft {
             return KjResult::Err("kj block status: draft is reserved for client compose".into());
         }
-        if let Err(e) = self.blocks.set_status(ctx_id, &block_id, status) {
+        if let Err(e) = self.blocks.set_status_by(ctx_id, &block_id, status, Some(caller.inv.actor_id)) {
             return KjResult::Err(format!("kj block status: {e}"));
         }
         let record = serde_json::json!({

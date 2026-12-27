@@ -105,6 +105,7 @@ pub use context_env::{ContextShellRow, ContextEnvRow};
 pub use cache_hydration::DEFAULT_HYDRATION_WINDOW;
 pub use tracks::{PersistedTrack, PersistedAttachment};
 pub use documents::{DocumentRow, DocSnapshotRow};
+pub(crate) use documents::BlockChange;
 pub use lineage::ContextEdgeRow;
 pub use llm_backends::{BackendRow, BackendModelRow, ModelTunablesRow, ModelAliasRow, EmbeddingConfigRow, embedding_refusal};
 pub use llm_characters::{CharacterRow, CharacterSlotRow, CharacterModelRow, REASONING_SUMMARIES, REPLAY_PHASES, VERBOSITIES};

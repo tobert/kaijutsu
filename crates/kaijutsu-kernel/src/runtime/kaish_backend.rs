@@ -556,7 +556,7 @@ impl KernelBackend for KaijutsuBackend {
                     .map_err(|e| BackendError::Io(e.to_string()))?
                     .ok_or_else(|| BackendError::NotFound(block_id.to_key()))?;
                 self.blocks
-                    .delete_block(ctx_id, &block_id)
+                    .delete_block_by(ctx_id, &block_id, self.identity.performer)
                     .map_err(|e| BackendError::Io(e.to_string()))?;
                 Ok(())
             }

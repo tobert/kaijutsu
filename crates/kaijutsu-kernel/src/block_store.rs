@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 
+use crate::kernel_db::BlockChange;
 use crate::blocks::{BlockDocument, ForkBlockFilter, StoreSnapshot, SyncPayload, TextEdit};
 use kaijutsu_types::codec;
 use kaijutsu_types::{BlockFilter, BlockQuery};
@@ -177,7 +178,7 @@ pub struct DocumentEntry {
     last_agent: RwLock<PrincipalId>,
     /// A block another principal than its author is editing in the mutation
     /// being accepted, for the journal transaction to record.
-    foreign_edit: Option<(BlockId, PrincipalId)>,
+    foreign_change: Option<(BlockId, PrincipalId, BlockChange)>,
     /// Sync generation — bumped on reset to force client re-sync.
     sync_generation: AtomicU64,
     /// Next oplog sequence number (monotonic per document).
@@ -216,7 +217,7 @@ impl DocumentEntry {
             language,
             version: AtomicU64::new(0),
             last_agent: RwLock::new(principal_id),
-            foreign_edit: None,
+            foreign_change: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(0),
             uncompacted_count: AtomicU64::new(0),
@@ -245,7 +246,7 @@ impl DocumentEntry {
             language,
             version: AtomicU64::new(version),
             last_agent: RwLock::new(principal_id),
-            foreign_edit: None,
+            foreign_change: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(journal_seq),
             uncompacted_count: AtomicU64::new(uncompacted_count),
@@ -265,16 +266,16 @@ impl DocumentEntry {
     }
 
     /// Increment version and record agent.
-    /// Remember that `editor` changed a block it did not author. Only a
-    /// block that can be read as a person's or a supervisor's word is kept:
-    /// user text and drift. An edit with no named editor is the kernel's own.
-    fn note_foreign_edit(&mut self, block_id: &BlockId, editor: Option<PrincipalId>) {
-        let Some(editor) = editor.filter(|editor| *editor != block_id.principal_id) else { return };
+    /// Remember that `by` changed a block it did not author. Only a block
+    /// that can be read as a person's or a supervisor's word is kept: user
+    /// text and drift. A change with no named actor is the kernel's own.
+    fn note_foreign_change(&mut self, block_id: &BlockId, by: Option<PrincipalId>, change: BlockChange) {
+        let Some(by) = by.filter(|by| *by != block_id.principal_id) else { return };
         let trusted_kind = self.doc.get_block_header(block_id).is_some_and(|header| {
             header.kind == BlockKind::Drift || (header.kind == BlockKind::Text && header.role == Role::User)
         });
         if trusted_kind {
-            self.foreign_edit = Some((*block_id, editor));
+            self.foreign_change = Some((*block_id, by, change));
         }
     }
 
@@ -1038,7 +1039,7 @@ impl BlockStore {
             language,
             version: AtomicU64::new(version),
             last_agent: RwLock::new(principal_id),
-            foreign_edit: None,
+            foreign_change: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(0),
             uncompacted_count: AtomicU64::new(0),
@@ -1146,7 +1147,7 @@ impl BlockStore {
             language,
             version: AtomicU64::new(version),
             last_agent: RwLock::new(principal_id),
-            foreign_edit: None,
+            foreign_change: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(0),
             uncompacted_count: AtomicU64::new(0),
@@ -1334,7 +1335,7 @@ impl BlockStore {
         self.journaling_db()?;
         let before = entry.doc.version();
         entry.poisoned = true;
-        entry.foreign_edit = None;
+        entry.foreign_change = None;
         let (payload, events, result) = match mutate(entry) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1386,8 +1387,8 @@ impl BlockStore {
         };
         db.in_transaction(|db| {
             db.append_op(context_id, seq as i64, &payload_bytes)?;
-            if let Some((block, editor)) = entry.foreign_edit {
-                db.record_block_editor(&block, editor)?;
+            if let Some((block, by, change)) = entry.foreign_change {
+                db.record_block_change(&block, by, change)?;
             }
             if entry.kind != DocKind::File && self.block_rows_wanted() {
                 db.apply_block_rows(context_id, &payload, &entry.doc, entry.version())?;
@@ -1447,7 +1448,7 @@ impl BlockStore {
             db.lock().in_transaction(|db| {
                 db.insert_document(&row)?;
                 db.write_snapshot_and_truncate(context_id, 0, entry.version() as i64, &snapshot_bytes)?;
-                db.copy_block_editors(source_id, context_id)?;
+                db.copy_block_changes(source_id, context_id)?;
                 if entry.kind != DocKind::File {
                     // The rows are the document a restart replays from the
                     // snapshot just written, which re-keys a block with no tick.
@@ -2262,8 +2263,22 @@ impl BlockStore {
         block_id: &BlockId,
         status: Status,
     ) -> BlockStoreResult<()> {
+        self.set_status_by(context_id, block_id, status, None)
+    }
+
+    /// [`Self::set_status`], asked for by `by`.
+    pub fn set_status_by(
+        &self,
+        context_id: ContextId,
+        block_id: &BlockId,
+        status: Status,
+        by: Option<PrincipalId>,
+    ) -> BlockStoreResult<()> {
         self.accept(context_id, |entry| {
             let mut events = Vec::new();
+            if status != Status::Done {
+                entry.note_foreign_change(block_id, by, BlockChange::Status);
+            }
             let principal_id = self.principal_id();
             let is_result = entry.doc.get_block_header(block_id)
                 .is_some_and(|header| header.kind == BlockKind::ToolResult);
@@ -2491,7 +2506,7 @@ impl BlockStore {
         // Classify inside the mutation lock so `len_before` is stable against concurrent writes.
         let len_before = entry.doc.block_content_len(block_id);
         entry.doc.edit_text(block_id, pos, insert, delete)?;
-        entry.note_foreign_edit(block_id, principal_id);
+        entry.note_foreign_change(block_id, principal_id, BlockChange::Edited);
         entry.touch(effective_agent);
         let len_before = len_before.expect(
             "block must exist: the edit against it just succeeded under this same guard",
@@ -2586,12 +2601,24 @@ impl BlockStore {
         block_id: &BlockId,
         excluded: bool,
     ) -> BlockStoreResult<()> {
-        self.set_excluded_checked(context_id, block_id, excluded, None)
+        self.set_excluded_checked(context_id, block_id, excluded, None, None)
+    }
+
+    /// [`Self::set_excluded`], asked for by `by`.
+    pub fn set_excluded_by(
+        &self,
+        context_id: ContextId,
+        block_id: &BlockId,
+        excluded: bool,
+        by: PrincipalId,
+    ) -> BlockStoreResult<()> {
+        self.set_excluded_checked(context_id, block_id, excluded, None, Some(by))
     }
 
     pub(crate) fn set_excluded_checked(
         &self, context_id: ContextId, block_id: &BlockId, excluded: bool,
         board_writer: Option<&crate::invocation::Invocation>,
+        by: Option<PrincipalId>,
     ) -> BlockStoreResult<()> {
         self.accept_post_change(context_id, block_id, board_writer, |entry| {
             let mut events = Vec::new();
@@ -2632,6 +2659,9 @@ impl BlockStore {
                 )));
             }
             entry.doc.set_excluded(block_id, excluded)?;
+            if excluded {
+                entry.note_foreign_change(block_id, by, BlockChange::Excluded);
+            }
             entry.touch(self.principal_id());
             let version = entry.version();
             let header = entry.doc.get_block_header(block_id).expect(
@@ -3351,7 +3381,7 @@ impl BlockStore {
             let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
             entry.doc.set_principal_id(effective_agent);
             entry.doc.append_text(block_id, text)?;
-            entry.note_foreign_edit(block_id, principal_id);
+            entry.note_foreign_change(block_id, principal_id, BlockChange::Edited);
             entry.touch(effective_agent);
             let version = entry.version();
             // Journaled for the oplog with `pos: None` so appends defer length resolution to replay.
@@ -3407,6 +3437,15 @@ impl BlockStore {
     /// Delete a block from a document.
     pub fn delete_block(&self, context_id: ContextId, block_id: &BlockId) -> BlockStoreResult<()> {
         self.accept(context_id, |entry| self.prepare_deletion(entry, context_id, block_id))
+    }
+
+    /// [`Self::delete_block`], asked for by `by`.
+    pub fn delete_block_by(&self, context_id: ContextId, block_id: &BlockId, by: PrincipalId) -> BlockStoreResult<()> {
+        self.accept(context_id, |entry| {
+            // Noted first: the block's kind is read from its header.
+            entry.note_foreign_change(block_id, Some(by), BlockChange::Deleted);
+            self.prepare_deletion(entry, context_id, block_id)
+        })
     }
 
     fn prepare_deletion(
@@ -3809,7 +3848,7 @@ impl BlockStore {
             language: row.language.clone(),
             version: AtomicU64::new(version),
             last_agent: RwLock::new(principal_id),
-            foreign_edit: None,
+            foreign_change: None,
             sync_generation: AtomicU64::new(0),
             next_journal_seq: AtomicU64::new(last_seq as u64),
             uncompacted_count: AtomicU64::new(entries),
