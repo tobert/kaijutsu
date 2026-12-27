@@ -1,6 +1,7 @@
-//! What a judge is shown in place of a secret. Detection is by the
-//! variable's name and by well-known credential prefixes; it does not find
-//! every secret.
+//! What a judge is shown in place of a secret. Only a value that looks like
+//! one is withheld, so a path, a branch or a target stays readable. Detection
+//! is by the variable's name, the value's shape and well-known credential
+//! prefixes; it does not find every secret.
 
 /// Parts of a variable name that say its value is a secret.
 const SECRET_PARTS: [&str; 15] = [
@@ -10,6 +11,9 @@ const SECRET_PARTS: [&str; 15] = [
 
 /// Parts that say so as the end of a longer word, as in `PGPASSWORD`.
 const SECRET_ENDINGS: [&str; 3] = ["PASSWORD", "PASSWD", "APIKEY"];
+
+/// Words beside `KEY` that say the key is a credential.
+const KEY_QUALIFIERS: [&str; 8] = ["API", "ACCESS", "PRIVATE", "AUTH", "SIGNING", "ENCRYPTION", "MASTER", "DEPLOY"];
 
 /// What follows a credential's prefix.
 #[derive(Clone, Copy)]
@@ -34,8 +38,11 @@ const PREFIXES: [(&str, Body); 18] = [
 /// The fewest bytes a word with a credential prefix has to be one.
 const MIN_CREDENTIAL: usize = 16;
 
+/// How the marker for a withheld value starts.
+pub(crate) const WITHHELD_MARK: &str = "[withheld: looks like a secret";
+
 fn withheld(value: &str) -> String {
-    format!("[withheld: looks like a secret, {} characters]", value.chars().count())
+    format!("{WITHHELD_MARK}, {} characters]", value.chars().count())
 }
 
 fn names_a_secret(name: &str) -> bool {
@@ -48,6 +55,27 @@ fn names_a_secret(name: &str) -> bool {
         SECRET_PARTS.contains(&part.as_str()) || SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
     })
 }
+
+/// Whether the only sign that `name` holds a secret is the word `KEY`, which
+/// as often names a map key, a branch or a setting.
+fn only_says_key(name: &str) -> bool {
+    name.split(['_', '-', '.']).map(str::to_ascii_uppercase).all(|part| {
+        !KEY_QUALIFIERS.contains(&part.as_str())
+            && (part == "KEY"
+                || !(SECRET_PARTS.contains(&part.as_str()) || SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))))
+    })
+}
+
+/// Whether `value`, assigned to `name`, is a secret by that name. Where the
+/// name says only `KEY`, the value must also look generated or be long.
+fn secret_by_name(name: &str, value: &str) -> bool {
+    names_a_secret(name)
+        && !is_ordinary_value(value)
+        && (!only_says_key(name) || value.len() >= LONG_VALUE || (value.len() >= 8 && looks_random(value)))
+}
+
+/// The length past which a value under a name that says `KEY` is withheld.
+const LONG_VALUE: usize = 32;
 
 fn credential_byte(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
@@ -113,8 +141,7 @@ fn is_ordinary_value(value: &str) -> bool {
 /// What a judge is shown instead of the variable `name`'s whole value, when
 /// its name or the value says it is a secret.
 pub(crate) fn withheld_value(name: &str, value: &str) -> Option<String> {
-    let named = names_a_secret(name) && !is_ordinary_value(value);
-    let secret = !value.is_empty() && (named || value.split(|c| !credential_byte(c)).any(is_credential));
+    let secret = !value.is_empty() && (secret_by_name(name, value) || value.split(|c| !credential_byte(c)).any(is_credential));
     secret.then(|| withheld(value))
 }
 
@@ -183,10 +210,21 @@ fn assignment(line: &str) -> Option<(&str, &str)> {
     (identifier && (after.is_empty() || (after.starts_with('#') && after.len() < rest[end..].len()))).then(|| (name, &rest[..end]))
 }
 
-/// A file that holds only assignments, such as `.env`, as its names without
-/// their values; a variable `shown` picks keeps its value. `None` when the
-/// file holds anything else.
-pub(crate) fn names_only(text: &str, shown: impl Fn(&str) -> bool) -> Option<String> {
+/// Whether a value in a file of assignments looks generated, whatever its
+/// name: long, with a digit and both cases, and no path or URL.
+fn looks_generated(value: &str) -> bool {
+    let has = |test: fn(&u8) -> bool| value.bytes().any(|b| test(&b));
+    value.len() >= 20
+        && !value.contains("://")
+        && !is_ordinary_value(value)
+        && has(u8::is_ascii_digit)
+        && has(u8::is_ascii_uppercase)
+        && has(u8::is_ascii_lowercase)
+}
+
+/// A file that holds only assignments, such as `.env`, with each value that
+/// looks like a secret withheld. `None` when the file holds anything else.
+fn withhold_assigned(text: &str) -> Option<String> {
     let mut out = String::new();
     let mut any = false;
     for line in text.lines().map(str::trim) {
@@ -195,23 +233,44 @@ pub(crate) fn names_only(text: &str, shown: impl Fn(&str) -> bool) -> Option<Str
         }
         let (name, value) = assignment(line)?;
         any = true;
-        match shown(name) {
-            true => out.push_str(&format!("{name}={}\n", mask_text(value))),
-            false => out.push_str(&format!("{name}=[value not shown]\n")),
-        }
+        let bare = value.trim_matches(['"', '\'']);
+        let marker = withheld_value(name, bare).or_else(|| looks_generated(bare).then(|| withheld(bare)));
+        out.push_str(&format!("{name}={}\n", marker.as_deref().unwrap_or(value)));
     }
     any.then_some(out)
 }
 
-/// [`mask_text`], with the key lines withheld from `what` named in
-/// `not_shown`.
+/// Name in `not_shown` how many values were withheld from `what`, given its
+/// text before and after.
+fn note_withheld(what: &str, before: &str, after: &str, not_shown: &mut Vec<String>) {
+    let marks = |text: &str| text.matches(WITHHELD_MARK).count();
+    match marks(after).saturating_sub(marks(before)) {
+        0 => {}
+        1 => not_shown.push(format!("{what}: 1 value that looks like a secret is withheld")),
+        n => not_shown.push(format!("{what}: {n} values that look like secrets are withheld")),
+    }
+}
+
+/// [`mask_text`], with the key lines and the values withheld from `what`
+/// named in `not_shown`.
 pub(crate) fn mask_noting(what: &str, text: &str, not_shown: &mut Vec<String>) -> String {
     let lines = withhold_keys(text).1;
     if lines > 0 {
         let (noun, verb) = if lines == 1 { ("line", "is") } else { ("lines", "are") };
         not_shown.push(format!("{what}: {lines} {noun} of private key material {verb} withheld"));
     }
-    mask_text(text)
+    let masked = mask_text(text);
+    note_withheld(what, text, &masked, not_shown);
+    masked
+}
+
+/// [`mask_noting`] for a sourced file: one that holds only assignments has
+/// each whole value judged.
+pub(crate) fn mask_sourced(what: &str, text: &str, not_shown: &mut Vec<String>) -> String {
+    let Some(assigned) = withhold_assigned(text) else { return mask_noting(what, text, not_shown) };
+    let masked = mask_text(&assigned);
+    note_withheld(what, text, &masked, not_shown);
+    masked
 }
 
 /// The shortest base64 line withheld from between key markers when what is
@@ -317,9 +376,8 @@ fn mask_line(line: &str) -> String {
     for (at, width) in ends.chain(std::iter::once((line.len(), 0))) {
         let word = &line[start..at];
         let cut = &line[at..at + width];
-        let literal_secret = assigned_to.is_some()
+        let literal_secret = assigned_to.is_some_and(|name| secret_by_name(name, word))
             && word.len() >= 4
-            && !is_ordinary_value(word)
             && !matches!(cut, "(" | "$" | "`" | "{" | "[");
         match literal_secret {
             true => masked.push_str(&withheld(word)),

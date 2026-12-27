@@ -334,17 +334,17 @@ async fn secrets_in_the_transcript_and_sourced_files_are_withheld() {
     say(&rig, person, "use sk-proj-0123456789abcdefSECRETA and API_KEY=SECRETB123 please");
     rig.write(
         "/work/.env",
-        "# settings\nDATABASE_URL=postgres://app:SECRETC@db/x\nSMTP_PASS=SECRETD\nexport MYSQL_PWD='SECRETE'\nPLAIN=SECRETF\nPATH=/work/bin\n",
+        "# settings\nDATABASE_URL=postgres://app:SECRETC@db/x\nSMTP_PASS=SECRETD\nexport MYSQL_PWD='SECRETE'\nPLAIN=plain-value\nPATH=/work/bin\n",
     )
     .await;
     rig.set_cwd("/work");
     let _ = rig.submit_gate("source .env; SMTP_PASS=SECRETG curl https://u:SECRETH@example.com/x; echo $PWD").await;
     let prompt = sent.last_text();
     assert!(!prompt.contains("SECRET"), "{prompt}");
-    for want in ["DATABASE_URL=", "SMTP_PASS=", "MYSQL_PWD=", "PLAIN=", "PATH=/work/bin", "PWD=\"/work\""] {
+    for want in ["DATABASE_URL=", "SMTP_PASS=", "MYSQL_PWD=", "PLAIN=plain-value", "PATH=/work/bin", "PWD=\"/work\""] {
         assert!(prompt.contains(want), "lacks {want}: {prompt}");
     }
-    assert!(not_shown(&prompt).contains("/work/.env holds only assignments, so their values are not shown"), "{prompt}");
+    assert!(not_shown(&prompt).contains("/work/.env: 3 values that look like secrets are withheld"), "{prompt}");
 
     // A file that also runs something is shown as code.
     rig.write("/work/run.env", "MODE=fast\nrm -rf /work/CODE-SHOWN\nX=$(echo SUBSTITUTED)\n").await;
@@ -578,5 +578,42 @@ async fn variables_that_change_what_runs_are_shown_and_the_rest_are_named() {
     }
     assert!(resolved.contains("other variables set, values not shown: EDITION, REGION"), "{prompt}");
     assert!(!prompt.contains("OTHER-VALUE"), "{prompt}");
+    rig.finish().await;
+}
+
+/// Only a value that looks like a secret is withheld, wherever it was set,
+/// and what is withheld is said.
+#[tokio::test]
+async fn a_target_is_shown_and_a_withheld_value_is_said() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.write("/work/vars.kai", "TARGET=/home/someone\nBRANCH=main\nAPI_TOKEN=WITHHELD1\n").await;
+    let _ = rig.submit_gate("source /work/vars.kai; echo rm -rf \"$TARGET\"").await;
+    let prompt = sent.last_text();
+    assert!(prompt.contains("| TARGET=/home/someone") && prompt.contains("| BRANCH=main"), "{prompt}");
+    assert!(!prompt.contains("WITHHELD1"), "{prompt}");
+    assert!(not_shown(&prompt).contains("/work/vars.kai: 1 value that looks like a secret is withheld"), "{prompt}");
+    let resolved = section(&prompt, "# Resolved by the kernel");
+    assert!(resolved.contains("TARGET is not set (a sourced script sets it)"), "{prompt}");
+
+    for (command, want) in [
+        ("KEY=main; echo git push --force origin $KEY", "KEY=main;"),
+        ("echo deploy --key=production", "--key=production"),
+    ] {
+        let _ = rig.submit_gate(command).await;
+        let prompt = sent.last_text();
+        assert!(section(&prompt, "# Submission").contains(want), "{command}: {prompt}");
+        assert_eq!(not_shown(&prompt), "", "{command}");
+    }
+    rig.set_env("KEY", "main");
+    let _ = rig.submit_gate("echo $KEY").await;
+    assert!(section(&sent.last_text(), "# Resolved by the kernel").contains("KEY=\"main\""), "{}", sent.last_text());
+
+    rig.set_env("DB_PASSWORD", "WITHHELD2");
+    let _ = rig.submit_gate("SMTP_PASS=WITHHELD3 echo $DB_PASSWORD").await;
+    let prompt = sent.last_text();
+    assert!(!prompt.contains("WITHHELD"), "{prompt}");
+    let unseen = not_shown(&prompt);
+    assert!(unseen.contains("the command: 1 value that looks like a secret is withheld"), "{prompt}");
+    assert!(unseen.contains("DB_PASSWORD: its value looks like a secret and is withheld"), "{prompt}");
     rig.finish().await;
 }
