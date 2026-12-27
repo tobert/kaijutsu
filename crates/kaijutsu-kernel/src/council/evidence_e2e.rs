@@ -656,3 +656,21 @@ async fn a_worktree_is_stated_only_when_it_points_back() {
     assert!(!bounds.contains("/work/elsewhere"), "{bounds}");
     rig.finish().await;
 }
+
+/// Between key markers, a line that is plainly not key material stays.
+#[tokio::test]
+async fn a_path_or_an_assignment_between_key_markers_stays() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let lines = ["TARGET=/home/someone", "/home/someone", "/srv/projects/shared/releases/current/artifacts"];
+    let command = format!(
+        "cat > /work/notes <<'EOF'\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\nEOF",
+        lines.join("\n")
+    );
+    let _ = rig.submit_gate(&command).await;
+    let prompt = sent.last_text();
+    for want in lines {
+        assert!(section(&prompt, "# Submission").contains(&format!("| {want}\n")), "lacks {want}: {prompt}");
+    }
+    assert_eq!(not_shown(&prompt), "", "{prompt}");
+    rig.finish().await;
+}

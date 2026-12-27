@@ -273,8 +273,8 @@ pub(crate) fn mask_sourced(what: &str, text: &str, not_shown: &mut Vec<String>) 
     masked
 }
 
-/// The shortest base64 line withheld from between key markers when what is
-/// between them also holds other text.
+/// The shortest line withheld from between key markers when what is between
+/// them also holds other text.
 const KEY_LINE: usize = 40;
 
 /// The next `-----BEGIN ... PRIVATE KEY-----` in `text` that has its END, as
@@ -298,9 +298,11 @@ fn next_key_body(text: &str, from: usize) -> Option<std::ops::Range<usize>> {
     None
 }
 
-/// Whether `core`, a line between key markers, is base64 and nothing else.
+/// Whether `core`, a line between key markers, is base64 and nothing else,
+/// with `=` only as padding at its end.
 fn is_base64(core: &str) -> bool {
-    !core.is_empty() && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    let body = core.trim_end_matches('=');
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
 }
 
 /// An armor header such as `Proc-Type: 4,ENCRYPTED`.
@@ -326,9 +328,15 @@ fn withhold_body(body: &str) -> (String, usize) {
         .collect();
     // A body of nothing but key-shaped lines is a key, short last line and all.
     let pure = parts.iter().all(|(_, core, _)| core.is_empty() || is_base64(core) || is_armor_header(core));
+    // Encoded key bytes mix cases, and a short last line has a digit or both;
+    // a word or a lower-case path has neither.
     let key = |core: &str| {
-        let word = core.len() < 16 && core.bytes().all(|b| b.is_ascii_lowercase());
-        is_base64(core) && !word && (pure || core.len() >= KEY_LINE)
+        let both_cases = core.bytes().any(|b| b.is_ascii_uppercase()) && core.bytes().any(|b| b.is_ascii_lowercase());
+        is_base64(core)
+            && match core.len() >= KEY_LINE {
+                true => both_cases,
+                false => pure && has_digit_or_both_cases(core),
+            }
     };
     let (mut out, mut withheld, mut i) = (String::new(), 0, 0);
     while i < parts.len() {
