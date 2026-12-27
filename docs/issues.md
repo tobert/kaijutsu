@@ -1192,9 +1192,15 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 ## Post-deploy ergonomic queue (2026-12-26)
 
 - **SSH subsystems as role and protocol boundaries (`docs/ssh-subsystems.md`).** Split `kaijutsu-rpc` into role-aligned SSH subsystems (`kaijutsu-ui`, `kaijutsu-console` gated on verified `user` key at handshake, `kaijutsu-kaishd`, `kaijutsu-audio`, `kaijutsu-xr`) with independent `.capnp` schemas and `WIRE_VERSION`s over one multiplexed SSH connection. Use `kaijutsu-xr` (`xr.capnp`) for typed agent-driven VR scene control and live scene queries (`kj xr` -> `kaijutsu-xr`) while keeping plain transcripts/scores/dictation on `kaijutsu-ui`.
-- **Overnight & "keep going" token-efficient smart wakeups.** Avoid both blind polling (wasting input tokens on unchanged state) and silent overnight stalls past the 30-minute continuation window:
-  - Ship a reusable zero-LLM kaish `tick` guard (`assets/defaults/rc/lib/tick/S10-fleet-wake.kai`) on an autostart watch track (`kj transport autostart on --track '<track>'`, 5–10m cadence) that runs `kj context status --supervisor '<ctx>' --delta --min-change attention --json` and `kj ledger list --answerable`, firing `kj drive '<ctx>' --if-idle` only on a real predicate (attention change, answerable ask, worker `fill >= 90%`, stall age, or deadline) with an explicit max-wakes budget and auto-stop when the wave clears.
-  - Add continuation-window-safe one-shot wake triggers (kernel- or tick-evaluated: wake `<ctx>` once on op/context idle/ask/`fill >= 90%`/wall-clock `T`, `max_wakes=N`) so >30m builds and overnight checkpoints resume cleanly without an LLM monitor spending tokens to parse prose.
+- **Wait in this turn or wake for the next one.** See the
+  [dashboard proposal](dashboard.md#start-with-one-wait-and-one-wake).
+  Share `@` selectors across history, `kj wait --on` and a separately
+  authorized `kj yield --wake-on`. Start with one wake for a direct
+  worker needing attention or an assignment reply. Preserve the cursor
+  across the handoff. Require complete scoped IDs and atomic admission
+  with a durable receipt. A shell `tick` that reads and rewrites a
+  budget can spend the last wake twice. Keep it off. Prove cancellation,
+  restart and late busy before offering recurring wakes.
 - **Cold/idle context `rc` tooltip follow-up, 80/20 cache heuristics, and `--distill` rotation.**
   - Core `--ephemeral` block insert, `kj context info --json` `cold_cache` telemetry, and opt-in `assets/defaults/rc/lib/attach/S20-cold-cache.kai` shipped. Remaining: wire debounced `rc` `attach` on person seat switch, optional TUI `Tab`-selectable prompt cycling for the tooltip commands, and neutralize the `(no price configured)` fallback when `input_tokens == 0`.
   - Add 80/20 cache-heuristic columns to `backend_models` (`cache_mode` `explicit|implicit|none`, `cache_ttl_default_secs`, `cache_ttl_extended_secs`, `cache_min_tokens`), settable via `kj backend model set` so `steward` can populate them from provider docs.

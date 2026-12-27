@@ -159,7 +159,64 @@ blocks:
   backend_id, model, preset)` so repeated describes of the same media asset
   reuse the existing rendition.
 
+## Read only what changed
+
+For one worker, use `kj context status '<worker>'`. For all direct
+workers, take a baseline and then wait for a change that needs you:
+
+```sh
+kj context status --supervisor . --delta
+kj context status --supervisor . --wait --timeout 90
+```
+
+With no baseline, either call returns the current rows immediately.
+Otherwise the default threshold is `attention`. An unchanged timeout
+returns a short summary. It doesn't stop the work. Use
+`--min-change op` to include routine operation changes or
+`--min-change any` for all tracked changes. Age alone doesn't count.
+
+**Changed rows and fewer fields are different requests.** Use kaish
+`jq` to pick fields from an ordinary `--json` snapshot:
+
+```sh
+kj context status --supervisor . --json | jq 'map({label,activity})'
+```
+
+For a script that keeps its own place, save the cursor with the delta:
+
+```sh
+kj context status --supervisor . --delta --json | jq '{cursor,changed}'
+```
+
+The first result may be a baseline. Read `.baseline` and `.rows` if
+that distinction matters. Delta JSON carries the current rows even
+when `.changed` is empty. Pass `--since '<cursor>'` with the same
+scope to compare again. A cursor belongs to the caller, effective
+subject and targets. It's held in memory. After restart or expiry,
+take a fresh baseline. Don't use it as a durable wake request.
+
+`--min-change 'fill:10'` includes a change of ten percentage points
+or a crossing of the 75% or 90% bands. It doesn't mean “wake above
+10%.” For proposed subscriptions, see the [dashboard](dashboard.md).
+
 ## Orchestration and peers
+
+Choose the smallest wait that answers the question. Each command
+returns to its caller. None asks the kernel to start a later turn.
+
+```sh
+kj wait '<worker>' --timeout 90
+kj wait --operation '<id>' --timeout 0
+kj wait --ask '<id>' --timeout 90
+kj wait --topic '<topic>' --after 12 --timeout 90
+```
+
+An ask's answer isn't the operation's result. Read the receipt to
+find out what ran. To give up the turn instead, see [ending a turn].
+Use [partial status] if any of several workers may need you.
+
+[ending a turn]: shell-envelope.md#end-a-turn-with-kj-yield
+[partial status]: #read-only-what-changed
 
 - **Driving, pinging, and waiting.** `kj drive '<ctx>' --prompt '<brief>'` starts one
   autonomous turn on a target context. The kernel stores the brief as
