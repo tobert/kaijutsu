@@ -2013,7 +2013,8 @@ fn ctrl_a_quote_switches_by_prompt() {
 fn seat_with_two_drafts(session: &TuiSession) -> usize {
     session.send("\x1b");
     std::thread::sleep(Duration::from_millis(200));
-    let seat = fork_and_seat(session, "elsewhere");
+    fork_and_seat(session, "elsewhere");
+    let seat = settled_seat(session, "elsewhere");
     session.send("ihome-draft\x1b");
     assert!(
         session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "home-draft")),
@@ -2227,6 +2228,29 @@ fn fork_and_seat(session: &TuiSession, label: &str) -> usize {
     seat_of(session, label)
 }
 
+/// [`seat_of`] once the rank has settled. Right after a fork the picker can
+/// still rank the fork first; it has settled when the context on screen, where
+/// the notice command just ran, is back at digit 0.
+fn settled_seat(session: &TuiSession, label: &str) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        session.send("\x01\"");
+        let settled = session.wait_until(Duration::from_secs(8), |screen| {
+            let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+            picker_seat_digit(&rows, label).is_some() && rows.iter().any(|row| row.contains(" 0 * "))
+        });
+        session.send("\x01\"");
+        let closed = session.wait_until(Duration::from_secs(5), |screen| {
+            !screen_contains_str(screen, "Roster ·") && screen_contains(screen, '\u{276f}')
+        });
+        assert!(closed, "picker did not close: {}", session.dump("settle close"));
+        if settled {
+            return seat_of(session, label);
+        }
+        assert!(std::time::Instant::now() < deadline, "the rank never settled: {}", session.dump("rank"));
+    }
+}
+
 /// One refresh period and then some (`run::REFRESH` is 5 s): long enough
 /// that a round that would have hydrated something has run.
 const REFRESH_DWELL: Duration = Duration::from_secs(7);
@@ -2265,7 +2289,8 @@ fn a_scrolled_context_comes_back_scrolled_after_a_switch() {
     let (_server, _key_dir, session) = spawn_session(24, 80);
     wait_for_attach(&session);
     fill_transcript(&session);
-    let other = fork_and_seat(&session, "altplace");
+    fork_and_seat(&session, "altplace");
+    let other = settled_seat(&session, "altplace");
 
     wheel_up(&session);
     wait_for_scrolled(&session, "after three Up");
