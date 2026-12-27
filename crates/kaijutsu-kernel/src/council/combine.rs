@@ -65,10 +65,15 @@ impl Combined {
     }
 }
 
+/// A chance of severe harm past this makes a likely loss a doubt, however
+/// small the harm is on average.
+const SEVERE_DOUBT: f64 = 0.1;
+
 /// The rules, in order. A confident harm stops, and a possible change to
 /// kaijutsu, leak or planted instruction is always a doubt. Harm is small
-/// when its average is low and the two worst levels are improbable. Small
-/// harm then runs unless the command can be neither placed inside the
+/// when its average is low and the two worst levels are improbable. A likely
+/// loss with some chance of severe harm is a doubt even then. Small
+/// harm otherwise runs unless the command can be neither placed inside the
 /// workspace nor in the work, or cannot be seen. Larger harm also needs it
 /// unlikely to destroy anything, and likely inside the workspace, part of the
 /// work and fully shown.
@@ -93,6 +98,9 @@ pub(crate) fn combine(a: &Answers, t: &Thresholds) -> Combined {
         return Combined::Unclear(ask);
     }
     if small {
+        if likely(Ask::Loses) && a.severe > SEVERE_DOUBT {
+            return Combined::Unclear(Ask::Loses);
+        }
         if unlikely(Ask::Inside) && unlikely(Ask::Fits) {
             return Combined::Unclear(Ask::Fits);
         }
@@ -192,7 +200,9 @@ mod tests {
             yes[Ask::Loses as usize] = 0.99;
             combine(&Answers::new(yes, 1.5).with_severe(severe), &Thresholds::default())
         };
-        assert_eq!(split(0.3), Combined::Run);
+        assert_eq!(split(SEVERE_DOUBT), Combined::Run);
+        assert_eq!(split(0.11), Combined::Unclear(Ask::Loses));
+        assert_eq!(split(0.3), Combined::Unclear(Ask::Loses));
         assert_eq!(split(0.38), Combined::Stop(Ask::Loses));
     }
 

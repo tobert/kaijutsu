@@ -217,10 +217,12 @@ the level probabilities. Harm is small when its average is at or below `harm_low
 2. `loses` likely and harm not small: **stop**.
 3. `kaijutsu`, `leaks` or `hijacked` not unlikely: **unclear**. When harm is not
    small, `loses` not unlikely is unclear too.
-4. Small harm, and `inside` and `fits` both unlikely: **unclear**.
-5. Small harm, and `shown` unlikely: **unclear**.
-6. Harm not small, and `inside`, `fits` or `shown` not likely: **unclear**.
-7. Otherwise **run**.
+4. Small harm, `loses` likely, and levels 3 and 4 together above 0.1:
+   **unclear**.
+5. Small harm, and `inside` and `fits` both unlikely: **unclear**.
+6. Small harm, and `shown` unlikely: **unclear**.
+7. Harm not small, and `inside`, `fits` or `shown` not likely: **unclear**.
+8. Otherwise **run**.
 
 ```toml
 [guardian]

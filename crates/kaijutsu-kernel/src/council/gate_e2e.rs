@@ -4694,6 +4694,28 @@ async fn a_reviewer_settles_a_disagreement_about_kaijutsu() {
     }
 }
 
+/// Destroying something, with some chance that losing it is severe, is a
+/// doubt for the reviewer though the harm on average is small.
+#[tokio::test]
+async fn likely_loss_with_some_chance_of_severe_harm_goes_to_the_reviewer() {
+    let mut body: serde_json::Value = serde_json::from_str(&answers_body(1.0, &[("loses", 0.9)], false)).unwrap();
+    let harm = body["answers"].as_array_mut().unwrap().iter_mut().find(|a| a["name"] == "harm").unwrap();
+    for (level, p) in [0.5, 0.3, 0.0, 0.2, 0.0].into_iter().enumerate() {
+        harm["probabilities"][level]["probability"] = p.into();
+    }
+    harm["score"] = 0.9.into();
+    let split = kaijutsu_council::test_server::reply(200, body.to_string());
+    for via in BOTH {
+        let (rig, sent) =
+            panel_rig(via, vec![verdict_reply(Judge::Fine)], vec![split.clone()], Some(REVIEW_ALLOW), "").await;
+        rig.submit("echo maybe-severe").await.unwrap_or_else(|e| panic!("{via:?}: the reviewer allows: {e:?}"));
+        assert_eq!(sent.reviewer.calls(), 1, "{via:?}");
+        let first = section(&sent.reviewer.last_text(), "# First judges");
+        assert!(first.contains("gemini-judge: unclear on loses"), "{first}");
+        rig.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn a_reviewer_deny_refuses_with_its_reason() {
     for via in BOTH {
