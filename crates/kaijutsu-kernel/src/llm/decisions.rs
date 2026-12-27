@@ -1385,6 +1385,24 @@ fn gemini_block(body: &str) -> Option<DecideError> {
     Some(DecideError::Blocked { code: code.to_string(), message: provider_message(body) })
 }
 
+/// The error codes OpenAI's and OpenRouter's Decisions endpoints give an
+/// HTTP 400 or 403 that rejects the input itself.
+const HOSTED_BLOCK_CODES: [&str; 5] = ["cyber_policy", "content_policy_violation", "content_filter", "invalid_prompt", "safety"];
+
+/// An OpenAI or OpenRouter error body read as an input block: a safety code,
+/// or the reasons OpenRouter's moderation flagged the input for. Any other
+/// error, a bad key or an unknown model among them, is a failed request.
+fn hosted_block(status: u16, body: &str) -> Option<DecideError> {
+    if !matches!(status, 400 | 403) {
+        return None;
+    }
+    let error = &serde_json::from_str::<serde_json::Value>(body).ok()?["error"];
+    let code = error["code"].as_str().filter(|c| HOSTED_BLOCK_CODES.contains(c));
+    let flagged = error["metadata"]["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty());
+    let code = code.or(flagged.then_some("moderation"))?;
+    Some(DecideError::Blocked { code: code.to_string(), message: provider_message(body) })
+}
+
 /// A decisions backend's client: one endpoint, one wire, and one key or
 /// none (a keyless gateway that authenticates by network identity).
 #[derive(Clone)]
@@ -1571,10 +1589,11 @@ impl Client {
         if truncated {
             return Err(DecideError::Unreadable(format!("the reply is larger than {MAX_REPLY_BYTES} bytes")));
         }
-        if self.wire == Wire::Gemini
-            && status.as_u16() == 400
-            && let Some(blocked) = gemini_block(&body)
-        {
+        let blocked = match self.wire {
+            Wire::Gemini => (status.as_u16() == 400).then(|| gemini_block(&body)).flatten(),
+            Wire::OpenAi | Wire::OpenRouter => hosted_block(status.as_u16(), &body),
+        };
+        if let Some(blocked) = blocked {
             return Err(blocked);
         }
         if !status.is_success() {
@@ -2772,6 +2791,28 @@ mod tests {
         assert!(matches!(&err, DecideError::Blocked { code, .. } if code == "prohibited_content"), "{err}");
         let err = ask().await.unwrap_err();
         assert!(matches!(err, DecideError::Provider { status: 400, .. }), "{err}");
+    }
+
+    /// A safety code or a moderation flag rejects the input; a bad key, an
+    /// unknown model or a malformed request is a failed call.
+    #[tokio::test]
+    async fn an_input_block_on_the_openai_shaped_wires_is_its_own_error() {
+        let moderated = r#"{"error":{"code":403,"message":"flagged","metadata":{"reasons":["violence"]}}}"#;
+        let policy = r#"{"error":{"type":"invalid_request_error","code":"cyber_policy","message":"flagged"}}"#;
+        let unknown_model = r#"{"error":{"message":"Model typesafe/nope does not exist","code":400}}"#;
+        let bad_key = r#"{"error":{"code":"invalid_api_key","message":"no"}}"#;
+        let (base, _) = serve(vec![reply(403, moderated), reply(400, policy), reply(400, unknown_model), reply(401, bad_key)]).await;
+        let client = Client::new("jev", &format!("{base}/api/alpha/decisions"), "k", Duration::from_secs(5)).unwrap();
+        let question = verdict();
+        let ask = || client.choose("m", "x", "verdict", &question, Duration::from_secs(5), None);
+        for code in ["moderation", "cyber_policy"] {
+            let err = ask().await.unwrap_err();
+            assert!(matches!(&err, DecideError::Blocked { code: got, .. } if got == code), "{err}");
+        }
+        for status in [400, 401] {
+            let err = ask().await.unwrap_err();
+            assert!(matches!(err, DecideError::Provider { status: got, .. } if got == status), "{err}");
+        }
     }
 
     /// Cached input as each API reports it: OpenAI and OpenRouter under

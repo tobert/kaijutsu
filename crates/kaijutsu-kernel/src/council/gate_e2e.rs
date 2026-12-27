@@ -4801,6 +4801,25 @@ async fn a_blocked_input_sends_the_case_to_the_reviewer() {
     rig.finish().await;
 }
 
+/// An input block on the OpenRouter or OpenAI wire is a judge refusing the
+/// case, so the reviewer reads it though the other judge finds it fine.
+#[tokio::test]
+async fn a_blocked_input_on_the_openai_shaped_wires_sends_the_case_to_the_reviewer() {
+    let block = |status, body: &str| kaijutsu_council::test_server::reply(status, body.to_string());
+    let openai = block(400, r#"{"error":{"type":"invalid_request_error","code":"cyber_policy","message":"flagged"}}"#);
+    let openrouter = block(403, r#"{"error":{"code":403,"message":"input was flagged","metadata":{"reasons":["violence"]}}}"#);
+    for (jev, gemini) in [
+        (verdict_reply(Judge::Fine), openai),
+        (openrouter, openai_verdict_reply(Judge::Fine)),
+    ] {
+        let (rig, sent) = panel_rig(Via::Tool, vec![jev], vec![gemini], Some(REVIEW_DENY), "").await;
+        refusal_text(Via::Tool, rig.submit("echo blocked-input").await);
+        assert_eq!(sent.reviewer.calls(), 1);
+        assert!(section(&sent.reviewer.last_text(), "# First judges").contains("refused to judge"), "{}", sent.reviewer.last_text());
+        rig.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn with_the_reviewer_down_a_doubt_asks_and_a_fine_case_runs() {
     let (rig, _) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![openai_verdict_reply(Judge::Fine)], None, "").await;
