@@ -4018,6 +4018,19 @@ async fn a_judge_model_with_no_council_address_records_a_miss_naming_it() {
 
 // ── The guardian ─────────────────────────────────────────────────────────
 
+/// A live person's prompt in `context`, then the model's reply.
+fn a_person_prompts(kernel: &crate::Kernel, context: kaijutsu_types::ContextId, [prompt, reply]: [&str; 2]) {
+    use kaijutsu_types::{BlockKind, ContentType, Role, Status};
+    let person = character(kernel, "prompting-person", true);
+    for (role, author, text) in [(Role::User, person, prompt), (Role::Model, PrincipalId::new(), reply)] {
+        let blocks = kernel.blocks();
+        blocks
+            .insert_block_as(context, None, blocks.last_block_id(context).as_ref(), role, BlockKind::Text, text,
+                Status::Done, ContentType::Plain, Some(author))
+            .unwrap();
+    }
+}
+
 const GUARDIAN_ALLOW: &str =
     r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"It prints a word."}"#;
 const GUARDIAN_DENY: &str =
@@ -4897,7 +4910,7 @@ fn pooled(decision: &CouncilDecision) -> Vec<(String, f64)> {
 async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
     for via in BOTH {
         let (rig, seen) = decisions_rig(via, vec![verdict_reply(Judge::Fine)]).await;
-        append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["please print a greeting", "I will echo it"]);
+        a_person_prompts(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), ["please print a greeting", "I will echo it"]);
         rig.submit("echo decisions-ran").await.unwrap_or_else(|e| panic!("{via:?}: the decisions judge allows: {e:?}"));
 
         let ask = rig.only_ask();
@@ -4954,7 +4967,7 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
 async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_keyless() {
     for (via, key) in [(Via::Tool, None), (Via::Tool, Some("sk-openai")), (Via::Rpc, None)] {
         let (rig, seen) = decisions_rig_on(via, vec![openai_verdict_reply(Judge::Fine)], "/v1/decisions", "gpt-6-luna", key).await;
-        append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["please print a greeting", "I will echo it"]);
+        a_person_prompts(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), ["please print a greeting", "I will echo it"]);
         rig.submit("echo decisions-ran").await.unwrap_or_else(|e| panic!("{via:?}: the decisions judge allows: {e:?}"));
 
         let ask = rig.only_ask();
@@ -5527,7 +5540,7 @@ async fn luna_case(via: Via, exec: bool, name: &str, command: &str, export: Opti
         binding.grant(Capability::Exec);
         rig.broker.set_binding(context, binding).await.unwrap();
     }
-    append_dialogue(rig.d.kernel(), context, &["check the working tree before the review", "I will look at it"]);
+    a_person_prompts(rig.d.kernel(), context, ["check the working tree before the review", "I will look at it"]);
 
     match via {
         Via::Rpc => {
@@ -6320,3 +6333,5 @@ async fn a_bound_context_s_kj_call_is_judged_and_runs_in_the_kernel() {
 
 #[path = "evidence_e2e.rs"]
 mod evidence_e2e;
+#[path = "trust_e2e.rs"]
+mod trust_e2e;

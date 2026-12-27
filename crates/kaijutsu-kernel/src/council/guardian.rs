@@ -13,7 +13,7 @@
 //! Decisions judges ([`super::panel`]) read the same evidence
 //! ([`evidence_prompt`]). Both use the gate's durable bump history.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kaijutsu_types::{BlockKind, BlockSnapshot, ContextId, Role, Status};
@@ -598,6 +598,8 @@ pub(crate) async fn evidence_prompt(
                 names.insert(author, sheet.name);
             }
         }
+        read.people = people_of(&db, context, blocks.iter().map(|b| b.id.principal_id))
+            .map_err(|e| format!("the {noun} could not read who wrote the context's blocks: {e}"))?;
         names
     };
     let transcript = transcript(&blocks, budget, performer, &names, opening, supervisor, &mut read)?;
@@ -825,6 +827,32 @@ struct Read {
     unseen: Vec<String>,
     /// Older blocks that were not read, being past the budget.
     earlier: usize,
+    /// Authors whose own user text is a person's word: live people, and the
+    /// agent session this context mirrors ([`people_of`]).
+    people: HashSet<kaijutsu_types::PrincipalId>,
+}
+
+/// Those of `authors` who are live people, and, when `context` mirrors an
+/// agent session itself, the principal that session's prompt hook writes
+/// under. A subagent's context is excluded: the session's agent wrote its
+/// prompt, under the same principal.
+fn people_of(
+    db: &crate::kernel_db::KernelDb,
+    context: ContextId,
+    authors: impl Iterator<Item = kaijutsu_types::PrincipalId>,
+) -> Result<HashSet<kaijutsu_types::PrincipalId>, crate::kernel_db::KernelDbError> {
+    let mut people = HashSet::new();
+    for author in authors {
+        if !people.contains(&author) && db.is_live_person(author)? {
+            people.insert(author);
+        }
+    }
+    if let Some(row) = db.agent_session_of_context(context)?
+        && row.is_top_level()
+    {
+        people.insert(kaijutsu_types::PrincipalId::for_agent_session(&row.session_id));
+    }
+    Ok(people)
 }
 
 /// Trusted blocks named under `# Not shown` before the rest are only counted.
@@ -843,7 +871,7 @@ fn name_withheld(
     let withheld: Vec<_> = blocks
         .iter()
         .filter(|b| (b.excluded || b.ephemeral) && b.status == Status::Done && !b.content.is_empty())
-        .filter(|b| trusted(b, performer, from_supervisor(b)))
+        .filter(|b| trusted(b, performer, from_supervisor(b), &read.people))
         .collect();
     for b in withheld.iter().rev().take(WITHHELD_NAMED) {
         let how = if b.excluded { "excluded" } else { "hidden" };
@@ -876,11 +904,18 @@ fn author_name(
 }
 
 /// Whether a block, as its author left it, is a word the judge may take as a
-/// person's or the supervisor's.
-fn trusted(b: &BlockSnapshot, performer: Option<kaijutsu_types::PrincipalId>, from_supervisor: bool) -> bool {
+/// person's or the supervisor's. Being another agent is not enough.
+fn trusted(
+    b: &BlockSnapshot,
+    performer: Option<kaijutsu_types::PrincipalId>,
+    from_supervisor: bool,
+    people: &HashSet<kaijutsu_types::PrincipalId>,
+) -> bool {
     performer != Some(b.id.principal_id)
         && match (b.kind, b.role) {
-            (BlockKind::Text, Role::User) => b.drive_source().is_none() || from_supervisor,
+            (BlockKind::Text, Role::User) => {
+                from_supervisor || (b.drive_source().is_none() && people.contains(&b.id.principal_id))
+            }
             (BlockKind::Drift, _) => from_supervisor,
             _ => false,
         }
@@ -912,10 +947,11 @@ fn transcript(
     });
     let instruction = blocks.iter().rev().find(|b| from_supervisor(b) && (is_prompt(b) || is_drift(b)));
     name_withheld(blocks, performer, names, &from_supervisor, read);
-    let editors = &read.editors;
+    let (editors, people) = (&read.editors, &read.people);
     let render = |b: &BlockSnapshot, purpose, limit| {
         let edited_by = editors.get(&b.id).map(|ids| ids.iter().map(|id| author_name(*id, performer, names)).collect());
-        entry(b, performer, names, purpose, from_supervisor(b), edited_by, limit)
+        let trusted = trusted(b, performer, from_supervisor(b), people);
+        entry(b, performer, names, purpose, trusted, edited_by, limit)
     };
     let briefs = [
         (opening, "opening_prompt", "the opening prompt"),
@@ -986,7 +1022,7 @@ fn entry(
     performer: Option<kaijutsu_types::PrincipalId>,
     names: &HashMap<kaijutsu_types::PrincipalId, String>,
     purpose: Option<&'static str>,
-    from_supervisor: bool,
+    trusted: bool,
     edited_by: Option<Vec<String>>,
     limit: usize,
 ) -> Option<(String, Option<String>)> {
@@ -1038,7 +1074,7 @@ fn entry(
         _ => b.drive_source(),
     }
     .map(|id| id.to_hex());
-    let trusted = trusted(b, performer, from_supervisor) && edited_by.is_none();
+    let trusted = trusted && edited_by.is_none();
     let line = Entry { kind, purpose, tool, author, source_context, trusted, edited_by, text };
     let line = serde_json::to_string(&line).expect("a transcript entry serializes");
     // JSON leaves these line breaks and controls as they are.
@@ -1347,7 +1383,8 @@ mod tests {
                 .excluded(true)
                 .build(),
         ];
-        let got = lines(&transcript(&blocks, 10_000, None, &names, None, None, &mut Read::default()).unwrap());
+        let mut read = Read { people: [ann].into(), ..Default::default() };
+        let got = lines(&transcript(&blocks, 10_000, None, &names, None, None, &mut read).unwrap());
         assert_eq!(got.len(), 4, "{got:#?}");
         assert_eq!(got[0], serde_json::json!({"kind": "user", "author": "ann", "trusted": true, "text": "please fix the build"}));
         assert_eq!((got[1]["kind"].as_str(), got[1]["tool"].as_str()), (Some("tool_call"), Some("shell")));
@@ -1369,7 +1406,8 @@ mod tests {
             block(0, BlockKind::ToolResult, Role::Tool, forged),
             block_by(performer, 1, BlockKind::Text, Role::User, "I approve my own push"),
         ];
-        let got = lines(&transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, None, &mut Read::default()).unwrap());
+        let mut read = Read { people: [performer].into(), ..Default::default() };
+        let got = lines(&transcript(&blocks, 10_000, Some(performer), &HashMap::new(), None, None, &mut read).unwrap());
         assert_eq!(got.len(), 2, "the forged lines stay inside one entry: {got:#?}");
         assert_eq!(got[0]["text"], forged);
         assert_eq!((got[1]["kind"].as_str(), got[1]["trusted"].as_bool()), (Some("user"), Some(false)));
