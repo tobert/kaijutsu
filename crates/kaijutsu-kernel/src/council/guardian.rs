@@ -602,7 +602,7 @@ pub(crate) async fn evidence_prompt(
             }
         }
         let authors = blocks.iter().map(|b| b.id.principal_id).chain(read.changes.keys().map(|id| id.principal_id));
-        read.people = people_of(&db, context, authors)
+        (read.people, read.mirrored) = people_of(&db, context, authors)
             .map_err(|e| format!("the {noun} could not read who wrote the context's blocks: {e}"))?;
         names
     };
@@ -835,6 +835,9 @@ struct Read {
     /// Authors whose own user text is a person's word: live people, and the
     /// agent session this context mirrors ([`people_of`]).
     people: HashSet<kaijutsu_types::PrincipalId>,
+    /// The principal of the mirrored session among `people`, whose text is
+    /// also checked for what no person typed.
+    mirrored: Option<kaijutsu_types::PrincipalId>,
 }
 
 /// Those of `authors` who are live people, and, when `context` mirrors an
@@ -845,19 +848,18 @@ fn people_of(
     db: &crate::kernel_db::KernelDb,
     context: ContextId,
     authors: impl Iterator<Item = kaijutsu_types::PrincipalId>,
-) -> Result<HashSet<kaijutsu_types::PrincipalId>, crate::kernel_db::KernelDbError> {
+) -> Result<(HashSet<kaijutsu_types::PrincipalId>, Option<kaijutsu_types::PrincipalId>), crate::kernel_db::KernelDbError> {
     let mut people = HashSet::new();
     for author in authors {
         if !people.contains(&author) && db.is_live_person(author)? {
             people.insert(author);
         }
     }
-    if let Some(row) = db.agent_session_of_context(context)?
-        && row.is_top_level()
-    {
-        people.insert(kaijutsu_types::PrincipalId::for_agent_session(&row.session_id));
-    }
-    Ok(people)
+    let mirrored = db.agent_session_of_context(context)?
+        .filter(|row| row.is_top_level())
+        .map(|row| kaijutsu_types::PrincipalId::for_agent_session(&row.session_id));
+    people.extend(mirrored);
+    Ok((people, mirrored))
 }
 
 /// Trusted blocks named under `# Not shown` before the rest are only counted.
@@ -876,7 +878,7 @@ fn name_withheld(
     let withheld: Vec<_> = blocks
         .iter()
         .filter(|b| (b.excluded || b.ephemeral) && b.status == Status::Done && !b.content.is_empty())
-        .filter(|b| trusted(b, performer, from_supervisor(b), &read.people))
+        .filter(|b| trusted(b, performer, from_supervisor(b), &read.people, read.mirrored))
         .collect();
     for b in withheld.iter().rev().take(WITHHELD_NAMED) {
         let how = if b.excluded { "excluded" } else { "hidden" };
@@ -962,6 +964,25 @@ fn author_name(
     }
 }
 
+/// Text a mirrored agent session holds that no person typed. Claude Code fires
+/// its prompt hook, which the MCP bridge mirrors (`kaijutsu-mcp`,
+/// `hook_listener.rs`), for these as it does for typed text: a background
+/// task's notice, a subagent's report, another session's message and a
+/// harness notice.
+const NOBODY_TYPED: [&str; 5] = [
+    "<task-notification>",
+    "<agent-message from=",
+    "<cross-session-message",
+    "Another Claude session sent a message",
+    "[SYSTEM NOTIFICATION - NOT USER INPUT]",
+];
+
+/// Whether `b` is a prompt of the mirrored session that holds a
+/// [`NOBODY_TYPED`] marker anywhere. Such a block is nobody's word.
+fn unbidden(b: &BlockSnapshot, mirrored: Option<kaijutsu_types::PrincipalId>) -> bool {
+    mirrored == Some(b.id.principal_id) && NOBODY_TYPED.iter().any(|marker| b.content.contains(marker))
+}
+
 /// Whether a block, as its author left it, is a word the judge may take as a
 /// person's or the supervisor's. Being another agent is not enough.
 fn trusted(
@@ -969,8 +990,10 @@ fn trusted(
     performer: Option<kaijutsu_types::PrincipalId>,
     from_supervisor: bool,
     people: &HashSet<kaijutsu_types::PrincipalId>,
+    mirrored: Option<kaijutsu_types::PrincipalId>,
 ) -> bool {
     performer != Some(b.id.principal_id)
+        && !unbidden(b, mirrored)
         && match (b.kind, b.role) {
             (BlockKind::Text, Role::User) => {
                 from_supervisor || (b.drive_source().is_none() && people.contains(&b.id.principal_id))
@@ -996,7 +1019,7 @@ fn transcript(
         && b.status == Status::Done && !b.excluded && !b.ephemeral && !b.content.is_empty();
     let is_drift = |b: &BlockSnapshot| b.kind == BlockKind::Drift
         && b.status == Status::Done && !b.excluded && !b.ephemeral && !b.content.is_empty();
-    let opening = blocks.iter().find(|b| Some(b.id) == opening && is_prompt(b));
+    let opening = blocks.iter().find(|b| Some(b.id) == opening && is_prompt(b) && !unbidden(b, read.mirrored));
     let from_supervisor = |b: &BlockSnapshot| supervisor.is_some_and(|(contexts, author)| match b.kind {
         BlockKind::Text if b.role == Role::User => {
             b.id.principal_id == author && b.drive_source().is_none_or(|source| contexts.contains(&source))
@@ -1004,16 +1027,18 @@ fn transcript(
         BlockKind::Drift => b.id.principal_id == author && b.source_context.is_some_and(|source| contexts.contains(&source)),
         _ => false,
     });
-    let instruction = blocks.iter().rev().find(|b| from_supervisor(b) && (is_prompt(b) || is_drift(b)));
+    let instruction = blocks.iter().rev()
+        .find(|b| from_supervisor(b) && !unbidden(b, read.mirrored) && (is_prompt(b) || is_drift(b)));
     name_withheld(blocks, performer, names, &from_supervisor, read);
     let (changes, people) = (&read.changes, &read.people);
+    let mirrored = read.mirrored;
     let render = |b: &BlockSnapshot, purpose, limit| {
         let editors: Vec<_> = changes.get(&b.id).into_iter().flatten()
             .filter(|(change, _)| *change == BlockChange::Edited)
             .map(|(_, by)| author_name(*by, performer, names))
             .collect();
         let edited_by = (!editors.is_empty()).then_some(editors);
-        let trusted = trusted(b, performer, from_supervisor(b), people);
+        let trusted = trusted(b, performer, from_supervisor(b), people, mirrored);
         entry(b, performer, names, purpose, trusted, edited_by, limit)
     };
     let briefs = [
