@@ -342,14 +342,31 @@ impl KernelDb {
     /// `summarizer` gloss calls record spend in `turns` without lifting or
     /// setting refusal holds.
     pub fn last_turn_was_refused(&self, context_id: ContextId) -> KernelDbResult<bool> {
-        let latest: Option<Option<String>> = self.conn.query_row(
-            "SELECT stop_reason FROM turns
+        Ok(matches!(self.latest_turn_for_hold(context_id)?, Some((_, _, Some(reason))) if reason == "refused"))
+    }
+
+    /// Latest conversation turn in refusal-hold order. Admission order breaks
+    /// same-millisecond ties; `TurnId` is not an ordering guarantee.
+    pub(crate) fn latest_turn_for_hold(&self, context_id: ContextId) -> KernelDbResult<Option<(TurnId, Option<i64>, Option<String>)>> {
+        Ok(self.conn.query_row(
+            "SELECT turn_id, ended_at, stop_reason FROM turns
              WHERE context_id = ?1 AND role != 'summarizer'
              ORDER BY started_at DESC, rowid DESC LIMIT 1",
             params![blob_param(context_id.as_bytes())],
-            |row| row.get(0),
-        ).optional()?;
-        Ok(matches!(latest, Some(Some(reason)) if reason == "refused"))
+            |row| Ok((TurnId::from_bytes(row.get(0)?), row.get(1)?, row.get(2)?)),
+        ).optional()?)
+    }
+
+    /// The latest chat turn for attention, independent of auxiliary calls.
+    /// Use admission order, not the turn UUID, to break same-ms ties.
+    pub(crate) fn latest_chat_turn_for_attention(&self, context_id: ContextId) -> KernelDbResult<Option<(TurnId, Option<i64>, Option<String>)>> {
+        Ok(self.conn.query_row(
+            "SELECT turn_id, ended_at, stop_reason FROM turns
+             WHERE context_id = ?1 AND role = ?2
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            params![blob_param(context_id.as_bytes()), crate::model_resolution::MODEL],
+            |row| Ok((TurnId::from_bytes(row.get(0)?), row.get(1)?, row.get(2)?)),
+        ).optional()?)
     }
 
     /// The contexts whose latest conversation turn ended `refused`:

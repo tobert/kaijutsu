@@ -144,6 +144,15 @@ fn assignments_reply_to_the_assigning_sender_not_the_supervisor() {
         assert_ne!(reviewer_info["supervisor"]["context"], sender_a_info["context_id"]);
         assert_ne!(reviewer_info["supervisor"]["context"], sender_b_info["context_id"]);
 
+        let worker = create_context_as(&kj, "local-worker", "reviewer-char").await.unwrap();
+        command(&kj, root, &["context", "set", "local-worker", "--supervisor", "sender-a"]).await;
+        let a_start = command(&kj, sender_a, &["wait", "--on", "@actors,@replies", "--timeout", "0"]).await.unwrap();
+        let b_start = command(&kj, sender_b, &["wait", "--on", "@replies", "--timeout", "0"]).await.unwrap();
+        let supervisor_start = command(&kj, supervisor, &["wait", "--on", "@replies", "--timeout", "0"]).await.unwrap();
+        assert_eq!(a_start["matches"], json!([]));
+        assert_eq!(b_start["matches"], json!([]));
+        let a_cursor = a_start["cursor"].as_str().unwrap();
+
         for (label, ctx) in [("sender-a", sender_a), ("sender-b", sender_b)] {
             kj.join_context(ctx, label).await.unwrap();
             kj.prompt("send the assignment", ctx).await.unwrap();
@@ -169,14 +178,48 @@ fn assignments_reply_to_the_assigning_sender_not_the_supervisor() {
             format!("[assignment {} message {}]\ngoal-b", assignment_b.0, assignment_b.1),
         );
 
+        // An ordinary drift can quote a result header, but has no assignment receipt.
+        let reviewer_performer = server.kernel_db.lock().context_holder(reviewer).unwrap().unwrap();
+        let held = server.documents.insert_held_drift_block_as(sender_a, None,
+            format!("Ordinary drift quoting [result {} message {}]\nquoted text", assignment_a.0, assignment_a.1),
+            reviewer, None, kaijutsu_types::DriftKind::Push, reviewer_performer).unwrap();
+        let quiet = |cursor: &str| ["wait".into(), "--on".into(), "@replies,@actors:attention".into(),
+            "--since".into(), cursor.to_owned(), "--timeout".into(), "0".into()];
+        let before_release = kj.execute_kj_quiet(sender_a, &quiet(a_cursor)).await.unwrap();
+        assert_eq!(before_release.exit_code, 0, "{}", before_release.stderr);
+        assert_eq!(before_release.data.unwrap()["matches"], json!([]));
+        server.documents.settle_held_drift(sender_a, &held, true).unwrap();
+        let after_release = kj.execute_kj_quiet(sender_a, &quiet(a_cursor)).await.unwrap();
+        assert_eq!(after_release.exit_code, 0, "{}", after_release.stderr);
+        assert_eq!(after_release.data.unwrap()["matches"], json!([]));
+
         *reviewer_commands.lock().unwrap() = vec![
             "kj drift push .reply-to ambiguous-result".to_string(),
             format!("kj drift push .reply-to --assignment '{}' 'result-a-body'", assignment_a.0),
             format!("kj drift push .reply-to --assignment '{}' 'result-b-body'", assignment_b.0),
         ];
+        let subscribers = server.kernel.block_flows().topic_subscribers("block.inserted");
+        let waiter = tokio::task::spawn_local({
+            let kj = kj.clone();
+            let args = ["wait", "--on", "@actors,@replies", "--timeout", "20"].map(String::from);
+            async move { kj.execute_kj_quiet(sender_b, &args).await.unwrap() }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while server.kernel.block_flows().topic_subscribers("block.inserted") == subscribers {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the reply wait subscribes before delivery");
+        create_context_as(&kj, "late-worker", "reviewer-char").await.unwrap();
+        command(&kj, root, &["context", "set", "late-worker", "--supervisor", "sender-b"]).await;
         kj.join_context(reviewer, "reviewer").await.unwrap();
         kj.prompt("answer the assignments", reviewer).await.unwrap();
         command(&kj, root, &["wait", "reviewer", "--timeout", "10"]).await;
+        let waited_b = waiter.await.unwrap();
+        assert_eq!(waited_b.exit_code, 0, "{}", waited_b.stderr);
+        let waited_b = waited_b.data.unwrap();
+        assert_eq!(waited_b["status"], "matched");
+        assert_eq!(waited_b["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(waited_b["matches"][0]["assignment_id"], assignment_b.0);
 
         let sender_a_blocks = kj.get_blocks(sender_a, &BlockQuery::All).await.unwrap();
         let sender_b_blocks = kj.get_blocks(sender_b, &BlockQuery::All).await.unwrap();
@@ -203,6 +246,34 @@ fn assignments_reply_to_the_assigning_sender_not_the_supervisor() {
         assert!(blocks_with(&supervisor_blocks, "result").is_empty(), "the supervisor must not receive a reply fallback");
         assert!(blocks_with(&supervisor_blocks, "assignment").is_empty(), "the supervisor must not receive the assignment");
         assert!(blocks_with(&reviewer_blocks, "result").is_empty(), "the reviewer does not receive its own result");
+
+        server.kernel_db.lock().set_context_paused(worker, true).unwrap();
+        let waited = kj.execute_kj_quiet(sender_a, &quiet(a_cursor)).await.unwrap();
+        assert_eq!(waited.exit_code, 0, "{}", waited.stderr);
+        let a_seen = waited.data.unwrap();
+        assert_eq!(a_seen["status"], "matched");
+        let matches = a_seen["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 2, "{a_seen}");
+        assert!(matches.iter().any(|m| m["reason"] == "paused" && m["context_id"] == worker.to_hex()));
+        assert!(matches.iter().any(|m| m["reason"] == "assignment_reply" && m["assignment_id"] == assignment_a.0
+            && m["message_id"] == result.1 && m["context_id"] == reviewer.to_hex()));
+        assert!(!a_seen.to_string().contains("result-a-body"));
+        let b_seen = command(&kj, sender_b, &["wait", "--on", "@replies", "--timeout", "0", "--since",
+            b_start["cursor"].as_str().unwrap()]).await.unwrap();
+        assert_eq!(b_seen["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(b_seen["matches"][0]["assignment_id"], assignment_b.0);
+        assert_eq!(b_seen["matches"][0]["message_id"], results_b[0].1);
+        let supervisor_seen = command(&kj, supervisor, &["wait", "--on", "@replies", "--timeout", "0", "--since",
+            supervisor_start["cursor"].as_str().unwrap()]).await.unwrap();
+        assert_eq!(supervisor_seen["matches"], json!([]));
+        let already_seen = kj.execute_kj_quiet(sender_a, &quiet(a_seen["cursor"].as_str().unwrap())).await.unwrap();
+        assert_eq!(already_seen.exit_code, 0, "{}", already_seen.stderr);
+        assert_eq!(already_seen.data.unwrap()["matches"], json!([]));
+        let fresh = command(&kj, sender_b, &["wait", "--on", "@replies", "--timeout", "0"]).await.unwrap();
+        assert_eq!(fresh["matches"], json!([]));
+        let wrong_scope = kj.execute_kj_quiet(sender_a, &["wait", "--on", "@actors", "--since", a_cursor,
+            "--timeout", "0"].map(String::from)).await.unwrap();
+        assert_ne!(wrong_scope.exit_code, 0, "a union cursor cannot resume a subset");
 
         let bodies: Vec<Value> = requests.lock().unwrap().iter().map(|request| serde_json::from_str(&request.body).unwrap()).collect();
         let sender_requests: Vec<&Value> = bodies.iter().filter(|body| body["model"] == "sender-model").collect();
