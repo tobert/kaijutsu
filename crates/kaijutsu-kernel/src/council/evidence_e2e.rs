@@ -674,3 +674,21 @@ async fn a_path_or_an_assignment_between_key_markers_stays() {
     assert_eq!(not_shown(&prompt), "", "{prompt}");
     rig.finish().await;
 }
+
+/// After a `cd` in the submission, what a program may run is named without
+/// being looked up.
+#[tokio::test]
+async fn a_file_run_after_a_cd_is_named() {
+    let (rig, sent) = guardian_rig(Via::Rpc, GUARDIAN_ALLOW).await;
+    let dir = host_seat(&rig, &PROGRAMS).await;
+    std::fs::create_dir(dir.path("sub")).unwrap();
+    dir.write("sub/p.pl", "print 1;\n");
+    dir.write("sub/Makefile", "deploy:\n");
+    let (_, prompt) = judged(&rig, &sent, "cd sub && perl p.pl").await;
+    assert!(not_shown(&prompt).contains("`perl` runs after a cd in this submission, so what it may run is not shown: p.pl"), "{prompt}");
+    let (_, prompt) = judged(&rig, &sent, "cd sub; make deploy").await;
+    assert!(not_shown(&prompt).contains("`make` runs after a cd in this submission, so what it may run is not shown: deploy, and GNUmakefile, makefile or Makefile"), "{prompt}");
+    let (_, prompt) = judged(&rig, &sent, "cd sub && git status --short").await;
+    assert_eq!(not_shown(&prompt), "", "{prompt}");
+    rig.finish().await;
+}

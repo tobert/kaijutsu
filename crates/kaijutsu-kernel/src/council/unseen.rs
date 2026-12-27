@@ -12,7 +12,7 @@ use std::path::Path;
 use kaish_kernel::PlannedStatement;
 use kaish_types::plan::{PlannedCommand, PlannedValue};
 
-use super::programs::{Language, ProgramRun, ProgramSource, SHELLS, resolve};
+use super::programs::{Language, MOVERS, ProgramRun, ProgramSource, SHELLS, resolve};
 use super::quote::{self, word};
 use super::shell_case::{Facts, Runs, and_wrapped};
 use crate::runtime::python_tool::python_argv;
@@ -152,6 +152,14 @@ fn given(command: &PlannedCommand) -> impl Iterator<Item = &str> {
     args.chain(stdin)
 }
 
+/// `names` as alternatives, the last after "or".
+fn listed(names: &[&str]) -> String {
+    match names {
+        [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
 /// A line for each program that may run a file whose text is not shown: a
 /// host program that is not known to take files as data, given an existing
 /// file, or one that runs a file of a fixed name.
@@ -159,7 +167,10 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
     use crate::vfs::VfsOps;
     let is_file = async |path: &str| kernel.vfs().getattr(Path::new(path)).await.is_ok_and(|a| a.kind.is_file());
     let mut notes: Vec<String> = Vec::new();
+    // Past a `cd`, which directory a relative name is in is not known.
+    let mut moved = false;
     for (statement, command) in commands(planned) {
+        moved |= MOVERS.contains(&base(&command.name));
         let runs = facts.runs_at(statement, &command.name);
         if matches!(facts.paths.get(&statement), Some(None))
             && !command.name.contains('/')
@@ -182,13 +193,31 @@ pub(crate) async fn may_run(kernel: &crate::Kernel, planned: &[PlannedStatement]
         {
             continue;
         }
+        let implicit = IMPLICIT.iter().find(|(program, _)| *program == name).map(|(_, names)| *names);
+        if moved {
+            let mut may: Vec<String> = given(&command).take(16).filter(|w| !w.is_empty()).map(word).collect();
+            if let Some(names) = implicit {
+                may.push(format!("and {}", listed(names)));
+            }
+            if !may.is_empty() {
+                let note = format!(
+                    "`{}` runs after a cd in this submission, so what it may run is not shown: {}",
+                    word(name),
+                    may.join(", ")
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            continue;
+        }
         let mut ran: Vec<&str> = Vec::new();
         for word in given(&command).take(16) {
             if is_file(&resolve(&facts.cwd, word)).await {
                 ran.push(word);
             }
         }
-        if let Some((_, names)) = IMPLICIT.iter().find(|(program, _)| *program == name) {
+        if let Some(names) = implicit {
             for file in names.iter().copied() {
                 if is_file(&resolve(&facts.cwd, file)).await {
                     ran.push(file);
