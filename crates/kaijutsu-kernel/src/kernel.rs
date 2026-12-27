@@ -673,13 +673,22 @@ impl Kernel {
         token: &str,
         binding: &ContextStatusBinding,
     ) -> Result<(String, String), String> {
+        self.validate_scoped_snapshot_cursor(token, binding, "kj context status --delta")
+    }
+
+    pub(crate) fn validate_scoped_snapshot_cursor(
+        &self,
+        token: &str,
+        binding: &ContextStatusBinding,
+        baseline_command: &str,
+    ) -> Result<(String, String), String> {
         let inner = self.context_status.inner.lock();
         let Some(stored) = inner.cursors.get(token) else {
-            return Err("is unknown or expired; run `kj context status --delta` for a fresh baseline".into());
+            return Err(format!("is unknown or expired; run `{baseline_command}` for a fresh baseline"));
         };
         if stored.version != CONTEXT_STATUS_CURSOR_VERSION {
             return Err(format!(
-                "was issued with version {} but this kernel expects version {CONTEXT_STATUS_CURSOR_VERSION}; run `kj context status --delta` for a fresh baseline",
+                "was issued with version {} but this kernel expects version {CONTEXT_STATUS_CURSOR_VERSION}; run `{baseline_command}` for a fresh baseline",
                 stored.version
             ));
         }

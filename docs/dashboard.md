@@ -11,9 +11,13 @@ returns to the caller. `kj yield` ends the caller's turn. Put the
 choice of what merits attention in one place and reuse it across
 those tools. No fleet service, extra inbox or periodic supervisor.
 
-**Available now:** [partial status], [exact waits] and [ending a turn].
-**Proposed:** the timeline, shared `@` selectors, `kj wait --on` and
-`kj yield --wake-on`. The examples below illustrate the proposal.
+**Available now:** [partial status], [exact waits], `kj wait --on`
+for `@actors` and `@replies`, and [ending a turn]. See [exact waits]
+for cursor lifetime, worker changes and the reply batch limit.
+
+**Proposed:** the timeline, additional selectors, sharing the matcher
+with the dashboard and `kj yield --wake-on`. None of the existing
+waits requests a new model turn.
 
 ## One question, three ways to follow it
 
@@ -35,15 +39,16 @@ filter changes what you see. It doesn't subscribe a model, mark work
 handled or grant access. Widen the interval to see how the patch got
 there.
 
-**Stay here.** A supervisor can wait briefly for either a worker that
-needs attention or a reply to an assignment. The command returns to
-the current caller with the matches and a cursor, or times out.
+**Stay here.** Before sending the assignment, take a snapshot. Check
+any outstanding decisions. Use the returned cursor after sending so a
+quick reply counts even if it arrived before the second command.
 
 ```sh
-kj wait --on '@actors,@replies' --timeout 90
+kj wait --on '@actors,@replies' --timeout 0
+kj wait --on '@actors,@replies' --since '<cursor>' --timeout 90
 ```
 
-**Come back later.** The supervisor can instead give up the turn and
+**Come back later (proposed).** The supervisor could end the turn and
 keep the assignment. Start at the cursor it just inspected so a reply
 that arrived between the two calls still counts.
 
@@ -281,11 +286,11 @@ isn't approval or proof of completion.
 
 ### Start with one wait and one wake
 
-1. **Read first.** Resolve `@actors:attention` and `@replies` once
-   for the caller. Use full identities, not labels or short IDs.
-   Show the same matches in the timeline and `kj wait --on`. Reuse
-   `--timeout 0` for a snapshot. Return a cursor bound to the caller,
-   selection and source positions. An ordinary wait is read-only.
+1. **Read first.** Reuse the read-only `kj wait --on` selection for
+   the timeline. `--timeout 0` takes a snapshot. Its cursor binds the
+   caller, selection and source positions. Use full identities, not
+   labels or short IDs. A fresh wait follows roster changes. A wake
+   must instead pin the resolved members and persist its position.
 2. **Close the gap.** Give `kj yield --wake-on` the same matcher.
    Recheck from the cursor. Record the interest and end the turn as
    one kernel decision. If a match raced the yield, retain it for

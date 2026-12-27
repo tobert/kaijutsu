@@ -1194,7 +1194,7 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 - **SSH subsystems as role and protocol boundaries (`docs/ssh-subsystems.md`).** Split `kaijutsu-rpc` into role-aligned SSH subsystems (`kaijutsu-ui`, `kaijutsu-console` gated on verified `user` key at handshake, `kaijutsu-kaishd`, `kaijutsu-audio`, `kaijutsu-xr`) with independent `.capnp` schemas and `WIRE_VERSION`s over one multiplexed SSH connection. Use `kaijutsu-xr` (`xr.capnp`) for typed agent-driven VR scene control and live scene queries (`kj xr` -> `kaijutsu-xr`) while keeping plain transcripts/scores/dictation on `kaijutsu-ui`.
 - **Wait in this turn or wake for the next one.** See the
   [dashboard proposal](dashboard.md#start-with-one-wait-and-one-wake).
-  Share `@` selectors across history, `kj wait --on` and a separately
+  Reuse the `kj wait --on` matcher in history and a separately
   authorized `kj yield --wake-on`. Start with one wake for a direct
   worker needing attention or an assignment reply. Preserve the cursor
   across the handoff. Require complete scoped IDs and atomic admission

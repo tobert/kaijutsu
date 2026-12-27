@@ -246,6 +246,26 @@ Use [partial status] if any of several workers may need you.
   waits for accepted turns, a background shell `--operation`, an `--ask`
   decision, or a kaish `--job`, returning the newest blocks and a `cursor` for
   the next wait (`status: idle | ask | running`).
+- **Selected work.** `kj wait --on '@actors,@replies' --timeout 90`
+  returns when either source matches in your current context, which you must
+  perform or own. There is no target argument in this mode. `@actors` (also
+  `@actors:attention`) reports direct workers' pending ask IDs, pauses, refusal
+  holds, and abnormal stops of their latest chat turns, not routine idle. It reads
+  current conditions, not transitions that have already cleared. `@replies`
+  requires a current actor address and reports delivered tracked assignment
+  results addressed to it, not ordinary drifts or `done` reports. Receipts have
+  a typed reason, full IDs, and a time, not content. Waiting does not start a
+  turn, acknowledge a message, or approve an ask.
+  Use `--timeout 0` to take a snapshot, and keep the returned `cursor` before
+  sending work if you need early replies. Without `--since`, the reply source
+  starts at the current delivery position, while already active worker
+  attention is reported immediately. Resume with `--since '<cursor>'` to check
+  again, including replies delivered after that snapshot. A reply batch includes
+  at most 64 results; keep paging from its cursor to check for more. A fresh
+  wait follows changes to your direct workers by context ID without resetting
+  its reply position. Cursors are bound to the caller, selection, and resolved
+  sources. Resuming fails if a cursor expires or its source membership changes;
+  take a new snapshot without `--since`.
 - **Incoming drift.** `kj wait --from '<character>' --timeout 4m` reads the
   next visible drift push from that character in the current context. It
   neither wakes a context nor consumes the message. Without `--since`, it

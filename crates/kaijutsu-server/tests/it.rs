@@ -16,6 +16,7 @@ mod actor_notebook_wire;
 mod actor_wake_wire;
 mod actor_rehearsal_wire;
 mod actor_projection_wire;
+mod wait_on_wire;
 mod agent_session_wire;
 mod always_asks_wire;
 mod approval_identity_wire;

@@ -23,6 +23,9 @@ use super::effect::{Classify, Effect};
 use super::refs;
 use super::{KjCaller, KjDispatcher, KjResult};
 
+#[path = "wait_selection.rs"]
+mod selection;
+
 /// Maximum interval between state reads while no turn event arrives.
 const QUIET: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -95,7 +98,7 @@ impl TailFilter {
 #[derive(Parser, Debug)]
 #[command(
     name = "wait",
-    about = "Wait for a turn, shell operation, ask, kaish job, incoming drift, board post, or timer.",
+    about = "Wait for selected work, a turn, shell operation, ask, kaish job, incoming drift, board post, or timer.",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -126,10 +129,13 @@ pub(crate) struct WaitArgs {
     /// With `--topic`, report posts after this post number (defaults to 0).
     #[arg(long, requires = "topic", conflicts_with_all = ["from", "operation", "ask", "job", "since", "target", "max_blocks", "max_bytes", "include"])]
     after: Option<usize>,
-    /// Report only blocks after this block ID, or resume `--from` from its returned cursor.
+    /// Wait for '@actors' (direct workers' pending asks, holds, or abnormal stops), '@replies' (new tracked results), or '@actors,@replies'. '@actors:attention' is an alias for '@actors'. Returns IDs, not content.
+    #[arg(long, value_name = "SELECTORS", conflicts_with_all = ["operation", "ask", "job", "from", "topic", "after", "timer", "adaptive", "target", "max_blocks", "max_bytes", "include"])]
+    on: Option<String>,
+    /// Resume `--on` or `--from` from its returned cursor, or report only blocks after this block ID.
     #[arg(long)]
     since: Option<String>,
-    /// Stop waiting after this long and report status `running` with current observations (`120`, `90s`, `20m`, `2h`, `7d`). `0` polls once and returns at once.
+    /// Stop after this long (`120`, `90s`, `20m`, `2h`, `7d`). `0` takes a snapshot without waiting.
     #[arg(long, default_value_t = 120, value_parser = parse_timeout_seconds)]
     timeout: u64,
     /// Keep at most this many blocks in the tail, newest kept.
@@ -312,6 +318,10 @@ impl KjDispatcher {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
         };
+
+        if let Some(selectors) = parsed.on.as_deref() {
+            return self.wait_for_selection(selectors, &parsed, caller).await;
+        }
 
         if let Some(seconds) = parsed.timer {
             let budget = wait_budget(seconds, caller);
@@ -921,6 +931,35 @@ mod tests {
         caller.cancel.cancel();
         assert_eq!(wait.await.message(), "kj wait: cancelled");
         assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn selection_wait_accepts_only_its_own_controls() {
+        assert!(WaitArgs::try_parse_from(["--on", "@actors", "--timeout", "0", "--since", "cursor"]).is_ok());
+        for (flag, value) in [("--operation", "id"), ("--ask", "id"), ("--job", "1"),
+            ("--from", "worker"), ("--topic", "./guide"), ("--timer", "1"),
+            ("--include", "text"), ("--max-blocks", "20"), ("--max-bytes", "2048")]
+        {
+            assert!(WaitArgs::try_parse_from(["--on", "@actors", flag, value]).is_err(), "{flag}");
+        }
+        for value in ["--adaptive", "other-context"] {
+            assert!(WaitArgs::try_parse_from(["--on", "@actors", value]).is_err(), "{value}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn selection_wait_cancels_and_releases_its_subscriptions() {
+        let d = test_dispatcher().await;
+        let caller = registered_caller(&d);
+        let args = [s("wait"), s("--on"), s("@actors"), s("--timeout"), s("60")];
+        let flows = d.kernel().ledger_flows();
+        let before = flows.topic_subscribers("ledger.changed");
+        let mut wait = std::pin::pin!(d.dispatch(&args, &caller));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert_eq!(flows.topic_subscribers("ledger.changed"), before + 1);
+        caller.cancel.cancel();
+        assert_eq!(wait.await.message(), "kj wait: cancelled");
+        assert_eq!(flows.topic_subscribers("ledger.changed"), before);
     }
 
     #[tokio::test(start_paused = true)]

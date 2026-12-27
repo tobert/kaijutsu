@@ -25,6 +25,22 @@ Complete this sentence: "I still own ___; when ___ changes, I will ___." If you 
 3. **Keep the deadline.** A timeout, unrelated message, or repeated status check is not progress. Reassess only the decision that was due. If a wait would hide an urgent response, shorten it or end the turn with a confirmed return path. Don't cancel the underlying work just to stop waiting.
 4. **Reconcile on return.** Read the receipt before retrying. Several signals can refer to one result. Check for a newer stop or change of authority. After rotation (`kj context rotate --handoff '<brief>' --continue` starts the successor once this turn ends; omit `--continue` to leave it idle), check the old context's last exchange and verify what the successor can read and what will wake it. `@actor/self/work` and open assignments follow rotation; a drift cursor belongs to one context and sender. If you can't recover a result, report the gap.
 
+## Wait for a tracked result or a worker needing attention
+
+When `kj wait --help` lists `--on`, take a snapshot after creating the workers and before sending work. Check `matches` for existing decisions and keep `cursor`.
+
+```sh
+kj wait --on '@actors,@replies' --timeout 0
+```
+
+Send the assignment. To catch a result that arrived while you were working, resume from that cursor:
+
+```sh
+kj wait --on '@actors,@replies' --since '<cursor>' --timeout 90
+```
+
+`@actors` checks current direct-worker attention, not every idle transition. `@replies` checks delivered tracked results addressed to this actor, not `done` reports or ordinary drifts. Check the assignment ID. If the cursor is stale, reconcile outstanding work with `kj drift assignments` before relying on a new snapshot. Waiting never asks for a later turn.
+
 ## Wait for one peer without losing an early reply
 
 If the return route is a drift, take a cursor **before** sending the assignment. The sender is a character, not a context id.
