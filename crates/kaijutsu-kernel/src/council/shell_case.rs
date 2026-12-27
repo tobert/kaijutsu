@@ -351,7 +351,7 @@ fn literal_assignment<'a>(word: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Whether `statement` may change `PATH`.
-fn touches_path(statement: &PlannedStatement) -> bool {
+pub(super) fn touches_path(statement: &PlannedStatement) -> bool {
     const SETTERS: [&str; 6] = ["export", "unset", "read", "printf", "declare", "readonly"];
     statement.plan.bound_variables.iter().any(|v| v == "PATH")
         || statement.plan.commands.iter().filter(|c| SETTERS.contains(&c.name.as_str())).any(|c| {

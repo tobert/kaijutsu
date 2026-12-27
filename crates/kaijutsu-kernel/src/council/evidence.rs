@@ -239,6 +239,10 @@ async fn read_scripts(
                 Ok(inner) => {
                     if sourced {
                         out.sourced.extend(inner.iter().flat_map(|s| s.plan.bound_variables.iter().cloned()));
+                        out.sourced.extend(exported(&inner));
+                        if inner.iter().any(super::shell_case::touches_path) {
+                            not_shown.push(format!("{name} sets PATH: later programs may not be the ones listed"));
+                        }
                     }
                     let read = inner.iter().flat_map(|s| s.plan.free_variables.iter().cloned());
                     out.variables.extend(read);
@@ -277,6 +281,19 @@ async fn read_scripts(
         out.shown.push(ShownProgram { name, text: body, imports_not_shown: text.imports_not_shown });
     }
     out
+}
+
+/// The names `export NAME=value` sets. kaish plans these as words of the
+/// command, not as variables the statement binds.
+fn exported(planned: &[PlannedStatement]) -> impl Iterator<Item = String> + '_ {
+    planned.iter()
+        .flat_map(|s| s.plan.commands.iter())
+        .filter(|c| c.name == "export")
+        .flat_map(|c| c.args.iter())
+        .filter_map(|arg| {
+            let word = arg.literal_value().map(str::to_string).unwrap_or_else(|| arg.display());
+            word.trim_matches('"').split_once('=').map(|(name, _)| name.to_string())
+        })
 }
 
 /// The command and its stdin.

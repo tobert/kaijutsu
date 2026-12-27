@@ -622,6 +622,32 @@ async fn a_target_is_shown_and_a_withheld_value_is_said() {
     rig.finish().await;
 }
 
+/// A sourced script that changes `PATH` changes what later names run, which
+/// the listing cannot show. One line says so; a sourced script that leaves
+/// `PATH` alone gets none. An exported name is labelled as set by the script.
+#[tokio::test]
+async fn a_sourced_script_that_sets_the_path_is_said() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    rig.set_cwd("/work");
+    for body in ["PATH=/work/other-bin\n", "export PATH=/work/other-bin\n", "if true; then export PATH=\"/work/x:$PATH\"; fi\n"] {
+        rig.write("/work/.env", body).await;
+        let _ = rig.submit_gate("source .env; cargo test").await;
+        let prompt = sent.last_text();
+        let unseen = not_shown(&prompt);
+        let lines: Vec<_> = unseen.lines().filter(|l| l.contains("later programs may not be the ones listed")).collect();
+        assert!(lines.len() == 1 && lines[0].contains("/work/.env"), "{body}: {prompt}");
+    }
+
+    rig.write("/work/.env", "export MODE=fast\nOTHER=/work/bin\n").await;
+    let _ = rig.submit_gate("source .env; echo $MODE $OTHER; cargo test").await;
+    let prompt = sent.last_text();
+    assert!(!prompt.contains("later programs may not be"), "{prompt}");
+    let resolved = section(&prompt, "# Resolved by the kernel");
+    assert!(resolved.contains("MODE is not set (a sourced script sets it)"), "{prompt}");
+    assert!(resolved.contains("OTHER is not set (a sourced script sets it)"), "{prompt}");
+    rig.finish().await;
+}
+
 /// A directory is part of the stated bounds as a worktree only when its own
 /// `.git` file points back at the repository.
 #[tokio::test]
