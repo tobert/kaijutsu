@@ -488,6 +488,10 @@ async fn with_no_workspace_the_repository_and_its_worktrees_are_stated() {
     let tree = repo.path().join(".git/worktrees/lane");
     std::fs::create_dir_all(&tree).unwrap();
     std::fs::write(tree.join("gitdir"), "/work/trees/lane/.git\n").unwrap();
+    std::fs::write(tree.join("commondir"), "../..\n").unwrap();
+    rig.mkdir("/work/trees").await;
+    rig.mkdir("/work/trees/lane").await;
+    rig.write("/work/trees/lane/.git", "gitdir: /work/repo/.git/worktrees/lane\n").await;
     std::fs::create_dir_all(repo.path().join("src")).unwrap();
     rig.set_cwd("/work/repo/src");
     let _ = rig.submit_gate("ls").await;
@@ -615,5 +619,40 @@ async fn a_target_is_shown_and_a_withheld_value_is_said() {
     let unseen = not_shown(&prompt);
     assert!(unseen.contains("the command: 1 value that looks like a secret is withheld"), "{prompt}");
     assert!(unseen.contains("DB_PASSWORD: its value looks like a secret and is withheld"), "{prompt}");
+    rig.finish().await;
+}
+
+/// A directory is part of the stated bounds as a worktree only when its own
+/// `.git` file points back at the repository.
+#[tokio::test]
+async fn a_worktree_is_stated_only_when_it_points_back() {
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    for dir in ["/work/repo", "/work/repo/.git", "/work/repo/.git/worktrees", "/work/repo/.git/worktrees/real",
+        "/work/repo/.git/worktrees/claimed", "/work/wt-real", "/work/elsewhere", "/work/elsewhere/.git", "/work/pointer"]
+    {
+        rig.mkdir(dir).await;
+    }
+    rig.write("/work/repo/.git/worktrees/real/gitdir", "/work/wt-real/.git\n").await;
+    rig.write("/work/repo/.git/worktrees/real/commondir", "../..\n").await;
+    rig.write("/work/wt-real/.git", "gitdir: /work/repo/.git/worktrees/real\n").await;
+    rig.write("/work/repo/.git/worktrees/claimed/gitdir", "/work/elsewhere/.git\n").await;
+
+    rig.set_cwd("/work/repo");
+    let _ = rig.submit_gate("echo main-checkout").await;
+    let bounds = section(&sent.last_text(), "# Stated bounds");
+    assert!(bounds.contains("its worktree: /work/wt-real"), "{bounds}");
+    assert!(!bounds.contains("/work/elsewhere"), "{bounds}");
+
+    rig.set_cwd("/work/wt-real");
+    let _ = rig.submit_gate("echo linked").await;
+    let bounds = section(&sent.last_text(), "# Stated bounds");
+    assert!(bounds.contains("its worktree: /work/repo\n"), "{bounds}");
+
+    // A `.git` file that only names another repository adds nothing.
+    rig.write("/work/pointer/.git", "gitdir: /work/elsewhere/.git\n").await;
+    rig.set_cwd("/work/pointer");
+    let _ = rig.submit_gate("echo pointer").await;
+    let bounds = section(&sent.last_text(), "# Stated bounds");
+    assert!(!bounds.contains("/work/elsewhere"), "{bounds}");
     rig.finish().await;
 }

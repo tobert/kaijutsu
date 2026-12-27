@@ -324,7 +324,7 @@ One user message of named sections, in this order, the ones that change least fi
 
 | Section | What it holds |
 |---|---|
-| `# Stated bounds` | The character and role, the context, the working directory, the workspace (with none bound, the working directory's repository and its worktrees), writable and read-only mounts, whether host programs may run, and kaijutsu's own configuration and data directories as off limits, and the role's limits |
+| `# Stated bounds` | The character and role, the context, the working directory, the workspace (with none bound, the working directory's repository and the worktrees whose own `.git` points back to it), writable and read-only mounts, whether host programs may run, and kaijutsu's own configuration and data directories as off limits, and the role's limits |
 | `# Transcript` | One JSON line per block, described below |
 | `# Recent commands` | The context's latest ten gated submissions, oldest first: how long ago, the decision and who made it, how it ended, and the text, shortened and marked when long. Bumps are listed without text, which is not kept |
 | `# Submission` | The command, and the shell tool's `stdin` |
