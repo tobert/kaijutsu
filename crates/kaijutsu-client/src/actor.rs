@@ -661,6 +661,18 @@ impl ActorHandle {
         self.call(async move |k| k.read_skill(&name_or_uri).await).await
     }
 
+    /// Pull streaming block text tails using opaque `gen` tokens and 0-based
+    /// Unicode scalar (`char`) offsets (`have`, `len`).
+    #[tracing::instrument(skip(self, requests))]
+    pub async fn read_text(
+        &self,
+        context_id: ContextId,
+        requests: Vec<kaijutsu_types::TextReadRequest>,
+        wait_ms: u64,
+    ) -> Result<kaijutsu_types::TextReadResponse, CallError> {
+        self.call(async move |k| k.read_text(context_id, &requests, wait_ms).await).await
+    }
+
     /// Recursive VFS snapshot listing (depth/cap clamped kernel-side).
     #[tracing::instrument(skip(self))]
     pub async fn vfs_snapshot(

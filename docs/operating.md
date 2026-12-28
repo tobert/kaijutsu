@@ -154,14 +154,21 @@ Writes (`kj cas put|rm`) require `operator`. Not recorded: stat/list of
 `/v/cas`, file tool or `kj cp` reads, and kernel-internal turn/render/evidence
 reads. `cas_reads` rows are never pruned.
 
-## Block rows
+## Block rows and offline cleanup
 
-Conversations dual-write to `blocks`, `block_chunks`, and `block_payloads`
-alongside the journal (`oplog` remains authoritative at load). On startup,
-`reconcile_block_rows` compares rows against the replayed journal, records
-mismatches in `block_row_divergences` (lengths only, never text), logs an
-error, and rebuilds rows. A rising `seen_count` across starts indicates a
-non-converging write bug.
+Conversations and `File` documents persist directly in `blocks`, `block_chunks`,
+and `block_payloads` (`oplog` and `doc_snapshots` were abandoned, not dropped,
+in Wave 1E; see [storage.md](storage.md)). `block_row_divergences` records
+unreadable rows or tombstone faults found on load (lengths only, never text).
+
+With the server stopped, inspect or reclaim unreferenced legacy `File`
+documents (not referenced by `contexts` or `dirty_file_buffers`) with:
+
+- `kaijutsu-server cleanup-storage --dry-run` (strictly read-only; never bumps
+  `ledger_generation`)
+- `kaijutsu-server cleanup-storage --backup <path> --create-backup` (acquires
+  `KernelLock`, creates and verifies a sealed backup via `VACUUM INTO`, deletes
+  unreferenced `File` docs in one transaction, and runs `VACUUM`)
 
 ## `/config` and the kernel's state
 

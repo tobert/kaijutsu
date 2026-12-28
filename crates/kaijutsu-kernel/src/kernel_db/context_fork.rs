@@ -24,6 +24,34 @@ impl KernelDb {
         source: ContextId,
         cwd: Option<&str>,
     ) -> KernelDbResult<()> {
+        self.insert_forked_context_then(row, default_workspace_id, source, cwd, |_| Ok(()))
+    }
+
+    /// Atomically fork a context AND copy its unchanged live block rows via
+    /// `INSERT ... SELECT` inside the same SQLite transaction.
+    pub fn insert_forked_context_with_block_copy(
+        &mut self,
+        row: &ContextRow,
+        default_workspace_id: WorkspaceId,
+        source: ContextId,
+        cwd: Option<&str>,
+    ) -> KernelDbResult<()> {
+        let target = row.context_id;
+        self.insert_forked_context_then(row, default_workspace_id, source, cwd, |tx| {
+            Self::copy_block_rows_for_fork(tx, source, target)
+        })
+    }
+
+    /// [`Self::insert_forked_context`], running `then` inside the same
+    /// transaction after the child's `documents` and `contexts` rows exist.
+    pub(crate) fn insert_forked_context_then(
+        &mut self,
+        row: &ContextRow,
+        default_workspace_id: WorkspaceId,
+        source: ContextId,
+        cwd: Option<&str>,
+        then: impl FnOnce(&Connection) -> KernelDbResult<()>,
+    ) -> KernelDbResult<()> {
         let execution = self.execution_binding_with_cwd(source)?;
         let env = self.get_context_env(source)?;
         let egress = self.list_context_egress(source)?;
@@ -83,6 +111,7 @@ impl KernelDb {
         // The child is the same character as its source, answering to it.
         super::context_characters::copy_character_into(&tx, source, row.context_id)?;
         Self::start_actor_on(&tx, row.context_id)?;
+        then(&tx)?;
         tx.commit()?;
         Ok(())
     }

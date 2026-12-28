@@ -65,7 +65,7 @@ impl ScanMethod {
 
 /// Tables counted when `dbstat` is missing. These are the ones that have
 /// held most of the file.
-pub const FALLBACK_TABLES: &[&str] = &["oplog", "doc_snapshots", "documents"];
+pub const FALLBACK_TABLES: &[&str] = &["blocks", "block_chunks", "documents"];
 
 impl KernelDb {
     /// File size, freelist and WAL size. Three pragmas and a `stat`; safe on

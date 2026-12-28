@@ -58,6 +58,11 @@ pub(super) struct Feeds {
     /// context that overflows its mirror during every round would otherwise
     /// rerun on every landing and never settle.
     reruns: std::collections::HashMap<ContextId, u8>,
+    /// Per-context pull-based `readText` streaming cursors.
+    text_states: std::collections::HashMap<ContextId, kaijutsu_client::context_feed::TextPollState>,
+    /// Absolute deadline for the next `readText` poll (survives `select!`
+    /// cancellation on the 80 ms UI tick).
+    text_poll_after: std::collections::HashMap<ContextId, tokio::time::Instant>,
 }
 
 /// One context's place in a hydrate round in flight.
@@ -82,8 +87,57 @@ impl Feeds {
             rounds: 0,
             stale: std::collections::HashSet::new(),
             reruns: std::collections::HashMap::new(),
+            text_states: std::collections::HashMap::new(),
+            text_poll_after: std::collections::HashMap::new(),
             actor,
         }
+    }
+
+    /// Build `readText` requests for open model blocks in `context_id`.
+    pub(super) fn text_requests(&self, app: &App, context_id: ContextId) -> Vec<kaijutsu_types::TextReadRequest> {
+        let Some(view) = app.views.get(&context_id) else {
+            return Vec::new();
+        };
+        self.text_states
+            .get(&context_id)
+            .map(|s| s.requests_for(&view.mirror))
+            .unwrap_or_else(|| {
+                kaijutsu_client::context_feed::TextPollState::default().requests_for(&view.mirror)
+            })
+    }
+
+    /// Absolute deadline for the next `readText` poll for `context_id`.
+    pub(super) fn text_poll_deadline(&self, context_id: ContextId) -> tokio::time::Instant {
+        self.text_poll_after
+            .get(&context_id)
+            .copied()
+            .unwrap_or_else(tokio::time::Instant::now)
+    }
+
+    /// Schedule the next `readText` poll `wait_ms` from now.
+    pub(super) fn set_text_backoff_ms(&mut self, context_id: ContextId, wait_ms: u64) {
+        self.text_poll_after.insert(
+            context_id,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms),
+        );
+    }
+
+    /// Apply a `readText` response to `context_id`'s mirror without bumping version.
+    /// Returns `true` if any block changed on screen.
+    pub(super) fn apply_text_response(
+        &mut self,
+        app: &mut App,
+        context_id: ContextId,
+        response: &kaijutsu_types::TextReadResponse,
+    ) -> bool {
+        let Some(view) = app.views.get_mut(&context_id) else {
+            return false;
+        };
+        let state = self.text_states.entry(context_id).or_default();
+        let (changed, needs_refetch) = state.apply_response(&mut view.mirror, response);
+        let backoff = if needs_refetch { 0 } else { response.next_poll_ms };
+        self.set_text_backoff_ms(context_id, backoff);
+        !changed.is_empty()
     }
 
     /// Forward `rx`'s deliveries into the loop's channel, tagged with the
@@ -138,6 +192,8 @@ impl Feeds {
         self.stale.remove(&context_id);
         self.hydrating.remove(&context_id);
         self.reruns.remove(&context_id);
+        self.text_states.remove(&context_id);
+        self.text_poll_after.remove(&context_id);
         if let Some(task) = self.tasks.remove(&context_id) {
             task.abort();
         }
@@ -466,6 +522,9 @@ fn apply_delivery(
                 // wrapped lines go with it.
                 if let kaijutsu_client::ContextChange::BlockDeleted { block_id } = change {
                     app.wrap.forget(block_id);
+                    if let Some(state) = feeds.text_states.get_mut(&context_id) {
+                        state.note_block_deleted(block_id);
+                    }
                 }
                 app.apply_collapse_change(context_id, change);
             }
@@ -918,7 +977,7 @@ pub(super) mod tests {
                 context_id: id,
                 events: vec![VersionedChange {
                     version,
-                    change: ContextChange::TextAppended { block_id: a.id, suffix: "x".into() },
+                    change: ContextChange::TextReplaced { block_id: a.id, content: "x".into() },
                 }],
                 version,
             })
@@ -1037,7 +1096,7 @@ pub(super) mod tests {
             context_id: id,
             events: vec![VersionedChange {
                 version: 9,
-                change: ContextChange::TextAppended { block_id: other, suffix: "x".into() },
+                change: ContextChange::TextReplaced { block_id: other, content: "x".into() },
             }],
             version: 9,
         });
@@ -1066,7 +1125,7 @@ pub(super) mod tests {
                 context_id: id,
                 events: vec![VersionedChange {
                     version,
-                    change: ContextChange::TextAppended { block_id: unknown, suffix: "x".into() },
+                    change: ContextChange::TextReplaced { block_id: unknown, content: "x".into() },
                 }],
                 version,
             })
@@ -1152,7 +1211,7 @@ pub(super) mod tests {
         let next = draft_block(id, principal, 10, "x");
         deliver(&mut app, &mut feeds, id, 13, ContextChange::BlockInserted { block: Box::new(next.clone()), after_id: None });
         assert_eq!(app.current_draft().map(|(text, _)| text).as_deref(), Some("x"), "the new draft is ours to read");
-        deliver(&mut app, &mut feeds, id, 14, ContextChange::TextAppended { block_id: next.id, suffix: "y".into() });
+        deliver(&mut app, &mut feeds, id, 14, ContextChange::TextReplaced { block_id: next.id, content: "y".into() });
         assert_eq!(app.compose.text(), "xy", "a sibling's newer edit to the new draft still lands");
     }
 

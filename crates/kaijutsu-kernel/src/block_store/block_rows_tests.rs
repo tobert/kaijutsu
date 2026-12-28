@@ -349,10 +349,8 @@ fn the_row_version_follows_every_mutation_and_survives_a_reopen_after_compaction
     }
     assert!(seen.windows(2).all(|w| w[1] == w[0] + 1), "one mutation moves the version by one: {seen:?}");
 
-    // Compaction replaces the journal with a snapshot; the version must carry over.
-    rig.store.get(ctx).unwrap().uncompacted_count.store(COMPACTION_OP_THRESHOLD - 1, Ordering::SeqCst);
-    rig.store.append_text(ctx, &block, "z").unwrap();
-    assert!(rig.db.lock().load_latest_snapshot(ctx).unwrap().is_some(), "the threshold compacted");
+    // Version survives reopen directly from block rows.
+    store_append_check(&rig, ctx, &block, "z");
     let before = rig.store.get(ctx).unwrap().version();
     let reopened = rig.reopen();
     assert_eq!(reopened.get(ctx).unwrap().version(), before);
@@ -360,146 +358,24 @@ fn the_row_version_follows_every_mutation_and_survives_a_reopen_after_compaction
     rig.assert_rows_equal_memory(&reopened, ctx);
 }
 
-/// Append an op straight to the journal, as an older kernel left it.
-fn journal_raw(rig: &Rig, ctx: ContextId, seq: i64, payload: &SyncPayload) {
-    rig.db.lock().append_op(ctx, seq, &codec::encode(payload).unwrap()).unwrap();
-}
-
-fn old_format_document(rig: &Rig) -> (ContextId, BlockId, BlockId) {
-    let ctx = ContextId::new();
-    rig.db.lock().insert_document(&DocumentRow {
-        document_id: ctx, workspace_id: rig.ws, doc_kind: DocKind::Conversation,
-        language: None, path: None, created_at: 1, created_by: PrincipalId::system(),
-    }).unwrap();
-    let principal = PrincipalId::new();
-    // A block from before order keys and ticks: neither is on the snapshot.
-    let legacy = text_block(ctx, principal, 0, "legacy").build();
-    assert!(legacy.order_key.is_none() && legacy.tick.is_none());
-    let keyed = text_block(ctx, principal, 1, "keyed").order_key("Vz").tick(Tick::new(3)).build();
-    journal_raw(rig, ctx, 1, &SyncPayload::from_new_block(legacy.clone()));
-    journal_raw(rig, ctx, 2, &SyncPayload::from_new_block(keyed.clone()));
-    journal_raw(rig, ctx, 3, &SyncPayload::from_text_edit(keyed.id, TextEdit { pos: None, insert: " tail".into(), delete: 0 }));
-    (ctx, legacy.id, keyed.id)
+fn store_append_check(rig: &Rig, ctx: ContextId, block: &BlockId, text: &str) {
+    rig.store.append_text(ctx, block, text).unwrap();
 }
 
 #[test]
-fn a_document_with_no_rows_gets_them_at_load_and_a_second_load_changes_nothing() {
-    let rig = rig();
-    let (ctx, legacy, keyed) = old_format_document(&rig);
-    assert!(!rig.db.lock().document_has_block_rows(ctx).unwrap());
-
-    let store = rig.reopen();
-    assert!(rig.db.lock().document_has_block_rows(ctx).unwrap(), "rows written at load");
-    let rows = rig.rows(ctx);
-    assert_eq!(rows.version, 3, "snapshot version 0 plus three replayed ops");
-    assert_eq!(rows.live.iter().find(|b| b.id == keyed).unwrap().content, "keyed tail");
-    assert_eq!(rows.live.iter().find(|b| b.id == legacy).unwrap().order_key.is_some(), true, "the loader's repair is what the rows hold");
-    rig.assert_rows_equal_memory(&store, ctx);
-
-    let changes = |rig: &Rig| rig.db.lock().conn_for_ledger().total_changes();
-    let before = changes(&rig);
-    let again = rig.reopen();
-    assert_eq!(changes(&rig), before, "a second load writes nothing");
-    rig.assert_rows_equal_memory(&again, ctx);
-}
-
-/// Tamper with rows, load, and check that the journal won: the document
-/// loads equal to what was journaled, one divergence is recorded naming
-/// `field` (and the block, when given), and the rows are rebuilt to match.
-fn assert_tamper_recovered(
-    tamper: impl Fn(&dyn Fn(BlockId) -> String, ContextId, BlockId, BlockId) -> String,
-    field: &str, names_block: Option<usize>, lazy: bool,
-) {
-    assert_tamper_recovered_after(false, tamper, field, names_block, lazy)
-}
-
-/// [`assert_tamper_recovered`], with the first block deleted before the tamper
-/// when `delete_first`, so its row is a tombstone.
-fn assert_tamper_recovered_after(
-    delete_first: bool,
-    tamper: impl Fn(&dyn Fn(BlockId) -> String, ContextId, BlockId, BlockId) -> String,
-    field: &str, names_block: Option<usize>, lazy: bool,
-) {
-    const SECRET: &str = "SECRET-BODY-4242";
+fn a_readable_row_change_loads_directly_from_block_rows() {
     let rig = rig();
     let ctx = rig.conversation();
     let a = rig.store
-        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, SECRET, Status::Done, ContentType::Plain)
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "kept", Status::Done, ContentType::Plain)
         .unwrap();
-    let b = rig.store
-        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "second", Status::Done, ContentType::Plain)
-        .unwrap();
-    if delete_first {
-        rig.store.delete_block(ctx, &a).unwrap();
-    }
-    let journaled = rig.store.block_snapshots(ctx).unwrap();
-    let pk = |id: BlockId| format!(
-        "document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
-        ctx.to_hex(), id.principal_id.to_hex(), id.seq);
-    rig.exec(&tamper(&pk, ctx, a, b));
-
-    crate::test_logs::pin_interest();
-    let (logs, _guard) = crate::test_logs::capture_logs();
-    let store = if lazy {
-        let store = rig.store_for_lazy_load();
-        store.load_one_from_db(ctx).unwrap();
-        store
-    } else {
-        rig.reopen()
-    };
-    let logged = logs.text();
-    assert!(
-        logged.contains("ERROR") && logged.contains("diverge") && logged.contains(&ctx.to_string()) && logged.contains(field),
-        "{field}: an error line names the divergence, the document and the field: {logged}",
-    );
-    assert!(!logged.contains(SECRET), "{field}: the log never shows block text");
-    assert_eq!(store.block_snapshots(ctx).unwrap(), journaled, "{field}: the document is the journal's");
-    let recorded = rig.db.lock().block_row_divergences(5).unwrap();
-    assert_eq!(recorded.count, 1, "{field}: one divergence recorded");
-    let row = &recorded.newest[0];
-    assert_eq!(row.field, field, "{field}: recorded field ({})", row.detail);
-    assert_eq!(row.document, ctx);
-    assert_eq!(row.block, names_block.map(|n| [a, b][n]), "{field}: recorded block");
-    assert!(!row.detail.contains(SECRET), "{field}: never shows block text: {}", row.detail);
-    rig.assert_rows_equal_memory(&store, ctx);
-
-    let again = rig.reopen();
-    assert_eq!(again.block_snapshots(ctx).unwrap(), journaled);
-    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 1, "{field}: the rebuilt rows load clean");
-}
-
-#[test]
-fn a_row_of_the_wrong_type_or_with_a_malformed_id_is_recorded_as_unreadable_and_rebuilt() {
-    for lazy in [false, true] {
-        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET status = 5 WHERE {}", pk(a)), "row_read", Some(0), lazy);
-        assert_tamper_recovered(|pk, _, _, b| format!("UPDATE blocks SET order_key = X'0102' WHERE {}", pk(b)), "row_read", Some(1), lazy);
-        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE block_chunks SET body = X'ff00fe' WHERE {}", pk(a)), "row_read", Some(0), lazy);
-        assert_tamper_recovered(
-            |pk, _, a, _| format!("PRAGMA foreign_keys = OFF; UPDATE blocks SET principal_id = X'01' WHERE {}; PRAGMA foreign_keys = ON;", pk(a)),
-            "row_read", None, lazy);
-        assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET created_at = 'soon' WHERE {}", pk(a)), "row_read", Some(0), lazy);
-    }
-}
-
-#[test]
-fn a_row_that_differs_from_the_replay_is_recorded_and_rebuilt_and_the_document_loads() {
-    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET status = 'error' WHERE {}", pk(a)), "status", Some(0), false);
-    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(b)), "order_key", Some(1), false);
-    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(a)), "document_order", Some(0), false);
-    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE block_chunks SET body = 'tampered text' WHERE {}", pk(a)), "row_read", Some(0), false);
-    assert_tamper_recovered(
-        |pk, _, a, _| format!("UPDATE block_chunks SET body = '{}' WHERE {}", "x".repeat("SECRET-BODY-4242".len()), pk(a)),
-        "content", Some(0), false);
-    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamperX' WHERE {}", pk(b)), "row_read", Some(1), true);
-    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamper' WHERE {}", pk(b)), "content", Some(1), true);
-    assert_tamper_recovered(|pk, _, a, _| format!("DELETE FROM blocks WHERE {}", pk(a)), "live_block_missing_from_rows", Some(0), false);
-    assert_tamper_recovered(
-        |_, ctx, _, _| format!("UPDATE documents SET version = version + 5 WHERE document_id = X'{}'", ctx.to_hex()),
-        "version", None, false);
-    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET deleted_at = 1 WHERE {}", pk(a)), "live_block_tombstoned_in_rows", Some(0), false);
-    assert_tamper_recovered(
-        |pk, _, a, _| format!("UPDATE blocks SET deleted_at = 1, char_len = 0 WHERE {0}; DELETE FROM block_chunks WHERE {0}", pk(a)),
-        "live_block_tombstoned_in_rows", Some(0), false);
+    rig.exec(&format!(
+        "UPDATE blocks SET status = 'error' WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
+        ctx.to_hex(), a.principal_id.to_hex(), a.seq
+    ));
+    let store = rig.reopen();
+    assert_eq!(store.block_snapshots(ctx).unwrap()[0].status, Status::Error);
+    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0);
 }
 
 impl Rig {
@@ -521,7 +397,7 @@ impl Rig {
 }
 
 #[test]
-fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_poisons_the_document() {
+fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_rolls_back_without_poisoning() {
     for (table, mutate) in [
         ("blocks", 0), ("block_chunks", 1), ("block_payloads", 2), ("documents", 3),
     ] {
@@ -530,9 +406,9 @@ fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_poisons_the_documen
         let block = rig.store
             .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "seed", Status::Running, ContentType::Plain)
             .unwrap();
-        let counts = |rig: &Rig| -> (i64, i64, i64, i64) {
+        let expected = rig.store.block_snapshots(ctx).unwrap();
+        let counts = |rig: &Rig| -> (i64, i64, i64) {
             (
-                rig.sql("SELECT count(*) FROM oplog WHERE document_id = ?1", ctx),
                 rig.sql("SELECT count(*) FROM blocks WHERE document_id = ?1", ctx),
                 rig.sql("SELECT count(*) FROM block_chunks WHERE document_id = ?1", ctx),
                 rig.sql("SELECT version FROM documents WHERE document_id = ?1", ctx),
@@ -552,7 +428,8 @@ fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_poisons_the_documen
         };
         assert!(error.to_string().contains("injected row fault"), "{table}: {error}");
         assert_eq!(counts(&rig), before, "{table}: neither op nor rows committed");
-        assert!(rig.store.documents.get(&ctx).unwrap().poisoned, "{table}: the document is poisoned");
+        assert!(!rig.store.documents.get(&ctx).unwrap().poisoned, "{table}: failed commit rolls back without poisoning");
+        assert_eq!(rig.store.block_snapshots(ctx).unwrap(), expected, "{table}: memory matches committed rows");
         rig.exec("DROP TRIGGER inject");
         // The journal agrees with the rows: a restart finds them equal.
         rig.assert_rows_equal_memory(&rig.reopen(), ctx);
@@ -571,7 +448,7 @@ fn a_failed_row_write_on_the_first_block_leaves_no_document() {
     assert!(error.to_string().contains("injected row fault"), "{error}");
     assert!(rig.store.get(ctx).is_none());
     assert_eq!(rig.sql::<i64>("SELECT count(*) FROM documents WHERE document_id = ?1", ctx), 0, "the document row rolled back");
-    assert_eq!(rig.sql::<i64>("SELECT count(*) FROM oplog WHERE document_id = ?1", ctx), 0, "the op rolled back");
+    assert_eq!(rig.sql::<i64>("SELECT count(*) FROM blocks WHERE document_id = ?1", ctx), 0, "the block row rolled back");
 }
 
 #[test]
@@ -604,7 +481,7 @@ fn a_forked_child_has_rows_that_pass_the_comparison() {
 }
 
 #[test]
-fn file_documents_get_no_rows_and_topic_documents_do() {
+fn file_and_topic_documents_both_persist_block_rows() {
     let rig = rig();
     let file = ContextId::new();
     rig.store
@@ -612,10 +489,9 @@ fn file_documents_get_no_rows_and_topic_documents_do() {
             Role::System, BlockKind::Text, "body", Status::Done, ContentType::Plain)
         .unwrap();
     rig.store.append_text(file, &rig.store.block_snapshots(file).unwrap()[0].id, " more").unwrap();
-    assert!(!rig.db.lock().document_has_block_rows(file).unwrap());
-    assert_eq!(rig.sql::<i64>("SELECT version FROM documents WHERE document_id = ?1", file), 0);
-    rig.reopen();
-    assert!(!rig.db.lock().document_has_block_rows(file).unwrap(), "load does not backfill a file");
+    assert!(rig.db.lock().document_has_block_rows(file).unwrap());
+    rig.assert_rows_equal_memory(&rig.store, file);
+    rig.assert_rows_equal_memory(&rig.reopen(), file);
 
     let topic = ContextId::new();
     rig.store
@@ -626,53 +502,12 @@ fn file_documents_get_no_rows_and_topic_documents_do() {
 }
 
 #[test]
-fn deleted_blocks_that_still_carry_text_backfill_as_empty_tombstones() {
-    let rig = rig();
-    let ctx = rig.conversation();
-    let doomed = rig.store
-        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "text that outlives the delete in memory", Status::Done, ContentType::Plain)
-        .unwrap();
-    rig.store.delete_block(ctx, &doomed).unwrap();
-    let who = PrincipalId::new();
-    let draft = rig.store.get_or_create_draft(ctx, who).unwrap();
-    rig.store.append_text(ctx, &draft, "typed then cleared").unwrap();
-    rig.store.delete_block(ctx, &draft).unwrap();
-    rig.store.insert_block(ctx, None, None, Role::User, BlockKind::Text, "kept", Status::Done, ContentType::Plain).unwrap();
-
-    rig.strip_rows(ctx);
-    let first = rig.reopen();
-    rig.assert_rows_equal_memory(&first, ctx);
-    let tombstone_lengths: i64 = rig.sql("SELECT count(*) FROM blocks WHERE document_id = ?1 AND deleted_at IS NOT NULL AND char_len != 0", ctx);
-    assert_eq!(tombstone_lengths, 0, "a tombstone holds no characters");
-    let second = rig.reopen();
-    rig.assert_rows_equal_memory(&second, ctx);
-    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0);
-}
-
-#[test]
-fn a_fork_of_a_document_with_a_legacy_block_has_the_rows_the_next_start_replays() {
-    let rig = rig();
-    let (parent, _, _) = old_format_document(&rig);
-    let loaded = rig.reopen();
-    let child = ContextId::new();
-    loaded.fork_document(parent, child).unwrap();
-
-    let reopened = rig.reopen();
-    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0, "the fork's rows match the replay");
-    rig.assert_rows_equal_memory(&reopened, child);
-}
-
-#[test]
-fn a_blockless_document_is_backfilled_once() {
+fn a_blockless_document_loads_empty() {
     let rig = rig();
     let ctx = rig.conversation();
     assert_eq!(rig.rows(ctx).live.len(), 0);
-    rig.reopen();
-    let changes = |rig: &Rig| rig.db.lock().conn_for_ledger().total_changes();
-    let before = changes(&rig);
-    let again = rig.reopen();
-    assert_eq!(changes(&rig), before, "a second load writes nothing for a blockless document");
-    rig.assert_rows_equal_memory(&again, ctx);
+    let reopened = rig.reopen();
+    rig.assert_rows_equal_memory(&reopened, ctx);
 }
 
 /// The plan SQLite chooses for adding a chunk, as one line per step.
@@ -876,16 +711,16 @@ fn a_difference_the_rebuild_cannot_repair_is_one_record_however_many_starts_find
         .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "body", Status::Done, ContentType::Plain)
         .unwrap();
     rig.exec(&format!(
-        "UPDATE blocks SET status = 'error' WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {};
+        "UPDATE blocks SET status = 5 WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {};
          CREATE TRIGGER no_rebuild BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'injected rebuild fault'); END;",
         ctx.to_hex(), block.principal_id.to_hex(), block.seq));
     for _ in 0..4 {
         let store = rig.reopen();
-        assert_eq!(store.block_snapshots(ctx).unwrap()[0].status, Status::Done, "the document loads from the journal");
+        assert!(!store.contains(ctx), "unreadable rows skip the document on load");
     }
     let report = rig.db.lock().block_row_divergences(5).unwrap();
     assert_eq!(report.count, 1);
-    assert_eq!((report.newest[0].field.as_str(), report.newest[0].seen_count), ("status", 4));
+    assert_eq!((report.newest[0].field.as_str(), report.newest[0].seen_count), ("row_read", 4));
 }
 
 #[test]
@@ -914,68 +749,70 @@ fn an_edge_shown_beyond_sqlite_integers_is_refused_before_anything_changes() {
 }
 
 #[test]
-fn an_edge_shown_already_in_a_journal_beyond_sqlite_integers_backfills_and_reads_back() {
+fn block_row_summary_persists_across_reopen() {
     let rig = rig();
-    let ctx = ContextId::new();
-    rig.db.lock().insert_document(&DocumentRow {
-        document_id: ctx, workspace_id: rig.ws, doc_kind: DocKind::Conversation,
-        language: None, path: None, created_at: 1, created_by: PrincipalId::system(),
-    }).unwrap();
-    let principal = PrincipalId::new();
-    let target = text_block(ctx, principal, 0, "target").order_key("V0").tick(Tick::new(0)).build();
-    let edged = text_block(ctx, principal, 1, "asked").order_key("V1").tick(Tick::new(1))
-        .edge_block(target.id).edge_shown(u64::MAX).build();
-    journal_raw(&rig, ctx, 1, &SyncPayload::from_new_block(target.clone()));
-    journal_raw(&rig, ctx, 2, &SyncPayload::from_new_block(edged.clone()));
-
-    let store = rig.reopen();
-    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0);
-    assert_eq!(rig.rows(ctx).live.iter().find(|b| b.id == edged.id).unwrap().edge_shown, Some(u64::MAX));
-    rig.assert_rows_equal_memory(&store, ctx);
-    // A later change to that block writes its row again.
-    store.set_summary(ctx, &edged.id, "s".into()).unwrap();
-    rig.assert_rows_equal_memory(&store, ctx);
-    rig.assert_rows_equal_memory(&rig.reopen(), ctx);
-}
-
-/// What a binary from before block rows leaves behind: a new block, an edit,
-/// a delete and a compaction, journaled with no rows.
-fn rollback_window(rig: &Rig, ctx: ContextId) -> BlockId {
-    let kept = rig.store
-        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "kept", Status::Done, ContentType::Plain)
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "t", Status::Done, ContentType::Plain)
         .unwrap();
-    rig.store.skip_block_rows.store(true, Ordering::SeqCst);
-    let fresh = rig.store
-        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "written by the old binary", Status::Running, ContentType::Plain)
-        .unwrap();
-    rig.store.append_text(ctx, &kept, " and edited").unwrap();
-    let doomed = rig.store
-        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "doomed", Status::Done, ContentType::Plain)
-        .unwrap();
-    rig.store.delete_block(ctx, &doomed).unwrap();
-    rig.store.get(ctx).unwrap().uncompacted_count.store(COMPACTION_OP_THRESHOLD - 1, Ordering::SeqCst);
-    rig.store.append_text(ctx, &fresh, " (compacts)").unwrap();
-    assert!(rig.db.lock().load_latest_snapshot(ctx).unwrap().is_some(), "the window includes a compaction");
-    rig.store.skip_block_rows.store(false, Ordering::SeqCst);
-    fresh
+    rig.store.set_summary(ctx, &block, "s".into()).unwrap();
+    let reopened = rig.reopen();
+    rig.assert_rows_equal_memory(&reopened, ctx);
 }
 
 #[test]
-fn rows_left_stale_by_an_older_binary_are_recorded_rebuilt_and_take_later_changes() {
+fn fork_document_does_not_deadlock_and_remaps_internal_edge() {
+    let rig = rig();
+    let src = rig.conversation();
+    let target = rig.store
+        .insert_block(src, None, None, Role::Model, BlockKind::Text, "reply", Status::Done, ContentType::Plain)
+        .unwrap();
+    let who = PrincipalId::new();
+    let draft = rig.store.get_or_create_draft(src, who).unwrap();
+    rig.store.append_text(src, &draft, "follow up").unwrap();
+    rig.store
+        .submit_draft(src, who, Some(kaijutsu_types::InputEdge { block: target, shown: Some(3) }))
+        .unwrap();
+
+    // Fork into a sibling id that could hash to the same DashMap shard.
+    let child = ContextId::new();
+    rig.store.fork_document(src, child).unwrap();
+    let child_rows = rig.rows(child);
+    let edged = child_rows.live.iter().find(|b| b.content == "follow up").expect("forked block");
+    let edge = edged.edge_block.expect("internal edge must survive fork");
+    assert_eq!(edge.context_id, child, "internal edge must remap to child context");
+    assert_eq!(edged.edge_shown, Some(3));
+}
+
+#[test]
+fn create_document_recovers_existing_blocks_and_refuses_seq_zero_collision() {
     let rig = rig();
     let ctx = rig.conversation();
-    let fresh = rollback_window(&rig, ctx);
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "persisted", Status::Done, ContentType::Plain)
+        .unwrap();
+    let reopened = rig.store_for_lazy_load();
+    // `create_document` on an unwritten-in-memory persisted doc must load its existing blocks.
+    reopened.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+    assert_eq!(reopened.block_snapshots(ctx).unwrap().len(), 1);
+    assert_eq!(reopened.block_snapshots(ctx).unwrap()[0].id, block);
 
-    let store = rig.reopen();
-    assert!(rig.db.lock().block_row_divergences(5).unwrap().count >= 1, "the stale rows are recorded");
-    rig.assert_rows_equal_memory(&store, ctx);
-    store.set_status(ctx, &fresh, Status::Done).unwrap();
-    store.append_text(ctx, &fresh, "!").unwrap();
-    store.insert_block(ctx, None, None, Role::User, BlockKind::Text, "after", Status::Done, ContentType::Plain).unwrap();
-    rig.assert_rows_equal_memory(&store, ctx);
-    let recorded = rig.db.lock().block_row_divergences(5).unwrap().count;
-    rig.assert_rows_equal_memory(&rig.reopen(), ctx);
-    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, recorded, "the rebuilt rows load clean");
+    // `create_document_with_block` on a persisted doc with existing rows must refuse instead of colliding on seq 0.
+    let reopened2 = rig.store_for_lazy_load();
+    let err = reopened2
+        .create_document_with_block(
+            ctx,
+            PrincipalId::system(),
+            DocumentKind::Conversation,
+            None,
+            Role::System,
+            BlockKind::Text,
+            "clobber",
+            Status::Done,
+            ContentType::Plain,
+        )
+        .unwrap_err();
+    assert!(matches!(err, BlockStoreError::DocumentAlreadyExists(id) if id == ctx), "got {err:?}");
 }
 
 #[test]
@@ -1064,10 +901,10 @@ fn read_only_store(rig: &Rig) -> BlockStore {
 }
 
 #[test]
-fn a_read_only_open_loads_a_document_whose_rows_are_stale_and_writes_nothing() {
+fn a_read_only_open_loads_a_document_and_writes_nothing() {
     let rig = rig();
     let ctx = rig.conversation();
-    rollback_window(&rig, ctx);
+    rig.store.insert_block(ctx, None, None, Role::Model, BlockKind::Text, "kept", Status::Done, ContentType::Plain).unwrap();
     let before: i64 = rig.sql("SELECT version FROM documents WHERE document_id = ?1", ctx);
     let store = read_only_store(&rig);
     assert!(store.load_one_from_db(ctx).unwrap());
@@ -1077,35 +914,23 @@ fn a_read_only_open_loads_a_document_whose_rows_are_stale_and_writes_nothing() {
 }
 
 #[test]
-fn a_database_without_block_row_columns_loads_through_a_read_only_open() {
+fn a_corrupt_block_row_skips_the_document_on_load_without_poisoning_others() {
     let rig = rig();
-    let ctx = rig.conversation();
-    rig.store.insert_block(ctx, None, None, Role::Model, BlockKind::Text, "text", Status::Done, ContentType::Plain).unwrap();
-    rig.exec(
-        "DROP TABLE block_row_divergences; DROP TABLE block_payloads; DROP TABLE block_chunks; DROP TABLE blocks;
-         ALTER TABLE documents DROP COLUMN rows_written; ALTER TABLE documents DROP COLUMN version;",
-    );
-    let store = read_only_store(&rig);
-    assert!(store.load_one_from_db(ctx).unwrap());
-    assert_eq!(store.block_snapshots(ctx).unwrap().len(), 1);
-    store.load_from_db().unwrap();
-}
-
-#[test]
-fn a_tampered_tombstone_is_recorded_and_rebuilt() {
-    let a_chunk = |pk: &dyn Fn(BlockId) -> String, a: BlockId| format!(
-        "INSERT INTO block_chunks (document_id, principal_id, seq, chunk_no, body) SELECT document_id, principal_id, seq, 0, 'x' FROM blocks WHERE {}",
-        pk(a));
-    for lazy in [false, true] {
-        assert_tamper_recovered_after(true, |pk, _, a, _| format!("UPDATE blocks SET char_len = 4 WHERE {}", pk(a)), "tombstone_not_empty", Some(0), lazy);
-        assert_tamper_recovered_after(true, |pk, _, a, _| a_chunk(pk, a), "tombstone_not_empty", Some(0), lazy);
-        assert_tamper_recovered_after(
-            true,
-            |pk, _, a, _| format!(
-                "INSERT INTO block_payloads (document_id, principal_id, seq, summary) SELECT document_id, principal_id, seq, 's' FROM blocks WHERE {}",
-                pk(a)),
-            "tombstone_not_empty", Some(0), lazy);
-    }
+    let bad = rig.conversation();
+    let good = rig.conversation();
+    let block = rig.store
+        .insert_block(bad, None, None, Role::Model, BlockKind::Text, "body", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.store
+        .insert_block(good, None, None, Role::User, BlockKind::Text, "healthy", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.exec(&format!(
+        "UPDATE blocks SET status = 5 WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
+        bad.to_hex(), block.principal_id.to_hex(), block.seq
+    ));
+    let store = rig.reopen();
+    assert!(!store.contains(bad), "corrupt document must not load");
+    assert!(store.contains(good), "healthy document still loads");
 }
 
 #[test]
@@ -1127,60 +952,219 @@ fn an_edge_naming_a_block_beyond_sqlite_integers_is_refused_before_anything_chan
 }
 
 #[test]
-fn an_edge_block_already_in_a_journal_beyond_sqlite_integers_backfills_rewrites_and_forks() {
+fn an_edge_block_beyond_sqlite_integers_is_not_accepted_by_submit_draft() {
     let rig = rig();
-    let ctx = ContextId::new();
-    rig.db.lock().insert_document(&DocumentRow {
-        document_id: ctx, workspace_id: rig.ws, doc_kind: DocKind::Conversation,
-        language: None, path: None, created_at: 1, created_by: PrincipalId::system(),
-    }).unwrap();
-    let principal = PrincipalId::new();
-    let far = BlockId::new(ctx, principal, u64::MAX);
-    let asked = text_block(ctx, principal, 1, "asked").order_key("V1").tick(Tick::new(1)).edge_block(far).build();
-    journal_raw(&rig, ctx, 1, &SyncPayload::from_new_block(text_block(ctx, principal, 0, "t").order_key("V0").tick(Tick::new(0)).build()));
-    journal_raw(&rig, ctx, 2, &SyncPayload::from_new_block(asked.clone()));
-
-    let store = rig.reopen();
-    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0, "backfilled and equal");
-    assert_eq!(rig.rows(ctx).live.iter().find(|b| b.id == asked.id).unwrap().edge_block, Some(far));
-    store.set_summary(ctx, &asked.id, "rewritten".into()).unwrap();
-    rig.assert_rows_equal_memory(&store, ctx);
-    let child = ContextId::new();
-    store.fork_document(ctx, child).unwrap();
-    rig.assert_rows_equal_memory(&rig.reopen(), child);
+    let ctx = rig.conversation();
+    let who = PrincipalId::new();
+    let draft = rig.store.get_or_create_draft(ctx, who).unwrap();
+    rig.store.append_text(ctx, &draft, "q").unwrap();
+    let far = BlockId::new(ctx, who, u64::MAX);
+    assert!(rig.store.submit_draft(ctx, who, Some(kaijutsu_types::InputEdge { block: far, shown: None })).is_err());
 }
 
 #[test]
-fn a_database_missing_a_row_table_keeps_journaling_and_loads() {
-    for dropped in ["block_chunks", "block_payloads"] {
-        crate::test_logs::pin_interest();
-        let (logs, _guard) = crate::test_logs::capture_logs();
-        let rig = rig();
-        let ctx = rig.conversation();
-        rig.exec(&format!("DROP TABLE {dropped}"));
-        let block = rig.store
-            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "journaled only", Status::Running, ContentType::Plain)
-            .unwrap();
-        rig.store.append_text(ctx, &block, "!").unwrap();
-        rig.store.set_status(ctx, &block, Status::Done).unwrap();
-        let store = rig.reopen();
-        let logged = logs.text();
-        assert_eq!(logged.matches("Block rows are unavailable").count(), 1, "{dropped}: one error line, not one per mutation: {logged}");
-        assert!(logged.contains(dropped), "{dropped}: names what is missing: {logged}");
-        assert_eq!(store.block_snapshots(ctx).unwrap()[0].content, "journaled only!", "{dropped}");
-        assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0, "{dropped}: nothing to compare");
+fn an_orphan_payload_row_is_reported_as_unreadable() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "kept", Status::Done, ContentType::Plain)
+        .unwrap();
+    let orphan = BlockId::new(ctx, block.principal_id, block.seq + 99);
+    rig.exec(&format!(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO block_payloads (document_id, principal_id, seq, summary)
+         VALUES (X'{}', X'{}', {}, 'orphan');
+         PRAGMA foreign_keys = ON;",
+        ctx.to_hex(), orphan.principal_id.to_hex(), orphan.seq
+    ));
+    match rig.db.lock().read_block_rows(ctx) {
+        Err(crate::kernel_db::ReadRowsError::Unreadable { block: Some(id), detail }) => {
+            assert_eq!(id, orphan);
+            assert!(detail.contains("orphan payload"), "unexpected detail: {detail}");
+        }
+        other => panic!("expected orphan payload Unreadable error, got {other:?}"),
     }
 }
 
 #[test]
-fn a_row_table_that_vanishes_after_the_start_is_an_unreadable_row_not_a_refused_start() {
+fn a_failed_load_of_unreadable_rows_refuses_to_insert_the_document() {
     let rig = rig();
     let ctx = rig.conversation();
-    rig.store.insert_block(ctx, None, None, Role::Model, BlockKind::Text, "kept", Status::Done, ContentType::Plain).unwrap();
-    let journaled = rig.store.block_snapshots(ctx).unwrap();
-    rig.exec("DROP TABLE block_chunks");
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "body", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.exec(&format!(
+        "UPDATE blocks SET status = 5 WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
+        ctx.to_hex(), block.principal_id.to_hex(), block.seq
+    ));
+    let store = rig.store_for_lazy_load();
+    let err = store.load_one_from_db(ctx).unwrap_err();
+    assert!(matches!(err, BlockStoreError::UnreadableRow { .. }), "unexpected error: {err:?}");
+    assert!(!store.contains(ctx));
+}
+
+#[test]
+fn load_from_db_reads_directly_from_block_rows_without_journal() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let a = rig.store
+        .insert_block(ctx, None, None, Role::User, BlockKind::Text, "hello", Status::Done, ContentType::Plain)
+        .unwrap();
+    let b = rig.store
+        .insert_block(ctx, Some(&a), None, Role::Model, BlockKind::Text, "world", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.store.set_summary(ctx, &b, "greeting".into()).unwrap();
+    let expected = rig.store.block_snapshots(ctx).unwrap();
+
+    // Wipe the journal and snapshot: only normalized block rows remain.
+    // Fresh schemas no longer create oplog/doc_snapshots, so ignore missing tables.
+    let _ = rig.db.lock().conn_for_ledger().execute_batch(&format!(
+        "DELETE FROM oplog WHERE document_id = X'{}';
+         DELETE FROM doc_snapshots WHERE document_id = X'{}';",
+        ctx.to_hex(), ctx.to_hex()
+    ));
+
     let store = rig.reopen();
-    assert_eq!(store.block_snapshots(ctx).unwrap(), journaled);
-    let recorded = rig.db.lock().block_row_divergences(5).unwrap();
-    assert_eq!((recorded.count, recorded.newest[0].field.as_str()), (1, "row_read"));
+    assert_eq!(store.block_snapshots(ctx).unwrap(), expected);
+}
+
+#[test]
+fn a_failed_commit_rolls_back_memory_without_poisoning() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "seed", Status::Running, ContentType::Plain)
+        .unwrap();
+    let expected = rig.store.block_snapshots(ctx).unwrap();
+    let version_before = rig.store.version(ctx).unwrap();
+
+    rig.exec("CREATE TRIGGER inject_chunk_fault BEFORE INSERT ON block_chunks BEGIN SELECT RAISE(ABORT, 'injected rollback fault'); END;");
+    let err = rig.store.append_text(ctx, &block, " uncommitted").unwrap_err();
+    assert!(err.to_string().contains("injected rollback fault"), "{err}");
+
+    assert!(!rig.store.documents.get(&ctx).unwrap().poisoned, "failed commit must roll back without poisoning");
+    assert_eq!(rig.store.block_snapshots(ctx).unwrap(), expected, "memory must match committed rows");
+    assert_eq!(rig.store.version(ctx).unwrap(), version_before, "version must match committed rows");
+
+    rig.exec("DROP TRIGGER inject_chunk_fault");
+    rig.store.append_text(ctx, &block, " committed").unwrap();
+    assert_eq!(rig.store.block_snapshots(ctx).unwrap()[0].content, "seed committed");
+}
+
+#[test]
+fn a_failed_companion_row_commit_rolls_back_block_rows_and_memory() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let seed = rig.store
+        .insert_block(ctx, None, None, Role::User, BlockKind::Text, "seed", Status::Done, ContentType::Plain)
+        .unwrap();
+    let expected = rig.store.block_snapshots(ctx).unwrap();
+    let version_before = rig.store.version(ctx).unwrap();
+
+    rig.exec("CREATE TRIGGER fail_delivery BEFORE INSERT ON drift_deliveries BEGIN SELECT RAISE(ABORT, 'injected delivery fault'); END;");
+    let err = rig.store
+        .insert_delivered_drift_as(ctx, Some(&seed), "incoming", ContextId::new(), None, DriftKind::Push, PrincipalId::new())
+        .unwrap_err();
+    assert!(err.to_string().contains("injected delivery fault"), "{err}");
+
+    assert!(!rig.store.documents.get(&ctx).unwrap().poisoned, "failed companion write must roll back without poisoning");
+    assert_eq!(rig.store.block_snapshots(ctx).unwrap(), expected);
+    assert_eq!(rig.store.version(ctx).unwrap(), version_before);
+    assert_eq!(rig.sql::<i64>("SELECT count(*) FROM drift_deliveries WHERE context_id = ?1", ctx), 0);
+}
+
+#[test]
+fn documents_with_open_blocks_uses_idx_blocks_open() {
+    let rig = rig();
+    let open = rig.conversation();
+    let closed = rig.conversation();
+    rig.store.insert_block(open, None, None, Role::Model, BlockKind::Text, "running", Status::Running, ContentType::Plain).unwrap();
+    rig.store.insert_block(closed, None, None, Role::Model, BlockKind::Text, "done", Status::Done, ContentType::Plain).unwrap();
+
+    let db = rig.db.lock();
+    let found = db.documents_with_open_blocks().unwrap();
+    assert_eq!(found, vec![open]);
+
+    let conn = db.conn_for_ledger();
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::kernel_db::OPEN_BLOCKS_DOCS_SQL)).unwrap();
+    let plan: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(|s| s.unwrap())
+        .collect();
+    let plan = plan.join("\n");
+    assert!(plan.contains("idx_blocks_open"), "expected idx_blocks_open in plan:\n{plan}");
+}
+
+#[test]
+fn metadata_only_boot_loads_no_blocks_until_first_touch() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "lazy body", Status::Done, ContentType::Plain)
+        .unwrap();
+    let lazy = BlockStore::with_db(rig.db.clone(), rig.ws, PrincipalId::system());
+    assert_eq!(lazy.load_metadata_from_db().unwrap(), 1);
+    assert!(!lazy.is_loaded(ctx), "metadata-only boot must not load blocks");
+    assert!(lazy.exists(ctx), "metadata-only boot must know document exists");
+
+    let snap = lazy.get_block_snapshot(ctx, &block).unwrap().unwrap();
+    assert_eq!(snap.content, "lazy body");
+    assert!(lazy.is_loaded(ctx), "first touch lazy-loads document");
+}
+
+#[test]
+fn single_tx_fork_copies_block_rows_and_rolls_back_on_config_failure() {
+    let rig = rig();
+    let parent = rig.conversation();
+    rig.store.insert_block(parent, None, None, Role::User, BlockKind::Text, "hi", Status::Done, ContentType::Plain).unwrap();
+    let child = ContextId::new();
+    let ws = rig.ws;
+    {
+        let mut db = rig.db.lock();
+        let parent_row = crate::kernel_db::ContextRow {
+            context_id: parent,
+            label: Some("p".into()),
+            system_prompt: None,
+            context_state: kaijutsu_types::ContextState::Live,
+            created_at: 1,
+            created_by: PrincipalId::system(),
+            forked_from: None,
+            fork_kind: None,
+            archived_at: None,
+            workspace_id: Some(ws),
+            preset_id: None,
+            concluded_at: None,
+            last_activity_at: None,
+            promoted_at: None,
+            pinned_slot: None,
+            demoted_at: None,
+            paused_at: None,
+            origin_host: None,
+            performer: None,
+            supervisor_ctx: None,
+            persona: None,
+            board_id: None,
+        };
+        db.insert_context(&parent_row).unwrap();
+        db.set_context_env(parent, "K", "V").unwrap();
+        db.conn_for_ledger().execute_batch(
+            "CREATE TRIGGER boom_env BEFORE INSERT ON context_env BEGIN SELECT RAISE(ABORT, 'env fault'); END;",
+        ).unwrap();
+        let child_row = crate::kernel_db::ContextRow { context_id: child, label: Some("c".into()), forked_from: Some(parent), ..parent_row };
+        let res = db.insert_forked_context_with_block_copy(&child_row, ws, parent, None);
+        assert!(res.is_err());
+        db.conn_for_ledger().execute_batch("DROP TRIGGER boom_env").unwrap();
+        assert!(db.get_context(child).unwrap().is_none(), "context rolled back");
+        assert!(db.get_document(child).unwrap().is_none(), "document rolled back");
+        assert_eq!(
+            db.conn_for_ledger()
+                .query_row("SELECT count(*) FROM blocks WHERE document_id = ?1", [child.as_bytes().as_slice()], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "copied blocks rolled back"
+        );
+        db.insert_forked_context_with_block_copy(&child_row, ws, parent, None).unwrap();
+        assert_eq!(db.read_block_rows(child).unwrap().live[0].content, "hi");
+    }
 }

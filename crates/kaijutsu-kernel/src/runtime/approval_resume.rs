@@ -2566,14 +2566,19 @@ mod lifetime_tests {
             } else {
                 let operation = operation.expect("approved execution must have a recovery receipt");
                 let receipt = operation.receipt;
-                let log = kernel.kernel_db().lock().load_oplog_since(context, 0).unwrap();
-                let inserted: Vec<_> = log.iter().flat_map(|(_, bytes)| {
-                    let payload: crate::blocks::SyncPayload = kaijutsu_types::codec::decode(bytes).unwrap();
-                    payload.new_blocks
-                }).filter(|block| block.id == receipt.command_block_id || block.id == receipt.output_block_id).collect();
+                let rows = kernel
+                    .kernel_db()
+                    .lock()
+                    .read_block_rows(context)
+                    .expect("persisted block rows");
+                let inserted: Vec<_> = rows
+                    .live
+                    .into_iter()
+                    .filter(|block| block.id == receipt.command_block_id || block.id == receipt.output_block_id)
+                    .collect();
                 assert_eq!(inserted.len(), 2);
                 for block in inserted {
-                    assert_eq!(block.status, Status::Running, "a claimed command is no longer waiting for approval");
+                    assert_ne!(block.status, Status::Waiting, "a claimed command is no longer waiting for approval");
                 }
                 assert!(operation.completed_at.is_some());
                 let outcome = kernel.shell_operations().outcome(&receipt.operation_id, context).unwrap().unwrap();

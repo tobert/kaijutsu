@@ -304,6 +304,15 @@ fn status_changes_arrive_on_the_same_feed_as_text() {
 
         let kv = kernel_version(&kernel, context_id).await;
         drain_until(&mut mirror, &mut rx, kv).await;
+        let resp = kernel
+            .read_text(
+                context_id,
+                &[kaijutsu_types::TextReadRequest { block_id, generation: 0, have: 0 }],
+                0,
+            )
+            .await
+            .unwrap();
+        mirror.apply_text_slice(&resp.slices[0]);
 
         let seen = mirror.block(&block_id).unwrap();
         assert_eq!(seen.content, "output");
@@ -367,6 +376,15 @@ fn a_feed_carries_only_its_own_context() {
         // `receive` REFUSES a foreign delivery, so a leak fails this loop
         // rather than being quietly absorbed.
         drain_until(&mut mirror, &mut rx, kv).await;
+        let resp = kernel
+            .read_text(
+                watched,
+                &[kaijutsu_types::TextReadRequest { block_id: watched_block, generation: 0, have: 0 }],
+                0,
+            )
+            .await
+            .unwrap();
+        mirror.apply_text_slice(&resp.slices[0]);
 
         assert!(
             mirror.block(&other_block).is_none(),
@@ -431,6 +449,15 @@ fn a_released_feed_does_not_end_the_session_or_other_feeds() {
         .await;
         let kv = kernel_version(&kernel, kept).await;
         drain_until(&mut mirror, &mut kept_rx, kv).await;
+        let resp = kernel
+            .read_text(
+                kept,
+                &[kaijutsu_types::TextReadRequest { block_id: kept_block, generation: 0, have: 0 }],
+                0,
+            )
+            .await
+            .unwrap();
+        mirror.apply_text_slice(&resp.slices[0]);
         assert!(
             mirror
                 .block(&kept_block)
@@ -441,11 +468,9 @@ fn a_released_feed_does_not_end_the_session_or_other_feeds() {
     });
 }
 
-/// The classification survives the wire: an append arrives as a suffix, not as
-/// a whole-text replace. Asserted on the delivery itself rather than through
-/// the mirror, because the mirror would produce identical text either way —
-/// and shipping the whole block per token is the bandwidth regression the feed
-/// exists to avoid.
+/// Non-streaming appends (`kj block append`, MCP `block_append`, drafts)
+/// cross the wire change feed as `TextReplaced` now that `textAppended` is
+/// retired in wire v7; live model streams pull tails via `readText`.
 #[test]
 fn an_append_crosses_the_wire_as_a_suffix() {
     run_local(|| async {
@@ -484,28 +509,42 @@ fn an_append_crosses_the_wire_as_a_suffix() {
         )
         .await;
 
-        let mut appended = None;
+        let mut saw_text_replaced = false;
         let kv = kernel_version(&kernel, context_id).await;
         while mirror.version() < kv {
             let delivery = match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
                 Ok(Some(FeedEvent::Changed(d))) => d,
                 other => panic!("expected a delivery, got {other:?}"),
             };
+            // `textAppended` is retired from the wire change feed in wire v7;
+            // non-streaming edits (`kj block append`, MCP `block_append`, drafts)
+            // cross the wire as `TextReplaced`, while live model streams pull
+            // tails via `readText`.
             for change in delivery.changes() {
-                if let ContextChange::TextAppended { block_id: id, suffix } = change
+                if let ContextChange::TextReplaced { block_id: id, content } = change
                     && *id == block_id
                 {
-                    appended = Some(suffix.clone());
+                    assert_eq!(content, "already here and more");
+                    saw_text_replaced = true;
                 }
             }
             mirror.receive(delivery).unwrap();
         }
-
-        assert_eq!(
-            appended.as_deref(),
-            Some(" and more"),
-            "an append must cross the wire as its suffix alone, never as the whole block"
+        assert!(
+            saw_text_replaced,
+            "non-streaming kj block append must reach feed consumers as TextReplaced"
         );
+        assert_eq!(mirror.block(&block_id).unwrap().content, "already here and more");
+        let resp = kernel
+            .read_text(
+                context_id,
+                &[kaijutsu_types::TextReadRequest { block_id, generation: 0, have: 0 }],
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.slices.len(), 1);
+        assert!(resp.slices[0].text.ends_with(" and more"), "got {:?}", resp.slices[0]);
     });
 }
 
@@ -596,5 +635,70 @@ fn a_running_shell_write_updates_one_diff_and_reconnect_restores_it() {
         }).await.expect("the command must settle after release");
         assert_eq!(mirror.block(&command_id).unwrap().status, Status::Done);
         assert_eq!(mirror.block(&id).unwrap().content, patch);
+    });
+}
+
+#[test]
+fn text_poll_state_syncs_and_flags_offset_mismatch() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+        let context = create_context(&kernel, "poll-state").await.unwrap();
+        kernel.join_context(context, "poll-state").await.unwrap();
+        let principal = client.whoami().await.unwrap().principal_id;
+        let block_id = author_empty_block(&kernel, context, principal).await;
+        let key = block_id.to_key();
+        kj(&kernel, context, &["block", "append", &key, "--text", "héllo"]).await;
+
+        let (blocks, version) = kernel.get_blocks_versioned(context, &BlockQuery::All).await.unwrap();
+        let mut mirror = ContextMirror::new(context);
+        mirror.apply_snapshot(blocks, version).unwrap();
+        let mut poll = kaijutsu_client::context_feed::TextPollState::default();
+
+        // First read returns full text without touching mirror.version().
+        let req = vec![kaijutsu_types::TextReadRequest { block_id, generation: 0, have: 0 }];
+        let resp = kernel.read_text(context, &req, 0).await.unwrap();
+        let (_changed, refetch) = poll.apply_response(&mut mirror, &resp);
+        assert!(!refetch);
+        assert_eq!(mirror.version(), version);
+        assert_eq!(mirror.block(&block_id).unwrap().content, "héllo");
+
+        // An append slice with mismatched char offset must refuse and request refetch.
+        let mut bad = resp.clone();
+        bad.slices[0].is_append = true;
+        bad.slices[0].offset = 999;
+        bad.slices[0].text = "bad".into();
+        let (_changed, refetch) = poll.apply_response(&mut mirror, &bad);
+        assert!(refetch, "offset mismatch must signal refetch instead of splicing");
+        assert_eq!(mirror.block(&block_id).unwrap().content, "héllo");
+    });
+}
+
+#[test]
+fn subscribe_blocks_filtered_refuses_retired11() {
+    use kaijutsu_wire::kaijutsu_capnp::BlockFlowKind as W;
+    let parsed = kaijutsu_wire::parse_block_flow_kind(W::Retired11);
+    assert!(parsed.is_none(), "retired11 must never map to TextReplaced");
+}
+
+#[test]
+fn read_text_refuses_over_128_requests() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+        let context = create_context(&kernel, "cap-128").await.unwrap();
+        kernel.join_context(context, "cap-128").await.unwrap();
+        let principal = client.whoami().await.unwrap().principal_id;
+        let reqs: Vec<_> = (0..129u64)
+            .map(|seq| kaijutsu_types::TextReadRequest {
+                block_id: BlockId::new(context, principal, seq),
+                generation: 0,
+                have: 0,
+            })
+            .collect();
+        let err = kernel.read_text(context, &reqs, 0).await.unwrap_err();
+        assert!(err.to_string().contains("at most 128"), "unexpected error: {err}");
     });
 }

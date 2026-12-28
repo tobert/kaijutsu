@@ -35,8 +35,8 @@ impl BlockStore {
             .get_mut(next)
             .ok_or(BlockStoreError::DocumentNotFound(next))?;
         let before = entry.doc.version();
-        let base_seq = entry.next_accepted_seq();
-        let mut prepared: Vec<(u64, SyncPayload, Vec<u8>)> = Vec::with_capacity(letters.len());
+        let before_agent = *entry.last_agent.read();
+        let mut prepared: Vec<(u64, SyncPayload)> = Vec::with_capacity(letters.len());
         let mut receipts: Vec<(BlockId, u64)> = Vec::with_capacity(letters.len());
         let mut events: Vec<BlockFlow> = Vec::with_capacity(letters.len());
         if !letters.is_empty() {
@@ -65,15 +65,13 @@ impl BlockStore {
                     return Err(error);
                 }
             };
-            let payload_bytes = codec::encode(&payload)
-                .map_err(|e| BlockStoreError::Serialization(e.to_string()))?;
-            let seq = base_seq + idx as u64;
-            prepared.push((seq, payload, payload_bytes));
+            let seq = before + idx as u64 + 1;
+            prepared.push((seq, payload));
             receipts.push((block_id, seq));
             events.append(&mut block_events);
         }
         let doc_version = entry.version();
-        let write_rows = entry.kind != DocKind::File && self.block_rows_wanted();
+        let write_rows = self.block_rows_wanted();
         let doc_ref = &entry.doc;
         let prepared_ref = &prepared;
         let receipts_ref = &receipts;
@@ -81,8 +79,7 @@ impl BlockStore {
         let outcome = commit(
             &db_guard,
             Box::new(move |db| {
-                for (seq, payload, payload_bytes) in prepared_ref {
-                    db.append_op(next, *seq as i64, payload_bytes)?;
+                for (_, payload) in prepared_ref {
                     if write_rows {
                         db.apply_block_rows(next, payload, doc_ref, doc_version)?;
                     }
@@ -94,20 +91,12 @@ impl BlockStore {
             Ok(value) => value,
             Err(error) => {
                 if !prepared.is_empty() {
-                    self.live_status.remove(&next);
+                    self.restore_entry_on_failure(next, &mut entry, before_agent, Some(&db_guard));
                 }
                 return Err(BlockStoreError::Db(error.to_string()));
             }
         };
-        if let Some((last_seq, _, _)) = prepared.last() {
-            let added_bytes: u64 = prepared.iter().map(|(_, _, b)| b.len() as u64).sum();
-            entry.next_journal_seq.store(*last_seq, Ordering::SeqCst);
-            entry
-                .uncompacted_count
-                .fetch_add(prepared.len() as u64, Ordering::SeqCst);
-            entry
-                .uncompacted_bytes
-                .fetch_add(added_bytes, Ordering::SeqCst);
+        if !prepared.is_empty() {
             drop(db_guard);
             self.recompute_live_status(next, &entry.doc.statuses_ordered());
             self.emit_group(anchor_inserts(&entry.doc, events));
@@ -325,7 +314,6 @@ mod tests {
         assert!(sub.try_recv().is_none(), "dedupe publishes no event");
         assert_eq!(rig.store.block_snapshots(rig.target).unwrap().len(), 1);
         assert_eq!(rig.count_for_document("blocks", rig.target), 1);
-        assert_eq!(rig.count_for_document("oplog", rig.target), 1);
         assert_eq!(rig.count("drift_deliveries"), 1);
     }
 
@@ -350,7 +338,6 @@ mod tests {
         assert!(rig.store.insert_actor_drift(&delivery, None).is_err());
         assert!(sub.try_recv().is_none());
         assert_eq!(rig.count_for_document("blocks", rig.target), 0);
-        assert_eq!(rig.count_for_document("oplog", rig.target), 0);
         assert_eq!(rig.count("drift_deliveries"), 0);
         assert!(rig.db.lock().actor_instance(rig.target).unwrap().is_some());
         assert!(rig.db.lock().check_actor_delivery(&delivery).unwrap().is_none());
@@ -370,10 +357,11 @@ mod tests {
         assert!(error.to_string().contains("injected cursor failure"), "{error}");
         assert!(sub.try_recv().is_none(), "a rolled back insert publishes nothing");
         assert_eq!(rig.count_for_document("blocks", rig.target), 0);
-        assert_eq!(rig.count_for_document("oplog", rig.target), 0);
         assert_eq!(rig.count("drift_deliveries"), 0);
-        assert!(rig.store.documents.get(&rig.target).unwrap().poisoned,
-            "the document refuses uncommitted memory");
+        assert!(!rig.store.documents.get(&rig.target).unwrap().poisoned,
+            "the document rolls back cleanly without poisoning");
+        assert!(rig.store.block_snapshots(rig.target).unwrap().is_empty(),
+            "in-memory state matches rolled-back rows");
         assert_eq!(rig.db.lock().check_actor_delivery(&delivery).unwrap(), None,
             "the actor receipt rolls back with the block");
         rig.exec("DROP TRIGGER fail_drift_cursor;");
@@ -403,9 +391,9 @@ mod tests {
         assert!(error.to_string().contains("injected block failure"), "{error}");
         assert!(sub.try_recv().is_none(), "failed row write publishes nothing");
         assert_eq!(rig.count_for_document("blocks", rig.target), 0);
-        assert_eq!(rig.count_for_document("oplog", rig.target), 0);
         assert_eq!(rig.count("drift_deliveries"), 0);
         assert_eq!(rig.db.lock().check_actor_delivery(&delivery).unwrap(), None);
-        assert!(rig.store.documents.get(&rig.target).unwrap().poisoned);
+        assert!(!rig.store.documents.get(&rig.target).unwrap().poisoned);
+        assert!(rig.store.block_snapshots(rig.target).unwrap().is_empty());
     }
 }

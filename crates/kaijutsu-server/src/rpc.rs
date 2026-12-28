@@ -674,10 +674,11 @@ fn create_block_store_with_kernel_db(
 ) -> Result<SharedBlockStore, String> {
     let inner = BlockStore::with_db_and_flows(db, default_workspace_id, principal_id, block_flows);
     let store = Arc::new(inner);
-    store.load_from_db().map_err(|e| {
-        format!("Failed to load documents from DB (refusing to start with empty store): {e}")
+    let count = store.load_metadata_from_db().map_err(|e| {
+        format!("Failed to load document metadata from DB (refusing to start with empty store): {e}")
     })?;
-    log::info!("Loaded {} documents from database", store.len());
+    log::info!("Loaded metadata for {count} documents from database");
+    kaijutsu_kernel::block_store::spawn_stream_flusher(store.clone());
     Ok(store)
 }
 
@@ -1178,7 +1179,7 @@ async fn connect_semantic_index(
                     let block_source = Arc::new(BlockStoreSource(documents.clone()));
                     let status_receiver = {
                         let documents = documents.clone();
-                        FlowBusStatusReceiver::new(&flows, move || documents.list_ids())
+                        FlowBusStatusReceiver::new(&flows, move || documents.known_ids())
                     };
 
                     // Automatic synthesis is off until synthesis is incremental
@@ -1536,7 +1537,7 @@ pub async fn create_shared_kernel_with_confinement(
 
         // Ensure every BlockStore conversation document has a KernelDb row.
         let block_store_ids: Vec<ContextId> =
-            documents.list_ids_by_kind(kaijutsu_types::DocKind::Conversation);
+            documents.known_ids_by_kind(kaijutsu_types::DocKind::Conversation);
         for &bs_ctx_id in &block_store_ids {
             match bootstrap_discovered_context(&db, bs_ctx_id) {
                 Ok(ContextBootstrapOutcome::Inserted) => log::info!(
@@ -3680,6 +3681,71 @@ impl kernel::Server for KernelImpl {
         )
     }
 
+    /// Pull streaming block text tails using opaque `gen` tokens and 0-based
+    /// Unicode scalar (`char`) offsets (`have`, `len`). Enforces context read
+    /// permission and per-block held-console redaction.
+    fn read_text(
+        self: Rc<Self>,
+        params: kernel::ReadTextParams,
+        mut results: kernel::ReadTextResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let span = extract_rpc_trace(p.get_trace(), "read_text");
+        let context_id = ContextId::try_from_slice(pry!(p.get_context_id()))
+            .ok_or_else(|| capnp::Error::failed("read_text: invalid context id".into()));
+        let context_id = pry!(context_id);
+        let wait_ms = p.get_wait_ms();
+        let req_list = pry!(p.get_requests());
+        const MAX_READ_TEXT_REQUESTS: u32 = 128;
+        if req_list.len() > MAX_READ_TEXT_REQUESTS {
+            return Promise::err(capnp::Error::failed(format!(
+                "read_text: at most {MAX_READ_TEXT_REQUESTS} blocks per request, got {}",
+                req_list.len()
+            )));
+        }
+        let mut requests = Vec::with_capacity(req_list.len() as usize);
+        for item in req_list.iter() {
+            let block_id = pry!(kaijutsu_wire::parse_block_id(&pry!(item.get_block_id())));
+            requests.push(kaijutsu_types::TextReadRequest {
+                block_id,
+                generation: item.get_gen(),
+                have: item.get_have(),
+            });
+        }
+        let gate = self.gate.clone();
+        Promise::from_future(
+            async move {
+                let mut response = gate
+                    .admit_context_read(context_id)?
+                    .read_text_wait(&requests, wait_ms)
+                    .await?;
+                // Re-check read access after any waitMs sleep so a key demoted
+                // mid-wait cannot receive newly appended text, and redact any
+                // held console drift the caller may not read.
+                gate.admit_context_read(context_id)?
+                    .redact_text_slices(&mut response);
+                let mut out = results.get();
+                out.set_next_poll_ms(response.next_poll_ms);
+                let mut list = out.init_slices(response.slices.len() as u32);
+                for (i, slice) in response.slices.iter().enumerate() {
+                    let mut b = list.reborrow().get(i as u32);
+                    kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), &slice.block_id);
+                    b.set_gen(slice.generation);
+                    b.set_is_append(slice.is_append);
+                    b.set_offset(slice.offset);
+                    b.set_len(slice.len);
+                    b.set_text(&slice.text);
+                    b.set_finished(slice.finished);
+                    b.set_missing(slice.missing);
+                    b.set_rate(slice.rate);
+                    b.set_last_delta_age_ms(slice.last_delta_age_ms);
+                }
+                Ok(())
+            }
+            .instrument(span),
+        )
+    }
+
     // --- Config Methods ---
 
     fn get_config(
@@ -5044,7 +5110,12 @@ fn parse_block_event_filter(
         present("eventTypes", list.len())?;
         for kind in list.iter() {
             let kind = kind.map_err(|e| refused(format_args!("unknown event type {}", e.0)))?;
-            event_types.push(kind.into());
+            let parsed = kaijutsu_wire::parse_block_flow_kind(kind).ok_or_else(|| {
+                refused(format_args!(
+                    "event type retired11 (textAppended) was retired; use readText instead"
+                ))
+            })?;
+            event_types.push(parsed);
         }
     } else if reader.has_event_types() && !reader.get_event_types()?.is_empty() {
         return Err(unflagged("eventTypes"));
@@ -6491,7 +6562,7 @@ mod filtered_subscribe_pattern_tests {
     #[test]
     fn single_non_directive_filter_widens_to_catch_directives() {
         assert_eq!(filtered_subscribe_pattern(&[StatusChanged]), "block.*");
-        assert_eq!(filtered_subscribe_pattern(&[TextAppended]), "block.*");
+        assert_eq!(filtered_subscribe_pattern(&[TextReplaced]), "block.*");
         assert_eq!(filtered_subscribe_pattern(&[Inserted]), "block.*");
     }
 

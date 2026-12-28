@@ -507,7 +507,136 @@ pub(crate) const DIVERGENCE_SEEN_SQL: &str =
     "UPDATE block_row_divergences SET last_seen_at = ?5, seen_count = seen_count + 1, detail = ?6
      WHERE document_id = ?1 AND principal_id IS ?2 AND seq IS ?3 AND field = ?4";
 
+/// Find documents that currently hold open (`running` or `waiting`) live
+/// blocks, served by the partial index `idx_blocks_open`.
+pub(crate) const OPEN_BLOCKS_DOCS_SQL: &str =
+    "SELECT DISTINCT document_id FROM blocks
+     WHERE deleted_at IS NULL AND status IN ('running', 'waiting')";
+
 impl KernelDb {
+    /// Documents that currently hold at least one live `running` or `waiting`
+    /// block, queried through `idx_blocks_open` without loading any document.
+    pub(crate) fn documents_with_open_blocks(&self) -> KernelDbResult<Vec<ContextId>> {
+        let mut stmt = self.conn.prepare_cached(OPEN_BLOCKS_DOCS_SQL)?;
+        let rows = stmt.query_map([], |row| read_context_id(row, 0))?;
+        Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
+    }
+
+    /// Copy live, non-draft block rows (plus their chunks and payloads) from
+    /// `source` to `target` using `INSERT ... SELECT` inside the caller's
+    /// active transaction. References pointing inside `source` are remapped to
+    /// `target` when their target block is also copied, matching
+    /// `BlockDocument::fork`.
+    pub(crate) fn copy_block_rows_for_fork(
+        conn: &Connection,
+        source: ContextId,
+        target: ContextId,
+    ) -> KernelDbResult<()> {
+        let src = blob_param(source.as_bytes());
+        let dst = blob_param(target.as_bytes());
+        // Select columns explicitly with context-id remaps on the three
+        // BlockId reference columns.
+        let copy_cols: Vec<String> = BLOCK_COLUMNS
+            .iter()
+            .map(|c| match *c {
+                "parent_context" =>
+                    "CASE WHEN b.parent_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.parent_principal AND p.seq = b.parent_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN ?2 ELSE NULL END".to_string(),
+                "parent_principal" =>
+                    "CASE WHEN b.parent_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.parent_principal AND p.seq = b.parent_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.parent_principal ELSE NULL END".to_string(),
+                "parent_seq" =>
+                    "CASE WHEN b.parent_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.parent_principal AND p.seq = b.parent_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.parent_seq ELSE NULL END".to_string(),
+                "tool_call_context" =>
+                    "CASE WHEN b.tool_call_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.tool_call_principal AND p.seq = b.tool_call_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN ?2 ELSE NULL END".to_string(),
+                "tool_call_principal" =>
+                    "CASE WHEN b.tool_call_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.tool_call_principal AND p.seq = b.tool_call_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.tool_call_principal ELSE NULL END".to_string(),
+                "tool_call_seq" =>
+                    "CASE WHEN b.tool_call_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.tool_call_principal AND p.seq = b.tool_call_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.tool_call_seq ELSE NULL END".to_string(),
+                "edge_context" =>
+                    "CASE WHEN b.edge_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.edge_principal AND p.seq = b.edge_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN ?2 ELSE NULL END".to_string(),
+                "edge_principal" =>
+                    "CASE WHEN b.edge_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.edge_principal AND p.seq = b.edge_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.edge_principal ELSE NULL END".to_string(),
+                "edge_seq" =>
+                    "CASE WHEN b.edge_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.edge_principal AND p.seq = b.edge_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.edge_seq ELSE NULL END".to_string(),
+                "edge_shown" =>
+                    "CASE WHEN b.edge_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.edge_principal AND p.seq = b.edge_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.edge_shown ELSE NULL END".to_string(),
+                other => format!("b.{other}"),
+            })
+            .collect();
+        let blocks_sql = format!(
+            "INSERT INTO blocks (document_id, principal_id, seq, {})
+             SELECT ?2, b.principal_id, b.seq, {}
+             FROM blocks b
+             WHERE b.document_id = ?1 AND b.deleted_at IS NULL AND b.status != 'draft'",
+            BLOCK_COLUMNS.join(", "),
+            copy_cols.join(", ")
+        );
+        conn.execute(&blocks_sql, params![src, dst])?;
+        conn.execute(
+            "INSERT INTO block_chunks (document_id, principal_id, seq, chunk_no, body)
+             SELECT ?2, c.principal_id, c.seq, c.chunk_no, c.body
+             FROM block_chunks c
+             JOIN blocks b
+               ON b.document_id = c.document_id
+              AND b.principal_id = c.principal_id
+              AND b.seq = c.seq
+             WHERE c.document_id = ?1 AND b.deleted_at IS NULL AND b.status != 'draft'",
+            params![src, dst],
+        )?;
+        let p_cols = PAYLOAD_COLUMNS.join(", ");
+        let p_select = PAYLOAD_COLUMNS.iter().map(|c| format!("p.{c}")).collect::<Vec<_>>().join(", ");
+        let payloads_sql = format!(
+            "INSERT INTO block_payloads (document_id, principal_id, seq, {p_cols})
+             SELECT ?2, p.principal_id, p.seq, {p_select}
+             FROM block_payloads p
+             JOIN blocks b
+               ON b.document_id = p.document_id
+              AND b.principal_id = p.principal_id
+              AND b.seq = p.seq
+             WHERE p.document_id = ?1 AND b.deleted_at IS NULL AND b.status != 'draft'"
+        );
+        conn.execute(&payloads_sql, params![src, dst])?;
+        let changed = conn.execute(
+            "UPDATE documents SET version = 1, rows_written = 1 WHERE document_id = ?1",
+            params![dst],
+        )?;
+        if changed != 1 {
+            return Err(KernelDbError::NotFound(format!("document {target} has no row for fork copy")));
+        }
+        Ok(())
+    }
+    /// Append one asynchronously flushed streaming chunk to `block_chunks` and
+    /// update `blocks.char_len` without bumping `documents.version`.
+    /// No-op if the block was already deleted or replaced.
+    pub(crate) fn flush_stream_chunk(
+        &self,
+        document_id: ContextId,
+        block_id: &BlockId,
+        tail: &str,
+        char_len: usize,
+    ) -> KernelDbResult<()> {
+        if tail.is_empty() {
+            return Ok(());
+        }
+        if !self.block_rows_available()? {
+            return Err(KernelDbError::Validation(
+                "block row tables are missing; cannot flush streamed chunk".into(),
+            ));
+        }
+        self.in_transaction(|db| {
+            let [d, p, s] = key(block_id, &document_id)?;
+            let changed = db.conn
+                .prepare_cached(
+                    "UPDATE blocks SET char_len = ?4
+                     WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3 AND deleted_at IS NULL",
+                )?
+                .execute(rusqlite::params![d, p, s, char_len as i64])?;
+            if changed == 1 {
+                append_chunk(&db.conn, &document_id, block_id, tail)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Apply one journaled mutation to the document's block rows and set the
     /// document's version, inside the caller's transaction. `doc` and
     /// `version` are the document as the mutation left it.
@@ -515,7 +644,9 @@ impl KernelDb {
         &self, document_id: ContextId, payload: &SyncPayload, doc: &BlockDocument, version: u64,
     ) -> KernelDbResult<()> {
         if !self.block_rows_available()? {
-            return Ok(());
+            return Err(KernelDbError::Validation(
+                "block row tables are missing; cannot write block rows".into(),
+            ));
         }
         apply_payload(&self.conn, &document_id, payload, doc)?;
         set_version(&self.conn, &document_id, version)
@@ -527,7 +658,9 @@ impl KernelDb {
         &self, document_id: ContextId, doc: &BlockDocument, version: u64,
     ) -> KernelDbResult<()> {
         if !self.block_rows_available()? {
-            return Ok(());
+            return Err(KernelDbError::Validation(
+                "block row tables are missing; cannot write document rows".into(),
+            ));
         }
         self.clear_document_rows(document_id)?;
         for snapshot in doc.blocks_ordered() {
@@ -600,17 +733,10 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Replace the document's rows with those of `doc`, in one transaction.
-    pub(crate) fn rebuild_document_rows(
-        &self, document_id: ContextId, doc: &BlockDocument, version: u64,
-    ) -> KernelDbResult<()> {
-        self.in_transaction(|db| db.write_document_rows(document_id, doc, version))
-    }
-
     /// Whether this connection keeps block rows: it can write, and the
     /// database has every row table and column. A read-only open for an
-    /// offline tool, or a database no server has migrated yet, has nothing to
-    /// reconcile. Answered once per open. A read-write connection that finds
+    /// offline tool, or a database no server has migrated yet, has no rows to
+    /// write. Answered once per open. A read-write connection that finds
     /// the rows unavailable logs it once: a migrated database always has them.
     pub(crate) fn block_rows_available(&self) -> KernelDbResult<bool> {
         if let Some(known) = self.block_rows_ok.get() {
@@ -622,7 +748,7 @@ impl KernelDb {
         if self.block_rows_ok.set(available).is_ok()
             && let Some(missing) = missing
         {
-            tracing::error!(missing = %missing, "Block rows are unavailable on a read-write database; changes are journaled without rows");
+            tracing::error!(missing = %missing, "Block rows are unavailable on a read-write database; writes will fail loudly");
         }
         Ok(available)
     }
@@ -679,14 +805,29 @@ impl KernelDb {
             })?;
         let version = u64::try_from(version).map_err(|_| unreadable(None, "negative version", &version))?;
 
+        let is_row_value_error = |e: &rusqlite::Error| {
+            matches!(
+                e,
+                rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+                    | rusqlite::Error::IntegralValueOutOfRange(..)
+                    | rusqlite::Error::InvalidColumnIndex(..)
+            )
+        };
         let mut chunks: HashMap<(PrincipalId, u64), String> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
                 "SELECT principal_id, seq, body FROM block_chunks WHERE document_id = ?1
                  ORDER BY principal_id, seq, chunk_no",
-            ).map_err(|e| unreadable(None, "block_chunks cannot be queried", &e))?;
-            let mut rows = stmt.query([doc_param]).map_err(|e| unreadable(None, "block_chunks cannot be queried", &e))?;
-            while let Some(row) = rows.next().map_err(|e| unreadable(None, "block_chunks cannot be read", &e))? {
+            ).map_err(|e| ReadRowsError::Db(e.into()))?;
+            let mut rows = stmt.query([doc_param]).map_err(|e| ReadRowsError::Db(e.into()))?;
+            while let Some(row) = rows.next().map_err(|e| {
+                if is_row_value_error(&e) {
+                    unreadable(None, "block_chunks cannot be read", &e)
+                } else {
+                    ReadRowsError::Db(e.into())
+                }
+            })? {
                 let (principal, seq) = (|| -> rusqlite::Result<_> { Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64)) })()
                     .map_err(|e| unreadable(None, "a block_chunks row has no readable key", &e))?;
                 let body: String = row.get(2)
@@ -703,13 +844,19 @@ impl KernelDb {
                ON p.document_id = b.document_id AND p.principal_id = b.principal_id AND p.seq = b.seq
              WHERE b.document_id = ?1
              ORDER BY b.deleted_at IS NOT NULL, b.order_key, b.principal_id, b.seq",
-        )).map_err(|e| unreadable(None, "blocks cannot be queried", &e))?;
+        )).map_err(|e| ReadRowsError::Db(e.into()))?;
         let mut live = Vec::new();
         let mut tombstones = Vec::new();
         let mut tombstone_faults = BTreeMap::new();
         let mut lanes: BTreeMap<PrincipalId, u64> = BTreeMap::new();
-        let mut rows = stmt.query([doc_param]).map_err(|e| unreadable(None, "blocks cannot be queried", &e))?;
-        while let Some(row) = rows.next().map_err(|e| unreadable(None, "blocks cannot be read", &e))? {
+        let mut rows = stmt.query([doc_param]).map_err(|e| ReadRowsError::Db(e.into()))?;
+        while let Some(row) = rows.next().map_err(|e| {
+            if is_row_value_error(&e) {
+                unreadable(None, "blocks cannot be read", &e)
+            } else {
+                ReadRowsError::Db(e.into())
+            }
+        })? {
             let (principal, seq) = (|| -> rusqlite::Result<_> { Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64)) })()
                 .map_err(|e| unreadable(None, "a blocks row has no readable key", &e))?;
             let id = BlockId::new(document_id, principal, seq);
@@ -736,6 +883,31 @@ impl KernelDb {
         if let Some(((principal, seq), _)) = chunks.into_iter().next() {
             let id = BlockId::new(document_id, principal, seq);
             return Err(unreadable(Some(id), "has chunks but no block row", &"orphan chunks"));
+        }
+        let orphan_payload: Option<(Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT p.principal_id, p.seq FROM block_payloads p
+                 WHERE p.document_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM blocks b
+                       WHERE b.document_id = p.document_id
+                         AND b.principal_id = p.principal_id
+                         AND b.seq = p.seq
+                   )
+                 LIMIT 1",
+                [doc_param],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| ReadRowsError::Db(e.into()))?;
+        if let Some((principal_bytes, seq)) = orphan_payload {
+            let principal = PrincipalId::try_from_slice(&principal_bytes)
+                .ok_or_else(|| unreadable(None, "a block_payloads row has no readable key", &"invalid principal"))?;
+            let seq = u64::try_from(seq)
+                .map_err(|_| unreadable(None, "a block_payloads row has a negative seq", &seq))?;
+            let id = BlockId::new(document_id, principal, seq);
+            return Err(unreadable(Some(id), "has a payload row but no block row", &"orphan payload"));
         }
         tombstones.sort();
         Ok(BlockRows { version, live, tombstones, tombstone_faults, lanes })
@@ -877,6 +1049,7 @@ fn snapshot_from_row(row: &rusqlite::Row<'_>, id: BlockId, content: String) -> K
 
 // ── Comparison ─────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn digest(text: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -885,22 +1058,26 @@ fn digest(text: &str) -> String {
 }
 
 /// How a text field shows in a difference: its length and a hash, never the text.
+#[cfg(test)]
 trait TextField {
     fn text_field(&self) -> Option<&str>;
 }
 
+#[cfg(test)]
 impl TextField for String {
     fn text_field(&self) -> Option<&str> {
         Some(self)
     }
 }
 
+#[cfg(test)]
 impl TextField for Option<String> {
     fn text_field(&self) -> Option<&str> {
         self.as_deref()
     }
 }
 
+#[cfg(test)]
 fn describe_text(name: &str, rows: Option<&str>, journal: Option<&str>) -> String {
     let show = |text: Option<&str>| match text {
         None => "absent".to_string(),
@@ -914,6 +1091,7 @@ fn describe_text(name: &str, rows: Option<&str>, journal: Option<&str>) -> Strin
 /// no `..`, so a new field stops the build until it is placed in a group.
 /// `scalar` fields print both values, `text` fields their length and hash,
 /// `opaque` fields only that they differ.
+#[cfg(test)]
 fn first_field_difference(rows: &BlockSnapshot, journal: &BlockSnapshot) -> Option<(&'static str, String)> {
     macro_rules! fields {
         (scalar [$($s:ident),*]; text [$($t:ident),*]; opaque [$($o:ident),*]) => {{
@@ -972,6 +1150,7 @@ impl std::fmt::Display for RowDivergence {
 /// in the same order with the same fields, the same tombstones, the same next
 /// seq per principal. Otherwise the first difference, naming the document, the
 /// block and the field, and never block text.
+#[cfg(test)]
 pub(crate) fn compare_block_rows(
     document_id: ContextId, rows: &BlockRows, doc: &BlockDocument, version: u64,
 ) -> Result<(), RowDivergence> {

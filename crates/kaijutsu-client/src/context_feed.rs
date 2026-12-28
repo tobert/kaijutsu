@@ -44,12 +44,8 @@ pub enum ContextChange {
         block_id: BlockId,
         after_id: Option<BlockId>,
     },
-    /// Text was added at the end. Append `suffix` to what you hold.
-    TextAppended {
-        block_id: BlockId,
-        suffix: String,
-    },
-    /// Text changed in some other way. Replace what you hold with `content`.
+    /// Text changed. Replace what you hold with `content`. (Streaming appends
+    /// are pulled via `Kernel.readText` instead of riding this feed.)
     TextReplaced {
         block_id: BlockId,
         content: String,
@@ -267,12 +263,10 @@ fn parse_change(reader: context_event::Reader<'_>) -> Result<ContextChange, capn
                 },
             }
         }
-        context_event::TextAppended(r) => {
-            let r = r?;
-            ContextChange::TextAppended {
-                block_id: parse_block_id(&r.get_block_id()?)?,
-                suffix: r.get_suffix()?.to_str()?.to_owned(),
-            }
+        context_event::Retired4(()) => {
+            return Err(capnp::Error::failed(
+                "server emitted retired ContextEvent ordinal 4 (textAppended); streaming text uses readText".into(),
+            ));
         }
         context_event::TextReplaced(r) => {
             let r = r?;
@@ -607,6 +601,127 @@ impl ContextMirror {
         Err(error)
     }
 
+    /// Apply a `readText` streaming slice without changing `self.version()`.
+    /// Returns `true` when applied cleanly, or `false` when an append slice's
+    /// character offset does not match the mirror's current block length (the
+    /// caller should reset that block's `(gen, have)` to `0` and re-fetch).
+    pub fn apply_text_slice(&mut self, slice: &kaijutsu_types::TextReadSlice) -> bool {
+        if slice.missing {
+            return true;
+        }
+        let Some(&idx) = self.index.get(&slice.block_id) else {
+            return true;
+        };
+        if slice.is_append {
+            let have = self.blocks[idx].content.chars().count() as u64;
+            if slice.offset != have {
+                return false;
+            }
+            if !slice.text.is_empty() {
+                self.blocks[idx].content.push_str(&slice.text);
+                self.revisions.insert(slice.block_id, next_revision());
+            }
+        } else {
+            self.blocks[idx].content.clear();
+            self.blocks[idx].content.push_str(&slice.text);
+            self.revisions.insert(slice.block_id, next_revision());
+        }
+        if slice.finished && !self.blocks[idx].status.is_terminal() {
+            self.blocks[idx].status = Status::Done;
+            self.revisions.insert(slice.block_id, next_revision());
+        }
+        true
+    }
+}
+
+/// Client-side cursor table for pull-based `readText` streaming (`docs/storage.md`,
+/// Step 6). Tracks each open model block's `(gen, have)` Unicode scalar offset
+/// and applies returned slices without touching `ContextMirror::version()`.
+#[derive(Debug, Default, Clone)]
+pub struct TextPollState {
+    cursors: HashMap<BlockId, (u64, u64)>,
+}
+
+impl TextPollState {
+    /// Build `readText` requests for every open (`Running`/`Waiting`) model
+    /// block in `mirror`, PLUS any block that still holds an active cursor
+    /// (so a `StatusChanged(Done)` arriving ahead of the final poll cannot drop
+    /// the last streamed tail before the server confirms `finished`/`missing`).
+    pub fn requests_for(&self, mirror: &ContextMirror) -> Vec<kaijutsu_types::TextReadRequest> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for b in mirror.blocks() {
+            let is_open = b.role == kaijutsu_types::Role::Model
+                && matches!(b.status, Status::Running | Status::Waiting);
+            if is_open || self.cursors.contains_key(&b.id) {
+                let (generation, have) = self.cursors.get(&b.id).copied().unwrap_or((0, 0));
+                seen.insert(b.id);
+                out.push(kaijutsu_types::TextReadRequest {
+                    block_id: b.id,
+                    generation,
+                    have,
+                });
+            }
+        }
+        // Keep requesting tracked cursors even if not yet visible in mirror so
+        // a `missing` response clears them cleanly instead of leaking.
+        for (&block_id, &(generation, have)) in &self.cursors {
+            if seen.insert(block_id) {
+                out.push(kaijutsu_types::TextReadRequest {
+                    block_id,
+                    generation,
+                    have,
+                });
+            }
+        }
+        out
+    }
+
+    /// Apply a `TextReadResponse` to `mirror`. Returns `(changed_blocks, needs_refetch)`.
+    /// When an append slice's offset mismatches the mirror's char length, resets
+    /// that block's cursor to `(0, 0)` and sets `needs_refetch = true`.
+    pub fn apply_response(
+        &mut self,
+        mirror: &mut ContextMirror,
+        response: &kaijutsu_types::TextReadResponse,
+    ) -> (Vec<BlockId>, bool) {
+        let mut changed = Vec::new();
+        let mut needs_refetch = false;
+        for slice in &response.slices {
+            if slice.missing {
+                self.cursors.remove(&slice.block_id);
+                continue;
+            }
+            if !mirror.apply_text_slice(slice) {
+                self.cursors.remove(&slice.block_id);
+                needs_refetch = true;
+                continue;
+            }
+            if slice.finished {
+                self.cursors.remove(&slice.block_id);
+            } else {
+                self.cursors.insert(slice.block_id, (slice.generation, slice.len));
+            }
+            if !slice.text.is_empty() || !slice.is_append || slice.finished {
+                changed.push(slice.block_id);
+            }
+        }
+        (changed, needs_refetch)
+    }
+
+    /// Drop cursor state for a deleted block.
+    pub fn note_block_deleted(&mut self, block_id: &BlockId) {
+        self.cursors.remove(block_id);
+    }
+
+    /// Clear all cursors (e.g., on rehydrate or context release).
+    pub fn clear(&mut self) {
+        self.cursors.clear();
+    }
+}
+
+impl ContextMirror {
+
     fn apply_change(&mut self, change: ContextChange) -> Result<(), MirrorError> {
         // The block whose drawn form this change moves. A move changes order
         // only, and a delete leaves nothing to draw.
@@ -617,8 +732,7 @@ impl ContextMirror {
                 None
             }
             ContextChange::BlockMoved { .. } => None,
-            ContextChange::TextAppended { block_id, .. }
-            | ContextChange::TextReplaced { block_id, .. }
+            ContextChange::TextReplaced { block_id, .. }
             | ContextChange::StatusChanged { block_id, .. }
             | ContextChange::CollapsedChanged { block_id, .. }
             | ContextChange::ExcludedChanged { block_id, .. }
@@ -648,10 +762,6 @@ impl ContextMirror {
                 let at = self.position_after(after_id.as_ref())?;
                 self.blocks.insert(at, block);
                 self.reindex();
-            }
-            ContextChange::TextAppended { block_id, suffix } => {
-                let i = self.require(&block_id)?;
-                self.blocks[i].content.push_str(&suffix);
             }
             ContextChange::TextReplaced { block_id, content } => {
                 let i = self.require(&block_id)?;
@@ -790,7 +900,7 @@ mod tests {
     fn a_mirror_without_a_snapshot_stops_buffering_at_the_cap() {
         let context = ctx();
         let mut mirror = ContextMirror::new(context);
-        let text = || ContextChange::TextAppended { block_id: BlockId::new(context, PrincipalId::new(), 1), suffix: "x".into() };
+        let text = || ContextChange::TextReplaced { block_id: BlockId::new(context, PrincipalId::new(), 1), content: "x".into() };
         for version in 1..=MAX_BUFFERED_DELIVERIES as u64 {
             mirror.receive(delivery(context, version, vec![text()])).unwrap();
         }
@@ -849,7 +959,7 @@ mod tests {
         let mut mirror = ContextMirror::new(c);
         mirror.apply_snapshot(vec![b], 1).unwrap();
         let group = delivery(c, 2, vec![
-            ContextChange::TextAppended { block_id: id, suffix: "!".into() },
+            ContextChange::TextReplaced { block_id: id, content: "start!".into() },
             ContextChange::StatusChanged { block_id: id, status: Status::Done },
         ]);
         mirror.receive(group.clone()).unwrap();
@@ -866,9 +976,9 @@ mod tests {
         let id = b.id;
         let mut mirror = ContextMirror::new(c);
         mirror.receive(batched(c, vec![
-            (2, ContextChange::TextAppended { block_id: id, suffix: "!".into() }),
+            (2, ContextChange::TextReplaced { block_id: id, content: "start!".into() }),
             (2, ContextChange::StatusChanged { block_id: id, status: Status::Done }),
-            (3, ContextChange::TextAppended { block_id: id, suffix: "next".into() }),
+            (3, ContextChange::TextReplaced { block_id: id, content: "start!next".into() }),
         ])).unwrap();
         mirror.apply_snapshot(vec![b], 2).unwrap();
         assert_eq!(mirror.block(&id).unwrap().content, "start!next");
@@ -892,16 +1002,12 @@ mod tests {
                 vec![
                     (
                         11,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "こんにちは".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "こんにちは".into(),
                         },
                     ),
                     (
                         12,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "、世界".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "、世界".into(),
                         },
                     ),
                 ],
@@ -1089,9 +1195,7 @@ mod tests {
             .receive(delivery(
                 c,
                 6,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "e".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "abce".into(),
                 }],
             ))
             .unwrap();
@@ -1099,9 +1203,7 @@ mod tests {
             .receive(delivery(
                 c,
                 5,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "d".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "abcd".into(),
                 }],
             ))
             .unwrap();
@@ -1137,9 +1239,7 @@ mod tests {
             .receive(delivery(
                 c,
                 5,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "c".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "c".into(),
                 }],
             ))
             .expect("a straggler the snapshot covers is not an error");
@@ -1147,9 +1247,7 @@ mod tests {
             .receive(delivery(
                 c,
                 3,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "b".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "b".into(),
                 }],
             ))
             .expect("an older straggler likewise");
@@ -1179,9 +1277,7 @@ mod tests {
             .receive(delivery(
                 c,
                 7,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "d".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "abcd".into(),
                 }],
             ))
             .unwrap();
@@ -1193,9 +1289,7 @@ mod tests {
             .receive(delivery(
                 c,
                 6,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "MISSING".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "MISSING".into(),
                 }],
             ))
             .unwrap_err();
@@ -1223,23 +1317,17 @@ mod tests {
                 vec![
                     (
                         5,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "a".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "a".into(),
                         },
                     ),
                     (
                         6,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "b".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "b".into(),
                         },
                     ),
                     (
                         7,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "c".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "abc".into(),
                         },
                     ),
                 ],
@@ -1366,16 +1454,12 @@ mod tests {
                 vec![
                     (
                         2,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "-ok".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "start-ok".into(),
                         },
                     ),
                     (
                         3,
-                        ContextChange::TextAppended {
-                            block_id: stranger,
-                            suffix: "-boom".into(),
+                        ContextChange::TextReplaced { block_id: stranger, content: "-boom".into(),
                         },
                     ),
                 ],
@@ -1390,9 +1474,7 @@ mod tests {
             .receive(delivery(
                 c,
                 4,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "-more".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "start-ok-more".into(),
                 }],
             ))
             .unwrap_err();
@@ -1408,9 +1490,7 @@ mod tests {
             .receive(delivery(
                 c,
                 4,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "-more".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "start-ok-more".into(),
                 }],
             ))
             .expect("a rehydrated mirror works again");
@@ -1479,9 +1559,7 @@ mod tests {
                 vec![
                     (
                         2,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "done.\n".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "done.\n".into(),
                         },
                     ),
                     (
@@ -1498,5 +1576,65 @@ mod tests {
         let seen = mirror.block(&id).unwrap();
         assert_eq!(seen.content, "done.\n");
         assert_eq!(seen.status, Status::Done);
+    }
+
+    #[test]
+    fn text_poll_state_keeps_cursor_after_done_until_finished_and_drops_missing() {
+        let ctx = ContextId::new();
+        let id = BlockId::new(ctx, PrincipalId::new(), 1);
+        let mut mirror = ContextMirror::new(ctx);
+        let running = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .role(kaijutsu_types::Role::Model)
+            .status(Status::Running)
+            .content("a")
+            .build();
+        mirror.apply_snapshot(vec![running], 1).unwrap();
+
+        let mut poll = TextPollState::default();
+        let r1 = kaijutsu_types::TextReadResponse {
+            slices: vec![kaijutsu_types::TextReadSlice {
+                block_id: id,
+                generation: 42,
+                is_append: false,
+                offset: 0,
+                len: 1,
+                text: "a".into(),
+                finished: false,
+                missing: false,
+                rate: 10.0,
+                last_delta_age_ms: 10,
+            }],
+            next_poll_ms: 50,
+        };
+        poll.apply_response(&mut mirror, &r1);
+
+        let done = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .role(kaijutsu_types::Role::Model)
+            .status(Status::Done)
+            .content("a")
+            .build();
+        mirror.apply_snapshot(vec![done], 2).unwrap();
+        let reqs = poll.requests_for(&mirror);
+        assert_eq!(reqs.len(), 1, "active cursor must be polled once more after StatusChanged(Done)");
+        assert_eq!((reqs[0].generation, reqs[0].have), (42, 1));
+
+        let r2 = kaijutsu_types::TextReadResponse {
+            slices: vec![kaijutsu_types::TextReadSlice {
+                block_id: id,
+                generation: 0,
+                is_append: false,
+                offset: 0,
+                len: 0,
+                text: String::new(),
+                finished: true,
+                missing: true,
+                rate: 0.0,
+                last_delta_age_ms: 0,
+            }],
+            next_poll_ms: 0,
+        };
+        let (_changed, refetch) = poll.apply_response(&mut mirror, &r2);
+        assert!(!refetch);
+        assert!(poll.requests_for(&mirror).is_empty(), "missing slice must stop re-polling");
     }
 }

@@ -329,9 +329,8 @@ enum BlockFlowKind {
   # A low-rate beat reference for the sink's continuous timebase (the metronome
   # phasor). Also a directive — bypasses `matches_filter` like `renderCue`.
   beatSync @10;
-  # Classified text changes. The kernel decides append vs replace inside its
-  # mutation lock. Filterable like any other block-level event.
-  textAppended @11;
+  # Retired in wire version 7; streaming text uses Kernel.readText @66.
+  retired11 @11;
   textReplaced @12;
   # style_spans/provenance changed after insert — reprojection
   # (`kj block reproject`) or a late-arriving ingest projection.
@@ -882,7 +881,8 @@ struct ContextEvent {
     blockInserted @1 :BlockInsert;
     blockDeleted @2 :BlockId;
     blockMoved @3 :BlockMove;
-    textAppended @4 :TextAppend;
+    # textAppended @4 retired in wire version 7; streaming text uses Kernel.readText @66.
+    retired4 @4 :Void;
     textReplaced @5 :TextReplace;
     statusChanged @6 :BlockStatusChange;
     collapsedChanged @7 :BlockFlagChange;
@@ -891,6 +891,41 @@ struct ContextEvent {
     outputChanged @10 :BlockOutputChange;
     spansChanged @11 :BlockSpansChange;
   }
+}
+
+# One block cursor in a `Kernel.readText` poll.
+struct TextReadRequest {
+  blockId @0 :BlockId;
+  # Opaque generation token returned by the previous readText for this block.
+  # Pass 0 on first read (or after a replacement) to read from offset 0.
+  gen @1 :UInt64;
+  # Unicode scalar (`char`) offset the caller already holds for `gen`.
+  # Ignored when `gen` differs from the server's current generation.
+  have @2 :UInt64;
+}
+
+# One block's text delta or full replacement returned by `Kernel.readText`.
+struct TextReadSlice {
+  blockId @0 :BlockId;
+  # Current opaque generation token for this block's text buffer.
+  gen @1 :UInt64;
+  # True when `text` appends at `offset` within `gen`; false when `gen`
+  # changed or `have > len` and `text` is a full replacement from offset 0.
+  isAppend @2 :Bool;
+  # Starting Unicode scalar (`char`) offset of `text` in `gen`.
+  offset @3 :UInt64;
+  # Total Unicode scalar (`char`) length of the block's current text.
+  len @4 :UInt64;
+  # UTF-8 text from `offset` to `len` (empty when `have == len` on same `gen`).
+  text @5 :Text;
+  # True when the block is no longer streaming (Done, Error, or missing).
+  finished @6 :Bool;
+  # True when the block was deleted or does not exist in this context.
+  missing @7 :Bool;
+  # Recent stream rate in Unicode scalar chars per second (0 when idle/finished).
+  rate @8 :Float32;
+  # Milliseconds since the last delta arrived on this block (0 when none recorded).
+  lastDeltaAgeMs @9 :UInt64;
 }
 
 # The client's end of the feed.
@@ -1825,7 +1860,7 @@ struct ConsoleAssistStopResult {
 }
 
 interface Kernel {
-  # Next free ordinal: 66. Ordinals are dense and permanent — never
+  # Next free ordinal: 67. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
@@ -2355,4 +2390,12 @@ interface Kernel {
   # from `listSkills` or its canonical `kj://skills/<slug>/SKILL.md`; any other
   # string is refused.
   readSkill @65 (nameOrUri :Text, trace :TraceContext) -> (content :Text);
+
+  # ── Pull-based streaming text ───────────────────────────────────────────
+  # Read streaming block text tails using opaque `gen` tokens and 0-based
+  # Unicode scalar (`char`) offsets (`have`, `len`). When `waitMs > 0` and no
+  # requested block has new text while at least one remains open, waits up to
+  # `min(waitMs, 5000)` ms for the next delta or status change.
+  readText @66 (contextId :Data, requests :List(TextReadRequest), waitMs :UInt64, trace :TraceContext)
+      -> (slices :List(TextReadSlice), nextPollMs :UInt64);
 }

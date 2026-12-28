@@ -845,24 +845,14 @@ mod tests {
                 Some(performer),
             )
             .unwrap();
-        let ops_before = kernel
-            .kernel_db()
-            .lock()
-            .load_oplog_since(ctx, 0)
-            .unwrap()
-            .len();
+        let ver_before = kernel.blocks().version(ctx).unwrap();
         spawn_user_prompt_gloss(&kernel, ctx, b1);
         glosses_done(&kernel).await;
-        let ops_after = kernel
-            .kernel_db()
-            .lock()
-            .load_oplog_since(ctx, 0)
-            .unwrap()
-            .len();
-        assert_eq!(ops_after, ops_before, "unconfigured slot must write no journal ops");
+        let ver_after = kernel.blocks().version(ctx).unwrap();
+        assert_eq!(ver_after, ver_before, "unconfigured slot must not mutate document");
         assert!(sent.lock().is_empty());
 
-        // 2. Configured slot + short single-line prompt: zero calls, zero journaled ops.
+        // 2. Configured slot + short single-line prompt: zero calls, zero mutations.
         let (kernel2, ctx2, performer2, sent2) =
             setup_fixture(true, false, MockClient::new("check git status")).await;
         let b2 = kernel2
@@ -879,21 +869,11 @@ mod tests {
                 Some(performer2),
             )
             .unwrap();
-        let ops_before2 = kernel2
-            .kernel_db()
-            .lock()
-            .load_oplog_since(ctx2, 0)
-            .unwrap()
-            .len();
+        let ver_before2 = kernel2.blocks().version(ctx2).unwrap();
         spawn_user_prompt_gloss(&kernel2, ctx2, b2);
         glosses_done(&kernel2).await;
-        let ops_after2 = kernel2
-            .kernel_db()
-            .lock()
-            .load_oplog_since(ctx2, 0)
-            .unwrap()
-            .len();
-        assert_eq!(ops_after2, ops_before2, "short prompt must write no journal ops");
+        let ver_after2 = kernel2.blocks().version(ctx2).unwrap();
+        assert_eq!(ver_after2, ver_before2, "short prompt must not mutate document");
         assert!(sent2.lock().is_empty(), "short prompt must not call model");
     }
 
@@ -1236,15 +1216,15 @@ mod tests {
             Some("remove scratch & prune worktrees · luna ✓ 0.96"),
         );
 
-        // A repeat no-op returns false and writes zero additional journal ops.
-        let ops_before = kernel.kernel_db().lock().load_oplog_since(ctx, 0).unwrap().len();
+        // A repeat no-op returns false and does not bump the document version.
+        let ver_before = kernel.blocks().version(ctx).unwrap();
         let changed = kernel
             .blocks()
             .update_summary(ctx, &call_id, |prev| prev.map(str::to_string))
             .unwrap();
-        let ops_after = kernel.kernel_db().lock().load_oplog_since(ctx, 0).unwrap().len();
+        let ver_after = kernel.blocks().version(ctx).unwrap();
         assert!(!changed);
-        assert_eq!(ops_after, ops_before);
+        assert_eq!(ver_after, ver_before);
     }
     /// A summarizer's turn row that cannot be closed stays open; the log
     /// says so, also when the call is dropped part-way.

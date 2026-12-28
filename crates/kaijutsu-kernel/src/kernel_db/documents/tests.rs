@@ -169,71 +169,57 @@ fn file_doc_row(id: ContextId, ws_id: WorkspaceId) -> DocumentRow {
 }
 
 #[test]
-fn insert_document_with_op_commits_the_row_and_the_op() {
+fn insert_document_with_then_commits_the_row_and_callback_atomically() {
     let mut db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let id = ContextId::new();
 
-    db.insert_document_with_op(&file_doc_row(id, ws_id), 1, b"payload")
-        .unwrap();
-
+    db.insert_document_with_then(&file_doc_row(id, ws_id), |tx| {
+        tx.conn.execute(
+            "INSERT INTO blocks (document_id, principal_id, seq, order_key, kind, role, status, content_type, task_status, created_at, updated_at, char_len) \
+             VALUES (?1, ?2, 1, 'V0', 'text', 'system', 'done', 'text/plain', 'open', 1, 1, 0)",
+            params![blob_param(id.as_bytes()), blob_param(PrincipalId::system().as_bytes())],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     assert!(db.get_document(id).unwrap().is_some(), "the row must be committed");
-    assert_eq!(
-        db.load_oplog_since(id, 0).unwrap(),
-        vec![(1i64, b"payload".to_vec())],
-        "the first op must be committed with the row"
-    );
+    assert_eq!(db.read_block_rows(id).unwrap().live.len(), 1, "the block row must commit with the document");
 }
 
-/// The direction that matters: a failing op insert must take the document
-/// row down with it. Forced by planting an orphan oplog row (FKs off) at
-/// the seq the insert will use, so the op hits the oplog PRIMARY KEY.
 #[test]
-fn insert_document_with_op_rolls_the_row_back_when_the_op_fails() {
+fn insert_document_with_then_rolls_the_row_back_when_callback_fails() {
     let mut db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let id = ContextId::new();
 
-    db.conn.execute("PRAGMA foreign_keys = OFF", []).unwrap();
-    db.conn
-        .execute(
-            "INSERT INTO oplog (document_id, seq, payload) VALUES (?1, ?2, ?3)",
-            params![blob_param(id.as_bytes()), 1i64, b"squatter".as_slice()],
-        )
-        .unwrap();
-    db.conn.execute("PRAGMA foreign_keys = ON", []).unwrap();
-
     let err = db
-        .insert_document_with_op(&file_doc_row(id, ws_id), 1, b"payload")
+        .insert_document_with_then(&file_doc_row(id, ws_id), |_| {
+            Err(KernelDbError::NotFound("injected callback failure".into()))
+        })
         .unwrap_err();
 
     assert!(
         db.get_document(id).unwrap().is_none(),
-        "the document row must roll back with the failed op, got: {err}"
+        "the document row must roll back with the failed callback, got: {err}"
     );
 }
 
-/// The other direction: a duplicate document id fails before the op is
-/// written, so no op lands for a row that was never created here.
 #[test]
-fn insert_document_with_op_writes_no_op_when_the_row_is_a_duplicate() {
+fn insert_document_with_then_skips_callback_when_row_is_a_duplicate() {
     let mut db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);
     let id = ContextId::new();
 
-    db.insert_document_with_op(&file_doc_row(id, ws_id), 1, b"first")
-        .unwrap();
+    db.insert_document_with_then(&file_doc_row(id, ws_id), |_| Ok(())).unwrap();
     let err = db
-        .insert_document_with_op(&file_doc_row(id, ws_id), 2, b"second")
+        .insert_document_with_then(&file_doc_row(id, ws_id), |_| {
+            panic!("callback must not run on duplicate document")
+        })
         .unwrap_err();
 
     assert!(
         matches!(err, KernelDbError::DuplicateDocument(dup) if dup == id),
         "expected DuplicateDocument({id}), got: {err}"
-    );
-    assert_eq!(
-        db.load_oplog_since(id, 0).unwrap(),
-        vec![(1i64, b"first".to_vec())],
-        "the second call must leave no op behind"
     );
 }

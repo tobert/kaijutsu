@@ -48,7 +48,6 @@ use kaijutsu_types::ContentType;
 
 use super::effect::{Classify, Effect};
 use super::{KjCaller, KjDispatcher, KjResult};
-use crate::block_store::BlockStoreError;
 use crate::vfs::VfsOps;
 
 #[derive(Parser, Debug)]
@@ -60,8 +59,7 @@ use crate::vfs::VfsOps;
         With one path, diffs the bytes on disk against the kernel document that \
         owns that path's text — the recovery view: what have edits changed that \
         the backing store has not seen? With two paths, diffs both documents. \
-        With --from, diffs a point in the document's journaled history \
-        (the `.data` payload of any `kj diff` reports the available seq range).\n\
+        With --from or --to, errors because document oplog history was retired.\n\
         \n\
         Output is a typed diff block: the conversation renders it, and models \
         read a diffstat plus hunk-bounded content on the next turn.",
@@ -73,10 +71,10 @@ pub(crate) struct DiffArgs {
     path: String,
     /// Second VFS path — diffs the two documents against each other
     other: Option<String>,
-    /// Diff from this oplog sequence of `path`'s document instead of from disk
+    /// Retired: document oplog history is no longer stored (`docs/storage.md`)
     #[arg(long)]
     from: Option<i64>,
-    /// Diff to this oplog sequence instead of to the live document
+    /// Retired: document oplog history is no longer stored (`docs/storage.md`)
     #[arg(long)]
     to: Option<i64>,
     /// Unchanged context lines kept around each hunk
@@ -288,31 +286,11 @@ impl KjDispatcher {
         Ok(text)
     }
 
-    /// The text of `path`'s owning document as of oplog sequence `seq`.
+    /// Historical oplog sequence queries were retired (`docs/storage.md`, Step 9).
     async fn read_document_at(&self, path: &str, seq: i64) -> Result<String, String> {
-        let target = self.editor_target(path).await?;
-        let blocks = self.block_store();
-        blocks
-            .block_content_at_seq(target.context_id, &target.block_id, seq)
-            .map_err(|e| match blocks.oplog_seq_range(target.context_id) {
-                Ok((oldest, head)) => {
-                    format!("{path} at seq {seq}: {e} (available: {oldest}..={head})")
-                }
-                Err(_) => format!("{path} at seq {seq}: {e}"),
-            })
-    }
-
-    /// The document that already holds `path`'s text. Reading history never
-    /// creates one: a path with no buffer and no dirty marker has no journal.
-    async fn editor_target(&self, path: &str) -> Result<crate::editor::EditorTarget, String> {
-        match self.kernel().file_cache().existing_target(path).await {
-            Ok(Some((context_id, block_id))) => Ok(crate::editor::EditorTarget {
-                context_id,
-                block_id,
-            }),
-            Ok(None) => Err(format!("no kernel document holds history for {path}")),
-            Err(e) => Err(format!("open document for '{path}': {e}")),
-        }
+        Err(format!(
+            "cannot read {path} at seq {seq}: document oplog history was retired; diff against the live document or disk instead"
+        ))
     }
 
     /// The seq range a `--from`/`--to` may address for this side's document,
@@ -320,27 +298,9 @@ impl KjDispatcher {
     /// separate history command. `None` when the kernel keeps no journal.
     async fn history_hint(
         &self,
-        source: &DiffSource,
+        _source: &DiffSource,
     ) -> Result<Option<serde_json::Value>, String> {
-        // A path with no document has no history: the hint does not apply. A
-        // backend failure looking for the document is an error, and so is a
-        // journal lookup failure; only "this kernel keeps no journal" is None.
-        let path = source.path();
-        let target = match self.kernel().file_cache().existing_target(path).await {
-            Ok(Some((context_id, block_id))) => crate::editor::EditorTarget {
-                context_id,
-                block_id,
-            },
-            Ok(None) => return Ok(None),
-            Err(e) => return Err(format!("open document for '{path}': {e}")),
-        };
-        match self.block_store().oplog_seq_range(target.context_id) {
-            Ok((oldest, head)) => {
-                Ok(Some(serde_json::json!({ "oldest_seq": oldest, "head_seq": head })))
-            }
-            Err(BlockStoreError::NoDatabaseConfigured) => Ok(None),
-            Err(e) => Err(format!("history lookup for {path}: {e}")),
-        }
+        Ok(None)
     }
 }
 
@@ -587,7 +547,7 @@ mod tests {
 
         assert!(!result.is_ok(), "expected an error, got {result:?}");
         assert!(
-            result.message().contains("no kernel document holds history for /mnt/diff/u.txt"),
+            result.message().contains("oplog history was retired"),
             "got: {}",
             result.message()
         );
@@ -626,7 +586,7 @@ mod tests {
         };
         assert!(message.contains("-two") && message.contains("+TWO"), "{message}");
         let history = &data.expect("data")["history"];
-        assert!(history["head_seq"].is_i64(), "history hint present: {history}");
+        assert!(history.is_null(), "oplog history hint is retired: {history}");
         let events = captured.events();
         assert_eq!(events.len(), 1, "only the disk side reads a file: {events:?}");
         assert_eq!(events[0]["size"], "8", "the disk bytes, not the buffer's: {events:?}");
@@ -765,35 +725,20 @@ mod tests {
         let blocks = dispatcher.block_store();
         let cache = dispatcher.kernel().file_cache().clone();
         let (ctx, block) = cache.try_get_or_load("/mnt/hist/h.txt").await.expect("load");
-
-        // The point in history we will diff back to.
-        let (_, before_edit) = blocks.oplog_seq_range(ctx).expect("seq range");
-
         blocks
             .edit_text(ctx, &block, 0, "second\n", "first\n".chars().count())
             .expect("edit");
         cache.mark_dirty("/mnt/hist/h.txt").unwrap();
 
         let result = dispatcher
-            .dispatch_diff(
-                &argv(&["/mnt/hist/h.txt", "--from", &before_edit.to_string()]),
-                &test_caller(),
-            )
+            .dispatch_diff(&argv(&["/mnt/hist/h.txt", "--from", "1"]), &test_caller())
             .await;
-        assert!(result.is_ok(), "kj diff --from failed: {result:?}");
-        let message = result.message().to_string();
-        assert!(message.contains("-first"), "got: {message}");
-        assert!(message.contains("+second"), "got: {message}");
-
-        // And an unreachable seq fails loud, naming the range that *is*
-        // available rather than quietly diffing against something else.
-        let result = dispatcher
-            .dispatch_diff(
-                &argv(&["/mnt/hist/h.txt", "--from", "99999"]),
-                &test_caller(),
-            )
-            .await;
-        assert!(!result.is_ok(), "a seq past head must error: {result:?}");
+        assert!(!result.is_ok(), "retired oplog --from must error: {result:?}");
+        assert!(
+            result.message().contains("oplog history was retired"),
+            "unexpected error: {}",
+            result.message()
+        );
     }
 
     #[tokio::test]

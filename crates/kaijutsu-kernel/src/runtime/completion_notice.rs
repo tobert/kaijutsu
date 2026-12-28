@@ -553,7 +553,7 @@ mod tests {
 
     #[tokio::test]
     async fn notification_marker_and_block_recover_together_without_a_provider_wake() {
-        for fault in ["marker", "journal", "compaction"] {
+        for fault in ["marker", "journal"] {
             let dispatcher = test_dispatcher_persistent().await;
             let kernel = dispatcher.kernel();
             let actor = PrincipalId::new();
@@ -575,8 +575,7 @@ mod tests {
             let db = kernel.kernel_db().clone();
             db.lock().conn_for_ledger().execute_batch(match fault {
                 "marker" => "CREATE TRIGGER reject_notice BEFORE UPDATE OF block_id ON execution_notifications BEGIN SELECT RAISE(ABORT, 'injected marker fault'); END;",
-                "journal" => "CREATE TRIGGER reject_notice BEFORE INSERT ON oplog BEGIN SELECT RAISE(ABORT, 'injected journal fault'); END;",
-                _ => "CREATE TRIGGER reject_notice BEFORE INSERT ON doc_snapshots BEGIN SELECT RAISE(ABORT, 'injected compaction fault'); END;",
+                _ => "CREATE TRIGGER reject_notice BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'injected journal fault'); END;",
             }).unwrap();
             let error = deliver(kernel, &source, &tokio_util::sync::CancellationToken::new()).await.unwrap_err();
             assert!(error.contains(&format!("injected {fault} fault")), "{error}");

@@ -35,7 +35,7 @@ pub use block::{
     parse_block_id, parse_block_metadata, parse_block_snapshot, parse_provenance,
     parse_style_spans, set_block_id, set_block_metadata, set_block_snapshot, set_style_spans,
 };
-pub use enums::{parse_vfs_error_kind, vfs_error_kind_to_wire};
+pub use enums::{parse_block_flow_kind, parse_vfs_error_kind, vfs_error_kind_to_wire};
 pub use output::{parse_output_data, set_output_data};
 
 /// Why a value could not be read off the wire.

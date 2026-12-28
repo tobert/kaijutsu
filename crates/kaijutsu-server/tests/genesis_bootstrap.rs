@@ -161,7 +161,7 @@ async fn failed_orphan_boot(fault: &str) {
         exec_source: None, exec_stdin: None, continuation_epoch: None, env: vec![],
     }).unwrap();
     conn.execute_batch(match fault {
-        "journal" => "CREATE TRIGGER reject_orphan_recovery BEFORE INSERT ON oplog BEGIN SELECT RAISE(ABORT, 'injected orphan journal fault'); END;",
+        "journal" => "CREATE TRIGGER reject_orphan_recovery BEFORE UPDATE ON blocks BEGIN SELECT RAISE(ABORT, 'injected orphan journal fault'); END;",
         _ => "CREATE TRIGGER reject_orphan_recovery BEFORE UPDATE OF status ON approvals BEGIN SELECT RAISE(ABORT, 'injected orphan approval fault'); END;",
     }).unwrap();
     let error = match start(tmp.path()).await {
