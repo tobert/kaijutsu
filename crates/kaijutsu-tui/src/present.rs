@@ -10,6 +10,7 @@ use kaijutsu_present::format::{BlockTone, block_tone, format_single_block};
 use kaijutsu_present::markdown::{
     SpanTone, parse_to_rich_spans_with_width, should_render_markdown,
 };
+use kaijutsu_present::source_style::SourceTone;
 use kaijutsu_types::{
     BlockId, BlockKind, BlockSnapshot, ContextId, StyleAttrs, StyleColor, StyleSpan,
 };
@@ -385,6 +386,21 @@ impl Palette {
     /// Buffer text in the editor.
     pub fn editor_text(&self) -> Style {
         Style::new().fg(Color::Reset)
+    }
+
+    /// A stretch of Markdown source in the editor, patched over
+    /// [`Self::editor_text`]. The markers stay in the text, so this agrees
+    /// with [`Self::span`] where the rendered chat has the same element.
+    pub fn editor_source(&self, tone: SourceTone) -> Style {
+        match tone {
+            SourceTone::Heading(_) => self.span(SpanTone::Heading),
+            SourceTone::Emphasis => Style::new().add_modifier(Modifier::ITALIC),
+            SourceTone::Strong => self.span(SpanTone::Strong),
+            SourceTone::Strikethrough => Style::new().add_modifier(Modifier::CROSSED_OUT),
+            SourceTone::Code => self.span(SpanTone::Code),
+            SourceTone::Link => Style::new().add_modifier(Modifier::UNDERLINED),
+            SourceTone::Quote => self.dim(),
+        }
     }
 
     /// vi's `~` marker for a row past the end of the buffer.

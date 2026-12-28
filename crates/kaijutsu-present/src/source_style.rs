@@ -7,7 +7,9 @@
 use std::ops::Range;
 use std::path::Path;
 
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Parser, Tag};
+
+use crate::markdown::MARKDOWN_OPTIONS;
 
 /// What a stretch of Markdown source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,13 +36,9 @@ pub struct SourceSpan {
 /// Styles for Markdown `text`, markers included, ordered as [`SourceSpan`] says.
 /// A span stops before any line ends that close its element.
 pub fn markdown_source_spans(text: &str) -> Vec<SourceSpan> {
-    // The same dialect as `markdown::parse_to_rich_spans_with_width`, so the
-    // source view and the rendered view agree on what is styled.
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-
     // Start events arrive in document order, outer element before inner, and
     // carry the range of the whole element. Ranges here are still in bytes.
-    let styled: Vec<(Range<usize>, SourceTone)> = Parser::new_ext(text, options)
+    let styled: Vec<(Range<usize>, SourceTone)> = Parser::new_ext(text, MARKDOWN_OPTIONS)
         .into_offset_iter()
         .filter_map(|(event, range)| {
             let tone = match event {
