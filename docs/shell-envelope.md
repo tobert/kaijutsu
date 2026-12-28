@@ -153,6 +153,13 @@ bound to a remote workspace accepts only `command`.
 - `[cwd now /work/sub]` gives the new working directory for subsequent calls.
 - `[warning: …]` identifies a condition to correct before continuing.
 
+### A cwd of '/'
+
+When a context's working directory is `/` (or is reset to `/` after a deleted
+directory), relative paths resolve against the VFS root mount table rather than
+a writable workspace; `cd` into a project directory before running relative
+edits or builds.
+
 ## Ask for structured data
 
 The result shows a command's text. To read its structured data, such as full
