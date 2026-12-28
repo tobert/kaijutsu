@@ -14,6 +14,9 @@ use kaijutsu_client::{KernelHandle, KeySource, RpcClient, SshConfig};
 use kaijutsu_server::{SshServer, SshServerConfig};
 use kaijutsu_types::{BlockId, BlockKind, BlockQuery, ContextId, Status};
 
+#[allow(dead_code)] // Shared helper: only remote-exec wire tests instantiate it.
+pub mod kaishd_harness;
+
 /// Run async test code on a single-threaded runtime with LocalSet (capnp-rpc requirement).
 ///
 /// The runtime runs on a thread from `kaijutsu_kernel::run_test_on_kaish_thread`,
@@ -77,26 +80,6 @@ pub async fn start_server() -> SocketAddr {
     let addr = listener.local_addr().unwrap();
 
     let config = SshServerConfig::ephemeral(addr.port());
-    register_root_key(addr, config.root_key());
-
-    tokio::task::spawn_local(async move {
-        let server = SshServer::new(config);
-        if let Err(e) = server.run_on_listener(listener).await {
-            log::error!("Server error: {}", e);
-        }
-    });
-
-    tokio::task::yield_now().await;
-    addr
-}
-
-/// Start an ephemeral server whose temporary rc bindings allow host subprocesses.
-#[allow(dead_code)] // Shared helper: only host-exec tests need the opt-in.
-pub async fn start_server_with_host_exec() -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let config = SshServerConfig::ephemeral(addr.port()).with_host_exec();
     register_root_key(addr, config.root_key());
 
     tokio::task::spawn_local(async move {
@@ -610,7 +593,7 @@ pub async fn create_context_as(kernel: &KernelHandle, label: &str, character: &s
 /// Grant only what this fixture needs from the human shell.
 #[allow(dead_code)]
 pub async fn grant(kj: &KernelHandle, context: ContextId, capability: &str) {
-    assert_ne!(capability, "exec", "use with_host_exec for subprocess tests");
+    assert_ne!(capability, "exec", "use kaishd_harness::LoopbackKaishd for remote exec tests");
     let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap();
     let result = kj.execute_kj_quiet(root.context_id,
         &["binding".into(), "allow".into(), capability.into(), context.to_string()]).await.unwrap();
@@ -675,7 +658,7 @@ pub async fn seed_context_as(server: &kaijutsu_server::SharedKernel, creator: ka
 /// activating an `optional` entry in the ephemeral authority file when needed.
 #[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
 pub async fn seed_grant(server: &kaijutsu_server::SharedKernel, context: ContextId, capability: &str) {
-    assert_ne!(capability, "exec", "use with_host_exec for subprocess tests");
+    assert_ne!(capability, "exec", "use kaishd_harness::LoopbackKaishd for remote exec tests");
     let (principal, root) = {
         let db = server.kernel_db.lock();
         let mut roots = db.list_characters(false).unwrap().into_iter().filter(|c| c.root);

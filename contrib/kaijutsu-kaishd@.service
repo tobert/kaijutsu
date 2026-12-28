@@ -1,0 +1,52 @@
+[Unit]
+Description=Kaijutsu execution daemon (%i)
+Documentation=https://github.com/tobert/kaijutsu
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Run under a dedicated unprivileged account separate from kaijutsu-server so
+# OS permissions isolate kernel.db, auth.db, host_key, and rc/*/authority.toml
+# from workspace commands (see docs/kaishd.md and docs/rings.md).
+User=kaijutsu-work
+Group=kaijutsu-work
+EnvironmentFile=/etc/kaijutsu/kaishd-%i.env
+WorkingDirectory=%S/kaijutsu-work/%i
+StateDirectory=kaijutsu-work/%i
+ExecStart=/usr/local/bin/kaijutsu-kaishd \
+  --host ${KAISHD_HOST} \
+  --port ${KAISHD_PORT} \
+  --key-file ${KAISHD_KEY_FILE} \
+  --server-fingerprint ${KAISHD_SERVER_FINGERPRINT} \
+  --workspace ${KAISHD_WORKSPACE} \
+  --generation ${KAISHD_GENERATION} \
+  --root ${KAISHD_ROOT} \
+  --profile exec \
+  --confinement required \
+  --exec-memory-max ${KAISHD_EXEC_MEMORY_MAX} \
+  --kernel-data-dir ${KAISHD_KERNEL_DATA_DIR}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# Delegate cgroup v2 controllers so kaishd moves itself into service/ and every
+# external child into exec/ under ConfinementMode::Required (see docs/kaishd.md).
+Delegate=cpu io memory pids
+# Size KAISHD_EXEC_MEMORY_MAX strictly below MemoryMax (for example, 12G under
+# 16G) so exec/ hits its own ceiling before an ancestor OOM kills service/.
+# MemoryMax=16G
+# Do not set OOMScoreAdjust=-1000: children inherit it and resist exec/memory.max.
+
+# Basic host hardening. Add a systemd drop-in setting ReadWritePaths=<checkout>
+# to match KAISHD_ROOT (systemd does not expand EnvironmentFile vars there).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=%S/kaijutsu-work/%i
+
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

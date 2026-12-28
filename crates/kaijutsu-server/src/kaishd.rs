@@ -19,8 +19,9 @@ use kaijutsu_types::kaishd::{
     FileEditMode, FileEditOutcome, FileEditReply, FileEditRequest, FileReadOutcome, FileReadReply,
     FileReadRequest, FileWriteOutcome, FileWriteReply, FileWriteRequest, Hello,
     KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS, OpStatus, OpStatusState, Profile,
-    READER_NESTING_LIMIT, READER_TRAVERSAL_LIMIT_WORDS, Reject, RejectReason, RunKaishReply,
-    RunKaishRequest, RunOutcome, Termination,
+    READER_NESTING_LIMIT, READER_TRAVERSAL_LIMIT_WORDS, ReadArtifactOutcome, ReadArtifactReply,
+    ReadArtifactRequest, Reject, RejectReason, RunKaishReply, RunKaishRequest, RunOutcome,
+    Termination,
 };
 use tokio::sync::mpsc;
 use tokio_util::compat::TokioAsyncReadCompatExt;
@@ -454,6 +455,30 @@ async fn run_provider_pump(
                             let _ = reply.send(res);
                         });
                     }
+                    ProviderCommand::ReadArtifact { request, reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if !key_still_valid(&auth, &info.binding.fingerprint, principal).await {
+                            revoked = true;
+                            drop(reply);
+                            break;
+                        }
+                        let provider_clone = provider.clone();
+                        tokio::task::spawn_local(async move {
+                            let mut call = provider_clone.read_artifact_request();
+                            write_read_artifact_request(call.get().init_req(), &request);
+                            let res = match call.send().promise.await {
+                                Ok(resp) => resp
+                                    .get()
+                                    .and_then(|r| r.get_res())
+                                    .and_then(read_artifact_reply)
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = reply.send(res);
+                        });
+                    }
                 }
             }
         }
@@ -704,6 +729,37 @@ fn read_file_write_reply(
         }
         kaishd_capnp::file_write_reply::Rejected(res) => {
             Ok(FileWriteReply::Rejected(read_reject(res?)?))
+        }
+    }
+}
+
+fn write_read_artifact_request(
+    mut builder: kaishd_capnp::read_artifact_request::Builder<'_>,
+    req: &ReadArtifactRequest,
+) {
+    builder.set_workspace(&req.workspace);
+    builder.set_generation(&req.generation);
+    builder.set_cwd(&req.cwd);
+    builder.set_path(&req.path);
+    builder.set_offset(req.offset);
+    builder.set_max_bytes(req.max_bytes);
+}
+
+fn read_artifact_reply(
+    reader: kaishd_capnp::read_artifact_reply::Reader<'_>,
+) -> capnp::Result<ReadArtifactReply> {
+    match reader.which()? {
+        kaishd_capnp::read_artifact_reply::Ok(res) => {
+            let r = res?;
+            Ok(ReadArtifactReply::Ok(ReadArtifactOutcome {
+                data: r.get_data()?.to_vec(),
+                total_bytes: r.get_total_bytes(),
+                eof: r.get_eof(),
+                path: r.get_path()?.to_str()?.to_string(),
+            }))
+        }
+        kaishd_capnp::read_artifact_reply::Rejected(res) => {
+            Ok(ReadArtifactReply::Rejected(read_reject(res?)?))
         }
     }
 }

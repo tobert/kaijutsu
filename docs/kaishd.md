@@ -38,8 +38,12 @@ on `kaijutsu-rpc`, `sftp`, and `kaijutsu-share`):
 
 - **Capabilities:** `KaishdHost.register` (one-shot latch) returns
   `KaishdSession`; daemon exposes `KaishdProvider` (`ping`, `runKaish`,
-  `queryStatus`, `cancel`, `awaitOp`, `fileRead`, `fileEdit`, `fileWrite`).
-  Both ends enforce explicit `ReaderOptions` and byte caps.
+  `queryStatus`, `cancel`, `awaitOp`, `fileRead`, `fileEdit`, `fileWrite`,
+  `readArtifact`). Both ends enforce explicit `ReaderOptions` and byte caps.
+  `readArtifact` stages build/render outputs into the kernel CAS in bounded
+  chunks without giving `kaijutsu-kaishd` filesystem access to the kernel's
+  data directory (shareable fixtures until Wave 4 private revision shares in
+  [`artifacts.md`](artifacts.md)).
 - **Profiles:** `Profile::ReadOnly` runs embedded `kaish-kernel` with
   `ExternalExec::Deny` (plus read-only `kaish-tools-git` unless `--deny-git`),
   requiring no `Capability::Exec`. `Profile::Exec` enables `ExternalExec::Allow`
@@ -73,6 +77,12 @@ see [rings.md](rings.md)):
 - `Auto` (default) selects `CgroupV2` when an exclusive writable delegated
   anchor exists, else degrades once at startup to `ProcessPriority` (clamped
   `nice` + optional `ioprio_set`); `Required` fails startup loudly.
+- `--profile exec` defaults to `ConfinementMode::Required` and should run
+  under `contrib/kaijutsu-kaishd@.service` with a dedicated `kaijutsu-work`
+  Unix account separate from `kaijutsu-server`. Pass
+  `--kernel-data-dir <path>` to verify at startup that the daemon cannot read
+  `kernel.db`, `auth.db`, `host_key`, or `rc/*/authority.toml` (hard OS-level
+  Ring 0 isolation).
 - Once `CgroupV2` is active, any per-command `cgroup.procs` write failure fails
   that launch loudly rather than running unconfined.
 - `service/` vs. `exec/` stats and PSI stall percentages surface in

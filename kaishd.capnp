@@ -176,6 +176,34 @@ struct FileWriteReply {
   }
 }
 
+# ── Shareable-fixture CAS artifact staging (Wave 1D) ─────────────────────────
+# Chunked read strictly beneath the provider workspace via Linux openat2
+# (BENEATH | NO_SYMLINKS | NO_XDEV). Private revision authorization lands in
+# Wave 4 (docs/artifacts.md).
+
+struct ReadArtifactRequest {
+  workspace @0 :Text;
+  generation @1 :Text;
+  cwd @2 :Text;                   # Workspace-relative base cwd
+  path @3 :Text;                  # Relative to cwd or workspace-absolute path
+  offset @4 :UInt64;              # Byte offset to start reading from
+  maxBytes @5 :UInt32;            # Max bytes for this chunk (0 = default cap)
+}
+
+struct ReadArtifactOutcome {
+  data @0 :Data;
+  totalBytes @1 :UInt64;
+  eof @2 :Bool;
+  path @3 :Text;                  # Normalized workspace-relative path
+}
+
+struct ReadArtifactReply {
+  union {
+    ok @0 :ReadArtifactOutcome;
+    rejected @1 :Reject;
+  }
+}
+
 # Server bootstrap interface on `kaijutsu-kaishd`.
 # Latched to at most one `register` call per SSH channel.
 interface KaishdHost {
@@ -192,6 +220,7 @@ interface KaishdProvider {
   fileRead @5 (req :FileReadRequest) -> (res :FileReadReply);
   fileEdit @6 (req :FileEditRequest) -> (res :FileEditReply);
   fileWrite @7 (req :FileWriteRequest) -> (res :FileWriteReply);
+  readArtifact @8 (req :ReadArtifactRequest) -> (res :ReadArtifactReply);
 }
 
 # Server handle returned to the daemon on accepted registration.

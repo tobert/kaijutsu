@@ -80,6 +80,12 @@ struct Args {
     /// (for non-delegated dev hosts or loopback test fixtures).
     #[arg(long)]
     allow_unconfined_exec: bool,
+    /// Optional path to the kernel's data directory. Under `--profile exec`
+    /// (unless `--allow-unconfined-exec` is set), startup fails if the daemon
+    /// can read `kernel.db`, `auth.db`, `host_key`, or `rc/*/authority.toml`
+    /// there, or if `--root` overlaps that directory.
+    #[arg(long)]
+    kernel_data_dir: Option<PathBuf>,
     /// Hard memory cap (bytes) for the `exec/` cgroup leaf.
     #[arg(long)]
     exec_memory_max: Option<u64>,
@@ -160,6 +166,14 @@ fn main() -> Result<()> {
     let confinement_backend = format!("{:?}", confinement.backend_status().kind).to_lowercase();
 
     let workspace = Arc::new(Workspace::open(&args.root, args.deny_git)?);
+    if let Some(kernel_data_dir) = &args.kernel_data_dir {
+        verify_kernel_isolation(
+            workspace.root_path(),
+            kernel_data_dir,
+            profile,
+            args.allow_unconfined_exec,
+        )?;
+    }
     let key = Arc::new(load_secret_key(&args.key_file, None)?);
     let provider_fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
     let boot_id = *uuid::Uuid::new_v4().as_bytes();
@@ -193,6 +207,61 @@ fn main() -> Result<()> {
         )
         .await
     })
+}
+
+/// Verify OS-level Ring 0 isolation from the kernel's data directory.
+///
+/// Under `--profile exec` without `--allow-unconfined-exec`, refuses startup if
+/// the workspace overlaps `kernel_data_dir` or if this process can open any
+/// Ring 0 file (`kernel.db`, `kernel/kernel.db`, `auth.db`, `host_key`, or
+/// `rc/*/authority.toml`).
+pub(crate) fn verify_kernel_isolation(
+    workspace_root: &std::path::Path,
+    kernel_data_dir: &std::path::Path,
+    profile: Profile,
+    allow_unconfined_exec: bool,
+) -> Result<()> {
+    if profile != Profile::Exec || allow_unconfined_exec {
+        return Ok(());
+    }
+    let ws = workspace_root.canonicalize().unwrap_or_else(|_| workspace_root.to_path_buf());
+    let kd = kernel_data_dir.canonicalize().unwrap_or_else(|_| kernel_data_dir.to_path_buf());
+    ensure!(
+        !ws.starts_with(&kd) && !kd.starts_with(&ws),
+        "workspace root '{}' overlaps kernel data dir '{}'; refuse to run --profile exec",
+        ws.display(),
+        kd.display()
+    );
+    for rel in ["kernel.db", "kernel/kernel.db", "auth.db", "host_key"] {
+        let candidate = kd.join(rel);
+        match std::fs::File::open(&candidate) {
+            Ok(_) => anyhow::bail!(
+                "Ring 0 isolation check failed: '{}' is readable by this process; \
+                 run kaijutsu-kaishd under a separate kaijutsu-work Unix account",
+                candidate.display()
+            ),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) => {}
+            Err(_) => {}
+        }
+    }
+    let rc_dir = kd.join("rc");
+    if let Ok(entries) = std::fs::read_dir(&rc_dir) {
+        for entry in entries.flatten() {
+            let auth_file = entry.path().join("authority.toml");
+            if std::fs::File::open(&auth_file).is_ok() {
+                anyhow::bail!(
+                    "Ring 0 isolation check failed: '{}' is readable by this process; \
+                     run kaijutsu-kaishd under a separate kaijutsu-work Unix account",
+                    auth_file.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

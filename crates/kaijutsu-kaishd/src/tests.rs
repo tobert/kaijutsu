@@ -434,3 +434,98 @@ async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_
         FileWriteReply::Rejected(_)
     ));
 }
+
+#[test]
+fn read_artifact_chunks_regular_files_and_rejects_escapes() {
+    use kaijutsu_types::kaishd::{ReadArtifactReply, ReadArtifactRequest};
+
+    let (dir, ws) = setup_repo();
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
+    fs::write(dir.path().join("build.bin"), &payload).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret");
+    fs::write(&secret, b"nope").unwrap();
+    symlink(&secret, dir.path().join("link.bin")).unwrap();
+
+    let conf = ConfinementHandle::noop_for_tests();
+    let table = OpTable::new(ws, conf, "checkout".into(), "g1".into(), Profile::ReadOnly, 2, None);
+
+    // Multi-chunk read reconstructs exact payload.
+    let mut got = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let ReadArtifactReply::Ok(chunk) = table.read_artifact(&ReadArtifactRequest {
+            workspace: "checkout".into(),
+            generation: "g1".into(),
+            cwd: String::new(),
+            path: "build.bin".into(),
+            offset,
+            max_bytes: 300,
+        }) else {
+            panic!("expected read_artifact Ok at offset {offset}");
+        };
+        assert_eq!(chunk.path, "build.bin");
+        assert_eq!(chunk.total_bytes, payload.len() as u64);
+        offset += chunk.data.len() as u64;
+        got.extend_from_slice(&chunk.data);
+        if chunk.eof {
+            break;
+        }
+    }
+    assert_eq!(got, payload);
+
+    // Symlink escape and parent traversal are rejected.
+    for bad in ["link.bin", "../escape.bin", ""] {
+        assert!(
+            matches!(
+                table.read_artifact(&ReadArtifactRequest {
+                    workspace: "checkout".into(),
+                    generation: "g1".into(),
+                    cwd: String::new(),
+                    path: bad.into(),
+                    offset: 0,
+                    max_bytes: 64,
+                }),
+                ReadArtifactReply::Rejected(_)
+            ),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    // Offset past EOF is rejected.
+    assert!(matches!(
+        table.read_artifact(&ReadArtifactRequest {
+            workspace: "checkout".into(),
+            generation: "g1".into(),
+            cwd: String::new(),
+            path: "build.bin".into(),
+            offset: (payload.len() as u64) + 1,
+            max_bytes: 64,
+        }),
+        ReadArtifactReply::Rejected(_)
+    ));
+}
+
+#[test]
+fn verify_kernel_isolation_rejects_overlap_and_readable_ring0_files() {
+    let ws = tempfile::tempdir().unwrap();
+    let kd = tempfile::tempdir().unwrap();
+
+    // Empty separate directory passes.
+    crate::verify_kernel_isolation(ws.path(), kd.path(), Profile::Exec, false).unwrap();
+
+    // Overlapping directory fails under Exec unless explicitly opted out.
+    assert!(crate::verify_kernel_isolation(kd.path(), kd.path(), Profile::Exec, false).is_err());
+    assert!(crate::verify_kernel_isolation(kd.path(), kd.path(), Profile::Exec, true).is_ok());
+
+    // Any readable Ring 0 file fails under Exec.
+    for rel in ["kernel.db", "kernel/kernel.db", "auth.db", "host_key", "rc/actor/authority.toml"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"secret").unwrap();
+        let err = crate::verify_kernel_isolation(ws.path(), dir.path(), Profile::Exec, false)
+            .expect_err(&format!("readable {rel} must fail isolation check"));
+        assert!(err.to_string().contains("kaijutsu-work"), "{err}");
+    }
+}

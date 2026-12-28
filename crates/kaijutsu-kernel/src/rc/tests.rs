@@ -40,8 +40,8 @@
     }
 
     #[tokio::test]
-    async fn host_exec_opt_in_enables_later_create_scripts() {
-        let d = std::sync::Arc::new(test_dispatcher_rc_with_host_exec().await);
+    async fn exec_grant_in_rc_does_not_enable_host_subprocesses_in_kernel() {
+        let d = std::sync::Arc::new(test_dispatcher_rc_with_exec_capability().await);
         d.set_self_arc();
         d.kernel()
             .mount("/", crate::vfs::backends::LocalBackend::read_only("/"))
@@ -51,7 +51,7 @@
         install_rc_script_file(
             &d,
             "/config/rc/actor/create/S99-host-exec.kai",
-            "/usr/bin/printf expected",
+            "/usr/bin/printf unexpected",
         )
         .await;
 
@@ -65,7 +65,7 @@
         .unwrap();
 
         let run = find_run_for_context(&d, context, "create").expect("create run");
-        assert_eq!(run.outcome, Some(RcOutcome::Ok));
+        assert_eq!(run.outcome, Some(RcOutcome::Failed));
     }
 
     #[tokio::test]

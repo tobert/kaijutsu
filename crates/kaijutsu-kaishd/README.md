@@ -30,7 +30,7 @@ kaijutsu-kaishd --host kernel.example --port 2222 \
 ## Profiles and confinement
 
 - `--profile read-only` (default): kaibo-style read-only inspection (`ExternalExec::Deny`, `with_allow_in_place_exec(false)`). Runs in-process kaish builtins (`pwd`, `cat`, `grep`, `find`, `glob`, `jq`, `cd`, etc.) and embedded read-only `kaish-tools-git` (`git info`, `git status`, `git log`, `git show`, `git diff`; pass `--deny-git` to disable Git completely). All writes and system commands fail closed.
-- `--profile exec`: enables confined external commands with `kaijutsu-confinement` `ChildLaunchPolicy`, scrubbed child environment (no inherited host secrets), in-place `exec` refusal, and typed anchored file read/edit/write RPCs (`fileRead`, `fileEdit`, `fileWrite`). Requires delegated cgroup v2 confinement by default (`--allow-unconfined-exec` opts out explicitly on non-delegated hosts).
+- `--profile exec`: enables confined external commands with `kaijutsu-confinement` `ChildLaunchPolicy`, scrubbed child environment (no inherited host secrets), in-place `exec` refusal, and typed anchored file read/edit/write RPCs (`fileRead`, `fileEdit`, `fileWrite`) plus chunked `readArtifact` staging. Requires delegated cgroup v2 confinement by default (`--allow-unconfined-exec` opts out explicitly on non-delegated hosts). Deploy with `contrib/kaijutsu-kaishd@.service` under a dedicated `kaijutsu-work` Unix account and set `--kernel-data-dir` so startup verifies `kernel.db`, `auth.db`, `host_key`, and `rc/*/authority.toml` are unreadable.
 
 ## Optional local telemetry
 

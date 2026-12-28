@@ -255,8 +255,11 @@ pub(crate) async fn gather(
     let shell = ContextShellInputs::load(kernel, context, false, ShellCwd::Context).await;
     let env = shell.as_ref().map(|inputs| inputs.environment()).unwrap_or_default();
     let path = env.get("PATH").cloned().unwrap_or_default();
-    let exec = match &shell {
-        Ok(inputs) => Ok(matches!(inputs.external_exec, crate::runtime::embedded_kaish::ExternalExec::Allow { .. })),
+    // Static evidence still resolves and pins PATH scripts whenever a context
+    // holds `Capability::Exec` (remote `Profile::Exec` execution), even though
+    // in-kernel `EmbeddedKaish` keeps `ExternalExec::Deny`.
+    let exec = match kernel.broker().binding_checked(&context).await {
+        Ok(binding) => Ok(binding.allows(&crate::mcp::Capability::Exec)),
         Err(e) => Err(format!("the context shell's settings could not be read: {e}")),
     };
     let defined = defined_tools(command);

@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use kaijutsu_types::kaishd::{
     FileEditReply, FileEditRequest, FileReadReply, FileReadRequest, FileWriteReply,
-    FileWriteRequest, Hello, MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, PROTOCOL_VERSION,
-    Profile, RunKaishReply, RunKaishRequest, valid_label, valid_provider_label,
+    FileWriteRequest, Hello, MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_STAGE_BYTES,
+    MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, PROTOCOL_VERSION, Profile, ReadArtifactReply,
+    ReadArtifactRequest, RunKaishReply, RunKaishRequest, valid_label, valid_provider_label,
 };
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -77,6 +78,10 @@ pub enum ProviderCommand {
     FileWrite {
         request: FileWriteRequest,
         reply: oneshot::Sender<Result<FileWriteReply, String>>,
+    },
+    ReadArtifact {
+        request: ReadArtifactRequest,
+        reply: oneshot::Sender<Result<ReadArtifactReply, String>>,
     },
 }
 
@@ -757,6 +762,108 @@ impl Registry {
             .await
             .map_err(|_| "remote file write timed out".to_string())?
             .map_err(|_| "execution provider disconnected".to_string())?
+    }
+
+    /// Bounded chunk read of a regular workspace file on the bound provider.
+    pub async fn read_artifact(
+        &self,
+        binding: &Binding,
+        request: ReadArtifactRequest,
+    ) -> Result<ReadArtifactReply, String> {
+        let (_, tx) = self
+            .lookup_sender(binding)
+            .ok_or_else(|| "execution environment unavailable or generation mismatch".to_string())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.try_send(ProviderCommand::ReadArtifact {
+            request,
+            reply: reply_tx,
+        })
+        .map_err(|_| "execution provider unavailable or busy".to_string())?;
+        tokio::time::timeout(Duration::from_secs(15), reply_rx)
+            .await
+            .map_err(|_| "remote artifact read timed out".to_string())?
+            .map_err(|_| "execution provider disconnected".to_string())?
+    }
+
+    /// Stage a workspace artifact from a bound `kaijutsu-kaishd` provider into
+    /// the kernel's CAS without giving the provider direct access to the kernel
+    /// data directory. Uses shareable fixtures until Wave 4 private artifact
+    /// revision shares (`docs/artifacts.md`).
+    pub async fn stage_remote_artifact(
+        &self,
+        binding: &Binding,
+        cwd: &str,
+        path: &str,
+        mime_type: &str,
+        store: &dyn kaijutsu_cas::ContentStore,
+    ) -> Result<(kaijutsu_cas::ContentHash, u64, String), String> {
+        let mut offset: u64 = 0;
+        let mut expected_total: Option<u64> = None;
+        let mut normalized_path = String::new();
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let reply = self
+                .read_artifact(
+                    binding,
+                    ReadArtifactRequest {
+                        workspace: binding.workspace.clone(),
+                        generation: binding.generation.clone(),
+                        cwd: cwd.to_string(),
+                        path: path.to_string(),
+                        offset,
+                        max_bytes: MAX_ARTIFACT_CHUNK_BYTES,
+                    },
+                )
+                .await?;
+            let chunk = match reply {
+                ReadArtifactReply::Ok(c) => c,
+                ReadArtifactReply::Rejected(rej) => return Err(rej.message),
+            };
+            if let Some(prev) = expected_total {
+                if chunk.total_bytes != prev {
+                    return Err(format!(
+                        "remote artifact '{}' changed size mid-transfer ({prev} -> {})",
+                        chunk.path, chunk.total_bytes
+                    ));
+                }
+            } else {
+                if chunk.total_bytes > MAX_ARTIFACT_STAGE_BYTES {
+                    return Err(format!(
+                        "remote artifact '{}' ({} bytes) exceeds staging limit ({MAX_ARTIFACT_STAGE_BYTES} bytes)",
+                        chunk.path, chunk.total_bytes
+                    ));
+                }
+                expected_total = Some(chunk.total_bytes);
+                normalized_path = chunk.path.clone();
+            }
+            if offset.saturating_add(chunk.data.len() as u64) > MAX_ARTIFACT_STAGE_BYTES {
+                return Err(format!(
+                    "remote artifact '{normalized_path}' exceeded staging limit ({MAX_ARTIFACT_STAGE_BYTES} bytes)"
+                ));
+            }
+            if chunk.data.is_empty() && !chunk.eof {
+                return Err(format!(
+                    "remote artifact '{normalized_path}' returned an empty non-EOF chunk at offset {offset}"
+                ));
+            }
+            offset = offset.saturating_add(chunk.data.len() as u64);
+            buf.extend_from_slice(&chunk.data);
+            if chunk.eof {
+                break;
+            }
+        }
+        let total = buf.len() as u64;
+        if let Some(expected) = expected_total
+            && total != expected
+        {
+            return Err(format!(
+                "remote artifact '{normalized_path}' size mismatch (expected {expected} bytes, got {total})"
+            ));
+        }
+        let hash = store
+            .store(&buf, mime_type)
+            .map_err(|e| format!("store staged artifact '{normalized_path}' in CAS: {e}"))?;
+        Ok((hash, total, normalized_path))
     }
 
     /// Non-blocking fire-and-forget cancel used by `CancelOnDrop`.

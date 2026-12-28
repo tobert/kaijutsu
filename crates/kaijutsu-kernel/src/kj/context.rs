@@ -566,7 +566,6 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
             Some(performer)
         }
         CharacterPlacement::Rotate { predecessor } => {
-            db.require_local_execution(predecessor)?;
             if db.context_placement(predecessor)? == crate::kernel_db::ContextPlacement::Client {
                 return Err(KernelDbError::Validation(client_rotation_refusal(&db.context_name(predecessor))));
             }

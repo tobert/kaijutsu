@@ -19,6 +19,12 @@ pub const MAX_OUTCOME_PAYLOAD_BYTES: usize = 512 * 1024;
 /// stay comfortably within `READER_TRAVERSAL_LIMIT_WORDS`.
 pub const MAX_QUERY_STATUS_BATCH: usize = 8;
 
+/// Maximum bytes returned in a single `readArtifact` chunk.
+pub const MAX_ARTIFACT_CHUNK_BYTES: u32 = 256 * 1024;
+
+/// Maximum total artifact bytes staged by `stage_remote_artifact` into CAS.
+pub const MAX_ARTIFACT_STAGE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Cap'n Proto `ReaderOptions::traversal_limit_in_words` for both ends of `kaishd.capnp`.
 /// 2 MiB of 8-byte words = 16 MiB, covering up to `MAX_QUERY_STATUS_BATCH` max-size outcomes.
 pub const READER_TRAVERSAL_LIMIT_WORDS: u64 = 2 * 1024 * 1024;
@@ -277,6 +283,32 @@ pub struct FileWriteOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileWriteReply {
     Ok(FileWriteOutcome),
+    Rejected(Reject),
+}
+
+// ── Shareable-fixture CAS artifact staging DTOs (Wave 1D) ────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadArtifactRequest {
+    pub workspace: String,
+    pub generation: String,
+    pub cwd: String,
+    pub path: String,
+    pub offset: u64,
+    pub max_bytes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadArtifactOutcome {
+    pub data: Vec<u8>,
+    pub total_bytes: u64,
+    pub eof: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadArtifactReply {
+    Ok(ReadArtifactOutcome),
     Rejected(Reject),
 }
 

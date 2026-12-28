@@ -103,11 +103,12 @@ struct Seat {
     reviewer_context: ContextId,
     gate_path: PathBuf,
     workspace: tempfile::TempDir,
+    kaishd: Option<common::kaishd_harness::LoopbackKaishd>,
     _tmp: tempfile::TempDir,
 }
 
 impl Seat {
-    async fn new(label: &str, gate_toml: &str, host_exec: bool) -> Self {
+    async fn new(label: &str, gate_toml: &str, remote_exec: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let auth_db_path = tmp.path().join("auth.db");
         let performer = PrincipalId::new();
@@ -120,13 +121,13 @@ impl Seat {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut config = SshServerConfig::ephemeral(addr.port());
-        if host_exec { config = config.with_host_exec(); }
+        if remote_exec { config = config.with_exec_capability(); }
         let gate_path = config.config_mounts.host_dir(kaijutsu_types::paths::CONFIG_ROOT).join("gate.toml");
         std::fs::create_dir_all(gate_path.parent().unwrap()).unwrap();
         std::fs::write(&gate_path, gate_toml).unwrap();
-        config.auth_db_path = Some(auth_db_path);
+        config.auth_db_path = Some(auth_db_path.clone());
         let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
-        let exec_entry = if host_exec { ", \"exec\"" } else { "" };
+        let exec_entry = if remote_exec { ", \"exec\"" } else { "" };
         let seat_auth = format!(
             "version = 1\n[native]\ngrants = [\n  \"builtin.block\", \"builtin.file:read\", \"builtin.resources\", \"builtin.tool_search\", \"builtin.kernel_info\", \"builtin.tasks\", \"builtin.turn\",\n  \"facade:shell\", \"facade:edit_input\", \"facade:submit_input\", \"facade:commit_capture\",\n  \"supervise\", \"drive\", \"fork\", \"drift\", \"editor\", \"operator\"{exec_entry}\n]\noptional = [\"builtin.file:write\"]\n"
         );
@@ -161,18 +162,58 @@ impl Seat {
         let reviewer_client = connect(reviewer_key).await;
         let (performer_kj, _) = performer_client.bind_kernel().await.unwrap();
         let (reviewer_kj, _) = reviewer_client.bind_kernel().await.unwrap();
-        let context = common::seed_context(&server, performer, label).await.unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let (context, kaishd) = if remote_exec {
+            let k = common::kaishd_harness::LoopbackKaishd::start(
+                addr,
+                &auth_db_path,
+                performer,
+                workspace.path().to_path_buf(),
+                "seat-repo",
+                "g1",
+                "seat/exec",
+            )
+            .await;
+            let root = {
+                let db = server.kernel_db.lock();
+                db.list_characters(false)
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| c.root)
+                    .and_then(|c| c.root_ctx)
+                    .expect("root console")
+            };
+            let mut argv = kaijutsu_client::context_create_argv(label, common::PERFORMER, None);
+            argv.extend(["--execution", "seat/exec", "--workspace", "seat-repo"].map(String::from));
+            let caller = kaijutsu_kernel::kj::KjCaller {
+                privileged: true,
+                ..kaijutsu_kernel::kj::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(
+                    performer,
+                    Some(root),
+                    kaijutsu_types::SessionId::new(),
+                ))
+            };
+            let res = server.kj_dispatcher.dispatch(&argv, &caller).await;
+            let kaijutsu_kernel::kj::KjResult::Ok { data: Some(data), .. } = res else {
+                panic!("create bound context failed: {}", res.message());
+            };
+            let ctx = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+            (ctx, Some(k))
+        } else {
+            (common::seed_context(&server, performer, label).await.unwrap(), None)
+        };
         let reviewer_context = common::seed_context(&server, reviewer, &format!("{label}-review")).await.unwrap();
         server.kernel_db.lock().assign_test_review_recasting(context, Some(performer), Some(reviewer)).unwrap();
         // The reviewer answers from its own seat: a character runs shell in the context it performs.
         server.kernel_db.lock().assign_test_review_recasting(reviewer_context, Some(reviewer), None).unwrap();
         performer_kj.join_context(context, label).await.unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let cd = common::shell_exec_wait(&performer_kj, &format!("cd {}", workspace.path().display()), context).await;
-        assert_eq!(cd.2, Status::Done, "cd: {}", cd.1);
+        if !remote_exec {
+            let cd = common::shell_exec_wait(&performer_kj, &format!("cd {}", workspace.path().display()), context).await;
+            assert_eq!(cd.2, Status::Done, "cd: {}", cd.1);
+        }
         Self {
             _performer_client: performer_client, _reviewer_client: reviewer_client,
-            performer_kj, reviewer_kj, server, context, reviewer_context, gate_path, workspace, _tmp: tmp,
+            performer_kj, reviewer_kj, server, context, reviewer_context, gate_path, workspace, kaishd, _tmp: tmp,
         }
     }
 
@@ -201,9 +242,35 @@ impl Seat {
         self.server.kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
         let (callback, events) = turn_events_channel(32);
         self.performer_kj.subscribe_turn_events(callback).await.unwrap();
-        let admitted = self.performer_kj.execute_kj_quiet(self.context,
-            &["drive".into(), "--prompt".into(), "run it".into()]).await.unwrap();
-        assert_eq!(admitted.exit_code, 0, "{}", admitted.stderr);
+        if self.kaishd.is_some() {
+            let performer = self
+                .server
+                .kernel_db
+                .lock()
+                .get_context(self.context)
+                .unwrap()
+                .unwrap()
+                .performer
+                .unwrap();
+            let caller = kaijutsu_kernel::kj::KjCaller {
+                privileged: true,
+                ..kaijutsu_kernel::kj::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(
+                    performer,
+                    Some(self.context),
+                    kaijutsu_types::SessionId::new(),
+                ))
+            };
+            let res = self
+                .server
+                .kj_dispatcher
+                .dispatch(&["drive".into(), "--prompt".into(), "run it".into()], &caller)
+                .await;
+            assert!(res.is_ok(), "{}", res.message());
+        } else {
+            let admitted = self.performer_kj.execute_kj_quiet(self.context,
+                &["drive".into(), "--prompt".into(), "run it".into()]).await.unwrap();
+            assert_eq!(admitted.exit_code, 0, "{}", admitted.stderr);
+        }
         (sent, events)
     }
 
@@ -282,6 +349,9 @@ impl Seat {
     }
 
     async fn close(self) {
+        if let Some(kaishd) = self.kaishd {
+            kaishd.disconnect().await;
+        }
         self.server.kernel.shutdown_runtime_worker().await.unwrap();
     }
 }
