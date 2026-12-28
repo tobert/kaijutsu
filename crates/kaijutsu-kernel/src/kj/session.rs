@@ -43,7 +43,8 @@ enum SessionCommand {
     /// MCP hub then becomes the new context's parent, or, with --subagent,
     /// any context. A live bound context is returned as it is; an archived
     /// or concluded one is replaced by a fresh context and reported as
-    /// `previous_context`.
+    /// `previous_context`. An enrolled agent key is refused a session bound
+    /// to a context that is not its own seat.
     Attach {
         /// The agent host, such as `claude-code`
         #[arg(long)]
@@ -367,12 +368,17 @@ pub(crate) fn create_lifecycle_report(db: &KernelDb, context: ContextId) -> Resu
     })))
 }
 
-/// One reply line per authority refusal in a [`create_lifecycle_report`].
+/// One reply line per authority refusal in a [`create_lifecycle_report`], to
+/// append to an unterminated line. With any refusal the result ends in a
+/// newline, so what the caller appends next starts its own line.
 pub(crate) fn authority_denial_lines(report: &serde_json::Value) -> String {
     let mut out = String::new();
     for d in report["authority_denials"].as_array().into_iter().flatten() {
         let field = |k: &str| d[k].as_str().unwrap_or("?");
-        out.push_str(&format!("\n  {} (placement {}) refused '{}'", field("file"), field("placement"), field("entry")));
+        if out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("  {} (placement {}) refused '{}'\n", field("file"), field("placement"), field("entry")));
     }
     out
 }
@@ -799,10 +805,22 @@ impl KjDispatcher {
             return Err("--label must not be empty".into());
         }
         let caller_ctx = caller.inv.context_id.ok_or("the caller has no current context to place the session under")?;
+        // Takes the database lock itself, so it is read before the block below.
+        let bootstrap = self.enrolled_bootstrap(caller);
 
         let (existing, placement) = {
             let db = self.kernel_db().lock();
             let existing = db.get_agent_session(agent, session, subagent).map_err(|e| e.to_string())?;
+            // Live or dead, another's binding is neither returned nor replaced
+            // for an enrolled key. Nothing of it may reach the refusal, so this
+            // precedes every message that names the bound context.
+            if let Some(row) = &existing
+                && bootstrap.as_ref().is_some_and(|b| !binding_is_own(&db, b, row.context_id))
+            {
+                return Err("this session is bound to a context that is not your own seat; \
+                            nothing was changed. Attach with your own session id"
+                    .into());
+            }
             if let Some(row) = &existing
                 && let Some(ctx) = db.get_context(row.context_id).map_err(|e| e.to_string())?
                 && is_live(&ctx)
@@ -1072,7 +1090,8 @@ fn attached_result(agent: &str, session: &str, a: &Attached) -> KjResult {
             Some(run) => msg.push_str(&format!("; read it with `kj ledger runs '{run}'`")),
             None => msg.push_str("; no create run was recorded"),
         }
-        msg.push_str(&authority_denial_lines(lifecycle));
+        // Nothing follows the refusals here, so the reply ends without one.
+        msg.push_str(authority_denial_lines(lifecycle).trim_end_matches('\n'));
     }
     KjResult::ok_with_data(msg, a.data())
 }
@@ -2220,6 +2239,33 @@ mod tests {
         assert_eq!(format!("{:?}", d.kernel().broker().binding(&ctx).await.expect("still bound")), binding_before);
     }
 
+    /// Each authority refusal is its own line, and a warning that follows the
+    /// refusals starts one.
+    ///
+    /// Falsified by leaving the last refusal unterminated.
+    #[test]
+    fn authority_denials_read_as_separate_lines() {
+        crate::on_rc_thread(authority_denials_read_as_separate_lines_body);
+    }
+
+    async fn authority_denials_read_as_separate_lines_body() {
+        use crate::kj::authority_tests::Rig;
+        // No native grants: the create scripts' grants are refused, and the
+        // context is left with no loadout, which the reply warns about next.
+        let rig = Rig::new(Some("version = 1\n[native]\ngrants = []\n")).await;
+        let reply = rig.try_create("denied").await;
+        assert!(reply.is_ok(), "{}", reply.message());
+        let message = reply.message();
+        let refusals: Vec<&str> = message.lines().filter(|line| line.contains(" refused '")).collect();
+        assert!(refusals.len() > 1, "{message}");
+        for line in &refusals {
+            assert!(line.starts_with("  ") && line.ends_with('\'') && !line.contains("WARNING"), "{line:?} in {message}");
+        }
+        assert!(message.contains("WARNING: its rc create lifecycle left it with no loadout"), "{message}");
+        assert!(!message.contains("\n\n"), "a blank line: {message:?}");
+        assert_eq!(super::authority_denial_lines(&serde_json::json!({ "authority_denials": [] })), "");
+    }
+
     #[test]
     fn labels_follow_the_agent_and_directory() {
         assert_eq!(session_label("claude-code", "12345678-aaaa", Some("/home/a/proj")), "cc-proj-12345678");
@@ -2429,6 +2475,106 @@ mod tests {
         assert!(!attach.is_ok() && attach.message().contains("not part of this context's work"), "{}", attach.message());
         let create = e.d.dispatch(&argv(&["context", "create", "enrolled-agent", "--name", "third"]), &e.agent).await;
         assert!(!create.is_ok() && create.message().contains("denied"), "{}", create.message());
+    }
+
+    /// `attach` on a session another agent holds: refused before anything
+    /// about the binding is said, by `--label` too, and nothing is written.
+    #[tokio::test]
+    async fn an_enrolled_agent_cannot_attach_to_another_agents_live_binding() {
+        let e = enrolled().await;
+        let _ = hub(&e.d);
+        let _ = character(&e.d, "kohai-tester-2", "actor");
+        let theirs = attach_session(&e.d, &e.ann, &["--character", "kohai-tester-2", "--label", "hidden-label"]).await;
+        assert!(theirs.is_ok(), "{}", theirs.message());
+        let theirs = data(&theirs);
+        let before = contexts(&e.d);
+        let rows = e.d.kernel_db().lock().list_agent_sessions(None).unwrap();
+        for extra in [&[][..], &["--label", "a-guess"], &["--label", "hidden-label"]] {
+            let refused = attach_session(&e.d, &e.agent, extra).await;
+            assert!(!refused.is_ok(), "{extra:?} returned another's binding: {}", refused.message());
+            assert!(refused.message().contains("not your own seat"), "{}", refused.message());
+            assert_discloses_nothing(&e.d, refused.message(), &theirs);
+        }
+        assert_eq!(contexts(&e.d), before);
+        assert_eq!(e.d.kernel_db().lock().list_agent_sessions(None).unwrap(), rows);
+    }
+
+    /// A dead binding of another agent is not replaced either: the refusal
+    /// names no `previous_context` and leaves the session's key where it was.
+    #[tokio::test]
+    async fn an_enrolled_agent_cannot_replace_another_agents_dead_binding() {
+        let e = enrolled().await;
+        let _ = character(&e.d, "kohai-tester-2", "actor");
+        let theirs = attach_session(&e.d, &e.ann, &["--character", "kohai-tester-2", "--label", "hidden-label"]).await;
+        assert!(theirs.is_ok(), "{}", theirs.message());
+        let theirs = data(&theirs);
+        end(&e.d, &e.ann, "archive", id(&theirs["context_id"])).await;
+        let before = contexts(&e.d);
+        let rows = e.d.kernel_db().lock().list_agent_sessions(None).unwrap();
+        let refused = attach_session(&e.d, &e.agent, &[]).await;
+        assert!(!refused.is_ok(), "took over another's binding: {}", refused.message());
+        assert!(refused.message().contains("not your own seat"), "{}", refused.message());
+        assert_discloses_nothing(&e.d, refused.message(), &theirs);
+        assert_eq!(contexts(&e.d), before);
+        assert_eq!(e.d.kernel_db().lock().list_agent_sessions(None).unwrap(), rows);
+    }
+
+    /// Its own binding it keeps: a live seat is returned, by `--label` too,
+    /// and an archived one is replaced.
+    #[tokio::test]
+    async fn an_enrolled_agent_reattaches_and_replaces_its_own_seat() {
+        let e = enrolled().await;
+        let _ = hub(&e.d);
+        let first = attach_ok(&e.d, &e.agent, &["--label", "mine"]).await;
+        let again = attach_ok(&e.d, &e.agent, &["--label", "mine"]).await;
+        assert_eq!(again["context_id"], first["context_id"]);
+        assert_eq!(again["created"], false);
+        end(&e.d, &e.ann, "archive", id(&first["context_id"])).await;
+        let replaced = attach_ok(&e.d, &e.agent, &[]).await;
+        assert_eq!(replaced["created"], true, "{replaced}");
+        assert_eq!(replaced["previous_context"], first["context_id"]);
+    }
+
+    /// `--subagent` is not a seat-bootstrap shape, so an enrolled key reaches
+    /// neither another's subagent binding nor a new one under another's session.
+    #[tokio::test]
+    async fn an_enrolled_agent_gets_nothing_from_another_agents_subagent_binding() {
+        let e = enrolled().await;
+        let _ = character(&e.d, "kohai-tester-2", "actor");
+        let theirs = attach_session(&e.d, &e.ann, &["--character", "kohai-tester-2", "--label", "hidden-label"]).await;
+        assert!(theirs.is_ok(), "{}", theirs.message());
+        let sub = attach_session(&e.d, &e.ann, &["--subagent", "sub-0001"]).await;
+        assert!(sub.is_ok(), "{}", sub.message());
+        let before = contexts(&e.d);
+        for subagent in ["sub-0001", "sub-0002"] {
+            let refused = attach_session(&e.d, &e.agent, &["--subagent", subagent]).await;
+            assert!(!refused.is_ok(), "{}", refused.message());
+            assert_discloses_nothing(&e.d, refused.message(), &data(&theirs));
+            assert_discloses_nothing(&e.d, refused.message(), &data(&sub));
+        }
+        assert_eq!(contexts(&e.d), before);
+    }
+
+    async fn attach_session(d: &KjDispatcher, caller: &KjCaller, extra: &[&str]) -> KjResult {
+        let mut parts = vec!["session", "attach", "--agent", "codex", "--session", "other-0001"];
+        parts.extend_from_slice(extra);
+        d.dispatch(&argv(&parts), caller).await
+    }
+
+    /// `message` names none of the binding `theirs`: its label, its context,
+    /// or the contexts it hangs under.
+    fn assert_discloses_nothing(d: &KjDispatcher, message: &str, theirs: &serde_json::Value) {
+        let label = theirs["label"].as_str().unwrap();
+        assert!(!message.contains(label), "leaked the label {label}: {message}");
+        for key in ["context_id", "parent", "supervisor"] {
+            let context = id(&theirs[key]);
+            for text in [context.to_hex(), context.short()] {
+                assert!(!message.contains(&text), "leaked {key} {text}: {message}");
+            }
+            if let Some(label) = d.kernel_db().lock().get_context(context).unwrap().and_then(|c| c.label) {
+                assert!(!message.contains(&label), "leaked the {key} label {label}: {message}");
+            }
+        }
     }
 
     /// `session list` and `session show` give an enrolled key its own bindings

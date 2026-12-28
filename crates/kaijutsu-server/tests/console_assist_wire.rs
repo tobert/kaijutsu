@@ -2415,6 +2415,32 @@ mod input_authority {
             });
         }
 
+        /// Two enrolled keys for one person: knowing the other's session id
+        /// returns nothing of its seat, and the owner of the session keeps it.
+        #[test]
+        fn an_enrolled_key_cannot_attach_to_another_agents_session() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                rig.enroll("agent", rig.ann);
+                rig.enroll("scout", rig.ann);
+                let agent = rig.session("agent").await;
+                let scout = rig.session("scout").await;
+                let attach = argv(&["session", "attach", "--agent", "claude-code", "--session", "s1"]);
+                let seat = made(scout.execute_kj_quiet(rig.console, &attach).await.expect("scout attaches"));
+                let label = rig.kernel.kernel_db.lock().get_context(seat).unwrap().unwrap().label.unwrap();
+                let contexts = context_count(&rig);
+                let refused = agent.execute_kj_quiet(rig.console, &attach).await.expect("the verb gate admits the argv");
+                let reply = format!("{}{}{:?}", refused.stdout, refused.stderr, refused.data);
+                assert_ne!(refused.exit_code, 0, "{reply}");
+                assert!(reply.contains("not your own seat"), "{reply}");
+                for hidden in [seat.to_hex(), seat.short(), label, rig.console.to_hex(), rig.console.short()] {
+                    assert!(!reply.contains(&hidden), "leaked {hidden}: {reply}");
+                }
+                assert_eq!(context_count(&rig), contexts);
+                assert_eq!(made(scout.execute_kj_quiet(rig.console, &attach).await.expect("scout reattaches")), seat);
+            });
+        }
+
         /// Everything else from the console stays refused: the enrollment is one
         /// narrow grant, not the owner's authority, not a user key, not a shell.
         #[test]

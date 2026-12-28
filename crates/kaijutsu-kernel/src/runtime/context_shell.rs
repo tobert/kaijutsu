@@ -91,7 +91,7 @@ impl ContextShellInputs {
                 ShellCwd::Captured(cwd) => cwd,
             };
             super::shell_state::validate_cwd(cwd.as_deref()).map_err(anyhow::Error::msg)?;
-            let exports = db.get_context_env(context)
+            let exports = db.get_context_exports(context)
                 .map_err(|error| anyhow::anyhow!("read context_env for {context}: {error}"))?;
             let egress_hosts = db.list_context_egress(context)
                 .map_err(|error| anyhow::anyhow!("read context_egress for {context}: {error}"))?;
@@ -465,6 +465,79 @@ mod tests {
             requester: principal, performer: principal, reviewer: None,
             context: ctx, session: SessionId::new(),
         }, ShellPolicy::Internal, ShellCwd::Context, None, Arc::new(NoopBlockSource)).await
+    }
+
+    /// Store a `context_env` row as a database written before the kernel
+    /// refused the name holds it.
+    fn store_env_unchecked(d: &KjDispatcher, ctx: ContextId, key: &str, value: &str) {
+        d.kernel_db().lock().conn_for_ledger().execute(
+            "INSERT INTO context_env (context_id, key, value) VALUES (?1, ?2, ?3)",
+            rusqlite::params![ctx.as_bytes().as_slice(), key, value],
+        ).unwrap();
+    }
+
+    async fn output_of(kaish: &EmbeddedKaish, command: &str, inv: Option<&crate::invocation::Invocation>) -> String {
+        let mut options = ExecuteOptions::default();
+        if let Some(inv) = inv {
+            options = options.with_vars(inv.shell_vars());
+        }
+        let result = kaish.execute_with_options(command, options).await.unwrap();
+        assert!(result.ok(), "{command}: {result:?}");
+        result.text_out().trim().to_string()
+    }
+
+    /// A stored row for a variable the kernel sets for each command is not
+    /// exported, is logged, and stays stored. Inside a turn the turn's own
+    /// value arrives.
+    #[tokio::test]
+    async fn stored_exports_of_kernel_variables_are_not_exported() {
+        let (logs, _capture) = crate::test_logs::capture_logs();
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("old-rows"), None, principal);
+        store_env_unchecked(&d, ctx, "KJ_TURN", "stale-turn");
+        store_env_unchecked(&d, ctx, "KJ_RC_DEPTH", "7");
+        d.kernel_db().lock().set_context_env(ctx, "KEPT", "kept").unwrap();
+
+        let kaish = context_shell(&d, ctx, principal).await.unwrap();
+        assert_eq!(output_of(&kaish, "echo ${KJ_TURN:-unset} ${KJ_RC_DEPTH:-unset} $KEPT", None).await, "unset unset kept");
+        let turn = kaijutsu_types::TurnId::new();
+        let inv = crate::invocation::Invocation { turn: Some(turn), ..crate::invocation::Invocation::new(principal, Some(ctx), SessionId::new()) };
+        assert_eq!(output_of(&kaish, "echo $KJ_TURN $KJ_RC_DEPTH", Some(&inv)).await, format!("{turn} 0"));
+
+        let environment = ContextShellInputs::load(d.kernel(), ctx, false, ShellCwd::Context).await.unwrap().environment();
+        assert!(!environment.contains_key("KJ_TURN") && !environment.contains_key("KJ_RC_DEPTH"), "{environment:?}");
+        let logged = logs.text();
+        for key in ["KJ_TURN", "KJ_RC_DEPTH"] {
+            assert!(
+                logged.lines().any(|line| line.contains("WARN") && line.contains(key) && line.contains(&ctx.to_string())),
+                "no warning names {key} and the context: {logged}",
+            );
+        }
+        assert_eq!(d.kernel_db().lock().get_context_env(ctx).unwrap().len(), 3, "stored rows are kept");
+    }
+
+    /// `kj context switch` exports the target's rows into the running shell,
+    /// under the same rule.
+    #[tokio::test]
+    async fn a_context_switch_does_not_export_stored_kernel_variables() {
+        let d = dispatcher_with_full_broker().await;
+        let principal = PrincipalId::new();
+        let initial = register_context(&d, Some("switch-from"), None, principal);
+        let target = register_context(&d, Some("switch-to"), None, principal);
+        grant_broad_binding(&d, initial, false).await;
+        store_env_unchecked(&d, target, "KJ_TURN", "stale-turn");
+        d.kernel_db().lock().set_context_env(target, "KEPT", "kept").unwrap();
+        d.kernel().mount("/scratch", crate::vfs::MemoryBackend::new()).await;
+        for context in [initial, target] {
+            d.kernel_db().lock().upsert_context_shell(&crate::kernel_db::ContextShellRow {
+                context_id: context, cwd: Some("/scratch".into()), updated_at: 0,
+            }).unwrap();
+        }
+        let kaish = context_shell(&d, initial, principal).await.unwrap();
+        output_of(&kaish, "kj context switch 'switch-to'", None).await;
+        assert_eq!(output_of(&kaish, "echo ${KJ_TURN:-unset} $KEPT", None).await, "unset kept");
     }
 
     fn stored_cwd(d: &KjDispatcher, ctx: ContextId) -> Option<String> {
