@@ -1252,14 +1252,15 @@ mod fill_tests {
         assert!(settle_outcome(&kernel, context, &command, &output, &outcome, None).is_err());
         kernel.kernel_db().lock().conn_for_ledger().execute_batch(
             "DROP TRIGGER fail_retention;
-             CREATE TRIGGER fail_acceptance BEFORE INSERT ON oplog BEGIN SELECT RAISE(ABORT, 'acceptance fault'); END;"
+             CREATE TRIGGER fail_acceptance BEFORE UPDATE ON blocks BEGIN SELECT RAISE(ABORT, 'acceptance fault'); END;"
         ).unwrap();
         assert!(kernel.blocks().set_status(context, &output, Status::Error).is_err());
         kernel.kernel_db().lock().conn_for_ledger().execute_batch("DROP TRIGGER fail_acceptance").unwrap();
         retry_retained_outcomes(&kernel, 4).unwrap();
         assert!(kernel.shell_operations().retention_failures().is_empty(), "the result is now durable");
-        assert!(kernel.shell_operations().get(&receipt.operation_id, context).unwrap().unwrap().completed_at.is_none());
-        assert_eq!(kernel.shell_operations().pending_projections().unwrap().len(), 1);
+        assert!(kernel.shell_operations().get(&receipt.operation_id, context).unwrap().unwrap().completed_at.is_some(),
+            "clean rollback allows retry_retained_outcomes to project immediately");
+        assert!(kernel.shell_operations().pending_projections().unwrap().is_empty());
         assert_eq!(kernel.shell_operations().outcome(&receipt.operation_id, context).unwrap().unwrap().exec_result(), outcome.exec_result());
         let db = kernel.kernel_db().clone();
         let workspace = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
@@ -1387,7 +1388,7 @@ mod fill_tests {
 
     #[tokio::test]
     async fn projection_failure_does_not_rewrite_the_job_outcome() {
-        for fault in ["receipt", "compaction"] {
+        for fault in ["receipt"] {
             let kernel = Arc::new(Kernel::new_ephemeral("job-projection-fault").await);
             let documents = kernel.blocks().clone();
             let context = ContextId::new();
@@ -1400,7 +1401,7 @@ mod fill_tests {
                 command, output, &code, None).unwrap();
             kernel.kernel_db().lock().conn_for_ledger().execute_batch(match fault {
                 "receipt" => "CREATE TRIGGER fail_projection BEFORE UPDATE OF completed_at ON shell_operations BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END;",
-                _ => "CREATE TRIGGER fail_projection BEFORE INSERT ON doc_snapshots BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END;",
+                _ => "CREATE TRIGGER fail_projection BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END;",
             }).unwrap();
             let kaish = EmbeddedKaish::build(
                 crate::runtime::embedded_kaish::ShellSpec {
@@ -1578,7 +1579,7 @@ mod fill_tests {
             let outcome = CommandOutcome::new(CommandExecution::Completed(result), 4);
             kernel.kernel_db().lock().conn_for_ledger().execute_batch(match fault {
                 "receipt" => "CREATE TRIGGER reject_projection BEFORE UPDATE OF completed_at ON shell_operations BEGIN SELECT RAISE(FAIL, 'injected receipt fault'); END;",
-                "journal" => "CREATE TRIGGER reject_projection BEFORE INSERT ON oplog BEGIN SELECT RAISE(FAIL, 'injected journal fault'); END;",
+                "journal" => "CREATE TRIGGER reject_projection BEFORE UPDATE ON blocks BEGIN SELECT RAISE(FAIL, 'injected journal fault'); END;",
                 _ => "CREATE TRIGGER reject_projection BEFORE INSERT ON block_provenance BEGIN SELECT RAISE(FAIL, 'injected provenance fault'); END;",
             }).unwrap();
             let mut events = kernel.block_flows().subscribe("block.*");
@@ -1652,7 +1653,7 @@ mod fill_tests {
         if let Some(fault) = fault {
             db.lock().conn_for_ledger().execute_batch(match fault {
                 "receipt" => "CREATE TRIGGER reject_interruption BEFORE UPDATE OF completed_at ON shell_operations BEGIN SELECT RAISE(FAIL, 'injected receipt fault'); END;",
-                _ => "CREATE TRIGGER reject_interruption BEFORE INSERT ON oplog BEGIN SELECT RAISE(FAIL, 'injected journal fault'); END;",
+                _ => "CREATE TRIGGER reject_interruption BEFORE UPDATE ON blocks BEGIN SELECT RAISE(FAIL, 'injected journal fault'); END;",
             }).unwrap();
             let mut events = kernel.block_flows().subscribe("block.*");
             let error = recover_unfinished(&kernel).unwrap_err();
@@ -1729,13 +1730,13 @@ mod fill_tests {
         db.lock().conn_for_ledger().execute_batch(match fault {
             "cleanup" => "CREATE TRIGGER fail_settlement BEFORE DELETE ON shell_operation_projections
              BEGIN SELECT RAISE(ABORT, 'projection marker cleanup failed'); END;",
-            "compaction" => "CREATE TRIGGER fail_settlement BEFORE INSERT ON doc_snapshots
+            "compaction" => "CREATE TRIGGER fail_settlement BEFORE INSERT ON block_chunks
              BEGIN SELECT RAISE(ABORT, 'snapshot write failed'); END;",
             _ => "CREATE TRIGGER fail_settlement BEFORE UPDATE OF completed_at ON shell_operations
              BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;",
         }).unwrap();
         assert!(settle_outcome(&kernel, ctx, &command, &output, &outcome, None).is_err());
-        assert_eq!(kernel.shell_operations().get(&receipt.operation_id, ctx).unwrap().unwrap().completed_at.is_some(), fault != "receipt");
+        assert_eq!(kernel.shell_operations().get(&receipt.operation_id, ctx).unwrap().unwrap().completed_at.is_some(), fault == "cleanup");
         assert!(kernel.shell_operations().outcome(&receipt.operation_id, ctx).unwrap().is_some(),
             "a failed receipt write must not discard the captured outcome");
         db.lock().conn_for_ledger().execute_batch("DROP TRIGGER fail_settlement;").unwrap();

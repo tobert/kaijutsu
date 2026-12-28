@@ -804,8 +804,8 @@ impl KernelDb {
             let mut stmt = self.conn.prepare(
                 "SELECT principal_id, seq, body FROM block_chunks WHERE document_id = ?1
                  ORDER BY principal_id, seq, chunk_no",
-            ).map_err(|e| unreadable(None, "block_chunks cannot be queried", &e))?;
-            let mut rows = stmt.query([doc_param]).map_err(|e| unreadable(None, "block_chunks cannot be queried", &e))?;
+            ).map_err(|e| ReadRowsError::Db(e.into()))?;
+            let mut rows = stmt.query([doc_param]).map_err(|e| ReadRowsError::Db(e.into()))?;
             while let Some(row) = rows.next().map_err(|e| unreadable(None, "block_chunks cannot be read", &e))? {
                 let (principal, seq) = (|| -> rusqlite::Result<_> { Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64)) })()
                     .map_err(|e| unreadable(None, "a block_chunks row has no readable key", &e))?;
@@ -823,12 +823,12 @@ impl KernelDb {
                ON p.document_id = b.document_id AND p.principal_id = b.principal_id AND p.seq = b.seq
              WHERE b.document_id = ?1
              ORDER BY b.deleted_at IS NOT NULL, b.order_key, b.principal_id, b.seq",
-        )).map_err(|e| unreadable(None, "blocks cannot be queried", &e))?;
+        )).map_err(|e| ReadRowsError::Db(e.into()))?;
         let mut live = Vec::new();
         let mut tombstones = Vec::new();
         let mut tombstone_faults = BTreeMap::new();
         let mut lanes: BTreeMap<PrincipalId, u64> = BTreeMap::new();
-        let mut rows = stmt.query([doc_param]).map_err(|e| unreadable(None, "blocks cannot be queried", &e))?;
+        let mut rows = stmt.query([doc_param]).map_err(|e| ReadRowsError::Db(e.into()))?;
         while let Some(row) = rows.next().map_err(|e| unreadable(None, "blocks cannot be read", &e))? {
             let (principal, seq) = (|| -> rusqlite::Result<_> { Ok((read_principal_id(row, 0)?, row.get::<_, i64>(1)? as u64)) })()
                 .map_err(|e| unreadable(None, "a blocks row has no readable key", &e))?;
@@ -873,7 +873,7 @@ impl KernelDb {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(|e| unreadable(None, "block_payloads cannot be queried", &e))?;
+            .map_err(|e| ReadRowsError::Db(e.into()))?;
         if let Some((principal_bytes, seq)) = orphan_payload {
             let principal = PrincipalId::try_from_slice(&principal_bytes)
                 .ok_or_else(|| unreadable(None, "a block_payloads row has no readable key", &"invalid principal"))?;

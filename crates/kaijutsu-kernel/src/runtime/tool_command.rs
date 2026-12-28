@@ -399,7 +399,7 @@ mod setup_tests {
             if let Some(fault) = fault {
                 let sql = match fault {
                     "link" => "CREATE TRIGGER reject_link BEFORE UPDATE OF command_block_id ON approvals BEGIN SELECT RAISE(FAIL, 'injected link fault'); END;",
-                    _ => "CREATE TRIGGER reject_journal BEFORE INSERT ON oplog BEGIN SELECT RAISE(FAIL, 'injected journal fault'); END;",
+                    _ => "CREATE TRIGGER reject_journal BEFORE INSERT ON blocks BEGIN SELECT RAISE(FAIL, 'injected journal fault'); END;",
                 };
                 kernel.kernel_db().lock().conn_for_ledger().execute_batch(sql).unwrap();
             }

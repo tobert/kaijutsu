@@ -1234,14 +1234,13 @@ mod tests {
         .await;
         assert!(!create_res.is_error);
 
-        // Verify creation was persisted (journal_op writes to oplog)
+        // Verify creation was persisted in block rows
         {
             let db_guard = db.lock();
-            let entries = db_guard.load_oplog_since(ctx.inv.context_id.unwrap(), 0).unwrap();
-            assert!(
-                !entries.is_empty(),
-                "block_create should journal ops to the oplog"
-            );
+            let doc = db_guard
+                .read_block_rows(ctx.inv.context_id.unwrap())
+                .expect("block_create should persist block rows");
+            assert_eq!(doc.live.len(), 1, "block_create should persist one block row");
         }
 
         let response: serde_json::Value = serde_json::from_str(&text_of(&create_res)).unwrap();
@@ -1262,14 +1261,13 @@ mod tests {
         // In-memory store has the append
         assert_eq!(store.get_content(ctx.inv.context_id.unwrap()).unwrap(), "hello world");
 
-        // append should journal each op, so the oplog should have more entries.
+        // append should persist the new text and bump the document version.
         let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx.inv.context_id.unwrap(), 0).unwrap();
-        assert!(
-            entries.len() >= 2,
-            "block_append should journal ops to the oplog, got {} entries",
-            entries.len(),
-        );
+        let doc = db_guard
+            .read_block_rows(ctx.inv.context_id.unwrap())
+            .expect("block_append should persist block rows");
+        assert_eq!(doc.live[0].content, "hello world");
+        assert!(doc.version >= 2, "block_append should bump version, got {}", doc.version);
     }
 
     #[tokio::test]

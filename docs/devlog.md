@@ -1709,3 +1709,38 @@ artifact revision shares:
   in favor of `with_exec_capability()` and a reusable loopback
   `kaijutsu-kaishd` `Profile::Exec` test harness
   (`tests/common/kaishd_harness.rs`).
+## Wave 1E: storage dual-write sunset & `readText @66` (December 28)
+
+Completed `docs/storage.md` Steps 5–10 on `wave1-1e`:
+
+- **Step 5 — Block-row loads (`542d8754f`):** Added `NOT EXISTS` orphan
+  `block_payloads` detection in `read_block_rows`, added
+  `BlockDocument::from_block_rows` preserving exact `order_key` and `tick`
+  (including legacy `None`), poisoned entries on failed rebuild during the
+  dual-write window, and switched `load_from_db`/`load_one_from_db` to read
+  directly from `blocks`, `block_chunks`, and `block_payloads`.
+- **Steps 7–8 — Single-tx fork, rollback, metadata-only boot (`234db4716`):**
+  Added `INSERT ... SELECT` fork block copy (`copy_block_rows_for_fork`) inside
+  the child document/context transaction, single-context rollback on failed
+  SQLite commit without poisoning (`restore_entry_on_failure`, later fixed to
+  reload empty 0-block documents cleanly as well), metadata-only boot
+  (`load_metadata_from_db` + `ensure_loaded`), and `idx_blocks_open` scan
+  (`documents_with_open_blocks`).
+- **Step 6 — Pull-based `readText @66` & wire v7 (`8dfa8a598`):** Per Option
+  (B), bumped `WIRE_VERSION` from `6` to `7`, added `Kernel.readText @66`
+  (opaque `gen`, Unicode scalar offsets `have`/`len`, `rate`, `lastDeltaAgeMs`,
+  `nextPollMs`, clamped `waitMs` <= 5,000 ms) with async 50 ms `block_chunks`
+  flushing that leaves document `version` unbumped, and retired `textAppended`
+  without renumbering ordinals (`ContextEvent.retired4 @4 :Void;`,
+  `BlockFlowKind.retired11 @11;`). Kept internal `BlockFlow::TextAppended` for
+  `editor-reconciler`.
+- **Steps 9–10 — Retire `oplog`/`doc_snapshots` & offline cleanup:** Removed
+  `oplog` and `doc_snapshots` from `SCHEMA` (abandoned, not dropped, matching
+  `input_oplog`/`input_doc_snapshots` so existing databases keep rollback rows),
+  moved `DocKind::File` onto block rows, removed compaction/replay/backfill and
+  `reconcile_block_rows`, made `read_block_rows` return `ReadRowsError::Db` on
+  SQL schema/query errors so missing columns stop boot, retired `kj diff --from`
+  oplog queries with an explicit error, and added stopped-server
+  `kaijutsu-server cleanup-storage` (`KernelLock` + verified sealed backup check
+  via `VACUUM INTO` or `--backup`, orphan unreferenced `File` document deletion,
+  and `VACUUM`).

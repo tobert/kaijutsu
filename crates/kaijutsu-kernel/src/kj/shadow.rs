@@ -1101,11 +1101,11 @@ mod tests {
         assert_eq!(turns[0].stop_reason.as_deref(), Some("failed"), "{turns:?}");
     }
 
-    /// The journal rows of a document.
+    /// The block rows of a document.
     fn journal_rows(d: &KjDispatcher, ctx: ContextId) -> i64 {
         let db = d.kernel_db().lock();
         db.conn_for_ledger()
-            .query_row("SELECT COUNT(*) FROM oplog WHERE document_id = ?1", [ctx.as_bytes().to_vec()], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM blocks WHERE document_id = ?1", [ctx.as_bytes().to_vec()], |r| r.get(0))
             .unwrap()
     }
 

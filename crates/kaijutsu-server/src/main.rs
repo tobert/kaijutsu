@@ -424,6 +424,21 @@ enum Command {
         #[command(subcommand)]
         command: SkillsCommand,
     },
+    /// With the server stopped, delete legacy unreferenced `File` documents
+    /// and run `VACUUM` on `kernel.db`. Requires a verified sealed `--backup`
+    /// (pass `--create-backup` to create and verify one with `VACUUM INTO`).
+    CleanupStorage {
+        /// Path to the sealed backup database file.
+        #[arg(long, value_name = "FILE")]
+        backup: Option<PathBuf>,
+        /// Create a new backup at `--backup` via `VACUUM INTO` and verify it
+        /// before deleting anything. Refuses to overwrite an existing file.
+        #[arg(long)]
+        create_backup: bool,
+        /// List orphan `File` documents without modifying the database.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Run one kj verb against a stopped kernel: boots the same kernel the
     /// service boots, minus serving, dispatches the verb as the named root
     /// character, prints the result, settles the kernel, and exits. A verb
@@ -645,6 +660,41 @@ async fn async_main(
             let mode = if cli.headless { KernelMode::Headless } else { KernelMode::Interactive };
             let confinement = confinement.expect("confinement initialized for serving mode");
             run_server(port, config_root, mount, rw_mount, mode, confinement).await
+        }
+        Some(Command::CleanupStorage { backup, create_backup, dry_run }) => {
+            let data_dir = kernel_data_dir();
+            let _lock = match kaijutsu_server::offline::KernelLock::acquire(&data_dir) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    eprintln!("cleanup-storage: stop the server first ({e})");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let db_path = data_dir.join("kernel.db");
+            match kaijutsu_kernel::kernel_db::storage_cleanup::cleanup_orphan_file_documents_and_vacuum(
+                &db_path,
+                backup.as_deref(),
+                create_backup,
+                dry_run,
+            ) {
+                Ok(report) => {
+                    if report.dry_run {
+                        println!("dry-run: {} unreferenced file document(s) would be deleted", report.deleted_documents.len());
+                    } else {
+                        println!(
+                            "deleted {} unreferenced file document(s); kernel.db {} -> {} bytes",
+                            report.deleted_documents.len(),
+                            report.bytes_before,
+                            report.bytes_after
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("cleanup-storage: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some(Command::Bootstrap(args)) => cmd_bootstrap(args, config_root, &mount, rw_mount).await,
         Some(Command::ConsolidateConsole { owner, replace }) => {

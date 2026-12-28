@@ -408,16 +408,11 @@ CREATE TABLE IF NOT EXISTS kernel_migrations (
     applied_at INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
 
--- ── Op-Log Persistence ──────────────────────────────────────────
--- Append-only journal: each mutation writes one row with the delta.
-CREATE TABLE IF NOT EXISTS oplog (
-    document_id BLOB    NOT NULL,
-    seq         INTEGER NOT NULL,
-    payload     BLOB    NOT NULL,
-    created_at  INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
-    PRIMARY KEY (document_id, seq),
-    FOREIGN KEY (document_id) REFERENCES documents(document_id) ON DELETE CASCADE
-) WITHOUT ROWID;
+-- `oplog` and `doc_snapshots` are abandoned, not dropped, as of Wave 1E
+-- (`docs/storage.md`, Step 9): documents load and commit directly through
+-- `blocks`, `block_chunks`, and `block_payloads`. Neither has a
+-- `PRAGMA user_version` gate — existing databases keep their old rows intact
+-- as rollback; fresh databases never create either table.
 
 -- Accepted incoming correspondence, in delivery rather than insertion order.
 -- Held items enter here only when released. No text is copied into this index.
@@ -448,15 +443,7 @@ CREATE TABLE IF NOT EXISTS block_provenance (
     FOREIGN KEY (context_id) REFERENCES documents(document_id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 
--- Compaction checkpoints: latest snapshot per document.
-CREATE TABLE IF NOT EXISTS doc_snapshots (
-    document_id BLOB    NOT NULL PRIMARY KEY,
-    seq         INTEGER NOT NULL,
-    version     INTEGER NOT NULL,
-    state       BLOB    NOT NULL,
-    created_at  INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
-    FOREIGN KEY (document_id) REFERENCES documents(document_id) ON DELETE CASCADE
-);
+-- (`doc_snapshots` retired with `oplog`; see note above.)
 
 -- ── Block rows ─────────────────────────────────────────────────
 -- One row per block id ever issued in a document. A block's identity is

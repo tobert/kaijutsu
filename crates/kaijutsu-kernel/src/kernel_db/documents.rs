@@ -125,6 +125,31 @@ impl KernelDb {
         Ok(())
     }
 
+    /// Insert a document row and run `then` (its initial block rows and any
+    /// companion rows) in ONE transaction: all commit or none do.
+    pub(crate) fn insert_document_with_then(
+        &mut self,
+        row: &DocumentRow,
+        then: impl FnOnce(&Self) -> KernelDbResult<()>,
+    ) -> KernelDbResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let doc_err = Self::write_document(&tx, row).err();
+        let then_err = match &doc_err {
+            None => then(self).err(),
+            Some(_) => None,
+        };
+        if doc_err.is_none() && then_err.is_none() {
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.rollback()?;
+        match (doc_err, then_err) {
+            (Some(e), _) => Err(self.classify_document_insert_error(e, row)),
+            (None, Some(e)) => Err(e),
+            (None, None) => unreachable!("one of the two writes failed"),
+        }
+    }
+
     /// Insert a document row and its first op in ONE transaction: both commit
     /// or neither does.
     ///
