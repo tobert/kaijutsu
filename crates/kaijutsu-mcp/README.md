@@ -3,9 +3,12 @@
 A stdio MCP bridge to a kaijutsu kernel. It connects over SSH with Cap'n
 Proto RPC and exposes a narrow tool surface: an MCP client such as Claude
 Code or Codex acts on the kernel mostly through one `shell` tool, which runs
-kaish — the same shell `kj` verbs run in. Every player, human or model, works
-inside one trust boundary; capabilities narrow focus, they are not a
-security control.
+kaish — the same shell `kj` verbs run in. Enrolled keys use the owner's
+console for session bootstrap today; automatic binding under an `mcp-<owner>`
+subtree and subtree isolation are proposed in [docs/rings.md](../../docs/rings.md).
+A latched character's `authority.toml` limits its grants. Loading a tool makes
+its definition visible to the model; it does not grant authority
+([docs/tools.md](../../docs/tools.md)).
 
 ## Running it
 

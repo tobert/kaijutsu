@@ -62,7 +62,7 @@ on `kaijutsu-rpc`, `sftp`, and `kaijutsu-share`):
 
 Both `kaijutsu-kernel` and `kaijutsu-kaishd` share `crates/kaijutsu-confinement`
 (same-UID cgroups are cooperative resource control, not adversarial sandboxing;
-see [instrument-design.md](instrument-design.md)):
+see [rings.md](rings.md)):
 
 ```text
 <exclusive-delegated-anchor>/   # subtree_control = +cpu +memory +io +pids

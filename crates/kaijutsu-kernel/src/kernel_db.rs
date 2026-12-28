@@ -17,8 +17,8 @@
 //! this schema can use. Shared test fixtures live in `test_support`.
 //!
 //! The live handle is a single `Arc<Mutex<KernelDb>>`, so every write
-//! serializes on one lock. See `docs/instrument-design.md` for the
-//! connection-pool angle; revisit it when write contention is measured.
+//! serializes on one lock. See `docs/storage.md` for the SQL-row cutover;
+//! revisit connection pooling when write contention is measured.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

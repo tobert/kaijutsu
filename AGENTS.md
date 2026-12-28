@@ -2,7 +2,11 @@
 
 People, models and apps play one instrument. One `Kernel` per server process
 sequences their work. Keep the shared pulse moving while models think and
-media travels. Read `docs/instrument-design.md` for the design and trust model.
+media travels. Firm, explicit boundaries at the outer rings (host conservation,
+principal and SSH-subsystem isolation, and per-character authority ceilings)
+keep the cooperative interior light, scriptable, and focused; `docs/rings.md`
+and `docs/ssh-subsystems.md` distinguish today's enforced seams from staged
+target rings.
 
 ## Working together
 
@@ -28,7 +32,7 @@ Crates live under `crates/`; names below omit `kaijutsu-` except
 
 | Need | Start here | Contract |
 |---|---|---|
-| SSH identity, RPC, reconnect | `server` (`auth.db`, `rpc.rs`), `client` (`ActorHandle`, outboxes, subscriptions), `wire`, `types`, `kaijutsu.capnp` | `docs/ssh-subsystems.md`; Cap'n Proto over `kaijutsu-rpc`; the kernel calls clients back only on subscription feeds (editor pop-ups ride `EditorEvents.onEditorOpen`) and `AudioNodeCommands` |
+| SSH identity, RPC, reconnect | `server` (`auth.db`, `rpc.rs`), `client` (`ActorHandle`, outboxes, subscriptions), `wire`, `types`, `kaijutsu.capnp` | `docs/ssh-subsystems.md`, `docs/rings.md`; Cap'n Proto over `kaijutsu-rpc`; the kernel calls clients back only on subscription feeds (editor pop-ups ride `EditorEvents.onEditorOpen`) and `AudioNodeCommands` |
 | Fork, drift, ping, actors, boards, rotation, shadows | `kernel` (`kj/`, `KernelDb`, block store, hydration) | `docs/contexts.md`, `docs/board.md` |
 | Characters, loadouts, prompts | `kernel` (`authority.rs`, `mcp/`, `rc/`), `assets/defaults/rc/` | `docs/character.md`, `docs/character-authority.md`, `docs/rc.md`, `docs/tools.md` |
 | Approval, guardians, replay | `approval-ledger`, `kernel` (`council/`, broker hooks), `council` | `docs/approval-identity.md`, `docs/luna.md` |
@@ -54,13 +58,16 @@ Crates live under `crates/`; names below omit `kaijutsu-` except
   restores. There is no context deletion command.
 - **Identity.** A character persists across contexts. Distinguish the fixed
   performer, requester (`created_by`), SSH principal, `forked_from` (provenance)
-  and supervisor (accountability; none for a root console). Placement determines
+  and supervisor (accountability; none for a root console). The supervisor
+  tree routes review today; `docs/rings.md` proposes using it to isolate
+  `mcp-<owner>` bridge subtrees and `isolated-*` contexts. Placement determines
   who drives inference. Never start a kernel turn for a client-driven context.
 - **Authority.** Bound tools and definitions loaded into a model request differ.
   Check effective permissions, not stored grants alone. Host-only
   `rc/<character>/authority.toml` follows the character, not its rc directory.
   Once latched, a missing or invalid file grants nothing. Capabilities do not
-  isolate programs sharing a Unix account.
+  isolate programs sharing a Unix account. See `docs/rings.md` for current
+  enforcement and the planned boundaries.
 - **Execution.** `EmbeddedKaish` owns `ExternalExec` policy. Configured MCP
   stdio launch via `rmcp`, `kaijutsu-acp sidecar`, and `kaishd`/`confinement`
   are the sanctioned subprocess paths. Discuss new `Command::new` or

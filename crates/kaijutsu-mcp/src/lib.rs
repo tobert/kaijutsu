@@ -128,7 +128,7 @@ fn mcp_peer_instance() -> &'static str {
     INSTANCE.get_or_init(|| format!("kaijutsu-mcp-{}", uuid::Uuid::new_v4()))
 }
 
-/// Peer nick for an MCP session (`"mcp/<label>"`, per `docs/instrument-design.md`).
+/// Peer nick for an MCP session (`"mcp/<label>"`, per `docs/rings.md`).
 fn peer_nick_for_label(label: &str) -> String {
     format!("mcp/{label}")
 }
@@ -2686,7 +2686,7 @@ mod tests {
     use super::*;
 
     /// The peer nick follows the `<kind>/<name>` convention
-    /// (docs/instrument-design.md): a session labeled "toad" attaches as
+    /// (docs/rings.md): a session labeled "toad" attaches as
     /// "mcp/toad", not the bare label or the app's legacy bare nick.
     #[test]
     fn peer_nick_for_label_uses_mcp_prefix_convention() {

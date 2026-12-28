@@ -172,7 +172,7 @@ collision appears in real prose, not in advance.
 | actor | noun | A managed worker answering to a `supervisor` context, or the character performing bounded work under it. |
 | console, root console | noun | The human shell (`characters.root_ctx`). It has no supervisor and runs no model turns. Fresh bootstrap uses `console` for both character and label. |
 | legacy model console | noun | The separate context selected by `characters.console_ctx` on older installations, played by a non-root character. |
-| capability | noun | An ergonomic grant in a loadout that narrows focus and removes footguns, not a security boundary (`docs/instrument-design.md`). |
+| capability | noun | A named grant in a context's loadout bounded by its character's `authority.toml` ceiling (`docs/rings.md`, `docs/character-authority.md`); distinct from `loaded` tools in active model attention (`docs/tools.md`). |
 | loadout | noun | The set of capabilities and tools bound to a context (`ContextToolBinding`). |
 | loaded | adjective | A bound tool whose definition the provider receives (`docs/tools.md`). Not the loadout, which is everything bound. |
 | council context | noun | A context labeled `council-<character>` (or `council-system`) holding guidance for the council (`docs/approval-identity.md`). The set read along the reviewer chain is "the reviewer contexts". Not "voice" and not "seat". |

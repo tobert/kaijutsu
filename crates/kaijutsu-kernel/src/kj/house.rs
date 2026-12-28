@@ -2,8 +2,7 @@
 //!
 //! Workers see the verbs their loadout exposes. A dedicated grant can
 //! expose one verb without exposing the rest of the house. Handlers still
-//! check their own capabilities and targets. See `docs/instrument-design.md`,
-//! "Many hands, one trust boundary".
+//! check their own capabilities and targets. See `docs/rings.md`.
 //!
 //! Every top-level verb is in exactly one table. A test walks the verbs the
 //! command tree reflects, so a new verb fails until it is classified here.

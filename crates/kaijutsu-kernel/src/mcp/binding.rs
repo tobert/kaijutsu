@@ -254,10 +254,10 @@ pub enum Capability {
     /// need them, so its loadout omits this grant and the verbs are
     /// refused and left out of `kj help`.
     ///
-    /// A focus rule, not a security boundary: every player shares one trust
-    /// boundary (`docs/instrument-design.md`, "Many hands, one trust
-    /// boundary"). It is additional to a verb's own capability (`operator`,
-    /// `drive`, ...), never a replacement, and `*` does not imply it.
+    /// Narrows command visibility and entry-point reach within the context's
+    /// `authority.toml` ceiling (`docs/rings.md`). It is additional to a
+    /// verb's own capability (`operator`, `drive`, ...), never a replacement,
+    /// and `*` does not imply it.
     House,
     /// Direct-actor orchestration authority: lets a supervisor seat create and
     /// rotate its own context, drive and interrupt direct actors, inspect the
