@@ -2,7 +2,7 @@
 //! point as `kj vi open`. The opener retains the invocation identity and
 //! context at open; editor signals target the requester. See `docs/vi.md`.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,6 +15,7 @@ use kaijutsu_types::PrincipalId;
 
 use crate::editor::EditorOpener;
 use crate::kj::KjDispatcher;
+use crate::vfs::VfsOps;
 use super::context_shell::ShellIdentity;
 use super::context_engine::{SessionContextExt, SessionContextMap};
 
@@ -134,16 +135,16 @@ impl Tool for ViBuiltin {
             reviewer: self.identity.reviewer, context_id, session_id: self.identity.session,
         };
         // The VFS roots a bare name at `/`, so name each file from the caller's
-        // cwd. Not `ctx.resolve_path`: it folds `..` from the spelling, and
-        // only the backend knows where a link before it leads. `components`
-        // drops `.` and repeated separators and keeps `..`.
+        // cwd, and fold `..` here: sessions, documents and swaps are keyed by
+        // this string. Not `ctx.resolve_path`, which folds from the spelling
+        // alone and so opens the wrong file behind a link.
         let paths: Vec<String> = if recover {
             // A list selector, not a path.
             paths
         } else {
             let mut resolved = Vec::with_capacity(paths.len());
             for path in &paths {
-                let full: PathBuf = ctx.cwd().join(path).components().collect();
+                let full = fold_dotdot(self.dispatcher.kernel().vfs().as_ref(), &ctx.cwd().join(path)).await;
                 match full.into_os_string().into_string() {
                     Ok(full) => resolved.push(full),
                     Err(full) => return ExecResult::failure(1, format!("{}: path is not UTF-8: {full:?}", self.name)),
@@ -178,6 +179,33 @@ impl Tool for ViBuiltin {
             Err(e) => ExecResult::failure(1, format!("{}: {e}", self.name)),
         }
     }
+}
+
+/// `path` with `.`, repeated separators and every exact `name/..` dropped.
+/// `..` cancels `name` only when the VFS reports `name` as a directory and not a
+/// link; otherwise (a link, a file, a failed lookup) it stays for the backend
+/// to resolve or refuse. `..` at `/` is `/`.
+async fn fold_dotdot(vfs: &impl VfsOps, path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => out.push(name),
+            Component::ParentDir if out == Path::new("/") => {}
+            Component::ParentDir => {
+                // `getattr` does not follow a final link. A kept `..` cannot
+                // be cancelled by the next one.
+                let exact = matches!(out.components().next_back(), Some(Component::Normal(_)))
+                    && vfs.getattr(&out).await.is_ok_and(|attr| attr.is_dir());
+                if exact {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    out
 }
 
 /// kaish builtin `fg` — re-foreground the editor suspended with Ctrl+Z (the Unix
@@ -436,8 +464,7 @@ mod tests {
             ("cd /work; vi notes.md", "/work/notes.md", "notes.md"),
             ("cd /work; vi ./notes.md", "/work/notes.md", "notes.md"),
             ("cd /work; vi sub/inner.md", "/work/sub/inner.md", "sub/inner.md"),
-            // `..` is the backend's to resolve, so it stays in the name.
-            ("cd /work/sub; vi ../notes.md", "/work/sub/../notes.md", "notes.md"),
+            ("cd /work/sub; vi ../notes.md", "/work/notes.md", "notes.md"),
         ] {
             let (_work, kaish) = work_shell(&["notes.md", "sub/inner.md"]).await;
             let state = opened(&kaish, script).await;
@@ -503,5 +530,77 @@ mod tests {
         let kaish = embedded_with_vi(d.clone(), ContextId::new()).await;
         let state = opened(&kaish, "cd /work; vi -r 2").await;
         assert_eq!(path_and_text(&state), ("/work/notes.md", "notes"));
+    }
+
+    #[tokio::test]
+    async fn vi_dotdot_joins_the_session_on_the_plain_name() {
+        let (_work, kaish) = work_shell(&["notes.md", "sub/inner.md"]).await;
+        let first = opened(&kaish, "vi /work/notes.md").await;
+        let second = opened(&kaish, "cd /work/sub; vi ../notes.md").await;
+        assert_eq!(second["session"], first["session"]);
+        assert_eq!(path_and_text(&second), ("/work/notes.md", "notes.md"));
+    }
+
+    #[tokio::test]
+    async fn vi_lists_two_spellings_of_a_file_once() {
+        let (_work, kaish) = work_shell(&["notes.md", "sub/inner.md"]).await;
+        let state = opened(&kaish, "cd /work/sub; vi ../notes.md /work/notes.md").await;
+        assert_eq!(state["arg_count"], 1, "{state}");
+    }
+
+    /// `sub` is a real directory under the link's target, so `sub/..` cancels;
+    /// the link before it stays for the backend to follow.
+    #[tokio::test]
+    async fn vi_folds_a_plain_directory_behind_a_link() {
+        let (work, kaish) = work_shell(&["x.md", "deep/inner/x.md", "deep/inner/sub/keep"]).await;
+        std::os::unix::fs::symlink("deep/inner", work.path().join("link")).unwrap();
+        let state = opened(&kaish, "cd /work; vi link/sub/../x.md").await;
+        assert_eq!(path_and_text(&state), ("/work/link/x.md", "deep/inner/x.md"));
+    }
+
+    #[tokio::test]
+    async fn vi_dotdot_leaves_a_mount_root_and_stops_at_slash() {
+        let (work, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(work.path().join("notes.md"), "notes").unwrap();
+        std::fs::write(other.path().join("o.md"), "other").unwrap();
+        let d = Arc::new(test_dispatcher_rc().await);
+        d.kernel().mount("/work", crate::vfs::backends::LocalBackend::new(work.path())).await;
+        d.kernel().mount("/other", crate::vfs::backends::LocalBackend::new(other.path())).await;
+        let kaish = embedded_with_vi(d, ContextId::new()).await;
+
+        let state = opened(&kaish, "cd /work; vi ../other/o.md").await;
+        assert_eq!(path_and_text(&state), ("/other/o.md", "other"));
+        let state = opened(&kaish, "cd /work; vi ../../../../work/notes.md").await;
+        assert_eq!(path_and_text(&state), ("/work/notes.md", "notes"));
+    }
+
+    /// A name that cannot be looked up is not folded away: the host refuses
+    /// `gone/../notes.md` too.
+    #[tokio::test]
+    async fn vi_keeps_dotdot_after_a_missing_name() {
+        let (_work, kaish) = work_shell(&["notes.md"]).await;
+        let res = kaish
+            .execute_with_options("cd /work; vi gone/../notes.md", ExecuteOptions::default())
+            .await
+            .expect("kaish exec");
+        assert!(!res.ok() && res.err.contains("/work/gone/../notes.md"), "{res:?}");
+    }
+
+    /// The guard judges the folded name as it judges the plain one.
+    #[tokio::test]
+    async fn vi_dotdot_does_not_step_around_the_authority_guard() {
+        use crate::vfs::backends::{AuthorityGuard, LocalBackend};
+        let work = tempfile::tempdir().unwrap();
+        let rc = work.path().join("rc");
+        std::fs::create_dir_all(rc.join("claude/create")).unwrap();
+        std::fs::write(rc.join("claude/authority.toml"), "guarded\n").unwrap();
+        let d = Arc::new(test_dispatcher_rc().await);
+        d.kernel().mount("/work", AuthorityGuard::new(LocalBackend::new(work.path()), &rc)).await;
+        let kaish = embedded_with_vi(d, ContextId::new()).await;
+        let res = kaish
+            .execute_with_options("cd /work/rc/claude/create; vi ../authority.toml", ExecuteOptions::default())
+            .await
+            .expect("kaish exec");
+        assert!(!res.ok() && res.err.contains("cannot open '/work/rc/claude/authority.toml'"), "{res:?}");
     }
 }
