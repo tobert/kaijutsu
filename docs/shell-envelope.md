@@ -30,9 +30,10 @@ outcome without bringing the command, logs, nested data or notifications
 back into the conversation. In JSON, `status: done` means the wait has
 settled. Check `state.envelope.status` and `state.envelope.exit_code` for
 the command. A missing exit code does not mean success. The last ask ID
-in `state.receipt.ask_id` need not still be pending. If you see a warning,
-an error or a retention problem, repeat the wait without `--brief` for the
-full receipt. Neither read consumes the result or repeats the command.
+in `state.receipt.ask_id` need not still be pending. Omit `--brief` to see
+the end of the logs. For warnings, errors or a retention problem, inspect
+the full receipt with `kj wait --operation '<id>' --json`. Neither read
+consumes the result or repeats the command.
 
 That deadline clamp applies to local foreground `shell` calls, where the local
 watchdog enforces `timeout_ms`. On an execution-bound context, `KernelKj`

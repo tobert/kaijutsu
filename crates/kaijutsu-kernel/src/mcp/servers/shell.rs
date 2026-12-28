@@ -3754,6 +3754,7 @@ mod tests {
         broker.set_binding(context, binding).await.unwrap();
         let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
         let id = running_operation(&d, context, principal);
+        d.kernel().shell_operations().mark_waiting(&id, "ask-for-build").unwrap();
         let command = format!("kj wait --operation '{id}' --timeout 0");
         let brief = format!("{command} --brief");
         let poll = broker.call_tool(call(&brief), &cc, CancellationToken::new()).await.unwrap();
@@ -3763,6 +3764,7 @@ mod tests {
         assert_eq!(body["data"]["timed_out"], true);
         assert!(body["data"]["state"]["envelope"].is_null());
         assert!(!body.to_string().contains("sleep 30"));
+        assert!(streams_of(&poll).contains("last ask: ask-for-build"), "{body}");
 
         let mut envelope = kaijutsu_types::shell_envelope::ShellEnvelope::new(
             kaijutsu_types::shell_envelope::ShellStatus::Error,
@@ -3780,6 +3782,7 @@ mod tests {
         assert_eq!(body["data"]["state"]["envelope"]["status"], "error");
         assert_eq!(body["data"]["state"]["envelope"]["exit_code"], 3);
         assert!(streams_of(&result).contains("error, exit 3"));
+        assert!(streams_of(&result).contains("last ask: ask-for-build"), "{body}");
         assert!(!body.to_string().contains("-marker"));
         assert!(!body.to_string().contains("sleep 30"));
         let full = broker.call_tool(call(&command), &cc, CancellationToken::new()).await.unwrap();

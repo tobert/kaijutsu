@@ -285,10 +285,24 @@ impl KjDispatcher {
             };
             let encoded = serde_json::to_string(&current).expect("selection position is serializable");
             let cursor = self.kernel().issue_context_status_cursor(plan.binding, encoded);
-            let matches: Vec<_> = attention.into_iter().map(|a| json!(a)).chain(replies.iter().map(|r| json!(r))).collect();
             let on = selection.canonical();
+            let mut text = format!("{on}: {status} ({count} matches); cursor: {cursor}");
+            for item in &attention {
+                text.push_str(&format!("\n{} ", item.context_id));
+                match &item.reason {
+                    AttentionReason::PendingAsk { request_id } => text.push_str(&format!("pending_ask {request_id}")),
+                    AttentionReason::Paused => text.push_str("paused"),
+                    AttentionReason::Refused { turn_id } => text.push_str(&format!("refused {turn_id}")),
+                    AttentionReason::AbnormalStop { turn_id, stop } => text.push_str(&format!("abnormal_stop {turn_id} ({stop})")),
+                }
+            }
+            for reply in &replies {
+                text.push_str(&format!("\n{} {} {} message {} block {}", reply.context_id, reply.reason,
+                    reply.assignment_id, reply.message_id, reply.block_id));
+            }
+            let matches: Vec<_> = attention.into_iter().map(|a| json!(a)).chain(replies.iter().map(|r| json!(r))).collect();
             return KjResult::ok_ephemeral_with_data(
-                format!("{on}: {status} ({count} matches); cursor: {cursor}"),
+                text,
                 ContentType::Plain,
                 json!({"kind":"selection", "status":status, "on":on, "context_id":context.to_hex(),
                     "matches":matches, "cursor":cursor, "elapsed_ms":started.elapsed().as_millis() as u64}),
