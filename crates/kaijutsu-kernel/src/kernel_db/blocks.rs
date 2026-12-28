@@ -737,6 +737,31 @@ impl KernelDb {
             let id = BlockId::new(document_id, principal, seq);
             return Err(unreadable(Some(id), "has chunks but no block row", &"orphan chunks"));
         }
+        let orphan_payload: Option<(Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT p.principal_id, p.seq FROM block_payloads p
+                 WHERE p.document_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM blocks b
+                       WHERE b.document_id = p.document_id
+                         AND b.principal_id = p.principal_id
+                         AND b.seq = p.seq
+                   )
+                 LIMIT 1",
+                [doc_param],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| unreadable(None, "block_payloads cannot be queried", &e))?;
+        if let Some((principal_bytes, seq)) = orphan_payload {
+            let principal = PrincipalId::try_from_slice(&principal_bytes)
+                .ok_or_else(|| unreadable(None, "a block_payloads row has no readable key", &"invalid principal"))?;
+            let seq = u64::try_from(seq)
+                .map_err(|_| unreadable(None, "a block_payloads row has a negative seq", &seq))?;
+            let id = BlockId::new(document_id, principal, seq);
+            return Err(unreadable(Some(id), "has a payload row but no block row", &"orphan payload"));
+        }
         tombstones.sort();
         Ok(BlockRows { version, live, tombstones, tombstone_faults, lanes })
     }

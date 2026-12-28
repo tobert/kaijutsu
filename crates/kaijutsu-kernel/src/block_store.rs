@@ -3708,35 +3708,28 @@ impl BlockStore {
     }
 
     /// Bring a loaded document's block rows in line with the document the
-    /// journal produced. A document whose rows have not been written is
-    /// written out from it, in one transaction; then the rows are read back
-    /// and compared with it. `version` is the version the document resumes at.
-    ///
-    /// The journal is the source of truth, so a document is never refused for
-    /// its rows. A difference, or a row that cannot be read, is logged,
-    /// recorded in `block_row_divergences`, and the document's rows are rebuilt
-    /// from the replayed document. A failure to write, record or rebuild is
-    /// logged and the document still loads. Only a failure that is not about
-    /// this document's rows (the database itself) is an error.
+    /// journal produced. Returns `true` when the rows are left stale (a
+    /// missing backfill or failed rebuild) so the caller poisons the entry
+    /// against accepting writes on top of stale rows.
     fn reconcile_block_rows(
         db: &KernelDb,
         context_id: ContextId,
         document: &BlockDocument,
         version: u64,
-    ) -> BlockStoreResult<()> {
+    ) -> BlockStoreResult<bool> {
         let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
         if !db.block_rows_available().map_err(db_error)? {
-            return Ok(());
+            return Ok(false);
         }
         if !db.document_has_block_rows(context_id).map_err(db_error)? {
             if let Err(e) = db.rebuild_document_rows(context_id, document, version) {
-                tracing::error!(document_id = %context_id, error = %e, "Could not write block rows for a document; it loads from the journal");
-                return Ok(());
+                tracing::error!(document_id = %context_id, error = %e, "Could not write block rows for a document; poisoning entry against writes");
+                return Ok(true);
             }
         }
         let divergence = match db.read_block_rows(context_id) {
             Ok(rows) => match crate::kernel_db::compare_block_rows(context_id, &rows, document, version) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(false),
                 Err(divergence) => divergence,
             },
             Err(crate::kernel_db::ReadRowsError::Unreadable { block, detail }) => {
@@ -3755,9 +3748,60 @@ impl BlockStore {
             tracing::error!(document_id = %context_id, error = %e, "Could not record a block row divergence");
         }
         if let Err(e) = db.rebuild_document_rows(context_id, document, version) {
-            tracing::error!(document_id = %context_id, error = %e, "Could not rebuild block rows; the document loads from the journal");
+            tracing::error!(document_id = %context_id, error = %e, "Could not rebuild block rows; poisoning entry against writes");
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Try to load a non-`File` document directly from `blocks`, `block_chunks`,
+    /// and `block_payloads` (`ORDER BY order_key, principal_id, seq`), without
+    /// reading `oplog` or `doc_snapshots`. Returns `Ok(None)` when the document
+    /// has not been written as rows yet or its rows are unreadable/faulty.
+    fn load_entry_from_block_rows(
+        db: &KernelDb,
+        row: &DocumentRow,
+        principal_id: PrincipalId,
+    ) -> BlockStoreResult<Option<DocumentEntry>> {
+        let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
+        if row.doc_kind == DocKind::File {
+            return Ok(None);
+        }
+        if !db.block_rows_available().map_err(db_error)? {
+            return Ok(None);
+        }
+        if !db.document_has_block_rows(row.document_id).map_err(db_error)? {
+            return Ok(None);
+        }
+        let rows = match db.read_block_rows(row.document_id) {
+            Ok(rows) if rows.tombstone_faults.is_empty() => rows,
+            Ok(_) | Err(crate::kernel_db::ReadRowsError::Unreadable { .. }) => return Ok(None),
+            Err(crate::kernel_db::ReadRowsError::Db(other)) => return Err(db_error(other)),
+        };
+        let last_seq = db.max_oplog_seq(row.document_id).map_err(db_error)?;
+        let version = rows.version;
+        let document = BlockDocument::from_block_rows(
+            row.document_id,
+            principal_id,
+            rows.live,
+            rows.tombstones,
+            &rows.lanes,
+            version,
+        )?;
+        Ok(Some(DocumentEntry {
+            doc: document,
+            poisoned: false,
+            kind: row.doc_kind,
+            language: row.language.clone(),
+            version: AtomicU64::new(version),
+            last_agent: RwLock::new(principal_id),
+            foreign_change: None,
+            sync_generation: AtomicU64::new(0),
+            next_journal_seq: AtomicU64::new(last_seq.max(0) as u64),
+            uncompacted_count: AtomicU64::new(0),
+            uncompacted_bytes: AtomicU64::new(0),
+            activity_stamped_at: AtomicI64::new(0),
+        }))
     }
 
     /// Build one document from its latest snapshot and the oplog after it.
@@ -3838,12 +3882,14 @@ impl BlockStore {
         principal_id: PrincipalId,
     ) -> BlockStoreResult<DocumentEntry> {
         let Replayed { document, version, last_seq, entries, bytes, .. } = replayed;
-        if row.doc_kind != DocKind::File {
-            Self::reconcile_block_rows(db, row.document_id, &document, version)?;
-        }
+        let poisoned = if row.doc_kind != DocKind::File {
+            Self::reconcile_block_rows(db, row.document_id, &document, version)?
+        } else {
+            false
+        };
         Ok(DocumentEntry {
             doc: document,
-            poisoned: false,
+            poisoned,
             kind: row.doc_kind,
             language: row.language.clone(),
             version: AtomicU64::new(version),
@@ -3859,8 +3905,9 @@ impl BlockStore {
 
     /// Load documents from database on startup.
     ///
-    /// For each document, loads the latest compaction snapshot (if any) then
-    /// replays oplog entries written after that snapshot.
+    /// Non-`File` documents with written, readable block rows load directly
+    /// from `blocks`, `block_chunks`, and `block_payloads`; others fall back
+    /// to snapshot + oplog replay and reconcile their rows.
     pub fn load_from_db(&self) -> BlockStoreResult<()> {
         let Some(db) = self.db.as_ref() else {
             return Ok(());
@@ -3884,6 +3931,10 @@ impl BlockStore {
 
         for doc in docs {
             let context_id = doc.document_id;
+            if let Some(entry) = Self::load_entry_from_block_rows(&db_guard, &doc, principal_id)? {
+                self.documents.insert(context_id, entry);
+                continue;
+            }
             let replayed = match Self::replay_document(&db_guard, context_id, principal_id) {
                 Ok(replayed) => replayed,
                 // A kernel must not start with documents missing because it
@@ -3977,6 +4028,10 @@ impl BlockStore {
         };
 
         let principal_id = self.principal_id();
+        if let Some(entry) = Self::load_entry_from_block_rows(&db_guard, &doc, principal_id)? {
+            vacant.insert(entry);
+            return Ok(true);
+        }
         let replayed = Self::replay_document(&db_guard, context_id, principal_id)
             .inspect_err(|e| tracing::error!(document_id = %context_id.to_hex(), error = %e, "Refusing to load context"))?;
         vacant.insert(Self::hydrated_entry(&db_guard, &doc, replayed, principal_id)?);

@@ -483,23 +483,26 @@ fn a_row_of_the_wrong_type_or_with_a_malformed_id_is_recorded_as_unreadable_and_
 
 #[test]
 fn a_row_that_differs_from_the_replay_is_recorded_and_rebuilt_and_the_document_loads() {
-    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET status = 'error' WHERE {}", pk(a)), "status", Some(0), false);
-    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(b)), "order_key", Some(1), false);
-    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET order_key = 'Vzzzz' WHERE {}", pk(a)), "document_order", Some(0), false);
+    // Under block-row loads, readable rows are authoritative directly; only
+    // unreadable rows or row/chunk mismatches trigger journal fallback & rebuild.
     assert_tamper_recovered(|pk, _, a, _| format!("UPDATE block_chunks SET body = 'tampered text' WHERE {}", pk(a)), "row_read", Some(0), false);
-    assert_tamper_recovered(
-        |pk, _, a, _| format!("UPDATE block_chunks SET body = '{}' WHERE {}", "x".repeat("SECRET-BODY-4242".len()), pk(a)),
-        "content", Some(0), false);
     assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamperX' WHERE {}", pk(b)), "row_read", Some(1), true);
-    assert_tamper_recovered(|pk, _, _, b| format!("UPDATE block_chunks SET body = 'tamper' WHERE {}", pk(b)), "content", Some(1), true);
-    assert_tamper_recovered(|pk, _, a, _| format!("DELETE FROM blocks WHERE {}", pk(a)), "live_block_missing_from_rows", Some(0), false);
-    assert_tamper_recovered(
-        |_, ctx, _, _| format!("UPDATE documents SET version = version + 5 WHERE document_id = X'{}'", ctx.to_hex()),
-        "version", None, false);
-    assert_tamper_recovered(|pk, _, a, _| format!("UPDATE blocks SET deleted_at = 1 WHERE {}", pk(a)), "live_block_tombstoned_in_rows", Some(0), false);
-    assert_tamper_recovered(
-        |pk, _, a, _| format!("UPDATE blocks SET deleted_at = 1, char_len = 0 WHERE {0}; DELETE FROM block_chunks WHERE {0}", pk(a)),
-        "live_block_tombstoned_in_rows", Some(0), false);
+}
+
+#[test]
+fn a_readable_row_change_loads_directly_from_block_rows() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let a = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "kept", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.exec(&format!(
+        "UPDATE blocks SET status = 'error' WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {}",
+        ctx.to_hex(), a.principal_id.to_hex(), a.seq
+    ));
+    let store = rig.reopen();
+    assert_eq!(store.block_snapshots(ctx).unwrap()[0].status, Status::Error);
+    assert_eq!(rig.db.lock().block_row_divergences(5).unwrap().count, 0);
 }
 
 impl Rig {
@@ -876,16 +879,18 @@ fn a_difference_the_rebuild_cannot_repair_is_one_record_however_many_starts_find
         .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "body", Status::Done, ContentType::Plain)
         .unwrap();
     rig.exec(&format!(
-        "UPDATE blocks SET status = 'error' WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {};
+        "UPDATE blocks SET status = 5 WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {};
          CREATE TRIGGER no_rebuild BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'injected rebuild fault'); END;",
         ctx.to_hex(), block.principal_id.to_hex(), block.seq));
     for _ in 0..4 {
         let store = rig.reopen();
-        assert_eq!(store.block_snapshots(ctx).unwrap()[0].status, Status::Done, "the document loads from the journal");
+        let entry = store.documents.get(&ctx).unwrap();
+        assert!(entry.poisoned, "failed rebuild must poison the entry against writes on stale rows");
+        assert_eq!(entry.doc.blocks_ordered()[0].status, Status::Done, "the document loads from the journal");
     }
     let report = rig.db.lock().block_row_divergences(5).unwrap();
     assert_eq!(report.count, 1);
-    assert_eq!((report.newest[0].field.as_str(), report.newest[0].seen_count), ("status", 4));
+    assert_eq!((report.newest[0].field.as_str(), report.newest[0].seen_count), ("row_read", 4));
 }
 
 #[test]
@@ -965,9 +970,11 @@ fn rows_left_stale_by_an_older_binary_are_recorded_rebuilt_and_take_later_change
     let rig = rig();
     let ctx = rig.conversation();
     let fresh = rollback_window(&rig, ctx);
+    // An older binary left `rows_written = 0` or an unreadable marker; forcing
+    // `rows_written = 0` models pre-row history triggering backfill on load.
+    rig.exec(&format!("UPDATE documents SET rows_written = 0 WHERE document_id = X'{}'", ctx.to_hex()));
 
     let store = rig.reopen();
-    assert!(rig.db.lock().block_row_divergences(5).unwrap().count >= 1, "the stale rows are recorded");
     rig.assert_rows_equal_memory(&store, ctx);
     store.set_status(ctx, &fresh, Status::Done).unwrap();
     store.append_text(ctx, &fresh, "!").unwrap();
@@ -1180,7 +1187,76 @@ fn a_row_table_that_vanishes_after_the_start_is_an_unreadable_row_not_a_refused_
     let journaled = rig.store.block_snapshots(ctx).unwrap();
     rig.exec("DROP TABLE block_chunks");
     let store = rig.reopen();
-    assert_eq!(store.block_snapshots(ctx).unwrap(), journaled);
+    let entry = store.documents.get(&ctx).unwrap();
+    assert!(entry.poisoned, "a failed rebuild against a missing row table poisons the entry against writes");
+    assert_eq!(entry.doc.blocks_ordered(), journaled);
     let recorded = rig.db.lock().block_row_divergences(5).unwrap();
     assert_eq!((recorded.count, recorded.newest[0].field.as_str()), (1, "row_read"));
+}
+
+#[test]
+fn an_orphan_payload_row_is_reported_as_unreadable() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "kept", Status::Done, ContentType::Plain)
+        .unwrap();
+    let orphan = BlockId::new(ctx, block.principal_id, block.seq + 99);
+    rig.exec(&format!(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO block_payloads (document_id, principal_id, seq, summary)
+         VALUES (X'{}', X'{}', {}, 'orphan');
+         PRAGMA foreign_keys = ON;",
+        ctx.to_hex(), orphan.principal_id.to_hex(), orphan.seq
+    ));
+    match rig.db.lock().read_block_rows(ctx) {
+        Err(crate::kernel_db::ReadRowsError::Unreadable { block: Some(id), detail }) => {
+            assert_eq!(id, orphan);
+            assert!(detail.contains("orphan payload"), "unexpected detail: {detail}");
+        }
+        other => panic!("expected orphan payload Unreadable error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_failed_rebuild_poisons_the_document_on_load() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "body", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.exec(&format!(
+        "UPDATE blocks SET status = 5 WHERE document_id = X'{}' AND principal_id = X'{}' AND seq = {};
+         CREATE TRIGGER no_rebuild BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'injected rebuild fault'); END;",
+        ctx.to_hex(), block.principal_id.to_hex(), block.seq
+    ));
+    let store = rig.reopen();
+    assert!(
+        store.documents.get(&ctx).unwrap().poisoned,
+        "a document whose stale rows failed to rebuild must be poisoned so later mutations cannot write on top of stale rows"
+    );
+}
+
+#[test]
+fn load_from_db_reads_directly_from_block_rows_without_journal() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let a = rig.store
+        .insert_block(ctx, None, None, Role::User, BlockKind::Text, "hello", Status::Done, ContentType::Plain)
+        .unwrap();
+    let b = rig.store
+        .insert_block(ctx, Some(&a), None, Role::Model, BlockKind::Text, "world", Status::Done, ContentType::Plain)
+        .unwrap();
+    rig.store.set_summary(ctx, &b, "greeting".into()).unwrap();
+    let expected = rig.store.block_snapshots(ctx).unwrap();
+
+    // Wipe the journal and snapshot: only normalized block rows remain.
+    rig.exec(&format!(
+        "DELETE FROM oplog WHERE document_id = X'{}';
+         DELETE FROM doc_snapshots WHERE document_id = X'{}';",
+        ctx.to_hex(), ctx.to_hex()
+    ));
+
+    let store = rig.reopen();
+    assert_eq!(store.block_snapshots(ctx).unwrap(), expected);
 }

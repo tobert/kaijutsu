@@ -1576,6 +1576,52 @@ impl BlockDocument {
 
         Ok(store)
     }
+
+    /// Build a document directly from normalized SQL rows (`blocks`,
+    /// `block_chunks`, `block_payloads`), preserving each row's exact
+    /// `order_key`, tombstones, and per-principal next sequence number.
+    pub(crate) fn from_block_rows(
+        context_id: ContextId,
+        principal_id: PrincipalId,
+        live: Vec<BlockSnapshot>,
+        tombstones: Vec<BlockId>,
+        lanes: &std::collections::BTreeMap<PrincipalId, u64>,
+        version: u64,
+    ) -> Result<Self> {
+        let mut store = Self::new(context_id, principal_id);
+        for block_snap in &live {
+            store.observe_seq(block_snap.id.principal_id, block_snap.id.seq);
+            let content = BlockContent::from_snapshot(block_snap, principal_id, String::new());
+            store.blocks.insert(block_snap.id, content);
+        }
+        for id in tombstones {
+            store.observe_seq(id.principal_id, id.seq);
+            if !store.blocks.contains_key(&id) {
+                let snap = BlockSnapshotBuilder::new(id, BlockKind::Text).build();
+                let mut block = BlockContent::from_snapshot(&snap, principal_id, "Z".to_string());
+                block.mark_deleted();
+                store.blocks.insert(id, block);
+            }
+        }
+        for (principal, next_seq) in lanes {
+            if let Some(last) = next_seq.checked_sub(1) {
+                store.observe_seq(*principal, last);
+            }
+        }
+        // Preserve each row's exact `order_key` and `tick` (including `None` on
+        // legacy un-ticked blocks); only advance `next_tick` past present ticks.
+        store.next_tick = store
+            .blocks
+            .values()
+            .filter(|b| !b.is_deleted())
+            .filter_map(|b| b.tick())
+            .map(|t| t.get())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        store.version = version;
+        Ok(store)
+    }
 }
 
 fn now_millis() -> u64 {
