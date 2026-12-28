@@ -16,6 +16,7 @@ mod pane;
 mod session_bind_gate_e2e;
 mod session_mirror_e2e;
 mod subscriptions;
+mod telemetry_setup;
 
 /// Every `tests/*.rs` file is either a `mod` above or a `[[test]]` path in `Cargo.toml`.
 /// With `autotests` off, a file in neither place compiles into nothing and its tests

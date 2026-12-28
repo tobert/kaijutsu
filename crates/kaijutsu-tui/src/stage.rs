@@ -359,9 +359,9 @@ pub struct StageModel {
     pub score_scroll: usize,
     score_cache: Option<StageScoreCache>,
     abc_cache: Option<AbcCache>,
-    /// The last failed hydrate of a score context, shown in place of
-    /// "hydrating" until a hydrate lands.
-    hydrate_error: Option<(ContextId, String)>,
+    /// The last failed hydrate of each score context, shown in place of
+    /// "hydrating" until that context hydrates.
+    hydrate_errors: HashMap<ContextId, String>,
     /// Scans of a mirror's blocks the cache has had to make.
     #[cfg(test)]
     abc_scans: usize,
@@ -374,18 +374,16 @@ impl StageModel {
 
     /// Record that hydrating `context_id` failed.
     pub fn hydrate_failed(&mut self, context_id: ContextId, error: String) {
-        self.hydrate_error = Some((context_id, error));
+        self.hydrate_errors.insert(context_id, error);
     }
 
     /// Forget a failure once `context_id` hydrates.
     pub fn hydrate_succeeded(&mut self, context_id: ContextId) {
-        if self.hydrate_error.as_ref().is_some_and(|(id, _)| *id == context_id) {
-            self.hydrate_error = None;
-        }
+        self.hydrate_errors.remove(&context_id);
     }
 
     pub fn hydrate_error_for(&self, context_id: ContextId) -> Option<&str> {
-        self.hydrate_error.as_ref().filter(|(id, _)| *id == context_id).map(|(_, e)| e.as_str())
+        self.hydrate_errors.get(&context_id).map(String::as_str)
     }
 
     /// Build the flat selectable roster of tracks and their attached chairs.
@@ -1049,8 +1047,24 @@ mod tests {
         assert!(!pane.contains("hydrating"), "{pane}");
 
         // A failure for some other context is not this track's.
+        app.overlay = crate::app::Overlay::Stage(StageModel::new());
         app.overlay.stage_mut().unwrap().hydrate_failed(ContextId::new(), "other".into());
         let pane = text_of(&prepare_stage(&mut app, 100, 30, false).main_pane);
         assert!(pane.contains("hydrating"), "{pane}");
+    }
+
+    /// Each score context keeps its own failure until that context hydrates.
+    #[test]
+    fn a_second_hydrate_failure_keeps_the_first() {
+        let (first, second) = (ContextId::new(), ContextId::new());
+        let mut stage = StageModel::new();
+        stage.hydrate_failed(first, "one".into());
+        stage.hydrate_failed(second, "two".into());
+        assert_eq!(stage.hydrate_error_for(first), Some("one"));
+        assert_eq!(stage.hydrate_error_for(second), Some("two"));
+
+        stage.hydrate_succeeded(first);
+        assert_eq!(stage.hydrate_error_for(first), None);
+        assert_eq!(stage.hydrate_error_for(second), Some("two"));
     }
 }

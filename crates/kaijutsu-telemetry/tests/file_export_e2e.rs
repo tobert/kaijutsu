@@ -1,4 +1,4 @@
-//! End to end: `KAIJUTSU_OTEL_FILE_DIR` alone makes `otel_layer` write all three
+//! End to end: `KAIJUTSU_OTEL_FILE_DIR` alone makes `try_otel_layer` write all three
 //! signals. This file holds one test because it sets process environment and
 //! installs global providers.
 
@@ -17,7 +17,7 @@ fn file_dir_alone_writes_traces_metrics_and_logs() {
     }
     assert!(kaijutsu_telemetry::otel_enabled());
 
-    let (layer, guard) = kaijutsu_telemetry::otel_layer("e2e-service");
+    let (layer, guard) = kaijutsu_telemetry::try_otel_layer("e2e-service").expect("build the exporters");
     let subscriber = tracing_subscriber::registry().with(layer);
     tracing::subscriber::with_default(subscriber, || {
         let span = tracing::info_span!("tool.dispatch", tool = "bash");

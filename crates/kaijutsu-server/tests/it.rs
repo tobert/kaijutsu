@@ -35,6 +35,7 @@ mod cli_bootstrap;
 mod cli_init;
 mod cli_keyring;
 mod cli_rc_reseed;
+mod cli_telemetry;
 mod command_settlement_wire;
 mod compose_draft_wire;
 mod config_mount_boot;

@@ -1,7 +1,7 @@
 //! Domain metric instruments for kaijutsu.
 //!
 //! Metrics record through the **global meter provider** installed by
-//! [`crate::otel_layer`] — there is no tracing-subscriber layer for metrics.
+//! [`crate::try_otel_layer`] — there is no tracing-subscriber layer for metrics.
 //! Before OTel is initialized the global meter is a no-op, so calling these
 //! recorders without an endpoint configured is harmless.
 //!
@@ -623,7 +623,7 @@ pub fn record_confinement_telemetry(telemetry: &kaijutsu_confinement::Confinemen
 /// Process-wide LLM instruments, lazily bound to the global meter provider.
 ///
 /// Initialized on first use — which in practice is the first LLM call, well
-/// after `otel_layer` has installed the real provider, so the instruments bind
+/// after `try_otel_layer` has installed the real provider, so the instruments bind
 /// to the exporting meter rather than the startup no-op.
 static LLM_METRICS: LazyLock<LlmMetrics> =
     LazyLock::new(|| LlmMetrics::new(&global::meter("kaijutsu")));

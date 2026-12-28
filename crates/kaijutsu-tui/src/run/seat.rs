@@ -110,7 +110,7 @@ pub(super) async fn switch_seat(
         // The background round has this one and the view lands when it does.
         // The transcript draws a placeholder meanwhile
         // (`render::transcript_window`); the status row says why.
-        Ok(_) if feeds.hydrating.contains(&id) => app.note(hydrating_notice(app, id)),
+        Ok(_) if feeds.hydrating.contains_key(&id) => app.note(hydrating_notice(app, id)),
         // The transcript is the new context's own from the next frame, so
         // the switch has nothing to say about what is on screen.
         Ok(_) => app.clear_notice(),

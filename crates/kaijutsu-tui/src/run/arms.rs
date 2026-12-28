@@ -8,7 +8,6 @@ use anyhow::{Context, Result};
 use crossterm::style::Print;
 use crossterm::event::Event;
 use kaijutsu_client::ServerEvent;
-use kaijutsu_types::ContextId;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -26,7 +25,7 @@ use super::act::{Acted, act, handle_boards_key, handle_diagnostics_key, handle_p
 use super::overlay_io::{OverlayLanded, land_overlay};
 use super::asks_io::{AskLanded, AskReadFor, raise_card, spawn_ask_read, spawn_ask_work};
 use super::draw::{observe_beat_sync, present, rearm_beat_wake};
-use super::feeds::{Feeds, note_hydrate_failure, HydrateOutcome, abandon_rehydrate, adopt, land_rehydrate, rerun_if_stale, mark_activity, mark_turn_liveness, release_cold, start_hydrate};
+use super::feeds::{Feeds, note_hydrate_failure, HydrateOutcome, Hydrated, abandon_rehydrate, adopt, land_rehydrate, rerun_if_stale, mark_activity, mark_turn_liveness, release_cold, start_hydrate};
 use super::probe::ProbePanic;
 use super::seat::hydrating_notice;
 use super::suspend_client;
@@ -429,8 +428,13 @@ pub(super) fn on_refresh_joined(
 }
 
 /// A hot context's hydrate round answered.
-pub(super) fn on_hydrated(bridge: &KernelBridge, app: &mut App, feeds: &mut Feeds, frame: &mut Frame, context_id: ContextId, hydrated: HydrateOutcome) {
-    feeds.hydrating.remove(&context_id);
+pub(super) fn on_hydrated(bridge: &KernelBridge, app: &mut App, feeds: &mut Feeds, frame: &mut Frame, landed: Hydrated) {
+    let (context_id, round, hydrated) = landed;
+    // A stopped round's answer is dropped whole: it must not end or answer
+    // the round that replaced it.
+    if !feeds.finish_round(context_id, round) {
+        return;
+    }
     // A hydrate that worked ends the stage's error whether or not it is adopted.
     if let (HydrateOutcome::Fresh(Ok(_)), Some(stage)) = (&hydrated, app.overlay.stage_mut()) {
         stage.hydrate_succeeded(context_id);
@@ -719,7 +723,7 @@ mod tests {
             let bridge = KernelBridge::never_answers_for_test();
             let mut app = App::new("ann");
             let (mut frame, mut refresh) = (frame(), refresh_state());
-            let started = ServerEvent::TurnStarted { turn_id: kaijutsu_types::TurnId::new(), context_id: ContextId::new(), principal_id: PrincipalId::new() };
+            let started = ServerEvent::TurnStarted { turn_id: kaijutsu_types::TurnId::new(), context_id: kaijutsu_types::ContextId::new(), principal_id: PrincipalId::new() };
             on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(started)).await;
             assert!(app.overlay.picker().is_none());
         });

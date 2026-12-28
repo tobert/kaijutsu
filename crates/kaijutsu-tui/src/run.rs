@@ -474,8 +474,8 @@ async fn event_loop(
             joined = join_refresh(&mut ls.refresh.task), if ls.refresh.task.is_some() => {
                 on_refresh_joined(bridge, app, &mut wires.feeds, &mut ls, joined)?;
             }
-            Some((context_id, hydrated)) = wires.hydrated_rx.recv() => {
-                on_hydrated(bridge, app, &mut wires.feeds, &mut ls.frame, context_id, hydrated);
+            Some(landed) = wires.hydrated_rx.recv() => {
+                on_hydrated(bridge, app, &mut wires.feeds, &mut ls.frame, landed);
             }
             // Beat-driven redraw: re-armed from scheduled onset + period (not
             // actual_wake + period) so late wakes don't drift; skipped when idle.

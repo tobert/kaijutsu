@@ -153,6 +153,12 @@ impl KernelBridge {
     #[cfg(test)]
     pub(crate) fn never_answers_for_test() -> Self {
         let (actor, _cmds) = ActorHandle::never_answers_for_test();
+        Self::with_actor_for_test(actor)
+    }
+
+    /// The same over a handle the test made, so it can read what was asked.
+    #[cfg(test)]
+    pub(crate) fn with_actor_for_test(actor: ActorHandle) -> Self {
         Self { actor, parent: None, character: None, client_id: Uuid::nil(), quiet_calls: None }
     }
 
