@@ -614,6 +614,15 @@ async fn build_tool_definitions(
     Ok(tools)
 }
 
+/// Count `ToolLoaded` notification blocks in `context_id`.
+fn tool_loaded_count(documents: &SharedBlockStore, context_id: ContextId) -> usize {
+    documents.block_snapshots(context_id).map_or(0, |blocks| {
+        blocks.iter().filter(|b| {
+            b.notification.as_ref().is_some_and(|n| n.kind == kaijutsu_types::NotificationKind::ToolLoaded)
+        }).count()
+    })
+}
+
 /// Reporting depends on effective authority, not whether `done` was loaded
 /// into this request, nor on the special surface of a rotation signoff.
 pub(crate) async fn can_report_yield(kernel: &Kernel, context_id: ContextId, principal_id: PrincipalId) -> bool {
@@ -2371,7 +2380,7 @@ async fn run_llm_stream(
     turn_lease: &TurnLease,
 ) -> Result<TurnFlow, StreamFailure> {
     let TurnParams {
-        provider, documents, context_id, model_name, kernel, kernel_db, tools, mut after_block_id,
+        provider, documents, context_id, model_name, kernel, kernel_db, mut tools, mut after_block_id,
         system_prompt, max_output_tokens, context_window, stream_timeouts, tunables,
         conversation_cache, user_principal_id, provenance, mut tool_ctx, interrupt, origin,
         continuation_epoch, assist, mut selection_start,
@@ -2574,6 +2583,7 @@ async fn run_llm_stream(
     // A paused reply, last in `messages` while its continuation streams; the
     // continuation joins it, so the turn holds one reply as hydration does.
     let mut paused_reply: Vec<ContentBlock> = Vec::new();
+    let mut loaded_blocks = tool_loaded_count(&documents, context_id);
     'agentic: loop {
         if interrupt.cancel.is_cancelled() {
             stop_reason_out = TurnStopReason::Cancelled { immediate: true };
@@ -3803,6 +3813,21 @@ async fn run_llm_stream(
             deliver_live_input(&kernel, &documents, &kernel_db, &media_slots, context_id, turn_id, mailbox,
                 conversation_cache.media_cache(), &mut messages, &mut last_block_id,
                 &mut carried_input, Delivery::ToolRound).await?;
+        }
+        let current_loaded_blocks = tool_loaded_count(&documents, context_id);
+        if current_loaded_blocks > loaded_blocks {
+            loaded_blocks = current_loaded_blocks;
+            match build_tool_definitions(&kernel, context_id, user_principal_id).await {
+                Ok(rebuilt) => {
+                    mailbox.set_instruction_form(if rebuilt.iter().any(|tool| tool.name == SYSTEM_MESSAGES_TOOL) {
+                        InstructionForm::SystemMessagesTool
+                    } else {
+                        InstructionForm::SystemText
+                    });
+                    tools = rebuilt;
+                }
+                Err(e) => tracing::warn!(%context_id, "could not rebuild loaded tools mid-turn: {e}"),
+            }
         }
 
         // Each mutation is now journaled via journal_op — no explicit checkpoint needed.

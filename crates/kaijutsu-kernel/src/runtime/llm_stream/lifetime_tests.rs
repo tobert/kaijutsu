@@ -2514,6 +2514,42 @@ async fn a_request_carries_only_the_loaded_tools() {
     kernel.shutdown_runtime_worker().await.unwrap();
 }
 
+/// A tool loaded via `kj tool load` during step 1 is offered on step 2 of the same turn.
+#[tokio::test]
+async fn a_tool_loaded_mid_turn_is_offered_on_the_next_step() {
+    let script = vec![
+        vec![
+            StreamEvent::ToolUse {
+                id: "load-read".into(),
+                name: "shell".into(),
+                input: serde_json::json!({"command": "kj tool load 'read'"}),
+                signature: None,
+            },
+            done("tool_use"),
+        ],
+        text_reply("done"),
+    ];
+    let (mock, tools) = MockClient::new("").with_scripted_stream(script).recording_tools();
+    let (kernel, context, requester, _actor, _dispatcher) = shell_turn_fixture(mock, false).await;
+    answer_held_turn(&kernel, context, requester, true).await;
+
+    let blocks = kernel.blocks().block_snapshots(context).unwrap();
+    let loaded = crate::mcp::loaded::loaded_set(&blocks);
+    assert!(
+        loaded.iter().any(|(_, tool)| tool == "read"),
+        "step 1 must have loaded `read`, loaded={loaded:?}, errors={:?}",
+        blocks.iter().filter(|b| b.kind == BlockKind::Error || b.role == Role::Tool).map(|b| &b.content).collect::<Vec<_>>()
+    );
+    let calls = tools.lock().clone();
+    assert_eq!(calls.len(), 2, "expected 2 requests, got {calls:?}");
+    assert_eq!(calls[0], vec!["shell".to_string()]);
+    assert!(
+        calls[1].contains(&"read".to_string()) && calls[1].contains(&"shell".to_string()),
+        "step 2 must offer newly loaded `read` alongside `shell`, got {:?}", calls[1]
+    );
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
 /// A context bound to tools with none loaded (one made before loading
 /// existed) refuses its turn and says how to recover.
 #[tokio::test]
