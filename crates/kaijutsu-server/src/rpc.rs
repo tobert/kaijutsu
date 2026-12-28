@@ -2329,12 +2329,14 @@ impl kernel::Server for KernelImpl {
                                 }
                             };
                             match msg.payload {
+                                // A skipped event says nothing about the callbacks, so it leaves the
+                                // failure streak alone.
                                 // A session's pushes go only to its typists' subscriptions.
                                 EditorFlow::StateChanged { ref typists, .. }
                                 | EditorFlow::Closed { ref typists, .. }
                                     if !typists.contains(&conn_principal) =>
                                 {
-                                    true
+                                    continue
                                 }
                                 EditorFlow::StateChanged { session_id, ref state, .. } => {
                                     let mut req = callback.on_editor_state_request();
@@ -2350,7 +2352,7 @@ impl kernel::Server for KernelImpl {
                                 EditorFlow::OpenRequested { principal, .. }
                                     if principal != conn_principal || cannot_pop_editors =>
                                 {
-                                    true
+                                    continue
                                 }
                                 EditorFlow::OpenRequested { session_id, ref state, .. } => {
                                     let mut req = callback.on_editor_open_request();
@@ -2366,7 +2368,7 @@ impl kernel::Server for KernelImpl {
                                         || origin == Some(conn_session)
                                         || cannot_take_register_writes =>
                                 {
-                                    true
+                                    continue
                                 }
                                 EditorFlow::RegisterWrite { seq, ref write, .. } => {
                                     let mut req = callback.on_register_write_request();

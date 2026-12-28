@@ -944,6 +944,9 @@ fn a_subscriber_whose_editor_callbacks_keep_failing_is_disconnected() {
         assert!(failing.list_contexts().await.is_ok(), "a short run of failures is tolerated");
 
         tokio::time::sleep(Duration::from_secs(16)).await;
+        // The bridge skips a client's own register write. That is not a
+        // delivery, so it must not end the run of failures.
+        failing.registers_put(&[reg_write(kaijutsu_types::editor::RegisterWriteKind::Yank, "own\n")]).await.unwrap();
         driver.editor_keys(session, "iB<Esc>").await.unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
