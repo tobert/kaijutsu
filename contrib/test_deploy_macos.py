@@ -3,10 +3,13 @@
 
 import builtins
 import importlib.util
+import io
+import json
 from pathlib import Path
 import plistlib
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -66,7 +69,8 @@ class CutoverTests(unittest.TestCase):
             db.close()
         self.module = mac
         self.enterContext(patch.object(mac, 'verify_data'))
-        self.enterContext(patch.object(builtins, 'print'))
+        self.out = self.enterContext(patch.object(sys, 'stdout', io.StringIO()))
+        self.err = self.enterContext(patch.object(sys, 'stderr', io.StringIO()))
         self.events, self.gate_bad, self.deploy = [], False, True
         self.status = dict(quiesced=False, quiesce_reason=None, quiesced_by_caller=False, turns_in_flight=0, asks_pending=0)
         def record(name, result=None):
@@ -91,7 +95,8 @@ class CutoverTests(unittest.TestCase):
         return [index for index, (kind, args) in enumerate(self.events)
                 if kind == 'kj' and args[:len(prefix)] == prefix]
 
-    def kj(self, stage, context, *args):
+    def kj(self, stage, context, *args, client='kjc'):
+        self.assertEqual(client, 'kjc')
         self.events.append(('kj', args))
         if args[:2] == ('context', 'info'):
             return dict(label=args[2], context_id='c' * 32, performer='d' * 32)
@@ -116,11 +121,19 @@ class CutoverTests(unittest.TestCase):
                                        guardian=guardian, source='context', status='ok')])
         raise AssertionError(f'unexpected kj {args}')
 
+    def test_preview_warns_before_an_old_auth_database_stops_the_rehearsal(self):
+        with patch.object(mac.check, 'migrated_schemas', side_effect=RuntimeError('old schema')):
+            with self.assertRaisesRegex(RuntimeError, 'old schema'):
+                mac.cutover(self.stage, self.home, 'probe', 'console', 'console', False)
+        self.assertIn('credentials.role', self.err.getvalue())
+        self.assertFalse(self.calls(('system', 'quiesce')))
+
     def test_preview_then_deploy_orders_the_cutover(self):
         self.deploy = False
-        printer = self.enterContext(patch.object(builtins, 'print'))
         self.cutover()
-        self.assertTrue(printer.called, 'the dry run must print the plan')
+        self.assertIn('set-key-role', self.err.getvalue())
+        self.assertIn('enroll-agent-key', self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue())['revision'], 'a' * 40)
         self.assertFalse({'stop', 'start', 'reseed', 'input'} & {k for k, _ in self.events})
         self.assertFalse(self.calls(('system', 'quiesce')) or self.calls(('system', 'resume')))
         self.assertEqual(self.installed.read_text(), 'installed server\n')

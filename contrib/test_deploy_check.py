@@ -93,6 +93,7 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         self.reply('system-ps', [self.probe])
         self.reply('context-info-console', dict(context_id='c' * 32, performer='d' * 32, label='console'))
         self.image = self.enterContext(patch.object(check, 'running_image', return_value=self.previous))
+        self.err = self.enterContext(patch.object(sys, 'stderr', io.StringIO()))
 
     def reply(self, name, value):
         (self.stage / name).write_text(json.dumps(value))
@@ -112,6 +113,32 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         with patch.object(sys, 'argv', argv), patch.object(sys, 'stdout', io.StringIO()) as out:
             check.main()
             return out.getvalue().strip()
+
+    def test_prepare_warns_about_missing_key_roles_without_changing_the_pin(self):
+        db = sqlite3.connect(self.data / 'auth.db')
+        db.execute("INSERT INTO credentials VALUES ('private-key-label')")
+        db.commit()
+        db.close()
+        before = check.database_pin(self.data)
+        pin = self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc)
+        self.assertEqual(pin, check.digest(self.stage / 'deployment.json'))
+        warning = self.err.getvalue()
+        for step in ('credentials.role', 'last-migrations', 'set-key-role', 'enroll-agent-key', 'kjc'):
+            self.assertIn(step, warning)
+        self.assertNotIn('private-key-label', warning)
+        self.assertEqual(check.database_pin(self.data), before)
+        self.cli('hold', pin)
+        self.assertEqual(self.err.getvalue(), warning)
+
+    def test_prepare_recognizes_a_role_column_in_the_wal_even_if_every_role_is_unknown(self):
+        db = sqlite3.connect(self.data / 'auth.db')
+        self.addCleanup(db.close)
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute("ALTER TABLE credentials ADD COLUMN role TEXT NOT NULL DEFAULT 'unknown'")
+        db.execute("INSERT INTO credentials (name) VALUES ('example')")
+        db.commit()
+        self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc)
+        self.assertEqual(self.err.getvalue(), '')
 
     def test_operator_command_sequence(self):
         pin = self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc)
@@ -419,6 +446,7 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         self.enterContext(patch.object(check, 'ISOLATE', ()))
         with self.assertRaises(check.subprocess.CalledProcessError):
             check.prepare(self.stage, self.data, self.rc, 'probe', 'console', [], 'not-the-root')
+        self.assertIn('credentials.role', self.err.getvalue())
         self.assertFalse((self.stage / 'deployment.json').exists())
 
     def test_changed_auth_schema_and_active_restart_block_recovery(self):

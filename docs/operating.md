@@ -131,10 +131,17 @@ An enrolled key may run only: `session attach`, `context create <own>`,
 else there is refused. `remove-key`, `add-key --rebind`, or `set-key-role`
 ends enrollment.
 
-On the first upgrade across input authority, keys start `unknown` and
-unenrolled: run `list-keys`, `set-key-role ... user --as '<root>'` for keys
-the person types with, and `enroll-agent-key` for each bridge key before
-releasing the deployment hold.
+On the first upgrade across input authority, `prepare` and the macOS
+preview warn if `auth.db` lacks `credentials.role`. This server refuses
+that schema. First [convert a stopped copy](#a-database-too-old-to-open).
+The conversion gives existing keys the role `unknown` and enrolls none.
+
+After installation, keep the hold. Before `kjc` probes the new server,
+run `list-keys` with the installed `kaijutsu-server`. Run
+`set-key-role '<fingerprint>' user --as '<root>'` for keys the person
+types with and `enroll-agent-key` for each verified bridge key. Confirm
+the rights with `list-keys`. The warning checks only the column, not
+whether any key has the right role.
 
 ### Stored objects
 
@@ -173,7 +180,12 @@ state directories).
   `~/bin/kaijutsu-server` as `local.kaijutsu-server` (logs in
   `~/Library/Logs/kaijutsu-server.log`). Upgrade via
   `python3 contrib/deploy-macos.py --context '<probe>' --migrate-as '<console>' --deploy`
-  (omit `--deploy` to preview). On failure follow
+  (omit `--deploy` to preview). If the preview warns about missing key
+  roles, `--migrate-as` fails on the copy before taking a hold. Use
+  `launchctl`, not `systemctl`, to stop the service for conversion.
+  The tool probes immediately after startup. If the new server is running
+  but `kjc` reports `context not found`, check [key roles and enrollment](#agent-key-enrollment)
+  before releasing the hold. For a failed start follow
   [database recovery precautions](../contrib/deploy-check.md#failed-startup-or-changed-schema).
 - **Rootless Podman:** `contrib/kaijutsu.container` runs
   `localhost/kaijutsu:dev` (UID/GID 10001, `--read-only`, `--cap-drop=all`,

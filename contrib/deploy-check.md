@@ -43,6 +43,15 @@ are pinned. Review `deployment.json`, including
 the running image, client hashes and rc differences. Record the printed
 SHA-256 outside the stage as `pin`. Keep the entire stage for recovery.
 
+If `auth.db` lacks `credentials.role`, `prepare` warns on stderr before
+it tests a migration. This server refuses the old schema. Even if you
+get a pin without `--migrate-as`, stop before `hold` and follow
+[the copy conversion procedure](../docs/operating.md#a-database-too-old-to-open).
+A conversion changes the schema and invalidates the old plan. A converted
+database can have a role column with every key still `unknown`. The checker
+looks for the column, not the key values, and never assigns roles or
+enrolls keys.
+
 A candidate that migrates the databases changes the schema that `after`
 and `release` read. Pass `--migrate-as 'console'`, naming the root
 character, to predict it. `prepare` copies both databases into the stage
@@ -86,10 +95,11 @@ A failed check exits nonzero. Read the error and inspect pending work with
    includes the databases, WALs and rollback journals. SQLite rebuilds its
    shared memory index.
 4. Install the verified candidate, reseed without force, inspect the report
-   and start. If the previous kernel had no key roles, set them before
-   step 5, or every `kjc` probe fails with `context not found`: see
-   [the first start with input authority](../docs/operating.md#agent-key-enrollment). The rc comparison covers additions and paths that differ from
+   and start. The rc comparison covers additions and paths that differ from
    defaults. Review retired and protected entries in the reseed report.
+   On the first upgrade across input authority, keep the hold while you
+   [assign key roles and enroll bridge keys](../docs/operating.md#agent-key-enrollment)
+   by hand. Otherwise the `kjc` probes in step 5 can fail with `context not found`.
 5. Once reachable, run `python3 'contrib/deploy_check.py' after "$stage" "$pin"`.
    The running image must now match the candidate. Check the journal for
    restarts. Run `python3 'contrib/deploy_check.py' release "$stage" "$pin"`

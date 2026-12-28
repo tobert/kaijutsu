@@ -6,7 +6,6 @@ ships (move lasting narrative to [devlog.md](devlog.md)).
 
 ## Release blockers
 
-- **Deploy tools stop on first upgrade across input authority.** `contrib/deploy_check.py after` and `contrib/deploy-macos.py` probe with `kjc` while keys are still role `unknown`, failing with `context not found` ([operating.md](operating.md#agent-key-enrollment)). Have `prepare` and macOS preview report missing key roles and name the step.
 - **Ask-less held-drift dismissal loses privacy after rotation or `--no-console`.** `is_held_private` (`runtime/console_assist.rs`) relies on the drift's ask; `reconcile_root_held_drifts` and failed `open_drift_ask` (`kj/drift.rs`) dismiss without an ask row. Needs a distinct marker.
 - **`kj wait <console>` cursors run over the redacted log.** A held drift released after a newer visible block sits before the cursor; `approval_drift_blocks` lacks an index on `block_id`.
 - **`kj session attach` returns another agent's live binding.** The early return in `kj/session.rs` skips `binding_is_own` (unlike `show`/`list`).

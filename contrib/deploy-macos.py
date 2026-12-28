@@ -123,8 +123,8 @@ def cutover(stage, home, context, console, migrate_as, deploy):
         return owner, gate['guardians']
 
     files, previous = pins(), digest(binary)
+    before = check.schemas(data, warn_missing_roles=True)
     live = identity(None)
-    before = check.schemas(data)
     changes = check.rc_changes(server, rc)
     expected = check.migrated_schemas(stage, data, migrate_as, before, isolate=SANDBOX) if migrate_as else before
     plan = dict(revision=(stage / 'COMMIT').read_text().strip(), files=files, previous=previous,
