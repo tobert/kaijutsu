@@ -3744,6 +3744,48 @@ mod tests {
             .operation_id
     }
 
+    #[tokio::test]
+    async fn brief_operation_wait_reports_the_exit_without_replaying_the_command_or_output() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("wait-brief"), None, principal);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(context, binding).await.unwrap();
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        let id = running_operation(&d, context, principal);
+        let command = format!("kj wait --operation '{id}' --timeout 0");
+        let brief = format!("{command} --brief");
+        let poll = broker.call_tool(call(&brief), &cc, CancellationToken::new()).await.unwrap();
+        assert!(!poll.is_error, "{}", streams_of(&poll));
+        let body = body_of(&poll);
+        assert_eq!(body["data"]["status"], "running", "{body}");
+        assert_eq!(body["data"]["timed_out"], true);
+        assert!(body["data"]["state"]["envelope"].is_null());
+        assert!(!body.to_string().contains("sleep 30"));
+
+        let mut envelope = kaijutsu_types::shell_envelope::ShellEnvelope::new(
+            kaijutsu_types::shell_envelope::ShellStatus::Error,
+        );
+        envelope.exit_code = Some(3);
+        envelope.stdout = "stdout-marker".repeat(1000);
+        envelope.stderr = "stderr-marker".into();
+        envelope.data = Some(serde_json::json!({"nested-marker":true}));
+        d.kernel().shell_operations().complete(&id, envelope).unwrap();
+        let result = broker.call_tool(call(&brief), &cc, CancellationToken::new()).await.unwrap();
+        let body = body_of(&result);
+        assert_eq!(body["exit_code"], 0, "the wait itself succeeded: {body}");
+        assert_eq!(body["data"]["id"], id);
+        assert_eq!(body["data"]["status"], "done");
+        assert_eq!(body["data"]["state"]["envelope"]["status"], "error");
+        assert_eq!(body["data"]["state"]["envelope"]["exit_code"], 3);
+        assert!(streams_of(&result).contains("error, exit 3"));
+        assert!(!body.to_string().contains("-marker"));
+        assert!(!body.to_string().contains("sleep 30"));
+        let full = broker.call_tool(call(&command), &cc, CancellationToken::new()).await.unwrap();
+        assert_eq!(body_of(&full)["data"]["state"]["envelope"]["stdout"], "stdout-marker".repeat(1000));
+    }
+
     /// A `kj wait` inside a shell call with a short `timeout_ms` must return
     /// its status cleanly, not be killed by the shell harness. The outer shell
     /// timeout is a budget for the wait to finish inside, not a failure.

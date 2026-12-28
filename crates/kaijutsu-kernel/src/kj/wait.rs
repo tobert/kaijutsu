@@ -114,6 +114,9 @@ pub(crate) struct WaitArgs {
     /// Wait for this shell operation to finish, including any approval wait.
     #[arg(long, conflicts_with_all = ["ask", "job", "since"])]
     operation: Option<String>,
+    /// With --operation, report status and exit code without command text, output or notices. Omit to read the full receipt.
+    #[arg(long, requires = "operation", conflicts_with_all = ["ask", "job", "from", "topic", "on", "timer", "since", "adaptive", "include", "max_blocks", "max_bytes"])]
+    brief: bool,
     /// Wait for this ask's decision.
     #[arg(long, conflicts_with_all = ["operation", "job", "since"])]
     ask: Option<String>,
@@ -213,12 +216,18 @@ fn truncate_at_bytes(s: &str, max: usize) -> (&str, bool) {
 
 /// A finished operation's outcome for the text of `kj wait --operation`:
 /// ` (<status>, exit <code>)` and then each nonempty stream, keeping its last
-/// `max_bytes`, where a run's verdict and final error are. The full envelope
-/// stays in the structured data.
-fn operation_outcome(envelope: &kaijutsu_types::shell_envelope::ShellEnvelope, max_bytes: usize) -> String {
+/// `max_bytes`, where a run's verdict and final error are. A brief wait
+/// omits both streams from text and structured data.
+fn operation_outcome(envelope: &kaijutsu_types::shell_envelope::ShellEnvelope, max_bytes: Option<usize>) -> String {
     let status = envelope.status.as_str();
     let exit = envelope.exit_code.map_or_else(|| "no exit code".to_string(), |c| format!("exit {c}"));
     let mut out = format!(" ({status}, {exit})");
+    let Some(max_bytes) = max_bytes else {
+        if envelope.warning.is_some() || envelope.error.is_some() {
+            out.push_str("; read the full receipt for diagnostics");
+        }
+        return out;
+    };
     for (name, text) in [("stdout", &envelope.stdout), ("stderr", &envelope.stderr)] {
         if text.is_empty() {
             continue;
@@ -625,15 +634,30 @@ impl KjDispatcher {
                     Ok(None) => return KjResult::Err(format!("kj wait: operation {id} not found in context {context_id}")),
                     Err(e) => return KjResult::Err(format!("kj wait: {e}")),
                 };
-                let mut value = serde_json::json!(state);
-                let notifications = match crate::runtime::completion_notice::operation_summaries(&self.kernel_db().lock(), id) {
-                    Ok(notices) => notices,
-                    Err(error) => return KjResult::Err(format!("kj wait: could not read completion notifications: {error}")),
+                let retention_error = self.kernel().shell_operations().retention_error(
+                    &crate::shell_operations::RetentionKey::Operation(id.clone()));
+                let value = if args.brief {
+                    // Project before serialization. A command can itself have returned
+                    // a full receipt, including its own structured output.
+                    serde_json::json!({
+                        "receipt": {"ask_id": state.receipt.ask_id},
+                        "has_retention_error": retention_error.is_some(),
+                        "envelope": state.envelope.as_ref().map(|e| serde_json::json!({
+                            "status": e.status, "exit_code": e.exit_code, "did_spill": e.did_spill,
+                            "has_warning": e.warning.is_some(), "has_error": e.error.is_some(),
+                        })),
+                    })
+                } else {
+                    let mut value = serde_json::json!(state);
+                    let notifications = match crate::runtime::completion_notice::operation_summaries(&self.kernel_db().lock(), id) {
+                        Ok(notices) => notices,
+                        Err(error) => return KjResult::Err(format!("kj wait: could not read completion notifications: {error}")),
+                    };
+                    value["notifications"] = serde_json::json!(notifications);
+                    value["retention_error"] = serde_json::json!(retention_error);
+                    value
                 };
-                value["notifications"] = serde_json::json!(notifications);
-                value["retention_error"] = serde_json::json!(self.kernel().shell_operations().retention_error(
-                    &crate::shell_operations::RetentionKey::Operation(id.clone())));
-                outcome = state.envelope.as_ref().map(|e| operation_outcome(e, args.max_bytes));
+                outcome = state.envelope.as_ref().map(|e| operation_outcome(e, (!args.brief).then_some(args.max_bytes)));
                 ("operation", id.clone(), state.completed_at.is_some(), value)
             } else {
                 let id = kaish_kernel::scheduler::JobId(args.job.expect("one work selector"));
@@ -653,6 +677,9 @@ impl KjDispatcher {
                 let mut message = format!("{kind} {id}: {status}");
                 if settled && let Some(outcome) = outcome {
                     message.push_str(&outcome);
+                }
+                if args.brief && state["has_retention_error"] == true {
+                    message.push_str("\nCould not retain the outcome. Read the full receipt before retrying.");
                 }
                 if timed_out {
                     message.push_str("\nTimeout reached.");
@@ -1951,6 +1978,41 @@ mod tests {
         assert!(!text.contains(&"x".repeat(30)), "truncates at --max-bytes: {text}");
         assert!(text.contains("the last 20 of"), "says it truncated: {text}");
         assert_eq!(data_of(&result)["status"], "done", "the wait itself settled");
+    }
+
+    #[test]
+    fn brief_is_only_for_operation_waits_and_excludes_output_options() {
+        let help = WaitArgs::try_parse_from(["--help"]).unwrap_err().to_string();
+        assert!(help.contains("--brief") && help.contains("without command text"), "{help}");
+        assert!(WaitArgs::try_parse_from(["--brief"]).is_err());
+        for (flag, value) in [("--on", "@actors"), ("--from", "worker"), ("--topic", "topic"),
+            ("--ask", "id"), ("--job", "1"), ("--timer", "1"), ("--since", "cursor")]
+        {
+            assert!(WaitArgs::try_parse_from(["--brief", flag, value]).is_err(), "{flag}");
+        }
+        assert!(WaitArgs::try_parse_from(["--brief", "--operation", "id", "--max-bytes", "12"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn brief_operation_wait_never_infers_success_from_a_missing_exit_code() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("wait-no-exit"), None, principal);
+        let receipt = register_operation(&d, context, principal, "probe");
+        let mut envelope = kaijutsu_types::shell_envelope::ShellEnvelope::new(
+            kaijutsu_types::shell_envelope::ShellStatus::Error,
+        );
+        envelope.error = Some("diagnostic-marker".into());
+        d.kernel().shell_operations().complete(&receipt.operation_id, envelope).unwrap();
+        let result = d.dispatch(&[
+            s("wait"), s("--operation"), receipt.operation_id, s("--brief"), s("--timeout"), s("0"),
+        ], &caller_with_context(context)).await;
+        assert!(result.message().contains("error, no exit code"), "{}", result.message());
+        assert!(result.message().contains("read the full receipt"));
+        let data = data_of(&result);
+        assert_eq!(data["state"]["envelope"]["has_error"], true);
+        assert!(data["state"]["envelope"]["exit_code"].is_null());
+        assert!(!data.to_string().contains("diagnostic-marker"));
     }
 
     #[tokio::test]

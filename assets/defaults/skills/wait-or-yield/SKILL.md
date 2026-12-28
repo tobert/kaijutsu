@@ -63,6 +63,8 @@ If a peer's client is live but a promised reply is late, check for a pending dec
 
 For a short follow-up, request `run_in_background: true` and `wake_on_completion: true` together on the shell call. Save the operation id. A wake signals that a receipt is available; use `kj wait --operation '<id>'` to read it. A gate or an expired continuation can leave a job without a wake.
 
+If `kj wait --help` lists `--brief`, use `kj wait --operation '<id>' --brief` when the exit code is enough. The wait can finish successfully even if the command failed. Read the same receipt without `--brief` for logs, warnings or an unknown outcome.
+
 If the connection breaks after submission, mark the outcome unknown. Check the original operation, the receiving worker's acknowledgment and the resulting state before authorizing a retry. If a side effect cannot be ruled out, hand the decision to its owner. A new turn, reconnect or stale cursor does not start a new attempt.
 
 ## Token-efficient waiting and overnight runs

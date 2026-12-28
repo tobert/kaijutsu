@@ -25,6 +25,15 @@ short peek, or `--timeout 0` to poll once: a wait that reaches its timeout
 reports the operation's status (`running`) and exits 0, not an error.
 `kj wait --ask '<id>'` reports the approval decision, not the command outcome.
 
+For a long build, use `kj wait --operation '<id>' --brief` to check the
+outcome without bringing the command, logs, nested data or notifications
+back into the conversation. In JSON, `status: done` means the wait has
+settled. Check `state.envelope.status` and `state.envelope.exit_code` for
+the command. A missing exit code does not mean success. The last ask ID
+in `state.receipt.ask_id` need not still be pending. If you see a warning,
+an error or a retention problem, repeat the wait without `--brief` for the
+full receipt. Neither read consumes the result or repeats the command.
+
 That deadline clamp applies to local foreground `shell` calls, where the local
 watchdog enforces `timeout_ms`. On an execution-bound context, `KernelKj`
 commands have no local watchdog; workspace programs are bounded by the remote
