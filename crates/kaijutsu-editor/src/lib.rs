@@ -3061,6 +3061,11 @@ mod tests {
             );
         }
 
+        #[test]
+        fn a_charwise_delete_across_a_line_break_converges() {
+            converge("kvjd");
+        }
+
         /// The editor keeps no clipboard register, so `"+` and `"*` yank and
         /// delete as no register does.
         #[test]

@@ -2469,7 +2469,7 @@ impl Kernel {
                 // text if the flush fails or is skipped.
                 let fp = update.path.as_str();
                 let mark_err = self
-                    .mark_closed_files(update.saved.then_some(fp), &update.quit)
+                    .mark_closed_files(&update.quit)
                     .err()
                     .map(|e| format!("editor keys: before close: {e}"));
                 let refused = if mark_err.is_none() && update.saved {
@@ -2576,23 +2576,16 @@ impl Kernel {
     }
 
     /// Mark what a closed session leaves unsaved, before its pins are
-    /// released: the file it `saved`, the ones it rolled back, and any other
-    /// loaded file whose buffer holds text disk does not. The last are files
-    /// `quit` detached from without a rollback, where the closing batch's own
-    /// edit stays on the block. A failure does not stop the remaining marks;
-    /// the first one is returned.
-    fn mark_closed_files(&self, saved: Option<&str>, quit: &crate::editor::QuitReport) -> Result<(), String> {
+    /// released: every loaded file whose buffer holds text disk does not. That
+    /// covers a file the close is about to flush, one it rolled back past what
+    /// disk holds, and one `quit` detached from without a rollback, where the
+    /// closing batch's own edit stays on the block. A buffer equal to disk gets
+    /// no marker, which a refused flush would leave behind as a swap. A failure
+    /// does not stop the remaining marks; the first one is returned.
+    fn mark_closed_files(&self, quit: &crate::editor::QuitReport) -> Result<(), String> {
         let mut result = Ok(());
         for path in &quit.loaded {
-            let changed = saved == Some(path.as_str()) || quit.rolled_back.contains(path);
-            let marked = if changed {
-                self.file_cache
-                    .mark_dirty(path)
-                    .map_err(|e| format!("failed to mark {path} dirty: {e}"))
-            } else {
-                self.editor_mark_edited(path)
-            };
-            result = result.and(marked);
+            result = result.and(self.editor_mark_edited(path));
         }
         result
     }
@@ -2732,7 +2725,7 @@ impl Kernel {
         }
         // Any close deletes the session's recovery record.
         report.recovery_error = report.recovery.and_then(|rid| self.delete_editor_recovery(rid));
-        let mark_err = self.mark_closed_files(None, &report).err().map(|e| format!("editor quit: {e}"));
+        let mark_err = self.mark_closed_files(&report).err().map(|e| format!("editor quit: {e}"));
         // Release pins taken when each file loaded.
         for fp in &report.loaded {
             self.file_cache.unpin(fp, id.as_u64());
@@ -3653,6 +3646,17 @@ mod tests {
                 assert!(marked(), "{peer}/{close}: the kept edit has no swap marker");
             }
         }
+    }
+
+    /// `ZZ` on an untouched buffer whose flush is refused leaves no swap
+    /// marker: there is nothing to recover.
+    #[tokio::test]
+    async fn a_refused_close_of_an_unchanged_buffer_leaves_no_marker() {
+        let me = kaijutsu_types::PrincipalId::system();
+        let (kernel, _dir) = kernel_with_readonly_fs(b"hello").await;
+        let (id, _) = kernel.editor_open("/mem/note.txt").await.unwrap();
+        let _ = kernel.editor_keys(id, "ZZ", me).await;
+        assert!(kernel.kernel_db().lock().list_dirty_file_buffers().unwrap().is_empty());
     }
 
     /// Moving the cursor in an unchanged buffer leaves no swap marker.

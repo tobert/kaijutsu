@@ -632,6 +632,7 @@ A player's text registers are shared through the kernel's register store: compos
 
 - **`registers_put` holds the editor sessions lock across one synchronous SQLite write.**
 - **A pushed write can be applied twice.** A client that takes the kernel's copy after a refusal, lost events or `:regpull` can then receive the push of a write the copy already holds; a delete shifts its ring twice. `registersGet` would need a sequence number.
+- **A reconnect does not refresh the registers.** A client that was disconnected while another wrote a register keeps its older copy until `:regpull`; lost events already trigger a refresh (`tui/src/run/arms.rs`).
 - **Macros do nothing.** `EditorCore` drops modalkit's macro actions, so `q` and `@` record and replay nothing.
 - **A `ZZ` whose flush fails drops the batch's yank** from the reply.
 - **A join whose load fails after the path resolved leaves the path in the list.**

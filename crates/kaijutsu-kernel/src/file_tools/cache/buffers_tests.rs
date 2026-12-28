@@ -329,6 +329,25 @@ async fn rolling_back_after_the_write_reached_disk_leaves_the_buffer_unsaved() {
     assert!(cold.swap_recovered(path));
 }
 
+/// A recovered buffer that settles as equal to disk is no swap any more: with
+/// its marker gone there is nothing to acknowledge, and writes go through.
+#[tokio::test]
+async fn a_recovered_buffer_that_settles_is_no_longer_a_swap() {
+    let (vfs, blocks, db, cache) = setup().await;
+    let path = "/work/settled.md";
+    dirty(&vfs, &cache, path, "disk", "disk").await;
+    let cold = restart(cache, &blocks, &vfs, &db);
+    assert_eq!(cold.try_read_content(path).await.unwrap(), "disk");
+    assert!(cold.swap_recovered(path), "precondition: recovered from its marker");
+
+    assert!(cold.settle_if_disk_matches(path).await.unwrap());
+    assert!(!marker(&cold, path));
+    cold.create_or_replace(path, "next", PrincipalId::system()).await.unwrap();
+    cold.mark_dirty(path).unwrap();
+    cold.flush_one(path).await.unwrap();
+    assert_eq!(vfs.read_all(p(path)).await.unwrap(), b"next");
+}
+
 #[tokio::test]
 async fn a_cold_recovery_with_a_matching_row_records_no_divergence() {
     let (vfs, blocks, db, cache) = setup().await;

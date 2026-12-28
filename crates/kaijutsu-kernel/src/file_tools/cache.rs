@@ -1073,6 +1073,8 @@ impl FileDocumentCache {
                     }
                     if entry.marks == marks {
                         entry.dirty = false;
+                        // No marker is left to acknowledge or discard.
+                        entry.swap_recovered = false;
                         None
                     } else {
                         Some((entry.context_id, entry.loaded_generation))
