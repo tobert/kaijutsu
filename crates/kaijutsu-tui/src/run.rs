@@ -82,8 +82,8 @@ struct Wires {
     draft_landed: mpsc::UnboundedReceiver<Landed>,
     /// Answers to our own editor keys and pastes ([`kaijutsu_client::editor_outbox`]).
     editor_landed: mpsc::UnboundedReceiver<editor_outbox::Landed>,
-    /// Register batches the kernel did not take ([`crate::register_outbox`]).
-    register_failed: mpsc::UnboundedReceiver<crate::register_outbox::Failed>,
+    /// What the register writer has to tell ([`crate::register_outbox`]).
+    register_failed: mpsc::UnboundedReceiver<crate::register_outbox::Report>,
 }
 
 /// Run the client until it quits, restoring the terminal on exit.
@@ -378,7 +378,7 @@ async fn event_loop(
                 }
             }
             Some(failed) = wires.register_failed.recv() => {
-                app.note(format!("{} register write(s) not shared with other clients: {}", failed.writes, failed.error));
+                crate::register_outbox::land(app, failed);
                 ls.frame.dirty = true;
             }
             Some(landed) = wires.draft_landed.recv() => {

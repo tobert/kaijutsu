@@ -274,6 +274,26 @@ mod tests {
         assert!(rows.iter().any(|(seq, r)| *seq == 2 && r.name == '0'), "the vi yank takes the next seq: {rows:?}");
     }
 
+    /// `"1yy` writes `"1` in the store and the table; `"2` stays.
+    #[tokio::test]
+    async fn a_vi_write_to_a_numbered_register_leaves_the_ring() {
+        let kernel = kernel_with_file().await;
+        let ann = PrincipalId::new();
+        kernel.registers_put(ann, None, &[line_delete("first\n"), line_delete("second\n")]).unwrap();
+        let (id, _) = kernel.editor_open(A).await.unwrap();
+        let mut sub = kernel.editor_flows().subscribe("editor.*");
+        kernel.editor_keys(id, "\"1yy", ann).await.unwrap();
+
+        let by_name = w(RegisterWriteKind::Named('1'), "alpha\n", RegisterShape::Linewise);
+        assert_eq!(published(&mut sub).await, [(ann, None, 3, by_name)]);
+        let cells = kernel.registers_get(ann).unwrap();
+        let held = |name| cells.iter().find(|c| c.name == name).map(|c| c.text.as_str());
+        assert_eq!((held('1'), held('2')), (Some("alpha\n"), Some("first\n")));
+        let rows = kernel.kernel_db().lock().editor_registers(ann).unwrap();
+        let row = |name| rows.iter().find(|(_, r)| r.name == name).map(|(seq, r)| (*seq, r.text.as_str()));
+        assert_eq!((row('1'), row('2')), (Some((3, "alpha\n")), Some((2, "first\n"))));
+    }
+
     /// The table refusing a vi batch's writes puts the store back as it was
     /// before the batch; the edit stands and the status line says why.
     #[tokio::test]

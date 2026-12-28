@@ -255,11 +255,10 @@ pub(super) async fn on_server_event(
             app.forget_turn_liveness();
             refresh.wanted = true;
             refresh.interval.reset_immediately();
-            let registers = match bridge.actor().registers_get().await {
-                Ok(cells) => app.compose.replace_registers(&cells),
-                Err(err) => Err(err.to_string()),
-            };
-            app.note(match registers {
+            // The register writer reads the kernel's copy once queued writes
+            // have landed; `register_outbox::land` says how it went.
+            app.send_register_writes();
+            app.note(match app.register_puts.refresh_after_lost_events(n) {
                 Ok(()) => format!("{n} kernel events lost; refreshing turn activity and registers"),
                 Err(err) => format!(
                     "{n} kernel events lost; refreshing turn activity; registers not refreshed: {err}"
@@ -618,13 +617,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_register_refresh_after_lost_events_is_shown() {
-        let bridge = KernelBridge::never_answers_for_test();
-        let mut app = App::new("player");
-        let (mut frame, mut refresh) = (frame(), refresh_state());
-        let lag = Err(tokio::sync::broadcast::error::RecvError::Lagged(3));
-        on_server_event(&bridge, &mut app, &mut frame, &mut refresh, lag).await;
-        let note = app.notice().unwrap_or_default();
-        assert!(note.contains("registers not refreshed"), "{note:?}");
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let bridge = KernelBridge::never_answers_for_test();
+                let mut app = App::new("player");
+                let (outbox, mut reports) = crate::register_outbox::spawn_local(bridge.actor().clone());
+                app.register_puts = outbox;
+                let (mut frame, mut refresh) = (frame(), refresh_state());
+                let lag = Err(tokio::sync::broadcast::error::RecvError::Lagged(3));
+                on_server_event(&bridge, &mut app, &mut frame, &mut refresh, lag).await;
+                crate::register_outbox::land(&mut app, reports.recv().await.expect("the read is reported"));
+                let note = app.notice().unwrap_or_default();
+                assert!(
+                    note.contains("3 kernel events lost") && note.contains("registers not refreshed"),
+                    "{note:?}"
+                );
+            })
+            .await;
     }
 
     #[tokio::test]

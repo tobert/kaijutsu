@@ -65,7 +65,8 @@ pub enum RegisterWriteKind {
     /// The unnamed register as a delete: it takes the text, and the delete
     /// ring takes it when it holds a line break, `"-` otherwise.
     Delete,
-    /// A named register `a`–`z`: it and the unnamed register take the text.
+    /// A register written by name (`a`–`z`, `1`–`9` or `-`): it and the
+    /// unnamed register take the text, and the delete ring does not shift.
     Named(char),
 }
 
@@ -79,11 +80,11 @@ pub struct RegisterWrite {
 
 impl RegisterWrite {
     /// Refuse a write a store cannot apply: a named write to anything but
-    /// `a`–`z`.
+    /// `a`–`z`, `1`–`9` or `-`.
     pub fn check(&self) -> Result<(), String> {
         match self.kind {
-            RegisterWriteKind::Named(c) if !c.is_ascii_lowercase() => Err(format!(
-                "register write names {c:?}; a named register is one of a-z"
+            RegisterWriteKind::Named(c) if !matches!(c, 'a'..='z' | '1'..='9' | '-') => Err(format!(
+                "register write names {c:?}; a write names one of a-z, 1-9 or -"
             )),
             _ => Ok(()),
         }

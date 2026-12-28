@@ -128,8 +128,7 @@ pub struct PendingKeys(Vec<TerminalKey>);
 /// vi's registers, moved from one [`EditorCore`] to the next so a yank or
 /// delete outlives the editor it was made in: the unnamed register, `"0`,
 /// the numbered delete ring `"1`–`"9`, the small delete `"-`, the named
-/// registers `"a`–`"z`, recorded macros, and the last `:` line and search
-/// pattern.
+/// registers `"a`–`"z`, and the last `:` line and search pattern.
 ///
 /// Only the registers move. The rest of modalkit's store belongs to one
 /// buffer: marks are keyed by a buffer id that every `EditorCore` shares, so
@@ -147,14 +146,17 @@ impl Registers {
     /// Apply a write another editor made, through the same put that editor
     /// used: a yank sets the unnamed register and `"0`; a delete sets the
     /// unnamed register and pushes the delete ring, or sets `"-` for text
-    /// without a line break; a named write sets that register and the
-    /// unnamed one. A write [`RegisterWrite::check`] refuses changes nothing.
+    /// without a line break; a named write sets that register (`a`–`z`,
+    /// `1`–`9` without shifting the ring, or `-`) and the unnamed one. A write [`RegisterWrite::check`] refuses changes nothing.
     pub fn apply(&mut self, write: &RegisterWrite) -> Result<(), String> {
         write.check()?;
         let (reg, flags) = match write.kind {
             RegisterWriteKind::Yank => (Register::Unnamed, RegisterPutFlags::NONE),
             RegisterWriteKind::Delete => (Register::Unnamed, RegisterPutFlags::DELETE),
-            RegisterWriteKind::Named(c) => (Register::Named(c), RegisterPutFlags::NONE),
+            RegisterWriteKind::Named(c) => (
+                stored_register(c).ok_or_else(|| format!("register write names {c:?}, which is not a register"))?,
+                RegisterPutFlags::NONE,
+            ),
         };
         self.0
             .put(&reg, cell_of(&write.text, write.shape), flags)
@@ -216,10 +218,9 @@ impl Registers {
     }
 
     /// Replace every text register with the snapshot's cell, and empty the
-    /// ones the snapshot does not name. A macro recorded in `"a`-`"z` is a
-    /// named register and is replaced with it; the last `:` line, the last
-    /// search pattern and the macro `@@` repeats stay. A name that is not a
-    /// text register, or one named twice, is refused before anything changes.
+    /// ones the snapshot does not name. The last `:` line and the last search
+    /// pattern stay. A name that is not a text register, or one named twice,
+    /// is refused before anything changes.
     pub fn replace_text(&mut self, cells: &[RegisterText]) -> Result<(), String> {
         for (i, c) in cells.iter().enumerate() {
             if !kaijutsu_types::editor::is_text_register(c.name) {
@@ -279,6 +280,20 @@ fn cell_of(text: &str, shape: RegisterShape) -> RegisterCell {
     RegisterCell::new(shape, EditRope::from(text))
 }
 
+/// Whether a put into `register` leaves its text nowhere but the unnamed
+/// register: neither a text register nor the black hole.
+fn keeps_no_text(register: &Register) -> bool {
+    !matches!(
+        register,
+        Register::Unnamed
+            | Register::Named(_)
+            | Register::LastYanked
+            | Register::RecentlyDeleted(_)
+            | Register::SmallDelete
+            | Register::Blackhole
+    )
+}
+
 /// A store's text registers at one moment, compared across a key to learn
 /// the write the key made.
 #[derive(PartialEq)]
@@ -302,14 +317,17 @@ impl TextRegisters {
         }
     }
 
-    /// The write that took `before` to `self`, tested in this order: a
+    /// The write that took `before` to `self`. `register` is the one the
+    /// key named, if it named one: a put by name is a write to it. Otherwise
+    /// the registers are compared, in this order: a
     /// named register changed to the unnamed register's text is a named
     /// write; `"0` changed to it is a yank; the ring or `"-` changed to it is
     /// a delete; the unnamed register changed to `"0`'s text is a yank, and
-    /// to any other text a delete. A register that changed without the
-    /// unnamed register following it was a macro being recorded, which is
-    /// not a text write.
-    fn write_since(&self, before: &TextRegisters) -> Option<RegisterWrite> {
+    /// to any other text a delete.
+    fn write_since(&self, before: &TextRegisters, register: Option<&Register>) -> Option<RegisterWrite> {
+        if let Some(write) = register.and_then(|r| self.write_by_name(before, r)) {
+            return Some(write);
+        }
         let write = |kind, cell: &RegisterCell| {
             Some(RegisterWrite { kind, text: cell.value.to_string(), shape: shape_of(cell.shape) })
         };
@@ -335,6 +353,37 @@ impl TextRegisters {
             return write(kind, &self.unnamed);
         }
         None
+    }
+}
+
+impl TextRegisters {
+    /// The by-name write to `register`, when that is what took `before` to
+    /// `self`: the register and the unnamed one hold the same text and no
+    /// other register changed. Comparing registers alone cannot tell this
+    /// from a delete or a yank, or see it when the register held the text.
+    fn write_by_name(&self, before: &TextRegisters, register: &Register) -> Option<RegisterWrite> {
+        let (name, now, was) = match *register {
+            Register::Named(c @ 'a'..='z') => {
+                let i = c as usize - 'a' as usize;
+                (c, &self.named[i], &before.named[i])
+            }
+            Register::RecentlyDeleted(i @ 0..=8) => (char::from(b'1' + i as u8), &self.ring[i], &before.ring[i]),
+            // A small delete puts text without a line break in `"-` too, and
+            // replaying it as a delete does the same.
+            Register::SmallDelete if self.small.value.get_lines() >= 1 => ('-', &self.small, &before.small),
+            _ => return None,
+        };
+        let ring_kept = (0..9).all(|i| *register == Register::RecentlyDeleted(i) || self.ring[i] == before.ring[i]);
+        let put = (now != was || self.unnamed != before.unnamed)
+            && *now == self.unnamed
+            && ring_kept
+            && self.yanked == before.yanked
+            && (name == '-' || self.small == before.small);
+        put.then(|| RegisterWrite {
+            kind: RegisterWriteKind::Named(name),
+            text: now.value.to_string(),
+            shape: shape_of(now.shape),
+        })
     }
 }
 
@@ -474,20 +523,39 @@ impl EditorCore {
             .registers
             .put(&Register::Unnamed, cell, RegisterPutFlags::NONE)
             .expect("the unnamed register accepts any text");
-        self.record_register_write(&before);
+        self.record_register_write(&before, None);
     }
 
     /// Take the writes to the text registers made since the last take,
-    /// oldest first: one per key that changed them (its last write, for a
-    /// key that wrote more than once), and one per [`yank`](Self::yank) that
+    /// oldest first: one per editor action that changed them (a key can run
+    /// more than one), and one per [`yank`](Self::yank) that
     /// changed them. Another store that [`Registers::apply`]s them in order
     /// holds the same text registers.
     pub fn take_register_writes(&mut self) -> Vec<RegisterWrite> {
         std::mem::take(&mut self.register_writes)
     }
 
-    fn record_register_write(&mut self, before: &TextRegisters) {
-        if let Some(write) = TextRegisters::of(&self.store.registers).write_since(before) {
+    /// Finish a yank or delete into a register the editor keeps no text for
+    /// (`"+`, `"*`) as one naming no register: modalkit sets only the unnamed
+    /// register, which no write can express to another store.
+    fn keep_as_unregistered(&mut self, action: &EditAction, before: &TextRegisters) {
+        let now = TextRegisters::of(&self.store.registers);
+        let changed = now.unnamed != before.unnamed;
+        let flags = match action {
+            EditAction::Yank(..) if changed || now.yanked != now.unnamed => RegisterPutFlags::NONE,
+            EditAction::Delete(..) if changed || (now.ring[0] != now.unnamed && now.small != now.unnamed) => {
+                RegisterPutFlags::DELETE
+            }
+            _ => return,
+        };
+        self.store
+            .registers
+            .put(&Register::Unnamed, now.unnamed, flags)
+            .expect("the unnamed register accepts any text");
+    }
+
+    fn record_register_write(&mut self, before: &TextRegisters, register: Option<&Register>) {
+        if let Some(write) = TextRegisters::of(&self.store.registers).write_since(before, register) {
             self.register_writes.push(write);
         }
     }
@@ -780,7 +848,6 @@ impl EditorCore {
         // offsets are char-indexed into the logical content, matching the
         // kernel block — not modalkit's trailing-newline'd rope.
         let before = strip_one_trailing_newline(&self.buffer.get_text());
-        let registers_before = TextRegisters::of(&self.store.registers);
         self.machine.input_key(key);
         // Actions taken out of the machine to read its edit sequence wait
         // here, ahead of anything the machine still holds.
@@ -848,8 +915,10 @@ impl EditorCore {
                 // While the bar is focused, edits go to `cmdline` — real
                 // command-line editing (insert, backspace, motion).
                 Action::Editor(ea) if self.cmdline_active => {
+                    let before = TextRegisters::of(&self.store.registers);
                     let ictx = (self.cmdline_group, &self.viewport, &ctx);
                     let _ = self.cmdline.editor_command(&ea, &ictx, &mut self.store);
+                    self.record_register_write(&before, ctx.get_register().as_ref());
                 }
                 Action::Editor(EditorAction::Edit(spec, target)) if is_paragraph_target(&target) => {
                     match target {
@@ -907,7 +976,6 @@ impl EditorCore {
         if let Some(op) = diff_op(&before, &after) {
             ops.push(op);
         }
-        self.record_register_write(&registers_before);
         ops
     }
 
@@ -1016,10 +1084,18 @@ impl EditorCore {
             self.pending_commands = Some(Err(msg));
             return;
         }
+        let before = TextRegisters::of(&self.store.registers);
         let ictx = (self.group, &self.viewport, ctx);
         // Editing errors (e.g. motion off the end) are non-fatal vim behavior,
         // not corruption — drop them, keep the buffer.
         let _ = self.buffer.editor_command(ea, &ictx, &mut self.store);
+        let register = ctx.get_register();
+        if let EditorAction::Edit(spec, _) = ea
+            && register.as_ref().is_some_and(keeps_no_text)
+        {
+            self.keep_as_unregistered(&ctx.resolve(spec), &before);
+        }
+        self.record_register_write(&before, register.as_ref());
     }
 
     /// Check that the last search pattern exists, compiles, and matches
@@ -2936,10 +3012,102 @@ mod tests {
             assert_eq!(regs.cell('"').map(|c| c.text), Some("kept\n".to_string()));
         }
 
+        /// A write that names `"1`–`"9` or `"-` replays into that register:
+        /// the delete ring does not shift.
         #[test]
-        fn apply_refuses_a_name_outside_a_to_z() {
+        fn a_write_to_a_numbered_or_small_delete_register_by_name_replays_in_place() {
+            for (keys, name) in [("\"1yy", '1'), ("\"3yy", '3'), ("\"2dd", '2'), ("\"-yy", '-')] {
+                let mut here = EditorCore::new("one\ntwo\nthree");
+                here.apply_keys("ddyy");
+                let mut there = Registers::default();
+                for w in &here.take_register_writes() {
+                    there.apply(w).unwrap();
+                }
+                here.apply_keys(keys);
+                let writes = here.take_register_writes();
+                assert_eq!(writes, [write(RegisterWriteKind::Named(name), "two\n", RegisterShape::Linewise)], "{keys}");
+                assert_eq!(Registers::targets(&writes[0]), vec![name], "{keys}");
+                there.apply(&writes[0]).unwrap();
+                assert_eq!(there.text_cells(), here.take_registers().text_cells(), "{keys}");
+            }
+        }
+
+        /// A store holding the writes so far, then `keys`: the writes `keys`
+        /// made, after checking the two stores hold the same text registers.
+        fn converge(keys: &str) -> Vec<RegisterWrite> {
+            let mut here = EditorCore::new("one\ntwo\nthree");
+            here.apply_keys("yyjddk");
+            let mut there = Registers::default();
+            for w in &here.take_register_writes() {
+                there.apply(w).unwrap();
+            }
+            here.apply_keys("j");
+            here.apply_keys(keys);
+            let writes = here.take_register_writes();
+            for w in &writes {
+                there.apply(w).unwrap();
+            }
+            assert_eq!(there.text_cells(), here.take_registers().text_cells(), "{keys}");
+            writes
+        }
+
+        #[test]
+        fn a_delete_into_a_named_register_converges_without_shifting_the_ring() {
+            assert_eq!(
+                converge("\"bdd"),
+                [write(RegisterWriteKind::Named('b'), "three\n", RegisterShape::Linewise)]
+            );
+        }
+
+        /// The editor keeps no clipboard register, so `"+` and `"*` yank and
+        /// delete as no register does.
+        #[test]
+        fn a_yank_or_delete_to_a_clipboard_register_is_a_yank_or_delete() {
+            for (keys, kind) in [
+                ("\"+yy", RegisterWriteKind::Yank),
+                ("\"*yy", RegisterWriteKind::Yank),
+                ("\"+dd", RegisterWriteKind::Delete),
+                ("\"*dd", RegisterWriteKind::Delete),
+            ] {
+                assert_eq!(converge(keys), [write(kind, "three\n", RegisterShape::Linewise)], "{keys}");
+            }
+        }
+
+        /// A by-name write of text its register already holds still sets the
+        /// unnamed register, and is not a delete.
+        #[test]
+        fn a_named_yank_of_held_text_replays_without_touching_the_ring() {
+            for (keys, name) in [("\"ayy", 'a'), ("\"1yy", '1')] {
+                let mut ed = EditorCore::new("one\ntwo");
+                ed.apply_keys(keys);
+                ed.apply_keys("jyyk");
+                ed.take_register_writes();
+                ed.apply_keys(keys);
+                assert_eq!(
+                    ed.take_register_writes(),
+                    [write(RegisterWriteKind::Named(name), "one\n", RegisterShape::Linewise)],
+                    "{keys}"
+                );
+            }
+        }
+
+        /// The editor has no macros: modalkit's record and replay actions are
+        /// dropped, so `"a`–`"z` hold only text and `replace_text` replaces
+        /// all of them. If this fails because macros now record, decide what
+        /// `replace_text` (`:regpull`) keeps and how a recording reaches the
+        /// other stores before changing the assertion.
+        #[test]
+        fn q_and_at_record_and_replay_no_macro() {
+            let mut ed = EditorCore::new("one\ntwo");
+            ed.apply_keys("qajq@a");
+            assert!(ed.take_register_writes().is_empty());
+            assert!(ed.take_registers().text_cells().is_empty());
+        }
+
+        #[test]
+        fn apply_refuses_a_name_that_no_write_can_name() {
             let mut regs = Registers::default();
-            for bad in ['A', '1', '"', '+'] {
+            for bad in ['A', '0', '"', '+'] {
                 assert!(regs.apply(&write(RegisterWriteKind::Named(bad), "x", RegisterShape::Charwise)).is_err());
             }
             assert!(regs.text_cells().is_empty(), "a refused write changes nothing");
@@ -3017,8 +3185,8 @@ mod tests {
             assert_eq!(ed.cursor(), "x\nk2\n".chars().count(), "the search pattern stays");
         }
 
-        /// The unnamed register can hold text no other register does (a
-        /// macro recorded over the register that held it); the snapshot
+        /// The unnamed register can hold text no other register does (the
+        /// register that held it was written by a row alone); the snapshot
         /// still carries it.
         #[test]
         fn replace_text_sets_an_unnamed_register_no_other_register_holds() {
