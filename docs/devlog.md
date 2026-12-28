@@ -1519,3 +1519,13 @@ RC, and skills (zero `kaijutsu.capnp` or SQLite schema/column changes):
   `review-by-counterexample`, and `wait-or-yield` with proactive worker
   `--migrate` rotation, worktree-private Cargo target handoff, reviewer-idle
   worktree discipline, and the tiered zero-polling / overnight wakeup ladder.
+
+## Structured data only on request (December 27)
+
+The November 19 rule dropped `[data]` when stdout already showed the same
+values, but a `kj` table never matches its handles, so every list and inspect
+verb still sent both. For `kj context info` the JSON was twice the size of the
+text. `ShellEnvelope::model_text` no longer adds `data`; `--json` prints it.
+The stored envelope and `$(kj ...)` iteration keep it. The MCP `shell` tool
+did the reverse and showed `data` in place of the text, which reduced
+`kj block read` to its metadata. It now shows the text too.

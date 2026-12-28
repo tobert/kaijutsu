@@ -3,8 +3,8 @@
 //! A drop keeps every turn's shape. Media leaves the child, with a stub if
 //! a cached summary is available. Thinking leaves except in the last turn.
 //! A tool result stays paired with its call but loses its bulk. A shell result keeps the
-//! bracketed fact lines a model reads (`[exit 1]`, `[cwd now ...]`, small
-//! `[data]`), with one `[dropped: ...]` line in place of its output. A JSON
+//! bracketed fact lines a model reads (`[exit 1]`, `[cwd now ...]`), with
+//! one `[dropped: ...]` line in place of its output. A JSON
 //! result keeps its small fields and names the fields it lost under
 //! `dropped`. Any other result becomes one line. Each names the source block,
 //! which keeps the original. Nothing is cut partway: each field is kept whole
@@ -124,8 +124,8 @@ fn read_command(source_key: &str) -> String {
 /// left alone.
 ///
 /// A shell result is rebuilt from its stored envelope with
-/// `ShellEnvelope::model_text`, so its fact lines stay; `data` over `limit`
-/// is dropped too. A JSON object keeps its fields, smallest first, while they
+/// `ShellEnvelope::model_text`, so its fact lines stay. The stored envelope
+/// is left as it is. A JSON object keeps its fields, smallest first, while they
 /// fit within `limit`; the rest are named under `dropped` with their sizes
 /// and the command that reads the original. Any other text becomes one line.
 ///
@@ -143,17 +143,8 @@ pub fn slim_tool_result(snap: &mut BlockSnapshot, limit: usize, source_key: &str
         .shell_envelope
         .as_deref()
         .and_then(|json| serde_json::from_str::<kaijutsu_types::shell_envelope::ShellEnvelope>(json).ok());
-    let slim = if let Some(mut envelope) = envelope {
-        let mut what = format!("{} bytes of output", snap.content.len());
-        if let Some(data) = envelope.data.as_ref().map(Value::to_string)
-            && data.len() > limit
-        {
-            what.push_str(&format!(" and {} bytes of data", data.len()));
-            envelope.data = None;
-        }
-        let slim = envelope.model_text(&format!("[dropped: {what}; read with: {read}]"));
-        snap.shell_envelope = serde_json::to_string(&envelope).ok();
-        slim
+    let slim = if let Some(envelope) = envelope {
+        envelope.model_text(&format!("[dropped: {} bytes of output; read with: {read}]", snap.content.len()))
     } else {
         match serde_json::from_str::<Value>(&sent) {
             Ok(Value::Object(fields)) if fields.contains_key("dropped") => return None,
@@ -281,26 +272,23 @@ mod tests {
             snap.model_content.as_deref(),
             Some(
                 "[dropped: 5000 bytes of output; read with: kj block read 'src_key_7']\n\
-                 [exit 2]\n[data] {\"rows\":3}\n[cwd now /src]"
+                 [exit 2]\n[cwd now /src]"
             )
         );
         assert_eq!(snap.content, snap.model_content.clone().unwrap(), "people see the same text");
         assert!(saved > 4000, "saved {saved}");
     }
 
-    /// Data over the limit is dropped with the output, and named.
+    /// A model is never sent `data`, so its size does not slim a result
+    /// whose output fits.
     #[test]
-    fn a_shell_results_big_data_is_dropped_too() {
+    fn a_shell_results_big_data_does_not_slim_it() {
         let mut envelope = ShellEnvelope::new(ShellStatus::Done);
         envelope.data = Some(serde_json::json!({"rows": "r".repeat(3000)}));
         let mut snap = shell_result("ok", envelope);
-        slim_tool_result(&mut snap, 1024, KEY).expect("slimmed");
-        assert_eq!(
-            snap.model_content.as_deref(),
-            Some("[dropped: 2 bytes of output and 3011 bytes of data; read with: kj block read 'src_key_7']")
-        );
-        let record: ShellEnvelope = serde_json::from_str(snap.shell_envelope.as_deref().unwrap()).unwrap();
-        assert_eq!(record.data, None, "the record matches what is sent");
+        let before = snap.clone();
+        assert_eq!(slim_tool_result(&mut snap, 1024, KEY), None);
+        assert_eq!(snap, before);
     }
 
     /// A JSON result keeps its small fields and names the bulky one.

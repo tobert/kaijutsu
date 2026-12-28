@@ -248,13 +248,34 @@ async fn run_bound_shell(
             };
             let mut combined_out = String::new();
             let mut last_data = None;
-            for argv in &argvs {
-                match dispatcher.dispatch(argv, &caller).await {
+            for mut argv in argvs {
+                use crate::kj::{effect, parse};
+                // Bound `kj` bypasses kaish's output flags. Only lift JSON
+                // for reads; writes keep the exact argv the gate judged.
+                let json = parse::has_flag(&argv, &["--json"])
+                    && (server.read_only || matches!(effect::classify(&argv), Ok(effect::Effect::Read)));
+                if json {
+                    parse::strip_flag(&mut argv, &["--json"]);
+                    if parse::verb_declares_json(&argv) {
+                        let end = argv.iter().position(|word| word == "--").unwrap_or(argv.len());
+                        argv.insert(end, "--json".into());
+                    }
+                }
+                match dispatcher.dispatch(&argv, &caller).await {
                     crate::kj::KjResult::Ok { message, data, .. } => {
+                        let output = if json {
+                            match &data {
+                                Some(value) => value.to_string(),
+                                None if !message.is_empty() => serde_json::Value::String(message).to_string(),
+                                None => message,
+                            }
+                        } else {
+                            message
+                        };
                         if !combined_out.is_empty() && !combined_out.ends_with('\n') {
                             combined_out.push('\n');
                         }
-                        combined_out.push_str(&message);
+                        combined_out.push_str(&output);
                         last_data = data;
                     }
                     other => return Ok(rejected(other.message())),
@@ -2804,6 +2825,76 @@ mod tests {
             assert!(d.kernel().shell_operations().list_for_context(context).unwrap().is_empty(),
                 "run_in_background={run_in_background}: a refused call left a receipt");
         }
+    }
+
+    #[tokio::test]
+    async fn bound_kj_renders_json_only_when_requested() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("bound-json"), principal);
+        crate::kj::test_helpers::register_rooted_context(&d, Some("--json"), principal);
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
+        d.kernel_db().lock().insert_execution_binding(context, &crate::execution::Binding {
+            provider: "key".into(), workspace: "project".into(), generation: "one".into(), fingerprint: "key".into(),
+        }).unwrap();
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(context, binding).await.unwrap();
+        allow_uncovered(&d).await;
+        let run = |params| async {
+            let reply = broker.call_tool(params, &cc, CancellationToken::new()).await.unwrap();
+            let body = body_of(&reply);
+            assert!(!reply.is_error, "{body}");
+            body
+        };
+        let as_json = |body: &serde_json::Value| {
+            let stdout = body["stdout"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(stdout).unwrap(), body["data"], "{body}");
+        };
+
+        let plain = run(call("kj context list")).await;
+        assert!(plain["stdout"].as_str().unwrap().contains("bound-json"), "{plain}");
+        assert!(plain["data"].is_array(), "{plain}");
+        for params in [call_write("kj context list --json"), call("kj --json context list")] {
+            let json = run(params).await;
+            assert_eq!(json["data"], plain["data"]);
+            as_json(&json);
+        }
+
+        let literal = run(call("kj context info -- '--json'")).await;
+        assert!(literal["stdout"].as_str().unwrap().contains("--json"), "{literal}");
+        let json = run(call("kj context info --json -- '--json'")).await;
+        assert_eq!(json["data"], literal["data"]);
+        as_json(&json);
+
+        let status = run(call("kj context status --delta")).await;
+        assert!(status["data"].is_null(), "{status}");
+        let status = run(call("kj context status --delta --json")).await;
+        assert!(status["data"]["cursor"].is_string(), "{status}");
+        as_json(&status);
+
+        let wait = run(call("kj wait --on '@actors' --timeout 0 --json")).await;
+        assert_eq!(wait["data"]["status"], "snapshot", "{wait}");
+        assert!(wait["data"]["cursor"].is_string(), "{wait}");
+        as_json(&wait);
+
+        let current = run(call("kj context current")).await;
+        let json = run(call("kj context current --json")).await;
+        assert!(json["data"].is_null(), "{json}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(json["stdout"].as_str().unwrap()).unwrap(), current["stdout"]);
+        let compound = run(call("kj context list --json; kj context current")).await;
+        assert_eq!(compound["stdout"], format!("{}\n{}", plain["data"], current["stdout"].as_str().unwrap()));
+        assert!(compound["data"].is_null(), "{compound}");
+
+        let refused = broker.call_tool(call("kj context list --json; kj context create 'not-run'"), &cc,
+            CancellationToken::new()).await.unwrap();
+        assert!(refused.is_error, "the whole read-only program must be checked");
+        assert!(body_of(&refused)["stdout"].as_str().unwrap().is_empty());
+        let write = broker.call_tool(call_write("kj context create 'not-run' --json"), &cc,
+            CancellationToken::new()).await.unwrap();
+        assert!(write.is_error, "a write must keep its original arguments");
+        assert!(d.kernel_db().lock().find_context_by_label("not-run").unwrap().is_none());
     }
 
     #[tokio::test]

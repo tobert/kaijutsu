@@ -142,8 +142,7 @@ enum ContextCommand {
         #[arg(long, value_name = "CONTEXT")]
         supervisor: Option<String>,
         /// Emit only rows changed since the caller's stored baseline (or a full
-        /// `[baseline]` snapshot when none exists). Omits the raw `[data]` mirror
-        /// unless `--json` is also passed.
+        /// `[baseline]` snapshot when none exists).
         #[arg(long)]
         delta: bool,
         /// Compare against this opaque cursor token instead of the caller's
@@ -162,9 +161,8 @@ enum ContextCommand {
         /// `fill`/`fill:N` (percent threshold, default 10), or `any`.
         #[arg(long, value_name = "CLASS")]
         min_change: Option<String>,
-        /// Include the structured `[data]` payload (plain status always keeps
-        /// it; `--delta` omits it without `--json`). With `--delta`/`--since`/
-        /// `--wait`, data is an object: {"cursor": string, "baseline": bool,
+        /// Print JSON instead of text. With `--delta`/`--since`/`--wait` it
+        /// is an object: {"cursor": string, "baseline": bool,
         /// "unchanged": bool, "changed": [{"key", "short_id", "label",
         /// "changes": [string]}], "rows": [row objects]}. On an unchanged
         /// result `rows` reflects current state while `cursor` stays at the
