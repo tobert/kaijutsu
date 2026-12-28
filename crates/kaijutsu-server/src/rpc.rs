@@ -2384,15 +2384,10 @@ impl kernel::Server for KernelImpl {
                         else => break,
                     };
 
-                    if !health.record(success) {
-                        log::warn!(
-                            "editor bridge for kernel {} stopping: callback \
-                             failures continuous for over {:?} — dropping the \
-                             connection so it resubscribes",
-                            kernel_id,
-                            SUBSCRIBER_FAILURE_STREAK_TIMEOUT,
-                        );
-                        disconnect.cancel("an editor subscriber's callbacks kept failing");
+                    if !keep_subscriber(
+                        &mut health, success, &disconnect, "editor", kernel_id,
+                        "an editor subscriber's callbacks kept failing",
+                    ) {
                         break;
                     }
                 }
@@ -2538,13 +2533,10 @@ impl kernel::Server for KernelImpl {
                         else => break,
                     };
 
-                    if !health.record(success) {
-                        log::warn!(
-                            "turn-events bridge for kernel {} stopping: callback \
-                             failures continuous for over {:?} — reaping subscriber",
-                            kernel_id,
-                            SUBSCRIBER_FAILURE_STREAK_TIMEOUT,
-                        );
+                    if !keep_subscriber(
+                        &mut health, success, &disconnect, "turn-events", kernel_id,
+                        "a turn-events subscriber's callbacks kept failing",
+                    ) {
                         break;
                     }
                 }
@@ -6440,13 +6432,10 @@ async fn run_block_bridge(
             };
 
             // Tolerate transient client-executor stalls; reap only on sustained failure.
-            if !health.record(success) {
-                log::warn!(
-                    "{label} bridge for kernel {} stopping: callback failures \
-                     continuous for over {:?} — reaping subscriber",
-                    kernel_id,
-                    SUBSCRIBER_FAILURE_STREAK_TIMEOUT,
-                );
+            if !keep_subscriber(
+                &mut health, success, &disconnect, label, kernel_id,
+                "a block subscriber's callbacks kept failing",
+            ) {
                 break 'outer;
             }
         }
@@ -6551,8 +6540,8 @@ async fn await_newer_editor_callback<T>(
 /// nor two sparse blips reaps a healthy subscriber, while a genuinely wedged
 /// peer is caught well inside the ~90s SSH keepalive window. A success ends the
 /// streak, and so does a quiet spell: a failure more than `max_gap` after the
-/// previous one starts a new streak, so isolated blips on a quiet feed never
-/// add up.
+/// previous one starts a new streak, so blips further
+/// apart than that never add up.
 #[derive(Debug)]
 struct SubscriberHealth {
     streak_started_at: Option<std::time::Instant>,
@@ -6604,6 +6593,32 @@ impl SubscriberHealth {
 
 const SUBSCRIBER_FAILURE_STREAK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const SUBSCRIBER_FAILURE_GAP_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Record one callback outcome. Returns `false` once the failure streak runs
+/// out, after taking the connection down: a bridge that only stopped would
+/// leave the client a dead feed that it never subscribes to again.
+///
+/// Call it only for an event that was sent. A skipped event counted as a
+/// success would end the streak of a client whose callbacks all fail.
+fn keep_subscriber(
+    health: &mut SubscriberHealth,
+    success: bool,
+    disconnect: &DisconnectToken,
+    bridge: &str,
+    kernel_id: kaijutsu_types::KernelId,
+    reason: &str,
+) -> bool {
+    if health.record(success) {
+        return true;
+    }
+    log::warn!(
+        "{bridge} bridge for kernel {} stopping: callback failures continuous for over \
+         {SUBSCRIBER_FAILURE_STREAK_TIMEOUT:?} — dropping the connection so it resubscribes",
+        kernel_id,
+    );
+    disconnect.cancel(reason);
+    false
+}
 
 fn resolve_usage_wire_fields(
     usage: Option<&ContextUsageRow>,

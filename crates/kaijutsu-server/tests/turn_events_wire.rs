@@ -32,7 +32,7 @@ use kaijutsu_types::{BlockKind, BlockQuery, PrincipalId, Role};
 /// Model turns require an explicit, distinct performer/reviewer assignment.
 /// Wire context creation deliberately leaves the performer unset, so these
 /// turn-event tests arrange the identity contract before prompting.
-fn assign_turn_identity(
+pub(crate) fn assign_turn_identity(
     server: &kaijutsu_server::SharedKernel,
     context: ContextId,
     actor: PrincipalId,
