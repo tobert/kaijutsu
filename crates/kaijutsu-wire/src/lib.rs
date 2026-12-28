@@ -14,6 +14,19 @@ pub mod kaishd_capnp {
     include!(concat!(env!("OUT_DIR"), "/kaishd_capnp.rs"));
 }
 
+pub mod xr_capnp {
+    include!(concat!(env!("OUT_DIR"), "/xr_capnp.rs"));
+}
+
+/// XR messages carry only small scalars and capabilities. Limit both ends
+/// to 8 KiB of traversal per message, including the RPC envelope.
+pub fn xr_reader_options() -> capnp::message::ReaderOptions {
+    let mut options = capnp::message::ReaderOptions::new();
+    options.traversal_limit_in_words(Some(1024));
+    options.nesting_limit(16);
+    options
+}
+
 mod block;
 mod enums;
 mod output;

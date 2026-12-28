@@ -30,7 +30,7 @@ use kaijutsu_types::kaishd::{
 };
 use kaijutsu_types::{
     ContextId, SSH_KAISHD_SUBSYSTEM, SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM,
-    SessionId,
+    SSH_XR_SUBSYSTEM, SessionId,
 };
 use russh::ChannelMsg;
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
@@ -435,8 +435,41 @@ fn provider_and_person_cannot_exchange_subsystems() {
     run_local(|| async {
         let f = Fixture::start().await;
         refused(f.root.clone(), SSH_KAISHD_SUBSYSTEM).await;
-        for subsystem in [SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM] {
+        refused(f.root.clone(), SSH_XR_SUBSYSTEM).await;
+        for subsystem in [SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM, SSH_XR_SUBSYSTEM] {
             refused(f.provider.clone(), subsystem).await;
+        }
+    });
+}
+
+#[test]
+fn agent_enrollment_does_not_authorize_a_headset() {
+    run_local(|| async {
+        let f = Fixture::start().await;
+        let auth = AuthDb::open(&f.auth_path).unwrap();
+        let owner = auth.authenticate(&f.fingerprint).unwrap().unwrap();
+        let agent = f.server.kernel_db.lock().get_character_by_name(PERFORMER)
+            .unwrap().unwrap().principal_id;
+        // Use separate keys for both enrollment states. An SSH refusal can
+        // arrive before authentication's background last-used write finishes.
+        let mut cases = Vec::new();
+        for role in [KeyRole::Unknown, KeyRole::SpecializedMcp] {
+            for enrolled in [false, true] {
+                let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+                let fp = auth.add_key_with_role(agent, key.public_key(), Some("headset"), role).unwrap();
+                if enrolled {
+                    auth.enroll_agent_key(&fp, owner).unwrap();
+                }
+                assert_eq!(auth.enrolled_owner(&fp, agent).unwrap(), enrolled.then_some(owner));
+                cases.push(SshConfig {
+                    key_source: KeySource::InMemory(Arc::new(key)), username: "headset".into(),
+                    ..f.root.clone()
+                });
+            }
+        }
+        drop(auth);
+        for config in cases {
+            refused(config, SSH_XR_SUBSYSTEM).await;
         }
     });
 }
