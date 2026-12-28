@@ -390,6 +390,31 @@ async fn event_loop(
                 ls.frame.dirty = true;
                 apply_feed(bridge, app, context_id, event, &mut wires.feeds);
             }
+            Some((context_id, response)) = async {
+                let Some(ctx) = app.current else {
+                    return std::future::pending().await;
+                };
+                let requests = wires.feeds.text_requests(app, ctx);
+                if requests.is_empty() {
+                    return std::future::pending().await;
+                }
+                let wait_ms = wires.feeds.text_wait_ms(ctx);
+                if wait_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                }
+                match bridge.actor().read_text(ctx, requests, 250).await {
+                    Ok(resp) => Some((ctx, resp)),
+                    Err(e) => {
+                        tracing::debug!(context = %ctx.short(), error = %e, "readText poll failed");
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        None
+                    }
+                }
+            } => {
+                if wires.feeds.apply_text_response(app, context_id, &response) {
+                    ls.frame.dirty = true;
+                }
+            }
             received = wires.server_events.recv() => {
                 on_server_event(bridge, app, &mut ls.frame, &mut ls.refresh, received).await;
             }

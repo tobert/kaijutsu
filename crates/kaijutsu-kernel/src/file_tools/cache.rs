@@ -715,7 +715,7 @@ impl FileDocumentCache {
                     }
                     None => {
                         return Err(CacheReadError::Backend(format!(
-                            "{path}: this file's document holds no content and cannot be served. Restarting the kernel deletes it, after which the file reads from disk again."
+                            "{path}: this file's document holds no content and cannot be served. Run `kaijutsu-server cleanup-storage` with the server stopped to remove unreferenced legacy file documents, or restore from backup."
                         )));
                     }
                 };

@@ -679,7 +679,14 @@ async fn async_main(
             ) {
                 Ok(report) => {
                     if report.dry_run {
-                        println!("dry-run: {} unreferenced file document(s) would be deleted", report.deleted_documents.len());
+                        println!("dry-run (read-only): {} unreferenced file document(s) would be deleted", report.deleted_documents.len());
+                        ExitCode::SUCCESS
+                    } else if let Some(err) = report.vacuum_error {
+                        eprintln!(
+                            "cleanup-storage: deleted {} unreferenced file document(s), but VACUUM failed: {err}",
+                            report.deleted_documents.len()
+                        );
+                        ExitCode::FAILURE
                     } else {
                         println!(
                             "deleted {} unreferenced file document(s); kernel.db {} -> {} bytes",
@@ -687,8 +694,8 @@ async fn async_main(
                             report.bytes_before,
                             report.bytes_after
                         );
+                        ExitCode::SUCCESS
                     }
-                    ExitCode::SUCCESS
                 }
                 Err(e) => {
                     eprintln!("cleanup-storage: {e}");

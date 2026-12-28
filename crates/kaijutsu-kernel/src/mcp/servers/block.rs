@@ -656,7 +656,7 @@ impl McpServerLike for BlockToolsServer {
                     .transpose()?;
 
                 let mut blocks = Vec::new();
-                let context_ids = self.documents.list_ids();
+                let context_ids = self.documents.known_ids();
                 for context_id in context_ids {
                     if let Ok(visible) = self.documents.non_draft_snapshots(context_id) {
                         for snapshot in visible {
@@ -747,14 +747,14 @@ impl McpServerLike for BlockToolsServer {
                             "document_id `{doc_id_str}` is not a valid context id; nothing was searched"
                         ))
                     })?;
-                    if !self.documents.contains(ctx) {
+                    if !self.documents.exists(ctx) {
                         return Err(McpError::Protocol(format!(
                             "no document {doc_id_str}; nothing was searched"
                         )));
                     }
                     vec![ctx]
                 } else if p.all_documents {
-                    self.documents.list_ids()
+                    self.documents.known_ids()
                 } else {
                     vec![tool_ctx.require_context()?]
                 };

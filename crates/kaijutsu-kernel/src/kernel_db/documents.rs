@@ -506,15 +506,6 @@ impl KernelDb {
         Ok(rows)
     }
 
-    /// Highest oplog seq recorded for a document, or 0 if none.
-    pub(crate) fn max_oplog_seq(&self, document_id: ContextId) -> KernelDbResult<i64> {
-        Ok(self.conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM oplog WHERE document_id = ?1",
-            params![blob_param(document_id.as_bytes())],
-            |row| row.get(0),
-        )?)
-    }
-
     /// Load oplog entries after a given seq (for replay after snapshot restore).
     pub fn load_oplog_since(
         &self,

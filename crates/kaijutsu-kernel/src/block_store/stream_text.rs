@@ -9,14 +9,15 @@
 //! structural mutation on the same block).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
-use kaijutsu_types::{BlockId, ContextId, PrincipalId, TextReadRequest, TextReadResponse, TextReadSlice};
+use kaijutsu_types::{BlockId, ContextId, PrincipalId, Role, Status, TextReadRequest, TextReadResponse, TextReadSlice};
 use tokio::sync::Notify;
 
 use super::{BlockStore, BlockStoreError, BlockStoreResult, SharedBlockStore};
+use crate::flows::BlockFlow;
 
 /// Hard server cap on `readText`'s `waitMs` parameter.
 pub const MAX_READ_TEXT_WAIT_MS: u64 = 5_000;
@@ -40,26 +41,38 @@ pub(crate) struct StreamTracker {
     dirty: DashMap<(ContextId, BlockId), ()>,
     ctx_notify: DashMap<ContextId, Arc<Notify>>,
     flush_notify: Arc<Notify>,
+    flush_scheduled: AtomicBool,
 }
 
 impl Default for StreamTracker {
     fn default() -> Self {
+        // Seed from wall-clock nanoseconds (never 0) so opaque generation
+        // tokens do not collide across process restarts.
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| (d.as_nanos() as u64) | 1)
+            .unwrap_or(1);
         Self {
-            next_gen: AtomicU64::new(1),
+            next_gen: AtomicU64::new(seed),
             blocks: DashMap::new(),
             dirty: DashMap::new(),
             ctx_notify: DashMap::new(),
             flush_notify: Arc::new(Notify::new()),
+            flush_scheduled: AtomicBool::new(false),
         }
     }
 }
 
 impl StreamTracker {
     fn alloc_gen(&self) -> u64 {
-        self.next_gen.fetch_add(1, Ordering::Relaxed)
+        let mut g = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        if g == 0 {
+            g = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        g
     }
 
-    pub(crate) fn current_gen(&self, block_id: &BlockId) -> u64 {
+    pub(crate) fn current_gen(&self, block_id: &BlockId, current_byte_len: usize) -> u64 {
         if let Some(entry) = self.blocks.get(block_id) {
             return entry.generation;
         }
@@ -70,7 +83,7 @@ impl StreamTracker {
                 generation,
                 last_delta_at: Instant::now(),
                 rate_chars_per_sec: 0.0,
-                flushed_byte_len: 0,
+                flushed_byte_len: current_byte_len,
             })
             .generation
     }
@@ -92,10 +105,35 @@ impl StreamTracker {
         self.notify_context(context_id);
     }
 
+    /// Bump generation for every block belonging to `context_id` (used after a
+    /// failed-commit rollback so readers cannot splice stale unflushed tails).
+    pub(crate) fn bump_gen_for_context(&self, context_id: ContextId, block_lens: &[(BlockId, usize)]) {
+        self.dirty.retain(|(ctx, _), _| *ctx != context_id);
+        for (block_id, byte_len) in block_lens {
+            let generation = self.alloc_gen();
+            self.blocks.insert(
+                *block_id,
+                BlockStreamState {
+                    generation,
+                    last_delta_at: Instant::now(),
+                    rate_chars_per_sec: 0.0,
+                    flushed_byte_len: *byte_len,
+                },
+            );
+        }
+        self.notify_context(context_id);
+    }
+
     pub(crate) fn forget_block(&self, context_id: ContextId, block_id: &BlockId) {
         self.dirty.remove(&(context_id, *block_id));
         self.blocks.remove(block_id);
         self.notify_context(context_id);
+    }
+
+    pub(crate) fn forget_context(&self, context_id: ContextId) {
+        self.dirty.retain(|(ctx, _), _| *ctx != context_id);
+        self.blocks.retain(|id, _| id.context_id != context_id);
+        self.ctx_notify.remove(&context_id);
     }
 
     pub(crate) fn notifier(&self, context_id: ContextId) -> Arc<Notify> {
@@ -138,9 +176,15 @@ impl StreamTracker {
         let out_gen = entry.generation;
         drop(entry);
         self.dirty.insert((context_id, block_id), ());
-        self.flush_notify.notify_one();
+        if !self.flush_scheduled.swap(true, Ordering::AcqRel) {
+            self.flush_notify.notify_one();
+        }
         self.notify_context(context_id);
         out_gen
+    }
+
+    pub(crate) fn clear_flush_scheduled(&self) {
+        self.flush_scheduled.store(false, Ordering::Release);
     }
 
     pub(crate) fn take_dirty_for_context(&self, context_id: ContextId) -> Vec<BlockId> {
@@ -164,7 +208,7 @@ impl StreamTracker {
         keys
     }
 
-    pub(crate) fn metrics(&self, block_id: &BlockId) -> (u64, f32, u64) {
+    pub(crate) fn metrics(&self, block_id: &BlockId, current_byte_len: usize) -> (u64, f32, u64) {
         if let Some(entry) = self.blocks.get(block_id) {
             let age_ms = Instant::now()
                 .duration_since(entry.last_delta_at)
@@ -172,7 +216,7 @@ impl StreamTracker {
                 .min(u64::MAX as u128) as u64;
             (entry.generation, entry.rate_chars_per_sec, age_ms)
         } else {
-            (self.current_gen(block_id), 0.0, 0)
+            (self.current_gen(block_id, current_byte_len), 0.0, 0)
         }
     }
 
@@ -231,9 +275,11 @@ fn slice_from_char_offset(content: &str, have: usize) -> Option<(u64, &str)> {
 impl BlockStore {
     /// Append a streamed text delta directly to the block's in-memory `String`
     /// without bumping `documents.version` or writing SQLite inline. Marks the
-    /// block dirty for the async `block_chunks` flusher and wakes waiting
-    /// `readText` polls. Returns the block's opaque stream generation token.
-    pub fn append_stream_text_as(
+    /// block dirty for the async `block_chunks` flusher, emits the internal-only
+    /// `BlockFlow::TextAppended` event (dropped from the wire by `kind() -> None`
+    /// while keeping `editor-reconciler` fed), and wakes waiting `readText`
+    /// polls. Restricted to running `Role::Model` blocks.
+    pub(crate) fn append_stream_text_as(
         &self,
         context_id: ContextId,
         block_id: &BlockId,
@@ -241,26 +287,45 @@ impl BlockStore {
         author: Option<PrincipalId>,
     ) -> BlockStoreResult<u64> {
         self.ensure_loaded(context_id)?;
-        let mut entry = self
-            .get_mut(context_id)
-            .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
-        let before_bytes = entry
-            .doc
-            .get_block_snapshot(block_id)
-            .ok_or_else(|| BlockStoreError::Validation(format!("block {} not found", block_id.to_key())))?
-            .content
-            .len();
-        if text.is_empty() {
-            return Ok(self.stream_tracker.current_gen(block_id));
+        let (generation, version) = {
+            let mut entry = self
+                .get_mut(context_id)
+                .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+            let header = entry
+                .doc
+                .get_block_header(block_id)
+                .ok_or_else(|| BlockStoreError::Validation(format!("block {} not found", block_id.to_key())))?;
+            if header.role != Role::Model || header.status != Status::Running {
+                return Err(BlockStoreError::Validation(format!(
+                    "append_stream_text_as requires a running Model block, got {:?}/{:?} for {}",
+                    header.role, header.status, block_id.to_key()
+                )));
+            }
+            let before_bytes = entry.doc.block_content_len(block_id).unwrap_or(0);
+            if text.is_empty() {
+                return Ok(self.stream_tracker.current_gen(block_id, before_bytes));
+            }
+            if let Some(p) = author {
+                entry.doc.set_principal_id(p);
+                *entry.last_agent.write() = p;
+            }
+            entry.doc.append_text(block_id, text)?;
+            let generation = self
+                .stream_tracker
+                .record_delta(context_id, *block_id, text, before_bytes);
+            (generation, entry.version())
+        };
+        // Emit internal-only flow for `editor-reconciler` (off-wire because
+        // `BlockFlow::TextAppended.kind()` returns `None`).
+        if let Some(flows) = &self.block_flows {
+            flows.publish(BlockFlow::TextAppended {
+                context_id,
+                block_id: *block_id,
+                suffix: Arc::from(text),
+                version,
+                source: crate::flows::OpSource::Local,
+            });
         }
-        if let Some(p) = author {
-            entry.doc.set_principal_id(p);
-            *entry.last_agent.write() = p;
-        }
-        entry.doc.append_text(block_id, text)?;
-        let generation = self
-            .stream_tracker
-            .record_delta(context_id, *block_id, text, before_bytes);
         Ok(generation)
     }
 
@@ -315,10 +380,12 @@ impl BlockStore {
         }
     }
 
-    /// Flush all pending streamed chunks across every context.
+    /// Flush all pending streamed chunks across every context without holding
+    /// any `DashMap` guard across blocking SQLite calls.
     pub fn flush_all_stream_chunks(&self) -> usize {
+        self.stream_tracker.clear_flush_scheduled();
         let dirty = self.stream_tracker.take_all_dirty();
-        let mut flushed_count = 0;
+        let mut pending: Vec<(ContextId, BlockId, String, usize, usize)> = Vec::new();
         for (context_id, block_id) in dirty {
             let Some(entry) = self.documents.get(&context_id) else {
                 continue;
@@ -327,6 +394,7 @@ impl BlockStore {
                 continue;
             }
             let Some(snap) = entry.doc.get_block_snapshot(&block_id) else {
+                drop(entry);
                 self.stream_tracker.forget_block(context_id, &block_id);
                 continue;
             };
@@ -335,22 +403,26 @@ impl BlockStore {
                 .flushed_byte_len(&block_id)
                 .unwrap_or(0)
                 .min(snap.content.len());
-            if flushed >= snap.content.len() {
-                continue;
-            }
-            if let Some(handle) = self.db.as_ref() {
-                let tail = &snap.content[flushed..];
+            if flushed < snap.content.len() {
+                let tail = snap.content[flushed..].to_string();
                 let char_len = snap.content.chars().count();
-                match handle.lock().flush_stream_chunk(context_id, &block_id, tail, char_len) {
-                    Ok(()) => {
-                        self.stream_tracker
-                            .set_flushed_byte_len(&block_id, snap.content.len());
-                        flushed_count += 1;
-                    }
-                    Err(error) => {
-                        tracing::error!(%context_id, block = %block_id.to_key(), %error, "failed to flush streamed chunk");
-                        self.stream_tracker.dirty.insert((context_id, block_id), ());
-                    }
+                let new_len = snap.content.len();
+                pending.push((context_id, block_id, tail, char_len, new_len));
+            }
+        }
+        let mut flushed_count = 0;
+        let Some(handle) = self.db.as_ref() else {
+            return 0;
+        };
+        for (context_id, block_id, tail, char_len, new_len) in pending {
+            match handle.lock().flush_stream_chunk(context_id, &block_id, &tail, char_len) {
+                Ok(()) => {
+                    self.stream_tracker.set_flushed_byte_len(&block_id, new_len);
+                    flushed_count += 1;
+                }
+                Err(error) => {
+                    tracing::error!(%context_id, block = %block_id.to_key(), %error, "failed to flush streamed chunk");
+                    self.stream_tracker.dirty.insert((context_id, block_id), ());
                 }
             }
         }
@@ -384,7 +456,7 @@ impl BlockStore {
                 });
                 continue;
             };
-            let (generation, raw_rate, age_ms) = self.stream_tracker.metrics(&req.block_id);
+            let (generation, raw_rate, age_ms) = self.stream_tracker.metrics(&req.block_id, snap.content.len());
             let finished = snap.status.is_terminal();
             let rate = if finished { 0.0 } else { raw_rate };
             let (is_append, offset, len, text) = if req.generation != 0 && req.generation == generation {
@@ -568,5 +640,65 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(next.slices[0].text, " woke");
         assert!(next.slices[0].is_append);
+    }
+
+    #[tokio::test]
+    async fn append_stream_text_refuses_non_model_or_terminal_blocks() {
+        let (_dir, _db, store, ctx, model_running) = rig();
+        let user_block = store
+            .insert_block(ctx, None, None, Role::User, BlockKind::Text, "u", Status::Running, ContentType::Plain)
+            .unwrap();
+        assert!(store.append_stream_text_as(ctx, &user_block, "x", None).is_err());
+        store.set_status(ctx, &model_running, Status::Done).unwrap();
+        assert!(store.append_stream_text_as(ctx, &model_running, "x", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_before_first_delta_seeds_flushed_byte_len_without_duplicating_chunks() {
+        let (_dir, db, store, ctx, block) = rig();
+        // Initial read on non-empty block `"a"` before any delta must seed flushed_byte_len = 1.
+        let r0 = store.read_text(ctx, &[TextReadRequest { block_id: block, generation: 0, have: 0 }]).unwrap();
+        assert_eq!(r0.slices[0].text, "a");
+        store.append_stream_text_as(ctx, &block, "bc", None).unwrap();
+        assert_eq!(store.flush_all_stream_chunks(), 1);
+        let rows = db.lock().read_block_rows(ctx).unwrap();
+        assert_eq!(rows.live[0].content, "abc", "must not duplicate initial persisted prefix");
+    }
+
+    #[tokio::test]
+    async fn failed_commit_bumps_stream_generation_for_context() {
+        let (_dir, db, store, ctx, block) = rig();
+        let gen_before = store.append_stream_text_as(ctx, &block, " tail", None).unwrap();
+        db.lock()
+            .conn_for_ledger()
+            .execute_batch("CREATE TRIGGER fail_status BEFORE UPDATE OF status ON blocks BEGIN SELECT RAISE(ABORT, 'injected'); END;")
+            .unwrap();
+        assert!(store.set_status(ctx, &block, Status::Done).is_err());
+        let after = store
+            .read_text(ctx, &[TextReadRequest { block_id: block, generation: gen_before, have: 6 }])
+            .unwrap();
+        assert_ne!(after.slices[0].generation, gen_before, "rollback must bump stream generation");
+        assert!(!after.slices[0].is_append);
+    }
+
+    #[tokio::test]
+    async fn append_stream_text_emits_internal_flow_with_no_wire_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(KernelDb::open(dir.path().join("k.db")).unwrap()));
+        let creator = PrincipalId::system();
+        let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
+        let bus = Arc::new(crate::flows::FlowBus::new(16));
+        let mut sub = bus.subscribe("block.>");
+        let store = BlockStore::with_db_and_flows(db, ws, creator, bus);
+        let ctx = ContextId::new();
+        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let block = store
+            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "", Status::Running, ContentType::Plain)
+            .unwrap();
+        let _ = sub.try_recv(); // drain insert
+        store.append_stream_text_as(ctx, &block, "hi", None).unwrap();
+        let msg = sub.try_recv().expect("editor-reconciler receives internal TextAppended");
+        assert!(matches!(msg.payload, BlockFlow::TextAppended { .. }));
+        assert!(msg.payload.kind().is_none(), "TextAppended must never map to a wire BlockFlowKind");
     }
 }

@@ -1179,7 +1179,7 @@ async fn connect_semantic_index(
                     let block_source = Arc::new(BlockStoreSource(documents.clone()));
                     let status_receiver = {
                         let documents = documents.clone();
-                        FlowBusStatusReceiver::new(&flows, move || documents.list_ids())
+                        FlowBusStatusReceiver::new(&flows, move || documents.known_ids())
                     };
 
                     // Automatic synthesis is off until synthesis is incremental
@@ -1537,7 +1537,7 @@ pub async fn create_shared_kernel_with_confinement(
 
         // Ensure every BlockStore conversation document has a KernelDb row.
         let block_store_ids: Vec<ContextId> =
-            documents.list_ids_by_kind(kaijutsu_types::DocKind::Conversation);
+            documents.known_ids_by_kind(kaijutsu_types::DocKind::Conversation);
         for &bs_ctx_id in &block_store_ids {
             match bootstrap_discovered_context(&db, bs_ctx_id) {
                 Ok(ContextBootstrapOutcome::Inserted) => log::info!(
@@ -3696,6 +3696,13 @@ impl kernel::Server for KernelImpl {
         let context_id = pry!(context_id);
         let wait_ms = p.get_wait_ms();
         let req_list = pry!(p.get_requests());
+        const MAX_READ_TEXT_REQUESTS: u32 = 128;
+        if req_list.len() > MAX_READ_TEXT_REQUESTS {
+            return Promise::err(capnp::Error::failed(format!(
+                "read_text: at most {MAX_READ_TEXT_REQUESTS} blocks per request, got {}",
+                req_list.len()
+            )));
+        }
         let mut requests = Vec::with_capacity(req_list.len() as usize);
         for item in req_list.iter() {
             let block_id = pry!(kaijutsu_wire::parse_block_id(&pry!(item.get_block_id())));
@@ -3722,22 +3729,28 @@ impl kernel::Server for KernelImpl {
                 if let Err(refusal) = reader.may_read(&kernel, context_id) {
                     return Err(capnp::Error::failed(refusal.to_string()));
                 }
-                // Redact any held console drift the caller may not read.
+                // Redact any held console drift the caller may not read (fail
+                // closed if block inspection fails, return gen=0, and keep
+                // `finished` honest rather than forcing true on running blocks).
                 for slice in &mut response.slices {
-                    if !slice.missing
-                        && let Ok(Some(snap)) = kernel
-                            .blocks()
-                            .get_block_snapshot(context_id, &slice.block_id)
-                        && kaijutsu_kernel::runtime::console_assist::is_held_candidate(&snap)
-                        && !kernel.may_read_held(context_id, &snap, &reader.read_as())
-                    {
-                        let placeholder = kaijutsu_kernel::runtime::console_assist::HELD_PLACEHOLDER;
-                        slice.is_append = false;
-                        slice.offset = 0;
-                        slice.len = placeholder.chars().count() as u64;
-                        slice.text = placeholder.to_string();
-                        slice.finished = true;
-                        slice.rate = 0.0;
+                    if !slice.missing {
+                        let redact = match kernel.blocks().get_block_snapshot(context_id, &slice.block_id) {
+                            Ok(Some(snap)) => {
+                                kaijutsu_kernel::runtime::console_assist::is_held_candidate(&snap)
+                                    && !kernel.may_read_held(context_id, &snap, &reader.read_as())
+                            }
+                            Ok(None) => false,
+                            Err(_) => true,
+                        };
+                        if redact {
+                            let placeholder = kaijutsu_kernel::runtime::console_assist::HELD_PLACEHOLDER;
+                            slice.generation = 0;
+                            slice.is_append = false;
+                            slice.offset = 0;
+                            slice.len = placeholder.chars().count() as u64;
+                            slice.text = placeholder.to_string();
+                            slice.rate = 0.0;
+                        }
                     }
                 }
                 let mut out = results.get();
@@ -5126,7 +5139,12 @@ fn parse_block_event_filter(
         present("eventTypes", list.len())?;
         for kind in list.iter() {
             let kind = kind.map_err(|e| refused(format_args!("unknown event type {}", e.0)))?;
-            event_types.push(kind.into());
+            let parsed = kaijutsu_wire::parse_block_flow_kind(kind).ok_or_else(|| {
+                refused(format_args!(
+                    "event type retired11 (textAppended) was retired; use readText instead"
+                ))
+            })?;
+            event_types.push(parsed);
         }
     } else if reader.has_event_types() && !reader.get_event_types()?.is_empty() {
         return Err(unflagged("eventTypes"));

@@ -300,7 +300,7 @@ impl KernelBackend for KaijutsuBackend {
             }
             PathResolution::DocsRoot => {
                 // List all documents
-                let ctx_ids = self.blocks.list_ids();
+                let ctx_ids = self.blocks.known_ids();
                 let listing: String = ctx_ids
                     .iter()
                     .map(|id| format!("{}\n", id.to_hex()))
@@ -428,7 +428,7 @@ impl KernelBackend for KaijutsuBackend {
             PathResolution::DocsRoot => {
                 let entries = self
                     .blocks
-                    .list_ids()
+                    .known_ids()
                     .into_iter()
                     .map(|id| DirEntry::directory(id.to_hex()))
                     .collect();

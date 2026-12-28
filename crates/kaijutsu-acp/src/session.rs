@@ -201,8 +201,13 @@ pub async fn run_pump(
         }
     }
 
-    // `FeedEvent::Resubscribed`/`Terminated` handle lag loudly; no trailing poll needed.
+    let mut text_poll = kaijutsu_client::context_feed::TextPollState::default();
+    let mut poll_after = tokio::time::Instant::now();
+    // `FeedEvent::Resubscribed`/`Terminated` handle lag loudly; `readText` pulls
+    // live streaming deltas for open model blocks without re-snapshotting.
     loop {
+        let requests = text_poll.requests_for(&mirror);
+        let has_open = !requests.is_empty();
         tokio::select! {
             biased;
             stopped = pump_stop.changed() => {
@@ -213,7 +218,13 @@ pub async fn run_pump(
             }
             incoming = feed_rx.recv() => match incoming {
                 Some(FeedEvent::Changed(delivery)) => {
+                    for change in delivery.changes() {
+                        if let ContextChange::BlockDeleted { block_id } = change {
+                            text_poll.note_block_deleted(block_id);
+                        }
+                    }
                     apply_delivery(&session, &session_id, &cx, &mut mirror, delivery);
+                    poll_after = tokio::time::Instant::now();
                 }
                 Some(FeedEvent::Resubscribed) => {
                     // The actor already re-subscribed on `feed_rx`'s behalf;
@@ -271,6 +282,33 @@ pub async fn run_pump(
                     return Ok(());
                 }
             },
+            _ = tokio::time::sleep_until(poll_after), if has_open => {
+                match bridge.actor().read_text(context_id, requests, 250).await {
+                    Ok(response) => {
+                        let (changed, needs_refetch) = text_poll.apply_response(&mut mirror, &response);
+                        if !changed.is_empty() {
+                            let _emission = session.emission.lock();
+                            let mut mapper = session.mapper.lock();
+                            for id in changed {
+                                if let Some(block) = mirror.block(&id) {
+                                    for update in mapper.observe(block) {
+                                        let _ = cx.send_notification(SessionNotification::new(
+                                            session_id.clone(),
+                                            update,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let wait_ms = if needs_refetch { 0 } else { response.next_poll_ms };
+                        poll_after = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+                    }
+                    Err(e) => {
+                        tracing::debug!(session = %session_id, error = %e, "readText poll failed; backing off");
+                        poll_after = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+                    }
+                }
+            }
         }
     }
 }

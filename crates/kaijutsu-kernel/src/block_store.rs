@@ -658,6 +658,7 @@ impl BlockStore {
     ) -> BlockStoreResult<()> {
         use dashmap::mapref::entry::Entry;
 
+        self.ensure_loaded(context_id)?;
         match self.documents.entry(context_id) {
             Entry::Occupied(_) => Err(BlockStoreError::DocumentAlreadyExists(context_id)),
             Entry::Vacant(vacant) => {
@@ -785,6 +786,7 @@ impl BlockStore {
     ) -> BlockStoreResult<BlockId> {
         use dashmap::mapref::entry::Entry;
 
+        self.ensure_loaded(context_id)?;
         match self.documents.entry(context_id) {
             Entry::Occupied(_) => Err(BlockStoreError::DocumentAlreadyExists(context_id)),
             Entry::Vacant(vacant) => {
@@ -931,18 +933,45 @@ impl BlockStore {
         })
     }
 
-    /// List all document IDs.
+    /// List all document IDs currently resident in memory.
     pub fn list_ids(&self) -> Vec<ContextId> {
         self.documents.iter().map(|r| *r.key()).collect()
     }
 
-    /// List document IDs filtered by kind.
+    /// List document IDs currently resident in memory filtered by kind.
     pub fn list_ids_by_kind(&self, kind: DocKind) -> Vec<ContextId> {
         self.documents
             .iter()
             .filter(|r| r.kind == kind)
             .map(|r| *r.key())
             .collect()
+    }
+
+    /// List all known document IDs (resident in memory or recorded in
+    /// metadata from metadata-only boot).
+    pub fn known_ids(&self) -> Vec<ContextId> {
+        let mut seen: std::collections::HashSet<ContextId> =
+            self.documents.iter().map(|r| *r.key()).collect();
+        for entry in self.doc_metadata.iter() {
+            seen.insert(*entry.key());
+        }
+        seen.into_iter().collect()
+    }
+
+    /// List all known document IDs of `kind` (resident or metadata-only).
+    pub fn known_ids_by_kind(&self, kind: DocKind) -> Vec<ContextId> {
+        let mut seen: std::collections::HashSet<ContextId> = self
+            .documents
+            .iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| *r.key())
+            .collect();
+        for entry in self.doc_metadata.iter() {
+            if entry.value().0 == kind {
+                seen.insert(*entry.key());
+            }
+        }
+        seen.into_iter().collect()
     }
 
     /// Check if a document is currently resident in memory.
@@ -994,6 +1023,7 @@ impl BlockStore {
         }
         self.doc_metadata.remove(&context_id);
         self.live_status.remove(&context_id);
+        self.stream_tracker.forget_context(context_id);
         Ok(())
     }
 
@@ -1034,12 +1064,14 @@ impl BlockStore {
             self.get(source_id)
                 .ok_or(BlockStoreError::DocumentNotFound(source_id))?
         };
+        // Flush any unpersisted streamed tail while holding the source guard so
+        // concurrent writers cannot race the SQL `INSERT ... SELECT` fork copy.
+        self.flush_context_stream_chunks(source_id, &source_entry, None);
 
         let principal_id = self.principal_id();
         let forked_store = source_entry.doc.fork(new_id, principal_id);
         let kind = source_entry.kind;
         let language = source_entry.language.clone();
-        drop(source_entry); // Release the read lock
 
         let version = forked_store.version();
         let entry = DocumentEntry {
@@ -1053,7 +1085,9 @@ impl BlockStore {
             sync_generation: AtomicU64::new(0),
             activity_stamped_at: AtomicI64::new(0),
         };
-        self.publish_fork(source_id, new_id, entry, true)
+        let result = self.publish_fork(source_id, new_id, entry, true);
+        drop(source_entry);
+        result
     }
 
     /// Fork a document at a specific timestamp with block filtering.
@@ -1366,6 +1400,11 @@ impl BlockStore {
         self.recompute_live_status(context_id, &entry.doc.statuses_ordered());
         for ev in &events {
             match ev {
+                BlockFlow::TextAppended { block_id, .. } => {
+                    if let Some(byte_len) = entry.doc.block_content_len(block_id) {
+                        self.stream_tracker.set_flushed_byte_len(block_id, byte_len);
+                    }
+                }
                 BlockFlow::TextReplaced { block_id, content, .. } => {
                     self.stream_tracker.bump_gen(context_id, block_id, content.len());
                 }
@@ -1424,6 +1463,13 @@ impl BlockStore {
             *entry.last_agent.write() = before_agent;
             entry.foreign_change = None;
             entry.poisoned = false;
+            let block_lens: Vec<(BlockId, usize)> = entry
+                .doc
+                .block_ids_ordered()
+                .into_iter()
+                .map(|id| (id, entry.doc.block_content_len(&id).unwrap_or(0)))
+                .collect();
+            self.stream_tracker.bump_gen_for_context(context_id, &block_lens);
             self.recompute_live_status(context_id, &entry.doc.statuses_ordered());
             return true;
         }
@@ -3768,6 +3814,40 @@ impl BlockStore {
         principal_id: PrincipalId,
     ) -> BlockStoreResult<DocumentEntry> {
         let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
+        // Loud gate: never silently load a pre-row document as empty if legacy
+        // `oplog` or `doc_snapshots` still hold rows for it.
+        if !db.document_has_block_rows(row.document_id).unwrap_or(true) {
+            let has_legacy_table = |name: &str| -> bool {
+                db.conn_for_ledger()
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    == 1
+            };
+            for table in ["oplog", "doc_snapshots"] {
+                if has_legacy_table(table) {
+                    let count: i64 = db
+                        .conn_for_ledger()
+                        .query_row(
+                            &format!("SELECT COUNT(*) FROM {table} WHERE document_id = ?1"),
+                            [row.document_id.as_bytes().as_slice()],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if count > 0 {
+                        return Err(BlockStoreError::UnreadableRow {
+                            context: row.document_id,
+                            reason: format!(
+                                "rows_written=0 but legacy table {table} still holds {count} row(s); run block-row backfill before retiring oplog"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         let rows = match db.read_block_rows(row.document_id) {
             Ok(rows) => rows,
             Err(crate::kernel_db::ReadRowsError::Unreadable { block, detail }) => {
@@ -4370,11 +4450,15 @@ impl BlockStore {
             self.list_ids()
         };
         targets.into_iter().try_fold(0, |count, context| {
-            self.ensure_loaded(context)?;
-            if !self.is_loaded(context) {
-                return Ok(count);
+            match self.ensure_loaded(context) {
+                Ok(true) => self.abandon_open_blocks(context, reason).map(|closed| count + closed),
+                Ok(false) => Ok(count),
+                Err(BlockStoreError::UnreadableRow { reason: detail, .. }) => {
+                    tracing::error!(context_id = %context, %detail, "Skipping unreadable document during restart sweep");
+                    Ok(count)
+                }
+                Err(other) => Err(other),
             }
-            self.abandon_open_blocks(context, reason).map(|closed| count + closed)
         })
     }
 
@@ -7585,7 +7669,7 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(err, BlockStoreError::CorruptSnapshot { .. }),
+            matches!(err, BlockStoreError::UnreadableRow { .. }),
             "expected unreadable rows to refuse creation, got: {err}"
         );
     }

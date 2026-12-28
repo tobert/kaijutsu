@@ -602,14 +602,21 @@ impl ContextMirror {
     }
 
     /// Apply a `readText` streaming slice without changing `self.version()`.
-    pub fn apply_text_slice(&mut self, slice: &kaijutsu_types::TextReadSlice) {
+    /// Returns `true` when applied cleanly, or `false` when an append slice's
+    /// character offset does not match the mirror's current block length (the
+    /// caller should reset that block's `(gen, have)` to `0` and re-fetch).
+    pub fn apply_text_slice(&mut self, slice: &kaijutsu_types::TextReadSlice) -> bool {
         if slice.missing {
-            return;
+            return true;
         }
         let Some(&idx) = self.index.get(&slice.block_id) else {
-            return;
+            return true;
         };
         if slice.is_append {
+            let have = self.blocks[idx].content.chars().count() as u64;
+            if slice.offset != have {
+                return false;
+            }
             if !slice.text.is_empty() {
                 self.blocks[idx].content.push_str(&slice.text);
                 self.revisions.insert(slice.block_id, next_revision());
@@ -623,7 +630,84 @@ impl ContextMirror {
             self.blocks[idx].status = Status::Done;
             self.revisions.insert(slice.block_id, next_revision());
         }
+        true
     }
+}
+
+/// Client-side cursor table for pull-based `readText` streaming (`docs/storage.md`,
+/// Step 6). Tracks each open model block's `(gen, have)` Unicode scalar offset
+/// and applies returned slices without touching `ContextMirror::version()`.
+#[derive(Debug, Default, Clone)]
+pub struct TextPollState {
+    cursors: HashMap<BlockId, (u64, u64)>,
+}
+
+impl TextPollState {
+    /// Build `readText` requests for every open (`Running`/`Waiting`) model
+    /// block currently in `mirror`.
+    pub fn requests_for(&self, mirror: &ContextMirror) -> Vec<kaijutsu_types::TextReadRequest> {
+        mirror
+            .blocks()
+            .iter()
+            .filter(|b| {
+                b.role == kaijutsu_types::Role::Model
+                    && matches!(b.status, Status::Running | Status::Waiting)
+            })
+            .map(|b| {
+                let (generation, have) = self.cursors.get(&b.id).copied().unwrap_or((0, 0));
+                kaijutsu_types::TextReadRequest {
+                    block_id: b.id,
+                    generation,
+                    have,
+                }
+            })
+            .collect()
+    }
+
+    /// Apply a `TextReadResponse` to `mirror`. Returns `(changed_blocks, needs_refetch)`.
+    /// When an append slice's offset mismatches the mirror's char length, resets
+    /// that block's cursor to `(0, 0)` and sets `needs_refetch = true`.
+    pub fn apply_response(
+        &mut self,
+        mirror: &mut ContextMirror,
+        response: &kaijutsu_types::TextReadResponse,
+    ) -> (Vec<BlockId>, bool) {
+        let mut changed = Vec::new();
+        let mut needs_refetch = false;
+        for slice in &response.slices {
+            if slice.missing {
+                self.cursors.remove(&slice.block_id);
+                continue;
+            }
+            if !mirror.apply_text_slice(slice) {
+                self.cursors.remove(&slice.block_id);
+                needs_refetch = true;
+                continue;
+            }
+            if slice.finished {
+                self.cursors.remove(&slice.block_id);
+            } else {
+                self.cursors.insert(slice.block_id, (slice.generation, slice.len));
+            }
+            if !slice.text.is_empty() || !slice.is_append || slice.finished {
+                changed.push(slice.block_id);
+            }
+        }
+        (changed, needs_refetch)
+    }
+
+    /// Drop cursor state for a deleted block.
+    pub fn note_block_deleted(&mut self, block_id: &BlockId) {
+        self.cursors.remove(block_id);
+    }
+
+    /// Clear all cursors (e.g., on rehydrate or context release).
+    pub fn clear(&mut self) {
+        self.cursors.clear();
+    }
+}
+
+impl ContextMirror {
 
     fn apply_change(&mut self, change: ContextChange) -> Result<(), MirrorError> {
         // The block whose drawn form this change moves. A move changes order

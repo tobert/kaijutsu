@@ -59,8 +59,7 @@ use crate::vfs::VfsOps;
         With one path, diffs the bytes on disk against the kernel document that \
         owns that path's text — the recovery view: what have edits changed that \
         the backing store has not seen? With two paths, diffs both documents. \
-        With --from, diffs a point in the document's journaled history \
-        (the `.data` payload of any `kj diff` reports the available seq range).\n\
+        With --from or --to, errors because document oplog history was retired.\n\
         \n\
         Output is a typed diff block: the conversation renders it, and models \
         read a diffstat plus hunk-bounded content on the next turn.",
@@ -72,10 +71,10 @@ pub(crate) struct DiffArgs {
     path: String,
     /// Second VFS path — diffs the two documents against each other
     other: Option<String>,
-    /// Diff from this oplog sequence of `path`'s document instead of from disk
+    /// Retired: document oplog history is no longer stored (`docs/storage.md`)
     #[arg(long)]
     from: Option<i64>,
-    /// Diff to this oplog sequence instead of to the live document
+    /// Retired: document oplog history is no longer stored (`docs/storage.md`)
     #[arg(long)]
     to: Option<i64>,
     /// Unchanged context lines kept around each hunk
@@ -287,24 +286,11 @@ impl KjDispatcher {
         Ok(text)
     }
 
-    /// Historical oplog sequence queries were retired in Wave 1E (`docs/storage.md`, Step 9).
+    /// Historical oplog sequence queries were retired (`docs/storage.md`, Step 9).
     async fn read_document_at(&self, path: &str, seq: i64) -> Result<String, String> {
         Err(format!(
-            "cannot read {path} at seq {seq}: document oplog history was retired (docs/storage.md, Step 9); diff against the live document or disk instead"
+            "cannot read {path} at seq {seq}: document oplog history was retired; diff against the live document or disk instead"
         ))
-    }
-
-    /// The document that already holds `path`'s text. Reading history never
-    /// creates one: a path with no buffer and no dirty marker has no journal.
-    async fn editor_target(&self, path: &str) -> Result<crate::editor::EditorTarget, String> {
-        match self.kernel().file_cache().existing_target(path).await {
-            Ok(Some((context_id, block_id))) => Ok(crate::editor::EditorTarget {
-                context_id,
-                block_id,
-            }),
-            Ok(None) => Err(format!("no kernel document holds history for {path}")),
-            Err(e) => Err(format!("open document for '{path}': {e}")),
-        }
     }
 
     /// The seq range a `--from`/`--to` may address for this side's document,

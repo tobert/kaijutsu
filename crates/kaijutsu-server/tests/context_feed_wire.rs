@@ -636,3 +636,47 @@ fn a_running_shell_write_updates_one_diff_and_reconnect_restores_it() {
         assert_eq!(mirror.block(&id).unwrap().content, patch);
     });
 }
+
+#[test]
+fn text_poll_state_syncs_and_flags_offset_mismatch() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+        let context = create_context(&kernel, "poll-state").await.unwrap();
+        kernel.join_context(context, "poll-state").await.unwrap();
+        let principal = client.whoami().await.unwrap().principal_id;
+        let block_id = author_empty_block(&kernel, context, principal).await;
+        let key = block_id.to_key();
+        kj(&kernel, context, &["block", "append", &key, "--text", "héllo"]).await;
+
+        let (blocks, version) = kernel.get_blocks_versioned(context, &BlockQuery::All).await.unwrap();
+        let mut mirror = ContextMirror::new(context);
+        mirror.apply_snapshot(blocks, version).unwrap();
+        let mut poll = kaijutsu_client::context_feed::TextPollState::default();
+
+        // First read returns full text without touching mirror.version().
+        let req = vec![kaijutsu_types::TextReadRequest { block_id, generation: 0, have: 0 }];
+        let resp = kernel.read_text(context, &req, 0).await.unwrap();
+        let (_changed, refetch) = poll.apply_response(&mut mirror, &resp);
+        assert!(!refetch);
+        assert_eq!(mirror.version(), version);
+        assert_eq!(mirror.block(&block_id).unwrap().content, "héllo");
+
+        // An append slice with mismatched char offset must refuse and request refetch.
+        let mut bad = resp.clone();
+        bad.slices[0].is_append = true;
+        bad.slices[0].offset = 999;
+        bad.slices[0].text = "bad".into();
+        let (_changed, refetch) = poll.apply_response(&mut mirror, &bad);
+        assert!(refetch, "offset mismatch must signal refetch instead of splicing");
+        assert_eq!(mirror.block(&block_id).unwrap().content, "héllo");
+    });
+}
+
+#[test]
+fn subscribe_blocks_filtered_refuses_retired11() {
+    use kaijutsu_wire::kaijutsu_capnp::BlockFlowKind as W;
+    let parsed = kaijutsu_wire::parse_block_flow_kind(W::Retired11);
+    assert!(parsed.is_none(), "retired11 must never map to TextReplaced");
+}

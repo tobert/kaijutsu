@@ -24,6 +24,9 @@ pub struct StorageCleanupReport {
     pub bytes_after: u64,
     /// Whether this was a read-only dry run.
     pub dry_run: bool,
+    /// If deletion committed but the trailing `VACUUM` failed, the error text.
+    /// `None` on dry runs or when `VACUUM` succeeded.
+    pub vacuum_error: Option<String>,
 }
 
 impl KernelDb {
@@ -50,7 +53,9 @@ impl KernelDb {
 }
 
 /// Verify that `backup_path` is a distinct, non-empty regular file passing
-/// SQLite `PRAGMA integrity_check` on a read-only open.
+/// SQLite `PRAGMA integrity_check` on a read-only open, with a `documents`
+/// table matching `db_path`'s `PRAGMA user_version` (preventing an unrelated
+/// valid SQLite file from satisfying the backup gate).
 pub fn verify_sealed_backup(db_path: &Path, backup_path: &Path) -> KernelDbResult<()> {
     let db_meta = std::fs::metadata(db_path).map_err(|e| {
         KernelDbError::Validation(format!("cannot stat database {}: {e}", db_path.display()))
@@ -89,6 +94,26 @@ pub fn verify_sealed_backup(db_path: &Path, backup_path: &Path) -> KernelDbResul
             backup_path.display()
         )));
     }
+    let has_documents: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'documents'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_documents != 1 {
+        return Err(KernelDbError::Validation(format!(
+            "backup {} is not a kernel database (missing documents table)",
+            backup_path.display()
+        )));
+    }
+    let src_conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let src_version: i64 = src_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let bak_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if bak_version != src_version {
+        return Err(KernelDbError::Validation(format!(
+            "backup {} schema user_version ({bak_version}) does not match database ({src_version})",
+            backup_path.display()
+        )));
+    }
     Ok(())
 }
 
@@ -106,16 +131,22 @@ pub fn cleanup_orphan_file_documents_and_vacuum(
     dry_run: bool,
 ) -> KernelDbResult<StorageCleanupReport> {
     let bytes_before = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
-    let db = KernelDb::open(db_path)?;
-    let orphans = db.find_orphan_file_documents()?;
     if dry_run {
+        // Strictly read-only so `--dry-run` never bumps `ledger_generation` or
+        // modifies `kernel.db`.
+        let db = KernelDb::open_read_only(db_path)?;
+        let orphans = db.find_orphan_file_documents()?;
         return Ok(StorageCleanupReport {
             deleted_documents: orphans,
             bytes_before,
             bytes_after: bytes_before,
             dry_run: true,
+            vacuum_error: None,
         });
     }
+
+    let db = KernelDb::open(db_path)?;
+    let orphans = db.find_orphan_file_documents()?;
 
     let backup = backup_path.ok_or_else(|| {
         KernelDbError::Validation(
@@ -148,7 +179,7 @@ pub fn cleanup_orphan_file_documents_and_vacuum(
             Ok(())
         })?;
     }
-    db.conn.execute_batch("VACUUM;")?;
+    let vacuum_error = db.conn.execute_batch("VACUUM;").err().map(|e| e.to_string());
     drop(db);
     let bytes_after = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
     Ok(StorageCleanupReport {
@@ -156,6 +187,7 @@ pub fn cleanup_orphan_file_documents_and_vacuum(
         bytes_before,
         bytes_after,
         dry_run: false,
+        vacuum_error,
     })
 }
 
@@ -240,5 +272,32 @@ mod tests {
         // Backup still holds the deleted orphan for recovery.
         let bak = KernelDb::open_read_only(&backup_path).unwrap();
         assert!(bak.get_document(orphan).unwrap().is_some());
+    }
+
+    #[test]
+    fn dry_run_is_strictly_read_only_and_rejects_unrelated_backup_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("kernel.db");
+        let other_db = dir.path().join("unrelated.db");
+        let db = KernelDb::open(&db_path).unwrap();
+        let ws = db.get_or_create_default_workspace(PrincipalId::system()).unwrap();
+        let orphan = ContextId::new();
+        seed_file_doc(&db, ws, orphan, "/work/orphan-ro.txt");
+        drop(db);
+
+        let before_bytes = std::fs::read(&db_path).unwrap();
+        let dry = cleanup_orphan_file_documents_and_vacuum(&db_path, None, false, true).unwrap();
+        assert_eq!(dry.deleted_documents, vec![orphan]);
+        assert!(dry.vacuum_error.is_none());
+        let after_bytes = std::fs::read(&db_path).unwrap();
+        assert_eq!(before_bytes, after_bytes, "--dry-run must not modify kernel.db");
+
+        // A valid SQLite DB lacking kernel's `documents` table must be rejected.
+        let conn = Connection::open(&other_db).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated (x INTEGER); INSERT INTO unrelated VALUES (1);")
+            .unwrap();
+        drop(conn);
+        let err = verify_sealed_backup(&db_path, &other_db).unwrap_err();
+        assert!(err.to_string().contains("not a kernel database"), "{err}");
     }
 }

@@ -58,6 +58,10 @@ pub(super) struct Feeds {
     /// context that overflows its mirror during every round would otherwise
     /// rerun on every landing and never settle.
     reruns: std::collections::HashMap<ContextId, u8>,
+    /// Per-context pull-based `readText` streaming cursors.
+    text_states: std::collections::HashMap<ContextId, kaijutsu_client::context_feed::TextPollState>,
+    /// Per-context suggested backoff (`nextPollMs`) from the last `readText` reply.
+    text_backoff_ms: std::collections::HashMap<ContextId, u64>,
 }
 
 /// One context's place in a hydrate round in flight.
@@ -82,8 +86,46 @@ impl Feeds {
             rounds: 0,
             stale: std::collections::HashSet::new(),
             reruns: std::collections::HashMap::new(),
+            text_states: std::collections::HashMap::new(),
+            text_backoff_ms: std::collections::HashMap::new(),
             actor,
         }
+    }
+
+    /// Build `readText` requests for open model blocks in `context_id`.
+    pub(super) fn text_requests(&self, app: &App, context_id: ContextId) -> Vec<kaijutsu_types::TextReadRequest> {
+        let Some(view) = app.views.get(&context_id) else {
+            return Vec::new();
+        };
+        self.text_states
+            .get(&context_id)
+            .map(|s| s.requests_for(&view.mirror))
+            .unwrap_or_else(|| {
+                kaijutsu_client::context_feed::TextPollState::default().requests_for(&view.mirror)
+            })
+    }
+
+    /// Suggested wait before the next `readText` poll for `context_id`.
+    pub(super) fn text_wait_ms(&self, context_id: ContextId) -> u64 {
+        self.text_backoff_ms.get(&context_id).copied().unwrap_or(0)
+    }
+
+    /// Apply a `readText` response to `context_id`'s mirror without bumping version.
+    /// Returns `true` if any block changed on screen.
+    pub(super) fn apply_text_response(
+        &mut self,
+        app: &mut App,
+        context_id: ContextId,
+        response: &kaijutsu_types::TextReadResponse,
+    ) -> bool {
+        let Some(view) = app.views.get_mut(&context_id) else {
+            return false;
+        };
+        let state = self.text_states.entry(context_id).or_default();
+        let (changed, needs_refetch) = state.apply_response(&mut view.mirror, response);
+        let backoff = if needs_refetch { 0 } else { response.next_poll_ms };
+        self.text_backoff_ms.insert(context_id, backoff);
+        !changed.is_empty()
     }
 
     /// Forward `rx`'s deliveries into the loop's channel, tagged with the
@@ -138,6 +180,8 @@ impl Feeds {
         self.stale.remove(&context_id);
         self.hydrating.remove(&context_id);
         self.reruns.remove(&context_id);
+        self.text_states.remove(&context_id);
+        self.text_backoff_ms.remove(&context_id);
         if let Some(task) = self.tasks.remove(&context_id) {
             task.abort();
         }
@@ -466,6 +510,9 @@ fn apply_delivery(
                 // wrapped lines go with it.
                 if let kaijutsu_client::ContextChange::BlockDeleted { block_id } = change {
                     app.wrap.forget(block_id);
+                    if let Some(state) = feeds.text_states.get_mut(&context_id) {
+                        state.note_block_deleted(block_id);
+                    }
                 }
                 app.apply_collapse_change(context_id, change);
             }
