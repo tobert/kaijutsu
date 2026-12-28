@@ -18,8 +18,16 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use kaijutsu_client::{ShareArg, ShareHandler, ShareServerConfig};
 use kaijutsu_kernel::vfs::{VfsSink, pump_stream};
 use kaijutsu_kernel::{MemoryBackend, MountTable, ShareFs, ShareRegistry, VfsError, VfsOps};
-use kaijutsu_server::share::{run_share_session, run_share_session_with_keepalive};
+use kaijutsu_server::share::{ShareAuth, run_share_session, run_share_session_with_keepalive};
+use kaijutsu_server::{AuthDb, KeyRole};
 use kaijutsu_types::PrincipalId;
+
+fn test_share_auth(principal: PrincipalId) -> ShareAuth {
+    let db = AuthDb::temporary().unwrap();
+    let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let fp = db.add_key_with_role(principal, key.public_key(), Some("share-adapter"), KeyRole::User).unwrap();
+    ShareAuth::new(Arc::new(parking_lot::Mutex::new(db)), fp, principal, KeyRole::User)
+}
 
 use russh_sftp::protocol::{
     Attrs, Data, FileAttributes, Handle as SftpHandle, Name, OpenFlags, Packet, Status, Version,
@@ -211,7 +219,7 @@ async fn fixture(dir: &Path, share_name: &str) -> (ShareFs, String) {
 
     let registry = Arc::new(ShareRegistry::new());
     let principal = PrincipalId::new();
-    tokio::spawn(run_share_session(server_io, principal, registry.clone()));
+    tokio::spawn(run_share_session(server_io, test_share_auth(principal), registry.clone()));
 
     wait_for(|| {
         let registry = registry.clone();
@@ -251,7 +259,7 @@ async fn counting_fixture(
     russh_sftp::server::run(client_io, handler).await;
 
     let registry = Arc::new(ShareRegistry::new());
-    tokio::spawn(run_share_session(server_io, PrincipalId::system(), registry.clone()));
+    tokio::spawn(run_share_session(server_io, test_share_auth(PrincipalId::system()), registry.clone()));
     {
         let registry = registry.clone();
         let client_id = client_id.clone();
@@ -391,7 +399,7 @@ async fn disconnect_unregisters_promptly_and_pending_ops_surface_the_dedicated_e
     });
 
     let registry = Arc::new(ShareRegistry::new());
-    tokio::spawn(run_share_session(server_io, PrincipalId::system(), registry.clone()));
+    tokio::spawn(run_share_session(server_io, test_share_auth(PrincipalId::system()), registry.clone()));
     {
         let registry = registry.clone();
         let client_id = client_id.clone();
@@ -482,7 +490,7 @@ async fn a_silently_dead_idle_session_is_evicted_by_the_keepalive() {
     let registry = Arc::new(ShareRegistry::new());
     tokio::spawn(run_share_session_with_keepalive(
         killable_server_io,
-        PrincipalId::system(),
+        test_share_auth(PrincipalId::system()),
         registry.clone(),
         Duration::from_millis(100),
     ));

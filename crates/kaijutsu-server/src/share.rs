@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -16,6 +17,58 @@ use uuid::Uuid;
 use kaijutsu_kernel::{SHARE_OP_TIMEOUT, ShareRegistry, ShareRow};
 use kaijutsu_types::PrincipalId;
 use kaijutsu_types::share::{GENERATION_EXTENSION, GENERATION_EXTENSION_VERSION, parse_manifest};
+
+use crate::auth_db::{AuthDb, KeyRole};
+
+/// Live `auth.db` standing check for a `kaijutsu-share` channel.
+///
+/// Re-checked before registration and on every keepalive tick so revocations,
+/// demotions, rebinds, or dropped enrollments evict open share sessions.
+#[derive(Clone)]
+pub struct ShareAuth {
+    auth_db: Arc<Mutex<AuthDb>>,
+    fingerprint: String,
+    principal: PrincipalId,
+    role: KeyRole,
+}
+
+impl ShareAuth {
+    pub fn new(
+        auth_db: Arc<Mutex<AuthDb>>,
+        fingerprint: String,
+        principal: PrincipalId,
+        role: KeyRole,
+    ) -> Self {
+        Self { auth_db, fingerprint, principal, role }
+    }
+
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// Verify that the channel's key binding is still live and permitted to
+    /// hold a reverse share (`KeyRole::Unknown` requires a live enrollment).
+    pub fn standing_is_current(&self) -> Result<(), String> {
+        let db = self.auth_db.lock();
+        let current = db
+            .role_for(&self.fingerprint)
+            .map_err(|e| format!("auth.db role lookup failed: {e}"))?;
+        match current {
+            Some((p, r)) if p == self.principal && r == self.role => {}
+            Some(_) => return Err("key binding or role changed".into()),
+            None => return Err("key is no longer present in auth.db".into()),
+        }
+        match self.role {
+            KeyRole::Kaishd => Err("kaishd keys may not open kaijutsu-share".into()),
+            KeyRole::User | KeyRole::SpecializedMcp => Ok(()),
+            KeyRole::Unknown => match db.enrolled_owner(&self.fingerprint, self.principal) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err("unknown-role key has no live enrollment".into()),
+                Err(e) => Err(format!("auth.db enrollment lookup failed: {e}")),
+            },
+        }
+    }
+}
 
 use russh_sftp::client::rawsession::RawSftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
@@ -84,24 +137,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClosedSignalStream<S> {
     }
 }
 
-/// Validate and register one `kaijutsu-share` channel, watch for disconnect/keepalive
-/// failure, then unregister (logs errors instead of propagating).
-pub async fn run_share_session<S>(stream: S, principal: PrincipalId, registry: Arc<ShareRegistry>)
+/// Validate and register one `kaijutsu-share` channel, watch for disconnect,
+/// standing loss, or keepalive failure, then unregister (logs errors instead
+/// of propagating).
+pub async fn run_share_session<S>(stream: S, auth: ShareAuth, registry: Arc<ShareRegistry>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    run_share_session_with_keepalive(stream, principal, registry, SHARE_KEEPALIVE_INTERVAL).await
+    run_share_session_with_keepalive(stream, auth, registry, SHARE_KEEPALIVE_INTERVAL).await
 }
 
 /// Test entry point with a configurable keepalive interval.
 pub async fn run_share_session_with_keepalive<S>(
     stream: S,
-    principal: PrincipalId,
+    auth: ShareAuth,
     registry: Arc<ShareRegistry>,
     keepalive: Duration,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let principal = auth.principal();
+    if let Err(e) = auth.standing_is_current() {
+        log::warn!("share session for {} refused: {e}", principal.short());
+        return;
+    }
     let cancel = CancellationToken::new();
     let wrapped = ClosedSignalStream::new(stream, cancel.clone());
     let raw = RawSftpSession::new(wrapped);
@@ -118,6 +177,14 @@ pub async fn run_share_session_with_keepalive<S>(
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {}
+                }
+                if let Err(e) = auth.standing_is_current() {
+                    log::info!(
+                        "share session for client={client_id} ({}) lost standing: {e}; closing",
+                        principal.short(),
+                    );
+                    cancel.cancel();
+                    break;
                 }
                 // Race ping against close signal so a mid-ping write failure evicts immediately.
                 tokio::select! {
@@ -256,6 +323,14 @@ mod tests {
     use super::*;
     use kaijutsu_client::{ShareArg, ShareHandler, ShareServerConfig};
 
+    fn test_auth(principal: PrincipalId, role: KeyRole) -> (ShareAuth, Arc<Mutex<AuthDb>>, String) {
+        let db = AuthDb::temporary().unwrap();
+        let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let fp = db.add_key_with_role(principal, key.public_key(), Some("share-test"), role).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        (ShareAuth::new(db.clone(), fp.clone(), principal, role), db, fp)
+    }
+
     #[test]
     fn keepalive_interval_outlasts_the_ping_it_paces() {
         assert!(
@@ -282,8 +357,9 @@ mod tests {
 
         let registry = Arc::new(ShareRegistry::new());
         let principal = PrincipalId::new();
+        let (auth, _db, _fp) = test_auth(principal, KeyRole::User);
         let registry_clone = registry.clone();
-        let handle = tokio::spawn(run_share_session(server_io, principal, registry_clone));
+        let handle = tokio::spawn(run_share_session(server_io, auth, registry_clone));
 
         // Give the registration handshake a moment to complete, then check
         // the registry reflects it.
@@ -319,8 +395,61 @@ mod tests {
 
         let registry = Arc::new(ShareRegistry::new());
         let principal = PrincipalId::system();
-        run_share_session(server_io, principal, registry.clone()).await;
+        let (auth, _db, _fp) = test_auth(principal, KeyRole::User);
+        run_share_session(server_io, auth, registry.clone()).await;
 
         assert!(registry.live_clients().await.is_empty(), "an unversioned session must never register");
+    }
+
+    #[tokio::test]
+    async fn unknown_role_requires_live_enrollment_and_revocation_evicts_on_keepalive() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), b"hello").unwrap();
+
+        // 1. Unenrolled Unknown key is refused before handshake.
+        let agent = PrincipalId::new();
+        let (auth_unenrolled, db, fp) = test_auth(agent, KeyRole::Unknown);
+        assert!(auth_unenrolled.standing_is_current().is_err());
+
+        // 2. Enrolled Unknown key is accepted and later evicted on revocation.
+        let owner = PrincipalId::new();
+        let owner_key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        db.lock().add_key_with_role(owner, owner_key.public_key(), Some("owner"), KeyRole::User).unwrap();
+        db.lock().enroll_agent_key(&fp, owner).unwrap();
+        assert!(auth_unenrolled.standing_is_current().is_ok());
+
+        let args = vec![ShareArg { name: "share".to_string(), path: dir.path().to_path_buf(), rw: false }];
+        let config = ShareServerConfig::new(&args, "enrolled-client", "agent").unwrap();
+        let handler = ShareHandler::new(config);
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(client_io, handler).await;
+
+        let registry = Arc::new(ShareRegistry::new());
+        let _handle = tokio::spawn(run_share_session_with_keepalive(
+            server_io,
+            auth_unenrolled,
+            registry.clone(),
+            Duration::from_millis(50),
+        ));
+        for _ in 0..50 {
+            if registry.is_live("enrolled-client").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(registry.is_live("enrolled-client").await);
+
+        // Removing the key must evict the live share on the next keepalive tick.
+        db.lock().remove_key(&fp).unwrap();
+        for _ in 0..50 {
+            if !registry.is_live("enrolled-client").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !registry.is_live("enrolled-client").await,
+            "S4: revoked share key stayed registered past keepalive"
+        );
     }
 }

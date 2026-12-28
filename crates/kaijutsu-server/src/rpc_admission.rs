@@ -1,0 +1,1930 @@
+//! Wire admission boundary (`RpcGate`, tiers T0–T5) for `kaijutsu-rpc`.
+//!
+//! `KernelImpl` holds only an [`RpcGate`] and has no direct access to
+//! `&Kernel`, `&SharedBlockStore`, `&KernelDb`, or `&ConnectionState`. Every
+//! handler declares its tier by choosing one `admit_*` constructor, and each
+//! guard exposes only the operations permitted at that tier.
+//!
+//! Mutating facade checks bind the required [`FacadeReq`] directly to the
+//! operation helper (`FacadeReq` has no `None` variant), so a caller cannot
+//! drop a facade check by passing an empty requirement.
+//!
+//! ## Active RPC inventory (73 methods = 2 World + 66 Kernel + 5 Vfs)
+//!
+//! See [`RPC_INVENTORY`] for the machine-checked table covering every active
+//! ordinal in `kaijutsu.capnp`, its target tier, returned capability, and
+//! accepted callback interface.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use kaijutsu_kernel::drift::StagedDrift;
+use kaijutsu_kernel::kernel_db::{ContextRow, KernelDb};
+use kaijutsu_kernel::mcp::{CallContext, Capability};
+use kaijutsu_kernel::runtime::context_shell::ShellPolicy;
+use kaijutsu_kernel::runtime::console_assist::{HumanOrigin, InputRefusal};
+use kaijutsu_kernel::runtime::interactive::ShellSource;
+use kaijutsu_kernel::runtime::structured::ExecutedKj;
+use kaijutsu_kernel::Kernel;
+use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId};
+
+use crate::console_assist_wire::{self, Reader};
+use crate::rpc::{ConnectionState, DisconnectToken, SharedKernel};
+
+/// Admission tier recorded in [`RPC_INVENTORY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcTier {
+    /// T0: authenticated liveness and principal-scoped metadata only.
+    T0,
+    /// T1: concealed reads (`Reader::may_read`, `hidden_contexts`, `conceal_*`).
+    T1,
+    /// T2: `may_read` plus `own_seat` or `OwnerUserKey`, plus bound facade/capability.
+    T2,
+    /// T3: verified live `KeyRole::User` key for `live_lineage_root(ctx)`.
+    T3,
+    /// T3b: `consoleAssist*` verified live `KeyRole::User` owning the root console.
+    T3b,
+    /// T4: kernel-wide ledger actor pairing `principal` with live `is_user_key()`.
+    T4,
+    /// T5: verified live `audio/<host>` character or live `KeyRole::User` rig authority.
+    T5,
+}
+
+/// One active RPC method in `kaijutsu.capnp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcInventoryEntry {
+    pub interface: &'static str,
+    pub ordinal: u16,
+    pub method: &'static str,
+    pub tier: RpcTier,
+    pub returns_capability: Option<&'static str>,
+    pub callback: Option<&'static str>,
+    pub notes: &'static str,
+}
+
+/// Complete inventory of all 73 active RPC methods (`2 World + 66 Kernel + 5 Vfs`).
+/// Retired `World.retired1 @1` is excluded.
+pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
+    // World (2 active)
+    RpcInventoryEntry { interface: "World", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
+    RpcInventoryEntry { interface: "World", ordinal: 2, method: "bindKernel", tier: RpcTier::T0, returns_capability: Some("Kernel"), callback: None, notes: "enforces exact WIRE_VERSION" },
+    // Vfs (5 active)
+    RpcInventoryEntry { interface: "Vfs", ordinal: 0, method: "read", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "admit_cas_read on /v/cas" },
+    RpcInventoryEntry { interface: "Vfs", ordinal: 1, method: "write", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "live ConfigReach + OwnerUserKey (#21)" },
+    RpcInventoryEntry { interface: "Vfs", ordinal: 2, method: "create", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "live ConfigReach + OwnerUserKey (#21)" },
+    RpcInventoryEntry { interface: "Vfs", ordinal: 3, method: "snapshot", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "VFS snapshot" },
+    RpcInventoryEntry { interface: "Vfs", ordinal: 4, method: "getattr", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "VFS metadata" },
+    // Kernel (66 active: @0..@65)
+    RpcInventoryEntry { interface: "Kernel", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 1, method: "shellExecute", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "FacadeReq::Shell" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 2, method: "vfs", tier: RpcTier::T0, returns_capability: Some("Vfs"), callback: None, notes: "returns Vfs capability" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 3, method: "getToolSchemas", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner (#8)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 4, method: "prompt", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::SubmitInput (#17)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 5, method: "listContexts", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "hidden_contexts filter" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 6, method: "joinContext", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read before join/heal (#7)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 7, method: "getContextId", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read on active context (#7)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 8, method: "getBlocks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read + conceal_blocks" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 9, method: "getContextVersion", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 10, method: "subscribeBlocksFiltered", tier: RpcTier::T1, returns_capability: None, callback: Some("BlockEvents"), notes: "per-event may_read + conceal; MIDI exchange requires T5 (#2)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 11, method: "subscribeContext", tier: RpcTier::T1, returns_capability: None, callback: Some("ContextObserver"), notes: "open + per-event may_read + conceal" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 12, method: "setBlockExcluded", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner + require_curatable (#13)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 13, method: "moveBlock", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner + require_curatable (#14)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 14, method: "interruptContext", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 15, method: "editInput", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::EditInput" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 16, method: "getInputState", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#5)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 17, method: "submitInput", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::SubmitInput (+ Shell facade if shell mode)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 18, method: "driftQueue", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "per-row may_read + target/owner/sender authz (#10)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 19, method: "driftCancel", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "per-row may_read + target/owner/sender authz (#10)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 20, method: "getConfig", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "canonical /config read" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 21, method: "attachPeer", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal from connection" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 22, method: "listPeers", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "live peer registry" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 23, method: "detachPeer", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal from connection" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 24, method: "editorOpen", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener-owned; live ConfigReach attached (#19)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 25, method: "editorKeys", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "pre-edit Capability::Editor + live ConfigReach (#19)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 26, method: "editorState", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "actor-checked" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 27, method: "editorSave", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener + ConfigReach" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 28, method: "editorQuit", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener-checked" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 29, method: "subscribeEditor", tier: RpcTier::T0, returns_capability: None, callback: Some("EditorEvents"), notes: "per-event principal filter (includes onEditorOpen)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 30, method: "setLastContext", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "keyed by (principal, clientId) (#9)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 31, method: "getClientView", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "keyed by (principal, clientId) (#9)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 32, method: "listTracks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "live beat tracks" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 33, method: "commitCapture", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner + FacadeReq::CommitCapture (#16)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 34, method: "reportClockEstimate", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "live audio/<host> or live User key (#20)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 35, method: "reportMidiPresence", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "live audio/<host> or live User key (#20)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 36, method: "subscribeTurnEvents", tier: RpcTier::T1, returns_capability: None, callback: Some("TurnEvents"), notes: "per-event may_read" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 37, method: "resolveContextLabel", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read opaque found=false (#1)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 38, method: "authorBlock", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey; separate gate_session_mirror path for session-shaped authors" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 39, method: "completeBlock", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner (#12)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 40, method: "getContextCwd", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#4)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 41, method: "setContextCwd", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner (#15)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 42, method: "executeKj", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "T0 help / T1 quiet read / T2 check_shell_facade + (gate_shell || seat_bootstrap) (#11)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 43, method: "getKjCommandCatalog", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#6)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 44, method: "subscribeLedgerEvents", tier: RpcTier::T4, returns_capability: None, callback: Some("LedgerEvents"), notes: "per-push conceal_asks" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 45, method: "turnInFlight", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#3)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 46, method: "reportAudioInventory", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "verified live audio/<host> identity" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 47, method: "editorInsert", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "pre-edit Capability::Editor + live ConfigReach (#19)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 48, method: "declareContextMcpServers", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey (own_seat+exec retired in wave1-1d)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 49, method: "listAsks", tier: RpcTier::T4, returns_capability: None, callback: None, notes: "conceal_asks" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 50, method: "getAsk", tier: RpcTier::T4, returns_capability: None, callback: None, notes: "conceal_ask_detail (all origins in isolated/private contexts)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 51, method: "decideAsk", tier: RpcTier::T4, returns_capability: None, callback: None, notes: "live is_user_key() + conceal_asks" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 52, method: "escalateAsk", tier: RpcTier::T4, returns_capability: None, callback: None, notes: "live is_user_key() + conceal_asks" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 53, method: "registersPut", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal-scoped" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 54, method: "registersGet", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal-scoped" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 55, method: "replAttach", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 56, method: "replExec", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey + FacadeReq::Shell + PostCall/receipt (#18)" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 57, method: "replInterrupt", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey on running_context" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 58, method: "replReset", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey on running_context" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 59, method: "attachAudioNode", tier: RpcTier::T5, returns_capability: None, callback: Some("AudioNodeCommands"), notes: "verified live audio/<host> identity" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 60, method: "consoleAssistStatus", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 61, method: "consoleAssistSubmit", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 62, method: "consoleAssistDecide", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_proposal" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 63, method: "consoleAssistStop", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 64, method: "listSkills", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 65, method: "readSkill", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner" },
+];
+
+/// Required Ring 2 facade check bound to an operation helper.
+/// Deliberately has no `None` variant so mutating callers cannot drop a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FacadeReq {
+    Shell,
+    SubmitInput,
+    EditInput,
+    CommitCapture,
+}
+
+impl FacadeReq {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FacadeReq::Shell => "shell",
+            FacadeReq::SubmitInput => "submit_input",
+            FacadeReq::EditInput => "edit_input",
+            FacadeReq::CommitCapture => "commit_capture",
+        }
+    }
+}
+
+/// Refusal returned by `admit_*` constructors when admission fails.
+#[derive(Debug)]
+pub(crate) enum WireAdmissionError {
+    /// Ring 1 / principal / ownership denial (wire refusal value).
+    Refused(kaijutsu_types::Refusal),
+    /// Hard Cap'n Proto RPC error (opaque "context not found" or fault).
+    Rpc(capnp::Error),
+}
+
+impl WireAdmissionError {
+    pub(crate) fn input_refused() -> Self {
+        Self::Refused(console_assist_wire::input_refusal())
+    }
+
+    pub(crate) fn into_capnp(self) -> capnp::Error {
+        match self {
+            Self::Refused(r) => capnp::Error::failed(r.reason),
+            Self::Rpc(e) => e,
+        }
+    }
+}
+
+/// Single admission gate owned by `KernelImpl`.
+///
+/// Fields are private so no RPC handler can read `&Kernel`,
+/// `&SharedBlockStore`, or `&KernelDb` without going through a tier guard.
+#[derive(Clone)]
+pub(crate) struct RpcGate {
+    kernel: SharedKernel,
+    connection: Rc<RefCell<ConnectionState>>,
+}
+
+impl RpcGate {
+    pub(crate) fn new(kernel: SharedKernel, connection: Rc<RefCell<ConnectionState>>) -> Self {
+        Self { kernel, connection }
+    }
+
+    fn reader(&self) -> Reader {
+        Reader::of(&self.connection.borrow())
+    }
+
+    fn may_read_context(&self, ctx: ContextId) -> Result<(), capnp::Error> {
+        self.reader()
+            .may_read(&self.kernel.kernel, ctx)
+            .map_err(|_| capnp::Error::failed(kaijutsu_kernel::BlockStoreError::DocumentNotFound(ctx).to_string()))
+    }
+
+    fn may_act_context(&self, ctx: ContextId) -> Result<(), InputRefusal> {
+        let conn = self.connection.borrow();
+        console_assist_wire::gate_shell(&conn, &self.kernel.kernel, ctx)
+    }
+
+    fn principal_owns_or_performs_drift(&self, drift: &StagedDrift) -> bool {
+        let conn = self.connection.borrow();
+        if self.reader().may_read(&self.kernel.kernel, drift.target_ctx).is_err() {
+            return false;
+        }
+        drift.staged_by == conn.principal
+            || console_assist_wire::gate_shell(&conn, &self.kernel.kernel, drift.target_ctx).is_ok()
+    }
+
+    async fn check_facade(&self, ctx: ContextId, facade: FacadeReq) -> Result<Option<ShellPolicy>, WireAdmissionError> {
+        match facade {
+            FacadeReq::Shell => match self.kernel.kernel.broker().check_shell_facade(&ctx).await {
+                Ok(policy) => Ok(Some(policy)),
+                Err(e) => match e.as_refusal() {
+                    Some(r) => Err(WireAdmissionError::Refused(r)),
+                    None => Err(WireAdmissionError::Rpc(capnp::Error::failed(format!("shell: {e}")))),
+                },
+            },
+            other => match self.kernel.kernel.broker().check_facade(&ctx, other.as_str()).await {
+                Ok(()) => Ok(None),
+                Err(e) => match e.as_refusal() {
+                    Some(r) => Err(WireAdmissionError::Refused(r)),
+                    None => Err(WireAdmissionError::Rpc(capnp::Error::failed(format!("{}: {e}", other.as_str())))),
+                },
+            },
+        }
+    }
+
+    // --- T0: liveness and principal-scoped metadata ---
+
+    pub(crate) fn admit_liveness(&self) -> LivenessGuard<'_> {
+        LivenessGuard { gate: self }
+    }
+
+    // --- T1: global and per-context concealed reads ---
+
+    pub(crate) fn admit_global_read(&self) -> GlobalReadGuard<'_> {
+        GlobalReadGuard { gate: self }
+    }
+
+    pub(crate) fn admit_context_read(&self, ctx: ContextId) -> Result<ContextReadGuard<'_>, capnp::Error> {
+        self.may_read_context(ctx)?;
+        Ok(ContextReadGuard { gate: self, ctx })
+    }
+
+    pub(crate) fn admit_joined_context_read(&self) -> Result<ContextReadGuard<'_>, capnp::Error> {
+        let ctx = self.connection.borrow().require_context()?;
+        self.admit_context_read(ctx)
+    }
+
+    // --- T2: context-or-owner execution ---
+
+    /// Non-facade T2 mutation/query guard (`completeBlock`, `setBlockExcluded`,
+    /// `moveBlock`, `setContextCwd`, `interruptContext`, `getToolSchemas`, skills).
+    pub(crate) fn admit_context_or_owner(&self, ctx: ContextId) -> Result<ContextActGuard, WireAdmissionError> {
+        self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
+        if self.may_act_context(ctx).is_err() {
+            return Err(WireAdmissionError::input_refused());
+        }
+        Ok(ContextActGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            ctx,
+            principal: self.connection.borrow().principal,
+            session_id: self.connection.borrow().session_id,
+            shell_policy: None,
+        })
+    }
+
+    pub(crate) fn admit_joined_context_or_owner(&self) -> Result<ContextActGuard, WireAdmissionError> {
+        let ctx = self.connection.borrow().require_context().map_err(WireAdmissionError::Rpc)?;
+        self.admit_context_or_owner(ctx)
+    }
+
+    /// Facade-bound T2 guard (`shellExecute`, `commitCapture`).
+    pub(crate) async fn admit_context_facade(
+        &self,
+        ctx: ContextId,
+        facade: FacadeReq,
+    ) -> Result<ContextActGuard, WireAdmissionError> {
+        self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
+        if self.may_act_context(ctx).is_err() {
+            return Err(WireAdmissionError::input_refused());
+        }
+        let shell_policy = self.check_facade(ctx, facade).await?;
+        let (principal, session_id) = {
+            let conn = self.connection.borrow();
+            (conn.principal, conn.session_id)
+        };
+        Ok(ContextActGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            ctx,
+            principal,
+            session_id,
+            shell_policy,
+        })
+    }
+
+    /// T2 guard for `executeKj`: separates T0 help and T1 quiet reads from
+    /// T2 shell-facade-gated commands (including enrolled seat bootstrap).
+    pub(crate) async fn admit_execute_kj(
+        &self,
+        ctx: ContextId,
+        argv: &[String],
+        quiet: bool,
+    ) -> Result<KjAdmission, WireAdmissionError> {
+        if quiet && kaijutsu_kernel::kj::effect::is_help_request(argv) {
+            return Ok(KjAdmission::Help);
+        }
+        self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
+        let (principal, session_id) = {
+            let conn = self.connection.borrow();
+            (conn.principal, conn.session_id)
+        };
+        if quiet && kaijutsu_kernel::kj::effect::needs_no_context_authority(argv) {
+            return Ok(KjAdmission::Execute(ContextActGuard {
+                kernel: self.kernel.clone(),
+                connection: self.connection.clone(),
+                ctx,
+                principal,
+                session_id,
+                shell_policy: None,
+            }));
+        }
+        let allowed_caller = {
+            let conn = self.connection.borrow();
+            console_assist_wire::gate_shell(&conn, &self.kernel.kernel, ctx).is_ok()
+                || console_assist_wire::gate_seat_bootstrap(&conn, &self.kernel.kernel, ctx, argv).is_ok()
+        };
+        if !allowed_caller {
+            return Err(WireAdmissionError::input_refused());
+        }
+        let shell_policy = self.check_facade(ctx, FacadeReq::Shell).await?;
+        Ok(KjAdmission::Execute(ContextActGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            ctx,
+            principal,
+            session_id,
+            shell_policy,
+        }))
+    }
+
+    /// T2 per-target authorization for `driftCancel`.
+    pub(crate) fn admit_drift_cancel(&self, staged_id: u64) -> DriftCancelGuard<'_> {
+        DriftCancelGuard { gate: self, staged_id }
+    }
+
+    /// T2 editor guard (wave1-1a adds pre-edit `Capability::Editor` + `ConfigReach`).
+    pub(crate) fn admit_editor(&self) -> EditorGuard {
+        EditorGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+        }
+    }
+
+    // --- T3: verified live OwnerUserKey input (distinct from mirror & bootstrap) ---
+
+    pub(crate) async fn admit_owner_input(
+        &self,
+        ctx: ContextId,
+        facade: FacadeReq,
+    ) -> Result<OwnerInputGuard, WireAdmissionError> {
+        self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
+        {
+            let conn = self.connection.borrow();
+            if console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_err() {
+                return Err(WireAdmissionError::input_refused());
+            }
+        }
+        let shell_policy = self.check_facade(ctx, facade).await?;
+        let (principal, session_id) = {
+            let conn = self.connection.borrow();
+            (conn.principal, conn.session_id)
+        };
+        Ok(OwnerInputGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            ctx,
+            principal,
+            session_id,
+            shell_policy,
+        })
+    }
+
+    /// T3 guard for `replAttach` / `replInterrupt` / `replReset` (no execution).
+    pub(crate) fn admit_repl_owner(&self, ctx: ContextId) -> Result<OwnerInputGuard, WireAdmissionError> {
+        self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
+        let (principal, session_id) = {
+            let conn = self.connection.borrow();
+            if console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_err() {
+                return Err(WireAdmissionError::input_refused());
+            }
+            (conn.principal, conn.session_id)
+        };
+        Ok(OwnerInputGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            ctx,
+            principal,
+            session_id,
+            shell_policy: None,
+        })
+    }
+
+    /// Resolve a live REPL owned by this connection and gate its current
+    /// `running_context()` with `OwnerUserKey` (plus `FacadeReq::Shell` for exec).
+    pub(crate) async fn admit_repl_exec(
+        &self,
+        repl_id: kaijutsu_kernel::repl::ReplId,
+    ) -> Result<(Arc<kaijutsu_kernel::repl::ReplSession>, OwnerInputGuard), WireAdmissionError> {
+        let principal = self.connection.borrow().principal;
+        let repl = self
+            .kernel
+            .kernel
+            .repls()
+            .get(repl_id)
+            .ok_or_else(|| WireAdmissionError::Rpc(capnp::Error::failed(format!("repl {repl_id} not found"))))?;
+        if repl.principal() != principal {
+            return Err(WireAdmissionError::Rpc(capnp::Error::failed(format!(
+                "repl {repl_id} belongs to another principal"
+            ))));
+        }
+        let guard = self.admit_owner_input(repl.running_context(), FacadeReq::Shell).await?;
+        Ok((repl, guard))
+    }
+
+    pub(crate) fn admit_repl_control(
+        &self,
+        repl_id: kaijutsu_kernel::repl::ReplId,
+    ) -> Option<(Arc<kaijutsu_kernel::repl::ReplSession>, OwnerInputGuard)> {
+        let principal = self.connection.borrow().principal;
+        let repl = self.kernel.kernel.repls().get(repl_id)?;
+        if repl.principal() != principal {
+            return None;
+        }
+        let guard = self.admit_repl_owner(repl.running_context()).ok()?;
+        Some((repl, guard))
+    }
+
+    /// T3 guard for `authorBlock` when authoring as `conn.principal`.
+    /// Distinct from [`Self::admit_session_mirror`], which handles agent-session
+    /// shaped mirror identities.
+    pub(crate) fn admit_owner_block_author(
+        &self,
+        ctx: ContextId,
+        author: PrincipalId,
+    ) -> Result<BlockAuthorGuard, String> {
+        let conn = self.connection.borrow();
+        if author != conn.principal {
+            return Err("authorBlock: principalId must be the connection's own principal".to_string());
+        }
+        console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).map_err(|r| r.to_string())?;
+        Ok(BlockAuthorGuard {
+            kernel: self.kernel.clone(),
+            ctx,
+            author,
+        })
+    }
+
+    /// Separate non-T3 path for hook mirrors and attached `driver/<ctx>` sidecars.
+    pub(crate) fn admit_session_mirror(
+        &self,
+        ctx: ContextId,
+        author: PrincipalId,
+    ) -> Result<BlockAuthorGuard, String> {
+        let conn = self.connection.borrow();
+        console_assist_wire::gate_session_mirror(&conn, &self.kernel.kernel, ctx, author)
+            .map_err(|r| r.to_string())?;
+        Ok(BlockAuthorGuard {
+            kernel: self.kernel.clone(),
+            ctx,
+            author,
+        })
+    }
+
+    /// Admission for `declareContextMcpServers`. Keeps existing `own_seat + exec`
+    /// behavior until `wave1-1d` restricts host-side launch strictly to `OwnerUserKey`.
+    pub(crate) async fn admit_context_mcp_declare(
+        &self,
+        ctx: ContextId,
+    ) -> Result<ContextMcpGuard, Result<String, capnp::Error>> {
+        self.may_read_context(ctx).map_err(Err)?;
+        let (owner_key, own_seat) = {
+            let conn = self.connection.borrow();
+            (
+                console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_ok(),
+                self.kernel.kernel.own_seat(ctx, conn.principal).is_ok(),
+            )
+        };
+        if !owner_key {
+            let missing = if !own_seat {
+                Some("this connection does not perform this context")
+            } else {
+                let binding = self
+                    .kernel
+                    .kernel
+                    .broker()
+                    .binding_checked(&ctx)
+                    .await
+                    .map_err(|e| Err(capnp::Error::failed(format!("failed to read the context's permissions: {e}"))))?;
+                (!binding.allows(&Capability::Exec))
+                    .then_some("this connection performs this context, which does not hold `exec`")
+            };
+            if let Some(missing) = missing {
+                return Err(Ok(format!(
+                    "declaring MCP servers starts programs on the server host, which takes the `user` key \
+                     of the person who owns this context, or a connection that performs it while it holds \
+                     `exec`: {missing}"
+                )));
+            }
+        }
+        Ok(ContextMcpGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            ctx,
+        })
+    }
+
+    // --- T3b: console assist ---
+
+    pub(crate) fn admit_console_owner(
+        &self,
+        console: ContextId,
+    ) -> Result<ConsoleOwnerGuard, console_assist_wire::Refused> {
+        let (owner, origin) = console_assist_wire::gate_console(&self.connection.borrow(), &self.kernel.kernel, console)?;
+        Ok(ConsoleOwnerGuard {
+            kernel: self.kernel.kernel.clone(),
+            owner,
+            origin,
+            console,
+        })
+    }
+
+    pub(crate) fn admit_console_proposal(
+        &self,
+        ask_id: &str,
+    ) -> Result<ConsoleProposalGuard, console_assist_wire::Refused> {
+        let origin = console_assist_wire::gate_proposal(&self.connection.borrow(), &self.kernel.kernel, ask_id)?;
+        Ok(ConsoleProposalGuard {
+            kernel: self.kernel.kernel.clone(),
+            origin,
+        })
+    }
+
+    // --- T4: ledger actor ---
+
+    pub(crate) fn admit_ledger_actor(&self) -> LedgerActorGuard {
+        let reader = self.reader();
+        let principal = self.connection.borrow().principal;
+        let user_key = reader.is_user_key();
+        LedgerActorGuard {
+            kernel: self.kernel.kernel.clone(),
+            reader,
+            principal,
+            user_key,
+        }
+    }
+
+    // --- T5: rig daemon identity ---
+
+    pub(crate) fn admit_audio_node(&self, node: &str, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
+        let principal = self.connection.borrow().principal;
+        require_audio_node_identity(&self.kernel.kernel_db, principal, node, rpc)
+            .map_err(capnp::Error::failed)?;
+        Ok(AudioNodeGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            principal,
+        })
+    }
+
+    /// T5 guard for rig-wide sensor calls (`reportClockEstimate`,
+    /// `reportMidiPresence`) and `MidiExchangeRegistry` enrollment inside
+    /// `subscribeBlocksFiltered`: requires either a live `KeyRole::User` key
+    /// or a live `audio/<host>` character.
+    pub(crate) fn admit_rig_or_owner(&self, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
+        let reader = self.reader();
+        let principal = self.connection.borrow().principal;
+        let authorized = reader.is_user_key() || is_live_audio_node_principal(&self.kernel.kernel_db, principal);
+        if !authorized {
+            return Err(capnp::Error::failed(format!(
+                "{rpc}: requires a verified user key or a live audio/<host> rig identity"
+            )));
+        }
+        Ok(AudioNodeGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            principal,
+        })
+    }
+
+    /// Return a `VfsImpl` bound to a live `ConfigReach` closure so demotions
+    /// and `config-writes.toml` edits take effect on open handles (#21).
+    pub(crate) fn open_vfs(&self) -> crate::rpc::VfsImpl {
+        let conn = self.connection.borrow();
+        let session = Some((conn.session_id, conn.session_contexts.clone()));
+        let reader = Reader::of(&conn);
+        let weak = Arc::downgrade(&self.kernel.kernel);
+        let config_reach: kaijutsu_kernel::vfs::ConfigReach = Arc::new(move || match weak.upgrade() {
+            Some(kernel) => reader.config_writes(&kernel),
+            None => kaijutsu_kernel::vfs::ConfigWrites::Unusable {
+                name: "this connection".to_string(),
+                reason: "the kernel is shutting down".to_string(),
+            },
+        });
+        crate::rpc::VfsImpl::new(self.kernel.kernel.clone(), conn.principal, session, config_reach)
+    }
+
+    pub(crate) fn client_view_key(&self, client_id: &str) -> String {
+        format!("{}:{client_id}", self.connection.borrow().principal.to_hex())
+    }
+}
+
+pub(crate) enum KjAdmission {
+    Help,
+    Execute(ContextActGuard),
+}
+
+// --- Guard types ---
+
+/// T0 guard: liveness and principal-scoped metadata only.
+pub(crate) struct LivenessGuard<'a> {
+    gate: &'a RpcGate,
+}
+
+impl LivenessGuard<'_> {
+    pub(crate) fn kernel_id(&self) -> kaijutsu_types::KernelId {
+        self.gate.kernel.id
+    }
+
+    pub(crate) fn principal(&self) -> PrincipalId {
+        self.gate.connection.borrow().principal
+    }
+
+    pub(crate) fn session_id(&self) -> SessionId {
+        self.gate.connection.borrow().session_id
+    }
+
+    pub(crate) fn cancel_token(&self) -> tokio_util::sync::CancellationToken {
+        self.gate.connection.borrow().cancel_token()
+    }
+
+    pub(crate) fn disconnect_token(&self) -> DisconnectToken {
+        self.gate.connection.borrow().disconnect_token()
+    }
+
+    pub(crate) fn client_view_key(&self, client_id: &str) -> String {
+        self.gate.client_view_key(client_id)
+    }
+
+    pub(crate) fn set_client_view(&self, client_id: &str, ctx: ContextId) -> Result<(), capnp::Error> {
+        let key = self.client_view_key(client_id);
+        self.gate
+            .kernel
+            .kernel_db
+            .lock()
+            .set_client_view(&key, ctx)
+            .map_err(|e| capnp::Error::failed(format!("failed to persist client view: {e}")))
+    }
+
+    pub(crate) fn get_client_view(&self, client_id: &str) -> Result<Option<ContextId>, capnp::Error> {
+        let key = self.client_view_key(client_id);
+        self.gate
+            .kernel
+            .kernel_db
+            .lock()
+            .get_client_view(&key)
+            .map_err(|e| capnp::Error::failed(format!("failed to read client view: {e}")))
+    }
+
+    pub(crate) fn registers_put(&self, writes: &[kaijutsu_types::editor::RegisterWrite]) -> Result<(), capnp::Error> {
+        let (principal, origin) = (self.principal(), self.session_id());
+        self.gate
+            .kernel
+            .kernel
+            .registers_put(principal, Some(origin), writes)
+            .map_err(|e| capnp::Error::failed(format!("registers_put failed: {e}")))
+    }
+
+    pub(crate) fn registers_get(&self) -> Result<Vec<kaijutsu_types::editor::RegisterText>, capnp::Error> {
+        self.gate
+            .kernel
+            .kernel
+            .registers_get(self.principal())
+            .map_err(|e| capnp::Error::failed(format!("registers_get failed: {e}")))
+    }
+
+    pub(crate) fn editor_flows(&self) -> kaijutsu_kernel::flows::SharedEditorFlowBus {
+        self.gate.kernel.kernel.editor_flows().clone()
+    }
+
+    pub(crate) async fn attach_peer(
+        &self,
+        nick: String,
+        instance: String,
+        detach_key: String,
+    ) -> Result<kaijutsu_kernel::PeerInfo, capnp::Error> {
+        let kernel_arc = self.gate.kernel.kernel.clone();
+        let config = kaijutsu_kernel::PeerConfig {
+            nick,
+            instance,
+            principal: Some(self.principal()),
+        };
+        let info = kernel_arc
+            .attach_peer(config)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("attachPeer: {e}")))?;
+        self.gate.connection.borrow_mut().record_peer_attachment(kernel_arc, detach_key, info.attach_id);
+        Ok(info)
+    }
+
+    pub(crate) async fn list_peers(&self) -> Vec<kaijutsu_kernel::PeerInfo> {
+        self.gate.kernel.kernel.list_peers().await
+    }
+
+    pub(crate) async fn detach_peer(&self, nick: &str) -> Result<(), capnp::Error> {
+        self.gate
+            .kernel
+            .kernel
+            .detach_peer(nick, self.principal())
+            .await
+            .map(|_| ())
+            .map_err(|e| capnp::Error::failed(format!("detachPeer: {e}")))
+    }
+}
+
+/// T1 guard: global reads with live private-context filtering and held-drift concealment.
+pub(crate) struct GlobalReadGuard<'a> {
+    gate: &'a RpcGate,
+}
+
+impl GlobalReadGuard<'_> {
+    pub(crate) fn shared(&self) -> SharedKernel {
+        self.gate.kernel.clone()
+    }
+
+    pub(crate) fn reader(&self) -> Reader {
+        self.gate.reader()
+    }
+
+    pub(crate) fn principal(&self) -> PrincipalId {
+        self.gate.connection.borrow().principal
+    }
+
+    pub(crate) fn session_id(&self) -> SessionId {
+        self.gate.connection.borrow().session_id
+    }
+
+    pub(crate) fn cancel_token(&self) -> tokio_util::sync::CancellationToken {
+        self.gate.connection.borrow().cancel_token()
+    }
+
+    pub(crate) fn disconnect_token(&self) -> DisconnectToken {
+        self.gate.connection.borrow().disconnect_token()
+    }
+
+    pub(crate) async fn help_kj(&self, argv: &[String]) -> Result<ExecutedKj, capnp::Error> {
+        kaijutsu_kernel::runtime::structured::help_kj(&self.gate.kernel.kernel, argv)
+            .await
+            .map_err(capnp::Error::failed)
+    }
+
+    pub(crate) fn hidden_contexts(&self) -> Result<HashSet<ContextId>, capnp::Error> {
+        self.reader()
+            .hidden_contexts(&self.gate.kernel.kernel)
+            .map_err(|_| capnp::Error::failed("list_contexts: private contexts unreadable".into()))
+    }
+
+    pub(crate) fn conceal_asks(&self, asks: &mut [kaijutsu_types::AskSummary]) {
+        self.reader().conceal_asks(&self.gate.kernel.kernel, asks);
+    }
+
+    /// Return only staged drifts whose target is readable and owned, performed,
+    /// or staged by this connection (#10).
+    /// Drops the `drift` lock before checking `auth.db`/`kernel_db` to preserve
+    /// the `kernel_db -> drift` lock order.
+    pub(crate) fn visible_drift_queue(&self) -> Vec<StagedDrift> {
+        let snapshot = self.gate.kernel.kernel.drift().read().queue().to_vec();
+        snapshot
+            .into_iter()
+            .filter(|item| self.gate.principal_owns_or_performs_drift(item))
+            .collect()
+    }
+
+    /// Enroll this connection in `MidiExchangeRegistry` only when it passes T5
+    /// (`KeyRole::User` or live `audio/<host>`). Passive listeners are skipped (#2).
+    pub(crate) fn try_enroll_midi_exchange(
+        &self,
+        callback: crate::kaijutsu_capnp::block_events::Client,
+    ) {
+        if self.gate.admit_rig_or_owner("subscribeBlocksFiltered").is_err() {
+            return;
+        }
+        let registry = self.gate.kernel.kernel.midi_exchange().clone();
+        let connection = {
+            let mut conn = self.gate.connection.borrow_mut();
+            conn.attach_midi_exchange(registry.clone());
+            conn.session_id
+        };
+        let conn_cancel = self.cancel_token();
+        crate::rpc::spawn_midi_exchange_bridge(registry, connection, callback, conn_cancel);
+    }
+
+    pub(crate) fn register_block_subscription(
+        &self,
+        instance: String,
+        handle: tokio::task::AbortHandle,
+        generation: u64,
+    ) -> (
+        Arc<parking_lot::Mutex<std::collections::HashMap<(PrincipalId, String), crate::rpc::SubscriptionEntry>>>,
+        (PrincipalId, String),
+        crate::rpc::SubscriptionRegistration,
+    ) {
+        let registry = self.gate.kernel.subscription_registry.clone();
+        let key = (self.principal(), instance);
+        let outcome = crate::rpc::register_subscription(
+            &registry,
+            key.clone(),
+            self.session_id(),
+            handle,
+            generation,
+        );
+        (registry, key, outcome)
+    }
+
+    pub(crate) fn list_asks(
+        &self,
+        filter: &kaijutsu_types::AskFilter,
+    ) -> Result<kaijutsu_kernel::ledger_view::AskListing, capnp::Error> {
+        let mut listing = kaijutsu_kernel::ledger_view::list_asks(&self.gate.kernel.kernel_db.lock(), filter)
+            .map_err(|e| capnp::Error::failed(format!("listAsks: {e}")))?;
+        self.conceal_asks(&mut listing.asks);
+        Ok(listing)
+    }
+
+    pub(crate) fn get_ask(&self, request_id: &str) -> Result<Option<kaijutsu_types::AskDetail>, capnp::Error> {
+        let mut detail = kaijutsu_kernel::ledger_view::get_ask(&self.gate.kernel.kernel_db.lock(), request_id)
+            .map_err(|e| capnp::Error::failed(format!("getAsk: {e}")))?;
+        if let Some(d) = &mut detail {
+            self.reader().conceal_ask_detail(&self.gate.kernel.kernel, d);
+        }
+        Ok(detail)
+    }
+
+    pub(crate) fn resolve_context_label_row(
+        &self,
+        label: &str,
+    ) -> Result<Option<(ContextRow, Option<String>, kaijutsu_kernel::ContextModelLookup, kaijutsu_kernel::kernel_db::ContextFacts)>, capnp::Error> {
+        let context_id = {
+            let db = self.gate.kernel.kernel_db.lock();
+            db.find_context_by_label(label)
+                .map_err(|e| capnp::Error::failed(format!("resolve_context_label: KernelDb lookup for '{label}' failed: {e}")))?
+                .map(|row| row.context_id)
+        };
+        let Some(context_id) = context_id else {
+            return Ok(None);
+        };
+        // Check visibility without holding `kernel_db`, since `may_read` locks it.
+        if self.reader().may_read(&self.gate.kernel.kernel, context_id).is_err() {
+            return Ok(None);
+        }
+        let db = self.gate.kernel.kernel_db.lock();
+        let Some(row) = db.get_context(context_id).map_err(|e| {
+            capnp::Error::failed(format!("resolve_context_label: KernelDb lookup for '{label}' failed: {e}"))
+        })? else {
+            return Ok(None);
+        };
+        let cwd = db.get_context_shell(row.context_id).ok().flatten().and_then(|shell| shell.cwd);
+        let bound = kaijutsu_kernel::context_model(&db, row.context_id).map_err(|e| {
+            capnp::Error::failed(format!("resolve_context_label: model binding of '{label}' unreadable: {e}"))
+        })?;
+        let facts = db.context_facts(row.context_id).map_err(|e| {
+            capnp::Error::failed(format!("resolve_context_label: facts of '{label}' unreadable: {e}"))
+        })?;
+        Ok(Some((row, cwd, bound, facts)))
+    }
+}
+
+/// T1 guard: single-context reads after `Reader::may_read` passes.
+pub(crate) struct ContextReadGuard<'a> {
+    gate: &'a RpcGate,
+    ctx: ContextId,
+}
+
+impl ContextReadGuard<'_> {
+    pub(crate) fn context_id(&self) -> ContextId {
+        self.ctx
+    }
+
+    pub(crate) fn shared(&self) -> SharedKernel {
+        self.gate.kernel.clone()
+    }
+
+    pub(crate) fn reader(&self) -> Reader {
+        self.gate.reader()
+    }
+
+    pub(crate) fn cancel_token(&self) -> tokio_util::sync::CancellationToken {
+        self.gate.connection.borrow().cancel_token()
+    }
+
+    pub(crate) fn disconnect_token(&self) -> DisconnectToken {
+        self.gate.connection.borrow().disconnect_token()
+    }
+
+    pub(crate) fn get_blocks(
+        &self,
+        query: &kaijutsu_types::BlockQuery,
+    ) -> Result<(Vec<kaijutsu_types::BlockSnapshot>, u64), capnp::Error> {
+        let (mut blocks, version) = self
+            .gate
+            .kernel
+            .documents
+            .query_versioned(self.ctx, query)
+            .map_err(|e| capnp::Error::failed(e.to_string()))?;
+        self.reader().conceal_blocks(&self.gate.kernel.kernel, self.ctx, &mut blocks);
+        Ok((blocks, version))
+    }
+
+    pub(crate) fn version(&self) -> Result<u64, capnp::Error> {
+        self.gate
+            .kernel
+            .documents
+            .version(self.ctx)
+            .map_err(|e| capnp::Error::failed(e.to_string()))
+    }
+
+    pub(crate) fn turn_in_flight(&self) -> bool {
+        self.gate.kernel.kernel.turn_in_flight(self.ctx)
+    }
+
+    pub(crate) fn input_state(&self) -> Result<(String, u64), capnp::Error> {
+        let principal = self.gate.connection.borrow().principal;
+        let documents = &self.gate.kernel.documents;
+        let draft = documents
+            .draft_block(self.ctx, principal)
+            .map_err(|e| capnp::Error::failed(format!("get_input_state failed: {e}")))?;
+        let content = draft.map(|d| d.content).unwrap_or_default();
+        let version = documents.version(self.ctx).unwrap_or(0);
+        Ok((content, version))
+    }
+
+    pub(crate) fn cwd(&self) -> Result<Option<std::path::PathBuf>, capnp::Error> {
+        crate::rpc::require_context_exists(&self.gate.kernel, self.ctx)?;
+        kaijutsu_kernel::runtime::shell_state::context_cwd(&self.gate.kernel.kernel, self.ctx)
+            .map_err(capnp::Error::failed)
+    }
+
+    pub(crate) fn label(&self) -> String {
+        self.gate
+            .kernel
+            .kernel
+            .drift()
+            .read()
+            .get(self.ctx)
+            .and_then(|h| h.label.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn bind_joined_context(&self) {
+        let conn = self.gate.connection.borrow();
+        conn.session_contexts.insert(conn.session_id, self.ctx);
+    }
+
+    pub(crate) fn binding_allows_fork(&self) -> Result<bool, capnp::Error> {
+        crate::rpc::require_context_exists(&self.gate.kernel, self.ctx)?;
+        if self.gate.kernel.documents.get(self.ctx).is_none() {
+            return Err(capnp::Error::failed(format!("context {} is not materialized", self.ctx)));
+        }
+        let binding = self
+            .gate
+            .kernel
+            .kernel_db
+            .lock()
+            .get_context_binding(self.ctx)
+            .map_err(|e| capnp::Error::failed(format!("failed to read context binding: {e}")))?
+            .unwrap_or_default();
+        Ok(binding.allows(&Capability::Fork))
+    }
+
+    pub(crate) fn start_feed(&self, observer: crate::kaijutsu_capnp::context_observer::Client) {
+        let block_flows = self.gate.kernel.kernel.block_flows().clone();
+        let kernel_id = self.gate.kernel.id;
+        let conn_cancel = self.cancel_token();
+        let disconnect = self.disconnect_token();
+        let reader = self.reader();
+        let conceal_reader = reader.clone();
+        let kernel = self.gate.kernel.kernel.clone();
+        let conceal_kernel = kernel.clone();
+        let ctx = self.ctx;
+        tokio::task::spawn_local(crate::context_feed::start_context_feed(
+            observer,
+            ctx,
+            &block_flows,
+            kernel_id,
+            conn_cancel,
+            disconnect,
+            Box::new(move || reader.may_read(&kernel, ctx).is_ok()),
+            Box::new(move |flow| conceal_reader.concealed_flow(&conceal_kernel, flow)),
+        ));
+    }
+}
+
+/// T2 guard: authorized context action (and optional checked `ShellPolicy`).
+pub(crate) struct ContextActGuard {
+    kernel: SharedKernel,
+    connection: Rc<RefCell<ConnectionState>>,
+    ctx: ContextId,
+    principal: PrincipalId,
+    session_id: SessionId,
+    shell_policy: Option<ShellPolicy>,
+}
+
+impl ContextActGuard {
+    pub(crate) async fn list_tool_defs(
+        self,
+    ) -> Result<Vec<(String, serde_json::Value, Option<String>)>, capnp::Error> {
+        self.kernel
+            .kernel
+            .list_tool_defs_via_broker(self.ctx, self.principal)
+            .await
+            .map_err(|e| {
+                log::error!(
+                    "get_tool_schemas: list_tool_defs_via_broker failed for context {}: {e}",
+                    self.ctx
+                );
+                capnp::Error::failed(format!("list_tool_defs_via_broker: {e}"))
+            })
+    }
+
+    pub(crate) async fn execute_shell(
+        self,
+        code: String,
+        user_initiated: bool,
+    ) -> Result<kaijutsu_kernel::runtime::interactive::ShellSubmission, capnp::Error> {
+        let policy = self.shell_policy.expect("shell_execute uses FacadeReq::Shell");
+        crate::rpc::execute_shell_command(
+            ShellSource::Code(code),
+            self.ctx,
+            self.principal,
+            policy,
+            user_initiated,
+            &self.kernel,
+            &self.connection,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_kj(
+        self,
+        argv: &[String],
+        quiet: bool,
+    ) -> Result<Result<ExecutedKj, kaijutsu_types::Refusal>, capnp::Error> {
+        let reviewer = crate::rpc::context_reviewer_for(&self.kernel, self.ctx, self.principal).await;
+        let identity = kaijutsu_kernel::runtime::context_shell::ShellIdentity {
+            requester: self.principal,
+            performer: self.principal,
+            reviewer,
+            context: self.ctx,
+            session: self.session_id,
+        };
+        kaijutsu_kernel::runtime::structured::execute_kj(&self.kernel.kernel, identity, argv, quiet)
+            .await
+            .map_err(capnp::Error::failed)
+    }
+
+    pub(crate) fn complete_block(
+        self,
+        block_id: &BlockId,
+        status: kaijutsu_types::Status,
+        exit_code: Option<i32>,
+    ) -> Result<(), String> {
+        let store = &self.kernel.documents;
+        if let Some(code) = exit_code {
+            store
+                .set_exit_code(self.ctx, block_id, Some(code))
+                .map_err(|e| format!("set_exit_code failed: {e}"))?;
+        }
+        store
+            .set_status_by(self.ctx, block_id, status, Some(self.principal))
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn set_block_excluded(self, block_id: &BlockId, excluded: bool) -> Result<u64, capnp::Error> {
+        self.kernel
+            .kernel
+            .drift()
+            .read()
+            .require_curatable(self.ctx)
+            .map_err(capnp::Error::failed)?;
+        self.kernel
+            .documents
+            .set_excluded_by(self.ctx, block_id, excluded, self.principal)
+            .map_err(|e| capnp::Error::failed(e.to_string()))?;
+        self.kernel
+            .documents
+            .version(self.ctx)
+            .map_err(|e| capnp::Error::failed(e.to_string()))
+    }
+
+    pub(crate) fn move_block(self, block_id: &BlockId, after: Option<&BlockId>) -> Result<u64, capnp::Error> {
+        self.kernel
+            .kernel
+            .drift()
+            .read()
+            .require_curatable(self.ctx)
+            .map_err(capnp::Error::failed)?;
+        self.kernel
+            .documents
+            .move_block(self.ctx, block_id, after)
+            .map_err(|e| capnp::Error::failed(e.to_string()))?;
+        self.kernel
+            .documents
+            .version(self.ctx)
+            .map_err(|e| capnp::Error::failed(e.to_string()))
+    }
+
+    pub(crate) async fn set_cwd(self, path: &str) -> Result<Result<(), String>, capnp::Error> {
+        crate::rpc::set_context_cwd(&self.kernel, &self.connection, self.ctx, path).await
+    }
+
+    pub(crate) fn interrupt(self, immediate: bool) -> Result<bool, capnp::Error> {
+        let outcome = self
+            .kernel
+            .kernel
+            .interrupt_context(self.ctx, immediate, self.principal)
+            .map_err(|error| capnp::Error::failed(format!("interruptContext: could not record the interrupt: {error}")))?;
+        let success = outcome.turn_interrupted || outcome.continuation_closed;
+        log::info!(
+            "interruptContext: context={}, immediate={}, turn_interrupted={}, continuation_closed={}, success={}",
+            self.ctx, immediate, outcome.turn_interrupted, outcome.continuation_closed, success
+        );
+        Ok(success)
+    }
+
+    pub(crate) async fn commit_capture(self, mime: &str, cas_hash: &str, payload: Vec<u8>) -> Result<BlockId, capnp::Error> {
+        if !cas_hash.is_empty() {
+            return Err(capnp::Error::failed(
+                "commitCapture: CAS payloads are not built yet — send the batch inline".into(),
+            ));
+        }
+        if mime != kaijutsu_audio::MIDI_CAPTURE_MIME {
+            return Err(capnp::Error::failed(format!(
+                "commitCapture: unsupported mime {mime} (this build accepts {})",
+                kaijutsu_audio::MIDI_CAPTURE_MIME
+            )));
+        }
+        let rx = self
+            .kernel
+            .kernel
+            .send_capture_commit(self.ctx, payload, self.principal)
+            .ok_or_else(|| capnp::Error::failed("no beat scheduler is running".into()))?;
+        rx.await
+            .map_err(|_| capnp::Error::failed("beat scheduler dropped the capture commit".into()))?
+            .map_err(capnp::Error::failed)
+    }
+
+    pub(crate) fn skill_call_context(&self) -> Result<CallContext, capnp::Error> {
+        if self.principal == PrincipalId::system() {
+            return Err(capnp::Error::failed("skills require an authenticated principal".into()));
+        }
+        if !self.kernel.documents.contains(self.ctx) {
+            return Err(capnp::Error::failed(format!(
+                "skills require an active context: {} is not materialized",
+                self.ctx.short()
+            )));
+        }
+        let archived = self
+            .kernel
+            .kernel_db
+            .lock()
+            .get_context(self.ctx)
+            .map_err(|e| capnp::Error::failed(format!("skills: context authority unavailable: {e}")))?
+            .ok_or_else(|| capnp::Error::failed("skills: context not found".into()))?
+            .is_archived();
+        if archived {
+            return Err(capnp::Error::failed(format!("skills: context {} is archived", self.ctx.short())));
+        }
+        Ok(CallContext::new(self.principal, self.ctx, self.session_id, self.kernel.id))
+    }
+
+    pub(crate) async fn list_skills(self) -> Result<Vec<kaijutsu_kernel::skills::SkillMetadata>, capnp::Error> {
+        let call = self.skill_call_context()?;
+        self.kernel
+            .kernel
+            .list_skills(&call)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("list_skills: {e}")))
+    }
+
+    pub(crate) async fn read_skill(self, name_or_uri: &str) -> Result<String, capnp::Error> {
+        let call = self.skill_call_context()?;
+        self.kernel
+            .kernel
+            .read_skill(&call, name_or_uri)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("read_skill: {e}")))
+    }
+}
+
+/// T2 guard for `driftCancel` checking the target row before cancellation.
+pub(crate) struct DriftCancelGuard<'a> {
+    gate: &'a RpcGate,
+    staged_id: u64,
+}
+
+impl DriftCancelGuard<'_> {
+    pub(crate) fn cancel_if_authorized(self) -> bool {
+        // Snapshot and drop the `drift` lock before `principal_owns_or_performs_drift`
+        // acquires `kernel_db`, preserving the `kernel_db -> drift` lock order.
+        let snapshot = self
+            .gate
+            .kernel
+            .kernel
+            .drift()
+            .read()
+            .queue()
+            .iter()
+            .find(|s| s.id == self.staged_id)
+            .cloned();
+        let Some(item) = snapshot else {
+            return false;
+        };
+        if !self.gate.principal_owns_or_performs_drift(&item) {
+            return false;
+        }
+        let mut drift = self.gate.kernel.kernel.drift().write();
+        let still_same = drift
+            .queue()
+            .iter()
+            .find(|s| s.id == self.staged_id)
+            .is_some_and(|s| s.target_ctx == item.target_ctx && s.staged_by == item.staged_by);
+        if !still_same {
+            return false;
+        }
+        drift.cancel(self.staged_id)
+    }
+}
+
+/// T2 guard for editor operations (exposes only editor actions, no `&Kernel`).
+pub(crate) struct EditorGuard {
+    kernel: SharedKernel,
+    connection: Rc<RefCell<ConnectionState>>,
+}
+
+impl EditorGuard {
+    pub(crate) fn actor(&self) -> PrincipalId {
+        self.connection.borrow().principal
+    }
+
+    pub(crate) fn config_reach(&self) -> kaijutsu_kernel::editor::ConfigReach {
+        let reader = Reader::of(&self.connection.borrow());
+        let weak = Arc::downgrade(&self.kernel.kernel);
+        Arc::new(move || match weak.upgrade() {
+            Some(kernel) => reader.config_writes(&kernel),
+            None => kaijutsu_kernel::vfs::ConfigWrites::Unusable {
+                name: "this connection".to_string(),
+                reason: "the kernel is shutting down".to_string(),
+            },
+        })
+    }
+
+    pub(crate) async fn open(
+        self,
+        path: &str,
+    ) -> Result<(kaijutsu_kernel::editor::EditorSessionId, kaijutsu_kernel::editor::EditorState), capnp::Error> {
+        let owner = self.actor();
+        let config_writes = self.config_reach();
+        let (id, state) = self
+            .kernel
+            .kernel
+            .editor_open_owned(path, owner)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("editor_open failed: {e}")))?;
+        self.kernel
+            .kernel
+            .editor_set_config_writes(id, config_writes)
+            .map_err(|e| capnp::Error::failed(format!("editor_open failed: {e}")))?;
+        Ok((id, state))
+    }
+
+    pub(crate) async fn keys(
+        self,
+        id: kaijutsu_kernel::editor::EditorSessionId,
+        keys: &str,
+    ) -> Result<kaijutsu_kernel::kernel::EditorKeysReply, capnp::Error> {
+        let (actor, reader, active_ctx) = {
+            let conn = self.connection.borrow();
+            (conn.principal, Reader::of(&conn), conn.require_context().ok())
+        };
+        let cap_refusal = crate::rpc::editor_capability_refusal(&self.kernel.kernel, &reader, active_ctx).await;
+        let can_write = cap_refusal.is_none();
+        self.kernel
+            .kernel
+            .editor_keys_guarded(id, keys, actor, can_write, cap_refusal.as_deref())
+            .await
+            .map_err(|e| capnp::Error::failed(format!("editor_keys failed: {e}")))
+    }
+
+    pub(crate) async fn insert(
+        self,
+        id: kaijutsu_kernel::editor::EditorSessionId,
+        text: &str,
+    ) -> Result<kaijutsu_kernel::editor::EditorState, capnp::Error> {
+        let (actor, reader, active_ctx) = {
+            let conn = self.connection.borrow();
+            (conn.principal, Reader::of(&conn), conn.require_context().ok())
+        };
+        let cap_refusal = crate::rpc::editor_capability_refusal(&self.kernel.kernel, &reader, active_ctx).await;
+        self.kernel
+            .kernel
+            .editor_insert_guarded(id, text, actor, cap_refusal.as_deref())
+            .await
+            .map_err(|e| capnp::Error::failed(format!("editor_insert failed: {e}")))
+    }
+
+    pub(crate) fn state(
+        self,
+        id: kaijutsu_kernel::editor::EditorSessionId,
+    ) -> Result<kaijutsu_kernel::editor::EditorState, capnp::Error> {
+        let actor = self.actor();
+        self.kernel
+            .kernel
+            .editor_state_for(id, actor)
+            .map_err(|e| capnp::Error::failed(format!("editor_state failed: {e}")))
+    }
+
+    pub(crate) async fn save(
+        self,
+        id: kaijutsu_kernel::editor::EditorSessionId,
+    ) -> Result<kaijutsu_kernel::editor::EditorState, capnp::Error> {
+        let actor = self.actor();
+        self.kernel
+            .kernel
+            .require_editor_opener(id, actor)
+            .map_err(|e| capnp::Error::failed(format!("editor_save failed: {e}")))?;
+        self.kernel
+            .kernel
+            .editor_save(id)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("editor_save failed: {e}")))
+    }
+
+    pub(crate) async fn quit(
+        self,
+        id: kaijutsu_kernel::editor::EditorSessionId,
+    ) -> Result<(), capnp::Error> {
+        let actor = self.actor();
+        self.kernel
+            .kernel
+            .require_editor_opener(id, actor)
+            .map_err(|e| capnp::Error::failed(format!("editor_quit failed: {e}")))?;
+        let report = self
+            .kernel
+            .kernel
+            .editor_close(id, actor)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("editor_quit failed: {e}")))?;
+        if let Some(e) = report.recovery_error {
+            return Err(capnp::Error::failed(format!(
+                "editor_quit: session {} closed; {e}",
+                id.as_u64()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// T3 guard: verified live `OwnerUserKey` for `live_lineage_root(ctx)`.
+pub(crate) struct OwnerInputGuard {
+    kernel: SharedKernel,
+    connection: Rc<RefCell<ConnectionState>>,
+    ctx: ContextId,
+    principal: PrincipalId,
+    session_id: SessionId,
+    shell_policy: Option<ShellPolicy>,
+}
+
+impl OwnerInputGuard {
+    pub(crate) async fn submit_prompt(
+        self,
+        content: String,
+        input_source: Option<String>,
+    ) -> Result<(), capnp::Error> {
+        kaijutsu_kernel::runtime::prompt::submit(
+            &self.kernel.kernel,
+            self.ctx,
+            self.principal,
+            self.session_id,
+            kaijutsu_kernel::runtime::prompt::PromptSource::TextWithSource { content, input_source },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| capnp::Error::failed(error.to_string()))
+    }
+
+    pub(crate) fn edit_input(self, pos: usize, insert: &str, delete: usize) -> Result<u64, capnp::Error> {
+        self.kernel
+            .documents
+            .edit_draft(self.ctx, self.principal, pos, insert, delete)
+            .map_err(|e| capnp::Error::failed(format!("edit_input failed: {e}")))?;
+        Ok(self.kernel.documents.version(self.ctx).unwrap_or(0))
+    }
+
+    pub(crate) async fn submit_input(
+        self,
+        is_shell: bool,
+        edge: Option<kaijutsu_types::InputEdge>,
+    ) -> Result<Result<BlockId, kaijutsu_types::Refusal>, capnp::Error> {
+        let is_shell = is_shell
+            || self
+                .kernel
+                .kernel
+                .kernel_db()
+                .lock()
+                .performed_by_person(self.ctx)
+                .map_err(|e| capnp::Error::failed(format!("read the context's performer: {e}")))?;
+
+        if is_shell {
+            let policy = match self.kernel.kernel.broker().check_shell_facade(&self.ctx).await {
+                Ok(policy) => policy,
+                Err(e) => {
+                    return match e.as_refusal() {
+                        Some(r) => Ok(Err(r)),
+                        None => Err(capnp::Error::failed(format!("shell: {e}"))),
+                    };
+                }
+            };
+            let draft = self
+                .kernel
+                .documents
+                .draft_for_submission(self.ctx, self.principal)
+                .map_err(|e| capnp::Error::failed(format!("read draft: {e}")))?
+                .ok_or_else(|| capnp::Error::failed("input is empty".into()))?;
+            let submission = crate::rpc::execute_shell_command(
+                ShellSource::Draft(draft),
+                self.ctx,
+                self.principal,
+                policy,
+                true,
+                &self.kernel,
+                &self.connection,
+            )
+            .await?;
+            Ok(match submission.refusal {
+                None => Ok(submission.command_block_id),
+                Some(refusal) => Err(refusal),
+            })
+        } else {
+            use kaijutsu_kernel::runtime::prompt::SubmitError;
+            match kaijutsu_kernel::runtime::prompt::submit(
+                &self.kernel.kernel,
+                self.ctx,
+                self.principal,
+                self.session_id,
+                kaijutsu_kernel::runtime::prompt::PromptSource::Draft { edge },
+            )
+            .await
+            {
+                Ok(user_block_id) => Ok(Ok(user_block_id)),
+                Err(SubmitError::Refused(refusal)) => Ok(Err(refusal)),
+                Err(SubmitError::Failed(message)) => Err(capnp::Error::failed(message)),
+            }
+        }
+    }
+
+    pub(crate) async fn repl_attach(self, client_label: Option<String>) -> Result<kaijutsu_kernel::repl::ReplSnapshot, capnp::Error> {
+        crate::rpc::require_context_exists(&self.kernel, self.ctx)?;
+        let semantic_index = self.kernel.kj_dispatcher.semantic_index();
+        let block_source = Arc::new(crate::rpc::BlockStoreSource(self.kernel.documents.clone()));
+        let repl = self
+            .kernel
+            .kernel
+            .repls()
+            .get_or_create(
+                &self.kernel.kj_dispatcher,
+                self.ctx,
+                self.principal,
+                self.session_id,
+                client_label,
+                semantic_index,
+                block_source,
+            )
+            .await
+            .map_err(|e| capnp::Error::failed(format!("repl_attach: {e:#}")))?;
+        Ok(repl.snapshot(&self.kernel.kernel).await)
+    }
+
+    pub(crate) async fn repl_exec(
+        self,
+        repl: Arc<kaijutsu_kernel::repl::ReplSession>,
+        code: &str,
+    ) -> Result<kaijutsu_kernel::repl::ReplExecReply, capnp::Error> {
+        let _policy = self.shell_policy.expect("repl_exec uses FacadeReq::Shell");
+        repl.execute_for(&self.kernel.kernel, code, self.session_id)
+            .await
+            .map_err(capnp::Error::failed)
+    }
+
+    pub(crate) async fn repl_reset(
+        self,
+        repl_id: kaijutsu_kernel::repl::ReplId,
+    ) -> Result<kaijutsu_kernel::repl::ReplSnapshot, capnp::Error> {
+        let semantic_index = self.kernel.kj_dispatcher.semantic_index();
+        let block_source = Arc::new(crate::rpc::BlockStoreSource(self.kernel.documents.clone()));
+        let fresh = self
+            .kernel
+            .kernel
+            .repls()
+            .reset(
+                &self.kernel.kj_dispatcher,
+                repl_id,
+                self.principal,
+                self.session_id,
+                semantic_index,
+                block_source,
+            )
+            .await
+            .map_err(|e| capnp::Error::failed(format!("repl_reset: {e:#}")))?;
+        Ok(fresh.snapshot(&self.kernel.kernel).await)
+    }
+}
+
+/// Authorized block-authoring guard minted by either `admit_owner_block_author`
+/// (T3) or `admit_session_mirror` (separate non-T3 hook-mirror/sidecar path).
+pub(crate) struct BlockAuthorGuard {
+    kernel: SharedKernel,
+    ctx: ContextId,
+    author: PrincipalId,
+}
+
+impl BlockAuthorGuard {
+    pub(crate) fn is_topic(&self) -> bool {
+        self.kernel
+            .documents
+            .get(self.ctx)
+            .is_some_and(|entry| entry.kind == kaijutsu_types::DocKind::Topic)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn author(
+        self,
+        parent_id: Option<&BlockId>,
+        after_id: Option<&BlockId>,
+        role: kaijutsu_types::Role,
+        kind: kaijutsu_types::BlockKind,
+        status: kaijutsu_types::Status,
+        content: String,
+        content_type: kaijutsu_types::ContentType,
+        tool_name: String,
+        tool_input_raw: &str,
+        tool_kind: Option<kaijutsu_types::ToolKind>,
+    ) -> Result<BlockId, String> {
+        let store = &self.kernel.documents;
+        match kind {
+            kaijutsu_types::BlockKind::ToolCall => {
+                let tool_input: serde_json::Value = if tool_input_raw.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::from_str(tool_input_raw)
+                        .map_err(|e| format!("tool_input is not valid JSON: {e}"))?
+                };
+                store
+                    .insert_tool_call_as(
+                        self.ctx,
+                        parent_id,
+                        after_id,
+                        tool_name,
+                        tool_input,
+                        tool_kind,
+                        Some(self.author),
+                        None,
+                        Some(role),
+                    )
+                    .map_err(|e| e.to_string())
+            }
+            kaijutsu_types::BlockKind::ToolResult => {
+                let Some(call_id) = parent_id else {
+                    return Err(
+                        "a ToolResult needs its ToolCall's id as parentId — without it the pair is \
+                         unlinked and the UI cannot associate them"
+                            .to_string(),
+                    );
+                };
+                store
+                    .insert_tool_result_as(
+                        self.ctx,
+                        call_id,
+                        after_id,
+                        content,
+                        status,
+                        None,
+                        tool_kind,
+                        Some(self.author),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
+            }
+            _ => store
+                .insert_block_as(
+                    self.ctx,
+                    parent_id,
+                    after_id,
+                    role,
+                    kind,
+                    content,
+                    status,
+                    content_type,
+                    Some(self.author),
+                )
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+pub(crate) struct ContextMcpGuard {
+    kernel: SharedKernel,
+    connection: Rc<RefCell<ConnectionState>>,
+    ctx: ContextId,
+}
+
+impl ContextMcpGuard {
+    pub(crate) async fn declare(
+        self,
+        specs: Vec<kaijutsu_kernel::mcp::ContextMcpServerSpec>,
+    ) -> Result<Vec<kaijutsu_kernel::mcp::InstanceId>, kaijutsu_kernel::mcp::ContextMcpError> {
+        let kernel = self.kernel.kernel.clone();
+        let owner = {
+            let mut conn = self.connection.borrow_mut();
+            conn.record_context_mcp(kernel.clone());
+            conn.session_id
+        };
+        kernel.context_mcp().declare(&kernel, self.ctx, owner, specs).await
+    }
+}
+
+/// T3b guard for console-level assist operations.
+pub(crate) struct ConsoleOwnerGuard {
+    kernel: Arc<Kernel>,
+    owner: PrincipalId,
+    origin: HumanOrigin,
+    console: ContextId,
+}
+
+impl ConsoleOwnerGuard {
+    pub(crate) fn status(&self) -> Result<kaijutsu_kernel::runtime::console_assist::AssistState, String> {
+        kaijutsu_kernel::runtime::console_assist::status(&self.kernel, self.owner, self.console)
+    }
+
+    pub(crate) async fn submit(
+        self,
+        text: &str,
+    ) -> Result<kaijutsu_kernel::runtime::console_assist::SubmitReceipt, kaijutsu_kernel::runtime::console_assist::SubmitError> {
+        kaijutsu_kernel::runtime::console_assist::submit(&self.kernel, self.origin, self.console, text).await
+    }
+
+    pub(crate) fn stop(self) -> Result<kaijutsu_kernel::runtime::console_assist::StopReceipt, String> {
+        kaijutsu_kernel::runtime::console_assist::stop(&self.kernel, self.origin, self.console)
+    }
+}
+
+/// T3b guard for console-assist proposal decisions.
+pub(crate) struct ConsoleProposalGuard {
+    kernel: Arc<Kernel>,
+    origin: HumanOrigin,
+}
+
+impl ConsoleProposalGuard {
+    pub(crate) async fn decide(
+        self,
+        ask_id: &str,
+        allow: bool,
+    ) -> Result<kaijutsu_kernel::runtime::console_assist::DecideReceipt, kaijutsu_kernel::runtime::console_assist::DecideError> {
+        kaijutsu_kernel::runtime::console_assist::decide(&self.kernel, self.origin, ask_id, allow).await
+    }
+}
+
+/// T4 guard pairing `principal` with live `is_user_key()`.
+pub(crate) struct LedgerActorGuard {
+    kernel: Arc<Kernel>,
+    reader: Reader,
+    principal: PrincipalId,
+    user_key: bool,
+}
+
+impl LedgerActorGuard {
+    pub(crate) fn decide_ask(
+        self,
+        request_id: &str,
+        verdict: kaijutsu_types::AskVerdict,
+        remember: Option<kaijutsu_types::Remember>,
+    ) -> Result<kaijutsu_types::AskAnswered, kaijutsu_types::AskAnswerFailure> {
+        let mut outcome = kaijutsu_kernel::kj::ledger::decide_ask(
+            &self.kernel,
+            self.principal,
+            None,
+            request_id,
+            verdict,
+            remember,
+            self.user_key,
+        );
+        if let Ok(answered) = &mut outcome {
+            self.reader.conceal_asks(&self.kernel, std::slice::from_mut(&mut answered.summary));
+        }
+        outcome
+    }
+
+    pub(crate) fn escalate_ask(
+        self,
+        request_id: &str,
+        to: Option<PrincipalId>,
+    ) -> Result<kaijutsu_types::AskAnswered, kaijutsu_types::AskAnswerFailure> {
+        let mut outcome = kaijutsu_kernel::kj::ledger::escalate_ask(
+            &self.kernel,
+            self.principal,
+            request_id,
+            to,
+            self.user_key,
+        );
+        if let Ok(answered) = &mut outcome {
+            self.reader.conceal_asks(&self.kernel, std::slice::from_mut(&mut answered.summary));
+        }
+        outcome
+    }
+}
+
+/// T5 guard for audio-node and rig-presence operations.
+pub(crate) struct AudioNodeGuard {
+    kernel: SharedKernel,
+    connection: Rc<RefCell<ConnectionState>>,
+    principal: PrincipalId,
+}
+
+impl AudioNodeGuard {
+    pub(crate) fn report_clock_estimate(
+        self,
+        ctx: ContextId,
+        beat: f64,
+        tempo_bps: f64,
+        epoch_ns: u64,
+        source: String,
+    ) -> Result<(), capnp::Error> {
+        if !self.kernel.kernel.send_clock_estimate(ctx, beat, tempo_bps, epoch_ns, source) {
+            return Err(capnp::Error::failed("no beat scheduler is running".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn report_midi_presence(
+        self,
+        device: &str,
+        present: bool,
+        backend: &str,
+        ports: Vec<kaijutsu_kernel::midi_presence::MidiPortFact>,
+        epoch_ns: u64,
+        sink_host: String,
+    ) -> Result<kaijutsu_kernel::midi_presence::Recorded, capnp::Error> {
+        use kaijutsu_kernel::midi_presence::{MidiPresenceRecord, SinkAttribution};
+        let store = self.kernel.kernel.midi_presence().clone();
+        let connection = {
+            let mut conn = self.connection.borrow_mut();
+            conn.attach_midi_presence(store.clone());
+            conn.session_id
+        };
+        let record = MidiPresenceRecord::from_sink(
+            device,
+            present,
+            backend,
+            ports,
+            epoch_ns,
+            SinkAttribution::new(connection, sink_host),
+        );
+        store
+            .record(record)
+            .map_err(|e| capnp::Error::failed(format!("reportMidiPresence: {e}")))
+    }
+
+    pub(crate) fn report_audio_inventory(
+        self,
+        node: &str,
+        revision: u64,
+        observed_epoch_ns: u64,
+        report: &[u8],
+    ) -> Result<(kaijutsu_kernel::audio_inventory::Recorded, SessionId), capnp::Error> {
+        let store = self.kernel.kernel.audio_inventory().clone();
+        let connection = {
+            let mut conn = self.connection.borrow_mut();
+            conn.attach_audio_inventory(store.clone());
+            conn.session_id
+        };
+        let received_epoch_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let recorded = store
+            .record(node, connection, revision, observed_epoch_ns, report, received_epoch_ns)
+            .map_err(|e| capnp::Error::failed(format!("reportAudioInventory: {e}")))?;
+        Ok((recorded, connection))
+    }
+
+    pub(crate) fn attach_audio_node(
+        self,
+        node: &str,
+        instance: &str,
+        tx: tokio::sync::mpsc::Sender<kaijutsu_kernel::audio_nodes::AudioRequest>,
+    ) -> Result<kaijutsu_kernel::PeerInfo, capnp::Error> {
+        let kernel_arc = self.kernel.kernel.clone();
+        let (peer_info, audio_info) = kernel_arc
+            .attach_audio_node(node, instance, self.principal, tx)
+            .map_err(|e| capnp::Error::failed(format!("attachAudioNode: {e}")))?;
+        let mut conn = self.connection.borrow_mut();
+        conn.record_peer_attachment(
+            kernel_arc.clone(),
+            kaijutsu_kernel::peer_key(node, instance),
+            peer_info.attach_id,
+        );
+        conn.record_audio_attachment(kernel_arc, instance.to_owned(), audio_info.attach_id);
+        Ok(peer_info)
+    }
+
+    pub(crate) fn cancel_token(&self) -> tokio_util::sync::CancellationToken {
+        self.connection.borrow().cancel_token()
+    }
+}
+
+/// The identity rule for an audio node: `node` is `audio/<host>` and the
+/// connection's principal is the live character of exactly that name.
+pub(crate) fn require_audio_node_identity(
+    kernel_db: &Arc<parking_lot::Mutex<KernelDb>>,
+    principal: PrincipalId,
+    node: &str,
+    rpc: &str,
+) -> Result<(), String> {
+    if !kaijutsu_kernel::audio_nodes::is_audio_node_name(node) {
+        return Err(format!("{rpc}: '{node}' is not an audio node name; expected audio/<host>"));
+    }
+    let db = kernel_db.lock();
+    match db.get_character(principal) {
+        Ok(Some(row)) if row.name == node && row.retired_at.is_some() => {
+            Err(format!("{rpc}: the character '{node}' is retired; an audio node needs a live character"))
+        }
+        Ok(Some(row)) if row.name == node => Ok(()),
+        Ok(_) => Err(format!(
+            "{rpc}: this connection is '{}', not the character '{node}'; the audio daemon \
+             must authenticate with a key bound to the character '{node}'",
+            db.name_for(principal)
+        )),
+        Err(e) => Err(format!("{rpc}: cannot read the character table: {e}")),
+    }
+}
+
+/// True when `principal` is a live character matching `audio/<host>`.
+pub(crate) fn is_live_audio_node_principal(
+    kernel_db: &Arc<parking_lot::Mutex<KernelDb>>,
+    principal: PrincipalId,
+) -> bool {
+    let db = kernel_db.lock();
+    matches!(
+        db.get_character(principal),
+        Ok(Some(row)) if row.retired_at.is_none() && kaijutsu_kernel::audio_nodes::is_audio_node_name(&row.name)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_inventory_covers_all_73_active_methods_with_unique_ordinals() {
+        let world: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "World").collect();
+        let vfs: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "Vfs").collect();
+        let kernel: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "Kernel").collect();
+        assert_eq!(world.len(), 2, "World active methods");
+        assert_eq!(vfs.len(), 5, "Vfs active methods");
+        assert_eq!(kernel.len(), 66, "Kernel active methods");
+        assert_eq!(RPC_INVENTORY.len(), 73, "total active methods");
+
+        let mut seen = HashSet::new();
+        for entry in RPC_INVENTORY {
+            assert!(
+                seen.insert((entry.interface, entry.ordinal)),
+                "duplicate ordinal {}@{}",
+                entry.interface,
+                entry.ordinal
+            );
+        }
+        for ordinal in 0..66u16 {
+            assert!(
+                seen.contains(&("Kernel", ordinal)),
+                "missing Kernel ordinal @{ordinal}"
+            );
+        }
+        let callbacks: HashSet<_> = RPC_INVENTORY.iter().filter_map(|e| e.callback).collect();
+        assert_eq!(
+            callbacks,
+            HashSet::from([
+                "BlockEvents",
+                "ContextObserver",
+                "EditorEvents",
+                "TurnEvents",
+                "LedgerEvents",
+                "AudioNodeCommands",
+            ])
+        );
+        let caps: HashSet<_> = RPC_INVENTORY.iter().filter_map(|e| e.returns_capability).collect();
+        assert_eq!(caps, HashSet::from(["Kernel", "Vfs"]));
+    }
+}

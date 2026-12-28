@@ -1632,3 +1632,31 @@ Closed the immediate Ring 0/1 admission, replay, session, and isolation gaps:
   `^isolated-` prefix) enforced in `Reader::may_read`, `Reader::hidden_contexts`,
   listings, and bidirectionally in `kj drift` (`push`, `notify`, `pull`,
   `merge`, `flush`).
+## Wave 1B: `RpcGate` T0–T5 sealing and SSH subsystem checks (December 28)
+
+Sealed `KernelImpl` inside `crates/kaijutsu-server/src/rpc_admission.rs` with
+zero wire break ahead of the Wave 2 subsystem split:
+
+- **Full 73-method inventory:** Documented and unit-tested every active
+  ordinal (`2 World + 66 Kernel + 5 Vfs`), both returned capabilities
+  (`Kernel`, `Vfs`), and all 6 callback interfaces (`BlockEvents`,
+  `ContextObserver`, `EditorEvents`, `TurnEvents`, `LedgerEvents`,
+  `AudioNodeCommands`) in `RPC_INVENTORY`.
+- **No escape hatches, no `FacadeReq::None`:** `KernelImpl` holds only
+  `RpcGate`; `FacadeReq` omits `None` so mutating callers cannot drop a
+  facade check. `driftQueue`/`driftCancel` drop the `drift` lock before
+  checking `kernel_db`/`auth.db` to preserve the `kernel_db -> drift` lock
+  order, and `resolveContextLabel` drops `kernel_db` before calling
+  `Reader::may_read`.
+- **Deviations fixed:** S1 (`ssh.rs::rpc_reader_options` explicit traversal
+  and nesting bounds), S4 (`share.rs::ShareAuth` live `auth.db` standing and
+  enrollment checks before open and on every keepalive tick), and RPC
+  deviations #1–#18 and #20 — including per-target `driftQueue`/`driftCancel`
+  authorization preserving `kaijutsu-mcp` recipient consumption, principal-
+  scoped `client_views` keys, T5 gating on `MidiExchangeRegistry` enrollment
+  and clock/MIDI reports, `prompt` `submit_input` facade check, non-quiet
+  `executeKj` `shell` facade check, and `replExec` `shell` facade check +
+  `PostCall`/`OnError` hooks + durable `repl_receipts` (without adding blocks).
+  S2, S3, #19 (`editor*`), and #21 (`Vfs.{write, create}`) are coordinated
+  with Wave 1A and folded into `RpcGate` on rebase; `declareContextMcpServers`
+  `own_seat + exec` retirement is coordinated with Wave 1D.
