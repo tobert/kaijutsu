@@ -149,33 +149,26 @@ impl Reader {
         }
     }
 
-    /// The same for the asks a drift into a console holds, which state the
-    /// drift's text, and for a refusal ask on a private context, which names
-    /// it.
+    /// Conceal held console-drift bodies, private refusal asks, and all asks
+    /// belonging to another owner's isolated context.
     pub(crate) fn conceal_asks(&self, kernel: &Kernel, asks: &mut [kaijutsu_types::AskSummary]) {
-        use kaijutsu_types::AskOrigin;
-        if asks.iter().any(|ask| matches!(ask.origin, AskOrigin::Drift | AskOrigin::Refusal)) {
-            let as_ = self.read_as();
-            for ask in asks.iter_mut() {
-                kernel.conceal_ask_body(ask, &as_);
-            }
+        let as_ = self.read_as();
+        for ask in asks.iter_mut() {
+            kernel.conceal_ask_body(ask, &as_);
         }
     }
 
     /// Conceal both summary and detail fields on `getAsk` (including
     /// `decided_by`, `reassignments`, `label`, `exec_source`, `cwd`, and `env`
-    /// on concealed private/isolated refusal asks).
+    /// on concealed private refusal asks and any ask in another owner's
+    /// isolated context), plus held console-drift bodies.
     pub(crate) fn conceal_ask_detail(&self, kernel: &Kernel, detail: &mut kaijutsu_types::AskDetail) {
-        use kaijutsu_types::AskOrigin;
         let as_ = self.read_as();
-        match detail.summary.origin {
-            AskOrigin::Refusal => {
-                kaijutsu_kernel::ledger_view::conceal_ask_detail(&kernel.kernel_db().lock(), detail, &as_);
-            }
-            AskOrigin::Drift => {
-                kernel.conceal_ask_body(&mut detail.summary, &as_);
-            }
-            _ => {}
+        kaijutsu_kernel::ledger_view::conceal_ask_detail(&kernel.kernel_db().lock(), detail, &as_);
+        if detail.summary.context_id.is_some()
+            && detail.summary.origin == kaijutsu_types::AskOrigin::Drift
+        {
+            kernel.conceal_ask_body(&mut detail.summary, &as_);
         }
     }
 
@@ -576,5 +569,93 @@ mod tests {
         let (principal, fingerprint, keyring) = bound(KeyRole::User);
         assert_eq!(verified_user(&connection(principal, None, Some(keyring.clone()))), Err(Refusal::NotUserKey));
         assert_eq!(verified_user(&connection(principal, Some(fingerprint), None)), Err(Refusal::NotUserKey));
+    }
+
+    #[tokio::test]
+    async fn isolated_non_refusal_ask_is_concealed_from_non_owners() {
+        use kaijutsu_types::{AskDetail, AskOrigin, AskStatus, AskSummary};
+        let kernel = Kernel::new_ephemeral("iso-non-refusal-conceal").await;
+        let owner = PrincipalId::new();
+        let stranger = PrincipalId::new();
+        let iso = ContextId::new();
+        kernel.blocks().create_document(iso, kaijutsu_kernel::DocumentKind::Conversation, None).unwrap();
+        {
+            let db = kernel.kernel_db().lock();
+            let ws = db.get_or_create_default_workspace(PrincipalId::system()).unwrap();
+            db.insert_context(&kaijutsu_kernel::kernel_db::ContextRow {
+                context_id: iso,
+                label: Some("isolated-vault".into()),
+                system_prompt: None,
+                context_state: kaijutsu_types::ContextState::Live,
+                created_at: 0,
+                created_by: owner,
+                forked_from: None,
+                fork_kind: None,
+                archived_at: None,
+                concluded_at: None,
+                workspace_id: Some(ws),
+                preset_id: None,
+                last_activity_at: None,
+                promoted_at: None,
+                pinned_slot: None,
+                demoted_at: None,
+                paused_at: None,
+                origin_host: None,
+                performer: None,
+                supervisor_ctx: None,
+                persona: None,
+                board_id: None,
+            }).unwrap();
+            db.set_context_isolated(iso, owner).unwrap();
+        }
+        let make_detail = || AskDetail {
+            summary: AskSummary {
+                request_id: "ask-iso".into(),
+                context_id: Some(iso),
+                origin: AskOrigin::ShellGate,
+                status: AskStatus::Pending,
+                description: "top-secret-shell-ask".into(),
+                statements: vec!["cat /secret".into()],
+                requester: None,
+                performer: None,
+                reviewer: None,
+                lineage_root: None,
+                tool_call_block_id: None,
+                created_at_ms: 0,
+                decided_at_ms: None,
+                has_exec_source: true,
+            },
+            instance: Some("builtin.shell".into()),
+            tool: Some("shell".into()),
+            hook_id: None,
+            label: Some("secret-label".into()),
+            exec_source: Some("cat /secret".into()),
+            cwd: Some("/secret".into()),
+            env: vec![],
+            decision: None,
+            redeemed_at_ms: None,
+            reassignments: vec![],
+            publication_abandoned: None,
+        };
+
+        let (_, fp, keyring) = bound(KeyRole::Unknown);
+        let reader = Reader::of(&connection(stranger, Some(fp), Some(keyring)));
+
+        let mut summary = make_detail().summary;
+        kernel.conceal_ask_body(&mut summary, &reader.read_as());
+        assert_eq!(summary.context_id, None, "kernel.conceal_ask_body leaked isolated ShellGate ask");
+        assert!(!summary.description.contains("top-secret"));
+
+        let mut list = vec![make_detail().summary];
+        reader.conceal_asks(&kernel, &mut list);
+        assert_eq!(list[0].context_id, None, "Reader::conceal_asks leaked isolated ShellGate ask");
+        assert!(!list[0].description.contains("top-secret"));
+
+        let mut detail = make_detail();
+        reader.conceal_ask_detail(&kernel, &mut detail);
+        assert_eq!(detail.summary.context_id, None, "Reader::conceal_ask_detail leaked isolated ShellGate ask");
+        assert_eq!(detail.exec_source, None);
+        assert_eq!(detail.cwd, None);
+        assert_eq!(detail.label, None);
     }
 }

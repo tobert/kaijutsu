@@ -1966,6 +1966,17 @@ mod tests {
     #[tokio::test]
     async fn an_undeclared_rc_directory_keeps_kernel_sessions() {
         let d = rc_dispatcher().await;
+        let auth_root = tempfile::tempdir().unwrap();
+        let bridge_dir = auth_root.path().join("bridge");
+        std::fs::create_dir_all(&bridge_dir).unwrap();
+        std::fs::write(
+            bridge_dir.join("authority.toml"),
+            crate::authority_seed::authority_template("mcp").expect("mcp authority template"),
+        )
+        .unwrap();
+        d.kernel_db()
+            .lock()
+            .set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(auth_root.path())));
         let (_, ann) = console(&d);
         let mcp = PrincipalId::new();
         {
@@ -2414,13 +2425,25 @@ mod tests {
         assert!(reply.is_ok(), "{}", reply.message());
         let message = reply.message();
         let refusals: Vec<&str> = message.lines().filter(|line| line.contains(" refused '")).collect();
-        assert!(refusals.len() > 1, "{message}");
+        // `S10-binding.kai` is shrunk under universal `authority.toml`, so
+        // `S11-person-input.kai` stops at its first denial under `set -e`.
+        assert!(!refusals.is_empty(), "{message}");
         for line in &refusals {
             assert!(line.starts_with("  ") && line.ends_with('\'') && !line.contains("WARNING"), "{line:?} in {message}");
         }
         assert!(message.contains("WARNING: its rc create lifecycle left it with no loadout"), "{message}");
         assert!(!message.contains("\n\n"), "a blank line: {message:?}");
         assert_eq!(super::authority_denial_lines(&serde_json::json!({ "authority_denials": [] })), "");
+        let two = super::authority_denial_lines(&serde_json::json!({
+            "authority_denials": [
+                { "file": "rc/a/authority.toml", "placement": "native", "entry": "facade:edit_input" },
+                { "file": "rc/a/authority.toml", "placement": "native", "entry": "facade:submit_input" },
+            ]
+        }));
+        assert_eq!(
+            two,
+            "\n  rc/a/authority.toml (placement native) refused 'facade:edit_input'\n  rc/a/authority.toml (placement native) refused 'facade:submit_input'\n"
+        );
     }
 
     #[test]

@@ -1124,12 +1124,7 @@ async fn run_gate_once(
                 .flatten()
                 .and_then(|r| serde_json::to_string(&r.binding).ok())
                 .unwrap_or_default();
-            let action_kind = match spec.origin {
-                Origin::ShellGate => "shell",
-                Origin::KjVerb => "kj_verb",
-                _ => "mcp_call",
-            }
-            .to_string();
+            let action_kind = crate::kernel_db::admission_action_kind(spec.origin).to_string();
             let kind = if kernel.session_holds_user_key(caller.inv.session_id)
                 && owner_id == Some(caller.inv.principal_id)
             {

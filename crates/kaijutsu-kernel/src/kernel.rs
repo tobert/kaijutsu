@@ -1733,8 +1733,8 @@ impl Kernel {
     pub fn conceal_ask_body(
         &self, ask: &mut kaijutsu_types::AskSummary, as_: &crate::runtime::console_assist::ReadAs,
     ) {
-        if ask.origin == kaijutsu_types::AskOrigin::Refusal {
-            crate::ledger_view::conceal_asks(&self.kernel_db().lock(), std::slice::from_mut(ask), as_);
+        crate::ledger_view::conceal_asks(&self.kernel_db().lock(), std::slice::from_mut(ask), as_);
+        if ask.context_id.is_none() {
             return;
         }
         if ask.origin != kaijutsu_types::AskOrigin::Drift {

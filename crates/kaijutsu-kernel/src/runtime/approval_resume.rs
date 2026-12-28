@@ -437,7 +437,13 @@ mod executed_turn_seed_tests {
 }
 
 #[cfg(test)]
-fn record_test_model_admission(db: &crate::KernelDb, request: &str, context_id: ContextId, actor: PrincipalId) {
+fn record_test_model_admission_for(
+    db: &crate::KernelDb,
+    request: &str,
+    context_id: ContextId,
+    actor: PrincipalId,
+    origin: approval_ledger::types::Origin,
+) {
     db.record_approval_admission(request, &crate::kernel_db::ApprovalAdmission {
         kind: crate::kernel_db::AdmissionKind::KernelModel,
         principal_id: actor,
@@ -445,9 +451,14 @@ fn record_test_model_admission(db: &crate::KernelDb, request: &str, context_id: 
         key_fingerprint: None,
         owner_id: None,
         context_id,
-        action_kind: "shell".into(),
+        action_kind: crate::kernel_db::admission_action_kind(origin).into(),
         provider_id: String::new(),
     }).unwrap();
+}
+
+#[cfg(test)]
+fn record_test_model_admission(db: &crate::KernelDb, request: &str, context_id: ContextId, actor: PrincipalId) {
+    record_test_model_admission_for(db, request, context_id, actor, approval_ledger::types::Origin::ShellGate);
 }
 
 /// Outcome of re-verifying the exact original admission recorded with an ask.
@@ -660,17 +671,29 @@ async fn act_on_executable_answer(
 ) -> ExecAction {
     if stop.is_cancelled() { return ExecAction::Deferred; }
     let source = ask.source.as_str();
-    // Verify exact original admission BEFORE claiming the single-use ask so
-    // transient DB or keyring errors defer cleanly without burning approval.
+    // Derive expected action_kind from the stored ask origin (matching
+    // `kj/gate.rs`) and verify exact original admission BEFORE claiming the
+    // single-use ask so transient DB/keyring errors defer cleanly without
+    // burning approval.
     let pre_verified_admission = if matches!(answer.status, crate::ApprovalStatus::Allowed) {
-        Some(verify_exact_admission_check(kernel, &answer.request_id, context_id, "shell"))
+        let row_origin = match kernel.kernel_db().lock().get_approval(&answer.request_id) {
+            Ok(Some(row)) => row.origin,
+            Ok(None) => return ExecAction::Deferred,
+            Err(error) => {
+                tracing::error!(ask = %answer.request_id, %error, "could not read approval origin; retaining the answer");
+                return ExecAction::Deferred;
+            }
+        };
+        let expected_action_kind = crate::kernel_db::admission_action_kind(row_origin);
+        let check = verify_exact_admission_check(kernel, &answer.request_id, context_id, expected_action_kind);
+        if let AdmissionCheck::Defer(reason) = &check {
+            tracing::warn!(ask = %answer.request_id, %reason, "deferring approved execution until exact admission can be verified");
+            return ExecAction::Deferred;
+        }
+        Some((expected_action_kind, check))
     } else {
         None
     };
-    if let Some(AdmissionCheck::Defer(reason)) = &pre_verified_admission {
-        tracing::warn!(ask = %answer.request_id, %reason, "deferring approved execution until exact admission can be verified");
-        return ExecAction::Deferred;
-    }
 
     // Linkage may have completed since the delivery scan. Read it with context
     // state and claim under one guard; never spend an answer using a stale pair.
@@ -846,11 +869,19 @@ async fn act_on_executable_answer(
         receipt: receipt.clone(), armed: true,
     };
 
-    // Re-verify the exact original admission result checked before claim
-    // (never delegating the reviewer's `user` bit and never running as the
-    // reviewer). Absent, changed, or revoked admission refuses execution even
-    // if another valid key exists for the same character.
-    let verified_admission = match pre_verified_admission.expect("allowed answers verify admission before claim") {
+    // Re-verify the exact original admission AFTER the single-use claim as
+    // well, so a revocation, rebind, or performer/lineage change during the
+    // write-lock wait is still caught. Never delegates the reviewer's `user`
+    // bit and never runs as the reviewer.
+    let (expected_action_kind, pre_check) =
+        pre_verified_admission.expect("allowed answers verify admission before claim");
+    let post_check = match pre_check {
+        AdmissionCheck::Ok(_) => {
+            verify_exact_admission_check(kernel, &answer.request_id, context_id, expected_action_kind)
+        }
+        other => other,
+    };
+    let verified_admission = match post_check {
         AdmissionCheck::Ok(adm) => adm,
         AdmissionCheck::Refuse(reason) | AdmissionCheck::Defer(reason) => {
             if let Some((_, output, _)) = linked
@@ -1923,7 +1954,7 @@ mod lifetime_tests {
             rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
             exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
         }).unwrap();
-        record_test_model_admission(&db.lock(), &request, context, actor);
+        record_test_model_admission_for(&db.lock(), &request, context, actor, Origin::Hook);
         decide(db.lock().conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
         let answer = db.lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
         let row = db.lock().get_approval(&request).unwrap().unwrap();
@@ -1973,7 +2004,7 @@ mod lifetime_tests {
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(named(row)), exec_stdin: None, continuation_epoch: None, env: vec![],
             }).unwrap();
-            record_test_model_admission(db, &request, context, actor);
+            record_test_model_admission_for(db, &request, context, actor, origin);
             decide(db.conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
             request
         };
@@ -3955,6 +3986,74 @@ mod resumed_outcome_log_tests {
         assert!(
             approval_ledger::ask::redeemed_at(d.kernel_db().lock().conn_for_ledger(), &req).unwrap().is_none(),
             "transient keyring error must not burn the single-use ask"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_origin_shell_ask_verifies_mcp_call_action_kind() {
+        use crate::kj::test_helpers::{register_context, test_dispatcher_persistent};
+        use crate::kernel_db::{AdmissionKind, ApprovalAdmission};
+        use approval_ledger::{ask::create_ask, decide::{Answerer, DecideInput, decide}, types::{NewAsk, Origin}};
+
+        let d = Arc::new(test_dispatcher_persistent().await);
+        d.set_self_arc();
+        let kernel = d.kernel();
+        kernel.broker().set_kj_dispatcher(&d).await;
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let ctx = register_context(&d, Some("hook-action-kind"), None, actor);
+        d.kernel_db().lock().assign_test_review(ctx, Some(actor), Some(reviewer)).unwrap();
+        kernel.blocks().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+
+        let req = {
+            let db = d.kernel_db().lock();
+            let req = create_ask(db.conn_for_ledger(), &NewAsk {
+                context_id: ctx.as_bytes().to_vec(),
+                actor_id: actor.as_bytes().to_vec(),
+                reviewer_id: reviewer.as_bytes().to_vec(),
+                principal_id: actor.as_bytes().to_vec(),
+                origin: Origin::Hook,
+                instance: Some("builtin.shell".into()),
+                tool: Some("shell".into()),
+                hook_id: Some("asks-on-shell".into()),
+                description: "hook shell ask".into(),
+                statements: vec![],
+                authorized_label: None,
+                rc_run_id: None,
+                expires_at: None,
+                options: vec![],
+                signals: vec![],
+                cwd: None,
+                exec_source: Some("echo hook-ok".into()),
+                exec_stdin: None,
+                continuation_epoch: None,
+                env: vec![],
+            }).unwrap();
+            // `kj/gate.rs` records `mcp_call` for `Origin::Hook`.
+            db.record_approval_admission(&req, &ApprovalAdmission {
+                kind: AdmissionKind::KernelModel,
+                principal_id: actor,
+                performer_id: Some(actor),
+                key_fingerprint: None,
+                owner_id: None,
+                context_id: ctx,
+                action_kind: "mcp_call".into(),
+                provider_id: String::new(),
+            }).unwrap();
+            decide(db.conn_for_ledger(), &req, DecideInput {
+                allow: true,
+                decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }),
+                ..Default::default()
+            }).unwrap();
+            req
+        };
+        let answer = d.kernel_db().lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == req).unwrap();
+        let ask = ExecutableAsk { source: "echo hook-ok".into(), stdin: None, cwd: None, actor, reviewer, denial: "no".into() };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let action = act_on_executable_answer(kernel, ctx, actor, &answer, &ask, "rev", &stop).await;
+        assert!(
+            matches!(action, ExecAction::Tell(ref seed) if seed.contains("approved and ran")),
+            "Origin::Hook ask recorded with action_kind='mcp_call' must execute, got {action:?}"
         );
     }
 }

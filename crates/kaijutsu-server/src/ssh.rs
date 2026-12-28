@@ -1545,9 +1545,18 @@ mod tests {
                     retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
                 }).unwrap();
                 drop(db);
+                let rc_dir = dir.join("config/rc/signal-test");
+                std::fs::create_dir_all(&rc_dir).unwrap();
+                std::fs::write(
+                    rc_dir.join("authority.toml"),
+                    "version = 1\n[native]\ngrants = [\"facade:shell_readonly\"]\n",
+                ).unwrap();
                 let shared = crate::rpc::create_shared_kernel(None,
                     &crate::config_mounts::ConfigMounts::new(dir.join("config")), Some(&dir), &[], &[]).await.unwrap();
                 let context = shared.kernel_db.lock().get_character(principal).unwrap().unwrap().root_ctx.unwrap();
+                if !shared.kernel.blocks().contains(context) {
+                    shared.kernel.blocks().create_document(context, kaijutsu_kernel::DocumentKind::Conversation, None).unwrap();
+                }
                 let mut binding = ContextToolBinding::new();
                 binding.grant(Capability::Facade("shell_readonly".into()));
                 shared.kernel.broker().set_binding(context, binding).await.unwrap();

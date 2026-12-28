@@ -64,6 +64,15 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
             keys.push((name, principal, Arc::new(key)));
         }
         drop(auth);
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        for name in ["claude", "bob"] {
+            let dir = rc_root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("authority.toml"),
+                kaijutsu_kernel::authority_seed::authority_template("mcp").unwrap(),
+            ).unwrap();
+        }
         let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
             kaijutsu_server::SshServer::new(config).run_on_listener_with_kernel_sink(listener, kernel_tx).await.unwrap();

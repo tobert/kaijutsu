@@ -81,6 +81,16 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         auth.add_key(judge, judge_key.public_key(), Some("judge")).unwrap();
         drop(auth);
         config.auth_db_path = Some(auth_path);
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        for name in ["kohai", "lead", "judge"] {
+            let dir = rc_root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let base = kaijutsu_kernel::authority_seed::authority_template("actor").unwrap();
+            std::fs::write(
+                dir.join("authority.toml"),
+                base.replace("\"editor\",", "\"editor\",\n    \"supervise\","),
+            ).unwrap();
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
             SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();

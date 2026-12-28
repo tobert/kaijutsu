@@ -117,6 +117,15 @@ pub struct ApprovalAdmission {
     pub provider_id: String,
 }
 
+/// Action-kind string recorded on `approval_admissions` and re-verified on replay.
+pub(crate) fn admission_action_kind(origin: approval_ledger::types::Origin) -> &'static str {
+    match origin {
+        approval_ledger::types::Origin::ShellGate => "shell",
+        approval_ledger::types::Origin::KjVerb => "kj_verb",
+        _ => "mcp_call",
+    }
+}
+
 /// Record the exact original admission for `request` inside the ask's transaction.
 pub(crate) fn record_approval_admission(
     conn: &Connection,

@@ -8449,6 +8449,13 @@ mod get_config_tests {
             })
             .unwrap();
             drop(db);
+            let tester_rc = dir.path().join("config/rc/tester");
+            std::fs::create_dir_all(&tester_rc).unwrap();
+            std::fs::write(
+                tester_rc.join("authority.toml"),
+                kaijutsu_kernel::authority_seed::authority_template("person").unwrap(),
+            )
+            .unwrap();
             let shared = create_shared_kernel(
                 None,
                 &crate::config_mounts::ConfigMounts::new(dir.path().join("config")),
@@ -8663,6 +8670,13 @@ mod handler_shape_tests {
         })
         .unwrap();
         drop(db);
+        let tester_rc = dir.join("config/rc/tester");
+        std::fs::create_dir_all(&tester_rc).unwrap();
+        std::fs::write(
+            tester_rc.join("authority.toml"),
+            kaijutsu_kernel::authority_seed::authority_template("person").unwrap(),
+        )
+        .unwrap();
         let shared = create_shared_kernel(
             None,
             &crate::config_mounts::ConfigMounts::new(dir.join("config")),

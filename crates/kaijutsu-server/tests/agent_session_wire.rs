@@ -234,6 +234,13 @@ fn session_mirror_allows_seat_and_attached_owner_driver_and_refuses_others() {
         }
 
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        let gemini_auth = rc_root.join("gemini-mirror-test");
+        std::fs::create_dir_all(&gemini_auth).unwrap();
+        std::fs::write(
+            gemini_auth.join("authority.toml"),
+            kaijutsu_kernel::authority_seed::authority_template("gemini").unwrap(),
+        ).unwrap();
         let server = tokio::task::spawn_local(async move {
             SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
         });
