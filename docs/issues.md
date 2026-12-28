@@ -554,7 +554,7 @@ A rotation asked for inside a context's own running turn now defers its archive 
 ## Shell output a model reads: what the preview-limit change leaves open (2026-11-19)
 
 - **kaish `--json` prints the output tree, not `.data`.** `seq 1 3 --json` prints `["1","2","3"]` while its `.data` is `[1,2,3]` (`apply_output_format` in kaish-types prefers `.output` over `.data`). A kaish change, under its compatibility promises.
-- **Some `kj` verbs keep facts only in `.data`.** A model reads a command's text and gets `.data` only with `--json`. `kj vi` prints neither the buffer, the cursor nor a batch's yank; `kj drift history` leaves out the edge ids `kj drift edge rm` takes; `kj audio beats` prints the first eight beats. `kj vi state` should print the buffer.
+- **Some `kj` verbs keep facts only in `.data`.** A model reads a command's text and gets `.data` only with `--json`. `kj drift history` leaves out the edge ids `kj drift edge rm` takes; `kj audio beats` prints the first eight beats.
 - **A scripted MCP bridge still gets the whole envelope** (stdout and `data` both) as `structuredContent`. An agent host such as Claude Code gets the text alone.
 - **`kj help` is budgeted against the default limit** (`HELP_BUDGET_BYTES` in `kj/mod.rs`), so a model with `--preview-kib` under 8 has its `kj help` cut.
 - **stdout and stderr together can pass the broker's 64 KiB shell budget** even at 40 KiB, and the broker then cuts the envelope with no `/v/cas` copy. `--preview-kib` stops at 48 for the same reason.

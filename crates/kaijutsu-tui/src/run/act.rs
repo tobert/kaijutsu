@@ -658,14 +658,22 @@ async fn compose_key(
         // Capture the edge as it stood before `mark_submitted` / `reset`.
         let edge = app.views.get(&ctx).and_then(|view| view.edge());
         // A person's context runs its draft as shell and starts no turn.
-        let is_shell = app.current_info().is_some_and(|info| info.performed_by_person);
+        let info = app.current_info();
+        let is_shell = info.is_some_and(|info| info.performed_by_person);
+        // Read liveness before this submit can mark its own turn running.
+        let was_running_model = info.is_some_and(|info| !info.archived && info.performer.is_some() && !is_shell)
+            && app.context_running(ctx);
         // The kernel snapshots its own copy of the draft, so the submit queues
         // behind every keystroke still on the wire.
         match app.drafts.submit(ctx, edge).await {
             Ok(block_id) => {
                 app.mark_submitted(block_id);
                 app.compose.reset();
-                app.clear_notice();
+                if was_running_model {
+                    app.note("Input saved; a later model request can read it.");
+                } else {
+                    app.clear_notice();
+                }
                 // Mark running now; `ServerEvent::TurnStarted` or completion events update it.
                 if !is_shell {
                     app.mark_turn_running(ctx);
@@ -903,6 +911,62 @@ mod tests {
         assert!(app.overlay.picker().is_some(), "an Enter that resolved to nothing leaves the picker up");
     }
 
+    #[tokio::test]
+    async fn compose_acknowledges_saved_input_only_for_a_running_model_context() {
+        use kaijutsu_client::{DraftEdit, DraftSink, draft_outbox};
+        use kaijutsu_types::{BlockId, InputEdge, PrincipalId};
+
+        struct Acknowledge(BlockId);
+        impl DraftSink for Acknowledge {
+            async fn edit(&self, _: ContextId, _: &DraftEdit) -> Result<u64, String> {
+                panic!("submitting an unchanged draft must not send another edit");
+            }
+
+            async fn submit(&self, context: ContextId, _: Option<InputEdge>) -> Result<BlockId, String> {
+                assert_eq!(context, self.0.context_id);
+                Ok(self.0)
+            }
+
+            async fn read(&self, _: ContextId) -> Result<String, String> {
+                panic!("the submit must not read the draft back");
+            }
+        }
+
+        for (label, listed, performer, person, running, expected) in [
+            ("running model", true, Some("performer"), false, true, true),
+            ("idle model", true, Some("performer"), false, false, false),
+            ("running person shell", true, Some("performer"), true, true, false),
+            ("unknown performer", true, None, false, true, false),
+            ("unknown context", false, None, false, true, false),
+        ] {
+            let mut context = crate::picker::tests::ctx(label);
+            context.performer = performer.map(str::to_owned);
+            context.performed_by_person = person;
+            context.hud.turn_in_flight = running;
+            let id = context.id;
+            let mut app = App::new("player");
+            app.current = Some(id);
+            if listed { app.contexts.push(context); }
+            else { app.mark_turn_running(id); }
+            app.compose = crate::compose::Compose::over("one more detail");
+            app.note("previous notice");
+            let block = BlockId::new(id, PrincipalId::new(), 1);
+            let (drafts, writer, _landed) = draft_outbox::channel(Acknowledge(block));
+            app.drafts = drafts;
+            let bridge = KernelBridge::never_answers_for_test();
+            let (mut feeds, _hydrated) = feeds_for_test();
+            let enter = KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+            let term_lock = TermLock::default();
+            tokio::pin!(writer);
+            tokio::select! {
+                result = compose_key(&bridge, &mut app, enter, &mut feeds, &term_lock) => result.unwrap(),
+                _ = &mut writer => panic!("the draft writer stopped before acknowledging submit"),
+            }
+            assert!(app.compose.text().is_empty(), "{label}: accepted draft clears");
+            assert_eq!(app.notice(), expected.then_some("Input saved; a later model request can read it."), "{label}");
+        }
+    }
+
     /// A refused submit leaves the draft as typed and marks nothing, so the
     /// kernel's copy is still the draft to read.
     #[test]
@@ -913,6 +977,11 @@ mod tests {
         let mut app = App::new("ann");
         app.principal = Some(principal);
         app.current = Some(id);
+        let mut context = crate::picker::tests::ctx("running model");
+        context.id = id;
+        context.performer = Some("performer".into());
+        context.hud.turn_in_flight = true;
+        app.contexts.push(context);
         let mut draft = BlockSnapshot::text(BlockId::new(id, principal, 1), None, Role::User, "echo hi");
         draft.status = kaijutsu_types::Status::Draft;
         let mut mirror = kaijutsu_client::ContextMirror::new(id);

@@ -33,7 +33,7 @@ enum EditorCommand {
     /// owns each. Several paths make an argument list: `:n` and `:N` move
     /// through it. A path already in a session you opened joins that session.
     Open {
-        /// Files or rc/config paths to edit (e.g. /config/rc/coder/create/S00-stance.kai).
+        /// Files or rc/config paths to edit (e.g. /work/notes/plan.md).
         #[arg(required = true)]
         paths: Vec<String>,
     },
@@ -45,8 +45,10 @@ enum EditorCommand {
     /// that submits a write (`:w`, `:w!`, `:wq`, `:x`, `ZZ`, …) needs the
     /// `editor` capability; plain edits and navigation don't. Each `:` line
     /// in a batch runs in order: `x:w<CR>:n<CR>dd` writes, moves to the next
-    /// file of the argument list, and deletes a line there. The structured
-    /// result's `yank` holds the text a `y` in the batch yanked, or null.
+    /// file of the argument list, and deletes a line there. Prints a status
+    /// line, any editor diagnostic, and the number of characters yanked.
+    /// `kj vi state` prints the buffer. In a local shell, `--json` includes the
+    /// buffer in `text` and the batch's last yank in `yank` (null if none).
     Keys {
         /// Session handle from `kj vi open`.
         session: u64,
@@ -60,14 +62,14 @@ enum EditorCommand {
         /// Text to splice at the cursor.
         text: String,
     },
-    /// Print a session's current file, buffer, cursor, mode and dirty state.
+    /// Print the session status, then a blank line and the buffer. The cursor
+    /// is a 1-based line and character column.
     State {
         /// Session handle.
         session: u64,
     },
-    /// Checkpoint the current file as saved and flush it to disk (like `:w`;
-    /// the session stays open).
-    /// Needs the `editor` capability.
+    /// Write the current file and checkpoint it on success (like `:w`).
+    /// The session stays open. Needs the `editor` capability.
     Save {
         /// Session handle.
         session: u64,
@@ -108,8 +110,8 @@ enum EditorCommand {
     /// name, shape (charwise, linewise or blockwise), and text with each
     /// line break shown as `^J`. Lists the unnamed register `""`, `"0`,
     /// `"1`-`"9`, `"-` and `"a`-`"z`; an empty register is left out. These
-    /// are what `p` puts in a kernel vi session you type in. Read-only. The
-    /// structured result is an array of `{name, text, shape}`.
+    /// are what `p` puts in a kernel vi session you type in. Read-only.
+    /// `--json` prints an array of `{name, text, shape}`.
     Registers,
 }
 
@@ -150,14 +152,7 @@ impl KjDispatcher {
                     KjResult::Err(format!("kj vi open: session {} vanished while opening", id.as_u64()))
                 }
                 Ok((id, st)) => KjResult::ok_with_data(
-                    format!(
-                        "opened editor session {} on {}{}",
-                        id.as_u64(),
-                        st.path,
-                        kaijutsu_types::editor::arg_position_label(st.arg_index, st.arg_count)
-                            .map(|p| format!(" {p}"))
-                            .unwrap_or_default(),
-                    ),
+                    format!("opened editor {}", status_line(id, &st)),
                     st.to_json(id),
                 ),
                 Err(e) => KjResult::Err(format!("kj vi open: {e}")),
@@ -193,20 +188,10 @@ impl KjDispatcher {
                     );
                 };
                 match kernel.editor_recover_signaled(&pick, opener).await {
-                    Ok((id, st)) => {
-                        let mut line = format!(
-                            "recovered editor session {} on {}{}",
-                            id.as_u64(),
-                            st.path,
-                            kaijutsu_types::editor::arg_position_label(st.arg_index, st.arg_count)
-                                .map(|p| format!(" {p}"))
-                                .unwrap_or_default(),
-                        );
-                        if let Some(msg) = &st.message {
-                            line.push_str(&format!(" — {msg}"));
-                        }
-                        KjResult::ok_with_data(line, st.to_json(id))
-                    }
+                    Ok((id, st)) => KjResult::ok_with_data(
+                        format!("recovered editor {}", status_line(id, &st)),
+                        st.to_json(id),
+                    ),
                     Err(e) => KjResult::Err(format!("kj vi recover: {e}")),
                 }
             }
@@ -222,15 +207,13 @@ impl KjDispatcher {
                     Ok(reply) => {
                         let st = reply.state;
                         // A dialect-level failure (bad `:cmd`, dirty-`:q` refusal,
-                        // failed `:s`) rides the status line, not the error path —
-                        // surface it in the human line so a driver can't miss it.
-                        let mut line = format!(
-                            "session {session}: {} mode, {} chars",
-                            mode_label(&st),
-                            st.text.chars().count()
-                        );
-                        if let Some(msg) = &st.message {
-                            line.push_str(&format!(" — {msg}"));
+                        // failed `:s`) rides the status line, not the error path.
+                        let mut line = status_line(id, &st);
+                        if let Some(y) = &reply.yank {
+                            line.push_str(&format!(
+                                "\nyanked {} chars; see `kj vi registers`",
+                                y.text.chars().count()
+                            ));
                         }
                         // The yank rides the structured result for a driver;
                         // nothing here writes a clipboard.
@@ -249,19 +232,9 @@ impl KjDispatcher {
                 // Synchronous, ungated — a paste carries no write intent, the
                 // same as a plain `keys` edit (see `write_cap`'s doc comment).
                 match kernel.editor_insert(id, &text, caller.inv.actor_id) {
-                    Ok(st) => {
-                        // A refusal (the `:` line is open) rides the status
-                        // line, not the error path — same as `Keys`.
-                        let mut line = format!(
-                            "session {session}: {} mode, {} chars",
-                            mode_label(&st),
-                            st.text.chars().count()
-                        );
-                        if let Some(msg) = &st.message {
-                            line.push_str(&format!(" — {msg}"));
-                        }
-                        KjResult::ok_with_data(line, st.to_json(id))
-                    }
+                    // A refusal (the `:` line is open) rides the status
+                    // line, not the error path — same as `Keys`.
+                    Ok(st) => KjResult::ok_with_data(status_line(id, &st), st.to_json(id)),
                     Err(e) => KjResult::Err(format!("kj vi insert: {e}")),
                 }
             }
@@ -269,11 +242,7 @@ impl KjDispatcher {
                 let id = EditorSessionId::from_u64(session);
                 match kernel.editor_state_for(id, caller.inv.actor_id) {
                     Ok(st) => KjResult::ok_with_data(
-                        format!(
-                            "session {session}: {} mode{}",
-                            mode_label(&st),
-                            if st.dirty { ", modified" } else { "" }
-                        ),
+                        format!("{}\n\n{}", status_line(id, &st), st.text),
                         st.to_json(id),
                     ),
                     Err(e) => KjResult::Err(format!("kj vi state: {e}")),
@@ -289,14 +258,11 @@ impl KjDispatcher {
                 }
                 match kernel.editor_save(id).await {
                     Ok(st) => {
-                        // A flush failure (E212) rides `st.message`, not the
-                        // error path — surface it so a driver can't miss it,
-                        // same as `Keys` below.
-                        let mut line = format!("session {session}: saved");
-                        if let Some(msg) = &st.message {
-                            line.push_str(&format!(" — {msg}"));
-                        }
-                        KjResult::ok_with_data(line, st.to_json(id))
+                        // A clean buffer can still hit W12 or a write refusal.
+                        // A message can also be a successful board save or a
+                        // recovery warning, so let the message report the result.
+                        let verb = if st.message.is_none() && !st.dirty { "saved" } else { "save" };
+                        KjResult::ok_with_data(format!("{verb}: {}", status_line(id, &st)), st.to_json(id))
                     }
                     Err(e) => KjResult::Err(format!("kj vi save: {e}")),
                 }
@@ -389,9 +355,36 @@ impl KjDispatcher {
     }
 }
 
-/// Human label for the vim mode banner (`None` == normal).
-fn mode_label(st: &EditorState) -> &str {
-    mode_label_of(st.mode.as_deref())
+/// Summarize the current editor state without replaying the buffer on each edit.
+/// Report cursor coordinates in characters, matching `EditorState::cursor`.
+fn status_line(id: EditorSessionId, st: &EditorState) -> String {
+    let position = kaijutsu_types::editor::arg_position_label(st.arg_index, st.arg_count)
+        .map(|p| format!(" {p}"))
+        .unwrap_or_default();
+    let (mut row, mut col) = (1, 1);
+    for c in st.text.chars().take(st.cursor) {
+        if c == '\n' {
+            row += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    let mut line = format!(
+        "session {} on {}{position}: {} mode{}, {} chars, cursor {row}:{col}",
+        id.as_u64(),
+        st.path,
+        mode_label_of(st.mode.as_deref()),
+        if st.dirty { ", modified" } else { "" },
+        st.text.chars().count(),
+    );
+    if let Some(command) = &st.command_line {
+        line.push_str(&format!(", command line {command:?}"));
+    }
+    if let Some(msg) = &st.message {
+        line.push_str(&format!(" — {msg}"));
+    }
+    line
 }
 
 /// Shared mode-word formatting for anything carrying an `Option<String>` mode
@@ -470,7 +463,9 @@ mod tests {
 
         let yanked = d.dispatch(&[s("vi"), s("keys"), id.to_string(), s("yy")], &c).await;
         match yanked {
-            KjResult::Ok { data: Some(dd), .. } => {
+            KjResult::Ok { message, data: Some(dd), .. } => {
+                assert!(message.ends_with("\nyanked 6 chars; see `kj vi registers`"), "{message}");
+                assert!(!message.contains("hello"), "the summary does not replay the yank: {message}");
                 assert_eq!(dd["yank"]["text"], "hello\n");
                 assert_eq!(dd["yank"]["linewise"], true);
             }
@@ -480,6 +475,93 @@ mod tests {
         match moved {
             KjResult::Ok { data: Some(dd), .. } => assert!(dd["yank"].is_null()),
             other => panic!("expected keys data, got {other:?}"),
+        }
+    }
+
+    /// The command reports edits without replaying the buffer. Cursor
+    /// offsets count characters, not UTF-8 bytes.
+    #[tokio::test]
+    async fn kj_vi_prints_the_status_and_only_state_prints_the_buffer() {
+        let d = test_dispatcher_rc().await;
+        let c = test_caller();
+        d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("één\ntwo")], &c).await;
+        let opened = d.dispatch(&[s("vi"), s("open"), s(P)], &c).await;
+        let id = session_of(&opened);
+        assert_eq!(opened.message(), format!("opened editor session {id} on {P}: NORMAL mode, 7 chars, cursor 1:1"));
+        let keyed = d.dispatch(&[s("vi"), s("keys"), id.to_string(), s("jliX<Esc>")], &c).await;
+        let status = format!("session {id} on {P}: NORMAL mode, modified, 8 chars, cursor 2:2");
+        assert_eq!(keyed.message(), status);
+        let state = d.dispatch(&[s("vi"), s("state"), id.to_string()], &c).await;
+        assert_eq!(state.message(), format!("{status}\n\néén\ntXwo"));
+        match state {
+            KjResult::Ok { data: Some(data), .. } => {
+                assert_eq!(data["cursor"], 5);
+                assert_eq!(data["text"], "één\ntXwo");
+            }
+            other => panic!("expected state data, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn kj_vi_save_reports_a_dirty_flush_failure_without_claiming_success() {
+        let d = test_dispatcher_rc().await;
+        let c = test_caller();
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/work/notes/plan.md";
+        let disk = dir.path().join("plan.md");
+        std::fs::write(&disk, "draft").unwrap();
+        assert!(d.kernel().mount("/work/notes", crate::vfs::LocalBackend::read_only(dir.path())).await);
+        let id = session_of(&d.dispatch(&[s("vi"), s("open"), s(path)], &c).await).to_string();
+        d.dispatch(&[s("vi"), s("keys"), id.clone(), s("iX<Esc>")], &c).await;
+        let result = d.dispatch(&[s("vi"), s("save"), id], &c).await;
+        let KjResult::Ok { message, data: Some(data), .. } = result else { panic!("expected editor status: {result:?}") };
+        assert_eq!(data["dirty"], true);
+        assert_eq!(data["text"], "Xdraft");
+        assert_eq!(std::fs::read_to_string(&disk).unwrap(), "draft");
+        assert!(message.contains("E212"), "{message}");
+        assert!(!message.contains("saved"), "failed write must not report success: {message}");
+    }
+
+    #[tokio::test]
+    async fn kj_vi_save_reports_a_clean_conflict_without_claiming_success() {
+        let d = test_dispatcher_rc().await;
+        let c = test_caller();
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/work/notes/plan.md";
+        let disk = dir.path().join("plan.md");
+        std::fs::write(&disk, "draft").unwrap();
+        assert!(d.kernel().mount("/work/notes", crate::vfs::LocalBackend::new(dir.path())).await);
+        let id = session_of(&d.dispatch(&[s("vi"), s("open"), s(path)], &c).await).to_string();
+        d.dispatch(&[s("vi"), s("keys"), id.clone(), s("iX<Esc>")], &c).await;
+        let saved = d.dispatch(&[s("vi"), s("save"), id.clone()], &c).await;
+        assert!(saved.message().starts_with("saved: "), "{saved:?}");
+        assert_eq!(std::fs::read_to_string(&disk).unwrap(), "Xdraft");
+
+        std::fs::remove_file(&disk).unwrap();
+        let result = d.dispatch(&[s("vi"), s("save"), id], &c).await;
+        let KjResult::Ok { message, data: Some(data), .. } = result else { panic!("expected editor status: {result:?}") };
+        assert_eq!(data["dirty"], false);
+        assert_eq!(data["text"], "Xdraft");
+        assert!(!disk.exists());
+        assert!(message.contains("W12"), "{message}");
+        assert!(!message.contains("saved"), "a clean buffer can still fail to save: {message}");
+    }
+
+    #[tokio::test]
+    async fn kj_vi_help_describes_text_output() {
+        let d = test_dispatcher_rc().await;
+        let c = test_caller();
+        for (leaf, phrase) in [
+            ("open", "/work/notes/plan.md"),
+            ("keys", "batch's last yank"),
+            ("state", "blank line and the buffer"),
+            ("save", "checkpoint it on success"),
+            ("registers", "--json"),
+        ] {
+            let help = d.dispatch(&[s("vi"), s(leaf), s("--help")], &c).await;
+            assert!(matches!(help, KjResult::Ok { .. }), "{help:?}");
+            let text = help.message().split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains(phrase), "kj vi {leaf} --help: {text}");
         }
     }
 
