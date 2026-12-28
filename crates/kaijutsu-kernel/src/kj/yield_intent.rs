@@ -110,7 +110,7 @@ pub(crate) struct YieldArgs {
     #[arg(long, value_parser = nonempty)]
     feedback: Option<String>,
     /// End this turn and request one wake on a delivered assignment reply. Requires self-drive authority.
-    #[arg(long, requires_all = ["since", "expires"], conflicts_with = "feedback", value_parser = ["@replies"])]
+    #[arg(long, requires_all = ["since", "expires"], conflicts_with_all = ["feedback", "reason"], value_parser = ["@replies"])]
     wake_on: Option<String>,
     /// Cursor from `kj wait --on '@replies' --timeout 0` in this context.
     #[arg(long, requires = "wake_on", value_parser = nonempty)]
@@ -216,6 +216,7 @@ mod tests {
             &["--wake-on", "@actors", "--since", "token", "--expires", "5m"],
             &["--wake-on", "@replies", "--since", "token", "--expires", "0"],
             &["--wake-on", "@replies", "--since", "token", "--expires", "25h"],
+            &["--wake-on", "@replies", "--since", "token", "--expires", "5m", "--reason", "wait"],
             &["--wake-on", "@replies", "--since", "token", "--expires", "5m", "--inert", "--reason", "wait"],
         ] {
             assert!(intent(args).is_err(), "accepted {args:?}");

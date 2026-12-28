@@ -69,6 +69,49 @@ fn by_id(db: &KernelDb, id: &str) -> KernelDbResult<Option<Receipt>> {
     Ok(db.conn_for_ledger().query_row(&format!("SELECT {FIELDS} FROM selection_wakes WHERE wake_id=?1"), [id], read).optional()?)
 }
 
+fn armed(db: &KernelDb, context: ContextId) -> KernelDbResult<Option<Receipt>> {
+    Ok(db.conn_for_ledger().query_row(&format!("SELECT {FIELDS} FROM selection_wakes WHERE context_id=?1 AND state='armed'"),
+        [context.to_hex()], read).optional()?)
+}
+
+fn refuse_pending(db: &KernelDb, context: ContextId, epoch: i64, now: i64) -> KernelDbResult<()> {
+    if let Some(row) = armed(db, context)?.filter(|row| row.epoch == epoch && row.expires > now) {
+        return Err(invalid(format!("reply wake {} is still armed; use `kj context wake-status '{}'` to inspect it or \
+            `kj context wake-cancel '{}'` before arming another", row.id, row.id, row.id)));
+    }
+    Ok(())
+}
+
+enum ReplyCoverage {
+    Empty,
+    AllSeen { message: String, block: String },
+    UnseenAfter(i64),
+}
+
+/// A wake is satisfied by the running turn only if it saw every reply in
+/// this read. Advance only over a contiguous seen prefix; idle admission
+/// can then use the first unseen reply without retaining a second inbox.
+fn reply_coverage(db: &KernelDb, actor: ActorInstance, mut floor: i64, seen: impl Fn(BlockId) -> bool)
+    -> KernelDbResult<ReplyCoverage>
+{
+    let mut first_seen = None;
+    loop {
+        let page = db.delivered_actor_replies_after(actor, floor)?;
+        if page.is_empty() { break; }
+        for reply in page {
+            let block = BlockId::from_key(&reply.block_id).filter(|block| block.context_id == actor.current_context)
+                .ok_or_else(|| invalid("reply has no valid delivery anchor"))?;
+            if !seen(block) { return Ok(ReplyCoverage::UnseenAfter(floor)); }
+            floor = reply.position;
+            first_seen.get_or_insert((reply.message_id, reply.block_id));
+        }
+    }
+    Ok(match first_seen {
+        Some((message, block)) => ReplyCoverage::AllSeen { message, block },
+        None => ReplyCoverage::Empty,
+    })
+}
+
 fn for_turn(db: &KernelDb, turn: TurnId) -> KernelDbResult<Option<Receipt>> {
     Ok(db.conn_for_ledger().query_row(&format!("SELECT {FIELDS} FROM selection_wakes WHERE turn_id=?1"), [turn.to_hex()], read).optional()?)
 }
@@ -136,6 +179,7 @@ impl Interest {
             let limit = deadline(&db, context, epoch, now, window)?
                 .filter(|limit| *limit > now).ok_or_else(|| invalid("current continuation is closed"))?;
             policy(&db, &config, context, inv.actor_id, inv.principal_id)?;
+            refuse_pending(&db, context, epoch, now)?;
             Ok(Self { id: uuid::Uuid::now_v7().simple().to_string(), recipient, performer: inv.actor_id,
                 requester: inv.principal_id, epoch, floor, expires: (now + expires_ms).min(limit) })
         };
@@ -166,19 +210,28 @@ impl Interest {
                 return Err(invalid("the reply address or continuation changed before yield settlement"));
             }
             policy(db, config, context, self.performer, self.requester)?;
+            refuse_pending(db, context, self.epoch, now)?;
+            if let Some(old) = armed(db, context)? {
+                if old.expires <= now {
+                    stop(db, &old.id, "expired", "wake deadline elapsed")?;
+                } else {
+                    stop(db, &old.id, "declined", "superseded by a newer continuation")?;
+                }
+            }
+            let (floor, matched) = match reply_coverage(db, self.recipient, self.floor, seen)? {
+                ReplyCoverage::Empty => (self.floor, None),
+                ReplyCoverage::UnseenAfter(floor) => (floor, None),
+                ReplyCoverage::AllSeen { message, block } => (self.floor, Some((message, block))),
+            };
+            let coalesced = matched.is_some();
             let conn = db.conn_for_ledger();
-            conn.execute("UPDATE selection_wakes SET state='declined',reason='superseded by a newer continuation'
-                WHERE context_id=?1 AND epoch!=?2 AND state='armed'", params![context.to_hex(), self.epoch])?;
-            let matched = db.delivered_actor_replies_after(self.recipient, self.floor)?.into_iter().next();
-            let coalesced = matched.as_ref().and_then(|reply| BlockId::from_key(&reply.block_id)).is_some_and(seen);
-            let matched = matched.filter(|_| coalesced);
             conn.execute("INSERT INTO selection_wakes
                 (wake_id,context_id,actor_id,actor_generation,performer_id,requester_id,epoch,reply_floor,expires_at_ms,state,message_id,block_id,reason)
                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![self.id, context.to_hex(), self.recipient.id.to_hex(), self.recipient.generation,
-                    self.performer.to_hex(), self.requester.to_hex(), self.epoch, self.floor, self.expires,
-                    if coalesced { "coalesced" } else { "armed" }, matched.as_ref().map(|r| &r.message_id),
-                    matched.as_ref().map(|r| &r.block_id), coalesced.then_some("reply already reached the yielding turn")])?;
+                    self.performer.to_hex(), self.requester.to_hex(), self.epoch, floor, self.expires,
+                    if coalesced { "coalesced" } else { "armed" }, matched.as_ref().map(|(message, _)| message),
+                    matched.as_ref().map(|(_, block)| block), coalesced.then_some("replies already reached the yielding turn")])?;
             // Independent completion notices can still compete for the same idle lease.
             if !db.record_continuation_yield(context, self.epoch, now)? {
                 return Err(invalid("the continuation closed before yield settlement"));
@@ -256,8 +309,7 @@ async fn reconcile(kernel: &Arc<Kernel>, context: ContextId) -> Result<(), Strin
     let check = |config, window| -> KernelDbResult<_> {
         let db = kernel.kernel_db().lock();
         if kernel.turn_in_flight(context) { return Ok(None); }
-        let Some(row) = db.conn_for_ledger().query_row(&format!("SELECT {FIELDS} FROM selection_wakes WHERE context_id=?1 AND state='armed'"),
-            [context.to_hex()], read).optional()? else { return Ok(None); };
+        let Some(row) = armed(&db, context)? else { return Ok(None); };
         let now = now_millis() as i64;
         if now >= row.expires {
             stop(&db, &row.id, "expired", "wake deadline elapsed")?;
@@ -272,6 +324,7 @@ async fn reconcile(kernel: &Arc<Kernel>, context: ContextId) -> Result<(), Strin
             return Ok(None);
         }
         if held(&db, context)? { return Ok(None); }
+        // Settlement and live delivery only advance over a seen prefix.
         let Some(reply) = db.delivered_actor_replies_after(actor, row.floor)?.into_iter().next() else { return Ok(None); };
         if let Err(error) = policy(&db, &config, context, row.performer, row.requester) {
             stop(&db, &row.id, "declined", &error.to_string())?;
@@ -304,17 +357,21 @@ async fn reconcile(kernel: &Arc<Kernel>, context: ContextId) -> Result<(), Strin
 pub(super) fn coalesce(db: &KernelDb, context: ContextId, epoch: i64, turn: TurnId,
     seen: impl Fn(BlockId) -> bool,
 ) -> KernelDbResult<()> {
-    let Some(row) = db.conn_for_ledger().query_row(&format!("SELECT {FIELDS} FROM selection_wakes WHERE context_id=?1 AND epoch=?2 AND state='armed'"),
-        params![context.to_hex(), epoch], read).optional()? else { return Ok(()); };
-    if now_millis() as i64 >= row.expires { return Ok(()); }
+    let Some(row) = armed(db, context)?.filter(|row| row.epoch == epoch && row.expires > now_millis() as i64)
+        else { return Ok(()); };
     let Some(actor) = context_recipient(db, context, row.performer)?.filter(|actor|
         actor.id.to_hex() == row.actor_id && actor.generation == row.generation) else { return Ok(()); };
-    if let Some(reply) = db.delivered_actor_replies_after(actor, row.floor)?.into_iter().next()
-        && BlockId::from_key(&reply.block_id).is_some_and(seen)
-    {
-        db.conn_for_ledger().execute("UPDATE selection_wakes SET state='coalesced',message_id=?2,block_id=?3,
-            reason=?4 WHERE wake_id=?1 AND state='armed'", params![row.id, reply.message_id, reply.block_id,
-            format!("reply reached running turn {}", turn.to_hex())])?;
+    match reply_coverage(db, actor, row.floor, seen)? {
+        ReplyCoverage::AllSeen { message, block } => {
+            db.conn_for_ledger().execute("UPDATE selection_wakes SET state='coalesced',message_id=?2,block_id=?3,
+                reason=?4 WHERE wake_id=?1 AND state='armed'", params![row.id, message, block,
+                format!("replies reached running turn {}", turn.to_hex())])?;
+        }
+        ReplyCoverage::UnseenAfter(floor) if floor > row.floor => {
+            db.conn_for_ledger().execute("UPDATE selection_wakes SET reply_floor=?2 WHERE wake_id=?1 AND state='armed'",
+                params![row.id, floor])?;
+        }
+        _ => {}
     }
     Ok(())
 }

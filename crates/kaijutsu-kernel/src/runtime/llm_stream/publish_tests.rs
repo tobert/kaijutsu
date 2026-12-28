@@ -1012,6 +1012,9 @@ fn done_call(id: &str) -> Vec<crate::llm::StreamEvent> {
     ]
 }
 
+#[path = "reply_wake_tests.rs"]
+mod reply_wake_tests;
+
 fn yield_shell_batch(commands: &[&str]) -> Vec<StreamEvent> {
     let mut events: Vec<_> = commands.iter().enumerate().map(|(index, command)| StreamEvent::ToolUse {
         id: format!("shell-{index}"), name: "shell".into(),

@@ -101,10 +101,14 @@ declined, canceled, admitted or started. `kj context wake-cancel '<id>'`
 cancels a still-armed wake without changing its replies or jobs. The
 performer and a verified lineage owner can use both commands.
 
-A reply the running turn already received needs no extra turn. Otherwise,
-the kernel admits at most one idle continuation with the existing reply
-block as its anchor. An armed wake survives restart within its original
-deadline; it does not follow rotation. If the kernel stops after admitting
+If the running turn already received every matching reply, no extra turn
+is needed. Otherwise, the kernel admits at most one idle continuation
+using the first unseen matching reply as its anchor. A second wake request
+in the same continuation leaves an unexpired arm intact and returns its ID.
+Cancel that wake before arming another.
+
+An armed wake survives restart within its original deadline; it does not
+follow rotation. If the kernel stops after admitting
 but before starting the wake, the receipt keeps the admission and does not
 retry it. The reply is still available with `kj wait --on '@replies'` and
 its original cursor while that cursor remains valid, or in the context log.
