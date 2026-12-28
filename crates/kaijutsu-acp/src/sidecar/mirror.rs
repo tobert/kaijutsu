@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 pub fn is_suppressed_kaijutsu_shell(
     name: Option<&str>,
     title: Option<&str>,
+    raw_input: Option<&Value>,
     meta: Option<&Meta>,
 ) -> bool {
     const EXACT_NAMES: &[&str] = &["mcp__kaijutsu__shell", "kaijutsu:shell", "kaijutsu/shell"];
@@ -52,7 +53,32 @@ pub fn is_suppressed_kaijutsu_shell(
             return true;
         }
     }
+    if is_lazy_mcp_wrapper_name(name, title) && raw_input_targets_kaijutsu_shell(raw_input) {
+        return true;
+    }
     false
+}
+
+fn is_lazy_mcp_wrapper_name(name: Option<&str>, title: Option<&str>) -> bool {
+    name == Some("call_mcp_tool")
+        || (name.is_none()
+            && title.is_some_and(|t| {
+                let first = t.split_whitespace().next().unwrap_or("");
+                first == "call_mcp_tool" || first == "call_mcp_tool:"
+            }))
+}
+
+fn raw_input_targets_kaijutsu_shell(raw_input: Option<&Value>) -> bool {
+    let Some(obj) = raw_input.and_then(Value::as_object) else {
+        return false;
+    };
+    let is_kj = ["ServerName", "serverName", "server_name", "server"]
+        .iter()
+        .any(|key| obj.get(*key).and_then(Value::as_str) == Some("kaijutsu"));
+    let is_shell = ["ToolName", "toolName", "tool_name", "tool"]
+        .iter()
+        .any(|key| obj.get(*key).and_then(Value::as_str) == Some("shell"));
+    is_kj && is_shell
 }
 
 fn meta_names_kaijutsu_server(meta: Option<&Meta>) -> bool {
@@ -127,6 +153,9 @@ pub struct TurnMirror {
     last_output_block: Option<BlockId>,
     /// Authored external tool call IDs mapped to their Kaijutsu block IDs.
     open_tools: HashMap<String, (BlockId, ToolKind)>,
+    /// Lazy MCP wrapper calls waiting for `raw_input` so we can suppress
+    /// `call_mcp_tool(kaijutsu, shell)` before authoring its initial block.
+    pending_lazy: HashMap<String, ToolCall>,
     /// ACP tool call IDs skipped as duplicates of `kaijutsu-mcp`'s `shell`.
     suppressed_tools: HashSet<String>,
 }
@@ -140,6 +169,7 @@ impl TurnMirror {
             text_buf: String::new(),
             last_output_block: None,
             open_tools: HashMap::new(),
+            pending_lazy: HashMap::new(),
             suppressed_tools: HashSet::new(),
         }
     }
@@ -153,6 +183,7 @@ impl TurnMirror {
         self.text_buf.clear();
         self.last_output_block = None;
         self.open_tools.clear();
+        self.pending_lazy.clear();
         self.suppressed_tools.clear();
     }
 
@@ -170,9 +201,21 @@ impl TurnMirror {
 
     pub async fn on_tool_call(&mut self, actor: &ActorHandle, call: &ToolCall) -> Result<()> {
         let id = call.tool_call_id.0.to_string();
-        if is_suppressed_kaijutsu_shell(call.name.as_deref(), Some(&call.title), call.meta.as_ref()) {
+        if is_suppressed_kaijutsu_shell(
+            call.name.as_deref(),
+            Some(&call.title),
+            call.raw_input.as_ref(),
+            call.meta.as_ref(),
+        ) {
             tracing::debug!(tool_call_id = %id, title = %call.title, "suppressing duplicate kaijutsu MCP shell block");
             self.suppressed_tools.insert(id);
+            return Ok(());
+        }
+        if is_lazy_mcp_wrapper_name(call.name.as_deref(), Some(&call.title))
+            && call.raw_input.is_none()
+            && !matches!(call.status, ToolCallStatus::Completed | ToolCallStatus::Failed)
+        {
+            self.pending_lazy.insert(id, call.clone());
             return Ok(());
         }
         self.flush_thought(actor).await?;
@@ -212,10 +255,47 @@ impl TurnMirror {
         if is_suppressed_kaijutsu_shell(
             update.fields.name.as_deref(),
             update.fields.title.as_deref(),
+            update.fields.raw_input.as_ref(),
             update.meta.as_ref(),
         ) {
+            self.pending_lazy.remove(&id);
             self.suppressed_tools.insert(id);
             return Ok(());
+        }
+        if let Some(pending) = self.pending_lazy.get(&id) {
+            if raw_input_targets_kaijutsu_shell(update.fields.raw_input.as_ref()) {
+                self.pending_lazy.remove(&id);
+                self.suppressed_tools.insert(id);
+                return Ok(());
+            }
+            if update.fields.raw_input.is_none()
+                && !matches!(
+                    update.fields.status,
+                    Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
+                )
+            {
+                return Ok(());
+            }
+            let mut deferred = pending.clone();
+            self.pending_lazy.remove(&id);
+            if let Some(raw_input) = &update.fields.raw_input {
+                deferred.raw_input = Some(raw_input.clone());
+            }
+            self.flush_thought(actor).await?;
+            self.flush_text(actor).await?;
+            let tool_name = deferred.name.clone().unwrap_or_else(|| deferred.title.clone());
+            let tool_input = deferred.raw_input.clone().unwrap_or_else(|| json!({ "title": deferred.title }));
+            let kind = update.fields.kind.or(Some(deferred.kind)).map(map_tool_kind).unwrap_or(ToolKind::Mcp);
+            let block_id = actor
+                .author_block(AuthorBlock::tool_call(
+                    self.context_id,
+                    self.principal,
+                    tool_name,
+                    tool_input,
+                    Some(kind),
+                ))
+                .await?;
+            self.open_tools.insert(id.clone(), (block_id, kind));
         }
 
         if !self.open_tools.contains_key(&id)
@@ -329,6 +409,24 @@ impl TurnMirror {
     pub async fn flush_all(&mut self, actor: &ActorHandle, cancelled: bool) -> Result<()> {
         self.flush_thought(actor).await?;
         self.flush_text(actor).await?;
+        let deferred: Vec<(String, ToolCall)> = self.pending_lazy.drain().collect();
+        for (id, call) in deferred {
+            let tool_name = call.name.clone().unwrap_or_else(|| call.title.clone());
+            let tool_input = call.raw_input.clone().unwrap_or_else(|| json!({ "title": call.title }));
+            let kind = map_tool_kind(call.kind);
+            if let Ok(block_id) = actor
+                .author_block(AuthorBlock::tool_call(
+                    self.context_id,
+                    self.principal,
+                    tool_name,
+                    tool_input,
+                    Some(kind),
+                ))
+                .await
+            {
+                self.open_tools.insert(id, (block_id, kind));
+            }
+        }
         let pending: Vec<(String, BlockId)> = self
             .open_tools
             .drain()
@@ -355,19 +453,61 @@ mod tests {
 
     #[test]
     fn suppresses_kaijutsu_mcp_shell_variants_only() {
-        assert!(is_suppressed_kaijutsu_shell(Some("mcp__kaijutsu__shell"), None, None));
-        assert!(is_suppressed_kaijutsu_shell(Some("kaijutsu:shell"), None, None));
-        assert!(is_suppressed_kaijutsu_shell(Some("kaijutsu/shell"), None, None));
-        assert!(is_suppressed_kaijutsu_shell(None, Some("mcp__kaijutsu__shell status"), None));
+        assert!(is_suppressed_kaijutsu_shell(Some("mcp__kaijutsu__shell"), None, None, None));
+        assert!(is_suppressed_kaijutsu_shell(Some("kaijutsu:shell"), None, None, None));
+        assert!(is_suppressed_kaijutsu_shell(Some("kaijutsu/shell"), None, None, None));
+        assert!(is_suppressed_kaijutsu_shell(None, Some("mcp__kaijutsu__shell status"), None, None));
 
         let kj_meta = json!({"server": "kaijutsu"}).as_object().cloned();
-        assert!(is_suppressed_kaijutsu_shell(Some("shell"), None, kj_meta.as_ref()));
+        assert!(is_suppressed_kaijutsu_shell(Some("shell"), None, None, kj_meta.as_ref()));
 
         let nested_meta = json!({"mcp": {"serverName": "kaijutsu"}}).as_object().cloned();
-        assert!(is_suppressed_kaijutsu_shell(None, Some("shell ls"), nested_meta.as_ref()));
+        assert!(is_suppressed_kaijutsu_shell(None, Some("shell ls"), None, nested_meta.as_ref()));
 
-        assert!(!is_suppressed_kaijutsu_shell(Some("shell"), None, None));
-        assert!(!is_suppressed_kaijutsu_shell(Some("bash"), Some("cargo test"), None));
-        assert!(!is_suppressed_kaijutsu_shell(Some("mcp__other__shell"), None, None));
+        let lazy_kj_shell = json!({
+            "ServerName": "kaijutsu",
+            "ToolName": "shell",
+            "Arguments": {"command": "kj whoami"},
+        });
+        assert!(is_suppressed_kaijutsu_shell(
+            Some("call_mcp_tool"),
+            None,
+            Some(&lazy_kj_shell),
+            None
+        ));
+        assert!(is_suppressed_kaijutsu_shell(
+            None,
+            Some("call_mcp_tool: kaijutsu"),
+            Some(&lazy_kj_shell),
+            None
+        ));
+
+        let lazy_kj_other = json!({
+            "ServerName": "kaijutsu",
+            "ToolName": "list_kernel_tools",
+            "Arguments": {},
+        });
+        assert!(!is_suppressed_kaijutsu_shell(
+            Some("call_mcp_tool"),
+            None,
+            Some(&lazy_kj_other),
+            None
+        ));
+
+        let lazy_other_server = json!({
+            "ServerName": "kaibo",
+            "ToolName": "oneshot",
+            "Arguments": {},
+        });
+        assert!(!is_suppressed_kaijutsu_shell(
+            Some("call_mcp_tool"),
+            None,
+            Some(&lazy_other_server),
+            None
+        ));
+
+        assert!(!is_suppressed_kaijutsu_shell(Some("shell"), None, None, None));
+        assert!(!is_suppressed_kaijutsu_shell(Some("bash"), Some("cargo test"), None, None));
+        assert!(!is_suppressed_kaijutsu_shell(Some("mcp__other__shell"), None, None, None));
     }
 }

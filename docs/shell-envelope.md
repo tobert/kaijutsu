@@ -25,6 +25,16 @@ short peek, or `--timeout 0` to poll once: a wait that reaches its timeout
 reports the operation's status (`running`) and exits 0, not an error.
 `kj wait --ask '<id>'` reports the approval decision, not the command outcome.
 
+For a long build, use `kj wait --operation '<id>' --brief` to check the
+outcome without bringing the command, logs, nested data or notifications
+back into the conversation. In JSON, `status: done` means the wait has
+settled. Check `state.envelope.status` and `state.envelope.exit_code` for
+the command. A missing exit code does not mean success. The last ask ID
+in `state.receipt.ask_id` need not still be pending. Omit `--brief` to see
+the end of the logs. For warnings, errors or a retention problem, inspect
+the full receipt with `kj wait --operation '<id>' --json`. Neither read
+consumes the result or repeats the command.
+
 That deadline clamp applies to local foreground `shell` calls, where the local
 watchdog enforces `timeout_ms`. On an execution-bound context, `KernelKj`
 commands have no local watchdog; workspace programs are bounded by the remote
@@ -32,18 +42,87 @@ execution provider's own timeout.
 
 ## End a turn with `kj yield`
 
-`kj yield` ends the model's turn. Send it as the only tool call of a reply,
-as one foreground `shell` command with literal arguments. Add no pipe,
-redirect, stdin, second command, or flag before `yield`. `--done`, `--blocked`,
-`--gave-up`, and `--refused` also need `builtin.turn:done`; `--inert` does not.
+**Wait** to get a result in this turn. **Yield** to end this turn.
+Neither cancels a job. A timeout returns to the caller. A successful
+`kj yield` takes effect in the turn loop without another model reply.
+Only the model's own turn can use it. To stop a running turn from
+outside it, use `kj interrupt`.
 
-A yield only ends the caller's own turn, so it needs no gate key and no
-judge is asked about it. A `deny` or `ask` entry for `kj yield` in
-`/config/kernel/gate.toml` still refuses it.
+If you own the work but need someone to call you back explicitly:
+
+```sh
+kj yield --inert --reason 'Waiting for the owner to pick a target'
+```
+
+This schedules no wake and sends no completion report. To report an
+outcome to the supervisor, use the `done` tool or its shell form:
+
+```sh
+kj yield --done --feedback 'Reproduced the bug. Both controls passed.'
+```
+
+`--done`, `--blocked`, `--gave-up` and `--refused` take `--feedback`
+and require `builtin.turn:done`. They use the same reporting route as
+`done`. `--inert` takes `--reason` and doesn't require that tool.
+
+A supervisor report doesn't close a tracked assignment. If you owe a
+result to `.reply-to`, send it before ending the turn. The sender and
+the supervisor may be different. See `kj drift push --help`.
+
+Both inert and reporting yields end automatic resumes for the current
+continuation chain, including earlier turns' work. If you're relying
+on a background completion to wake you, **don't yield**. End the turn
+normally where allowed. Keep the operation ID either way.
+
+Send `kj yield` as the only tool call of a reply, as one foreground
+`shell` command with literal arguments. Add no pipe, redirect, stdin,
+second command or flag before `yield`. Run `kj yield --help` alone
+for the available modes.
+
+Inert and reporting yields need no gate key. A `deny` or `ask` entry
+for `kj yield` in `/config/kernel/gate.toml` still refuses any yield.
 
 A yield never waits for approval. If the policy would ask about it,
 the call is rejected, no ask is opened, and the turn continues. Correct the
 call, or continue the work and finish the turn as usual.
+
+### End the turn and wake once on a tracked reply
+
+In a kernel-driven model actor, take a read-only baseline with
+`kj wait --on '@replies' --timeout 0` before sending a tracked assignment.
+Use `--reply-to .` on the assignment. If you still need a result, use the
+baseline cursor in a separate foreground shell call:
+
+```sh
+kj yield --wake-on '@replies' --since '<cursor>' --expires 5m
+```
+
+The yield needs effective `drive` authority and a gate that allows
+`kj drive --if-idle` without asking. It does not extend the current
+continuation window. The receipt gives the effective expiry in Unix
+milliseconds, clipped to that window. Only a delivered tracked assignment
+reply addressed to this actor generation can match. Ordinary drifts and
+worker status changes do not match. Remote execution shells do not support
+arming a reply wake.
+
+The shell returns a proposed wake ID. Registration commits at turn
+settlement; if it fails, the turn continues with the reason. `kj context
+wake-status '<id>'` shows whether a wake is armed, coalesced, expired,
+declined, canceled, admitted or started. `kj context wake-cancel '<id>'`
+cancels a still-armed wake without changing its replies or jobs. The
+performer and a verified lineage owner can use both commands.
+
+If the running turn already received every matching reply, no extra turn
+is needed. Otherwise, the kernel admits at most one idle continuation
+using the first unseen matching reply as its anchor. A second wake request
+in the same continuation leaves an unexpired arm intact and returns its ID.
+Cancel that wake before arming another.
+
+An armed wake survives restart within its original deadline; it does not
+follow rotation. If the kernel stops after admitting
+but before starting the wake, the receipt keeps the admission and does not
+retry it. The reply is still available with `kj wait --on '@replies'` and
+its original cursor while that cursor remains valid, or in the context log.
 
 ## When a hook asks about a command
 
@@ -71,11 +150,16 @@ bound to a remote workspace accepts only `command`.
 
 ## Read the remaining lines
 
-- `[data]` gives structured data as JSON. The tool omits it if stdout already
-  shows the same JSON value or lists the array's strings, numbers, or booleans
-  one per line in order. A cut stdout preview drops the structured copy.
 - `[cwd now /work/sub]` gives the new working directory for subsequent calls.
 - `[warning: …]` identifies a condition to correct before continuing.
+
+## Ask for structured data
+
+The result shows a command's text. To read its structured data, such as full
+IDs or fields the text leaves out, run it with `--json`, which prints the data
+as stdout: `kj context info --json | jq '.usage'`. A loop needs no flag:
+`for id in $(kj context list); do …; done` walks the structured values. The
+MCP `shell` tool shows a model the same text.
 
 ## Recover cut output
 

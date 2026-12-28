@@ -1,6 +1,6 @@
 //! Editor recovery records: the argument list, index and cursors of a vi
 //! session that has an opener, kept until the session closes
-//! (`docs/vi.md`, "Recovering an argument list").
+//! (`docs/input.md`, "The vi editor and registers").
 
 use super::*;
 

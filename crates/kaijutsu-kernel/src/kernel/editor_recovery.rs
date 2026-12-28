@@ -1,5 +1,5 @@
-//! Recovering a vi argument list on the kernel (`docs/vi.md`, "Recovering an
-//! argument list"): writing a session's record, listing the records a
+//! Recovering a vi argument list on the kernel (`docs/input.md`, "The vi
+//! editor and registers"): writing a session's record, listing the records a
 //! restart left, reopening one, and discarding one.
 //!
 //! `EditorSessions` stays free of database access; every write to
@@ -398,8 +398,8 @@ impl Kernel {
         Ok((id, state))
     }
 
-    /// [`editor_recover`](Self::editor_recover) plus the `open_editor` signal
-    /// to the opener's app windows, as `editor_open_signaled` does.
+    /// [`editor_recover`](Self::editor_recover) plus the open signal to the
+    /// opener's renderers, as `editor_open_signaled` sends.
     pub async fn editor_recover_signaled(
         &self,
         pick: &str,
@@ -803,17 +803,16 @@ mod tests {
         assert!(new.kernel_db().lock().get_dirty_file_buffer(A).unwrap().is_none(), "the write clears the row");
     }
 
-    /// The disk-moved check (`docs/file-buffers.md`, rule 3) still guards a
-    /// recovered buffer: a file written elsewhere after the restart refuses
-    /// `:w`, and `:w!` overrides it.
+    /// The W12 check still guards a recovered buffer: a file written elsewhere
+    /// after the restart refuses `:w`, and `:w!` overrides it.
     #[tokio::test]
     async fn a_recovered_buffer_still_meets_the_disk_moved_check() {
         let old = kernel_with_files().await;
         let (id, _) = old.editor_open_list(&[A.to_string()], Some(opener_for(me()))).await.unwrap();
         old.editor_keys(id, "iX<Esc>", me()).await.unwrap();
         let (new, _dir) = restart(&old, &ALL).await;
-        // The new disk's generation counter starts over, so write enough to
-        // pass the generation the swap row recorded.
+        // The new disk's generation counter starts over, so write often enough
+        // that it cannot equal the generation the swap row recorded.
         for _ in 0..200 {
             new.vfs().write_all(std::path::Path::new(A), b"moved\nunder us").await.unwrap();
         }

@@ -64,6 +64,15 @@ pub(crate) struct AssignmentSummary {
     pub supervisor: Option<ContextId>,
 }
 
+pub(crate) struct DeliveredActorReply {
+    pub assignment_id: String,
+    pub message_id: String,
+    pub source_context: ContextId,
+    pub block_id: String,
+    pub delivered_at: i64,
+    pub position: i64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActorDelivery {
     pub(crate) id: ActorMessageId,
@@ -336,6 +345,39 @@ impl KernelDb {
         }
         let message = self.checked_message(delivery)?;
         self.finish_actor_delivery(message, block, delivery.issuer.context_id)
+    }
+
+    /// A fresh wait starts after the latest delivery in this recipient's context.
+    pub(crate) fn tracked_reply_head(&self, context: ContextId) -> KernelDbResult<i64> {
+        Ok(self.conn.query_row(
+            "SELECT coalesce(max(delivery_seq), 0) FROM drift_deliveries WHERE context_id = ?1",
+            [blob_param(context.as_bytes())], |r| r.get(0),
+        )?)
+    }
+
+    /// Only durable deliveries of tracked results addressed to this actor, not
+    /// assignments, completion reports or drifts that happen to contain a result header.
+    pub(crate) fn delivered_actor_replies_after(
+        &self, recipient: ActorInstance, after: i64,
+    ) -> KernelDbResult<Vec<DeliveredActorReply>> {
+        // The join uses BlockId::to_key's canonical spelling written by
+        // finish_actor_delivery, and delivery_seq (not send or message-ID order).
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT lower(hex(m.assignment_id)), lower(hex(m.message_id)), m.source_context,
+                    m.delivered_block, m.delivered_at, d.delivery_seq
+             FROM drift_deliveries d
+             JOIN actor_messages m ON m.delivered_block = (?2 || '_' || lower(hex(d.sender)) || '_' || d.block_seq)
+             JOIN actor_assignments a USING (assignment_id)
+             WHERE d.context_id = ?1 AND d.delivery_seq > ?3 AND m.kind = 'result' AND a.reply_to = ?4
+             ORDER BY d.delivery_seq LIMIT 64",
+        )?;
+        let context = recipient.current_context;
+        let rows = stmt.query_map(params![blob_param(context.as_bytes()), context.to_hex(), after,
+            blob_param(recipient.id.0.as_bytes())], |r| Ok(DeliveredActorReply {
+            assignment_id: r.get(0)?, message_id: r.get(1)?, source_context: read_context_id(r, 2)?,
+            block_id: r.get(3)?, delivered_at: r.get(4)?, position: r.get(5)?,
+        }))?;
+        Ok(rows.collect::<SqliteResult<_>>()?)
     }
 
     pub(crate) fn actor_assignment_context(&self, id: ActorRequestId) -> KernelDbResult<ContextId> {

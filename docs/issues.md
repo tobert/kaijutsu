@@ -37,6 +37,9 @@ drops it. No production code stages a peer-origin drift today.
 
 ## Peer roster and audio nodes
 
+- **A client that can never decode an event reconnects in a loop.** Three failed callbacks over 15 seconds disconnect it, and a version mismatch fails again after it subscribes. `SubscriberHealth` (`server/src/rpc.rs`) does not tell a prompt error answer from a stalled client.
+- **A second subscriber with the same principal and instance silences the first.** `subscribe_blocks_filtered` stops the older bridge and leaves its connection up.
+- **The TUI cannot leave a terminal connection state** without a restart.
 - **A roster nick belongs to one principal.** `kaijutsu-tui` and
   `mcp/<label>` are shared nicks, so a second player's attach under one is
   refused (the client logs and goes on without roster presence). Derive the
@@ -53,23 +56,13 @@ drops it. No production code stages a peer-origin drift today.
   retire. The kernel attach also does not re-check the character after the
   RPC's identity check, so a retire racing an attach can still register a
   node that will not answer.
-- **An editor subscription can end without the client knowing.** The editor
-  bridge stops after a failure streak (three failed callbacks within 15 s)
-  without cancelling the connection, unlike the fell-behind branch; the
-  client keeps its connection and never resubscribes. A newer kernel sending
-  a register shape an older client cannot decode would end its editor feed
-  this way. Cancel the connection as the fell-behind branch does.
-- **Two tests fail under a parallel build and pass alone.**
+- **Three tests fail under a parallel build and pass alone.**
   `turn_holds_ask_wire::a_hold_outlasts_the_tool_call_timeout` (server `it`,
   a 20 s deadline) and `council::gate_e2e::a_council_miss_asks_and_records_its_cause`
   (kernel lib) each failed once while another workspace build or suite ran
-  on the kernel host, then passed alone (13/13, 3/3). Find what each waits on and
+  on the kernel host, then passed alone (13/13, 3/3).
+  `council::gate_e2e::a_miss_bumps_in_bump_only_mode` did the same (15/15). Find what each waits on and
   bound it by the work, not the wall clock.
-- **A missing mandatory subscription retries forever.** The client joins the
-  mandatory subscriptions (`subscribeEditor`, `subscribeTurnEvents`, ...) and
-  treats any failure, `Unimplemented` included, as transient. A kernel of the
-  same `WIRE_VERSION` that lacks one loops Connecting/Cooldown with a warning
-  instead of settling `Terminal` with a version diagnosis.
 - **`contrib/install-audiod.py` cannot create its character on a seeded tree.**
   It prints `kj character create audio/<host>`, but `rc_dir` defaults to the
   name and no `audio/<host>` rc directory exists, so the create fails. Give
@@ -175,8 +168,7 @@ drops it. No production code stages a peer-origin drift today.
 - **A failed marker clear after a successful save is reported as a failed
   write.** `settle_clean` returns the error, and `mount_backend` and the file
   tools then call `roll_back_failed_write`, which restores the old text in
-  the buffer while disk holds the new text. A restart recovers the old text
-  as a swap. A post-write failure needs its own `FlushError` variant so
+  the buffer, marked unsaved, while disk holds the new text. A post-write failure needs its own `FlushError` variant so
   callers keep the buffer.
 
 - **Discard and rollback drop the file document before clearing its marker.**
@@ -188,10 +180,22 @@ drops it. No production code stages a peer-origin drift today.
 - **`buffers.db` follow-ups.** A row write that fails blocks the save even
   though the document and marker hold the edit; the error should say the
   edit is safe. `record_buffer_row` clones and hashes the whole text on every
-  dirty vi key batch. `editor_close` skips `settle_if_disk_matches` when the
+  dirty vi key batch, and `needs_mark` hashes a clean buffer on every batch,
+  motions included. `editor_close` skips `settle_if_disk_matches` when the
   quit returns that error. `owner` is never written and `base_hash` is never
   compared with disk. `docs/storage.md` still describes `file_buffer_ops`.
   No test kills a process between the steps of an edit or a save.
+
+- **Windows left around a file's disk stamp** (`file_tools/cache.rs`).
+  - A flush stamps the generation after its write, so a file that changes
+    between the two is taken as current, and the next `:w` overwrites it.
+  - A `getattr` that fails during a load stores no generation, which turns
+    off both the staleness check and the `:w` refusal for that buffer.
+  - A reload that lands between `mark_buffer` and a write whose flush then
+    fails leaves the older text in the buffer under the newer stamp. Taking
+    the mark under the lock `create_or_replace` holds would close it.
+  - The file tools' `edit` on an unsaved buffer whose file was deleted
+    writes the file again instead of refusing.
 
 - **Before a `summarizer` slot is bound on a shared host.** The gloss task
   runs in the worker pool, where a panicking task stops admission for every
@@ -347,8 +351,6 @@ drops it. No production code stages a peer-origin drift today.
     refused save, and the next write by someone with reach (the person's
     shell, their own vi save) carries the character's edits to disk.
     Refusing a character's keystrokes on a `/config` buffer would close it.
-  - `vi`'s help still shows a stance script as its example; only a person
-    or a granted character can save it.
   - The kernel's state directories are hidden by path at boot. A database
     copied elsewhere (a person's `kj db backup` output) is served like any file, and an
     `auth.db` a server config places outside these directories is not.
@@ -554,9 +556,8 @@ A rotation asked for inside a context's own running turn now defers its archive 
 ## Shell output a model reads: what the preview-limit change leaves open (2026-11-19)
 
 - **kaish `--json` prints the output tree, not `.data`.** `seq 1 3 --json` prints `["1","2","3"]` while its `.data` is `[1,2,3]` (`apply_output_format` in kaish-types prefers `.output` over `.data`). A kaish change, under its compatibility promises.
-- **`[data]` is chosen by content.** `ShellEnvelope::prints_data` leaves it out when stdout is `data` as JSON or prints its scalars one per line; anything else still sends it. A `kj` verb whose printed text carries what the model needs (`kj vi`, `kj block append` keep the buffer and length only in `data`) could print it and drop the line.
-- **The MCP shell tool still sends the whole envelope** (stdout and `data` both) to MCP clients such as Claude Code (`kaijutsu-mcp`).
-- **`kj block read <id>` shows a model only its metadata over MCP `shell`.** The reply is `{block_id, total_lines, content_length}`; the block text is in stdout. `shell_text` (`kaijutsu-mcp/src/lib.rs:334-337`) renders the structured `data` in place of stdout whenever `data` is not stdout split into lines. `kj block read --no-line-numbers <id> | cat` prints the text. Decide whether the verb's `data` should carry the text, or `shell_text` should append stdout when both exist.
+- **Some `kj` verbs keep facts only in `.data`.** A model reads a command's text and gets `.data` only with `--json`. `kj drift history` leaves out the edge ids `kj drift edge rm` takes; `kj audio beats` prints the first eight beats.
+- **A scripted MCP bridge still gets the whole envelope** (stdout and `data` both) as `structuredContent`. An agent host such as Claude Code gets the text alone.
 - **`kj help` is budgeted against the default limit** (`HELP_BUDGET_BYTES` in `kj/mod.rs`), so a model with `--preview-kib` under 8 has its `kj help` cut.
 - **stdout and stderr together can pass the broker's 64 KiB shell budget** even at 40 KiB, and the broker then cuts the envelope with no `/v/cas` copy. `--preview-kib` stops at 48 for the same reason.
 - **Stale documentation references.** About 2,000 code comments still point at docs the consolidation (44a0a8cc, 46e12db4) removed or folded (e.g., `docs/timewell.md`); only the shell output and heroic/theme paths were cleaned up.
@@ -629,19 +630,14 @@ From kaibo (deepseek) on `kaijutsu-council`:
 
 A player's text registers are shared through the kernel's register store: compose in the tui and the kernel's vi sessions replay one another's writes (`docs/input.md`). Amy's bar: "the register works for my common workflow of yy/dd/p". Open:
 
-- **A client without `onRegisterWrite` can lose its editor pushes.** It answers the new callback method with an unimplemented error, which the server's editor bridge counts as a callback failure; 15 s of continuous failures reap the bridge. State pushes that succeed reset the streak, so the risk is a mixed-version deploy, not a steady state.
 - **`registers_put` holds the editor sessions lock across one synchronous SQLite write.**
-- **A key that writes more than once is recorded as its net change.** A macro running `"ayy"byy` with the same text is recorded as the first write, and older ring rows stay in the table until the next delete.
-- **A write to `"1`–`"9` by name (`"1yy`) is replayed as a delete.**
-- **`:regpull` replaces recorded macros** in `"a`–`"z`.
-- **A refused `registersPut` leaves the kernel's copy behind** the client's registers until the next write or a `:regpull`.
+- **A pushed write can be applied twice.** A client that takes the kernel's copy after a refusal, lost events or `:regpull` can then receive the push of a write the copy already holds; a delete shifts its ring twice. `registersGet` would need a sequence number.
+- **A reconnect does not refresh the registers.** A client that was disconnected while another wrote a register keeps its older copy until `:regpull`; lost events already trigger a refresh (`tui/src/run/arms.rs`).
+- **Macros do nothing.** `EditorCore` drops modalkit's macro actions, so `q` and `@` record and replay nothing.
 - **A `ZZ` whose flush fails drops the batch's yank** from the reply.
-- **A recovered buffer's dirty test compares normalized text.** The checkpoint and the buffer drop one trailing newline.
-- **Code comments still cite `docs/vi.md`** (~35 places), removed in c1e59d00a with the docs consolidation. Repoint them to `docs/input.md`, or restore a short vi doc.
 - **A join whose load fails after the path resolved leaves the path in the list.**
 - **A recovered cursor never rests past the last character.**
 - **`vi -r` resolves every file of the list at reopen** to drop the ones that no longer open.
-- **A config write to a path an editor session holds leaves the cache stale.**
 - **The system clipboard takes yanks and gives nothing back.** Middle-click paste, reading clipboard into registers, yanking twice, and kernel vi yanks need unified handling across clients.
 - **No selection is written to PRIMARY.**
 - **The kernel's register map is never pruned.**
@@ -1140,8 +1136,13 @@ wire suites on 2 MiB and keep a sensor that fails when a nest outgrows it
 - **CLI VFS bypass:** `--out` writes in `kj cas get`, `kj block cat`, and `kj block original` bypass VFS mounts due to synchronous dispatcher limitations.
 
 ### Editor & Vi
-- **Terminator reconcile:** `mirror_ops` reads blocks and conditionally deletes terminators in two separate block-store calls, risking race conditions if modified externally.
-- **Lossy text round-trips:** `EditorCore::insert_at` normalizes text and strips trailing newlines, leaving buffers short of final newlines until hydration.
+- **Keys typed against an unmerged peer edit.** Between another writer's block edit and `editor_reconcile_block`, a key batch lands at stale offsets and garbles the text. Applying a batch only when the block equals the buffer, and merging and rebasing otherwise, would fix it. This changes shared-edit semantics, so discuss it first.
+- **Keys typed during a flush look saved to `:q`.** `save_at` checkpoints the buffer as it is after the flush. The text survives as a swap.
+- **`kj vi open` does not resolve against the shell's directory;** only the `vi` builtin does.
+- **Page keys move 24 lines** whatever the window's height.
+- **A very long line is laid out whole on every redraw** (`present/src/source_layout.rs`), such as minified JSON.
+- **Some modified keys lose the modifier:** `key_notation` sends Alt+x as `x` and Ctrl+Backspace as `<BS>`.
+- **modalkit 0.0.32 stubs paragraph and sentence motions** (its issue 34). `{` and `}` are ours, in normal and visual modes; `d}`, `ip`, `(` and `)` are not done.
 
 ### Retries & Rate Limits
 - **Error classification:** Statuses now share `LlmError::from_http_status` (4xx other than 408/409/425/429 and unreadable replies are permanent, and the Decisions API retry list shares that table through `http_status_is_transient`; retries stop at `MAX_LLM_RETRIES`, 2). Still open: a 2xx body that fails to parse in a non-streaming call, and 503 bodies outside OpenAI's error shape, were not checked against live providers; `CompletionError` and `LlmError::ApiError` raised from stream-start `Unknown` kinds remain retriable. OpenAI billing codes other than `insufficient_quota` and `billing_error` (e.g. `billing_hard_limit_reached`) still read as a retried 429, and the chat path checks `code` and `type` while Responses takes `code` first.
@@ -1166,7 +1167,6 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 - **The narrowed senpai loses verbs a signoff may plan on:** `kj transport`, `kj context set`, `kj context hydrate --clear`, `kj context conclude|promote`, `kj system`. It applies to a new or rotated senpai only.
 - **Banto's tick writes a trace block per tick** (about 1,440 a day in a console's log) and a model-visible error block on every failed tick.
 - **A bare `senpai drift banto`** resolves a label; where a banto is the console, the drift is held for a person and the wake script runs before the release. Use `.senpai` or the real label.
-- **File cache: a window remains where a reload can overwrite an edit.** A reload now checks, under the cache lock and before replacing the text, that the entry is still clean with the same marks, and a `getattr` error other than not-found no longer evicts. Editors still edit the block first and call `mark_dirty` afterward, so a reload that snapshots and replaces between those two steps sees a clean entry and clobbers the edit. Closing it means making the edit and `mark_dirty` one step, or comparing block text. The cold-load path can still race a concurrent insert, and the cache lock is now held across the block store's synchronous calls (no deadlock found; the store's internal locks were not audited).
 - **One corrupt `context_id` row disables the whole index** (`kaijutsu-index/metadata.rs`): loud as intended, but the only repair is deleting `index_meta.db`.
 - **A refusal whose ask cannot open leaves a held context with nothing to answer.** No performer, a failed reviewer route (retired senpai, no reviewer above, a cycle), or a failed error-block write is only logged. A prompt or `kj context rotate` still moves the context; nothing tells the senpai.
 - **A plain `kj drive` can queue behind a person's prompt.** If an allow settles while that prompt's turn is admitted but has not reached `begin_turn`, the latest turn still reads `refused`, the release succeeds, and the non-idle drive queues a second turn.
@@ -1192,9 +1192,15 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 ## Post-deploy ergonomic queue (2026-12-26)
 
 - **SSH subsystems as role and protocol boundaries (`docs/ssh-subsystems.md`).** Split `kaijutsu-rpc` into role-aligned SSH subsystems (`kaijutsu-ui`, `kaijutsu-console` gated on verified `user` key at handshake, `kaijutsu-kaishd`, `kaijutsu-audio`, `kaijutsu-xr`) with independent `.capnp` schemas and `WIRE_VERSION`s over one multiplexed SSH connection. Use `kaijutsu-xr` (`xr.capnp`) for typed agent-driven VR scene control and live scene queries (`kj xr` -> `kaijutsu-xr`) while keeping plain transcripts/scores/dictation on `kaijutsu-ui`.
-- **Overnight & "keep going" token-efficient smart wakeups.** Avoid both blind polling (wasting input tokens on unchanged state) and silent overnight stalls past the 30-minute continuation window:
-  - Ship a reusable zero-LLM kaish `tick` guard (`assets/defaults/rc/lib/tick/S10-fleet-wake.kai`) on an autostart watch track (`kj transport autostart on --track '<track>'`, 5–10m cadence) that runs `kj context status --supervisor '<ctx>' --delta --min-change attention --json` and `kj ledger list --answerable`, firing `kj drive '<ctx>' --if-idle` only on a real predicate (attention change, answerable ask, worker `fill >= 90%`, stall age, or deadline) with an explicit max-wakes budget and auto-stop when the wave clears.
-  - Add continuation-window-safe one-shot wake triggers (kernel- or tick-evaluated: wake `<ctx>` once on op/context idle/ask/`fill >= 90%`/wall-clock `T`, `max_wakes=N`) so >30m builds and overnight checkpoints resume cleanly without an LLM monitor spending tokens to parse prose.
+- **Wait in this turn or wake for the next one.** See the
+  [dashboard proposal](dashboard.md#start-with-one-wait-and-one-wake).
+  Reuse the `kj wait --on` matcher in history and a separately
+  authorized `kj yield --wake-on`. Start with one wake for a direct
+  worker needing attention or an assignment reply. Preserve the cursor
+  across the handoff. Require complete scoped IDs and atomic admission
+  with a durable receipt. A shell `tick` that reads and rewrites a
+  budget can spend the last wake twice. Keep it off. Prove cancellation,
+  restart and late busy before offering recurring wakes.
 - **Cold/idle context `rc` tooltip follow-up, 80/20 cache heuristics, and `--distill` rotation.**
   - Core `--ephemeral` block insert, `kj context info --json` `cold_cache` telemetry, and opt-in `assets/defaults/rc/lib/attach/S20-cold-cache.kai` shipped. Remaining: wire debounced `rc` `attach` on person seat switch, optional TUI `Tab`-selectable prompt cycling for the tooltip commands, and neutralize the `(no price configured)` fallback when `input_tokens == 0`.
   - Add 80/20 cache-heuristic columns to `backend_models` (`cache_mode` `explicit|implicit|none`, `cache_ttl_default_secs`, `cache_ttl_extended_secs`, `cache_min_tokens`), settable via `kj backend model set` so `steward` can populate them from provider docs.

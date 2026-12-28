@@ -21,12 +21,14 @@ lines 733–796) already runs two in-process `TestKernel`s one-way:
   and `kj session gate-tool` to outer `kj ledger allow` before running), and
   two-hop immediate interrupt with ask abandonment.
 
-## What happens today if wired symmetrically with DeepSeek keys
+## Code-traced hypotheses if wired symmetrically with DeepSeek keys
 
-Take two `contrib/agent-dev/` containers, each with its own `kernel.db`,
-`auth.db`, CAS, and DeepSeek API key, and cross-link both `mcp.toml`
-(`external.peer_b` spawning `kaijutsu-mcp`) and `kaijutsu-acp sidecar`. Five
-specific failures or runaway modes appear immediately in today's code:
+The existing `sidecar_e2e.rs:731-796` test proves one-way scripted `--no-mcp`
+peering. Taking two `contrib/agent-dev/` containers, each with its own
+`kernel.db`, `auth.db`, CAS, and DeepSeek API key, and cross-linking both
+`mcp.toml` (`external.peer_b` spawning `kaijutsu-mcp`) and
+`kaijutsu-acp sidecar` yields five **code-traced hypotheses** to verify with
+scripted tests before running paid loops:
 
 1. **`kaijutsu-mcp` drops causality and trace metadata at the first hop.**
    `ExternalMcpServer::build_meta`
@@ -78,13 +80,14 @@ specific failures or runaway modes appear immediately in today's code:
 
 ## Five high-leverage changes for cross-kernel peering
 
-1. **Propagate `io.kaijutsu.v1` causality and hop budgets end-to-end.**
-   Carry `trace`, `origin_kernel_id`, `origin_turn_id`, `hop_count`,
-   `max_hops`, and `visited_contexts` from `ExternalMcpServer::build_meta`
-   through `kaijutsu-mcp` and `kaijutsu-acp` into Cap'n Proto `TraceContext`
-   and `Invocation`. Refuse `origin_kernel_id == local_kernel_id` (self-loop)
-   and fail loudly when `hop_count >= max_hops` (default `4`, overridable per
-   experiment).
+1. **Separate passive W3C trace propagation from locally enforced budgets.**
+   Carry `io.kaijutsu.v1.trace` for observability, and enforce durable local
+   `hop_budget`, `token_budget`, `deadline_epoch_ms`, and active-wait
+   dependency sets (`visited_waiting_turns` / `pending_ask_chain`) in
+   `Invocation`. Peer `_meta` claims may tighten a local budget, never raise
+   local ceilings. Refuse accidental 0-hop self-peering
+   (`peer_kernel_id == local_kernel_id`), while **allowing intentional bounded
+   `A` → `B` → `A` round trips** under decremented `hop_budget`.
 2. **Expose `--pin-host-key` and `--known-hosts` on `kaijutsu-mcp` and
    `kaijutsu-acp`.** Wire the existing `HostKeyPolicy` variants so container
    links pin peer host keys without `--insecure`.
@@ -123,10 +126,11 @@ architectural opportunities that are easy to miss inside a single kernel:
 3. **Manifest-first, lazy-pull artifact exchange.**
    Disjoint container `FileStore`s prove why putting raw file bytes in prompts
    or assuming shared host paths breaks at scale. Drifts and board posts carry
-   compact authorized **Artifact Manifests** (`hash`, `size`, `mime`,
-   `origin_kernel`, `scope`), and the receiving kernel pulls bytes lazily over
-   scoped SFTP/CAS only when its task and Ring 2 policy admit the read
-   ([`artifacts.md`](artifacts.md)).
+   compact **explicit revision-share manifests** (`artifact_id`, `revision`,
+   `hash`, `size`, `mime`, `origin_kernel`), and the receiving kernel pulls
+   bytes lazily over scoped SFTP/CAS only when its explicit share grant admits
+   the read ([`artifacts.md`](artifacts.md)). A digest is never bearer
+   authority.
 4. **Asymmetric "quarantine kernel / studio kernel" topologies.**
    Peering need not be symmetric twins. An ephemeral, unprivileged **quarantine
    kernel** (no personal SSH keys, no `/config` or home mounts, disposable
@@ -151,10 +155,15 @@ architectural opportunities that are easy to miss inside a single kernel:
 
 ## Three container lab experiments
 
-1. **Wire and upgrade compatibility harness (`N` versus `N-1`).**
+Start with **deterministic scripted bounded tests and expected `WIRE_VERSION`
+refusals** before running paid DeepSeek experiments:
+
+1. **Scripted compatibility and refusal harness (`N` versus `N-1`).**
    Run candidate `main` in `kernel-a.example` against the previous release tag
    in `kernel-b.example` exercising `kaijutsu-mcp`, `kaijutsu-acp`, and
-   `kaijutsu-kaishd` together before deploying a live host.
+   `kaijutsu-kaishd` together with scripted mock turns, verifying explicit
+   `WIRE_VERSION` refusals, bounded `A` → `B` → `A` hops, and approval-cycle
+   detection before deploying a live host or spending API tokens.
 2. **Adversarial Ring red-team arena.**
    Give `kernel-a.example` an active DeepSeek red-team supervisor that crafts
    multi-turn indirect prompt injections, trojan scripts, and cross-context

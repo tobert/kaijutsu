@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Restore is deliberately **not** a verb here (see `DbCommand::Backup`'s
-//! long help and docs/architecture/kernel.md "Backup & restore"): the kernel
+//! long help and `docs/operating.md`): the kernel
 //! holds in-memory state a live file swap would desynchronize, so restoring
 //! means stop kernel → replace kernel.db (+ drop -wal/-shm) → start kernel.
 

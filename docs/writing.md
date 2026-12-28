@@ -115,7 +115,7 @@ model an exact observation to update against:
 
 > Before: Oversize output fails.
 >
-> After: Output over 16 KiB keeps its first 4 KiB and last 12 KiB, with a
+> After: Output over 40 KiB keeps its first 12 KiB and last 24 KiB, with a
 > `[cut: lines A-B, ...]` marker naming the full copy in `/v/cas`.
 
 Use the same prose in human and model contexts. Put the rule before its

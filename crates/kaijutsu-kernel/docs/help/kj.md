@@ -25,7 +25,7 @@ preset          fork presets: what a child copies
 
 ```
 drift           send text to another context, or distill one into another
-wait            wait for a turn, shell operation, ask, or kaish job
+wait            wait for work, asks, messages, or a timer
 watch           watch files; changes join the next prompt
 drive           start one autonomous turn on a context
 ping            wake another context for a turn soon

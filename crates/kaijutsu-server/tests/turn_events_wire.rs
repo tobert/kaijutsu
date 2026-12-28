@@ -32,7 +32,7 @@ use kaijutsu_types::{BlockKind, BlockQuery, PrincipalId, Role};
 /// Model turns require an explicit, distinct performer/reviewer assignment.
 /// Wire context creation deliberately leaves the performer unset, so these
 /// turn-event tests arrange the identity contract before prompting.
-fn assign_turn_identity(
+pub(crate) fn assign_turn_identity(
     server: &kaijutsu_server::SharedKernel,
     context: ContextId,
     actor: PrincipalId,
@@ -679,8 +679,8 @@ fn a_shell_result_rehydrates_as_the_model_received_it() {
 
 /// A model reads a command's output once. `seq` keeps its numbers as
 /// structured data beside its text, and `--json` prints that data as the
-/// output; neither copy is sent a second time under the output. A `kj` verb
-/// whose text does not show its data still sends it, on a `[data]` line.
+/// output; neither copy is sent a second time under the output. A `kj` verb's
+/// data is not sent either: its text is what a model reads.
 #[test]
 fn a_model_reads_structured_output_once() {
     run_local(|| async {
@@ -720,7 +720,8 @@ fn a_model_reads_structured_output_once() {
         // kaish's `--json` renders seq's data, an array of numbers.
         assert_eq!(read("seq-json"), "[1,2,3]");
         let listed = read("kj-list");
-        assert!(listed.contains("\n[data] ["), "the handles the table abbreviates reach the model: {listed}");
+        assert!(listed.contains("data-once"), "the table reaches the model: {listed}");
+        assert!(!listed.contains("[data]"), "the table's handles are not repeated as JSON: {listed}");
         // The record behind what was sent keeps the structured copy.
         let blocks = server.kernel.blocks().block_snapshots(context).unwrap();
         let record = blocks.iter()

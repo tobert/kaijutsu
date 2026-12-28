@@ -133,9 +133,9 @@ before entering any domain handler:
 | `context list`, `block read`, `cas get` (no `--out`) | `Read` (`FlagWrite("out")`) | `ContextFree` (`OwnContext` with `--out`) | `Open` | `Open` |
 | `stage exclude`, `block edit replace` | `Write` | `OwnContext` | `Open` | `Open` |
 | `fork` | `Write` | `OwnContext` | `Cap(Fork)` | `Open` |
-| `drive`, `interrupt` | `Write` | `GovernedTarget(Drive)` | `Any([House, Supervise, Drive])` | `Open` |
-| `transport list`, `transport status` | `Read` | `ContextFree` | `Open` *(fixes `transport list` bug)* | `Open` |
-| `transport play`, `transport tempo` | `Write` | `OwnContext` | `Any([House, Transport])` | `Open` |
+| `drive`, `interrupt` | `Write` | `GovernedTarget(Drive)` *(preserves upward wake rules)* | `Any([Drive, SuperviseDirectActor])` | `Open` |
+| `transport list`, `transport work` | `Read` | `ContextFree` | `Open` *(fixes `transport list` bug)* | `Open` |
+| `transport play`, `transport tempo` | `Write` | `OwnContext` | `Cap(Transport)` | `Open` |
 | `audio devices`, `midi list` | `Read` | `OwnContext` | `Any([House, Listen])` | `Open` |
 | `audio render` | `Write` | `OwnContext` | `Any([House, Render])` | `Open` |
 | `audio keep`, `midi send *` | `Write` | `OwnContext` | `Cap(House)` | `Open` |
@@ -145,23 +145,36 @@ before entering any domain handler:
 | `backend set`, `alias set`, `mcp reload`, `hook add` | `Write` | `OwnContext` | `All([House, ConfigWrite])` | `Always` |
 | `rc add`, `rc rm`, `config reset` | `Write` | `OwnContext` | `Cap(House)` | `UnlessConfigWriteGrant { path_arg: "path" }` |
 | `context set` | `Write` | `GovernedTarget(Configure)` | `Any([House, Operator, SuperviseOwnActor])` | `WhenFlags { person: ["guardian", "no_guardian", "egress_allow", "supervisor"], open: ["context", "egress_deny", "cwd", "env"] }` |
-| `session attach` | `Write` | `EnrolledOrOwn` | `Any([House, Supervise, SubagentOwnSession])` *(fixes `claude` subagent bug)* | `Open` |
+| `session attach` | `Write` | `EnrolledOrOwn` *(auto-binds under `mcp-<owner>` via `(host_id, ppid, proc_start)` + bounded LRU)* | `Any([House, Supervise, SubagentOwnSession])` *(fixes `claude` subagent bug)* | `Open` |
+| `session list`, `session show` | `Read` | `EnrolledOrOwn` *(owner sees `lineage_root`; `supervise` sees non-isolated governed subtree; session/MCP key sees own `(agent, session_id)` family)* | `Open` *(filters `^private-`/`^isolated-` unless `OwnerUserKey --all`)* | `Open` |
 | `db backup` | `Write` | `PersonDirect` | `All([House, Operator])` | `Always` |
 
-On `main` today, `kj/person.rs::is_catalog_keeper` returns `false`, so
-`steward` still opens a person ask on `kj backend model set`. Wave 3 enables
-`CatalogInertOnly` and `UnlessCatalogInert` under `steward.md` guardian
-coverage.
+`House` narrows entry into house verbs only; it **never** substitutes for
+`Drive` or `Transport` (preserving `kj/drive.rs:75-98, 129-152`,
+`interrupt.rs:56`, and `transport.rs:294-335, 1006-1025`). `EnrolledBootstrap`
+under `mcp-<owner>` lends zero console loadout. Keep typed exhaustive
+`Classify` and resolved-object checks alongside `VERB_MATRIX`, and derive
+`filter_help` and `QUIET_READS` separately.
+
+On `main` today, `kj/person.rs::is_catalog_keeper` returns `false`, and
+`steward_config.rs` preview is test-only (no apply path). Wave 3 enables
+`steward` to apply `kj price` and inert tunables on existing non-guardian
+`backend_models` rows (`CatalogInertOnly` and `UnlessCatalogInert`), protected
+by `spawnable = false` + `input.human_only = true` (`check_context_input` blocks
+every non-person context from driving or drifting into `steward`), conservative
+`steward` prompts, `guardians/steward.md`, and **periodic `reviewer` / `scout`
+audits of `steward`** checking its loadout, prompts, and `authority.toml` for
+unintentional privilege portals.
 
 `filter_help` and `getKjCommandCatalog` derive directly from `VERB_MATRIX`:
 a top-level verb appears in `kj help` if and only if at least one leaf under it
 satisfies the caller's effective binding, and every entry returned by
 `getKjCommandCatalog` has `Effect::Read`.
 
-## Four exhaustive `clap` reflection invariants
+## Five verification invariants (`clap` reflection and behavior)
 
 Tests in `kj/reflect.rs` walk `effect::cached_kj_args_command()` so the matrix
-cannot silently drift from CLI structs:
+cannot silently drift from CLI structs or runtime authorization outcomes:
 
 1. **`every_clap_leaf_is_in_matrix_bijectively`:** Every leaf command in the
    `clap` tree has exactly one row in `VERB_MATRIX`, and every row in
@@ -175,6 +188,10 @@ cannot silently drift from CLI structs:
    bindings (`steward`, `coder`, `reviewer`, `musician`, `scout`, `person`),
    `filter_help` shows top-level verb `V` if and only if at least one leaf in
    `V` passes `CapExpr` for that binding.
+5. **`behavioral_outcome_equivalence`:** Compares actual dispatch outcomes
+   across representative callers, flags, aliases, and denials (including
+   upward wakes, `House` non-substitution, and `^private-` / `^isolated-`
+   filtering), not just static leaf coverage.
 
 ## Character specialization without Rust edits
 
@@ -212,9 +229,9 @@ untrusted repositories, third-party dependencies, and external web sources
   `builtin.file:write`, `editor`, `exec`, `house`, `config-write`, and
   `operator`.
 - **Two-way guardian coverage (`guardians/scout.md`):** Every outbound tool call
-  (broker-dispatched search queries, URL fetches, external MCP calls, and
-  `.supervisor` result drifts) passes through the universal `PreCall` guardian
-  seam ([`rings.md`](rings.md#universal-tool-call-guardians-accidental-leakage-and-flexible-policy)),
+  (broker-dispatched search queries, URL fetches, and external MCP calls)
+  passes through the shared pre-dispatch guardian seam
+  ([`rings.md`](rings.md#universal-tool-call-guardians-accidental-leakage-and-flexible-policy)),
   watching two directions:
   1. **Outbound accidental leakage (`leaks`):** Blocks queries, URLs, or tool
      arguments carrying internal hostnames, private paths, secrets, or
@@ -227,6 +244,11 @@ untrusted repositories, third-party dependencies, and external web sources
      `.cargo/config.toml` overrides, git hooks, `.mcp.json` files, or embedded
      prompt-injection text *before* a supervisor assigns a `coder` with
      `Profile::Exec`.
+- **Reporting route (`done`, not `kj drift push`):** Because
+  `facade:shell_readonly` (`mcp/servers/shell.rs:236-246`) and
+  `kj/drift.rs:1468-1478` refuse `kj drift push`, `scout` and `reviewer`
+  return findings through the `done` tool (or a separately authorized report
+  route) without widening shell access.
 - **Output contract:** Returns a structured map of the territory — primary
   sources with exact `file:line` or URL/CAS hash citations, observed facts
   separated from inference, competing hypotheses, security/trust flags, and

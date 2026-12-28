@@ -6,7 +6,12 @@
 use crate::common;
 use common::{create_context};
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
+
+use capnp::capability::Promise;
+use kaijutsu_client::kaijutsu_capnp::editor_events;
 
 use tokio::sync::broadcast::Receiver;
 
@@ -82,8 +87,8 @@ fn another_principals_connection_cannot_type_into_an_editor_over_the_wire() {
     });
 }
 
-/// The incident shape over the wire: the opener's `:r !cmd` changes nothing
-/// and reports "Not an editor command".
+/// Over the wire, the opener's `:r !cmd` changes nothing and reports "Not an
+/// editor command".
 #[test]
 fn colon_r_bang_is_not_an_editor_command_over_the_wire() {
     run_local(|| async {
@@ -362,14 +367,14 @@ fn editor_open_keys_state_push_and_rollback_over_the_wire() {
         assert!(!original.is_empty(), "the seeded rc script has content");
 
         // Feed keys: insert 'Z' at the start. The keys() RPC returns the new
-        // state synchronously — the app's own edits never need the push.
+        // state, so the typing client never needs the push.
         let after = kernel.editor_keys(session, "iZ<Esc>").await.unwrap();
         assert_eq!(after.session, session);
         assert_eq!(after.text, format!("Z{original}"));
         assert!(after.dirty, "buffer diverged from the open checkpoint");
 
-        // The SAME state must independently arrive on the push channel — this is
-        // the wire half that a second renderer (another window) would rely on.
+        // The SAME state must independently arrive on the push channel, which a
+        // second renderer relies on.
         let pushed = recv_state(&mut rx).await;
         assert_eq!(pushed.session, session);
         assert_eq!(
@@ -469,8 +474,8 @@ fn lt_and_navigation_tokens_travel_over_the_wire() {
 #[allow(clippy::single_range_in_vec_init)] // a span list holding one `Range` is the intended value
 fn visual_selection_travels_over_the_wire() {
     // The renderers draw a visual-mode highlight from `EditorState.selection`
-    // alone (docs/vi.md, "Selection rects"): the keys() return and the push
-    // both carry it, and leaving visual mode clears it.
+    // alone: the keys() return and the push both carry it, and leaving visual
+    // mode clears it.
     use kaijutsu_types::editor::{EditorSelection, SelectionShape};
     run_local(|| async {
         let addr = start_server().await;
@@ -512,9 +517,8 @@ fn visual_selection_travels_over_the_wire() {
 
 #[test]
 fn editor_insert_pastes_at_the_cursor_and_pushes_over_the_wire() {
-    // The paste target (docs/vi.md): `editorInsert` lands text at the cursor
-    // without touching the session's mode, and mirrors + pushes exactly like
-    // `editorKeys` — proven end to end over the wire, not just in the kernel.
+    // `editorInsert` lands text at the cursor without touching the session's
+    // mode, and mirrors + pushes exactly like `editorKeys`.
     run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
@@ -607,7 +611,7 @@ fn editor_save_clears_dirty_and_pushes_over_the_wire() {
         assert!(edited.dirty);
         let _ = recv_state(&mut rx).await; // the keys push
 
-        // ZZ checkpoints the buffer: dirty flips false, and a push reflects it.
+        // Save checkpoints the buffer: dirty flips false, and a push reflects it.
         let saved = kernel.editor_save(session).await.unwrap();
         assert!(!saved.dirty, "save must clear dirty");
         let pushed = recv_state(&mut rx).await;
@@ -622,11 +626,9 @@ fn editor_save_clears_dirty_and_pushes_over_the_wire() {
 
 #[test]
 fn a_peer_edit_reconciles_and_pushes_merged_state_to_a_sibling_session() {
-    // The remote-merge half of the push channel (vi.md step 1b): two editor
-    // sessions bound to the SAME block. When A writes, the server's editor
-    // reconciler must merge A's edit into B's stale buffer and push B's new
-    // state — even though B made no edit. This is the reason the channel is
-    // push, not poll.
+    // Two editor sessions bound to the SAME block. When A writes, the server's
+    // editor reconciler must merge A's edit into B's stale buffer and push B's
+    // new state, though B made no edit.
     run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
@@ -663,10 +665,9 @@ fn a_peer_edit_reconciles_and_pushes_merged_state_to_a_sibling_session() {
 
 #[test]
 fn colon_commands_save_and_close_over_the_wire() {
-    // Slice 3: the `:`-line dialect rides the existing `editorKeys` surface. A
-    // `:wq` keystroke stream must save the edit and close the session (pushing
-    // Closed), and the in-progress `:`-line must surface on `command_line` so a
-    // renderer can draw the strip without tracking mode.
+    // A `:wq` keystroke stream through `editorKeys` must save the edit and
+    // close the session (pushing Closed), and the in-progress `:`-line must
+    // surface on `command_line` so a renderer can draw it without tracking mode.
     run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
@@ -709,10 +710,8 @@ fn colon_commands_save_and_close_over_the_wire() {
 
 #[test]
 fn colon_substitute_edits_the_block_over_the_wire() {
-    // Slice 3 step 2: `:s` is an edit that rides the existing `editorKeys` wire
-    // (keystrokes → EditOps → kernel block). Open a clean block, prepend a known marker
-    // so we have something deterministic to substitute, run `:s`, and read the
-    // result back over the wire.
+    // `:s` edits the block through `editorKeys`. Prepend a known marker so there
+    // is something deterministic to substitute, then read the result back.
     run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
@@ -742,9 +741,8 @@ fn colon_substitute_edits_the_block_over_the_wire() {
 
 #[test]
 fn unknown_colon_command_reports_on_the_status_line_over_the_wire() {
-    // Slice 3 polish: an unknown `:command` must NOT error the `editorKeys` call
-    // (which the renderer would surface as a hard failure / popped editor) — it
-    // returns a normal state carrying the vim-E492 message, session still open.
+    // An unknown `:command` must NOT error the `editorKeys` call: it returns a
+    // normal state carrying the vim-E492 message, session still open.
     run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
@@ -772,9 +770,8 @@ fn unknown_colon_command_reports_on_the_status_line_over_the_wire() {
 
 #[test]
 fn dirty_quit_refusal_reports_on_the_status_line_over_the_wire() {
-    // The error-channel unification (2026-07-07): `:q` on a dirty buffer refuses
-    // on the STATUS LINE (vim E37), not as an RPC error — a hard error never
-    // reached the GUI, and with no state push the `:`-strip kept the stale `:q`.
+    // `:q` on a dirty buffer refuses on the STATUS LINE (vim E37), not as an
+    // RPC error.
     run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
@@ -864,6 +861,100 @@ fn wire_quit_settles_the_rolled_back_file_and_deletes_the_record() {
             owner.kernel_db.lock().get_dirty_file_buffer(RC_PATH).unwrap().is_none(),
             "the rollback equals disk, so the wire close left no swap row"
         );
+        owner.kernel.shutdown_runtime_worker().await.unwrap();
+    });
+}
+
+/// Every push comes back as an error.
+struct FailingEditorEvents;
+
+#[allow(refining_impl_trait)]
+impl editor_events::Server for FailingEditorEvents {
+    fn on_editor_state(self: Rc<Self>, _: editor_events::OnEditorStateParams, _: editor_events::OnEditorStateResults) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("this renderer is broken".into()))
+    }
+    fn on_editor_closed(self: Rc<Self>, _: editor_events::OnEditorClosedParams, _: editor_events::OnEditorClosedResults) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("this renderer is broken".into()))
+    }
+    fn on_editor_open(self: Rc<Self>, _: editor_events::OnEditorOpenParams, _: editor_events::OnEditorOpenResults) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("this renderer is broken".into()))
+    }
+    fn on_register_write(self: Rc<Self>, _: editor_events::OnRegisterWriteParams, _: editor_events::OnRegisterWriteResults) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("this renderer is broken".into()))
+    }
+}
+
+/// A client from before `onEditorOpen` and `onRegisterWrite`: both are left to
+/// the generated default, which answers `Unimplemented`. Counts state pushes.
+struct OlderEditorEvents {
+    states: Rc<Cell<usize>>,
+}
+
+#[allow(refining_impl_trait)]
+impl editor_events::Server for OlderEditorEvents {
+    fn on_editor_state(self: Rc<Self>, _: editor_events::OnEditorStateParams, _: editor_events::OnEditorStateResults) -> Promise<(), capnp::Error> {
+        self.states.set(self.states.get() + 1);
+        Promise::ok(())
+    }
+    fn on_editor_closed(self: Rc<Self>, _: editor_events::OnEditorClosedParams, _: editor_events::OnEditorClosedResults) -> Promise<(), capnp::Error> {
+        Promise::ok(())
+    }
+}
+
+/// A subscriber whose callbacks keep failing is disconnected, so it reconnects
+/// and subscribes again. One that only lacks the newer methods stays.
+///
+/// Waits in real time for the server's 15 s failure streak.
+#[test]
+fn a_subscriber_whose_editor_callbacks_keep_failing_is_disconnected() {
+    run_local(|| async {
+        let (addr, owner) = common::start_server_with_kernel_handle().await;
+        let driver_client = connect_client(addr).await;
+        let (driver, _) = driver_client.bind_kernel().await.unwrap();
+        let context = create_context(&driver, "editor-failing-subscriber").await.unwrap();
+        let player = driver_client.whoami().await.unwrap().principal_id;
+
+        let failing_client = connect_client(addr).await;
+        let (failing, _) = failing_client.bind_kernel().await.unwrap();
+        failing.subscribe_editor(capnp_rpc::new_client(FailingEditorEvents)).await.unwrap();
+
+        let older_client = connect_client(addr).await;
+        let (older, _) = older_client.bind_kernel().await.unwrap();
+        let states = Rc::new(Cell::new(0));
+        older.subscribe_editor(capnp_rpc::new_client(OlderEditorEvents { states: states.clone() })).await.unwrap();
+
+        // One `onEditorOpen`, one `onRegisterWrite`, then state pushes.
+        let (session, _) = owner.kernel.editor_open_signaled(&[RC_PATH.to_string()], Some(kaijutsu_kernel::editor::EditorOpener {
+            principal: player, performer: player, reviewer: None, context_id: context,
+            session_id: kaijutsu_types::SessionId::new(),
+        })).await.unwrap();
+        let session = session.as_u64();
+        driver.registers_put(&[reg_write(kaijutsu_types::editor::RegisterWriteKind::Yank, "line\n")]).await.unwrap();
+        for _ in 0..2 {
+            driver.editor_keys(session, "iA<Esc>").await.unwrap();
+        }
+        assert!(failing.list_contexts().await.is_ok(), "a short run of failures is tolerated");
+
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        // The bridge skips a client's own register write. That is not a
+        // delivery, so it must not end the run of failures.
+        failing.registers_put(&[reg_write(kaijutsu_types::editor::RegisterWriteKind::Yank, "own\n")]).await.unwrap();
+        driver.editor_keys(session, "iB<Esc>").await.unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while failing.list_contexts().await.is_ok() {
+            assert!(std::time::Instant::now() < deadline, "a subscriber whose callbacks fail was never disconnected");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let seen = states.get();
+        driver.editor_keys(session, "iC<Esc>").await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while states.get() == seen {
+            assert!(std::time::Instant::now() < deadline, "the older client stopped getting pushes");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(older.list_contexts().await.is_ok(), "lacking a newer method is not a failure");
         owner.kernel.shutdown_runtime_worker().await.unwrap();
     });
 }

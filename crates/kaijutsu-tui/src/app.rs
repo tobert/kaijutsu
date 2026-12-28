@@ -801,8 +801,9 @@ impl App {
     }
 
     /// Queue the register writes the compose editor made since the last
-    /// call for the kernel. The local registers keep the text whatever the
-    /// kernel says, and a refused queue is noted rather than dropped.
+    /// call for the kernel. A refused queue is noted rather than dropped; a
+    /// refusal by the kernel resets the local registers to its copy
+    /// ([`crate::register_outbox::land`]).
     pub fn send_register_writes(&mut self) {
         let writes = self.compose.take_register_writes();
         if writes.is_empty() {
@@ -820,6 +821,7 @@ impl App {
         if let Err(e) = self.compose.apply_register_write(write) {
             self.note(format!("a register write from another client was refused: {e}"));
         }
+        self.register_puts.note_push();
     }
 
     pub fn notice(&self) -> Option<&str> {

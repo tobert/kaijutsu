@@ -32,6 +32,9 @@ use kaijutsu_types::SSH_KAISHD_SUBSYSTEM;
 use crate::kaijutsu_capnp;
 use crate::rpc::{ConnectionState, ServerRegistry, WorldImpl};
 
+#[cfg(test)]
+mod xr;
+
 /// Source for the SSH host key.
 #[derive(Clone)]
 pub enum KeySource {
@@ -529,7 +532,7 @@ impl SshServer {
     /// listener here. The listener stays bound during initialization, so
     /// incoming connections queue in the OS backlog instead of getting refused.
     pub async fn run_on_listener(&self, socket: TcpListener) -> Result<(), std::io::Error> {
-        self.run_on_listener_inner(socket, None).await
+        self.run_on_listener_inner(socket, None, #[cfg(test)] None).await
     }
 
     /// Like [`Self::run_on_listener`], but sends the constructed `SharedKernel`
@@ -541,14 +544,20 @@ impl SshServer {
         socket: TcpListener,
         kernel_tx: tokio::sync::oneshot::Sender<crate::rpc::SharedKernel>,
     ) -> Result<(), std::io::Error> {
-        self.run_on_listener_inner(socket, Some(kernel_tx)).await
+        self.run_on_listener_inner(socket, Some(kernel_tx), #[cfg(test)] None).await
     }
 
     async fn run_on_listener_inner(
         &self,
         socket: TcpListener,
         kernel_tx: Option<tokio::sync::oneshot::Sender<crate::rpc::SharedKernel>>,
+        #[cfg(test)] xr: Option<Arc<xr::Rehearsal>>,
     ) -> Result<(), std::io::Error> {
+        #[cfg(test)]
+        if xr.is_some() {
+            assert!(self.config._cleanup.is_some() && socket.local_addr()?.ip().is_loopback());
+        }
+
         // Single-writer lock shared with `kaijutsu-server kj` so two processes
         // cannot open and run rc/workers over the same `kernel.db`. It is taken
         // before `auth.db` is opened so a second start refuses before running
@@ -666,6 +675,8 @@ impl SshServer {
 
         let mut server = Server {
             auth_db,
+            #[cfg(test)]
+            xr,
             registry,
             active_connections,
             max_connections: self.config.max_connections,
@@ -681,6 +692,8 @@ impl SshServer {
 /// Server factory - creates handlers for each connection
 struct Server {
     auth_db: Arc<Mutex<AuthDb>>,
+    #[cfg(test)]
+    xr: Option<Arc<xr::Rehearsal>>,
     /// Shared kernel and MCP pool (created at server startup)
     registry: Arc<ServerRegistry>,
     /// Number of currently active SSH connections.
@@ -699,6 +712,8 @@ impl server::Server for Server {
             self.registry.clone(),
             self.active_connections.clone(),
             self.max_connections,
+            #[cfg(test)]
+            self.xr.clone(),
         )
     }
 
@@ -724,6 +739,8 @@ impl server::Server for Server {
 /// Handler for a single SSH connection
 struct ConnectionHandler {
     auth_db: Arc<Mutex<AuthDb>>,
+    #[cfg(test)]
+    xr: Option<Arc<xr::Rehearsal>>,
     peer_addr: Option<SocketAddr>,
     identity: Option<(PrincipalId, KeyRole)>,
     /// Fingerprint of the key that authenticated this connection, kept so the
@@ -750,9 +767,12 @@ impl ConnectionHandler {
         registry: Arc<ServerRegistry>,
         active_connections: Arc<AtomicUsize>,
         max_connections: usize,
+        #[cfg(test)] xr: Option<Arc<xr::Rehearsal>>,
     ) -> Self {
         Self {
             auth_db,
+            #[cfg(test)]
+            xr,
             peer_addr,
             identity: None,
             key_fingerprint: None,
@@ -1061,6 +1081,18 @@ impl<S: futures::io::AsyncWrite + Unpin> futures::io::AsyncWrite for ActivityStr
     }
 }
 
+async fn binding_is_current(
+    auth_db: &Arc<Mutex<AuthDb>>,
+    fingerprint: &str,
+    principal: PrincipalId,
+    role: KeyRole,
+) -> bool {
+    let db = auth_db.clone();
+    let fp = fingerprint.to_owned();
+    let binding = tokio::task::spawn_blocking(move || db.lock().role_for(&fp)).await;
+    matches!(binding, Ok(Ok(Some(current))) if current == (principal, role))
+}
+
 fn admits_subsystem(role: KeyRole, name: &str) -> bool {
     match role {
         KeyRole::Kaishd => name == SSH_KAISHD_SUBSYSTEM,
@@ -1156,6 +1188,9 @@ impl server::Handler for ConnectionHandler {
         // the client requests with want_reply, so a silent return hangs it.
         let (principal, role, fingerprint) = match (self.identity, self.key_fingerprint.clone()) {
             (Some((id, role)), Some(fp)) if admits_subsystem(role, name) => (id, role, fp),
+            #[cfg(test)]
+            (Some((id, role)), Some(fp)) if name == kaijutsu_types::SSH_XR_SUBSYSTEM
+                && self.xr.as_ref().is_some_and(|xr| xr.matches(id, role, &fp)) => (id, role, fp),
             _ => {
                 log::warn!(
                     "Subsystem request {:?} not permitted on channel {}",
@@ -1183,16 +1218,21 @@ impl server::Handler for ConnectionHandler {
         };
 
         // A revoked or reclassified key must reconnect before opening new services.
-        let db = self.auth_db.clone();
-        let fp = fingerprint.clone();
-        let binding = tokio::task::spawn_blocking(move || db.lock().role_for(&fp)).await;
-        if !matches!(binding, Ok(Ok(Some(current))) if current == (principal, role)) {
+        if !binding_is_current(&self.auth_db, &fingerprint, principal, role).await {
             log::warn!("Refusing subsystem {name}: could not confirm binding for {fingerprint}");
             session.channel_failure(channel)?;
             return session.close(channel);
         }
 
         match name {
+            #[cfg(test)]
+            kaijutsu_types::SSH_XR_SUBSYSTEM => {
+                if self.xr.as_ref().is_some_and(|xr| xr.accept(chan, self.auth_db.clone())) {
+                    return session.channel_success(channel);
+                }
+                session.channel_failure(channel)?;
+                session.close(channel)
+            }
             SSH_KAISHD_SUBSYSTEM => {
                 if crate::kaishd::spawn_session_thread(
                     chan.into_stream(),
@@ -1387,6 +1427,7 @@ mod tests {
             for name in [SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM] {
                 assert_eq!(admits_subsystem(role, name), role != KeyRole::Kaishd, "{role:?}: {name}");
             }
+            assert!(!admits_subsystem(role, kaijutsu_types::SSH_XR_SUBSYSTEM));
             assert!(!admits_subsystem(role, "exec"));
             assert!(!admits_subsystem(role, "kaijutsu-kaishd-extra"));
         }

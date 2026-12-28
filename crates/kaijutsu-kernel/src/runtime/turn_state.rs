@@ -143,6 +143,7 @@ pub(super) enum Disposition {
     #[default]
     Ordinary,
     Retained,
+    Wake,
     Report(crate::rc::DoneReport),
 }
 
@@ -363,6 +364,7 @@ pub struct TurnState {
     ingress: parking_lot::Mutex<Ingresses>,
     /// Rotations deferred to a turn's end, keyed by the predecessor.
     rotations: Arc<parking_lot::Mutex<Rotations>>,
+    reply_delivery: parking_lot::Mutex<HashMap<ContextId, usize>>,
     /// Rotations whose turn ended without settling them, for the kernel to abandon.
     unsettled: Unsettled,
 }
@@ -388,6 +390,7 @@ impl Default for TurnState {
             active: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ingress: parking_lot::Mutex::new(Ingresses::default()),
             rotations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            reply_delivery: Default::default(),
             unsettled: {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 Unsettled { tx, rx: parking_lot::Mutex::new(Some(rx)) }
@@ -397,6 +400,26 @@ impl Default for TurnState {
 }
 
 impl TurnState {
+    /// A journaled reply can match immediately, but let its drift lifecycle
+    /// offer it to a running turn first. On restart only the journal survives.
+    pub(crate) fn settling_reply(&self, context: ContextId) -> impl Drop + '_ {
+        struct Delivery<'a>(&'a TurnState, ContextId);
+        impl Drop for Delivery<'_> {
+            fn drop(&mut self) {
+                let mut counts = self.0.reply_delivery.lock();
+                let count = counts.get_mut(&self.1).expect("reply delivery count");
+                *count -= 1;
+                if *count == 0 { counts.remove(&self.1); }
+            }
+        }
+        *self.reply_delivery.lock().entry(context).or_default() += 1;
+        Delivery(self, context)
+    }
+
+    pub(super) fn reply_settling(&self, context: ContextId) -> bool {
+        self.reply_delivery.lock().contains_key(&context)
+    }
+
     /// The stream of rotations whose turn ended without settling them. One
     /// consumer takes it, once, and abandons each.
     pub(crate) fn take_unsettled_rotations(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<PendingRotation>> {
@@ -484,21 +507,30 @@ impl TurnState {
     /// Order the batch's final decision against `begin_rotation_signoff` under
     /// the same lock. Leave ingress open for the normal undelivered-input drain.
     pub(super) fn commit_yield(&self, lease: &TurnLease, intent: YieldIntent) -> bool {
-        let mut ingress = self.ingress.lock();
-        let Some(open) = ingress.open.get_mut(&lease.context) else { return false };
-        if open.turn != lease.id || open.yielded || open.interrupt.signoff_requested()
-            || open.interrupt.cancel.is_cancelled() || open.interrupt.stop_after_turn.load(Ordering::Relaxed)
-        {
-            return false;
-        }
-        *lease.disposition.lock() = match intent {
+        let disposition = match intent {
             YieldIntent::Inert { .. } => Disposition::Retained,
             YieldIntent::Report { status, feedback } => Disposition::Report(crate::rc::DoneReport {
                 status: status.as_str().to_string(), feedback,
             }),
+            YieldIntent::Wake { .. } | YieldIntent::PreparedWake(_) => return false,
         };
+        self.commit_yield_with(lease, disposition, |_| Ok(())).expect("no durable write")
+    }
+
+    pub(super) fn commit_yield_with(&self, lease: &TurnLease, disposition: Disposition,
+        persist: impl FnOnce(&std::collections::HashSet<BlockId>) -> crate::kernel_db::KernelDbResult<()>,
+    ) -> crate::kernel_db::KernelDbResult<bool> {
+        let mut ingress = self.ingress.lock();
+        let Some(open) = ingress.open.get_mut(&lease.context) else { return Ok(false) };
+        if open.turn != lease.id || open.yielded || open.interrupt.signoff_requested()
+            || open.interrupt.cancel.is_cancelled() || open.interrupt.stop_after_turn.load(Ordering::Relaxed)
+        {
+            return Ok(false);
+        }
+        persist(&open.delivered)?;
+        *lease.disposition.lock() = disposition;
         open.yielded = true;
-        true
+        Ok(true)
     }
 
     /// Whether any accepted turn in `context` was driven by the kernel

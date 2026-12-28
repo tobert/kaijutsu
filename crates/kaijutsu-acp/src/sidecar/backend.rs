@@ -78,18 +78,31 @@ impl BackendKind {
 
 impl BackendSpec {
     /// Resolve the argv used to launch the child ACP agent process.
-    pub fn resolve_command(&self, explicit: &[String]) -> Result<Vec<String>> {
+    pub fn resolve_command(&self, explicit: &[String], add_dirs: &[String]) -> Result<Vec<String>> {
         if !explicit.is_empty() {
+            if !add_dirs.is_empty() {
+                bail!(
+                    "--add-dir cannot be combined with an explicit `-- <agent_cmd>`; \
+                     pass directory flags directly in `<agent_cmd>`"
+                );
+            }
             return Ok(explicit.to_vec());
         }
         match self.kind {
-            BackendKind::Agy => Ok(vec![
-                "agy".to_string(),
-                "acp".to_string(),
-                "--sandbox".to_string(),
-                "--disable-telemetry".to_string(),
-                "--include-default-customizations=false".to_string(),
-            ]),
+            BackendKind::Agy => {
+                let mut cmd = vec![
+                    "agy".to_string(),
+                    "acp".to_string(),
+                    "--sandbox".to_string(),
+                    "--disable-telemetry".to_string(),
+                    "--include-default-customizations=false".to_string(),
+                ];
+                for dir in add_dirs {
+                    cmd.push("--add-dir".to_string());
+                    cmd.push(dir.clone());
+                }
+                Ok(cmd)
+            }
             BackendKind::Claude => {
                 if on_path("claude-agent-acp") {
                     Ok(vec!["claude-agent-acp".to_string()])
@@ -112,6 +125,7 @@ impl BackendSpec {
         &self,
         init_resp: &InitializeResponse,
         seat_card: &str,
+        add_dirs: &[String],
     ) -> Option<Meta> {
         let value = match self.kind {
             BackendKind::Agy => {
@@ -135,16 +149,21 @@ impl BackendSpec {
                     }
                 })
             }
-            BackendKind::Claude => json!({
-                "systemPrompt": {
-                    "append": seat_card,
-                },
-                "claudeCode": {
-                    "options": {
-                        "settingSources": [],
-                    }
+            BackendKind::Claude => {
+                let mut options = serde_json::Map::new();
+                options.insert("settingSources".to_string(), json!([]));
+                if !add_dirs.is_empty() {
+                    options.insert("additionalDirectories".to_string(), json!(add_dirs));
                 }
-            }),
+                json!({
+                    "systemPrompt": {
+                        "append": seat_card,
+                    },
+                    "claudeCode": {
+                        "options": options,
+                    }
+                })
+            }
             BackendKind::Custom => return None,
         };
         value.as_object().cloned()
@@ -207,10 +226,16 @@ pub fn seat_orientation_card(
     host: Option<&str>,
     cwd: &Path,
     backend: &BackendSpec,
+    add_dirs: &[String],
     prior_tail: Option<&str>,
 ) -> String {
     let performer = character.unwrap_or("connection default");
     let host_name = host.unwrap_or("unknown");
+    let add_dirs_line = if add_dirs.is_empty() {
+        String::new()
+    } else {
+        format!("add_dirs: {}\n", add_dirs.join(", "))
+    };
     let tail_section = match prior_tail.map(str::trim).filter(|s| !s.is_empty()) {
         Some(tail) => format!(
             "\n<prior_context_tail>\n\
@@ -228,6 +253,7 @@ pub fn seat_orientation_card(
          backend: {}\n\
          host: {host_name}\n\
          cwd: {}\n\
+         {add_dirs_line}\
          \n\
          You are connected 1:1 to this Kaijutsu context.\n\
          Workspace edits, reads, and builds run on the sidecar host `{host_name}` in `{}`.\n\
@@ -304,18 +330,23 @@ mod tests {
 
     #[test]
     fn custom_backend_requires_explicit_command() {
-        let err = BackendKind::Custom.spec().resolve_command(&[]).unwrap_err();
+        let err = BackendKind::Custom.spec().resolve_command(&[], &[]).unwrap_err();
         assert!(err.to_string().contains("--backend custom"));
         let cmd = BackendKind::Custom
             .spec()
-            .resolve_command(&["/work/my-agent".into(), "--flag".into()])
+            .resolve_command(&["/work/my-agent".into(), "--flag".into()], &[])
             .unwrap();
         assert_eq!(cmd, vec!["/work/my-agent", "--flag"]);
+        let conflict = BackendKind::Agy
+            .spec()
+            .resolve_command(&["/work/my-agent".into()], &["/work/src".into()])
+            .unwrap_err();
+        assert!(conflict.to_string().contains("--add-dir"));
     }
 
     #[test]
     fn agy_default_command_sets_isolation_flags() {
-        let cmd = BackendKind::Agy.spec().resolve_command(&[]).unwrap();
+        let cmd = BackendKind::Agy.spec().resolve_command(&[], &[]).unwrap();
         assert_eq!(
             cmd,
             vec![
@@ -324,6 +355,24 @@ mod tests {
                 "--sandbox",
                 "--disable-telemetry",
                 "--include-default-customizations=false"
+            ]
+        );
+        let with_dirs = BackendKind::Agy
+            .spec()
+            .resolve_command(&[], &["/work/src".into(), "/work/notes".into()])
+            .unwrap();
+        assert_eq!(
+            with_dirs,
+            vec![
+                "agy",
+                "acp",
+                "--sandbox",
+                "--disable-telemetry",
+                "--include-default-customizations=false",
+                "--add-dir",
+                "/work/src",
+                "--add-dir",
+                "/work/notes",
             ]
         );
     }
@@ -351,13 +400,13 @@ mod tests {
                     .cloned(),
             );
         let meta = spec
-            .build_new_session_meta(&init_with_append, "card text")
+            .build_new_session_meta(&init_with_append, "card text", &[])
             .expect("agy append meta");
         assert_eq!(meta["antigravity"]["systemPrompt"]["append"], "card text");
 
         let init_no_append = InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(Implementation::new("Antigravity ACP Server", "1.0"));
-        assert!(spec.build_new_session_meta(&init_no_append, "card text").is_none());
+        assert!(spec.build_new_session_meta(&init_no_append, "card text", &[]).is_none());
 
         let caps = agent_client_protocol::v1::schema::AgentCapabilities::default().meta(
             json!({"antigravity": {"systemPrompt": {"append": true}}})
@@ -368,10 +417,11 @@ mod tests {
             .agent_info(Implementation::new("Antigravity ACP Server", "1.6.4"))
             .agent_capabilities(caps);
         let caps_meta = spec
-            .build_new_session_meta(&init_caps_append, "card via caps")
+            .build_new_session_meta(&init_caps_append, "card via caps", &[])
             .expect("agy agentCapabilities.meta append");
         assert_eq!(caps_meta["antigravity"]["systemPrompt"]["append"], "card via caps");
 
+        let extra_dirs = vec!["/work/src".to_string(), "/work/notes".to_string()];
         let card_with_tail = seat_orientation_card(
             ContextId::new(),
             "agy-test",
@@ -379,8 +429,10 @@ mod tests {
             Some("host-a"),
             Path::new("/work/repo"),
             &spec,
+            &extra_dirs,
             Some("[user] hi\n\n[model] hello"),
         );
+        assert!(card_with_tail.contains("add_dirs: /work/src, /work/notes\n"));
         assert!(card_with_tail.contains("<prior_context_tail>"));
         assert!(card_with_tail.contains("[model] hello"));
 
@@ -403,8 +455,17 @@ mod tests {
     fn claude_meta_isolates_setting_sources() {
         let spec = BackendKind::Claude.spec();
         let init = InitializeResponse::new(ProtocolVersion::V1);
-        let meta = spec.build_new_session_meta(&init, "seat info").expect("claude meta");
+        let meta = spec.build_new_session_meta(&init, "seat info", &[]).expect("claude meta");
         assert_eq!(meta["systemPrompt"]["append"], "seat info");
         assert_eq!(meta["claudeCode"]["options"]["settingSources"], json!([]));
+        assert!(meta["claudeCode"]["options"].get("additionalDirectories").is_none());
+
+        let with_dirs = spec
+            .build_new_session_meta(&init, "seat info", &["/work/src".to_string()])
+            .expect("claude meta with dirs");
+        assert_eq!(
+            with_dirs["claudeCode"]["options"]["additionalDirectories"],
+            json!(["/work/src"])
+        );
     }
 }

@@ -142,8 +142,7 @@ enum ContextCommand {
         #[arg(long, value_name = "CONTEXT")]
         supervisor: Option<String>,
         /// Emit only rows changed since the caller's stored baseline (or a full
-        /// `[baseline]` snapshot when none exists). Omits the raw `[data]` mirror
-        /// unless `--json` is also passed.
+        /// `[baseline]` snapshot when none exists).
         #[arg(long)]
         delta: bool,
         /// Compare against this opaque cursor token instead of the caller's
@@ -162,9 +161,8 @@ enum ContextCommand {
         /// `fill`/`fill:N` (percent threshold, default 10), or `any`.
         #[arg(long, value_name = "CLASS")]
         min_change: Option<String>,
-        /// Include the structured `[data]` payload (plain status always keeps
-        /// it; `--delta` omits it without `--json`). With `--delta`/`--since`/
-        /// `--wait`, data is an object: {"cursor": string, "baseline": bool,
+        /// Print JSON instead of text. With `--delta`/`--since`/`--wait` it
+        /// is an object: {"cursor": string, "baseline": bool,
         /// "unchanged": bool, "changed": [{"key", "short_id", "label",
         /// "changes": [string]}], "rows": [row objects]}. On an unchanged
         /// result `rows` reflects current state while `cursor` stays at the
@@ -173,6 +171,16 @@ enum ContextCommand {
         /// target scope.
         #[arg(long)]
         json: bool,
+    },
+    /// Inspect a reply wake. For its performer or verified lineage owner.
+    WakeStatus {
+        /// Full wake ID from `kj yield --wake-on '@replies'`.
+        id: String,
+    },
+    /// Cancel an armed reply wake. Does not interrupt admitted turns or jobs.
+    WakeCancel {
+        /// Full wake ID from `kj yield --wake-on '@replies'`.
+        id: String,
     },
     /// List a context's model turns, newest first: who performed each, which
     /// model answered, how it ended, and the provider's token counts
@@ -782,6 +790,8 @@ impl KjDispatcher {
                     caller,
                 )).await
             }
+            ContextCommand::WakeStatus { id } => self.reply_wake_receipt(&id, false, caller),
+            ContextCommand::WakeCancel { id } => self.reply_wake_receipt(&id, true, caller),
             ContextCommand::Turns { context, limit } => {
                 self.context_turns(context.as_deref(), limit, caller)
             }
@@ -3277,6 +3287,7 @@ impl Classify for ContextCommand {
             Self::List { .. }
             | Self::Info { .. }
             | Self::Status { .. }
+            | Self::WakeStatus { .. }
             | Self::Turns { .. }
             | Self::Prompt { .. }
             | Self::Current
@@ -3294,6 +3305,7 @@ impl Classify for ContextCommand {
             | Self::Promote { .. }
             | Self::Demote { .. }
             | Self::Pause { .. }
+            | Self::WakeCancel { .. }
             | Self::Resume { .. }
             | Self::Hydrate { .. } => Effect::Write,
             Self::Archive { .. } | Self::Retag { .. } => Effect::Destroy,
@@ -3343,6 +3355,18 @@ pub(crate) mod tests {
 
     pub(crate) fn s(v: &str) -> String {
         v.to_string()
+    }
+
+    #[tokio::test]
+    async fn reply_wake_help_names_the_source_of_the_id() {
+        let d = test_dispatcher_rc().await;
+        let caller = test_caller();
+        for verb in ["wake-status", "wake-cancel"] {
+            let result = d.dispatch(&argv(&["context", verb, "--help"]), &caller).await;
+            assert!(result.is_ok(), "{result:?}");
+            let help = result.message().split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(help.contains("Full wake ID from `kj yield --wake-on '@replies'`"), "{help}");
+        }
     }
 
     #[tokio::test]

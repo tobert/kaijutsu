@@ -10,19 +10,23 @@ SSH natively multiplexes independent subsystem channels over **one** authenticat
 
 | Subsystem | Schema | Who may open it | Purpose |
 |---|---|---|---|
-| `kaijutsu-ui` | `ui.capnp` | Authenticated user, agent, or device keys (bounded by `Reader::may_read` and seat rules) | Plain interactive client traffic: context list/roster, block queries, compose input, block/turn subscriptions, boards, editor pop-ups. Stable `WIRE_VERSION` across TUI, Android, Web, and XR displays. |
-| `kaijutsu-console` | `console.capnp` | Verified `user` SSH key for a live root person only (refused at handshake for agent/device keys) | Operator surface: console `kj` execution, ledger ask feed/decisions, kernel quiesce/status, key enrollment. Keeps administration in `kj` rather than duplicating verbs as RPCs. |
-| `kaijutsu-kaishd` | `kaishd.capnp` | Authorized execution peers (already implemented in Waves 2–3) | Remote confined shell execution, durable background ops, typed anchored file read/edit. |
-| `kaijutsu-audio` | `audio.capnp` | Audio/MIDI daemon keys | Real-time clock sync, PCM/MIDI routing, `AudioNodeCommands` (pulled out of the UI schema). |
-| `kaijutsu-xr` | `xr.capnp` | Connected headset device/seat keys | Typed agent-to-headset command and scene-state channel (see below). |
+| `kaijutsu-ui` | `ui.capnp` | Authenticated user, agent, or device keys (bounded by `Reader::may_read` and per-context admission rules) | Interactive client views only: context list/roster, block queries, compose input, block/turn subscriptions, boards, editor pop-ups. Stable `WIRE_VERSION` across TUI, Android, Web, and XR displays. |
+| `kaijutsu-console` | `console.capnp` | Verified `KeyRole::User` SSH key for a live root person only (refused at handshake for agent/device keys) | Root-person administration: console `kj` execution, `kj.person` asks, key enrollment, kernel quiesce/status. Keeps administration in `kj` rather than duplicating verbs as RPCs. |
+| `kaijutsu-control` | `control.capnp` | Verified `KeyRole::User` keys, enrolled `Agent`/supervisor keys, and enrolled control-surface device keys (such as a Stream Deck) | Assigned-reviewer ledger queue and `decideAsk` (`T4`, while `kj.person`, `--remember`, and held root drifts still require live `KeyRole::User`), automatic enrolled-agent session binding under `mcp-<owner>`, and compact hardware/operator control actions and status feeds. |
+| `kaijutsu-kaishd` | `kaishd.capnp` | `KeyRole::Kaishd` execution providers only (live today) | Remote and local confined shell execution, durable background ops, typed anchored file read/edit. |
+| `kaijutsu-audio` | `audio.capnp` | Verified live `audio/<host>` rig daemon identity (not passive `listen` or mere context join) | Real-time clock sync, PCM/MIDI routing, `AudioNodeCommands` (pulled out of the UI schema). |
+| `kaijutsu-video` | `video.capnp` *(reserved)* | Enrolled video capture/display rig keys | Dedicated video transport/control namespace, kept separate from audio and XR. |
+| `kaijutsu-xr` | `xr.capnp` | Enrolled headset `KeyRole::Device` keys *(probe schema merged; live enrollment unbuilt)* | Typed agent-to-headset command and scene-state channel (`kj xr` currently emits durable blocks; live headset consumption is unbuilt). |
 | `sftp` | SFTP | Existing session-scoped mounts & reverse `/r` shares | File transfer and reverse read-only mounts. |
 
 ## Core invariants
 
 1. **One `Kernel`, one `auth.db`, one `PrincipalId`.** Subsystems are schema and capability-surface boundaries, never separate kernels or separate identity stores. SSH authenticates the connection once (`PrincipalId` + `KeyKind: User | Agent | Device`); the server's `subsystem_request` handler authorizes which subsystems that key may open before any Cap'n Proto message parses.
-2. **One connection, multiple channels.** A desk TUI authenticates once with a `user` key and opens `kaijutsu-ui` (chat, roster, boards) alongside `kaijutsu-console` (operator `kj`, ledger triage). An enrolled agent or headset opens only the subsystems its key kind permits.
+2. **One connection, multiple channels.** A desk TUI authenticates once with a `user` key and opens `kaijutsu-ui` (chat, roster, boards) alongside `kaijutsu-console` (root-person `kj`) and `kaijutsu-control` (ledger triage). An enrolled agent, supervisor, Stream Deck, or headset opens only the subsystems its key kind permits.
 3. **Keep administration in `kj`.** `kaijutsu-console` stays small and routes operator commands through `kj` rather than adding one RPC per admin verb.
-4. **Split only on real boundaries.** A subsystem earns its own `.capnp` when it has a distinct trust boundary (`console`, `kaishd`), distinct data-plane cadence (`audio`, live VR scene commands), or independent client versioning (`ui`).
+4. **Separate media and spatial namespaces.** Audio (`kaijutsu-audio`), video (`kaijutsu-video`), and XR scene control (`kaijutsu-xr`) stay in separate namespaces rather than multiplexing together. Keeping XR separate lets it evolve rapidly after core subsystems settle while software clock/timestamp alignment (`ModeledClock`) synchronizes audio, video, and XR at presentation time.
+5. **Protocol v2 reset and wire safety.** An upcoming protocol v2 reset drops historical `kaijutsu.capnp` baggage cleanly. Mismatched `WIRE_VERSION` refuses explicitly (`crates/kaijutsu-server/src/rpc.rs:1757-1764`), and transition aliases must never restore privileges removed from a subsystem.
+6. **Split only on real boundaries.** A subsystem earns its own `.capnp` when it has a distinct trust boundary (`console`, `control`, `kaishd`), distinct data-plane cadence (`audio`, `video`, live VR scene commands), or independent client versioning (`ui`).
 
 ## Driving the VR app dynamically (`kj xr` -> `kaijutsu-xr`)
 
@@ -63,6 +67,6 @@ Compared to carrying untyped JSON envelopes inside `xr-helper` text drifts (`doc
 
 ## Phased migration path
 
-1. Keep `kaijutsu-kaishd` as the proving ground (Waves 2–3 already live).
-2. Extract `kaijutsu-xr` (`xr.capnp`) as the first new subsystem alongside `kaijutsu-ui` when wiring `kj xr` to live `kaijutsu-xr`, leaving `kaijutsu-rpc` untouched for existing clients.
-3. Split `kaijutsu-console` (`user`-key handshake gate) and `kaijutsu-audio` (`AudioNodeCommands`) out of `kaijutsu-rpc`, renaming the remaining lean UI surface to `kaijutsu-ui` (keeping a compatibility alias during transition).
+1. Keep `kaijutsu-kaishd` as the proving ground (already live).
+2. Wire `kaijutsu-xr` (`xr.capnp` read-only probe is merged for loopback tests) with enrolled `KeyRole::Device` headset keys once live headset consumption replaces durable-block-only `kj xr`.
+3. Split `kaijutsu-console` (`KeyRole::User` handshake gate), `kaijutsu-control` (ledger `T4`, automatic `mcp-<owner>` session binding, and control surfaces), `kaijutsu-audio` (`AudioNodeCommands`), and reserved `kaijutsu-video` out of `kaijutsu-rpc`, renaming the remaining lean UI surface to `kaijutsu-ui` (keeping a compatibility alias that never widens removed privileges).

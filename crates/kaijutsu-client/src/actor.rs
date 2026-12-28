@@ -2639,6 +2639,59 @@ async fn reattach_registration(
     })
 }
 
+/// Make the subscriptions a connection cannot do without. `Err` is how the
+/// handshake ends.
+async fn subscribe_mandatory(
+    kernel: &KernelHandle,
+    block_client: crate::kaijutsu_capnp::block_events::Client,
+    filter: &kaijutsu_types::BlockEventFilter,
+    instance: &str,
+    editor_client: crate::kaijutsu_capnp::editor_events::Client,
+    turn_client: crate::kaijutsu_capnp::turn_events::Client,
+) -> Result<(), ConnectOutcome> {
+    // `try_join!` short-circuits: if any subscription fails, the others are
+    // cancelled and we return immediately. `futures::future::join` would wait
+    // for all, eating budget for nothing.
+    let subscribe_all = async {
+        tokio::try_join!(
+            mandatory_subscription(
+                "subscribeBlocksFiltered",
+                kernel.subscribe_blocks_filtered(block_client, filter, instance),
+            ),
+            mandatory_subscription("subscribeEditor", kernel.subscribe_editor(editor_client)),
+            mandatory_subscription("subscribeTurnEvents", kernel.subscribe_turn_events(turn_client)),
+        )
+        .map(|_| ())
+    };
+
+    tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe_all)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ConnectOutcome::Transient(format!(
+                "subscribe exceeded {SUBSCRIBE_TIMEOUT:?}"
+            )))
+        })
+}
+
+/// A kernel without the method will not gain it by being dialed again, so
+/// `Unimplemented` is permanent. Every other failure is retried.
+async fn mandatory_subscription(
+    method: &str,
+    call: impl std::future::Future<Output = Result<(), crate::RpcError>>,
+) -> Result<(), ConnectOutcome> {
+    call.await.map_err(|error| match &error {
+        crate::RpcError::Capnp(e) if e.kind == capnp::ErrorKind::Unimplemented => {
+            ConnectOutcome::Permanent(format!(
+                "the kernel does not implement {method}, which this client requires: the two \
+                 are from different versions although both report wire version {}. Run a \
+                 kernel and a client built from the same source",
+                kaijutsu_types::WIRE_VERSION,
+            ))
+        }
+        _ => ConnectOutcome::Transient(format!("{method}: {error}")),
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // mirrors spawn_handshake's parameter list exactly
 async fn connect_handshake(
     config: SshConfig,
@@ -2789,32 +2842,10 @@ async fn connect_handshake(
     let turn_client: crate::kaijutsu_capnp::turn_events::Client =
         capnp_rpc::new_client(turn_fwd);
 
-    let subscribe_block = kernel.subscribe_blocks_filtered(block_client, &filter, &instance);
-    let subscribe_editor = kernel.subscribe_editor(editor_client);
-    let subscribe_turns = kernel.subscribe_turn_events(turn_client);
-
-    // `try_join!` short-circuits: if any subscription fails, the others are
-    // cancelled and we return immediately. `futures::future::join` would wait
-    // for all, eating budget for nothing.
-    let subscribe_all = async {
-        tokio::try_join!(
-            subscribe_block,
-            subscribe_editor,
-            subscribe_turns
-        )
-        .map(|_| ())
-        .map_err(|e| format!("subscribe: {e}"))
-    };
-
-    match tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe_all).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return ConnectOutcome::Transient(e),
-        Err(_) => {
-            return ConnectOutcome::Transient(format!(
-                "subscribe exceeded {:?}",
-                SUBSCRIBE_TIMEOUT
-            ));
-        }
+    if let Err(outcome) =
+        subscribe_mandatory(&kernel, block_client, &filter, &instance, editor_client, turn_client).await
+    {
+        return outcome;
     }
 
     ConnectOutcome::Ok(BuiltConnection {
@@ -3614,6 +3645,114 @@ mod tests {
         ) -> Result<(), capnp::Error> {
             std::future::pending().await
         }
+    }
+
+    /// A kernel whose `subscribeTurnEvents` fails with `turns`. The other
+    /// mandatory subscriptions succeed.
+    struct SubscribeKernel {
+        turns: capnp::Error,
+    }
+
+    impl crate::kaijutsu_capnp::kernel::Server for SubscribeKernel {
+        async fn subscribe_blocks_filtered(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::SubscribeBlocksFilteredParams,
+            _: crate::kaijutsu_capnp::kernel::SubscribeBlocksFilteredResults,
+        ) -> Result<(), capnp::Error> {
+            Ok(())
+        }
+        async fn subscribe_editor(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::SubscribeEditorParams,
+            _: crate::kaijutsu_capnp::kernel::SubscribeEditorResults,
+        ) -> Result<(), capnp::Error> {
+            Ok(())
+        }
+        async fn subscribe_turn_events(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::SubscribeTurnEventsParams,
+            _: crate::kaijutsu_capnp::kernel::SubscribeTurnEventsResults,
+        ) -> Result<(), capnp::Error> {
+            Err(self.turns.clone())
+        }
+    }
+
+    /// A kernel whose schema lacks `subscribeTurnEvents`: the generated
+    /// default answers for it.
+    struct NoTurnsKernel;
+
+    impl crate::kaijutsu_capnp::kernel::Server for NoTurnsKernel {
+        async fn subscribe_blocks_filtered(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::SubscribeBlocksFilteredParams,
+            _: crate::kaijutsu_capnp::kernel::SubscribeBlocksFilteredResults,
+        ) -> Result<(), capnp::Error> {
+            Ok(())
+        }
+        async fn subscribe_editor(
+            self: capnp::capability::Rc<Self>,
+            _: crate::kaijutsu_capnp::kernel::SubscribeEditorParams,
+            _: crate::kaijutsu_capnp::kernel::SubscribeEditorResults,
+        ) -> Result<(), capnp::Error> {
+            Ok(())
+        }
+    }
+
+    /// Subscribe against `kernel` and feed a failure to an actor that is
+    /// `Connecting`, returning the state it settles in.
+    async fn settled_after_subscribing(
+        kernel: impl crate::kaijutsu_capnp::kernel::Server + 'static,
+    ) -> ActorState {
+        let kernel = KernelHandle::for_test(capnp_rpc::new_client(kernel));
+        let (event_tx, _) = broadcast::channel(8);
+        let (block_client, filter) = block_events_client_and_filter(
+            &event_tx,
+            Vec::new(),
+            crate::midi_exchange::MidiExchangeSlot::new(),
+        );
+        let outcome = subscribe_mandatory(
+            &kernel,
+            block_client,
+            &filter,
+            "test-instance",
+            capnp_rpc::new_client(EditorEventsForwarder { event_tx: event_tx.clone() }),
+            capnp_rpc::new_client(TurnEventsForwarder { event_tx }),
+        )
+        .await;
+        let mut actor = test_actor();
+        actor.state = ActorState::Connecting { attempt: 1, started_at: Instant::now() };
+        actor.on_connect_outcome(outcome.expect_err("the turn subscription fails"));
+        actor.state
+    }
+
+    #[tokio::test]
+    async fn an_unimplemented_mandatory_subscription_is_terminal() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                match settled_after_subscribing(NoTurnsKernel).await {
+                    ActorState::Terminal { reason } => {
+                        assert!(reason.contains("subscribeTurnEvents"), "{reason}");
+                        assert!(reason.contains("version"), "{reason}");
+                    }
+                    other => panic!("expected Terminal, got {other:?}"),
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_mandatory_subscription_is_retried() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for error in [
+                    capnp::Error::disconnected("Peer disconnected.".into()),
+                    capnp::Error::failed("the kernel is shutting down".into()),
+                ] {
+                    let state = settled_after_subscribing(SubscribeKernel { turns: error }).await;
+                    assert!(matches!(state, ActorState::Cooldown { .. }), "got {state:?}");
+                }
+            })
+            .await;
     }
 
     /// An actor in `Connected` against an in-process kernel. The transport behind

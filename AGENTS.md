@@ -4,8 +4,9 @@ People, models and apps play one instrument. One `Kernel` per server process
 sequences their work. Keep the shared pulse moving while models think and
 media travels. Firm, explicit boundaries at the outer rings (host conservation,
 principal and SSH-subsystem isolation, and per-character authority ceilings)
-keep the cooperative interior light, scriptable, and focused; see
-`docs/rings.md` and `docs/ssh-subsystems.md`.
+keep the cooperative interior light, scriptable, and focused; `docs/rings.md`
+and `docs/ssh-subsystems.md` distinguish today's enforced seams from staged
+target rings.
 
 ## Working together
 
@@ -56,16 +57,20 @@ Crates live under `crates/`; names below omit `kaijutsu-` except `approval-ledge
   restores. There is no context deletion command.
 - **Identity.** A character persists across contexts. Distinguish the fixed
   performer, requester (`created_by`), SSH principal, `forked_from` (provenance)
-  and supervisor (accountability; none for a root console). Placement determines
-  who drives inference. Never start a kernel turn for a client-driven context.
+  and supervisor (accountability; none for a root console). The
+  `contexts.senpai_ctx` supervisor tree compartmentalizes Ring 1 subtrees under
+  a person's console (internal swarm trees, the `mcp-<owner>` external-bridge
+  subtree, and `isolated-*` personal pockets). Placement determines who drives
+  inference. Never start a kernel turn for a client-driven context.
 - **Authority.** Outer rings enforce isolation (host and person conservation,
   principal and context ownership, and `authority.toml` capability ceilings
   plus action gates); the inner ring manages active focus (`ToolLoaded`
   definitions, staging exclusions, and stances). Check effective permissions,
   not stored grants alone. Host-only `rc/<character>/authority.toml` follows
   the character, not its rc directory. Once latched, a missing or invalid file
-  grants nothing. Same-UID capabilities do not isolate host subprocesses
-  sharing a Unix account.
+  grants nothing. Until Wave 1 retires unconverted characters and in-server
+  `ExternalExec::Allow`, unlatched characters read stored grants and same-UID
+  host subprocesses share the service's Unix account.
 - **Execution.** `EmbeddedKaish` owns `ExternalExec` policy. Configured MCP
   stdio launch via `rmcp` is the exception. Discuss new `Command::new` or
   `/bin/sh -c` paths first. Disk owns file content; respect generations and swaps.

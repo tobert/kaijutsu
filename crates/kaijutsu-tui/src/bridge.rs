@@ -100,10 +100,9 @@ impl KernelBridge {
         // edge, so a fast local handshake would hang a broadcast waiter
         // forever.
         //
-        // The wait is bounded. The actor's reconnect FSM treats a failed
-        // handshake as transient and retries with backoff forever; it never
-        // reaches Terminal. An unbounded wait would hang the client with no
-        // hint why.
+        // The wait is bounded. The actor retries most failed handshakes with
+        // backoff forever, and an unbounded wait would hang the client with
+        // no hint why. One that cannot succeed settles in Terminal.
         let mut status = actor.watch_status();
         let _ = actor.whoami().await;
         let settled = tokio::time::timeout(
@@ -125,9 +124,8 @@ impl KernelBridge {
             other if settled.is_err() => {
                 bail!(
                     "kernel did not reach Connected within {connect_timeout:?} (status: \
-                     {other:?}). A handshake that keeps failing transiently usually means the \
-                     running kaijutsu-server predates a wire method this client requires — \
-                     check its log for 'Method not implemented' and rebuild/restart it."
+                     {other:?}). Check that kaijutsu-server is running and reachable, and look \
+                     in its log for why the handshake fails."
                 );
             }
             other => bail!("kernel connection ended in an unexpected state: {other:?}"),

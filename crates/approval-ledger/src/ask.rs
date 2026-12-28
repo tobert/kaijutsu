@@ -328,6 +328,15 @@ pub fn list_pending(conn: &Connection) -> Result<Vec<ApprovalRow>> {
     Ok(rows)
 }
 
+/// All pending ask IDs and creation times in one context, without ask content.
+pub fn pending_ids_for_context(conn: &Connection, context: &[u8]) -> Result<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT request_id, created_at FROM approvals WHERE context_id = ?1 AND status = 'pending'",
+    )?;
+    let rows = stmt.query_map(params![context], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Every non-terminal ask (`pending` and `claimed`), oldest first (used by boot/archive sweeps).
 pub fn list_unresolved(conn: &Connection) -> Result<Vec<ApprovalRow>> {
     let mut stmt = conn.prepare(

@@ -114,6 +114,12 @@ pub fn should_render_markdown(block: &BlockSnapshot) -> bool {
     }
 }
 
+/// The Markdown dialect of every view of a text, so the source view and the
+/// rendered view agree on what is styled.
+pub(crate) const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS);
+
 /// Parse markdown text into a sequence of styled spans without constraining
 /// table width.
 pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
@@ -136,8 +142,7 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
 /// - `> quoted` -> plain text, `"> "` prefixed onto every line — a marker, not
 ///   a rendered border, so a paste carries it verbatim
 pub fn parse_to_rich_spans_with_width(text: &str, max_width: Option<usize>) -> Vec<RichSpan> {
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let parser = Parser::new_ext(text, options);
+    let parser = Parser::new_ext(text, MARKDOWN_OPTIONS);
     let mut spans = Vec::new();
 
     // Style stack: depth counters for nested formatting

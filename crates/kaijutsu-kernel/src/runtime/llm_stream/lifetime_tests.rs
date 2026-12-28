@@ -1461,12 +1461,12 @@ async fn a_model_tool_call_preserves_the_shell_projection() {
     let named = kernel.blocks().get_block_snapshot(context, &named).unwrap().unwrap();
     assert_eq!((named.kind, named.tool_name.as_deref()), (kaijutsu_types::BlockKind::ToolCall, Some("envelope")));
     assert!(!result.is_error);
-    // The model reads the clean output with the facts rendered below it;
-    // `data` the output does not show is one (`ShellEnvelope::model_text`).
-    assert_eq!(result.content, "red\n[data] {\"phase\":3}");
+    // The model reads the clean output. `data` stays in the record
+    // (`ShellEnvelope::model_text`).
+    assert_eq!(result.content, "red");
     let block = kernel.blocks().get_block_snapshot(context, &anchor).unwrap().unwrap();
     assert_eq!(block.content, "red");
-    assert_eq!(block.model_content.as_deref(), Some(result.content.as_str()));
+    assert_eq!(block.model_content, None, "output equal to content is stored once");
     let record = ShellEnvelope::from_tool_result(block.shell_envelope.as_deref().unwrap()).unwrap();
     assert_eq!(record.data, Some(serde_json::json!({"phase": 3})));
     assert_eq!(record.stdout, "", "the record does not store the output a second time");
@@ -2511,6 +2511,42 @@ async fn a_request_carries_only_the_loaded_tools() {
     assert_eq!(tools.lock().as_slice(), &[vec!["read".to_string()]]);
     let wire = serde_json::to_string(&sent.lock()[0]).unwrap();
     assert!(!wire.contains("tool_loaded"), "a load is not hydrated: {wire}");
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
+/// A tool loaded via `kj tool load` during step 1 is offered on step 2 of the same turn.
+#[tokio::test]
+async fn a_tool_loaded_mid_turn_is_offered_on_the_next_step() {
+    let script = vec![
+        vec![
+            StreamEvent::ToolUse {
+                id: "load-read".into(),
+                name: "shell".into(),
+                input: serde_json::json!({"command": "kj tool load 'read'"}),
+                signature: None,
+            },
+            done("tool_use"),
+        ],
+        text_reply("done"),
+    ];
+    let (mock, tools) = MockClient::new("").with_scripted_stream(script).recording_tools();
+    let (kernel, context, requester, _actor, _dispatcher) = shell_turn_fixture(mock, false).await;
+    answer_held_turn(&kernel, context, requester, true).await;
+
+    let blocks = kernel.blocks().block_snapshots(context).unwrap();
+    let loaded = crate::mcp::loaded::loaded_set(&blocks);
+    assert!(
+        loaded.iter().any(|(_, tool)| tool == "read"),
+        "step 1 must have loaded `read`, loaded={loaded:?}, errors={:?}",
+        blocks.iter().filter(|b| b.kind == BlockKind::Error || b.role == Role::Tool).map(|b| &b.content).collect::<Vec<_>>()
+    );
+    let calls = tools.lock().clone();
+    assert_eq!(calls.len(), 2, "expected 2 requests, got {calls:?}");
+    assert_eq!(calls[0], vec!["shell".to_string()]);
+    assert!(
+        calls[1].contains(&"read".to_string()) && calls[1].contains(&"shell".to_string()),
+        "step 2 must offer newly loaded `read` alongside `shell`, got {:?}", calls[1]
+    );
     kernel.shutdown_runtime_worker().await.unwrap();
 }
 

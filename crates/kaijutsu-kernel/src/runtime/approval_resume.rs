@@ -3,7 +3,8 @@
 //! The ledger owns claims and answers; shared command execution owns settlement.
 //! The kernel worker owns delivery, cancellation, and joined settlement.
 
-use std::sync::Arc;
+use std::{collections::{HashMap, HashSet}, panic::AssertUnwindSafe, sync::Arc};
+use futures::{FutureExt, StreamExt, future::{Fuse, FusedFuture}, stream::FuturesUnordered};
 use crate::{Kernel, KernelDb};
 use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, Status};
 use kaijutsu_types::ToolKind as TypesToolKind;
@@ -1127,25 +1128,120 @@ pub(crate) fn start(kernel: &Arc<Kernel>) -> Result<(), String> {
     kernel.spawn_runtime_task(move |stop| run_delivery(owner, sub, woken, stop))
 }
 
+enum ApprovedDelivery {
+    Settled,
+    Deferred,
+    Retain(super::completion_notice::Source, String),
+}
+
+async fn deliver_approved_answer(
+    kernel: &Arc<Kernel>,
+    context: ContextId,
+    principal: PrincipalId,
+    answer: &crate::UndeliveredAnswer,
+    ask: &ExecutableAsk,
+    who: &str,
+    stop: &tokio_util::sync::CancellationToken,
+) -> ApprovedDelivery {
+    use super::completion_notice::{self, Source};
+    match act_on_executable_answer(kernel, context, principal, answer, ask, who, stop).await {
+        ExecAction::Settled => ApprovedDelivery::Settled,
+        ExecAction::Deferred => ApprovedDelivery::Deferred,
+        ExecAction::Tell(text) => {
+            let source = Source::Approval(answer.request_id.clone());
+            if let Err(error) = completion_notice::prepare(&kernel.kernel_db().lock(), &source, &text) {
+                tracing::error!(%error, "approved completion could not be retained; recovery owns the pending notice");
+                return ApprovedDelivery::Retain(source, text);
+            }
+            // The message is durable. Shutdown may cut short continuation
+            // admission, but cannot interrupt the command that produced it.
+            tokio::select! {
+                biased;
+                result = completion_notice::deliver(kernel, &source, stop) => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "approved completion delivery failed; retaining its owner");
+                    }
+                }
+                _ = stop.cancelled() => {}
+            }
+            ApprovedDelivery::Settled
+        }
+        ExecAction::MetadataRefusal(_) | ExecAction::FallThrough => unreachable!("an allowed executable ask does not take the refusal path"),
+    }
+}
+
 async fn run_delivery(
     owner: std::sync::Weak<Kernel>,
     mut sub: crate::flows::Subscription<crate::flows::LedgerFlow>,
-    mut woken: std::collections::HashSet<String>,
+    mut woken: HashSet<String>,
     stop: tokio_util::sync::CancellationToken,
 ) {
     // Bound delivery work per scan. Periodic scans recover lost bus events
     // and drain ready notices without needing another reviewer decision.
     const DELIVERY_CAP_PER_SCAN: usize = 4;
-    let mut pending_messages = std::collections::HashMap::new();
+    const APPROVED_RUN_CAP: usize = 4;
+    // These futures belong to the singleton worker. A context keeps its lane
+    // through settlement and notice delivery; different contexts may progress
+    // while a command waits. There is no detached task or in-memory backlog.
+    let mut in_flight = FuturesUnordered::new();
+    let mut running_contexts = HashSet::new();
+    let mut scan_after: Option<ContextId> = None;
+    let mut pending_messages = HashMap::new();
     let mut reviewer_wake = super::reviewer_wake::Tracker::default();
+    // A recovery scan can wait on policy files. Poll one batch alongside the
+    // approval lanes, never inside a ledger pass. Shutdown can drop a pending
+    // read: the wake stays durable until its synchronous claim.
+    let mut selection_after = String::new();
+    let selection = Fuse::terminated();
+    tokio::pin!(selection);
     let mut retry = tokio::time::interval(std::time::Duration::from_secs(1));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut stopping = false;
+    let mut run_panic = None;
     loop {
+        if stopping && in_flight.is_empty() {
+            if let Some(panic) = run_panic { std::panic::resume_unwind(panic); }
+            return;
+        }
         tokio::select! {
             biased;
-            _ = stop.cancelled() => return,
-            _ = retry.tick() => {},
-            event = sub.recv() => if event.is_none() { return; },
+            _ = stop.cancelled(), if !stopping => {
+                stopping = true;
+                continue;
+            }
+            Some((context, request, result)) = in_flight.next(), if !in_flight.is_empty() => {
+                running_contexts.remove(&context);
+                match result {
+                    Ok(ApprovedDelivery::Settled) => { woken.insert(request); }
+                    Ok(ApprovedDelivery::Deferred) => {}
+                    Ok(ApprovedDelivery::Retain(source, message)) => { pending_messages.insert(source, message); }
+                    Err(panic) => {
+                        // Preserve the worker's panic policy, but cancel and
+                        // join sibling runs before unwinding the scanner.
+                        run_panic.get_or_insert(panic);
+                        stop.cancel();
+                    }
+                }
+                continue;
+            }
+            after = &mut selection, if !stopping => {
+                selection_after = after;
+                continue;
+            }
+            _ = retry.tick(), if !stopping => {
+                if selection.is_terminated() {
+                    let Some(kernel) = owner.upgrade() else { return; };
+                    let mut after = std::mem::take(&mut selection_after);
+                    selection.set(async move {
+                        super::selection_wake::scan(&kernel, &mut after).await;
+                        after
+                    }.fuse());
+                }
+            }
+            event = sub.recv(), if !stopping => if event.is_none() {
+                stop.cancel();
+                continue;
+            },
         }
         let Some(owner) = owner.upgrade() else { return; };
         let kernel = &owner;
@@ -1169,7 +1265,7 @@ async fn run_delivery(
         };
         let mut delivered_this_scan = ready.len();
         for source in ready {
-            if stop.is_cancelled() { return; }
+            if stop.is_cancelled() { break; }
             if let Err(error) = super::completion_notice::deliver(kernel, &source, &stop).await {
                 tracing::error!(?source, %error, "completion delivery failed; retaining its owner");
             }
@@ -1189,11 +1285,29 @@ async fn run_delivery(
             }
         };
 
-        for answer in answers {
-            if stop.is_cancelled() { return; }
-            if woken.contains(&answer.request_id) {
-                continue;
+        // Walk the contexts from the last admission, not from the oldest
+        // answer each time: permanently deferred runs must not spend every
+        // scan's budget. Keep ledger order inside each context. These groups
+        // are just a view of this scan's snapshot, not a queue of accepted work.
+        let lanes = {
+            let mut positions = HashMap::new();
+            let mut lanes: Vec<Vec<_>> = Vec::new();
+            for answer in answers.into_iter().filter(|answer| !woken.contains(&answer.request_id)) {
+                let index = *positions.entry(answer.context_id.clone()).or_insert_with(|| {
+                    lanes.push(Vec::new());
+                    lanes.len() - 1
+                });
+                lanes[index].push(answer);
             }
+            if let Some(&pivot) = scan_after.and_then(|context| positions.get(context.as_bytes().as_slice())) {
+                let count = lanes.len();
+                lanes.rotate_left((pivot + 1) % count);
+            }
+            lanes
+        };
+        let mut blocked_contexts = HashSet::new();
+        for answer in lanes.into_iter().flatten() {
+            if stop.is_cancelled() { break; }
             // The ledger query already leaves a console proposal out. The
             // console entry alone decides and runs one; nothing here may seed
             // or resume a context for it.
@@ -1214,6 +1328,9 @@ async fn run_delivery(
                 continue;
             };
             let context_id = ContextId::from(uuid::Uuid::from_bytes(bytes));
+            if running_contexts.contains(&context_id) || blocked_contexts.contains(&context_id) {
+                continue;
+            }
 
             // Preserve the requester: redemption is principal-scoped.
             let Ok(pbytes) = <[u8; 16]>::try_from(answer.principal_id.as_slice())
@@ -1379,6 +1496,26 @@ async fn run_delivery(
                     continue;
                 }
                 None => None,
+                Some(ask) if answer.status == crate::ApprovalStatus::Allowed => {
+                    if in_flight.len() >= APPROVED_RUN_CAP {
+                        // The ledger keeps the backlog. Later answers in this
+                        // context must not overtake its oldest eligible run.
+                        blocked_contexts.insert(context_id);
+                        continue;
+                    }
+                    running_contexts.insert(context_id);
+                    scan_after = Some(context_id);
+                    let kernel = kernel.clone();
+                    let stop = stop.clone();
+                    in_flight.push(async move {
+                        let result = AssertUnwindSafe(deliver_approved_answer(
+                            &kernel, context_id, principal_id, &answer, &ask, &who, &stop,
+                        )).catch_unwind().await;
+                        (context_id, answer.request_id, result)
+                    });
+                    delivered_this_scan += 1;
+                    continue;
+                }
                 Some(ask) => {
                     match act_on_executable_answer(
                         kernel,
@@ -1397,20 +1534,6 @@ async fn run_delivery(
                             continue;
                         }
                         ExecAction::Deferred => continue,
-                        ExecAction::Tell(text) if answer.status == crate::ApprovalStatus::Allowed => {
-                            let source = super::completion_notice::Source::Approval(answer.request_id.clone());
-                            if let Err(error) = super::completion_notice::prepare(&kernel.kernel_db().lock(), &source, &text) {
-                                tracing::error!(%error, "approved completion could not be retained; recovery owns the pending notice");
-                                pending_messages.insert(source, text);
-                                continue;
-                            }
-                            if let Err(error) = super::completion_notice::deliver(kernel, &source, &stop).await {
-                                tracing::error!(%error, "approved completion delivery failed; retaining its owner");
-                            }
-                            woken.insert(answer.request_id.clone());
-                            delivered_this_scan += 1;
-                            continue;
-                        }
                         ExecAction::Tell(text) => Some(with_denial_reason(text, reason.as_deref())),
                         ExecAction::MetadataRefusal(id) => {
                             let decision = if answer.status == crate::ApprovalStatus::Abandoned { "cancelled" } else { "denied" };
@@ -1422,7 +1545,7 @@ async fn run_delivery(
                 }
             };
 
-            if stop.is_cancelled() && executed_seed.is_none() { return; }
+            if stop.is_cancelled() && executed_seed.is_none() { break; }
             let turn_in_flight = kernel.turn_in_flight(context_id);
 
             // A plain wake is skipped while a turn is already
@@ -1470,7 +1593,7 @@ async fn run_delivery(
 
             // The seed is part of settling work already claimed. Shutdown
             // retains that fact, but never spends another model request on it.
-            if stop.is_cancelled() { return; }
+            if stop.is_cancelled() { break; }
 
             // A turn is already in flight: the seed just written is
             // the trace of the fill, read on that turn's next
@@ -2766,6 +2889,9 @@ mod answerer_tests {
 }
 
 #[cfg(test)]
+pub(super) use resumed_outcome_log_tests::approved_echo_in_new_context;
+
+#[cfg(test)]
 mod resumed_outcome_log_tests {
     use super::*;
     use crate::runtime::command_outcome::{CommandExecution, CommandHookEffect, CommandOutcome};
@@ -3029,6 +3155,207 @@ mod resumed_outcome_log_tests {
         for wake in [WakeOnCompletion::Omitted, WakeOnCompletion::False] {
             for cancelled in [false, true] { detached_refusal_notice(wake, cancelled).await; }
         }
+    }
+
+    struct PausedApprovalResult {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::mcp::Hook for PausedApprovalResult {
+        async fn invoke(&self, _: &crate::mcp::KernelCallParams, _: &crate::mcp::CallContext,
+            cancel: &tokio_util::sync::CancellationToken) -> crate::mcp::McpResult<()> {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => Err(crate::mcp::McpError::Cancelled),
+                _ = self.release.notified() => Ok(()),
+            }
+        }
+    }
+
+    fn delivery_fixture_context(dispatcher: &crate::kj::KjDispatcher, label: &str, actor: PrincipalId, reviewer: PrincipalId) -> ContextId {
+        let kernel = dispatcher.kernel();
+        let id = crate::kj::test_helpers::register_context(dispatcher, Some(label), None, actor);
+        kernel.kernel_db().lock().assign_test_review(id, Some(actor), Some(reviewer)).unwrap();
+        kernel.blocks().create_document(id, crate::DocumentKind::Conversation, None).unwrap();
+        id
+    }
+
+    fn delivery_fixture_answer(kernel: &Kernel, context: ContextId, actor: PrincipalId, reviewer: PrincipalId,
+        source: &str, allow: bool) -> (String, crate::shell_operations::ShellOperationReceipt) {
+        use approval_ledger::{ask::create_ask, decide::{Answerer, DecideInput, decide}, types::{NewAsk, Origin}};
+        let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
+            context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
+            reviewer_id: reviewer.as_bytes().to_vec(), principal_id: actor.as_bytes().to_vec(),
+            origin: Origin::ShellGate, instance: Some("builtin.shell".into()), tool: Some("shell".into()),
+            hook_id: None, description: "stored shell ask".into(), statements: vec![], authorized_label: None,
+            rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
+            exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
+        }).unwrap();
+        let call = crate::mcp::CallContext::new(actor, context, SessionId::new(), kernel.id());
+        let receipt = super::super::tool_command::create_operation_with_wake(
+            kernel, &call, source, Some(&request), super::super::completion_notice::WakeOnCompletion::True).unwrap();
+        decide(kernel.kernel_db().lock().conn_for_ledger(), &request, DecideInput {
+            allow, decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }), ..Default::default()
+        }).unwrap();
+        crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+        (request, receipt)
+    }
+
+    pub(in crate::runtime) fn approved_echo_in_new_context(dispatcher: &crate::kj::KjDispatcher)
+        -> crate::shell_operations::ShellOperationReceipt
+    {
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let context = delivery_fixture_context(dispatcher, "other-operation", actor, reviewer);
+        delivery_fixture_answer(dispatcher.kernel(), context, actor, reviewer, "echo approved", true).1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_approvals_do_not_keep_budget_from_healthy_contexts() {
+        use std::time::Duration;
+        let dispatcher = crate::kj::test_helpers::test_dispatcher_persistent().await;
+        let kernel = dispatcher.kernel();
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let mut fences = Vec::new();
+        let mut blocked = Vec::new();
+        let order = |ask: &str, at: i64| {
+            kernel.kernel_db().lock().conn_for_ledger().execute(
+                "UPDATE approvals SET created_at = ?1 WHERE request_id = ?2", rusqlite::params![at, ask],
+            ).unwrap();
+        };
+        for slot in 0..8 {
+            let ctx = delivery_fixture_context(&dispatcher, &format!("deferred-{slot}"), actor, reviewer);
+            fences.push(super::super::admission::fence_actor(ctx).unwrap());
+            let (ask, _) = delivery_fixture_answer(kernel, ctx, actor, reviewer, "echo deferred", true);
+            order(&ask, slot);
+            blocked.push((ctx, ask));
+        }
+        let (same, same_receipt) = delivery_fixture_answer(kernel, blocked[0].0, actor, reviewer, "echo same-lane", false);
+        order(&same, 8);
+        let healthy = delivery_fixture_context(&dispatcher, "healthy-approval", actor, reviewer);
+        let (other, other_receipt) = delivery_fixture_answer(kernel, healthy, actor, reviewer, "echo other-lane", false);
+        order(&other, 9);
+
+        // Drive the real scanner on this test's clock. Only the interval can
+        // wake it: the subscriber starts after all fixture answers were given.
+        let sub = kernel.ledger_flows().subscribe("ledger.changed");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let delivery = run_delivery(Arc::downgrade(kernel), sub, Default::default(), stop.clone());
+        tokio::pin!(delivery);
+        let passes = || PASSES.lock().get(&kernel.id()).copied().unwrap_or_default();
+        let complete = |receipt: &crate::shell_operations::ShellOperationReceipt| {
+            kernel.shell_operations().get(&receipt.operation_id, receipt.context_id).unwrap().unwrap().completed_at.is_some()
+        };
+        assert!(futures::poll!(&mut delivery).is_pending());
+        assert_eq!(passes(), 1, "deferred runs must not trigger an immediate retry scan");
+        assert!(!complete(&other_receipt));
+        for pass in 2..=3 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(futures::poll!(&mut delivery).is_pending());
+            assert_eq!(passes(), pass);
+        }
+        assert!(complete(&other_receipt), "three timed scans must reach the ninth context");
+        assert!(!complete(&same_receipt), "a denial cannot overtake the deferred run in its context");
+        assert!(blocked.iter().all(|(_, ask)| !kernel.kernel_db().lock().ask_redeemed(ask).unwrap()));
+        stop.cancel();
+        delivery.await;
+        drop(fences);
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_approved_lane_rechecks_live_context_on_its_first_poll() {
+        let dispatcher = crate::kj::test_helpers::test_dispatcher_persistent().await;
+        let kernel = dispatcher.kernel();
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let context = delivery_fixture_context(&dispatcher, "archived-approval", actor, reviewer);
+        let source = "echo must-not-run";
+        let (request, receipt) = delivery_fixture_answer(kernel, context, actor, reviewer, source, true);
+        let answer = kernel.kernel_db().lock().undelivered_answers().unwrap().into_iter()
+            .find(|answer| answer.request_id == request).unwrap();
+        let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None, actor, reviewer, denial: "not denied".into() };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let lane = deliver_approved_answer(kernel, context, actor, &answer, &ask, "reviewer", &stop);
+        assert!(kernel.kernel_db().lock().archive_context(context).unwrap());
+        assert!(matches!(lane.await, ApprovedDelivery::Deferred));
+        assert!(!kernel.kernel_db().lock().ask_redeemed(&request).unwrap());
+        assert!(kernel.shell_operations().get(&receipt.operation_id, context).unwrap().unwrap().completed_at.is_none());
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_paused_approved_operation_does_not_hold_other_contexts_answers() {
+        use crate::kj::test_helpers::test_dispatcher_persistent;
+        use crate::mcp::{HookAction, HookBody, HookEntry, HookId};
+        use std::time::Duration;
+
+        let dispatcher = Arc::new(test_dispatcher_persistent().await);
+        dispatcher.set_self_arc();
+        let kernel = dispatcher.kernel();
+        kernel.broker().set_kj_dispatcher(&dispatcher).await;
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let context = |label| delivery_fixture_context(&dispatcher, label, actor, reviewer);
+        let paused_context = context("paused-operation");
+        let allowed_context = context("allowed-operation");
+        let denied_context = context("denied-operation");
+        let hook = Arc::new(PausedApprovalResult { entered: Default::default(), release: Default::default() });
+        kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
+            id: HookId("pause-approval-result".into()), match_instance: None, match_tool: None,
+            match_context: Some(paused_context), match_principal: None, priority: 0, kaish_script_id: None,
+            action: HookAction::Invoke(HookBody::Builtin { name: "pause-approval-result".into(), hook: hook.clone() }),
+        });
+        let answer = |context, source, allow| delivery_fixture_answer(kernel, context, actor, reviewer, source, allow);
+        let outcome = |receipt: &crate::shell_operations::ShellOperationReceipt| {
+            kernel.shell_operations().get(&receipt.operation_id, receipt.context_id).unwrap().unwrap().envelope
+        };
+        kernel.start_approval_delivery().unwrap();
+        let (paused_ask, paused) = answer(paused_context, "echo paused", true);
+        tokio::time::timeout(Duration::from_secs(5), hook.entered.notified()).await
+            .expect("the first approved command reached its result hook");
+        assert!(kernel.kernel_db().lock().ask_redeemed(&paused_ask).unwrap());
+        assert!(outcome(&paused).is_none());
+
+        let (_, same_context) = answer(paused_context, "echo same-context", false);
+        let (_, allowed) = answer(allowed_context, "echo allowed", true);
+        let (_, denied) = answer(denied_context, "echo denied", false);
+        let settled = |receipts: &[&crate::shell_operations::ShellOperationReceipt]| {
+            receipts.iter().all(|receipt| outcome(receipt).is_some())
+        };
+        let before_release = tokio::time::timeout(Duration::from_secs(3), async {
+            while !settled(&[&allowed, &denied]) { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await;
+        let paused_at_release = outcome(&paused).is_none();
+        let allowed_at_release = outcome(&allowed).is_some();
+        let denied_at_release = outcome(&denied).is_some();
+        let same_context_at_release = outcome(&same_context).is_some();
+        hook.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !settled(&[&paused, &allowed, &denied, &same_context]) { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.expect("all operations settle after opening the latch");
+        assert_eq!(outcome(&paused).unwrap().exit_code, Some(0));
+        assert_eq!(outcome(&allowed).unwrap().exit_code, Some(0));
+        assert!(outcome(&denied).unwrap().is_error());
+        assert!(outcome(&same_context).unwrap().is_error());
+        assert!(paused_at_release, "the first operation must stay pending until released");
+        assert!(!same_context_at_release, "an answer must not overtake an unfinished operation in its own context");
+        assert!(before_release.is_ok(), "the approval worker held unrelated answers behind an unfinished run (allowed settled: {allowed_at_release}; denied settled: {denied_at_release})");
+
+        // A later run in the same lane may enter, but shutdown must cancel
+        // and join its settlement without anyone releasing the result hook.
+        let (_, cancelled) = answer(paused_context, "echo cancelled", true);
+        tokio::time::timeout(Duration::from_secs(5), hook.entered.notified()).await
+            .expect("the next approval in this lane reached its result hook");
+        tokio::time::timeout(Duration::from_secs(5), kernel.shutdown_runtime_worker()).await
+            .expect("shutdown drains the running lane").unwrap();
+        assert!(outcome(&cancelled).expect("shutdown joins receipt settlement").is_error());
+        let owner = Arc::downgrade(kernel);
+        drop(dispatcher);
+        assert!(owner.upgrade().is_none(), "the drained worker must not retain its kernel");
     }
 
     async fn approved_background_notice(

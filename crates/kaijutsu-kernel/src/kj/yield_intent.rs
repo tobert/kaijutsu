@@ -74,6 +74,8 @@ pub(crate) fn standalone_kj(source: &str) -> Option<Vec<String>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum YieldIntent {
     Inert { reason: String },
+    Wake { since: String, expires_ms: i64 },
+    PreparedWake(crate::runtime::selection_wake::Interest),
     Report { status: DoneStatus, feedback: String },
 }
 
@@ -82,8 +84,8 @@ pub(crate) enum YieldIntent {
     name = "yield",
     no_binary_name = true,
     about = "End this model turn. Run kj yield alone in a foreground shell call.",
-    after_help = "Choose one mode. Inert keeps responsibility without scheduling a wake. Inert and successful reports (including done) end automatic resumes for this context's current continuation chain, including work started by earlier turns in that chain. Do not go inert if you rely on another automatic wake in the same chain. Jobs still run and receipts remain available. Explicit input can start a new turn. Reports require builtin.turn:done and follow its usual delivery rules. It needs no gate key and never waits for approval.\n\nExamples:\n  kj yield --inert --reason 'Waiting for authorization'\n  kj yield --done --feedback 'Verified the change; all checks passed.'",
-    group(ArgGroup::new("mode").args(["inert", "done", "blocked", "gave_up", "refused"]).required(true).multiple(false))
+    after_help = "Choose one mode. Inert keeps responsibility without scheduling a wake. Inert and successful reports (including done) end automatic resumes for this context's current continuation chain, including work started by earlier turns in that chain. Do not go inert if you rely on another automatic wake in the same chain. Jobs still run and receipts remain available. Explicit input can start a new turn. Reports require builtin.turn:done and follow its usual delivery rules. Wake-on requires the effective drive capability and a standing allow for kj drive --if-idle. It does not extend the current continuation. No mode waits for approval.\n\nExamples:\n  kj yield --inert --reason 'Waiting for authorization'\n  kj yield --done --feedback 'Verified the change; all checks passed.'\n  kj yield --wake-on '@replies' --since '<cursor>' --expires 5m",
+    group(ArgGroup::new("mode").args(["inert", "done", "blocked", "gave_up", "refused", "wake_on"]).required(true).multiple(false))
 )]
 pub(crate) struct YieldArgs {
     /// Keep the assignment without reporting completion. Explicit input still works.
@@ -107,6 +109,27 @@ pub(crate) struct YieldArgs {
     /// Outcome, checks and gaps, or what you tried and what is needed next.
     #[arg(long, value_parser = nonempty)]
     feedback: Option<String>,
+    /// End this turn and request one wake on a delivered assignment reply. Requires self-drive authority.
+    #[arg(long, requires_all = ["since", "expires"], conflicts_with_all = ["feedback", "reason"], value_parser = ["@replies"])]
+    wake_on: Option<String>,
+    /// Cursor from `kj wait --on '@replies' --timeout 0` in this context.
+    #[arg(long, requires = "wake_on", value_parser = nonempty)]
+    since: Option<String>,
+    /// Wake lifetime, from 1s to 24h (e.g. 5m). The current continuation can end it sooner.
+    #[arg(long, requires = "wake_on", value_parser = expiry_ms)]
+    expires: Option<i64>,
+}
+
+fn expiry_ms(text: &str) -> Result<i64, String> {
+    let (n, multiplier) = match text.as_bytes().last() {
+        Some(b's') => (&text[..text.len() - 1], 1_000),
+        Some(b'm') => (&text[..text.len() - 1], 60_000),
+        Some(b'h') => (&text[..text.len() - 1], 3_600_000),
+        _ => (text, 1_000),
+    };
+    n.parse::<i64>().ok().and_then(|n| n.checked_mul(multiplier))
+        .filter(|ms| (1_000..=86_400_000).contains(ms))
+        .ok_or_else(|| "use a whole number of seconds, minutes or hours from 1s to 24h".into())
 }
 
 fn nonempty(text: &str) -> Result<String, String> {
@@ -120,6 +143,10 @@ fn nonempty(text: &str) -> Result<String, String> {
 /// Pass only arguments after `kj yield`. Render `DisplayHelp` as help, never an intent.
 pub(crate) fn parse(argv: &[String]) -> Result<YieldIntent, clap::Error> {
     let args = super::try_parse_cached::<YieldArgs, _, _>(argv)?;
+    if args.wake_on.is_some() {
+        return Ok(YieldIntent::Wake { since: args.since.expect("clap requires since"),
+            expires_ms: args.expires.expect("clap requires expiry") });
+    }
     let report = |status, feedback| Ok(YieldIntent::Report { status, feedback });
     match (args.inert, args.done, args.blocked, args.gave_up, args.refused, args.reason, args.feedback) {
         (true, false, false, false, false, Some(reason), None) => Ok(YieldIntent::Inert { reason }),
@@ -180,6 +207,23 @@ mod tests {
     }
 
     #[test]
+    fn reply_wake_requires_a_cursor_and_bounded_expiry() {
+        assert_eq!(intent(&["--wake-on", "@replies", "--since", "token", "--expires", "5m"]).unwrap(),
+            YieldIntent::Wake { since: "token".into(), expires_ms: 300_000 });
+        for args in [
+            &["--wake-on", "@replies", "--expires", "5m"][..],
+            &["--wake-on", "@replies", "--since", "token"],
+            &["--wake-on", "@actors", "--since", "token", "--expires", "5m"],
+            &["--wake-on", "@replies", "--since", "token", "--expires", "0"],
+            &["--wake-on", "@replies", "--since", "token", "--expires", "25h"],
+            &["--wake-on", "@replies", "--since", "token", "--expires", "5m", "--reason", "wait"],
+            &["--wake-on", "@replies", "--since", "token", "--expires", "5m", "--inert", "--reason", "wait"],
+        ] {
+            assert!(intent(args).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
     fn a_yield_is_found_wherever_it_runs_but_not_where_it_is_data() {
         for source in ["kj yield --inert --reason wait", "kj --json yield --done --feedback x", "kj --confirm yield",
             "kj yield --done --feedback x | cat", "kj yield --done --feedback x > /tmp/out", "kj yield --inert --reason wait &",
@@ -208,11 +252,11 @@ mod tests {
         let error = intent(&["--help"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
         let text = error.to_string();
-        for flag in ["--inert", "--reason", "--done", "--blocked", "--gave-up", "--refused", "--feedback"] {
+        for flag in ["--inert", "--reason", "--done", "--blocked", "--gave-up", "--refused", "--feedback", "--wake-on", "--since", "--expires"] {
             assert!(text.contains(flag), "{text}");
         }
         for flag in ["--operation", "--from", "--topic", "--timeout", "--pace", "--next"] {
-            assert!(!text.contains(flag), "{text}");
+            assert!(!text.lines().any(|line| line.trim_start().starts_with(flag)), "{text}");
         }
     }
 }

@@ -1012,6 +1012,9 @@ fn done_call(id: &str) -> Vec<crate::llm::StreamEvent> {
     ]
 }
 
+#[path = "reply_wake_tests.rs"]
+mod reply_wake_tests;
+
 fn yield_shell_batch(commands: &[&str]) -> Vec<StreamEvent> {
     let mut events: Vec<_> = commands.iter().enumerate().map(|(index, command)| StreamEvent::ToolUse {
         id: format!("shell-{index}"), name: "shell".into(),
@@ -1031,7 +1034,7 @@ async fn yield_turn(
     yield_turn_in_epoch(origin, grant_done, first, expected_requests, expected_report, false, YieldGate::Allow).await
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum YieldGate {
     Allow,
     Ask,
@@ -1045,12 +1048,48 @@ enum YieldGate {
     NarrowAllowOrdinary,
     /// `[global]` denies `kj yield` by name and allows everything uncovered.
     DenyYield,
+    AskDrive,
+}
+
+#[tokio::test]
+async fn wake_yield_does_not_borrow_drive_authority_or_open_an_ask() {
+    for (gate, reason) in [(YieldGate::Allow, "effective 'drive' capability"),
+        (YieldGate::AskDrive, "without an ask")]
+    {
+        let (blocks, kernel, context) = yield_turn_with_evidence(TurnOrigin::Interactive, false,
+            yield_shell_batch(&["kj yield --wake-on '@replies' --since 'snapshot-fixture' --expires 5m"]), 2,
+            None, false, gate).await;
+        let result = blocks.iter().find(|block| block.kind == BlockKind::ToolResult).unwrap();
+        assert!(result.is_error && result.content.contains(reason), "{}", result.content);
+        assert!(kernel.kernel_db().lock().list_unresolved_asks().unwrap().is_empty());
+        assert!(!kernel.turn_in_flight(context));
+    }
+}
+
+#[tokio::test]
+async fn wake_yield_rejects_an_invalid_cursor_without_ending_the_model_turn() {
+    let blocks = yield_turn_in_epoch(TurnOrigin::Interactive, false,
+        yield_shell_batch(&["kj yield --wake-on '@replies' --since invalid --expires 5m"]), 2,
+        None, false, YieldGate::Allow).await;
+    let result = blocks.iter().find(|block| block.kind == BlockKind::ToolResult).unwrap();
+    assert!(result.is_error && result.content.contains("--since cursor"), "{}", result.content);
 }
 
 async fn yield_turn_in_epoch(
     origin: TurnOrigin, grant_done: bool, first: Vec<StreamEvent>, expected_requests: usize,
     expected_report: Option<&str>, superseded: bool, gate: YieldGate,
 ) -> Vec<kaijutsu_types::BlockSnapshot> {
+    yield_turn_with_evidence(origin, grant_done, first, expected_requests, expected_report, superseded, gate)
+        .await.0
+}
+
+/// [`yield_turn_in_epoch`], also returning the kernel and context so a test
+/// can assert what the turn wrote outside the block log (asks, approvals,
+/// receipts, continuation state).
+async fn yield_turn_with_evidence(
+    origin: TurnOrigin, grant_done: bool, mut first: Vec<StreamEvent>, expected_requests: usize,
+    expected_report: Option<&str>, superseded: bool, gate: YieldGate,
+) -> (Vec<kaijutsu_types::BlockSnapshot>, Arc<Kernel>, ContextId) {
     use crate::kj::test_helpers::{install_rc_script_file, perform_with_rc_dir, register_rooted_context,
         test_dispatcher_persistent, test_reviewer_principal};
     use crate::mcp::{Capability, ContextToolBinding, InstanceId, InstancePolicy};
@@ -1074,11 +1113,30 @@ async fn yield_turn_in_epoch(
             "[global]\nuncovered = \"allow\"\nask = [\"kj yield\"]\n[rc.yield-test.guardian]\nenabled = false\n",
         YieldGate::DenyYield =>
             "[global]\nuncovered = \"allow\"\ndeny = [\"kj yield\"]\n[rc.yield-test.guardian]\nenabled = false\n",
+        YieldGate::AskDrive =>
+            "[global]\nuncovered = \"allow\"\nask = [\"kj drive\"]\n[rc.yield-test.guardian]\nenabled = false\n",
     };
     kernel.vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"), policy.as_bytes()).await.unwrap();
     let player = PrincipalId::new();
     let ctx = register_rooted_context(&dispatcher, Some("yield-test"), player);
     perform_with_rc_dir(&dispatcher, ctx, "yield-test");
+    for event in &mut first {
+        let StreamEvent::ToolUse { input, .. } = event else { continue };
+        let Some(command) = input["command"].as_str() else { continue };
+        if !command.contains("--wake-on") { continue; }
+        {
+            let db = kernel.kernel_db().lock();
+            if db.actor_instance(ctx).unwrap().is_none() { db.start_actor_instance(ctx).unwrap(); }
+        }
+        if command.contains("snapshot-fixture") {
+            // The wake checks the durable binding, not the broker's test-only cache.
+            broker.set_db(kernel.kernel_db().clone()).await;
+            let caller = crate::KjCaller::new(crate::invocation::Invocation::new(player, Some(ctx), kaijutsu_types::SessionId::new()));
+            let result = dispatcher.dispatch(&crate::kj::test_helpers::argv(&["wait", "--on", "@replies", "--timeout", "0"]), &caller).await;
+            let crate::KjResult::Ok { data: Some(data), .. } = result else { panic!("reply snapshot failed: {result:?}") };
+            input["command"] = command.replace("snapshot-fixture", data["cursor"].as_str().unwrap()).into();
+        }
+    }
     if gate == YieldGate::Hook {
         use crate::mcp::{AskSpec, GlobPattern, HookAction, HookEntry, HookId};
         broker.hooks().write().await.pre_call.entries.push(HookEntry {
@@ -1102,6 +1160,7 @@ async fn yield_turn_in_epoch(
     documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
     let mut binding = ContextToolBinding::new();
     binding.grant(Capability::Facade("shell".into()));
+    if gate == YieldGate::AskDrive { binding.grant(Capability::Drive); }
     if grant_done {
         binding.grant(Capability::Tool { instance: InstanceId::new(BuiltinTurnServer::INSTANCE), tool: DONE_TOOL.into() });
     }
@@ -1158,7 +1217,7 @@ async fn yield_turn_in_epoch(
         assert_eq!(asks.len(), 1, "{asks:?}");
         assert!(command.is_some() && asks[0].exec_source == command, "{asks:?}");
         assert_eq!(sent.lock().len(), expected_requests, "wrong number of model requests");
-        return documents.block_snapshots(ctx).unwrap();
+        return (documents.block_snapshots(ctx).unwrap(), kernel, ctx);
     }
     let finished = tokio::time::timeout(std::time::Duration::from_secs(10), turn).await;
     if gate == YieldGate::NarrowAllow && expected_requests == 1 && finished.is_ok() {
@@ -1180,7 +1239,12 @@ async fn yield_turn_in_epoch(
         let unresolved = db.list_unresolved_asks().unwrap();
         assert!(unresolved.is_empty(), "turn parked on an ask: {unresolved:?}");
         let history = approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap();
-        if matches!(gate, YieldGate::NarrowAllow | YieldGate::Hook) && expected_requests == 1 {
+        if gate == YieldGate::AskDrive {
+            // Only the literal yield was gated. The separate drive check never opened an ask.
+            assert!(history.iter().all(|row| row.status.is_allowed() && row.auto_reason.is_some()
+                && row.exec_source.as_deref().is_some_and(|source| source.starts_with("kj yield --wake-on"))), "{history:?}");
+            assert!(db.undelivered_answers().unwrap().is_empty());
+        } else if matches!(gate, YieldGate::NarrowAllow | YieldGate::Hook) && expected_requests == 1 {
             // The gate may record its own allow; nobody was asked for it.
             assert!(history.iter().all(|row| row.status.is_allowed() && row.decided_by.is_none()), "{history:?}");
         } else if matches!(gate, YieldGate::DenyControl | YieldGate::DenyYield) {
@@ -1191,7 +1255,9 @@ async fn yield_turn_in_epoch(
         }
     }
     finished.expect("yield turn stalled");
-    assert_eq!(sent.lock().len(), expected_requests, "wrong number of model requests");
+    assert_eq!(sent.lock().len(), expected_requests, "wrong number of model requests with {gate:?}: {:?}",
+        documents.block_snapshots(ctx).unwrap().iter().filter(|b| b.kind == BlockKind::ToolResult)
+            .map(|b| b.content.as_str()).collect::<Vec<_>>());
     assert_eq!(kernel.kernel_db().lock().continuation_epoch(ctx).unwrap(),
         newer.or_else(|| (expected_requests > 1).then_some(epoch)));
     assert!(matches!(completed.try_recv().unwrap().payload,
@@ -1215,7 +1281,7 @@ async fn yield_turn_in_epoch(
         .map(|b| b.content.as_str()).collect();
     assert_eq!(reports, expected_report.into_iter().collect::<Vec<_>>());
     assert_eq!(blocks.iter().any(|b| b.content == "still usable"), expected_requests == 2);
-    blocks
+    (blocks, kernel, ctx)
 }
 
 async fn rejected_yield_under_ask(grant_done: bool, commands: &[&str], gate: YieldGate) {
@@ -1397,6 +1463,72 @@ async fn yield_mixed_spoofed_denied_and_invalid_calls_leave_the_turn_usable() {
             }
         }
     }).await;
+}
+
+// An unsupported flag can fail before reaching the gate. Check the caller's
+// next inference and the absence of effects, not which layer refused it.
+// These controls do not prove a successful registration is atomic.
+#[tokio::test]
+async fn refused_wake_requests_leave_the_turn_usable_without_side_effects() {
+    tokio::task::LocalSet::new().run_until(async {
+        // Normal yield-permitted gate: refusal here must come from the
+        // request itself, not from a blanket ask policy.
+        let prohibited = [
+            "kj yield --wake-on '@actors' --expires 2h --inert --reason wait",
+            "kj yield --wake-on '@actors' --expires 2h --done --feedback checked",
+            "kj yield --wake-on '@actors'",
+            "kj yield --wake-on '@actors' --since not-a-cursor --expires 2h",
+            // The binding grants shell and builtin.turn:done, not a separate
+            // wake authority; a wake can spend inference and needs one.
+            "kj yield --wake-on '@actors' --expires 2h",
+            // A recurring budget and long window need their own authorization.
+            "kj yield --wake-on '@actors' --expires 8h --max-wakes 6",
+        ];
+        for command in prohibited {
+            let (blocks, kernel, ctx) = yield_turn_with_evidence(TurnOrigin::Interactive, true,
+                yield_shell_batch(&[command]), 2, None, false, YieldGate::Allow).await;
+            assert_refused_wake_is_quiet(&kernel, ctx, &blocks, command, "allow");
+        }
+        // An ask policy must not turn the refusal into an executable ask.
+        let command = "kj yield --wake-on '@actors' --expires 2h";
+        let (blocks, kernel, ctx) = yield_turn_with_evidence(TurnOrigin::Interactive, true,
+            yield_shell_batch(&[command]), 2, None, false, YieldGate::AskYield).await;
+        assert_refused_wake_is_quiet(&kernel, ctx, &blocks, command, "ask");
+    }).await;
+}
+
+fn assert_refused_wake_is_quiet(
+    kernel: &Kernel, ctx: ContextId, blocks: &[kaijutsu_types::BlockSnapshot],
+    command: &str, gate: &str,
+) {
+    let results: Vec<_> = blocks.iter().filter(|b| b.kind == BlockKind::ToolResult).collect();
+    let [result] = results.as_slice() else { panic!("{command} under {gate}: {results:?}") };
+    assert!(result.is_error && result.status != Status::Waiting,
+        "{command} under {gate}: a refused wake must not wait or succeed: {result:?}");
+    assert!(result.content.contains("kj yield"),
+        "{command} under {gate}: the refusal must name the command: {}", result.content);
+    assert!(blocks.iter().any(|b| b.content == "still usable"),
+        "{command} under {gate}: the later sentinel was not delivered");
+    assert!(!blocks.iter().any(|b| b.kind == BlockKind::Text && b.content.starts_with("report:")),
+        "{command} under {gate}: the wake request staged a report: {blocks:?}");
+    let user_prompts: Vec<_> = blocks.iter()
+        .filter(|b| b.kind == BlockKind::Text && b.role == Role::User)
+        .map(|b| b.content.as_str()).collect();
+    assert_eq!(user_prompts, ["review this"],
+        "{command} under {gate}: the wake request wrote a prompt: {blocks:?}");
+    assert!(!blocks.iter().any(|b| b.kind == BlockKind::Notification),
+        "{command} under {gate}: the wake request wrote a notice: {blocks:?}");
+    let (unresolved, history, epoch) = {
+        let db = kernel.kernel_db().lock();
+        (db.list_unresolved_asks().unwrap(),
+         approval_ledger::ask::list_history(db.conn_for_ledger(), 10).unwrap(),
+         db.continuation_epoch(ctx).unwrap())
+    };
+    assert!(unresolved.is_empty(), "{command} under {gate}: opened an ask: {unresolved:?}");
+    assert!(history.is_empty(), "{command} under {gate}: recorded an approval: {history:?}");
+    assert!(kernel.shell_operations().list_for_context(ctx).unwrap().is_empty(),
+        "{command} under {gate}: recorded a shell receipt");
+    assert!(epoch.is_some(), "{command} under {gate}: closed the continuation chain");
 }
 
 /// An autonomous turn in a context offered `done`, as `kj drive` starts one.

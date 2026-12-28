@@ -1008,14 +1008,10 @@ impl Provider {
                 opts.controls.len()
             )));
         }
-        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(_) | Self::ChatGpt(_) | Self::OpenAiResponses(_) | Self::Gemini(_)) {
-            let names: Vec<&str> = opts.hosted.iter().map(|tool| tool.name.as_str()).collect();
-            return Err(LlmError::InvalidRequest(format!(
-                "provider '{}' runs no hosted tools, and this request offers {}; \
-                 the context's model slot names hosted tools its backend does not run",
-                self.name(),
-                names.join(", ")
-            )));
+        // Check before building the request: a builder can omit an option
+        // it does not support, turning a restricted grant into a wider one.
+        for tool in &opts.hosted {
+            hosted::check_offer(self.kind(), self.name(), tool).map_err(LlmError::InvalidRequest)?;
         }
         if let Some(program) = &opts.decide
             && !matches!(self, Self::Council(_))
@@ -1859,6 +1855,32 @@ mod tests {
                 Err(LlmError::InvalidRequest(why)) => assert!(why.contains("web_search"), "{why}"),
                 Err(other) => panic!("expected InvalidRequest, got {other:?}"),
                 Ok(_) => panic!("the request was sent"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_responses_request_refuses_an_unchecked_search_limit() {
+            let (base, seen) = kaijutsu_council::test_server::serve_with(|_| {
+                kaijutsu_council::test_server::reply(400, r#"{"error":{"message":"request reached the provider"}}"#)
+            }).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let unsigned = std::sync::Arc::new(chatgpt::credentials::Credentials::at(tmp.path()));
+            let providers = [
+                Provider::OpenAiResponses(openai::Client::new("platform").with_base_url(&base)),
+                Provider::ChatGpt(chatgpt::Client::new("plan", unsigned).with_base_url(&base)),
+            ];
+            let mut opts = BuildOpts::new("m", 64);
+            opts.hosted = vec![crate::llm::stream::HostedToolSpec {
+                name: "web_search".into(),
+                wire_type: "web_search".into(),
+                max_uses: Some(1),
+                allowed_domains: Vec::new(),
+                blocked_domains: Vec::new(),
+            }];
+            for provider in providers {
+                let error = provider.stream(opts.clone(), vec![Message::user("search")]).await.err().expect("refused");
+                assert!(seen.lock().unwrap().is_empty(), "an invalid grant reached the provider: {error}");
+                assert!(matches!(&error, LlmError::InvalidRequest(why) if why.contains("web_search") && why.contains("max_uses")), "{error}");
             }
         }
 

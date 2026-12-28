@@ -1121,7 +1121,8 @@ struct RegisterWrite {
     yank @0 :Void;     # the unnamed register and "0 take the text
     delete @1 :Void;   # the unnamed register takes it; the delete ring
                        # when it holds a line break, "- otherwise
-    named @2 :Text;    # one letter a-z: that register and the unnamed one
+    named @2 :Text;    # one of a-z, 1-9 or -: that register and the unnamed
+                       # one; the delete ring does not shift
   }
   text @3 :Text;
   shape @4 :RegisterShape;
@@ -2146,7 +2147,7 @@ interface Kernel {
   # to the caller's registers on the kernel. The kernel writes them to its
   # table, then sends each to the caller's other connections through
   # `EditorEvents.onRegisterWrite`. A write naming a register outside a-z,
-  # or a failed table write, refuses them all.
+  # 1-9 and -, or a failed table write, refuses them all.
   registersPut @53 (writes :List(RegisterWrite), trace :TraceContext) -> ();
   # The caller's text registers as the kernel holds them; an empty register
   # is left out.

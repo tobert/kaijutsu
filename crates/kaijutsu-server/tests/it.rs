@@ -16,6 +16,8 @@ mod actor_notebook_wire;
 mod actor_wake_wire;
 mod actor_rehearsal_wire;
 mod actor_projection_wire;
+mod wait_on_wire;
+mod yield_wake_wire;
 mod agent_session_wire;
 mod always_asks_wire;
 mod approval_identity_wire;
@@ -92,6 +94,7 @@ mod turn_holds_ask_wire;
 mod unlisted_host_boot;
 mod user_input_identity;
 mod skills_wire;
+mod subscriber_reap_wire;
 
 /// Every `tests/*.rs` file is either a `mod` above or a `[[test]]` path in `Cargo.toml`.
 /// With `autotests` off, a file in neither place compiles into nothing and its tests

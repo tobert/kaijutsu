@@ -318,6 +318,25 @@ CREATE TABLE IF NOT EXISTS context_continuations (
     interrupted_by BLOB
 );
 
+-- One continuation-scoped wake budget and its durable disposition.
+CREATE TABLE IF NOT EXISTS selection_wakes (
+    wake_id TEXT PRIMARY KEY NOT NULL,
+    context_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_generation INTEGER NOT NULL,
+    performer_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    reply_floor INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    message_id TEXT,
+    block_id TEXT,
+    turn_id TEXT UNIQUE,
+    reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS selection_wakes_armed ON selection_wakes(context_id) WHERE state = 'armed';
+
 -- ── Context Edges ───────────────────────────────────────────────
 -- Drift edges only. A context's parent is `contexts.forked_from`.
 CREATE TABLE IF NOT EXISTS context_edges (
@@ -1451,7 +1470,7 @@ CREATE TABLE IF NOT EXISTS roster_status (
         REFERENCES roster_entity(entity_kind, entity_id) ON DELETE CASCADE
 );
 
--- ── Dirty File Buffers (docs/file-buffers.md) ────────────────────
+-- ── Dirty File Buffers (docs/input.md, "File buffers and swap recovery") ─
 -- Swap-file marker for the file document cache. A row's PRESENCE is the
 -- flag: a path with a row has unsaved edits not yet flushed to disk, and
 -- there is no separate boolean to drift out of sync with it. A row is
@@ -1464,9 +1483,8 @@ CREATE TABLE IF NOT EXISTS roster_status (
 --                       without recomputing it.
 --   loaded_generation   the VFS generation the buffer was loaded at, or
 --                       NULL if the attribute read failed at load time.
---                       Compared against the current disk generation at
---                       flush time to refuse a write that would clobber a
---                       disk change made since load.
+--                       A different generation on disk makes `:w` compare
+--                       the file's text and refuse if that changed too.
 --   dirtied_at          when this path's current dirty spell began. Not
 --                       advanced by a later edit within the same spell —
 --                       only a clear followed by a fresh dirty write
@@ -1480,7 +1498,7 @@ CREATE TABLE IF NOT EXISTS dirty_file_buffers (
         DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
 
--- ── Editor recovery (docs/vi.md, "Recovering an argument list") ─
+-- ── Editor recovery (docs/input.md, "The vi editor and registers") ─
 -- What a vi session with an opener holds that a restart would lose: its
 -- argument list, its index and each file's cursor. A row exists from the
 -- session's open until any close deletes it; the rows that remain after a
@@ -1517,7 +1535,7 @@ CREATE TABLE IF NOT EXISTS editor_recovery_files (
     PRIMARY KEY (recovery_id, position)
 );
 
--- ── Editor registers (docs/vi.md, "A kernel-owned register store") ─
+-- ── Editor registers (docs/input.md, "The vi editor and registers") ─
 -- Each character's vi text registers, written through on each accepted
 -- register write. The unnamed register has no row: a load puts every row
 -- through its register's own put in `seq` order, so the unnamed register

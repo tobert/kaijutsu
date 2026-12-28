@@ -4,8 +4,7 @@
 //! can then address a line (or range) by `N:hash` instead of reproducing its
 //! exact bytes. Before writing, edit re-hashes the *current* line and refuses
 //! the edit if the hash moved — so an edit aimed at content that has since
-//! changed fails loud rather than splicing the wrong place. Background: "The
-//! Harness Problem" (blog.can.ac, 2026) and anthropics/claude-code#25775.
+//! changed fails loud rather than splicing the wrong place.
 //!
 //! The line *number* is the primary anchor; the hash is a checksum that detects
 //! the line changed since it was shown. Hashing is over the line content as

@@ -182,6 +182,9 @@ async fn run_bound_shell(
                 return Ok(envelope_result(env));
             }
         };
+        if matches!(intent, YieldIntent::Wake { .. }) {
+            return Ok(rejected("kj yield --wake-on is unavailable in a remotely bound shell"));
+        }
         let Some(sink) = ctx.yield_intent.as_ref() else {
             return Ok(rejected(YIELD_NOT_SOLE_CALL));
         };
@@ -248,13 +251,34 @@ async fn run_bound_shell(
             };
             let mut combined_out = String::new();
             let mut last_data = None;
-            for argv in &argvs {
-                match dispatcher.dispatch(argv, &caller).await {
+            for mut argv in argvs {
+                use crate::kj::{effect, parse};
+                // Bound `kj` bypasses kaish's output flags. Only lift JSON
+                // for reads; writes keep the exact argv the gate judged.
+                let json = parse::has_flag(&argv, &["--json"])
+                    && (server.read_only || matches!(effect::classify(&argv), Ok(effect::Effect::Read)));
+                if json {
+                    parse::strip_flag(&mut argv, &["--json"]);
+                    if parse::verb_declares_json(&argv) {
+                        let end = argv.iter().position(|word| word == "--").unwrap_or(argv.len());
+                        argv.insert(end, "--json".into());
+                    }
+                }
+                match dispatcher.dispatch(&argv, &caller).await {
                     crate::kj::KjResult::Ok { message, data, .. } => {
+                        let output = if json {
+                            match &data {
+                                Some(value) => value.to_string(),
+                                None if !message.is_empty() => serde_json::Value::String(message).to_string(),
+                                None => message,
+                            }
+                        } else {
+                            message
+                        };
                         if !combined_out.is_empty() && !combined_out.ends_with('\n') {
                             combined_out.push('\n');
                         }
-                        combined_out.push_str(&message);
+                        combined_out.push_str(&output);
                         last_data = data;
                     }
                     other => return Ok(rejected(other.message())),
@@ -934,6 +958,17 @@ impl McpServerLike for ShellServer {
             if let Some(reason) = self.yield_refusal(&parsed, &intent, ctx, dispatcher.kernel(), context, &cancel).await {
                 return Ok(rejected(reason));
             }
+            let intent = if let YieldIntent::Wake { since, expires_ms } = intent {
+                let caller = crate::KjCaller::new(ctx.inv.clone());
+                match crate::runtime::selection_wake::Interest::prepare(&dispatcher, &caller, &since, expires_ms).await {
+                    Ok(interest) => {
+                        env.data = Some(interest.preview());
+                        env.stdout = interest.preview_text();
+                        YieldIntent::PreparedWake(interest)
+                    }
+                    Err(error) => return Ok(rejected(&format!("kj yield: {error}"))),
+                }
+            } else { intent };
             let Some(sink) = ctx.yield_intent.as_ref() else { return Ok(rejected(YIELD_NOT_SOLE_CALL)) };
             let mut staged = sink.lock();
             if staged.is_some() || cancel.is_cancelled() {
@@ -2807,6 +2842,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bound_kj_renders_json_only_when_requested() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("bound-json"), principal);
+        crate::kj::test_helpers::register_rooted_context(&d, Some("--json"), principal);
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
+        d.kernel_db().lock().insert_execution_binding(context, &crate::execution::Binding {
+            provider: "key".into(), workspace: "project".into(), generation: "one".into(), fingerprint: "key".into(),
+        }).unwrap();
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(context, binding).await.unwrap();
+        allow_uncovered(&d).await;
+        let run = |params| async {
+            let reply = broker.call_tool(params, &cc, CancellationToken::new()).await.unwrap();
+            let body = body_of(&reply);
+            assert!(!reply.is_error, "{body}");
+            body
+        };
+        let as_json = |body: &serde_json::Value| {
+            let stdout = body["stdout"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(stdout).unwrap(), body["data"], "{body}");
+        };
+
+        let plain = run(call("kj context list")).await;
+        assert!(plain["stdout"].as_str().unwrap().contains("bound-json"), "{plain}");
+        assert!(plain["data"].is_array(), "{plain}");
+        for params in [call_write("kj context list --json"), call("kj --json context list")] {
+            let json = run(params).await;
+            assert_eq!(json["data"], plain["data"]);
+            as_json(&json);
+        }
+
+        let literal = run(call("kj context info -- '--json'")).await;
+        assert!(literal["stdout"].as_str().unwrap().contains("--json"), "{literal}");
+        let json = run(call("kj context info --json -- '--json'")).await;
+        assert_eq!(json["data"], literal["data"]);
+        as_json(&json);
+
+        let status = run(call("kj context status --delta")).await;
+        assert!(status["data"].is_null(), "{status}");
+        let status = run(call("kj context status --delta --json")).await;
+        assert!(status["data"]["cursor"].is_string(), "{status}");
+        as_json(&status);
+
+        let wait = run(call("kj wait --on '@actors' --timeout 0 --json")).await;
+        assert_eq!(wait["data"]["status"], "snapshot", "{wait}");
+        assert!(wait["data"]["cursor"].is_string(), "{wait}");
+        as_json(&wait);
+
+        let current = run(call("kj context current")).await;
+        let json = run(call("kj context current --json")).await;
+        assert!(json["data"].is_null(), "{json}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(json["stdout"].as_str().unwrap()).unwrap(), current["stdout"]);
+        let compound = run(call("kj context list --json; kj context current")).await;
+        assert_eq!(compound["stdout"], format!("{}\n{}", plain["data"], current["stdout"].as_str().unwrap()));
+        assert!(compound["data"].is_null(), "{compound}");
+
+        let refused = broker.call_tool(call("kj context list --json; kj context create 'not-run'"), &cc,
+            CancellationToken::new()).await.unwrap();
+        assert!(refused.is_error, "the whole read-only program must be checked");
+        assert!(body_of(&refused)["stdout"].as_str().unwrap().is_empty());
+        let write = broker.call_tool(call_write("kj context create 'not-run' --json"), &cc,
+            CancellationToken::new()).await.unwrap();
+        assert!(write.is_error, "a write must keep its original arguments");
+        assert!(d.kernel_db().lock().find_context_by_label("not-run").unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn bound_shell_schema_offers_only_command_without_changing_local_tools() {
         let (broker, d) = wired().await;
         let principal = PrincipalId::new();
@@ -3742,6 +3847,51 @@ mod tests {
         crate::runtime::tool_command::create_operation(d.kernel(), &call, "sleep 30", None)
             .expect("register a running operation")
             .operation_id
+    }
+
+    #[tokio::test]
+    async fn brief_operation_wait_reports_the_exit_without_replaying_the_command_or_output() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("wait-brief"), None, principal);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(context, binding).await.unwrap();
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id());
+        let id = running_operation(&d, context, principal);
+        d.kernel().shell_operations().mark_waiting(&id, "ask-for-build").unwrap();
+        let command = format!("kj wait --operation '{id}' --timeout 0");
+        let brief = format!("{command} --brief");
+        let poll = broker.call_tool(call(&brief), &cc, CancellationToken::new()).await.unwrap();
+        assert!(!poll.is_error, "{}", streams_of(&poll));
+        let body = body_of(&poll);
+        assert_eq!(body["data"]["status"], "running", "{body}");
+        assert_eq!(body["data"]["timed_out"], true);
+        assert!(body["data"]["state"]["envelope"].is_null());
+        assert!(!body.to_string().contains("sleep 30"));
+        assert!(streams_of(&poll).contains("last ask: ask-for-build"), "{body}");
+
+        let mut envelope = kaijutsu_types::shell_envelope::ShellEnvelope::new(
+            kaijutsu_types::shell_envelope::ShellStatus::Error,
+        );
+        envelope.exit_code = Some(3);
+        envelope.stdout = "stdout-marker".repeat(1000);
+        envelope.stderr = "stderr-marker".into();
+        envelope.data = Some(serde_json::json!({"nested-marker":true}));
+        d.kernel().shell_operations().complete(&id, envelope).unwrap();
+        let result = broker.call_tool(call(&brief), &cc, CancellationToken::new()).await.unwrap();
+        let body = body_of(&result);
+        assert_eq!(body["exit_code"], 0, "the wait itself succeeded: {body}");
+        assert_eq!(body["data"]["id"], id);
+        assert_eq!(body["data"]["status"], "done");
+        assert_eq!(body["data"]["state"]["envelope"]["status"], "error");
+        assert_eq!(body["data"]["state"]["envelope"]["exit_code"], 3);
+        assert!(streams_of(&result).contains("error, exit 3"));
+        assert!(streams_of(&result).contains("last ask: ask-for-build"), "{body}");
+        assert!(!body.to_string().contains("-marker"));
+        assert!(!body.to_string().contains("sleep 30"));
+        let full = broker.call_tool(call(&command), &cc, CancellationToken::new()).await.unwrap();
+        assert_eq!(body_of(&full)["data"]["state"]["envelope"]["stdout"], "stdout-marker".repeat(1000));
     }
 
     /// A `kj wait` inside a shell call with a short `timeout_ms` must return

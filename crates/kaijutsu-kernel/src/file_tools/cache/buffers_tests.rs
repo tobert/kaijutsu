@@ -284,6 +284,70 @@ async fn rolling_back_a_write_to_a_dirty_buffer_restores_the_older_text_in_the_r
     assert_eq!(cache.try_read_content(path).await.unwrap(), "unsaved");
 }
 
+/// An editor's edit is on the block before its mark. A write that fails in
+/// between restores that text, and a restart must still find it.
+#[tokio::test]
+async fn rolling_back_over_an_edit_not_yet_marked_keeps_it_recoverable() {
+    let (vfs, blocks, db, cache) = setup().await;
+    let path = "/work/unmarked.md";
+    vfs.write_all(p(path), b"disk").await.unwrap();
+    // The edit as an editor makes it: on the block, past the cache.
+    let (ctx, block) = cache.try_get_or_load(path).await.unwrap();
+    blocks.edit_text_as(ctx, &block, 0, "typed", 4, Some(PrincipalId::system())).unwrap();
+    let before = cache.mark_buffer(path).unwrap();
+    cache.create_or_replace(path, "bad write", PrincipalId::system()).await.unwrap();
+    cache.mark_dirty(path).unwrap();
+    cache.roll_back_failed_write(path, before, "bad write", PrincipalId::system()).unwrap();
+    assert!(marker(&cache, path));
+    assert_eq!(row_text(&cache, path).as_deref(), Some("typed"));
+    let cold = restart(cache, &blocks, &vfs, &db);
+    assert_eq!(cold.try_read_content(path).await.unwrap(), "typed");
+}
+
+/// A flush whose marker clear fails has already written the file. Rolling
+/// the buffer back then leaves text disk does not hold.
+#[tokio::test]
+async fn rolling_back_after_the_write_reached_disk_leaves_the_buffer_unsaved() {
+    let (vfs, blocks, db, cache) = setup().await;
+    let path = "/work/landed.md";
+    vfs.write_all(p(path), b"old").await.unwrap();
+    cache.try_read_content(path).await.unwrap();
+    let before = cache.mark_buffer(path).unwrap();
+    cache.create_or_replace(path, "new", PrincipalId::system()).await.unwrap();
+    cache.mark_dirty(path).unwrap();
+    fail_marker(&cache, "DELETE");
+    cache.flush_one(path).await.expect_err("the marker clear must fail");
+    cache.db.lock().conn_for_test_mut().execute_batch("DROP TRIGGER marker_fault;").unwrap();
+    assert_eq!(vfs.read_all(p(path)).await.unwrap(), b"new");
+
+    cache.roll_back_failed_write(path, before, "new", PrincipalId::system()).unwrap();
+    assert!(marker(&cache, path));
+    assert_eq!(row_text(&cache, path).as_deref(), Some("old"));
+    assert_eq!(cache.try_read_content(path).await.unwrap(), "old");
+    let cold = restart(cache, &blocks, &vfs, &db);
+    assert_eq!(cold.try_read_content(path).await.unwrap(), "old");
+    assert!(cold.swap_recovered(path));
+}
+
+/// A recovered buffer that settles as equal to disk is no swap any more: with
+/// its marker gone there is nothing to acknowledge, and writes go through.
+#[tokio::test]
+async fn a_recovered_buffer_that_settles_is_no_longer_a_swap() {
+    let (vfs, blocks, db, cache) = setup().await;
+    let path = "/work/settled.md";
+    dirty(&vfs, &cache, path, "disk", "disk").await;
+    let cold = restart(cache, &blocks, &vfs, &db);
+    assert_eq!(cold.try_read_content(path).await.unwrap(), "disk");
+    assert!(cold.swap_recovered(path), "precondition: recovered from its marker");
+
+    assert!(cold.settle_if_disk_matches(path).await.unwrap());
+    assert!(!marker(&cold, path));
+    cold.create_or_replace(path, "next", PrincipalId::system()).await.unwrap();
+    cold.mark_dirty(path).unwrap();
+    cold.flush_one(path).await.unwrap();
+    assert_eq!(vfs.read_all(p(path)).await.unwrap(), b"next");
+}
+
 #[tokio::test]
 async fn a_cold_recovery_with_a_matching_row_records_no_divergence() {
     let (vfs, blocks, db, cache) = setup().await;

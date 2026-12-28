@@ -1,5 +1,5 @@
 //! Editor registers: each character's vi text registers, one row per
-//! register (`docs/vi.md`, "A kernel-owned register store").
+//! register (`docs/input.md`, "The vi editor and registers").
 
 use super::*;
 use kaijutsu_types::editor::{RegisterShape, RegisterText};

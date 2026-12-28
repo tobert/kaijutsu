@@ -20,6 +20,8 @@ pub mod policy_admin;
 pub mod resources_builtin;
 pub mod shell;
 pub mod shell_check;
+#[cfg(test)]
+mod steward_config;
 pub mod tasks;
 pub mod tool_search;
 pub mod turn;

@@ -36,10 +36,13 @@ Current state (`crates/kaijutsu-kernel/src/runtime/worker.rs`):
 
 Target design:
 
-1. **Move daemon loops off pool admission.** Run
+1. **Move daemon loops off pool admission while keeping fair delivery.** Run
    `approval_resume::run_delivery` on its own dedicated supervised task rather
-   than permanently holding a pool permit.
-2. **Partition admission into three classes** (keeping `RuntimeSlot`'s opaque
+   than permanently holding a pool permit, preserving its bounded fair delivery
+   behavior (`approval_resume.rs:1179-1198`).
+2. **Preserve worker re-entry (`worker.rs:335-374`).** A parent task awaiting a
+   child must never deadlock trying to reacquire a saturated pool permit.
+3. **Partition admission into three classes** (keeping `RuntimeSlot`'s opaque
    reserve-before-commit wrapper so callers like `beat.rs` retain atomic
    admission semantics):
    - **`Turn`:** long-lived autonomous or interactive inference leases; bounded
@@ -76,9 +79,11 @@ Target design:
   `fork`, `attach`, `drift`), it enqueues the child run as a top-level `Burst`
   task and awaits a lightweight `oneshot` settlement receipt (instead of nesting
   a second `EmbeddedKaish` interpreter future on the parent stack).
-- Carry `rc_depth` inside `Invocation` so `MAX_RC_DEPTH = 4` remains enforced
-  across queued hops (and extends naturally across kernels in
-  [`opposed-mirrors.md`](opposed-mirrors.md)).
+- Preserve the invoking `KjCaller`, cancellation token, and existing
+  `Invocation.rc_depth` across queued hops rather than minting a synthetic
+  system caller (`rc_lifecycle.rs:19-46`). `MAX_RC_DEPTH = 4` remains enforced
+  locally and informs cross-kernel causal budgets in
+  [`opposed-mirrors.md`](opposed-mirrors.md).
 
 ## Offloading blocking work from `beat-scheduler`
 
@@ -107,10 +112,12 @@ Target design:
 2. **Pre-staged render cues:** Stage `RenderCue` payloads (via `PREPARE_MIME`
    and a small warm ring buffer) off-thread ahead of commit deadlines so
    `publish_render_cues` performs zero disk I/O on the beat tick.
-3. **Zero-lock `transport_env`:** Maintain a bounded in-memory 8-phrase
-   `$HEARD` ring per track updated when cells commit, and cache the performer
-   `PrincipalId` on `Attachment`. A `tick` reads zero full `BlockStore`
-   snapshots and acquires zero `KernelDb` locks.
+3. **Zero-lock `transport_env` and off-clock admission:** Maintain a bounded
+   in-memory 8-phrase `$HEARD` ring per track updated when cells commit, and
+   cache the performer `PrincipalId` on `Attachment`. Move
+   `beat.rs:1661`'s call into `runtime/admission.rs:117-119` (which locks
+   `KernelDb`) off the clock loop as well. A `tick` reads zero full
+   `BlockStore` snapshots and acquires zero `KernelDb` locks.
 4. **Drop-safe bounded command ingress:** Replace unbounded `BeatRequest`
    channels with bounded channels carrying explicit backpressure metrics.
 
@@ -128,45 +135,46 @@ for the life of a playing track:
 
 Fix: add `committed_base: usize` and `failure_base: usize` offsets so old
 entries trim past a fixed retention window without breaking
-`MaterializeCursor.high_water` or `failure_water` (reporting an explicit gap
-if a consumer falls behind the window). Evict `Timeline.cas` entries once
-materialization confirms durable CAS storage and no pending `UseLastGood`
-fallback references the hash.
+`MaterializeCursor.high_water` or `failure_water`. Pin RAM-only `Timeline.cas`
+bytes and require ordered materialization acknowledgments (including partial
+siblings, `hyoushigi/mod.rs:363-413, 441-493`) before trimming; surface a
+lagging materialization gap as an explicit error rather than silent recovery.
 
-### 2. Non-poisoning `BlockStore` failure recovery (`crates/kaijutsu-kernel/src/block_store.rs`)
+### 2. Failed-commit rollback folded into the `storage.md` cutover (`crates/kaijutsu-kernel/src/block_store.rs`)
 
 Today, if `journal_op` fails after `mutate(entry)` has already modified RAM
-(`block_store.rs:1341-1350`), `entry.poisoned = true` stays latched until a
+(`block_store.rs:1335-1355`), `entry.poisoned = true` stays latched until a
 full server restart, wedging that context for every caller.
 
-Fix: on a failed SQLite commit, reload that single `ContextId` document from
-committed database rows (or apply `mutate` against a copy-on-write clone
-swapped in only after commit succeeds) and return the error for that one call.
-Also resolve the single `Mutex<KernelDb>` contention hot path by completing the
-[`storage.md`](storage.md) cutover (no clean-read file documents, `buffers.db`,
-blocks as SQL rows, and pull-based `readText`).
+Steps 1–4 of [`storage.md`](storage.md) are already on `main`. Fold
+single-context failed-commit rollback and companion-row atomicity into the
+remaining SQL-row cutover (reloading committed rows or applying copy-on-write
+state swapped in only after SQLite commit succeeds) rather than patching the
+retiring `journal_op` path separately in Wave 4.
 
 ### 3. Artifact-scoped CAS boundaries and retention
 
-[`artifacts.md`](artifacts.md) separates immutable byte storage (`kaijutsu-cas`)
-from named `Artifact` records, origins, annotations, and collections in
-`kernel.db`. Pair that separation with two system-wide contracts:
+[`artifacts.md`](artifacts.md) defines one unified model: **immutable
+revisions, private by default, explicit this-revision and forward shares, and
+independent ask and `Keep` pins**. Enforce `revision × reader × operation`
+uniformly across bytes, metadata, listings, `/v/cas` shell reads, SFTP
+(`sftp.rs`), RPC `Vfs` (`rpc.rs`), caches, and exports — a BLAKE3 digest is
+never bearer authority.
 
-**Access scopes (Ring 1–2 boundary over bytes, not just metadata):**
+Treat scopes as **grant presets** (not automatic supervisor-tree access):
 
-A private metadata row cannot protect a broadly readable hash. Enforce one
-artifact access check uniformly across `kj artifact`, `kj cas`, `/v/cas` shell
-reads, SFTP (`sftp.rs`), and RPC `Vfs` (`rpc.rs`):
-
-| Scope | Who may read | Primary use |
+| Preset | Default readers granted | Primary use |
 |---|---|---|
 | `context` | Owning context, its performer, and its `OwnerUserKey` | Draft renders, truncated shell spills, private working notes |
-| `supervisor_tree` | Contexts sharing the same subordinate tree under one supervisor | Patches and build outputs exchanged between `coder`, `reviewer`, and `kaishd` without granting `operator` |
+| `supervisor_tree` | Explicit preset sharing revisions among named roles under one supervisor | Patches and build outputs exchanged between `coder`, `reviewer`, and `kaishd` without granting `operator` |
 | `track` | Performers and observers attached to that track (plus owner) | `KJ_LISTEN` audio renders and rehearsal score clips |
 | `collection` | Principals granted read access to the named collection | Curated sound libraries with multi-model annotations |
 | `house` | All authenticated characters with `reads_cas = true` | Shared SoundFonts, shipped reference assets |
 
-**Retention classes and mark-and-sweep GC:**
+Land this authorization contract *before* private `kaishd` transfers or
+guardian-evidence sharing (keeping early staging on shareable fixtures).
+
+**Retention classes and pin-safe mark-and-sweep GC:**
 
 | Class | Examples | Lifetime |
 |---|---|---|
@@ -176,11 +184,10 @@ reads, SFTP (`sftp.rs`), and RPC `Vfs` (`rpc.rs`):
 | `library` | Curated sound libraries, SoundFonts, named collections | Durable until explicitly removed by a person |
 
 Run deterministic mark-and-sweep GC (`kj cas gc --dry-run` first, then scheduled
-on the `Background` pool): walk live roots (`artifacts` by retention rule,
-`council_evidence`, retained `blocks` media hashes, and active `Timeline`
-references), and delete unreferenced objects older than a staging grace window.
-Compact `cas_reads` rows past the raw audit window into hourly rollups by
-`(character, route, allowed)`.
+on the `Background` pool): respect **every** alias, independent ask/`Keep` pin,
+active staging object, and concurrent publication, plus retained `blocks` media
+hashes and active `Timeline` references. Compact `cas_reads` rows past the raw
+audit window into hourly rollups by `(character, route, allowed)`.
 
 ## Operational weather and ambient presence
 
@@ -192,14 +199,18 @@ transitions, and asks opening or resolving.
 Harness those signals as subtle ambient presence so a person can *hear* the
 system working without polling dashboards:
 
-1. **Zero-lock `SystemWeather` aggregator** sampling existing sensors every
-   1–2 s (no new storage tables):
-   - `KernelHudStore` (`crates/kaijutsu-kernel/src/hud.rs`): active turns,
-     aggregate `tps`, median/p95 `ttft_ms`, in-flight `judging` calls.
+1. **Zero-lock, off-clock `SystemWeather` aggregator** sampling existing
+   sensors every 1–2 s off the beat thread (no new storage tables), publishing
+   **stale-aware, privacy-filtered** snapshots that exclude labels and metadata
+   from `isolated-*` and private assist contexts:
+   - `KernelHudStore` (`crates/kaijutsu-kernel/src/hud.rs:18-36`): aggregate
+     across visible per-context HUD entries (active turns, aggregate `tps`,
+     median/p95 `ttft_ms`, in-flight `judging` calls).
    - `ConfinementHandle::snapshot_telemetry()`
-     (`crates/kaijutsu-confinement/src/lib.rs:101`): `service/` vs `exec/` CPU
-     deltas, memory usage, `psi_cpu_some_avg10` / `psi_io_some_avg10`,
-     `pids_current`.
+     (`crates/kaijutsu-confinement/src/lib.rs:248-260`): **local** cgroup
+     slice reads (`service/` vs `exec/` CPU deltas, memory usage,
+     `psi_cpu_some_avg10` / `psi_io_some_avg10`, `pids_current`), kept distinct
+     from remote `kaijutsu-kaishd` provider heartbeats.
    - Sequencer and ledger health: `KernelDb` lock wait p95, `RuntimePool` queue
      depth per class (`Turn` / `Burst` / `Background`), pending asks, and
      recent commits/rotations.

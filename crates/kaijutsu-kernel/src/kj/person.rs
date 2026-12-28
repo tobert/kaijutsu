@@ -110,6 +110,7 @@ const VERBS: &[(&str, Rule)] = &[
     ("context demote", Rule::Open),
     ("context pause", Rule::Open),
     ("context resume", Rule::Open),
+    ("context wake-cancel", Rule::Open),
     ("context retag", Rule::Open),
     ("context hydrate", Rule::Open),
     ("context control add", Rule::Open),
