@@ -331,20 +331,14 @@ fn shell_tool_result(envelope: &ShellEnvelope, structured: bool) -> CallToolResu
     result
 }
 
-/// What a model reads from a `shell` call: the command's structured `data`
-/// as JSON when it has some, otherwise its stdout (and `[stderr]` and
+/// What a model reads from a `shell` call: its stdout (and `[stderr]` and
 /// stderr), then one bracketed line for anything the caller must act on: a
 /// status other than done, an operation or ask to collect, a warning, an
-/// error, truncated output, a changed cwd. Data that is only stdout split
-/// into lines is text, and a background receipt's data is not output.
+/// error, truncated output, a changed cwd. As in the in-kernel `shell`
+/// (`ShellEnvelope::model_text`), `data` is never shown; `--json` prints it.
 fn shell_text(envelope: &ShellEnvelope) -> String {
     let pending = matches!(envelope.status, ShellStatus::Running | ShellStatus::Waiting);
-    let data = envelope.data.as_ref().filter(|data| !pending && !is_text_lines(data));
-    let body = match data {
-        Some(data) => data.to_string(),
-        None => envelope.stdout.clone(),
-    };
-    let mut out = kaijutsu_types::shell_envelope::join_streams(&body, &envelope.stderr);
+    let mut out = kaijutsu_types::shell_envelope::join_streams(&envelope.stdout, &envelope.stderr);
 
     let mut notes = Vec::new();
     if envelope.status != ShellStatus::Done {
@@ -383,18 +377,6 @@ fn shell_text(envelope: &ShellEnvelope) -> String {
         out.push_str("(no output)");
     }
     out
-}
-
-/// Whether `data` is only text lines (`[{"TEXT": ...}, ...]`), which says
-/// nothing stdout does not.
-fn is_text_lines(data: &serde_json::Value) -> bool {
-    match data {
-        serde_json::Value::Null => true,
-        serde_json::Value::Array(items) => items.iter().all(|item| {
-            item.as_object().is_some_and(|o| o.len() == 1 && o.get("TEXT").is_some_and(serde_json::Value::is_string))
-        }),
-        _ => false,
-    }
 }
 
 /// Declared result shape for `shell` (`Tool.outputSchema`) on a scripted
@@ -2849,20 +2831,19 @@ mod tests {
         ShellEnvelope::new(status)
     }
 
-    /// Structured data is what a command meant: shown as JSON in place of
-    /// its text. Data that is only stdout split into lines is not.
+    /// A model reads the command's text. Structured data neither replaces it
+    /// nor follows it; `--json` prints the data as stdout.
     #[test]
-    fn content_shows_structured_data_as_json_and_text_lines_as_text() {
+    fn content_shows_the_text_and_never_the_structured_data() {
         let mut env = envelope(ShellStatus::Done);
         env.exit_code = Some(0);
         env.stdout = "a  live\n".into();
         env.data = Some(serde_json::json!([{"id": "01a2", "live": true}]));
-        assert_eq!(shell_text(&env), r#"[{"id":"01a2","live":true}]"#);
-
-        env.data = Some(serde_json::json!([{"TEXT": "a  live"}]));
-        assert_eq!(shell_text(&env), "a  live\n", "text lines fall back to the text");
+        assert_eq!(shell_text(&env), "a  live\n");
         env.data = None;
         assert_eq!(shell_text(&env), "a  live\n");
+        env.stdout = r#"[{"id":"01a2","live":true}]"#.into();
+        assert_eq!(shell_text(&env), env.stdout, "what `--json` prints is the text");
     }
 
     /// A failure says so after the output, with stderr marked.

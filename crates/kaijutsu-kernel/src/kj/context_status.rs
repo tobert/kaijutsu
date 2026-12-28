@@ -17,8 +17,8 @@
 //! foreign-caller, or wrong-scope tokens fail loudly. With `--json`, delta
 //! output returns `{"cursor","baseline","unchanged","changed","rows"}`; on an
 //! unchanged result `rows` reflects current state while `cursor` stays at the
-//! older baseline. Without `--json`, delta output omits `[data]` but plain
-//! status keeps it. `--wait` pins the canonical scope and effective subject
+//! older baseline. Without `--json`, delta output carries no `.data`; plain
+//! status always does. `--wait` pins the canonical scope and effective subject
 //! once at admission and re-reads status directly from those pinned IDs.
 
 use std::collections::{HashMap, HashSet};
@@ -1619,7 +1619,7 @@ mod tests {
         assert!(first.message().starts_with("[baseline]"), "{}", first.message());
         assert!(first.message().contains("worker-a"), "{}", first.message());
         assert!(first.message().contains(&worker.short()), "{}", first.message());
-        // --delta omits the raw [data] mirror unless --json is passed.
+        // --delta carries no `.data` unless --json is passed.
         assert!(matches!(first, KjResult::Ok { data: None, .. }), "{first:?}");
 
         let second = d
@@ -1794,7 +1794,7 @@ mod tests {
         assert!(!filled.message().contains("[baseline]"), "{}", filled.message());
 
         // Plain status keeps the legacy line format (0-decimal fill) and the
-        // [data] array with the raw percentage.
+        // `.data` array with the raw percentage.
         let plain = d.dispatch(&[s("context"), s("status"), target.clone()], &caller).await;
         assert!(plain.is_ok(), "{}", plain.message());
         let line = plain.message().lines().next().unwrap_or("");

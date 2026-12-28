@@ -1461,12 +1461,12 @@ async fn a_model_tool_call_preserves_the_shell_projection() {
     let named = kernel.blocks().get_block_snapshot(context, &named).unwrap().unwrap();
     assert_eq!((named.kind, named.tool_name.as_deref()), (kaijutsu_types::BlockKind::ToolCall, Some("envelope")));
     assert!(!result.is_error);
-    // The model reads the clean output with the facts rendered below it;
-    // `data` the output does not show is one (`ShellEnvelope::model_text`).
-    assert_eq!(result.content, "red\n[data] {\"phase\":3}");
+    // The model reads the clean output. `data` stays in the record
+    // (`ShellEnvelope::model_text`).
+    assert_eq!(result.content, "red");
     let block = kernel.blocks().get_block_snapshot(context, &anchor).unwrap().unwrap();
     assert_eq!(block.content, "red");
-    assert_eq!(block.model_content.as_deref(), Some(result.content.as_str()));
+    assert_eq!(block.model_content, None, "output equal to content is stored once");
     let record = ShellEnvelope::from_tool_result(block.shell_envelope.as_deref().unwrap()).unwrap();
     assert_eq!(record.data, Some(serde_json::json!({"phase": 3})));
     assert_eq!(record.stdout, "", "the record does not store the output a second time");
