@@ -46,9 +46,6 @@ pub(crate) struct StreamTracker {
     ctx_notify: DashMap<ContextId, Arc<Notify>>,
     flush_notify: Arc<Notify>,
     flush_scheduled: AtomicBool,
-    /// Serializes read-`flushed_byte_len` -> SQL write -> `set_flushed_byte_len`
-    /// across concurrent background flushers, structural flushes, and fork copies.
-    flush_mu: parking_lot::Mutex<()>,
 }
 
 impl Default for StreamTracker {
@@ -66,7 +63,6 @@ impl Default for StreamTracker {
             ctx_notify: DashMap::new(),
             flush_notify: Arc::new(Notify::new()),
             flush_scheduled: AtomicBool::new(false),
-            flush_mu: parking_lot::Mutex::new(()),
         }
     }
 }
@@ -340,13 +336,17 @@ impl BlockStore {
     /// Flush every pending streamed tail for `context_id` into `block_chunks`
     /// using the caller's optional DB guard (called ahead of structural
     /// mutations so `blocks.char_len` and `block_chunks` stay consistent).
+    ///
+    /// Strict lock order: `documents` -> `db` -> `stream_tracker.blocks`.
+    /// Serializing `(expected_gen, flushed_byte_len)` read + SQL append +
+    /// `set_flushed_byte_len` under `db.lock()` prevents double-appends and
+    /// stale tails without introducing a separate mutex.
     pub(crate) fn flush_context_stream_chunks(
         &self,
         context_id: ContextId,
         entry: &super::DocumentEntry,
         supplied_db: Option<&crate::kernel_db::KernelDb>,
     ) {
-        let _flush_guard = self.stream_tracker.flush_mu.lock();
         let dirty = self.stream_tracker.take_dirty_for_context(context_id);
         if dirty.is_empty() {
             return;
@@ -390,13 +390,14 @@ impl BlockStore {
     }
 
     /// Flush all pending streamed chunks across every context without holding
-    /// any `DashMap` guard across blocking SQLite calls, serialized under
-    /// `flush_mu` so concurrent flushers cannot double-append a tail.
+    /// any `DashMap` guard across blocking SQLite calls. Strict lock order is
+    /// `documents` (released before SQLite) -> `db` -> `stream_tracker.blocks`.
+    /// Two concurrent flushers serialize on `db.lock()` and re-check
+    /// `(expected_gen, flushed_byte_len)` inside it so tails are written once.
     pub fn flush_all_stream_chunks(&self) -> usize {
-        let _flush_guard = self.stream_tracker.flush_mu.lock();
         self.stream_tracker.clear_flush_scheduled();
         let dirty = self.stream_tracker.take_all_dirty();
-        let mut pending: Vec<(ContextId, BlockId, String, usize, usize, u64)> = Vec::new();
+        let mut pending: Vec<(ContextId, BlockId, String, u64)> = Vec::new();
         for (context_id, block_id) in dirty {
             let Some(entry) = self.documents.get(&context_id) else {
                 continue;
@@ -410,31 +411,34 @@ impl BlockStore {
                 continue;
             };
             let (generation, _, _) = self.stream_tracker.metrics(&block_id, snap.content.len());
-            let flushed = self
-                .stream_tracker
-                .flushed_byte_len(&block_id)
-                .unwrap_or(0)
-                .min(snap.content.len());
-            if flushed < snap.content.len() {
-                let tail = snap.content[flushed..].to_string();
-                let char_len = snap.content.chars().count();
-                let new_len = snap.content.len();
-                pending.push((context_id, block_id, tail, char_len, new_len, generation));
-            }
+            pending.push((context_id, block_id, snap.content, generation));
         }
         let mut flushed_count = 0;
         let Some(handle) = self.db.as_ref() else {
             return 0;
         };
-        for (context_id, block_id, tail, char_len, new_len, expected_gen) in pending {
-            // Skip if `replace_text`/`bump_gen` replaced the block since snapshot.
+        for (context_id, block_id, content, expected_gen) in pending {
+            let db = handle.lock();
+            // Re-check generation and flushed offset strictly inside `db.lock()`
+            // so concurrent flushers never double-append and `replace_text`
+            // never lets a stale tail land after it.
             let current_gen = self.stream_tracker.blocks.get(&block_id).map(|e| e.generation);
             if current_gen != Some(expected_gen) {
                 continue;
             }
-            match handle.lock().flush_stream_chunk(context_id, &block_id, &tail, char_len) {
+            let flushed = self
+                .stream_tracker
+                .flushed_byte_len(&block_id)
+                .unwrap_or(0)
+                .min(content.len());
+            if flushed >= content.len() {
+                continue;
+            }
+            let tail = &content[flushed..];
+            let char_len = content.chars().count();
+            match db.flush_stream_chunk(context_id, &block_id, tail, char_len) {
                 Ok(()) => {
-                    self.stream_tracker.set_flushed_byte_len(&block_id, new_len);
+                    self.stream_tracker.set_flushed_byte_len(&block_id, content.len());
                     flushed_count += 1;
                 }
                 Err(error) => {
@@ -761,5 +765,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(resp.slices.len(), 1, "byte cap must stop before exceeding MAX_READ_TEXT_BYTES");
+    }
+
+    #[tokio::test]
+    async fn flush_all_stream_chunks_and_accept_do_not_deadlock() {
+        let (_dir, db, store, ctx, block) = rig();
+        let store = Arc::new(store);
+        let done = Arc::new(AtomicBool::new(false));
+        let flusher_store = store.clone();
+        let flusher_done = done.clone();
+        let flusher = std::thread::spawn(move || {
+            while !flusher_done.load(Ordering::Relaxed) {
+                let _ = flusher_store.flush_all_stream_chunks();
+                std::thread::yield_now();
+            }
+            let _ = flusher_store.flush_all_stream_chunks();
+        });
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..80 {
+                writer_store.append_stream_text_as(ctx, &block, &format!("{i},"), None).unwrap();
+                if i % 10 == 0 {
+                    writer_store.set_summary(ctx, &block, format!("s{i}")).unwrap();
+                }
+            }
+            writer_store.set_status(ctx, &block, Status::Done).unwrap();
+        });
+        writer.join().unwrap();
+        done.store(true, Ordering::Relaxed);
+        flusher.join().unwrap();
+
+        let expected: String = std::iter::once("a".to_string())
+            .chain((0..80).map(|i| format!("{i},")))
+            .collect();
+        let rows = db.lock().read_block_rows(ctx).unwrap();
+        assert_eq!(rows.live[0].content, expected, "concurrent flusher must not drop or double-append chunks");
     }
 }

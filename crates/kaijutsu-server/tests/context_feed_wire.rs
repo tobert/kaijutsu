@@ -468,11 +468,9 @@ fn a_released_feed_does_not_end_the_session_or_other_feeds() {
     });
 }
 
-/// The classification survives the wire: an append arrives as a suffix, not as
-/// a whole-text replace. Asserted on the delivery itself rather than through
-/// the mirror, because the mirror would produce identical text either way —
-/// and shipping the whole block per token is the bandwidth regression the feed
-/// exists to avoid.
+/// Non-streaming appends (`kj block append`, MCP `block_append`, drafts)
+/// cross the wire change feed as `TextReplaced` now that `textAppended` is
+/// retired in wire v7; live model streams pull tails via `readText`.
 #[test]
 fn an_append_crosses_the_wire_as_a_suffix() {
     run_local(|| async {

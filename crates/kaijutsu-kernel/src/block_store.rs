@@ -536,19 +536,13 @@ impl BlockStore {
         *self.principal_id.write() = principal_id;
     }
 
-    /// Insert `row` via `db.insert_document`, reconciling the typed conflict
-    /// variant `create_document` can see.
-    ///
-    /// - `Ok(())` — inserted cleanly.
-    /// - `DuplicateDocument` — a row already exists at this `document_id`.
-    ///   Read it back and compare against `row`: if `doc_kind`,
     /// Decide whether the row already persisted at `id` is the same document
     /// `row` describes. `Ok(())` is the benign already-in-DB-not-in-memory
     /// recovery; `DocumentDiverged` means a different document is squatting
-    /// this id, and a replay error that its stored history is damaged. Neither
-    /// may be written to. Shared by
-    /// `insert_or_reconcile_document` and `create_document_with_block`, which
-    /// reach the same conflict from a plain insert and from a transaction.
+    /// this id, and `UnreadableRow` that its stored rows are damaged. Neither
+    /// may be written to. Shared by `create_document_in_workspace` and
+    /// `create_document_with_block`, which reach the same conflict from a
+    /// plain insert and from a transaction.
     fn reconcile_persisted_document(
         db: &KernelDb,
         id: ContextId,
