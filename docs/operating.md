@@ -126,7 +126,7 @@ kaijutsu-server list-keys
 ```
 
 An enrolled key may run only: `session attach`, `context create <own>`,
-`character show <own>`, `session show|list` (own bindings only), and
+`character show <own>`, `session show|list` (`session` verbs reach own bindings only), and
 `context archive <full-id> --confirm` (own context under that owner). Everything
 else there is refused. `remove-key`, `add-key --rebind`, or `set-key-role`
 ends enrollment.

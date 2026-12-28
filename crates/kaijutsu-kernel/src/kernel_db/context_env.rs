@@ -173,6 +173,26 @@ impl KernelDb {
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
     }
 
+    /// The variables a shell built for `context_id` exports: the stored rows
+    /// less [`crate::invocation::SHELL_VARS`], which the kernel sets for each
+    /// command. [`Self::set_context_env`] refuses those names, but an older
+    /// database can hold them; such a row stays stored.
+    pub(crate) fn get_context_exports(&self, context_id: ContextId) -> KernelDbResult<Vec<ContextEnvRow>> {
+        let mut rows = self.get_context_env(context_id)?;
+        rows.retain(|row| {
+            let reserved = crate::invocation::SHELL_VARS.contains(&row.key.as_str());
+            if reserved {
+                tracing::warn!(
+                    context = %context_id,
+                    key = %row.key,
+                    "not exporting a stored variable that the kernel sets for each command"
+                );
+            }
+            !reserved
+        });
+        Ok(rows)
+    }
+
     /// Delete a single environment variable. Returns true if it existed.
     pub fn delete_context_env(&self, context_id: ContextId, key: &str) -> KernelDbResult<bool> {
         let deleted = self.conn.execute(
