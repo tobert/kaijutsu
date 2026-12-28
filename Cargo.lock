@@ -4435,6 +4435,7 @@ dependencies = [
  "pulldown-cmark",
  "serde_json",
  "strum",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
