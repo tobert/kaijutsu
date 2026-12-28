@@ -1033,6 +1033,9 @@ CREATE TABLE dirty_file_buffers (
     dirtied_at        INTEGER NOT NULL
         DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
+CREATE TABLE dismissed_held_drifts (
+    block_id TEXT NOT NULL PRIMARY KEY
+);
 CREATE TABLE doc_snapshots (
     document_id BLOB    NOT NULL PRIMARY KEY,
     seq         INTEGER NOT NULL,
@@ -1665,6 +1668,8 @@ INSERT INTO council_reviewer_skips VALUES(X'01010101010101010101010101010101', 1
 INSERT INTO council_reviewer_skips VALUES(X'02020202020202020202020202020202', 2, X'02020202020202020202020202020202', 'character_name-2');
 INSERT INTO dirty_file_buffers VALUES('path-1', X'01010101010101010101010101010101', 1, 1);
 INSERT INTO dirty_file_buffers VALUES('path-2', X'02020202020202020202020202020202', 2, 2);
+INSERT INTO dismissed_held_drifts VALUES('block_id-1');
+INSERT INTO dismissed_held_drifts VALUES('block_id-2');
 INSERT INTO doc_snapshots VALUES(X'01010101010101010101010101010101', 1, 1, X'01010101010101010101010101010101', 1);
 INSERT INTO doc_snapshots VALUES(X'02020202020202020202020202020202', 2, 2, X'02020202020202020202020202020202', 2);
 INSERT INTO documents VALUES(X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'doc_kind-1', 'language-1', 'path-1', 1, X'01010101010101010101010101010101', 1, 1);
@@ -1843,6 +1848,8 @@ CREATE INDEX idx_approval_board_posts_block
 CREATE INDEX idx_approval_changes_generation ON approval_changes(generation);
 CREATE INDEX idx_approval_console_proposals_assist
     ON approval_console_proposals(assist_ctx);
+CREATE INDEX idx_approval_drift_blocks_block
+    ON approval_drift_blocks(block_id);
 CREATE INDEX idx_approval_rule_families_active
     ON approval_rule_families(family_key) WHERE revoked_at IS NULL;
 CREATE INDEX idx_approval_rules_active

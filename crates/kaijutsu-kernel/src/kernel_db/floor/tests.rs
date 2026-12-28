@@ -176,6 +176,24 @@ fn a_database_without_reply_wakes_gains_an_empty_indexed_table() {
     }
 }
 
+#[test]
+fn a_database_without_dismissal_records_gains_an_empty_table_and_a_drift_lookup_index() {
+    for sql in [FLOOR, include_str!("floor_upgraded.sql")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        load(&path, sql);
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch("DELETE FROM dismissed_held_drifts").unwrap();
+        let expected = kept(&raw);
+        raw.execute_batch("DROP TABLE dismissed_held_drifts; DROP INDEX idx_approval_drift_blocks_block").unwrap();
+        drop(raw);
+        drop(KernelDb::open(&path).unwrap());
+        let after = Connection::open(&path).unwrap();
+        assert_eq!(kept(&after), expected);
+        assert_eq!(strings(&after, "SELECT name FROM pragma_index_info('idx_approval_drift_blocks_block')"), ["block_id"]);
+    }
+}
+
 /// Changes to `floor.sql` that put it below the floor, and why each is.
 const BELOW: &[(&str, &str)] = &[
     (include_str!("below/missing_marker.sql"), "the floor marker schema-floor-v1 is missing"),

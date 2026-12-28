@@ -1019,6 +1019,9 @@ CREATE TABLE documents (
     created_at   INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
     created_by   BLOB NOT NULL
 , version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0), rows_written INTEGER NOT NULL DEFAULT 0 CHECK (rows_written IN (0, 1)));
+CREATE TABLE dismissed_held_drifts (
+    block_id TEXT NOT NULL PRIMARY KEY
+);
 CREATE TABLE drift_deliveries (
     context_id  BLOB    NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
     sender      BLOB    NOT NULL,
@@ -1470,6 +1473,8 @@ CREATE INDEX idx_approval_board_posts_block
     ON approval_board_posts(block_id);
 CREATE INDEX idx_approval_console_proposals_assist
     ON approval_console_proposals(assist_ctx);
+CREATE INDEX idx_approval_drift_blocks_block
+    ON approval_drift_blocks(block_id);
 CREATE INDEX execution_notifications_pending
     ON execution_notifications(kind, source_id)
     WHERE block_id IS NULL AND suppressed_reason IS NULL;

@@ -4270,6 +4270,9 @@ impl BlockStore {
             }
             Ok((ops, events, record_delivery.then(|| entry.next_accepted_seq())))
         }, |db, &delivery_seq| {
+            // A dismissal without an ask would otherwise look like a manual
+            // exclusion once the context is no longer a console.
+            if !release { db.record_held_drift_dismissal(block_id)?; }
             if let Some(delivery_seq) = delivery_seq { db.record_drift_delivery(*block_id, delivery_seq)?; }
             Ok(())
         }).map(|_| ())
