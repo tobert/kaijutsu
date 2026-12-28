@@ -16,25 +16,26 @@ kaish and kaibo compatibility promises. Treat unexpected edits as another
 player's work. Coordinate overlapping changes. Working on `main` is normal;
 use worktrees under `~/src/wt/` for PRs.
 
-Give Terra/Hydrogen bounded, well-defined tasks and Sol ambiguous ones. Use
-Kaibo for review, DeepSeek directly for bulk work, cheap models for probes,
-OpenRouter for comparisons. Spend hosted GPT sol-tier deliberately. Ask Amy
-before posting publicly or to repos we don't own.
+Give Terra/Helium/Hydrogen bounded, well-defined tasks and Sol/Carbon/Astra
+ambiguous ones. Use Kaibo for review, DeepSeek directly for bulk work, cheap
+models for probes, OpenRouter for comparisons. Spend hosted GPT sol/astra-tier
+deliberately. Ask Amy before posting publicly or to repos we don't own.
 
 ## Find the existing mechanism
 
-Crates live under `crates/`; names below omit `kaijutsu-` except `approval-ledger`.
+Crates live under `crates/`; names below omit `kaijutsu-` except
+`approval-ledger` and `claude-code-peer`.
 
 | Need | Start here | Contract |
 |---|---|---|
-| SSH identity, RPC, reconnect | `server` (`auth.db`, `rpc.rs`), `client` (`ActorHandle`, outboxes, subscriptions), `types`, `kaijutsu.capnp` | Cap'n Proto over `kaijutsu-rpc`; the kernel calls clients back only on subscription feeds (editor pop-ups ride `EditorEvents.onEditorOpen`) and `AudioNodeCommands` |
-| Fork, drift, ping, boards, rotation, shadows | `kernel` (`kj/`, `KernelDb`, block store, hydration) | `docs/contexts.md` |
+| SSH identity, RPC, reconnect | `server` (`auth.db`, `rpc.rs`), `client` (`ActorHandle`, outboxes, subscriptions), `wire`, `types`, `kaijutsu.capnp` | `docs/ssh-subsystems.md`; Cap'n Proto over `kaijutsu-rpc`; the kernel calls clients back only on subscription feeds (editor pop-ups ride `EditorEvents.onEditorOpen`) and `AudioNodeCommands` |
+| Fork, drift, ping, actors, boards, rotation, shadows | `kernel` (`kj/`, `KernelDb`, block store, hydration) | `docs/contexts.md`, `docs/board.md` |
 | Characters, loadouts, prompts | `kernel` (`authority.rs`, `mcp/`, `rc/`), `assets/defaults/rc/` | `docs/character.md`, `docs/character-authority.md`, `docs/rc.md`, `docs/tools.md` |
 | Approval, guardians, replay | `approval-ledger`, `kernel` (`council/`, broker hooks), `council` | `docs/approval-identity.md`, `docs/luna.md` |
-| Shell, background work | `kernel` (`runtime/context_shell.rs`, embedded kaish, jobs, durable receipts) | `docs/shell-envelope.md` |
-| Files, mounts, binary media | `kernel` (`vfs/`, `file_tools/`), `cas`, `index`, `server` SFTP | `/r` serves session-scoped, read-only reverse SFTP shares; see `client/src/share_server.rs` |
-| Interactive clients and bridges | `tui` (ratatui), `xr` (VR-first headset client), `editor` (vi), `present`, `viz`, `mcp` (stdio and hooks), `acp` (agent over stdio) | `docs/input.md`, `docs/xr.md` |
-| Beats, watches, scores, MIDI | `server/src/beat.rs`, `hyoushigi`, `abc`, `audio`, `audio-runtime` | `docs/time.md`, `docs/audio-io.md` |
+| Shell, background work | `kernel` (`runtime/context_shell.rs`, embedded kaish, jobs, durable receipts), `kaishd`, `confinement` | `docs/shell-envelope.md`, `docs/kaishd.md` |
+| Files, mounts, binary media | `kernel` (`vfs/`, `file_tools/`, `buffers.db`), `cas`, `index`, `server` SFTP | `docs/storage.md`; `/r` serves session-scoped, read-only reverse SFTP shares (`client/src/share_server.rs`) |
+| Interactive clients and bridges | `tui` (ratatui), `xr` (VR-first headset client), `android-core`, `editor` (vi), `present`, `viz`, `notify`, `mcp` (stdio and hooks), `acp` (agent over stdio), `claude-code-peer` (`PROTOCOL.md`) | `docs/input.md`, `docs/artifacts.md`, `docs/xr.md`, `docs/android.md`, `docs/acp-sidecar.md` |
+| Beats, watches, scores, MIDI | `server/src/beat.rs`, `hyoushigi`, `abc`, `audio`, `audio-runtime` | `docs/time.md`, `docs/audio-io.md`, `docs/engraving.md`, `docs/musician.md` |
 
 ## Invariants
 
@@ -61,7 +62,8 @@ Crates live under `crates/`; names below omit `kaijutsu-` except `approval-ledge
   Once latched, a missing or invalid file grants nothing. Capabilities do not
   isolate programs sharing a Unix account.
 - **Execution.** `EmbeddedKaish` owns `ExternalExec` policy. Configured MCP
-  stdio launch via `rmcp` is the exception. Discuss new `Command::new` or
+  stdio launch via `rmcp`, `kaijutsu-acp sidecar`, and `kaishd`/`confinement`
+  are the sanctioned subprocess paths. Discuss new `Command::new` or
   `/bin/sh -c` paths first. Disk owns file content; respect generations and swaps.
 - **Time.** Resolver start and poll must not block the beat path. Admit slow
   work off that path. Keep coordination, inference and hardware timing separate.
@@ -85,12 +87,13 @@ process-wide resources, need a separate `[[test]]` with a reason in `Cargo.toml`
 Check for competing builds on the same target. Report evidence, uncertainty
 and untested paths. Fail loudly on invalid assumptions.
 
-Edit defaults in `assets/defaults/`. `/config` groups host-backed rc, kernel,
-client and MIDI mounts (`--config-root`, `mounts.toml`, `--mount`). Inspect
-with `kj config list` and `kaijutsu-server rc reseed --diff` before deployment.
-Reseed preserves local differences unless forced; it doesn't update
-`/config/kernel`. Stored instruction edits affect the next turn; rc edits affect
-future lifecycle runs. See `docs/operating.md` before touching a live service.
+Edit defaults in `assets/defaults/`. `/config` groups host-backed rc, skills,
+kernel, client and MIDI mounts (`--config-root`, `mounts.toml`, `--mount`).
+Inspect with `kj config list` and `kaijutsu-server rc reseed --diff` /
+`skills reseed --diff` before deployment. Reseed preserves local differences
+unless forced; it doesn't update `/config/kernel`. Stored instruction edits
+affect the next turn; rc edits affect future lifecycle runs. See
+`docs/operating.md` before touching a live service.
 
 ## Writing and git
 
@@ -106,6 +109,6 @@ future lifecycle runs. See `docs/operating.md` before touching a live service.
   (see `README.md`, “Code Style”). Explain decisions and validation in commits
   and PRs. Credit contributing models with `Co-Authored-By`. For Kaijutsu sessions
   put a character/model tagline above those trailers, e.g.
-  `🦖 ╰(°▽°)╯ 会術 · kj-senpai (Gemini 4 Neon) + kohai (Claude Sonnet)`.
+  `🦖 ╰(°▽°)╯ 会術 · supervisor (Gemini Carbon) + actor (Claude Sonnet)`.
 
 The standard we walk by is the standard we accept — 改善（かいぜん）.
