@@ -1347,6 +1347,12 @@ fn parse_substitute(body: &str) -> Result<Option<Substitution>, String> {
     }))
 }
 
+/// The line `digits` names. The only parse failure is a number too large, which
+/// is past the end of any buffer.
+fn line_number(digits: &str) -> usize {
+    digits.parse().unwrap_or(usize::MAX)
+}
+
 /// Split a leading line-range off a command body, returning the range and the
 /// remainder. Supports `%` (whole), `N` / `N,M` (1-indexed); anything else is
 /// [`SubRange::CurrentLine`] with the body untouched.
@@ -1362,12 +1368,12 @@ fn split_range(body: &str) -> (SubRange, &str) {
     if let Some(rest2) = after1.strip_prefix(',') {
         let d2: String = rest2.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !d2.is_empty() {
-            let n = d1.parse().unwrap_or(1);
-            let m = d2.parse().unwrap_or(n);
+            let n = line_number(&d1);
+            let m = line_number(&d2);
             return (SubRange::Lines(n, m), &rest2[d2.len()..]);
         }
     }
-    let n = d1.parse().unwrap_or(1);
+    let n = line_number(&d1);
     (SubRange::Lines(n, n), after1)
 }
 
@@ -2078,6 +2084,17 @@ mod tests {
             assert_eq!(split_range("%s/a/b/"), (SubRange::Whole, "s/a/b/"));
             assert_eq!(split_range("3s/a/b/"), (SubRange::Lines(3, 3), "s/a/b/"));
             assert_eq!(split_range("2,5s/a/b/"), (SubRange::Lines(2, 5), "s/a/b/"));
+        }
+
+        /// A line number too large to parse is past the end, not line 1.
+        #[test]
+        fn a_huge_line_number_means_the_last_line() {
+            for range in ["99999999999999999999", "2,99999999999999999999"] {
+                let mut ed = EditorCore::new("a\na\na");
+                ed.apply_keys(&format!(":{range}s/a/b/<CR>"));
+                let want = if range.contains(',') { "a\nb\nb" } else { "a\na\nb" };
+                assert_eq!(ed.text(), want, "{range}");
+            }
         }
 
         #[test]
