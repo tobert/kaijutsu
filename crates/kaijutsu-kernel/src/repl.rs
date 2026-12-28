@@ -223,22 +223,50 @@ impl ReplSession {
     }
 
     /// Execute one kaish statement in this persistent REPL. The statement
-    /// first meets the shell's `PreCall` hooks and gate tiers; `PostCall`
-    /// hooks do not run. Anything but an allow returns `Err` with the
-    /// refusal's text, and the statement does not run.
+    /// checks the running context's `shell` facade, runs `PreCall` hooks and
+    /// gate tiers, records a durable receipt in `repl_receipts` (without
+    /// adding blocks to the conversation log), and runs `PostCall` / `OnError`
+    /// hooks. Anything but an allow returns `Err` with the refusal's text.
     pub async fn execute(&self, kernel: &crate::Kernel, code: &str) -> Result<ReplExecReply, String> {
         self.execute_for(kernel, code, self.opened_by).await
     }
 
     /// [`Self::execute`] for the connection `caller`.
     pub async fn execute_for(&self, kernel: &crate::Kernel, code: &str, caller: SessionId) -> Result<ReplExecReply, String> {
+        let expected_ctx = self.running_context();
+        self.execute_for_context(kernel, code, caller, expected_ctx).await
+    }
+
+    /// [`Self::execute_for`] pinned to the context `expected_ctx` that the
+    /// caller already admitted, refusing if the REPL switched contexts before
+    /// acquiring `exec_lock` or if `expected_ctx` holds only `shell_readonly`.
+    pub async fn execute_for_context(
+        &self,
+        kernel: &crate::Kernel,
+        code: &str,
+        caller: SessionId,
+        expected_ctx: ContextId,
+    ) -> Result<ReplExecReply, String> {
         let _guard = self.exec_lock.lock().await;
         // The REPL outlives connections; its keys are the caller's.
         kernel.run_session_for(self.session_id, caller);
-        kernel.kernel_db().lock().require_local_execution(self.running_context()).map_err(|e| e.to_string())?;
+        let running_ctx = self.running_context();
+        if running_ctx != expected_ctx {
+            return Err("repl: running context changed during admission; retry".into());
+        }
+        kernel.kernel_db().lock().require_local_execution(running_ctx).map_err(|e| e.to_string())?;
+        // Check the running context's shell facade on every execution (#18).
+        let policy = kernel
+            .broker()
+            .check_shell_facade(&running_ctx)
+            .await
+            .map_err(|e| e.as_refusal().map_or_else(|| format!("shell: {e}"), |r| r.reason))?;
+        if matches!(policy, crate::runtime::context_shell::ShellPolicy::ReadOnly) {
+            return Err("repl: this context holds only shell_readonly; the persistent REPL is writable".into());
+        }
         // The gate judges names against the running context's stored PATH, and
         // this shell outlives both a switch and a change to it.
-        let inputs = ContextShellInputs::load(kernel, self.running_context(), false, ShellCwd::Context)
+        let inputs = ContextShellInputs::load(kernel, running_ctx, false, ShellCwd::Context)
             .await.map_err(|e| format!("could not read the context's PATH: {e}"))?;
         self.kaish.set_path(inputs.environment().remove("PATH")).await.map_err(|e| e.to_string())?;
         let trimmed = code.trim();
@@ -255,10 +283,11 @@ impl ReplSession {
 
         let cancel = CancellationToken::new();
         *self.active_cancel.lock() = Some(cancel.clone());
+        let created_at = kaijutsu_types::now_millis() as i64;
         // The hooks see the identity the REPL's shell runs `kj` as: the
         // principal and session that opened it (see `build_session`), in the
         // context the shell runs in now.
-        let call = crate::mcp::CallContext::new(self.principal, self.running_context(), self.session_id, kernel.id())
+        let call = crate::mcp::CallContext::new(self.principal, running_ctx, self.session_id, kernel.id())
             .with_actor(self.principal, None);
         // The reply has no refusal arm and no place for a hook's substitute
         // result, so each of those fails the call instead.
@@ -268,7 +297,7 @@ impl ReplSession {
                 approved = check.approved.then(|| check.values.clone());
                 self.kaish.hold_scripts(check.scripts.clone());
                 match crate::council::programs::verify_judged(kernel.vfs().as_ref(), &check.files).await {
-                    Ok(()) => check.still_holds(kernel, self.running_context()).await,
+                    Ok(()) => check.still_holds(kernel, running_ctx).await,
                     changed => changed,
                 }
             }
@@ -278,9 +307,15 @@ impl ReplSession {
         };
         if let Err(refusal) = admitted {
             *self.active_cancel.lock() = None;
+            if let Err(e) = kernel.shell_operations().record_repl_receipt(
+                self.id.as_u64(), running_ctx, self.principal, self.session_id, code,
+                None, "refused", Some(&refusal), created_at,
+            ) {
+                tracing::warn!(%e, "failed to record refused REPL receipt");
+            }
             return Err(refusal);
         }
-        let opts = ExecuteOptions::new().with_cancel_token(cancel);
+        let opts = ExecuteOptions::new().with_cancel_token(cancel.clone());
 
         // An approved run gets the values the ask recorded, for this
         // statement; the REPL has its own again afterwards.
@@ -304,8 +339,27 @@ impl ReplSession {
         if let Err(error) = self.kaish.apply_ask_env(&kept).await {
             tracing::warn!(%error, "the REPL's own values could not be restored after an approved statement");
         }
+        let hook_params = crate::mcp::Broker::shell_hook_params(code);
+        let post_verdict = match &outcome {
+            Ok(result) => {
+                let hook_result = crate::runtime::command_result::exec_result_to_hook_tool_result(result);
+                kernel.broker().result_post_call_hooks(&hook_params, &call, &hook_result, None, &cancel).await
+            }
+            Err(err) => {
+                let mcp_err = crate::mcp::McpError::Protocol(err.to_string());
+                kernel.broker().result_error_hooks(&hook_params, &call, &mcp_err, None, &cancel).await
+            }
+        };
         *self.active_cancel.lock() = None;
         let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        let post_refusal = match post_verdict {
+            ShellHookVerdict::Proceed(_) => None,
+            ShellHookVerdict::ShortCircuit(_) => Some(
+                "a post-call hook replaced the REPL result, which the REPL reply cannot carry".to_string(),
+            ),
+            ShellHookVerdict::Denied(refusal) => Some(refusal.to_string()),
+        };
 
         let (stdout, stderr, exit_code, data_json) = match outcome {
             Ok(result) => {
@@ -321,6 +375,22 @@ impl ReplSession {
             }
             Err(err) => (String::new(), err.to_string(), 1, None),
         };
+        if let Err(e) = kernel.shell_operations().record_repl_receipt(
+            self.id.as_u64(),
+            running_ctx,
+            self.principal,
+            self.session_id,
+            code,
+            Some(exit_code),
+            if post_refusal.is_some() { "refused" } else if exit_code == 0 { "done" } else { "error" },
+            post_refusal.as_deref(),
+            created_at,
+        ) {
+            tracing::warn!(%e, "failed to record REPL receipt");
+        }
+        if let Some(refusal) = post_refusal {
+            return Err(refusal);
+        }
 
         let action = self.pending_action.lock().take();
         let resume_client = matches!(action, Some(ReplAction::ResumeClient));
@@ -921,6 +991,9 @@ mod tests {
         label: &str,
     ) -> Arc<ReplSession> {
         d.set_self_arc();
+        let mut binding = crate::mcp::ContextToolBinding::default();
+        binding.grant(crate::mcp::Capability::Facade("shell".into()));
+        d.kernel().broker().set_binding(ctx, binding).await.unwrap();
         d.kernel()
             .repls()
             .get_or_create(
@@ -965,6 +1038,9 @@ mod tests {
             let repl = open_repl(&d, ctx, principal, label).await;
             if change {
                 let other = make_context(&d, "safe-path", principal);
+                let mut binding = crate::mcp::ContextToolBinding::default();
+                binding.grant(crate::mcp::Capability::Facade("shell".into()));
+                d.kernel().broker().set_binding(other, binding).await.unwrap();
                 set_cwd(&d, other, &root);
                 d.kernel().kernel_db().lock().set_context_env(other, "PATH", safe).unwrap();
                 let switched = repl.execute(d.kernel(), "kj context switch safe-path").await.unwrap();
@@ -975,6 +1051,49 @@ mod tests {
             let reply = repl.execute(d.kernel(), "zz").await;
             assert!(!root.join("ran").exists(), "{label}: {:?}", reply.map(|r| r.entry.stderr));
         }
+    }
+
+    /// Deviation #18: REPL execution checks the shell facade, runs PostCall
+    /// hooks, and writes durable `repl_receipts` without adding blocks.
+    #[tokio::test]
+    async fn repl_checks_facade_runs_post_call_and_records_receipts() {
+        use crate::mcp::{HookAction, HookEntry, HookId};
+        let d = Arc::new(test_dispatcher_rc().await);
+        let principal = person(&d).await;
+        let ctx = make_context(&d, "receipts", principal);
+        d.kernel().blocks().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        let repl = open_repl(&d, ctx, principal, "test").await;
+
+        // Allowed run writes a durable receipt and zero conversation blocks.
+        let reply = repl.execute(d.kernel(), "echo hi").await.unwrap();
+        assert_eq!(reply.entry.stdout.trim(), "hi");
+        assert!(d.kernel().blocks().block_snapshots(ctx).unwrap().is_empty());
+        let receipts = d.kernel().shell_operations().list_repl_receipts(ctx).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].status, "done");
+        assert_eq!(receipts[0].exit_code, Some(0));
+
+        // PostCall hook denial refuses the reply and records a refused receipt.
+        d.kernel().broker().hooks().write().await.post_call.entries.push(HookEntry {
+            id: HookId("repl-deny-post".into()),
+            match_instance: None,
+            match_tool: None,
+            match_context: Some(ctx),
+            match_principal: None,
+            priority: 0,
+            kaish_script_id: None,
+            action: HookAction::Deny("post-call denied".into()),
+        });
+        let err = repl.execute(d.kernel(), "echo blocked").await.expect_err("PostCall deny");
+        assert!(err.contains("post-call denied"), "{err}");
+        let receipts = d.kernel().shell_operations().list_repl_receipts(ctx).unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[1].status, "refused");
+
+        // Removing the shell facade refuses execution before running.
+        d.kernel().broker().set_binding(ctx, crate::mcp::ContextToolBinding::default()).await.unwrap();
+        let err = repl.execute(d.kernel(), "echo denied").await.expect_err("missing facade");
+        assert!(err.contains("shell"), "{err}");
     }
 
     #[tokio::test]
@@ -1015,6 +1134,9 @@ mod tests {
         let principal = person(&d).await;
         let ctx_a = make_context(&d, "banto", principal);
         let ctx_b = make_context(&d, "rotated-successor", principal);
+        let mut binding_b = crate::mcp::ContextToolBinding::default();
+        binding_b.grant(crate::mcp::Capability::Facade("shell".into()));
+        d.kernel().broker().set_binding(ctx_b, binding_b).await.unwrap();
 
         let repl = open_repl(&d, ctx_a, principal, "kaijutsu-tui (banto)").await;
         repl.execute(d.kernel(), "KEEP_ME=alive").await.unwrap();

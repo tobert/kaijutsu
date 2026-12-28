@@ -9,7 +9,6 @@ use kaish_kernel::scheduler::{JobId, JobManager};
 use parking_lot::Mutex;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
 use uuid::Uuid;
 
 use crate::kernel_db::{KernelDb, KernelDbError, KernelDbResult};
@@ -275,7 +274,21 @@ impl ShellOperationRegistry {
                 operation_id TEXT PRIMARY KEY REFERENCES shell_operation_outcomes(operation_id)
              );
              CREATE INDEX IF NOT EXISTS shell_operations_context ON shell_operations(context_id);
-             CREATE UNIQUE INDEX IF NOT EXISTS shell_operations_ask ON shell_operations(ask_id);"
+             CREATE UNIQUE INDEX IF NOT EXISTS shell_operations_ask ON shell_operations(ask_id);
+             CREATE TABLE IF NOT EXISTS repl_receipts (
+                operation_id TEXT PRIMARY KEY,
+                repl_id INTEGER NOT NULL,
+                context_id BLOB NOT NULL,
+                principal_id BLOB NOT NULL,
+                session_id BLOB NOT NULL,
+                command TEXT NOT NULL,
+                exit_code INTEGER,
+                status TEXT NOT NULL,
+                error TEXT,
+                created_at INTEGER NOT NULL,
+                completed_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS repl_receipts_context ON repl_receipts(context_id);"
         ).map_err(|e| e.to_string())?;
         initialize_review_store(db.lock().conn_for_ledger())?;
         Ok(Self { db, managers: Mutex::new(HashMap::new()), jobs: Mutex::new(HashMap::new()), remote_cancels: Mutex::new(HashMap::new()), pending_retention: Mutex::new(HashMap::new()) })
@@ -790,6 +803,84 @@ impl ShellOperationRegistry {
         }
         Ok(summaries)
     }
+
+    /// Record one persistent REPL execution receipt without adding blocks to
+    /// the conversation log.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_repl_receipt(
+        &self,
+        repl_id: u64,
+        context_id: ContextId,
+        principal_id: PrincipalId,
+        session_id: kaijutsu_types::SessionId,
+        command: &str,
+        exit_code: Option<i32>,
+        status: &str,
+        error: Option<&str>,
+        created_at: i64,
+    ) -> OperationResult<String> {
+        let operation_id = Uuid::now_v7().to_string();
+        let completed_at = kaijutsu_types::now_millis() as i64;
+        self.db.lock().conn_for_ledger().execute(
+            "INSERT INTO repl_receipts(
+                operation_id, repl_id, context_id, principal_id, session_id,
+                command, exit_code, status, error, created_at, completed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                operation_id,
+                repl_id as i64,
+                context_id.as_bytes().as_slice(),
+                principal_id.as_bytes().as_slice(),
+                session_id.as_bytes().as_slice(),
+                command,
+                exit_code,
+                status,
+                error,
+                created_at,
+                completed_at,
+            ],
+        ).map_err(|e| e.to_string())?;
+        Ok(operation_id)
+    }
+
+    /// List durable REPL receipts for `context_id`, oldest first.
+    pub fn list_repl_receipts(&self, context_id: ContextId) -> OperationResult<Vec<ReplReceipt>> {
+        let db = self.db.lock();
+        let mut stmt = db.conn_for_ledger().prepare(
+            "SELECT operation_id, repl_id, command, exit_code, status, error, created_at, completed_at
+             FROM repl_receipts WHERE context_id = ?1 ORDER BY created_at, operation_id",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([context_id.as_bytes().as_slice()], |row| {
+                Ok(ReplReceipt {
+                    operation_id: row.get(0)?,
+                    repl_id: row.get::<_, i64>(1)? as u64,
+                    command: row.get(2)?,
+                    exit_code: row.get(3)?,
+                    status: row.get(4)?,
+                    error: row.get(5)?,
+                    created_at: row.get(6)?,
+                    completed_at: row.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+}
+
+/// Durable receipt for one statement evaluated in a persistent REPL session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplReceipt {
+    pub operation_id: String,
+    pub repl_id: u64,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub status: String,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
 }
 
 const SELECT_STATE: &str = "SELECT operation_id,context_id,command_block_id,output_block_id,

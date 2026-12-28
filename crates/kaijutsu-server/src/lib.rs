@@ -17,6 +17,7 @@ mod ledger_wire;
 pub mod offline;
 pub mod pair_qr;
 pub mod rpc;
+pub mod rpc_admission;
 pub mod sftp;
 pub mod share;
 pub mod ssh;

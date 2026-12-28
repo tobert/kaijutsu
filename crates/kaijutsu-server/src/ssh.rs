@@ -959,6 +959,22 @@ impl Drop for ForgetSessionKey {
     }
 }
 
+/// Explicit Cap'n Proto `ReaderOptions` traversal limit (in 8-byte words) for
+/// `kaijutsu-rpc` (16 MiB), matching `kaijutsu-kaishd`.
+pub const RPC_READER_TRAVERSAL_LIMIT_WORDS: usize =
+    kaijutsu_types::kaishd::READER_TRAVERSAL_LIMIT_WORDS as usize;
+/// Explicit Cap'n Proto `ReaderOptions` nesting limit for `kaijutsu-rpc`,
+/// matching `kaijutsu-kaishd`.
+pub const RPC_READER_NESTING_LIMIT: i32 = kaijutsu_types::kaishd::READER_NESTING_LIMIT;
+
+/// Explicit Cap'n Proto `ReaderOptions` used by `kaijutsu-rpc`.
+pub fn rpc_reader_options() -> capnp::message::ReaderOptions {
+    let mut opts = capnp::message::ReaderOptions::new();
+    opts.traversal_limit_in_words(Some(RPC_READER_TRAVERSAL_LIMIT_WORDS));
+    opts.nesting_limit(RPC_READER_NESTING_LIMIT);
+    opts
+}
+
 async fn run_rpc(
     stream: russh::ChannelStream<Msg>,
     principal: PrincipalId,
@@ -998,7 +1014,7 @@ async fn run_rpc(
         reader,
         writer,
         rpc_twoparty_capnp::Side::Server,
-        Default::default(),
+        rpc_reader_options(),
     );
     let rpc_system = RpcSystem::new(Box::new(network), Some(client.clone().client));
 
@@ -1386,9 +1402,15 @@ impl server::Handler for ConnectionHandler {
                 // Registration runs inside the spawned task so `channel_success`
                 // fires immediately without waiting on /index reads.
                 let share_registry = self.registry.kernel.kernel.share_registry().clone();
+                let share_auth = crate::share::ShareAuth::new(
+                    self.auth_db.clone(),
+                    fingerprint,
+                    principal,
+                    role,
+                );
                 tokio::spawn(crate::share::run_share_session(
                     chan.into_stream(),
-                    principal,
+                    share_auth,
                     share_registry,
                 ));
                 session.channel_success(channel)?;
@@ -1742,6 +1764,18 @@ mod tests {
             error.contains("does not exist"),
             "a lookalike is judged as an ordinary path, not a reserved one: {error}"
         );
+    }
+
+    #[test]
+    fn rpc_reader_options_sets_explicit_bounds() {
+        let opts = rpc_reader_options();
+        assert_eq!(
+            opts.traversal_limit_in_words,
+            Some(kaijutsu_types::kaishd::READER_TRAVERSAL_LIMIT_WORDS as usize)
+        );
+        assert_eq!(opts.nesting_limit, kaijutsu_types::kaishd::READER_NESTING_LIMIT);
+        assert!(opts.traversal_limit_in_words.unwrap() < 8 * 1024 * 1024);
+        assert!(opts.nesting_limit > 0 && opts.nesting_limit < 64);
     }
 
     #[test]

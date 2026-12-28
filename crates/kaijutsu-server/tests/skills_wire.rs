@@ -249,12 +249,12 @@ fn skill_calls_require_a_joined_active_authorized_context() {
         let outsider = server.actor("outsider").await;
         outsider.join_context(work).await.unwrap();
         let denied = outsider.list_skills().await.expect_err("an unrelated principal must be refused");
-        assert!(denied.to_string().contains("not one this principal performs or owns"), "{denied}");
+        assert!(denied.to_string().contains("context not found"), "{denied}");
         let denied = outsider
             .read_skill("kj://skills/inspect/SKILL.md")
             .await
             .expect_err("an unrelated principal must not read");
-        assert!(denied.to_string().contains("not one this principal performs or owns"), "{denied}");
+        assert!(denied.to_string().contains("context not found"), "{denied}");
 
         // A live user key alone does not grant ownership of another lineage.
         let fingerprint = server.keys["outsider"].public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
@@ -262,21 +262,27 @@ fn skill_calls_require_a_joined_active_authorized_context() {
         assert!(auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::User).unwrap());
         drop(auth);
         let denied = outsider.list_skills().await.expect_err("unrelated user key cannot list skills");
-        assert!(denied.to_string().contains("not one this principal performs or owns"), "{denied}");
+        assert!(denied.to_string().contains("context not found"), "{denied}");
         let denied = outsider.read_skill("inspect").await.expect_err("unrelated user key cannot read skills");
-        assert!(denied.to_string().contains("not one this principal performs or owns"), "{denied}");
+        assert!(denied.to_string().contains("context not found"), "{denied}");
 
         let system = server.actor("system").await;
         system.join_context(work).await.unwrap();
         let denied = system.list_skills().await.expect_err("the system principal must be refused");
-        assert!(denied.to_string().contains("authenticated principal"), "{denied}");
+        assert!(denied.to_string().contains("context not found"), "{denied}");
 
         owner.join_context(work).await.unwrap();
         assert!(server.kernel.kernel_db.lock().archive_context(work).unwrap());
         let archived = owner.list_skills().await.expect_err("an archived context must be refused");
-        assert!(archived.to_string().contains("archived"), "{archived}");
+        assert!(
+            archived.to_string().contains("context not found") || archived.to_string().contains("archived"),
+            "{archived}"
+        );
         let archived = owner.read_skill("inspect").await.expect_err("an archived context must refuse reads");
-        assert!(archived.to_string().contains("archived"), "{archived}");
+        assert!(
+            archived.to_string().contains("context not found") || archived.to_string().contains("archived"),
+            "{archived}"
+        );
     });
 }
 

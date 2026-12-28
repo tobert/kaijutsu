@@ -8,7 +8,6 @@
 #![allow(refining_impl_trait)]
 
 use kaijutsu_wire::{parse_block_id, set_block_id, set_block_metadata, set_block_snapshot, set_output_data};
-use kaijutsu_kernel::runtime::structured::ExecutedKj;
 
 use kaijutsu_kernel::runtime::context_shell::{ShellIdentity, ShellPolicy};
 use std::cell::RefCell;
@@ -23,7 +22,6 @@ use capnp_rpc::pry;
 
 use crate::kaijutsu_capnp::*;
 use kaijutsu_kernel::runtime::shell_state::context_cwd;
-use kaijutsu_kernel::mcp::CallContext;
 
 use kaijutsu_types::{BlockKind, ContentType, Role, Status};
 #[cfg(test)]
@@ -40,7 +38,6 @@ use kaijutsu_kernel::{
     AuthorityGuard, LocalBackend,
     // Peers (roster presence)
     peer_key,
-    PeerConfig,
     PeerInfo,
     SharedBlockFlowBus,
     SharedBlockStore,
@@ -104,7 +101,7 @@ fn next_subscription_generation() -> u64 {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum SubscriptionRegistration {
+pub(crate) enum SubscriptionRegistration {
     Fresh,
     /// Prior task already finished naturally; nothing live was displaced.
     ReplacedFinished,
@@ -119,7 +116,7 @@ enum SubscriptionRegistration {
 }
 
 /// Insert `entry` for `key`, aborting any prior live task.
-fn register_subscription(
+pub(crate) fn register_subscription(
     registry: &parking_lot::Mutex<HashMap<(PrincipalId, String), SubscriptionEntry>>,
     key: (PrincipalId, String),
     session_id: SessionId,
@@ -414,7 +411,7 @@ impl ConnectionState {
     /// Remember a peer this connection attached so `Drop` can detach it.
     /// A re-attach under a key this connection already holds replaces the
     /// token: only the newest attach owns the registry entry.
-    fn record_peer_attachment(&mut self, kernel: Arc<Kernel>, key: String, attach_id: u64) {
+    pub(crate) fn record_peer_attachment(&mut self, kernel: Arc<Kernel>, key: String, attach_id: u64) {
         let (_, attachments) = self.peer_attachments.get_or_insert_with(|| (kernel, Vec::new()));
         match attachments.iter_mut().find(|(k, _)| *k == key) {
             Some(entry) => entry.1 = attach_id,
@@ -423,7 +420,7 @@ impl ConnectionState {
     }
 
     /// Remember an audio node this connection attached so `Drop` can detach it.
-    fn record_audio_attachment(&mut self, kernel: Arc<Kernel>, instance: String, attach_id: u64) {
+    pub(crate) fn record_audio_attachment(&mut self, kernel: Arc<Kernel>, instance: String, attach_id: u64) {
         let (_, attachments) = self.audio_attachments.get_or_insert_with(|| (kernel, Vec::new()));
         match attachments.iter_mut().find(|(k, _)| *k == instance) {
             Some(entry) => entry.1 = attach_id,
@@ -431,7 +428,13 @@ impl ConnectionState {
         }
     }
 
-    fn attach_midi_presence(
+    pub(crate) fn record_context_mcp(&mut self, kernel: Arc<Kernel>) {
+        if self.context_mcp.is_none() {
+            self.context_mcp = Some(kernel);
+        }
+    }
+
+    pub(crate) fn attach_midi_presence(
         &mut self,
         store: Arc<kaijutsu_kernel::midi_presence::MidiPresenceStore>,
     ) {
@@ -440,7 +443,7 @@ impl ConnectionState {
         }
     }
 
-    fn attach_audio_inventory(
+    pub(crate) fn attach_audio_inventory(
         &mut self,
         store: Arc<kaijutsu_kernel::audio_inventory::AudioInventoryStore>,
     ) {
@@ -449,7 +452,7 @@ impl ConnectionState {
         }
     }
 
-    fn attach_midi_exchange(
+    pub(crate) fn attach_midi_exchange(
         &mut self,
         registry: Arc<kaijutsu_kernel::midi_exchange::MidiExchangeRegistry>,
     ) {
@@ -1807,8 +1810,9 @@ impl world::Server for WorldImpl {
 // --- Kernel Implementation ---
 
 struct KernelImpl {
-    kernel: SharedKernel,
-    connection: Rc<RefCell<ConnectionState>>,
+    // Sealed behind `RpcGate`: handlers cannot reach `&Kernel`,
+    // `&SharedBlockStore`, `&KernelDb`, or `&ConnectionState` directly.
+    gate: crate::rpc_admission::RpcGate,
 }
 
 impl KernelImpl {
@@ -1816,7 +1820,7 @@ impl KernelImpl {
         kernel: SharedKernel,
         connection: Rc<RefCell<ConnectionState>>,
     ) -> Self {
-        Self { kernel, connection }
+        Self { gate: crate::rpc_admission::RpcGate::new(kernel, connection) }
     }
 }
 
@@ -1914,7 +1918,7 @@ fn set_context_hud(mut info: context_handle_info::Builder<'_>, hud: &kaijutsu_ty
 /// against a `SharedKernelState` in tests, without a capnp/SSH round trip —
 /// see `join_context_heals_registry_for_an_archived_context_after_restart`,
 /// same test file.
-async fn ensure_context_joinable(
+pub(crate) async fn ensure_context_joinable(
     kernel: &SharedKernelState,
     context_id: ContextId,
 ) -> Result<[u8; 16], capnp::Error> {
@@ -1992,19 +1996,7 @@ impl kernel::Server for KernelImpl {
         _params: kernel::VfsParams,
         mut results: kernel::VfsResults,
     ) -> Promise<(), capnp::Error> {
-        let conn = self.connection.borrow();
-        let session = Some((conn.session_id, conn.session_contexts.clone()));
-        let reader = crate::console_assist_wire::Reader::of(&conn);
-        let weak = Arc::downgrade(&self.kernel.kernel);
-        let config_reach: kaijutsu_kernel::vfs::ConfigReach = Arc::new(move || match weak.upgrade() {
-            Some(kernel) => reader.config_writes(&kernel),
-            None => kaijutsu_kernel::vfs::ConfigWrites::Unusable {
-                name: "this connection".to_string(),
-                reason: "the kernel is shutting down".to_string(),
-            },
-        });
-        let vfs_impl = VfsImpl::new(self.kernel.kernel.clone(), conn.principal, session, config_reach);
-        drop(conn);
+        let vfs_impl = self.gate.open_vfs();
         results.get().set_vfs(capnp_rpc::new_client(vfs_impl));
         Promise::ok(())
     }
@@ -2016,28 +2008,15 @@ impl kernel::Server for KernelImpl {
         params: kernel::GetToolSchemasParams,
         mut results: kernel::GetToolSchemasResults,
     ) -> Promise<(), capnp::Error> {
-        let kernel_arc = self.kernel.kernel.clone();
-        let (principal_id, context_id) = {
-            let conn = self.connection.borrow();
-            // Fall back to a throwaway ContextId when the connection has no
-            // active context — the broker will auto-populate a binding for
-            // that ephemeral id.
-            let ctx = conn.require_context().unwrap_or_else(|_| ContextId::new());
-            (conn.principal, ctx)
-        };
-
+        let guard = pry!(
+            self.gate
+                .admit_joined_context_or_owner()
+                .map_err(|e| e.into_capnp())
+        );
         let span = extract_rpc_trace(pry!(params.get()).get_trace(), "get_tool_schemas");
         Promise::from_future(
             async move {
-                let visible = kernel_arc
-                    .list_tool_defs_via_broker(context_id, principal_id)
-                    .await
-                    .map_err(|e| {
-                        log::error!(
-                            "get_tool_schemas: list_tool_defs_via_broker failed for context {context_id}: {e}"
-                        );
-                        capnp::Error::failed(format!("list_tool_defs_via_broker: {e}"))
-                    })?;
+                let visible = guard.list_tool_defs().await?;
                 let mut builder = results.get().init_schemas(visible.len() as u32);
                 for (i, (name, schema, description)) in visible.iter().enumerate() {
                     let mut s = builder.reborrow().get(i as u32);
@@ -2065,39 +2044,13 @@ impl kernel::Server for KernelImpl {
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let observer = pry!(p.get_observer());
 
-        let block_flows = self.kernel.kernel.block_flows().clone();
-        let kernel_id = self.kernel.id;
-        let (conn_cancel, disconnect) = {
-            let conn = self.connection.borrow();
-            (conn.cancel_token(), conn.disconnect_token())
-        };
-
         // A private context is subscribed only by its owner's `user` key. A
         // refusal looks like a context that never changes: the call succeeds and
         // nothing is ever delivered, so it tells nothing about the context.
-        let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
-        let kernel = self.kernel.kernel.clone();
-        if reader.may_read(&kernel, context_id).is_err() {
+        let Ok(guard) = self.gate.admit_context_read(context_id) else {
             return Promise::ok(());
-        }
-        // A held console drift's body reaches only its owner's `user` key, asked
-        // again for each event at delivery.
-        let conceal_reader = reader.clone();
-        let conceal_kernel = kernel.clone();
-
-        // Subscribe now, before the reply, so no event published after it is
-        // missed; the feed runs on the local set because Cap'n Proto callbacks
-        // are not Send.
-        tokio::task::spawn_local(crate::context_feed::start_context_feed(
-            observer,
-            context_id,
-            &block_flows,
-            kernel_id,
-            conn_cancel,
-            disconnect,
-            Box::new(move || reader.may_read(&kernel, context_id).is_ok()),
-            Box::new(move |flow| conceal_reader.concealed_flow(&conceal_kernel, flow)),
-        ));
+        };
+        guard.start_feed(observer);
         Promise::ok(())
     }
 
@@ -2110,31 +2063,12 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let span = extract_rpc_trace(p.get_trace(), "editor_open");
         let path = pry!(pry!(p.get_path()).to_str()).to_owned();
-        let kernel = self.kernel.clone();
-        let owner = self.connection.borrow().principal;
-        // Each save meets this connection's `/config` reach as it is then: a
-        // person's non-`user` key writes no tree, as over `Vfs` and SFTP.
-        let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
-        let weak = Arc::downgrade(&kernel.kernel);
-        let config_writes: kaijutsu_kernel::editor::ConfigReach = Arc::new(move || match weak.upgrade() {
-            Some(kernel) => reader.config_writes(&kernel),
-            None => kaijutsu_kernel::vfs::ConfigWrites::Unusable {
-                name: "this connection".to_string(),
-                reason: "the kernel is shutting down".to_string(),
-            },
-        });
+        let guard = self.gate.admit_editor();
         Promise::from_future(
             async move {
-                match kernel.kernel.editor_open_owned(&path, owner).await {
-                    Ok((id, state)) => {
-                        if let Err(e) = kernel.kernel.editor_set_config_writes(id, config_writes) {
-                            return Err(capnp::Error::failed(format!("editor_open failed: {e}")));
-                        }
-                        set_editor_state(results.get().init_state(), id.as_u64(), &state);
-                        Ok(())
-                    }
-                    Err(e) => Err(capnp::Error::failed(format!("editor_open failed: {e}"))),
-                }
+                let (id, state) = guard.open(&path).await?;
+                set_editor_state(results.get().init_state(), id.as_u64(), &state);
+                Ok(())
             }
             .instrument(span),
         )
@@ -2150,33 +2084,19 @@ impl kernel::Server for KernelImpl {
         let session_id = p.get_session_id();
         let keys = pry!(pry!(p.get_keys()).to_str()).to_owned();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
-        let kernel = self.kernel.clone();
-        let (actor, reader, active_ctx) = {
-            let conn = self.connection.borrow();
-            (conn.principal, crate::console_assist_wire::Reader::of(&conn), conn.require_context().ok())
-        };
+        let guard = self.gate.admit_editor();
         Promise::from_future(
             async move {
-                let cap_refusal = editor_capability_refusal(&kernel.kernel, &reader, active_ctx).await;
-                let can_write = cap_refusal.is_none();
-                match kernel
-                    .kernel
-                    .editor_keys_guarded(id, &keys, actor, can_write, cap_refusal.as_deref())
-                    .await
-                {
-                    Ok(reply) => {
-                        let mut out = results.get();
-                        set_editor_state(out.reborrow().init_state(), session_id, &reply.state);
-                        // Only this reply carries yank text, not watcher pushes.
-                        if let Some(yank) = &reply.yank {
-                            let mut wire = out.init_yank();
-                            wire.set_text(&yank.text);
-                            wire.set_linewise(yank.linewise);
-                        }
-                        Ok(())
-                    }
-                    Err(e) => Err(capnp::Error::failed(format!("editor_keys failed: {e}"))),
+                let reply = guard.keys(id, &keys).await?;
+                let mut out = results.get();
+                set_editor_state(out.reborrow().init_state(), session_id, &reply.state);
+                // Only this reply carries yank text, not watcher pushes.
+                if let Some(yank) = &reply.yank {
+                    let mut wire = out.init_yank();
+                    wire.set_text(&yank.text);
+                    wire.set_linewise(yank.linewise);
                 }
+                Ok(())
             }
             .instrument(span),
         )
@@ -2193,25 +2113,12 @@ impl kernel::Server for KernelImpl {
         let session_id = p.get_session_id();
         let text = pry!(pry!(p.get_text()).to_str()).to_owned();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
-        let kernel = self.kernel.clone();
-        let (actor, reader, active_ctx) = {
-            let conn = self.connection.borrow();
-            (conn.principal, crate::console_assist_wire::Reader::of(&conn), conn.require_context().ok())
-        };
+        let guard = self.gate.admit_editor();
         Promise::from_future(
             async move {
-                let cap_refusal = editor_capability_refusal(&kernel.kernel, &reader, active_ctx).await;
-                match kernel
-                    .kernel
-                    .editor_insert_guarded(id, &text, actor, cap_refusal.as_deref())
-                    .await
-                {
-                    Ok(state) => {
-                        set_editor_state(results.get().init_state(), session_id, &state);
-                        Ok(())
-                    }
-                    Err(e) => Err(capnp::Error::failed(format!("editor_insert failed: {e}"))),
-                }
+                let state = guard.insert(id, &text).await?;
+                set_editor_state(results.get().init_state(), session_id, &state);
+                Ok(())
             }
             .instrument(span),
         )
@@ -2228,14 +2135,8 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _guard = extract_rpc_trace(p.get_trace(), "registers_put").entered();
         let writes = pry!(pry!(p.get_writes()).iter().map(read_register_write).collect::<Result<Vec<_>, _>>());
-        let (principal, origin) = {
-            let conn = self.connection.borrow();
-            (conn.principal, conn.session_id)
-        };
-        match self.kernel.kernel.registers_put(principal, Some(origin), &writes) {
-            Ok(()) => Promise::ok(()),
-            Err(e) => Promise::err(capnp::Error::failed(format!("registers_put failed: {e}"))),
-        }
+        pry!(self.gate.admit_liveness().registers_put(&writes));
+        Promise::ok(())
     }
 
     /// The caller's text registers as the kernel holds them.
@@ -2246,11 +2147,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _guard = extract_rpc_trace(p.get_trace(), "registers_get").entered();
-        let principal = self.connection.borrow().principal;
-        let cells = match self.kernel.kernel.registers_get(principal) {
-            Ok(cells) => cells,
-            Err(e) => return Promise::err(capnp::Error::failed(format!("registers_get failed: {e}"))),
-        };
+        let cells = pry!(self.gate.admit_liveness().registers_get());
         let mut out = results.get().init_cells(cells.len() as u32);
         for (i, cell) in cells.iter().enumerate() {
             let mut b = out.reborrow().get(i as u32);
@@ -2270,14 +2167,9 @@ impl kernel::Server for KernelImpl {
         let _guard = extract_rpc_trace(p.get_trace(), "editor_state").entered();
         let session_id = p.get_session_id();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
-        let actor = self.connection.borrow().principal;
-        match self.kernel.kernel.editor_state_for(id, actor) {
-            Ok(state) => {
-                set_editor_state(results.get().init_state(), session_id, &state);
-                Promise::ok(())
-            }
-            Err(e) => Promise::err(capnp::Error::failed(format!("editor_state failed: {e}"))),
-        }
+        let state = pry!(self.gate.admit_editor().state(id));
+        set_editor_state(results.get().init_state(), session_id, &state);
+        Promise::ok(())
     }
 
     fn editor_save(
@@ -2289,21 +2181,12 @@ impl kernel::Server for KernelImpl {
         let span = extract_rpc_trace(p.get_trace(), "editor_save");
         let session_id = p.get_session_id();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
-        let kernel = self.kernel.clone();
-        let actor = self.connection.borrow().principal;
-        // `editor_save` is async now (a file-backed session flushes to disk).
+        let guard = self.gate.admit_editor();
         Promise::from_future(
             async move {
-                if let Err(e) = kernel.kernel.require_editor_opener(id, actor) {
-                    return Err(capnp::Error::failed(format!("editor_save failed: {e}")));
-                }
-                match kernel.kernel.editor_save(id).await {
-                    Ok(state) => {
-                        set_editor_state(results.get().init_state(), session_id, &state);
-                        Ok(())
-                    }
-                    Err(e) => Err(capnp::Error::failed(format!("editor_save failed: {e}"))),
-                }
+                let state = guard.save(id).await?;
+                set_editor_state(results.get().init_state(), session_id, &state);
+                Ok(())
             }
             .instrument(span),
         )
@@ -2318,26 +2201,10 @@ impl kernel::Server for KernelImpl {
         let span = extract_rpc_trace(p.get_trace(), "editor_quit");
         let session_id = p.get_session_id();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
-        let actor = self.connection.borrow().principal;
-        let kernel = self.kernel.clone();
+        let guard = self.gate.admit_editor();
         Promise::from_future(
-            async move {
-                if let Err(e) = kernel.kernel.require_editor_opener(id, actor) {
-                    return Err(capnp::Error::failed(format!("editor_quit failed: {e}")));
-                }
-                match kernel.kernel.editor_close(id, actor).await {
-                    // The wire method has no result field: a record that
-                    // failed to delete reaches the caller as the error text.
-                    Ok(report) => match report.recovery_error {
-                        Some(e) => Err(capnp::Error::failed(format!(
-                            "editor_quit: session {session_id} closed; {e}"
-                        ))),
-                        None => Ok(()),
-                    },
-                    Err(e) => Err(capnp::Error::failed(format!("editor_quit failed: {e}"))),
-                }
-            }
-            .instrument(span),
+            async move { guard.quit(id).await }
+                .instrument(span),
         )
     }
 
@@ -2349,15 +2216,17 @@ impl kernel::Server for KernelImpl {
         let _span = tracing::info_span!("rpc", method = "subscribe_editor").entered();
         let callback = pry!(pry!(params.get()).get_callback());
         {
-            let editor_flows = self.kernel.kernel.editor_flows().clone();
-            let kernel_id = self.kernel.id;
-            let (conn_cancel, disconnect, conn_principal, conn_session) = {
-                let conn = self.connection.borrow();
-                (conn.cancel_token(), conn.disconnect_token(), conn.principal, conn.session_id)
-            };
+            let guard = self.gate.admit_liveness();
+            let mut sub = guard.subscribe_editor_events();
+            let kernel_id = guard.kernel_id();
+            let (conn_cancel, disconnect, conn_principal, conn_session) = (
+                guard.cancel_token(),
+                guard.disconnect_token(),
+                guard.principal(),
+                guard.session_id(),
+            );
 
             tokio::task::spawn_local(async move {
-                let mut sub = editor_flows.subscribe("editor.*");
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
                 // An older client answers `onEditorOpen` as unimplemented: it cannot pop editors.
                 let mut cannot_pop_editors = false;
@@ -2467,16 +2336,15 @@ impl kernel::Server for KernelImpl {
         let _span = tracing::info_span!("rpc", method = "subscribe_turn_events").entered();
         let callback = pry!(pry!(params.get()).get_callback());
         {
-            let turn_flows = self.kernel.kernel.turn_flows().clone();
-            let kernel_id = self.kernel.id;
-            let (conn_cancel, disconnect) = {
-                let conn = self.connection.borrow();
-                (conn.cancel_token(), conn.disconnect_token())
-            };
-
-            let mut events = turn_flows.subscribe("turn.*");
-            let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
-            let kernel = self.kernel.kernel.clone();
+            let guard = self.gate.admit_global_read();
+            let crate::rpc_admission::TurnStream {
+                mut events,
+                kernel_id,
+                kernel,
+                reader,
+                conn_cancel,
+                disconnect,
+            } = guard.subscribe_turn_stream();
             tokio::task::spawn_local(async move {
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
                 const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2611,7 +2479,6 @@ impl kernel::Server for KernelImpl {
         params: kernel::PromptParams,
         mut results: kernel::PromptResults,
     ) -> Promise<(), capnp::Error> {
-        log::debug!("prompt() called for kernel {}", self.kernel.id);
         let params = pry!(params.get());
         let trace_span = extract_rpc_trace(params.get_trace(), "prompt");
         let request = pry!(params.get_request());
@@ -2626,28 +2493,17 @@ impl kernel::Server for KernelImpl {
         }
         .filter(|s: &String| !s.is_empty());
         let context_id = pry!(context_id_param(pry!(request.get_context_id())));
-        log::info!(
-            "Received prompt request: context_id={}, content_len={}",
-            context_id,
-            content.len()
-        );
-        let kernel = self.kernel.clone();
-        let (user_principal_id, session_id) = {
-            let conn = self.connection.borrow();
-            (conn.principal, conn.session_id)
-        };
-        trace_span.record("principal.id", user_principal_id.to_string());
-        // Only the owner's user key starts a turn in a context.
-        if let Err(refusal) = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id) {
-            return Promise::err(capnp::Error::failed(refusal.to_string()));
-        }
+        let principal = self.gate.admit_liveness().principal();
+        trace_span.record("principal.id", principal.to_string());
+        let gate = self.gate.clone();
 
         Promise::from_future(
             async move {
-                kaijutsu_kernel::runtime::prompt::submit(&kernel.kernel, context_id,
-                    user_principal_id, session_id,
-                    kaijutsu_kernel::runtime::prompt::PromptSource::TextWithSource { content, input_source })
-                    .await.map_err(|error| capnp::Error::failed(error.to_string()))?;
+                let guard = gate
+                    .admit_owner_input(context_id, crate::rpc_admission::FacadeReq::SubmitInput)
+                    .await
+                    .map_err(|e| e.into_capnp())?;
+                guard.submit_prompt(content, input_source).await?;
                 results.get().set_prompt_id(uuid::Uuid::new_v4().to_string());
                 Ok(())
             }
@@ -2662,21 +2518,16 @@ impl kernel::Server for KernelImpl {
         params: kernel::ListContextsParams,
         mut results: kernel::ListContextsResults,
     ) -> Promise<(), capnp::Error> {
-        let kernel_arc = self.kernel.kernel.clone();
-        let kernel_db_arc = self.kernel.kernel_db.clone();
-        let kernel_state = self.kernel.clone();
-        let _kernel_id = self.kernel.id;
-        let semantic_index = self.kernel.kj_dispatcher.semantic_index();
-        let documents = self.kernel.documents.clone();
+        let guard = self.gate.admit_global_read();
+        let hidden = pry!(guard.hidden_contexts());
+        let crate::rpc_admission::ListContextsDeps {
+            kernel: kernel_arc,
+            kernel_db: kernel_db_arc,
+            semantic_index,
+            documents,
+        } = guard.list_contexts_deps();
 
         let span = extract_rpc_trace(pry!(params.get()).get_trace(), "list_contexts");
-        // An assist context, and a copy of one, is listed only to its owner's
-        // `user` key; for everyone else the list is what it would be without it.
-        let hidden = pry!(
-            crate::console_assist_wire::Reader::of(&self.connection.borrow())
-                .hidden_contexts(&kernel_arc)
-                .map_err(|_| capnp::Error::failed("list_contexts: private contexts unreadable".into()))
-        );
         Promise::from_future(
             async move {
                 let contexts: Vec<kaijutsu_kernel::ContextHandle> = kernel_arc
@@ -2797,7 +2648,7 @@ impl kernel::Server for KernelImpl {
                         c.set_origin_host(row.origin_host.as_deref().unwrap_or(""));
                     }
 
-                    if let Some(cwd) = context_cwd(&kernel_state.kernel, ctx.id).map_err(capnp::Error::failed)? {
+                    if let Some(cwd) = context_cwd(&kernel_arc, ctx.id).map_err(capnp::Error::failed)? {
                         c.set_cwd(cwd.to_string_lossy().as_ref());
                     }
 
@@ -2908,63 +2759,18 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::ResolveContextLabelResults,
     ) -> Promise<(), capnp::Error> {
         let label = pry!(pry!(pry!(params.get()).get_label()).to_str()).to_owned();
-        let span = extract_rpc_trace(pry!(params.get()).get_trace(), "resolve_context_label");
-        let kernel_db_arc = self.kernel.kernel_db.clone();
-        Promise::from_future(
-            async move {
-                let (row, cwd, bound, facts) = {
-                    let db = kernel_db_arc.lock();
-                    let row = db.find_context_by_label(&label).map_err(|e| {
-                        capnp::Error::failed(format!(
-                            "resolve_context_label: KernelDb lookup for '{label}' failed: {e}"
-                        ))
-                    })?;
-                    // Same lock scope as the row lookup — one round trip
-                    // through the DB guard for both, rather than dropping
-                    // and re-acquiring it.
-                    let cwd = row.as_ref().and_then(|r| {
-                        db.get_context_shell(r.context_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|shell| shell.cwd)
-                    });
-                    let bound = match &row {
-                        Some(r) => kaijutsu_kernel::context_model(&db, r.context_id).map_err(|e| {
-                            capnp::Error::failed(format!(
-                                "resolve_context_label: model binding of '{label}' unreadable: {e}"
-                            ))
-                        })?,
-                        None => kaijutsu_kernel::ContextModelLookup::None(kaijutsu_kernel::NoModel {
-                            context: label.clone(),
-                            context_ref: label.clone(),
-                            character: None,
-                            rotation_fills: false,
-                            role: String::new(),
-                            reason: kaijutsu_kernel::model_resolution::NoModelReason::NoContextCharacter,
-                            mcp_session: false,
-                        }),
-                    };
-                    let facts = match &row {
-                        Some(r) => db.context_facts(r.context_id).map_err(|e| {
-                            capnp::Error::failed(format!("resolve_context_label: facts of '{label}' unreadable: {e}"))
-                        })?,
-                        None => Default::default(),
-                    };
-                    (row, cwd, bound, facts)
-                };
-                let mut res = results.get();
-                match row {
-                    Some(row) => {
-                        res.set_found(true);
-                        let info = res.init_info();
-                        write_context_row_to_handle_info(info, &row, cwd.as_deref(), &bound, &facts);
-                    }
-                    None => res.set_found(false),
-                }
-                Ok(())
+        let _span = extract_rpc_trace(pry!(params.get()).get_trace(), "resolve_context_label").entered();
+        let found = pry!(self.gate.admit_global_read().resolve_context_label_row(&label));
+        let mut res = results.get();
+        match found {
+            Some((row, cwd, bound, facts)) => {
+                res.set_found(true);
+                let info = res.init_info();
+                write_context_row_to_handle_info(info, &row, cwd.as_deref(), &bound, &facts);
             }
-            .instrument(span),
-        )
+            None => res.set_found(false),
+        }
+        Promise::ok(())
     }
 
     /// Join an existing context, returning its context_id.
@@ -2977,37 +2783,27 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::JoinContextResults,
     ) -> Promise<(), capnp::Error> {
         let params = pry!(params.get());
-        // Schema: joinContext(contextId :Data, instance :Text) -> (contextId :Data)
         let context_id = pry!(context_id_param(pry!(params.get_context_id())));
         let instance = pry!(pry!(params.get_instance()).to_str()).to_owned();
-
-        let kernel = self.kernel.clone();
-        let connection = self.connection.clone();
-
-        log::info!(
-            "join_context: context_id={} instance='{}' kernel='{}'",
-            context_id,
-            instance,
-            kernel.id.to_hex()
-        );
-
+        let gate = self.gate.clone();
         let span = extract_rpc_trace(params.get_trace(), "join_context");
         Promise::from_future(
             async move {
-                let trace_id = ensure_context_joinable(&kernel, context_id).await?;
+                let (kernel_id, trace_id) = gate
+                    .admit_context_read(context_id)?
+                    .ensure_joinable()
+                    .await?;
+                log::info!(
+                    "join_context: context_id={} instance='{}' kernel='{}'",
+                    context_id,
+                    instance,
+                    kernel_id.to_hex()
+                );
                 let _ctx_span =
                     kaijutsu_telemetry::context_root_span(&trace_id, "join_context").entered();
-
-                // Update connection's active context in the global map
-                let session_id = connection.borrow().session_id;
-                connection
-                    .borrow()
-                    .session_contexts
-                    .insert(session_id, context_id);
-
-                // Return the context_id
+                // Re-verify read standing after await before mutating the session map.
+                gate.admit_context_read(context_id)?.bind_joined_context();
                 results.get().set_context_id(context_id.as_bytes());
-
                 Ok(())
             }
             .instrument(span),
@@ -3026,63 +2822,31 @@ impl kernel::Server for KernelImpl {
         let code = pry!(pry!(params.get_code()).to_str()).to_owned();
         let context_id = pry!(context_id_param(pry!(params.get_context_id())));
         let user_initiated = params.get_user_initiated();
-        log::debug!(
-            "Shell execute: context_id={}, code={}, user_initiated={}",
-            context_id,
-            code,
-            user_initiated
-        );
-
-        let kernel = self.kernel.clone();
-        let connection = self.connection.clone();
-        let user_principal_id = self.connection.borrow().principal;
-        trace_span.record("principal.id", user_principal_id.to_string());
-        // The owner's user key, or the connection's own seat, runs a shell in a
-        // context; the shell capability check below still runs after it.
-        let owner_gate = crate::console_assist_wire::gate_shell(&self.connection.borrow(), &kernel.kernel, context_id);
+        let principal = self.gate.admit_liveness().principal();
+        trace_span.record("principal.id", principal.to_string());
+        let gate = self.gate.clone();
 
         Promise::from_future(
             async move {
-                if owner_gate.is_err() {
-                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
-                    return Ok(());
-                }
-                // Shared facade gate (deny-by-default): humans (app) and agents
-                // (MCP) both reach shell execution through this RPC, so the
-                // allow-set is enforced here for everyone, keyed on the context
-                // binding — not on which client called. The facade also
-                // chooses the shell: `shell` alone is read-only.
-                let policy = match kernel
-                    .kernel
-                    .broker()
-                    .check_shell_facade(&context_id)
+                let guard = match gate
+                    .admit_context_facade(context_id, crate::rpc_admission::FacadeReq::Shell)
                     .await
                 {
-                    Ok(policy) => policy,
-                    Err(e) => {
-                        // A capability decision is a refusal, not a transport
-                        // failure — it travels the same channel as the gate's.
-                        let refusal = refusal_or_fault(e, "shell")?;
-                        let mut b = results.get().init_outcome().init_refused();
-                        set_refusal(&mut b, &refusal);
+                    Ok(g) => g,
+                    Err(crate::rpc_admission::WireAdmissionError::Refused(r)) => {
+                        set_refusal(&mut results.get().init_outcome().init_refused(), &r);
                         return Ok(());
                     }
+                    Err(crate::rpc_admission::WireAdmissionError::Rpc(e)) => return Err(e),
                 };
 
-                let submission = execute_shell_command(
-                    kaijutsu_kernel::runtime::interactive::ShellSource::Code(code),
-                    context_id, user_principal_id, policy, user_initiated, &kernel, &connection,
-                ).await?;
+                let submission = guard.execute_shell(code, user_initiated).await?;
                 let mut outcome = results.get().init_outcome();
                 outcome.set_operation_id(&submission.operation_id);
                 set_block_id(&mut outcome.reborrow().init_command_block_id(), &submission.command_block_id);
                 match submission.refusal {
-                    None => {
-                        set_block_id(&mut outcome.init_ok(), &submission.command_block_id);
-                    }
-                    Some(refusal) => {
-                        set_refusal(&mut outcome.init_refused(), &refusal);
-                    }
+                    None => set_block_id(&mut outcome.init_ok(), &submission.command_block_id),
+                    Some(refusal) => set_refusal(&mut outcome.init_refused(), &refusal),
                 }
                 Ok(())
             }
@@ -3100,8 +2864,8 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "get_context_cwd").entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-        pry!(require_context_exists(&self.kernel, context_id));
-        if let Some(cwd) = pry!(context_cwd(&self.kernel.kernel, context_id).map_err(capnp::Error::failed)) {
+        let guard = pry!(self.gate.admit_context_read(context_id));
+        if let Some(cwd) = pry!(guard.cwd()) {
             results.get().set_path(cwd.to_string_lossy());
             results.get().set_found(true);
         } else {
@@ -3120,10 +2884,13 @@ impl kernel::Server for KernelImpl {
         let trace_span = extract_rpc_trace(p.get_trace(), "set_context_cwd");
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let path = pry!(pry!(p.get_path()).to_str()).to_owned();
-        let kernel = self.kernel.clone();
-        let connection = self.connection.clone();
+        let guard = pry!(
+            self.gate
+                .admit_context_or_owner(context_id)
+                .map_err(|e| e.into_capnp())
+        );
         Promise::from_future(async move {
-            let outcome = set_context_cwd(&kernel, &connection, context_id, &path).await?;
+            let outcome = guard.set_cwd(&path).await?;
             results.get().set_success(outcome.is_ok());
             results.get().set_error(outcome.err().unwrap_or_default());
             Ok(())
@@ -3138,13 +2905,7 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "list_asks").entered();
         let filter = pry!(crate::ledger_wire::read_ask_filter(pry!(p.get_filter())));
-        let listing = pry!(
-            kaijutsu_kernel::ledger_view::list_asks(&self.kernel.kernel_db.lock(), &filter)
-                .map_err(|e| capnp::Error::failed(format!("listAsks: {e}")))
-        );
-        let mut listing = listing;
-        crate::console_assist_wire::Reader::of(&self.connection.borrow())
-            .conceal_asks(&self.kernel.kernel, &mut listing.asks);
+        let listing = pry!(self.gate.admit_global_read().list_asks(&filter));
         let mut r = results.get();
         r.set_generation(listing.generation);
         r.set_total(listing.total);
@@ -3163,13 +2924,7 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "get_ask").entered();
         let request_id = pry!(pry!(p.get_request_id()).to_str()).to_owned();
-        let detail = pry!(
-            kaijutsu_kernel::ledger_view::get_ask(&self.kernel.kernel_db.lock(), &request_id)
-                .map_err(|e| capnp::Error::failed(format!("getAsk: {e}")))
-        );
-        if let Some(mut detail) = detail {
-            crate::console_assist_wire::Reader::of(&self.connection.borrow())
-                .conceal_ask_detail(&self.kernel.kernel, &mut detail);
+        if let Some(detail) = pry!(self.gate.admit_global_read().get_ask(&request_id)) {
             crate::ledger_wire::set_ask_detail(results.get().init_ask(), &detail);
         }
         Promise::ok(())
@@ -3191,15 +2946,7 @@ impl kernel::Server for KernelImpl {
         } else {
             None
         };
-        let (principal, user_key) = {
-            let conn = self.connection.borrow();
-            (conn.principal, crate::console_assist_wire::Reader::of(&conn).is_user_key())
-        };
-        let mut outcome = kaijutsu_kernel::kj::ledger::decide_ask(&self.kernel.kernel, principal, None, &request_id, verdict, remember, user_key);
-        if let Ok(answered) = &mut outcome {
-            crate::console_assist_wire::Reader::of(&self.connection.borrow())
-                .conceal_asks(&self.kernel.kernel, std::slice::from_mut(&mut answered.summary));
-        }
+        let outcome = self.gate.admit_ledger_actor().decide_ask(&request_id, verdict, remember);
         crate::ledger_wire::set_answer_outcome(results.get().init_outcome(), &outcome);
         Promise::ok(())
     }
@@ -3218,15 +2965,7 @@ impl kernel::Server for KernelImpl {
         } else {
             Some(pry!(PrincipalId::try_from_slice(to).ok_or_else(|| capnp::Error::failed("invalid principal ID".into()))))
         };
-        let (principal, user_key) = {
-            let conn = self.connection.borrow();
-            (conn.principal, crate::console_assist_wire::Reader::of(&conn).is_user_key())
-        };
-        let mut outcome = kaijutsu_kernel::kj::ledger::escalate_ask(&self.kernel.kernel, principal, &request_id, to, user_key);
-        if let Ok(answered) = &mut outcome {
-            crate::console_assist_wire::Reader::of(&self.connection.borrow())
-                .conceal_asks(&self.kernel.kernel, std::slice::from_mut(&mut answered.summary));
-        }
+        let outcome = self.gate.admit_ledger_actor().escalate_ask(&request_id, to);
         crate::ledger_wire::set_answer_outcome(results.get().init_outcome(), &outcome);
         Promise::ok(())
     }
@@ -3239,38 +2978,12 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "repl_attach");
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-        pry!(require_context_exists(&self.kernel, context_id));
-        // The REPL is a person's terminal, and its snapshot carries the
-        // person's scrollback and history: attaching takes what running does.
-        if crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, context_id).is_err() {
-            return Promise::err(capnp::Error::failed(kaijutsu_kernel::runtime::console_assist::InputRefusal.to_string()));
-        }
+        let guard = pry!(self.gate.admit_repl_owner(context_id).map_err(|e| e.into_capnp()));
         let client_label = pry!(pry!(p.get_client_label()).to_str()).to_owned();
         let client_label = if client_label.is_empty() { None } else { Some(client_label) };
-        let (principal, session_id) = {
-            let conn = self.connection.borrow();
-            (conn.principal, conn.session_id)
-        };
-        let kernel = self.kernel.clone();
         Promise::from_future(
             async move {
-                let semantic_index = kernel.kj_dispatcher.semantic_index();
-                let block_source = Arc::new(BlockStoreSource(kernel.documents.clone()));
-                let repl = kernel
-                    .kernel
-                    .repls()
-                    .get_or_create(
-                        &kernel.kj_dispatcher,
-                        context_id,
-                        principal,
-                        session_id,
-                        client_label,
-                        semantic_index,
-                        block_source,
-                    )
-                    .await
-                    .map_err(|e| capnp::Error::failed(format!("repl_attach: {e:#}")))?;
-                let snap = repl.snapshot(&kernel.kernel).await;
+                let snap = guard.repl_attach(client_label).await?;
                 write_repl_snapshot(results.get().init_snapshot(), &snap);
                 Ok(())
             }
@@ -3287,31 +3000,11 @@ impl kernel::Server for KernelImpl {
         let trace_span = extract_rpc_trace(p.get_trace(), "repl_exec");
         let repl_id = kaijutsu_kernel::repl::ReplId(p.get_repl_id());
         let code = pry!(pry!(p.get_code()).to_str()).to_owned();
-        let (principal, session) = {
-            let conn = self.connection.borrow();
-            (conn.principal, conn.session_id)
-        };
-        let connection = self.connection.clone();
-        let kernel = self.kernel.clone();
+        let gate = self.gate.clone();
         Promise::from_future(
             async move {
-                let repl = kernel
-                    .kernel
-                    .repls()
-                    .get(repl_id)
-                    .ok_or_else(|| capnp::Error::failed(format!("repl {repl_id} not found")))?;
-                if repl.principal() != principal {
-                    return Err(capnp::Error::failed(format!("repl {repl_id} belongs to another principal")));
-                }
-                // The REPL is a person's terminal: only the owner's `user` key
-                // runs it, never the connection's own seat. Its shell follows
-                // rotation and `kj context switch`, so the gate asks about the
-                // context the shell runs in now, on every invocation. The reply
-                // has no refusal arm, so a refusal is a failed call.
-                if crate::console_assist_wire::gate_input(&connection.borrow(), &kernel.kernel, repl.running_context()).is_err() {
-                    return Err(capnp::Error::failed(kaijutsu_kernel::runtime::console_assist::InputRefusal.to_string()));
-                }
-                let reply = repl.execute_for(&kernel.kernel, &code, session).await.map_err(capnp::Error::failed)?;
+                let (repl, guard) = gate.admit_repl_exec(repl_id).await.map_err(|e| e.into_capnp())?;
+                let reply = guard.repl_exec(repl, &code).await?;
                 let mut b = results.get().init_reply();
                 write_repl_entry(b.reborrow().init_entry(), &reply.entry);
                 b.set_cwd(&reply.cwd);
@@ -3332,16 +3025,10 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "repl_interrupt").entered();
         let repl_id = kaijutsu_kernel::repl::ReplId(p.get_repl_id());
-        let principal = self.connection.borrow().principal;
-        // A key that may not run the REPL may not stop what it runs either.
         let interrupted = self
-            .kernel
-            .kernel
-            .repls()
-            .get(repl_id)
-            .filter(|r| r.principal() == principal)
-            .filter(|r| crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, r.running_context()).is_ok())
-            .is_some_and(|r| r.interrupt());
+            .gate
+            .admit_repl_control(repl_id)
+            .is_some_and(|(repl, _guard)| repl.interrupt());
         results.get().set_interrupted(interrupted);
         Promise::ok(())
     }
@@ -3354,36 +3041,14 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "repl_reset");
         let repl_id = kaijutsu_kernel::repl::ReplId(p.get_repl_id());
-        let (principal, session_id) = {
-            let conn = self.connection.borrow();
-            (conn.principal, conn.session_id)
+        let Some((_repl, guard)) = self.gate.admit_repl_control(repl_id) else {
+            return Promise::err(capnp::Error::failed(
+                kaijutsu_kernel::runtime::console_assist::InputRefusal.to_string(),
+            ));
         };
-        // Resetting ends the person's REPL and starts one under this
-        // connection, so it takes what running does.
-        if let Some(repl) = self.kernel.kernel.repls().get(repl_id)
-            && crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, repl.running_context()).is_err()
-        {
-            return Promise::err(capnp::Error::failed(kaijutsu_kernel::runtime::console_assist::InputRefusal.to_string()));
-        }
-        let kernel = self.kernel.clone();
         Promise::from_future(
             async move {
-                let semantic_index = kernel.kj_dispatcher.semantic_index();
-                let block_source = Arc::new(BlockStoreSource(kernel.documents.clone()));
-                let fresh = kernel
-                    .kernel
-                    .repls()
-                    .reset(
-                        &kernel.kj_dispatcher,
-                        repl_id,
-                        principal,
-                        session_id,
-                        semantic_index,
-                        block_source,
-                    )
-                    .await
-                    .map_err(|e| capnp::Error::failed(format!("repl_reset: {e:#}")))?;
-                let snap = fresh.snapshot(&kernel.kernel).await;
+                let snap = guard.repl_reset(repl_id).await?;
                 write_repl_snapshot(results.get().init_snapshot(), &snap);
                 Ok(())
             }
@@ -3399,7 +3064,6 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "declare_context_mcp_servers");
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-        pry!(require_context_exists(&self.kernel, context_id));
         let mut specs = Vec::new();
         for server in pry!(p.get_servers()).iter() {
             let text = |t: capnp::Result<capnp::text::Reader<'_>>| -> capnp::Result<String> {
@@ -3420,45 +3084,18 @@ impl kernel::Server for KernelImpl {
                 env,
             });
         }
-        let kernel = self.kernel.kernel.clone();
-        let connection = self.connection.clone();
-        // The programs run on the server host: the owner's user key, or the
-        // connection's own seat when its performer holds `exec`.
-        let (owner_key, own_seat) = {
-            let conn = self.connection.borrow();
-            (
-                crate::console_assist_wire::gate_input(&conn, &kernel, context_id).is_ok(),
-                kernel.own_seat(context_id, conn.principal).is_ok(),
-            )
-        };
+        let gate = self.gate.clone();
         Promise::from_future(
             async move {
-                if !owner_key {
-                    let missing = if !own_seat {
-                        Some("this connection does not perform this context")
-                    } else {
-                        let binding = kernel.broker().binding_checked(&context_id).await
-                            .map_err(|e| capnp::Error::failed(format!("failed to read the context's permissions: {e}")))?;
-                        (!binding.allows(&kaijutsu_kernel::mcp::Capability::Exec))
-                            .then_some("this connection performs this context, which does not hold `exec`")
-                    };
-                    if let Some(missing) = missing {
-                        results.get().set_error(format!(
-                            "declaring MCP servers starts programs on the server host, which takes the `user` key \
-                             of the person who owns this context, or a connection that performs it while it holds \
-                             `exec`: {missing}"
-                        ));
+                let guard = match gate.admit_context_mcp_declare(context_id).await {
+                    Ok(g) => g,
+                    Err(Ok(refusal)) => {
+                        results.get().set_error(refusal);
                         return Ok(());
                     }
-                }
-                let owner = {
-                    let mut conn = connection.borrow_mut();
-                    if conn.context_mcp.is_none() {
-                        conn.context_mcp = Some(kernel.clone());
-                    }
-                    conn.session_id
+                    Err(Err(e)) => return Err(e),
                 };
-                match kernel.context_mcp().declare(&kernel, context_id, owner, specs).await {
+                match guard.declare(specs).await {
                     Ok(instances) => {
                         let mut list = results.get().init_instances(instances.len() as u32);
                         for (i, instance) in instances.iter().enumerate() {
@@ -3494,12 +3131,21 @@ impl kernel::Server for KernelImpl {
             return Promise::err(capnp::Error::failed("kj argv exceeds wire limits".into()));
         }
         let quiet = p.get_quiet();
-        let kernel = self.kernel.clone();
-        let connection = self.connection.clone();
-        let principal = self.connection.borrow().principal;
+        let principal = self.gate.admit_liveness().principal();
         trace_span.record("principal.id", principal.to_string());
+        let gate = self.gate.clone();
         Promise::from_future(async move {
-            match execute_kj_command(context_id, principal, &argv, &kernel, &connection, quiet).await? {
+            let outcome = match gate.admit_execute_kj(context_id, &argv, quiet).await {
+                Ok(crate::rpc_admission::KjAdmission::Help) => {
+                    gate.admit_global_read().help_kj(&argv).await.map(Ok)?
+                }
+                Ok(crate::rpc_admission::KjAdmission::Execute(guard)) => {
+                    guard.execute_kj(&argv, quiet).await?
+                }
+                Err(crate::rpc_admission::WireAdmissionError::Refused(r)) => Err(r),
+                Err(crate::rpc_admission::WireAdmissionError::Rpc(e)) => return Err(e),
+            };
+            match outcome {
                 Ok(executed) => {
                     let mut out = results.get().init_outcome().init_ok();
                     out.set_exit_code(executed.exit_code);
@@ -3543,39 +3189,28 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::GetKjCommandCatalogResults,
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
-        let trace_span = extract_rpc_trace(p.get_trace(), "get_kj_command_catalog");
+        let _trace_guard = extract_rpc_trace(p.get_trace(), "get_kj_command_catalog").entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-        let kernel = self.kernel.clone();
-        Promise::from_future(async move {
-            require_context_exists(&kernel, context_id)?;
-            if kernel.documents.get(context_id).is_none() {
-                return Err(capnp::Error::failed(format!("context {} is not materialized", context_id)));
+        let allows_fork = pry!(self.gate.admit_context_read(context_id).and_then(|g| g.binding_allows_fork()));
+        let mut catalog = kj_command_catalog();
+        if allows_fork {
+            catalog.push(KjCatalogEntry {
+                name: "fork", description: "Fork this context into a new session",
+                input_hint: "[--name <label>]", argv_prefix: &["fork"],
+            });
+        }
+        let mut list = results.get().init_commands(catalog.len() as u32);
+        for (i, entry) in catalog.into_iter().enumerate() {
+            let mut item = list.reborrow().get(i as u32);
+            item.set_name(entry.name);
+            item.set_description(entry.description);
+            item.set_input_hint(entry.input_hint);
+            let mut prefix = item.init_argv_prefix(entry.argv_prefix.len() as u32);
+            for (j, part) in entry.argv_prefix.iter().enumerate() {
+                prefix.set(j as u32, part);
             }
-            // Match KjDispatcher::require_cap: KernelDb is authoritative for
-            // kj authority bits, rather than the broker's cache-first view.
-            let binding = kernel.kernel_db.lock().get_context_binding(context_id)
-                .map_err(|e| capnp::Error::failed(format!("failed to read context binding: {e}")))?
-                .unwrap_or_default();
-            let mut catalog = kj_command_catalog();
-            if binding.allows(&kaijutsu_kernel::mcp::Capability::Fork) {
-                catalog.push(KjCatalogEntry {
-                    name: "fork", description: "Fork this context into a new session",
-                    input_hint: "[--name <label>]", argv_prefix: &["fork"],
-                });
-            }
-            let mut list = results.get().init_commands(catalog.len() as u32);
-            for (i, entry) in catalog.into_iter().enumerate() {
-                let mut item = list.reborrow().get(i as u32);
-                item.set_name(entry.name);
-                item.set_description(entry.description);
-                item.set_input_hint(entry.input_hint);
-                let mut prefix = item.init_argv_prefix(entry.argv_prefix.len() as u32);
-                for (j, part) in entry.argv_prefix.iter().enumerate() {
-                    prefix.set(j as u32, part);
-                }
-            }
-            Ok(())
-        }.instrument(trace_span))
+        }
+        Promise::ok(())
     }
 
     /// Forward `LedgerFlow` ask changes since `sinceGeneration` (coalescing across
@@ -3589,17 +3224,18 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let callback = pry!(p.get_callback());
         let since = p.get_since_generation();
-        let ledger_flows = self.kernel.kernel.ledger_flows().clone();
-        let kernel_db = self.kernel.kernel_db.clone();
-        let kernel_id = self.kernel.id;
-        let conn_cancel = self.connection.borrow().cancel_token();
-        let disconnect = self.connection.borrow().disconnect_token();
+        let guard = self.gate.admit_global_read();
         // Subscribe before the catch-up read, so a change committed between
         // the two still wakes the loop.
-        let mut sub = ledger_flows.subscribe("ledger.changed");
-        // A drift ask states the drift's text: asked again for each push.
-        let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
-        let kernel = self.kernel.kernel.clone();
+        let crate::rpc_admission::LedgerStream {
+            mut sub,
+            kernel_id,
+            kernel,
+            kernel_db,
+            reader,
+            conn_cancel,
+            disconnect,
+        } = guard.subscribe_ledger_stream();
 
         tokio::task::spawn_local(async move {
             const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -3696,9 +3332,6 @@ impl kernel::Server for KernelImpl {
             .to_str()
             .unwrap_or("unknown")
             .to_owned();
-
-        // Principal comes from the authenticated connection, not the client request.
-        let principal = self.connection.borrow().principal;
         let instance = config_reader
             .get_instance()
             .ok()
@@ -3706,31 +3339,14 @@ impl kernel::Server for KernelImpl {
             .unwrap_or("")
             .to_owned();
         let detach_key = peer_key(&nick, &instance);
-        let config = PeerConfig {
-            nick: nick.clone(),
-            instance,
-            principal: Some(principal),
-        };
-
-        let kernel_arc = self.kernel.kernel.clone();
-        let connection = self.connection.clone();
+        let gate = self.gate.clone();
 
         let span = tracing::info_span!("rpc", method = "attach_peer");
         Promise::from_future(
             async move {
-                let peer_info = kernel_arc
-                    .attach_peer(config)
-                    .await
-                    .map_err(|e| capnp::Error::failed(format!("attachPeer: {}", e)))?;
-                connection.borrow_mut().record_peer_attachment(
-                    kernel_arc.clone(),
-                    detach_key,
-                    peer_info.attach_id,
-                );
-
+                let peer_info = gate.admit_liveness().attach_peer(nick, instance, detach_key).await?;
                 let mut info = results.get().init_info();
                 set_peer_info(&mut info, &peer_info);
-
                 Ok(())
             }
             .instrument(span),
@@ -3742,19 +3358,16 @@ impl kernel::Server for KernelImpl {
         _params: kernel::ListPeersParams,
         mut results: kernel::ListPeersResults,
     ) -> Promise<(), capnp::Error> {
-        let kernel_arc = self.kernel.kernel.clone();
-
+        let gate = self.gate.clone();
         let span = tracing::info_span!("rpc", method = "list_peers");
         Promise::from_future(
             async move {
-                let peers = kernel_arc.list_peers().await;
-
+                let peers = gate.admit_liveness().list_peers().await;
                 let mut list = results.get().init_peers(peers.len() as u32);
                 for (i, peer) in peers.iter().enumerate() {
                     let mut p = list.reborrow().get(i as u32);
                     set_peer_info(&mut p, peer);
                 }
-
                 Ok(())
             }
             .instrument(span),
@@ -3767,18 +3380,11 @@ impl kernel::Server for KernelImpl {
         _results: kernel::DetachPeerResults,
     ) -> Promise<(), capnp::Error> {
         let nick = pry!(pry!(pry!(params.get()).get_nick()).to_str()).to_owned();
-        let principal = self.connection.borrow().principal;
-
-        let kernel_arc = self.kernel.kernel.clone();
-
+        let gate = self.gate.clone();
         let span = tracing::info_span!("rpc", method = "detach_peer");
         Promise::from_future(
             async move {
-                kernel_arc
-                    .detach_peer(&nick, principal)
-                    .await
-                    .map_err(|e| capnp::Error::failed(format!("detachPeer: {e}")))?;
-                Ok(())
+                gate.admit_liveness().detach_peer(&nick).await
             }
             .instrument(span),
         )
@@ -3804,22 +3410,14 @@ impl kernel::Server for KernelImpl {
                 "attachAudioNode: an instance token is required".into(),
             ));
         }
-        let principal = self.connection.borrow().principal;
-        if let Err(e) = require_audio_node_identity(&self.kernel.kernel_db, principal, &node, "attachAudioNode") {
-            return Promise::err(capnp::Error::failed(e));
-        }
-
-        let kernel_arc = self.kernel.kernel.clone();
-        let conn_cancel = self.connection.borrow().cancel_token();
-        let connection = self.connection.clone();
+        let guard = pry!(self.gate.admit_audio_node(&node, "attachAudioNode"));
+        let conn_cancel = guard.cancel_token();
 
         let span = tracing::info_span!("rpc", method = "attach_audio_node");
         Promise::from_future(
             async move {
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<AudioRequest>(32);
-                let (peer_info, audio_info) = kernel_arc
-                    .attach_audio_node(&node, &instance, principal, tx.clone())
-                    .map_err(|e| capnp::Error::failed(format!("attachAudioNode: {e}")))?;
+                let peer_info = guard.attach_audio_node(&node, &instance, tx.clone())?;
 
                 const FORWARD_TIMEOUT: std::time::Duration =
                     kaijutsu_types::timeout::audio_node::SERVER_FORWARD;
@@ -3857,20 +3455,6 @@ impl kernel::Server for KernelImpl {
                     log::debug!("audio node bridge for '{}' ended", node_for_task);
                 });
 
-                {
-                    let mut conn = connection.borrow_mut();
-                    conn.record_peer_attachment(
-                        kernel_arc.clone(),
-                        peer_key(&node, &instance),
-                        peer_info.attach_id,
-                    );
-                    conn.record_audio_attachment(
-                        kernel_arc.clone(),
-                        instance.clone(),
-                        audio_info.attach_id,
-                    );
-                }
-
                 let mut info = results.get().init_info();
                 set_peer_info(&mut info, &peer_info);
                 Ok(())
@@ -3880,10 +3464,6 @@ impl kernel::Server for KernelImpl {
     }
 
     // --- Console assist ---
-    //
-    // Each call passes `console_assist_wire`'s gate first: the connection's
-    // key must be a `user` key in auth.db now, and its principal must own
-    // the console. A refusal there makes no kernel call.
 
     fn console_assist_status(
         self: Rc<Self>,
@@ -3894,12 +3474,10 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "console_assist_status").entered();
         let console = pry!(context_id_param(pry!(p.get_console_ctx())));
-        let kernel = &self.kernel.kernel;
-        let gated = wire::gate_console(&self.connection.borrow(), kernel, console);
         let out = results.get().init_state();
-        match gated {
+        match self.gate.admit_console_owner(console) {
             Err(refusal) => wire::set_state_refused(out, refusal),
-            Ok((owner, _)) => match kaijutsu_kernel::runtime::console_assist::status(kernel, owner, console) {
+            Ok(guard) => match guard.status() {
                 Ok(state) => wire::set_state(out, &state),
                 Err(error) => return Promise::err(capnp::Error::failed(format!("consoleAssistStatus: {error}"))),
             },
@@ -3919,17 +3497,14 @@ impl kernel::Server for KernelImpl {
         let _entered = span.clone().entered();
         let console = pry!(context_id_param(pry!(p.get_console_ctx())));
         let text = pry!(pry!(p.get_text()).to_str()).to_owned();
-        let kernel = self.kernel.kernel.clone();
-        let (owner, origin) = match wire::gate_console(&self.connection.borrow(), &kernel, console) {
-            Ok(gated) => gated,
+        let guard = match self.gate.admit_console_owner(console) {
+            Ok(guard) => guard,
             Err(refusal) => {
                 wire::set_submit_refused(results.get().init_result(), refusal);
                 return Promise::ok(());
             }
         };
-        // Submit never makes the assist child or picks its model: with none
-        // configured it refuses, and whoever sets the assist up supplies one.
-        let state = match assist::status(&kernel, owner, console) {
+        let state = match guard.status() {
             Ok(state) => state,
             Err(error) => return Promise::err(capnp::Error::failed(format!("consoleAssistSubmit: {error}"))),
         };
@@ -3945,10 +3520,9 @@ impl kernel::Server for KernelImpl {
         }
         Promise::from_future(
             async move {
-                let receipt = match assist::submit(&kernel, origin, console, &text).await {
+                let receipt = match guard.submit(&text).await {
                     Ok(receipt) => receipt,
                     Err(error) => {
-                        // The status read above can be stale by the time the turn lease is taken.
                         let refusal = match error {
                             assist::SubmitError::NotConfigured => crate::kaijutsu_capnp::ConsoleAssistRefusal::NotConfigured,
                             assist::SubmitError::NoModel => crate::kaijutsu_capnp::ConsoleAssistRefusal::NoModel,
@@ -3979,9 +3553,8 @@ impl kernel::Server for KernelImpl {
         let _entered = span.clone().entered();
         let ask_id = pry!(pry!(p.get_ask_id()).to_str()).to_owned();
         let allow = p.get_allow();
-        let kernel = self.kernel.kernel.clone();
-        let origin = match wire::gate_proposal(&self.connection.borrow(), &kernel, &ask_id) {
-            Ok(origin) => origin,
+        let guard = match self.gate.admit_console_proposal(&ask_id) {
+            Ok(guard) => guard,
             Err(refusal) => {
                 wire::set_decide_refused(results.get().init_result(), refusal);
                 return Promise::ok(());
@@ -3989,7 +3562,7 @@ impl kernel::Server for KernelImpl {
         };
         Promise::from_future(
             async move {
-                match kaijutsu_kernel::runtime::console_assist::decide(&kernel, origin, &ask_id, allow).await {
+                match guard.decide(&ask_id, allow).await {
                     Ok(receipt) => wire::set_decided(results.get().init_result(), &receipt),
                     Err(error) => match wire::decide_refusal(error) {
                         Ok(refusal) => wire::set_decide_refused(results.get().init_result(), refusal),
@@ -4008,19 +3581,18 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::ConsoleAssistStopResults,
     ) -> Promise<(), capnp::Error> {
         use crate::console_assist_wire as wire;
-        use kaijutsu_kernel::runtime::console_assist::{self as assist, AssistState};
+        use kaijutsu_kernel::runtime::console_assist::AssistState;
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "console_assist_stop").entered();
         let console = pry!(context_id_param(pry!(p.get_console_ctx())));
-        let kernel = &self.kernel.kernel;
-        let (owner, origin) = match wire::gate_console(&self.connection.borrow(), kernel, console) {
-            Ok(gated) => gated,
+        let guard = match self.gate.admit_console_owner(console) {
+            Ok(guard) => guard,
             Err(refusal) => {
                 wire::set_stop_refused(results.get().init_result(), refusal);
                 return Promise::ok(());
             }
         };
-        match assist::status(kernel, owner, console) {
+        match guard.status() {
             Ok(AssistState::NotConfigured) => {
                 wire::set_stop_refused(
                     results.get().init_result(),
@@ -4031,7 +3603,7 @@ impl kernel::Server for KernelImpl {
             Ok(_) => {}
             Err(error) => return Promise::err(capnp::Error::failed(format!("consoleAssistStop: {error}"))),
         }
-        match assist::stop(kernel, origin, console) {
+        match guard.stop() {
             Ok(receipt) => wire::set_stopped(results.get().init_result(), &receipt),
             Err(error) => return Promise::err(capnp::Error::failed(format!("consoleAssistStop: {error}"))),
         }
@@ -4049,20 +3621,14 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let span = extract_rpc_trace(p.get_trace(), "list_skills");
-        let call = match {
-            let conn = self.connection.borrow();
-            skill_call_context(&self.kernel, &conn)
-        } {
-            Ok(call) => call,
-            Err(e) => return Promise::err(e),
-        };
-        let kernel = self.kernel.kernel.clone();
+        let guard = pry!(
+            self.gate
+                .admit_joined_context_or_owner()
+                .map_err(|e| e.into_capnp())
+        );
         Promise::from_future(
             async move {
-                let skills = kernel
-                    .list_skills(&call)
-                    .await
-                    .map_err(|e| capnp::Error::failed(format!("list_skills: {e}")))?;
+                let skills = guard.list_skills().await?;
                 let mut list = results.get().init_skills(skills.len() as u32);
                 for (i, skill) in skills.iter().enumerate() {
                     let mut b = list.reborrow().get(i as u32);
@@ -4093,20 +3659,14 @@ impl kernel::Server for KernelImpl {
                     .into(),
             ));
         }
-        let call = match {
-            let conn = self.connection.borrow();
-            skill_call_context(&self.kernel, &conn)
-        } {
-            Ok(call) => call,
-            Err(e) => return Promise::err(e),
-        };
-        let kernel = self.kernel.kernel.clone();
+        let guard = pry!(
+            self.gate
+                .admit_joined_context_or_owner()
+                .map_err(|e| e.into_capnp())
+        );
         Promise::from_future(
             async move {
-                let content = kernel
-                    .read_skill(&call, &name_or_uri)
-                    .await
-                    .map_err(|e| capnp::Error::failed(format!("read_skill: {e}")))?;
+                let content = guard.read_skill(&name_or_uri).await?;
                 if content.len() > SKILL_CONTENT_MAX {
                     return Err(capnp::Error::failed(format!(
                         "read_skill: skill exceeds {} KiB",
@@ -4128,11 +3688,10 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::GetConfigResults,
     ) -> Promise<(), capnp::Error> {
         let path = pry!(pry!(pry!(params.get()).get_path()).to_str()).to_owned();
-        let kernel = self.kernel.kernel.clone();
+        let gate = self.gate.clone();
         let span = tracing::info_span!("rpc", method = "get_config");
         Promise::from_future(
             async move {
-                use kaijutsu_kernel::vfs::VfsOps;
                 let canonical = match kaijutsu_kernel::kj::config::config_canonical(&path) {
                     Ok(canonical) => canonical,
                     Err(e) => {
@@ -4141,11 +3700,7 @@ impl kernel::Server for KernelImpl {
                         return Ok(());
                     }
                 };
-                match kernel
-                    .vfs()
-                    .read_all(std::path::Path::new(&canonical))
-                    .await
-                {
+                match gate.admit_global_read().read_config(&canonical).await {
                     Ok(bytes) => match String::from_utf8(bytes) {
                         Ok(content) => {
                             results.get().set_content(&content);
@@ -4176,23 +3731,11 @@ impl kernel::Server for KernelImpl {
         params: kernel::GetContextIdParams,
         mut results: kernel::GetContextIdResults,
     ) -> Promise<(), capnp::Error> {
-        let ctx_id = pry!(self.connection.borrow().require_context());
-        let kernel_arc = self.kernel.kernel.clone();
-
-        let span = extract_rpc_trace(pry!(params.get()).get_trace(), "get_context_id");
-        Promise::from_future(
-            async move {
-                results.get().set_id(ctx_id.as_bytes());
-                let drift = kernel_arc.drift().read();
-                let label = drift
-                    .get(ctx_id)
-                    .and_then(|h| h.label.as_deref())
-                    .unwrap_or("");
-                results.get().set_label(label);
-                Ok(())
-            }
-            .instrument(span),
-        )
+        let guard = pry!(self.gate.admit_joined_context_read());
+        let _span = extract_rpc_trace(pry!(params.get()).get_trace(), "get_context_id").entered();
+        results.get().set_id(guard.context_id().as_bytes());
+        results.get().set_label(guard.label());
+        Promise::ok(())
     }
 
     fn drift_queue(
@@ -4200,30 +3743,24 @@ impl kernel::Server for KernelImpl {
         _params: kernel::DriftQueueParams,
         mut results: kernel::DriftQueueResults,
     ) -> Promise<(), capnp::Error> {
-        let kernel_arc = self.kernel.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "drift_queue");
-        Promise::from_future(
-            async move {
-                let drift = kernel_arc.drift().read();
-                let queue = drift.queue();
-
-                let mut list = results.get().init_staged(queue.len() as u32);
-                for (i, drift_item) in queue.iter().enumerate() {
-                    let mut entry = list.reborrow().get(i as u32);
-                    entry.set_id(drift_item.id);
-                    entry.set_source_ctx(&origin_ctx_bytes(&drift_item.origin));
-                    entry.set_target_ctx(drift_item.target_ctx.as_bytes());
-                    entry.set_content(&drift_item.content);
-                    entry.set_source_model(drift_item.source_model.as_deref().unwrap_or(""));
-                    entry.set_drift_kind(drift_item.drift_kind.into());
-                    entry.set_created_at(drift_item.created_at);
-                }
-
-                Ok(())
+        let _span = tracing::info_span!("rpc", method = "drift_queue").entered();
+        let queue = self.gate.admit_global_read().visible_drift_queue();
+        let mut list = results.get().init_staged(queue.len() as u32);
+        for (i, (drift_item, origin_visible)) in queue.iter().enumerate() {
+            let mut entry = list.reborrow().get(i as u32);
+            entry.set_id(drift_item.id);
+            if *origin_visible {
+                entry.set_source_ctx(&origin_ctx_bytes(&drift_item.origin));
+            } else {
+                entry.set_source_ctx(&[0u8; 16]);
             }
-            .instrument(span),
-        )
+            entry.set_target_ctx(drift_item.target_ctx.as_bytes());
+            entry.set_content(&drift_item.content);
+            entry.set_source_model(drift_item.source_model.as_deref().unwrap_or(""));
+            entry.set_drift_kind(drift_item.drift_kind.into());
+            entry.set_created_at(drift_item.created_at);
+        }
+        Promise::ok(())
     }
 
     fn drift_cancel(
@@ -4231,22 +3768,14 @@ impl kernel::Server for KernelImpl {
         params: kernel::DriftCancelParams,
         mut results: kernel::DriftCancelResults,
     ) -> Promise<(), capnp::Error> {
+        let _span = tracing::info_span!("rpc", method = "drift_cancel").entered();
         let staged_id = pry!(params.get()).get_staged_id();
-        let kernel_arc = self.kernel.kernel.clone();
-
-        let span = tracing::info_span!("rpc", method = "drift_cancel");
-        Promise::from_future(
-            async move {
-                let mut drift = kernel_arc.drift().write();
-                let success = drift.cancel(staged_id);
-                results.get().set_success(success);
-                Ok(())
-            }
-            .instrument(span),
-        )
+        let success = self.gate.admit_drift_cancel(staged_id).cancel_if_authorized();
+        results.get().set_success(success);
+        Promise::ok(())
     }
 
-    // --- Per-client durable view state ---
+    // --- Per-client durable view state (principal-scoped) ---
 
     fn set_last_context(
         self: Rc<Self>,
@@ -4261,14 +3790,7 @@ impl kernel::Server for KernelImpl {
             ContextId::parse(context_id_str)
                 .map_err(|e| capnp::Error::failed(format!("invalid context id: {}", e)))
         );
-        pry!(
-            self.kernel
-                .kernel_db
-                .lock()
-                .set_client_view(&client_id, context_id)
-                .map_err(|e| capnp::Error::failed(format!("failed to persist client view: {}", e)))
-        );
-
+        pry!(self.gate.admit_liveness().set_client_view(&client_id, context_id));
         Promise::ok(())
     }
 
@@ -4279,13 +3801,7 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let _span = tracing::info_span!("rpc", method = "get_client_view").entered();
         let client_id = pry!(pry!(pry!(params.get()).get_client_id()).to_str()).to_owned();
-        let view = pry!(
-            self.kernel
-                .kernel_db
-                .lock()
-                .get_client_view(&client_id)
-                .map_err(|e| capnp::Error::failed(format!("failed to read client view: {}", e)))
-        );
+        let view = pry!(self.gate.admit_liveness().get_client_view(&client_id));
         let mut b = results.get();
         match view {
             Some(context_id) => {
@@ -4306,19 +3822,25 @@ impl kernel::Server for KernelImpl {
         params: kernel::ListTracksParams,
         mut results: kernel::ListTracksResults,
     ) -> Promise<(), capnp::Error> {
-        let kernel_arc = self.kernel.kernel.clone();
+        let gate = self.gate.clone();
         let span = extract_rpc_trace(pry!(params.get()).get_trace(), "list_tracks");
         Promise::from_future(
             async move {
-                let tracks = match kernel_arc.request_track_snapshot() {
-                    Some(rx) => rx.await.unwrap_or_default(),
-                    None => Vec::new(),
+                let (hidden, tracks) = {
+                    let guard = gate.admit_global_read();
+                    let hidden = guard.hidden_contexts()?;
+                    let tracks = guard.list_tracks_snapshot().await;
+                    (hidden, tracks)
                 };
                 let mut list = results.get().init_tracks(tracks.len() as u32);
                 for (i, t) in tracks.iter().enumerate() {
                     let mut b = list.reborrow().get(i as u32);
                     b.set_id(t.id.as_str());
-                    b.set_score_context_id(t.score_context.as_bytes());
+                    if hidden.contains(&t.score_context) {
+                        b.set_score_context_id(&[0u8; 16]);
+                    } else {
+                        b.set_score_context_id(t.score_context.as_bytes());
+                    }
                     b.set_playing(t.playing);
                     b.set_playhead_tick(t.playhead);
                     b.set_period_us(t.period.as_micros() as u64);
@@ -4326,8 +3848,10 @@ impl kernel::Server for KernelImpl {
                     b.set_beat_count(t.beat_count);
                     b.set_last_epoch_ns(t.last_epoch_ns);
                     b.set_clock_kind(&t.clock_kind);
-                    let mut att = b.init_attached(t.attached.len() as u32);
-                    for (j, ctx) in t.attached.iter().enumerate() {
+                    let visible_attached: Vec<_> =
+                        t.attached.iter().filter(|ctx| !hidden.contains(*ctx)).collect();
+                    let mut att = b.init_attached(visible_attached.len() as u32);
+                    for (j, ctx) in visible_attached.iter().enumerate() {
                         att.set(j as u32, ctx.as_bytes());
                     }
                 }
@@ -4350,59 +3874,23 @@ impl kernel::Server for KernelImpl {
         let pos = p.get_pos() as usize;
         let insert = pry!(pry!(p.get_insert()).to_str()).to_owned();
         let delete = p.get_delete() as usize;
-
-        log::debug!(
-            "edit_input: context={}, pos={}, insert_len={}, delete={}",
-            context_id,
-            pos,
-            insert.len(),
-            delete
-        );
-
-        let kernel = self.kernel.clone();
-        // Draft ownership always comes from the authenticated connection.
-        let principal_id = self.connection.borrow().principal;
-        // Only the owner's user key types into a context; the capability check
-        // below still runs after it, and a refusal writes nothing.
-        let owner_gate = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id);
+        let gate = self.gate.clone();
         Promise::from_future(
             async move {
-                if owner_gate.is_err() {
-                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
-                    return Ok(());
-                }
-                // Shared facade gate — every client's compose typing (app,
-                // tui, ACP) reaches the draft through this RPC, so the
-                // allow-set is enforced here for everyone.
-                if let Err(e) = kernel
-                    .kernel
-                    .broker()
-                    .check_facade(&context_id, "edit_input")
+                let guard = match gate
+                    .admit_owner_input(context_id, crate::rpc_admission::FacadeReq::EditInput)
                     .await
                 {
-                    // A capability decision is a refusal, not a transport
-                    // failure — it travels the same channel as the gate's.
-                    let refusal = refusal_or_fault(e, "edit_input")?;
-                    let mut b = results.get().init_outcome().init_refused();
-                    set_refusal(&mut b, &refusal);
-                    return Ok(());
-                }
-
-                match kernel
-                    .documents
-                    .edit_draft(context_id, principal_id, pos, &insert, delete)
-                {
-                    Ok(_block_id) => {
-                        // The draft is a block, so the meaningful revision is the
-                        // context's — the same number `getBlocks` and the change
-                        // feed speak. Best-effort: a failure to read it back must
-                        // not fail an edit that already landed.
-                        let version = kernel.documents.version(context_id).unwrap_or(0);
-                        results.get().init_outcome().set_ok(version);
-                        Ok(())
+                    Ok(g) => g,
+                    Err(crate::rpc_admission::WireAdmissionError::Refused(r)) => {
+                        set_refusal(&mut results.get().init_outcome().init_refused(), &r);
+                        return Ok(());
                     }
-                    Err(e) => Err(capnp::Error::failed(format!("edit_input failed: {}", e))),
-                }
+                    Err(crate::rpc_admission::WireAdmissionError::Rpc(e)) => return Err(e),
+                };
+                let version = guard.edit_input(pos, &insert, delete)?;
+                results.get().init_outcome().set_ok(version);
+                Ok(())
             }
             .instrument(span),
         )
@@ -4416,24 +3904,11 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "get_input_state").entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-
-        log::debug!("get_input_state: context={}", context_id);
-
-        let documents = &self.kernel.documents;
-        let principal_id = self.connection.borrow().principal;
-
-        match documents.draft_block(context_id, principal_id) {
-            Ok(draft) => {
-                let mut r = results.get();
-                r.set_content(draft.as_ref().map(|d| d.content.as_str()).unwrap_or(""));
-                r.set_version(documents.version(context_id).unwrap_or(0));
-                Promise::ok(())
-            }
-            Err(e) => Promise::err(capnp::Error::failed(format!(
-                "get_input_state failed: {}",
-                e
-            ))),
-        }
+        let (content, version) = pry!(self.gate.admit_context_read(context_id).and_then(|g| g.input_state()));
+        let mut r = results.get();
+        r.set_content(&content);
+        r.set_version(version);
+        Promise::ok(())
     }
 
     fn submit_input(
@@ -4455,109 +3930,30 @@ impl kernel::Server for KernelImpl {
             None
         };
 
-        log::debug!("submit_input: context={} shell={}", context_id, is_shell);
-
-        let kernel = self.kernel.clone();
-        let connection = self.connection.clone();
-        let user_principal_id = self.connection.borrow().principal;
-        // One owner gate in front of both branches (the model turn and the
-        // person-performed draft that runs as a shell), before any capability
-        // check and before the draft is read.
-        let owner_gate = crate::console_assist_wire::gate_input(&self.connection.borrow(), &kernel.kernel, context_id);
-
+        let gate = self.gate.clone();
         Promise::from_future(
             async move {
-                if owner_gate.is_err() {
-                    set_refusal(&mut results.get().init_outcome().init_refused(), &crate::console_assist_wire::input_refusal());
-                    return Ok(());
-                }
-                // Shared facade gate (deny-by-default): every client's Enter
-                // in compose reaches submit through this RPC.
-                if let Err(e) = kernel
-                    .kernel
-                    .broker()
-                    .check_facade(&context_id, "submit_input")
+                let guard = match gate
+                    .admit_owner_input(context_id, crate::rpc_admission::FacadeReq::SubmitInput)
                     .await
                 {
-                    // A capability decision is a refusal, not a transport
-                    // failure — it travels the same channel as the gate's.
-                    let refusal = refusal_or_fault(e, "submit_input")?;
-                    let mut b = results.get().init_outcome().init_refused();
-                    set_refusal(&mut b, &refusal);
-                    return Ok(());
-                }
-
-                let documents = kernel.documents.clone();
-
-                // A context a person performs is a REPL: its draft runs as a
-                // shell command whatever mode the client sent, and no model
-                // turn starts.
-                let is_shell = is_shell || kernel.kernel.kernel_db().lock()
-                    .performed_by_person(context_id)
-                    .map_err(|e| capnp::Error::failed(format!("read the context's performer: {e}")))?;
-
-                if is_shell {
-                    // A shell draft runs the shell its seat's facade chose,
-                    // under the same gate as `shell_execute`.
-                    let policy = match kernel.kernel.broker().check_shell_facade(&context_id).await {
-                        Ok(policy) => policy,
-                        Err(e) => {
-                            let refusal = refusal_or_fault(e, "shell")?;
-                            let mut b = results.get().init_outcome().init_refused();
-                            set_refusal(&mut b, &refusal);
-                            return Ok(());
-                        }
-                    };
-                    // Capture the revision without clearing it. Runtime admission
-                    // authors the shell pair and consumes only this revision after
-                    // PreCall accepts it, even if the submitting RPC disconnects.
-                    let draft = documents
-                        .draft_for_submission(context_id, user_principal_id)
-                        .map_err(|e| capnp::Error::failed(format!("read draft: {}", e)))?
-                        .ok_or_else(|| capnp::Error::failed("input is empty".into()))?;
-                    let submission = execute_shell_command(
-                        kaijutsu_kernel::runtime::interactive::ShellSource::Draft(draft),
-                        context_id,
-                        user_principal_id,
-                        policy,
-                        true,
-                        &kernel,
-                        &connection,
-                    )
-                    .await?;
-                    match submission.refusal {
-                        None => {
-                            let command_block_id = submission.command_block_id;
-                            let mut b = results.get().init_outcome().init_ok();
-                            set_block_id(&mut b, &command_block_id);
-                        }
-                        Some(refusal) => {
-                            // A refused draft stays intact. Approval resumes the
-                            // linked pair; resubmitting would create another pair.
-                            let mut b = results.get().init_outcome().init_refused();
-                            set_refusal(&mut b, &refusal);
-                        }
+                    Ok(g) => g,
+                    Err(crate::rpc_admission::WireAdmissionError::Refused(r)) => {
+                        set_refusal(&mut results.get().init_outcome().init_refused(), &r);
+                        return Ok(());
                     }
-                } else {
-                    let session_id = connection.borrow().session_id;
-                    use kaijutsu_kernel::runtime::prompt::SubmitError;
-                    match kaijutsu_kernel::runtime::prompt::submit(&kernel.kernel,
-                        context_id, user_principal_id, session_id,
-                        kaijutsu_kernel::runtime::prompt::PromptSource::Draft { edge }).await
-                    {
-                        Ok(user_block_id) => {
-                            let mut b = results.get().init_outcome().init_ok();
-                            set_block_id(&mut b, &user_block_id);
-                        }
-                        // A refused draft stays as typed.
-                        Err(SubmitError::Refused(refusal)) => {
-                            let mut b = results.get().init_outcome().init_refused();
-                            set_refusal(&mut b, &refusal);
-                        }
-                        Err(SubmitError::Failed(message)) => return Err(capnp::Error::failed(message)),
+                    Err(crate::rpc_admission::WireAdmissionError::Rpc(e)) => return Err(e),
+                };
+                match guard.submit_input(is_shell, edge).await? {
+                    Ok(block_id) => {
+                        let mut b = results.get().init_outcome().init_ok();
+                        set_block_id(&mut b, &block_id);
+                    }
+                    Err(refusal) => {
+                        let mut b = results.get().init_outcome().init_refused();
+                        set_refusal(&mut b, &refusal);
                     }
                 }
-
                 Ok(())
             }
             .instrument(trace_span),
@@ -4572,14 +3968,11 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "get_blocks").entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-
-        pry!(refuse_private_read(&self.connection, &self.kernel.kernel, context_id));
+        let guard = pry!(self.gate.admit_context_read(context_id));
 
         let query_reader = pry!(p.get_query());
         let query = pry!(parse_block_query(&query_reader));
 
-        // Validate before reading: an invalid query must fail as a query
-        // error, not read a document first.
         match &query {
             kaijutsu_types::BlockQuery::ByIds(ids) if ids.is_empty() => {
                 return Promise::err(capnp::Error::failed(
@@ -4596,19 +3989,7 @@ impl kernel::Server for KernelImpl {
             _ => {}
         }
 
-        // Blocks and version come from one guard for gap-recovery atomicity.
-        let (mut blocks, version) = pry!(
-            self.kernel
-                .documents
-                .query_versioned(context_id, &query)
-                .map_err(|e| capnp::Error::failed(e.to_string()))
-        );
-        // A held console drift's body reaches only its owner's `user` key; the
-        // rest see the block as a placeholder, in the same place, so ids,
-        // order and versions stay coherent.
-        crate::console_assist_wire::Reader::of(&self.connection.borrow())
-            .conceal_blocks(&self.kernel.kernel, context_id, &mut blocks);
-
+        let (blocks, version) = pry!(guard.get_blocks(&query));
         let mut r = results.get();
         r.set_version(version);
         let mut block_list = r.init_blocks(blocks.len() as u32);
@@ -4616,13 +3997,9 @@ impl kernel::Server for KernelImpl {
             let mut block_builder = block_list.reborrow().get(i as u32);
             set_block_snapshot(&mut block_builder, block);
         }
-
         Promise::ok(())
     }
 
-    /// Reads `DocumentEntry::version()` directly and serializes nothing
-    /// else. Clients use this for staleness/gap detection without fetching
-    /// or decoding anything they would otherwise throw away.
     fn get_context_version(
         self: Rc<Self>,
         params: kernel::GetContextVersionParams,
@@ -4631,25 +4008,11 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "get_context_version").entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-
-        pry!(refuse_private_read(&self.connection, &self.kernel.kernel, context_id));
-        let documents = &self.kernel.documents;
-        let version = pry!(
-            documents
-                .version(context_id)
-                .map_err(|e| capnp::Error::failed(e.to_string()))
-        );
-
+        let version = pry!(self.gate.admit_context_read(context_id).and_then(|g| g.version()));
         results.get().set_version(version);
-
         Promise::ok(())
     }
 
-    /// Reads `Kernel::turn_in_flight` directly. A frontend that cannot reach
-    /// the kernel's turn-liveness registry (ACP's quiet-poll fallback) polls
-    /// this once per quiet window instead of inferring liveness from block
-    /// status, which is blind to the model round trip between a tool result
-    /// landing and the next model block.
     fn turn_in_flight(
         self: Rc<Self>,
         params: kernel::TurnInFlightParams,
@@ -4658,11 +4021,8 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "turn_in_flight").entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-
-        results
-            .get()
-            .set_in_flight(self.kernel.kernel.turn_in_flight(context_id));
-
+        let in_flight = pry!(self.gate.admit_context_read(context_id)).turn_in_flight();
+        results.get().set_in_flight(in_flight);
         Promise::ok(())
     }
 
@@ -4674,63 +4034,44 @@ impl kernel::Server for KernelImpl {
         let _span = tracing::info_span!("rpc", method = "subscribe_blocks_filtered").entered();
         let p = pry!(params.get());
         let callback = pry!(p.get_callback());
-
-        // Client-supplied instance UUID for per-(principal, instance) subscription dedupe.
         let instance = pry!(pry!(p.get_instance()).to_str()).to_owned();
-
-        // Parse the BlockEventFilter from the capnp struct
         let filter = if p.has_filter() {
             let f = pry!(p.get_filter());
             pry!(parse_block_event_filter(f))
         } else {
             kaijutsu_types::BlockEventFilter::default()
         };
-
         let has_filter = filter.has_active_constraint();
-
         let subscribe_pattern = filtered_subscribe_pattern(&filter.event_types);
 
-        // The same callback carries kernel-initiated MIDI SysEx exchanges.
-        {
-            let registry = self.kernel.kernel.midi_exchange().clone();
-            let connection = {
-                let mut conn = self.connection.borrow_mut();
-                conn.attach_midi_exchange(registry.clone());
-                conn.session_id
-            };
-            let conn_cancel = self.connection.borrow().cancel_token();
-            spawn_midi_exchange_bridge(registry, connection, callback.clone(), conn_cancel);
-        }
+        let guard = self.gate.admit_global_read();
+        // T5-gated: passive non-rig listeners never enroll in MidiExchangeRegistry (#2).
+        guard.try_enroll_midi_exchange(callback.clone());
 
         {
-            let block_flows = self.kernel.kernel.block_flows().clone();
-            let kernel_id = self.kernel.id;
-            let (conn_cancel, disconnect, principal_id, session_id) = {
-                let conn = self.connection.borrow();
-                (
-                    conn.cancel_token(),
-                    conn.disconnect_token(),
-                    conn.principal,
-                    conn.session_id,
-                )
-            };
-            let registry = self.kernel.subscription_registry.clone();
+            let crate::rpc_admission::BlockStream {
+                block_sub,
+                kernel_id,
+                kernel,
+                reader,
+                conn_cancel,
+                disconnect,
+                subscription_registry,
+            } = guard.subscribe_block_stream(subscribe_pattern);
+            let principal_id = guard.principal();
+            let session_id = guard.session_id();
             let dedupe_key = (principal_id, instance.clone());
             let wire_filter = if has_filter { Some(filter) } else { None };
-            let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
-            let kernel = self.kernel.kernel.clone();
 
             let generation = next_subscription_generation();
             let cleanup_guard = SubscriptionCleanupGuard {
-                registry: registry.clone(),
+                registry: subscription_registry,
                 key: dedupe_key.clone(),
                 generation,
             };
 
             let task = tokio::task::spawn_local(async move {
-                // Held across `.await` so `Drop` cleans up even on LocalSet drop.
                 let _cleanup_guard = cleanup_guard;
-                let block_sub = block_flows.subscribe(subscribe_pattern);
                 log::debug!(
                     "Started filtered FlowBus subscription for kernel {} (filter_active={}, \
                      pattern={})",
@@ -4751,9 +4092,9 @@ impl kernel::Server for KernelImpl {
                 .await;
             });
 
-            // Abort any prior live subscription for this `(principal, instance)` on reconnect.
             let new_handle = task.abort_handle();
-            match register_subscription(&registry, dedupe_key.clone(), session_id, new_handle, generation) {
+            let (_registry, dedupe_key, reg) = guard.register_block_subscription(instance, new_handle, generation);
+            match reg {
                 SubscriptionRegistration::Fresh | SubscriptionRegistration::ReplacedFinished => {}
                 SubscriptionRegistration::ReplacedSameConnection => {
                     log::debug!(
@@ -4797,40 +4138,18 @@ impl kernel::Server for KernelImpl {
         let params_reader = pry!(params.get());
         let context_id = pry!(context_id_param(pry!(params_reader.get_context_id())));
         let immediate = params_reader.get_immediate();
-        let principal = self.connection.borrow().principal;
-        let span = extract_rpc_trace(params_reader.get_trace(), "interrupt_context");
-
-        let kernel = self.kernel.clone();
-
-        Promise::from_future(
-            async move {
-                let outcome = kernel.kernel.interrupt_context(context_id, immediate, principal).map_err(|error| {
-                    capnp::Error::failed(format!("interruptContext: could not record the interrupt: {error}"))
-                })?;
-                let success = outcome.turn_interrupted || outcome.continuation_closed;
-
-                log::info!(
-                    "interruptContext: context={}, immediate={}, turn_interrupted={}, continuation_closed={}, success={}",
-                    context_id,
-                    immediate,
-                    outcome.turn_interrupted,
-                    outcome.continuation_closed,
-                    success
-                );
-
-                results.get().set_success(success);
-                Ok(())
-            }
-            .instrument(span),
-        )
+        let _span = extract_rpc_trace(params_reader.get_trace(), "interrupt_context").entered();
+        let guard = pry!(
+            self.gate
+                .admit_context_or_owner(context_id)
+                .map_err(|e| e.into_capnp())
+        );
+        let success = pry!(guard.interrupt(immediate));
+        results.get().set_success(success);
+        Promise::ok(())
     }
 
-    /// Author one block on behalf of a client that never sequences blocks
-    /// itself — the kernel is the sole sequencer.
-    ///
-    /// ToolCall blocks authored here start at the requested status (usually `running`)
-    /// until [`Self::complete_block`] moves them to a terminal state. `principalId`
-    /// comes from the caller (shared-trust model) and must parse cleanly.
+    /// Author one block on behalf of a client that never sequences blocks itself.
     fn author_block(
         self: Rc<Self>,
         params: kernel::AuthorBlockParams,
@@ -4845,25 +4164,18 @@ impl kernel::Server for KernelImpl {
                 .ok_or_else(|| capnp::Error::failed("invalid principal ID".into()))
         );
 
-        // A block's author is the connection's own principal, never one the
-        // request names, and only the owner's user key authors into a context.
-        // Both checks come before anything is written.
-        // The one exception is a hook mirror or active sidecar driver, which
-        // writes under the agent session it mirrors: allowed only for the
-        // context's own seat or an owning user key actively attached as
-        // `driver/<ctx>`, and only for an id of the session shape.
-        let gated = if principal_id == self.connection.borrow().principal {
-            crate::console_assist_wire::gate_input(&self.connection.borrow(), &self.kernel.kernel, context_id)
-        } else if principal_id.is_agent_session_shaped() {
-            crate::console_assist_wire::gate_session_mirror(&self.connection.borrow(), &self.kernel.kernel, context_id, principal_id)
+        let guard = if principal_id.is_agent_session_shaped() && principal_id != self.gate.admit_liveness().principal() {
+            self.gate.admit_session_mirror(context_id, principal_id)
         } else {
-            results.get().set_error("authorBlock: principalId must be the connection's own principal".to_string());
-            return Promise::ok(());
+            self.gate.admit_owner_block_author(context_id, principal_id)
         };
-        if let Err(refusal) = gated {
-            results.get().set_error(refusal.to_string());
-            return Promise::ok(());
-        }
+        let guard = match guard {
+            Ok(guard) => guard,
+            Err(msg) => {
+                results.get().set_error(msg);
+                return Promise::ok(());
+            }
+        };
 
         let parent_id = if p.get_has_parent_id() {
             Some(pry!(parse_block_id(&pry!(p.get_parent_id()))))
@@ -4894,92 +4206,30 @@ impl kernel::Server for KernelImpl {
         let tool_name = pry!(pry!(p.get_tool_name()).to_str()).to_owned();
         let tool_input_raw = pry!(pry!(p.get_tool_input()).to_str()).to_owned();
 
-        let store = &self.kernel.documents;
-
-        // A board topic takes posts only through `kj board`, which authorizes
-        // each one against the board's policy and the caller.
-        let is_topic = store
-            .get(context_id)
-            .is_some_and(|entry| entry.kind == kaijutsu_types::DocKind::Topic);
-        if is_topic {
+        if guard.is_topic() {
             results.get().set_error(
                 "authorBlock: a board topic takes posts only through `kj board`".to_string(),
             );
             return Promise::ok(());
         }
 
-        // A ToolCall carries name/input/kind, which `insert_block_as` has no
-        // parameters for — routing it there is precisely how `block_create`
-        // drops them silently. A ToolResult needs its call's id, which the
-        // caller supplies as `parentId`.
-        let result = match kind {
-            BlockKind::ToolCall => {
-                let tool_input: serde_json::Value = if tool_input_raw.is_empty() {
-                    serde_json::Value::Null
-                } else {
-                    match serde_json::from_str(&tool_input_raw) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            results
-                                .get()
-                                .set_error(format!("tool_input is not valid JSON: {e}"));
-                            return Promise::ok(());
-                        }
-                    }
-                };
-                store.insert_tool_call_as(
-                    context_id,
-                    parent_id.as_ref(),
-                    after_id.as_ref(),
-                    tool_name,
-                    tool_input,
-                    tool_kind,
-                    Some(principal_id),
-                    None,
-                    Some(role),
-                )
-            }
-            BlockKind::ToolResult => {
-                let Some(call_id) = parent_id.as_ref() else {
-                    results.get().set_error(
-                        "a ToolResult needs its ToolCall's id as parentId — \
-                         without it the pair is unlinked and the UI cannot \
-                         associate them"
-                            .to_string(),
-                    );
-                    return Promise::ok(());
-                };
-                store.insert_tool_result_as(
-                    context_id,
-                    call_id,
-                    after_id.as_ref(),
-                    content,
-                    status,
-                    None,
-                    tool_kind,
-                    Some(principal_id),
-                    None,
-                )
-            }
-            _ => store.insert_block_as(
-                context_id,
-                parent_id.as_ref(),
-                after_id.as_ref(),
-                role,
-                kind,
-                content,
-                status,
-                content_type,
-                Some(principal_id),
-            ),
-        };
-
-        match result {
+        match guard.author(
+            parent_id.as_ref(),
+            after_id.as_ref(),
+            role,
+            kind,
+            status,
+            content,
+            content_type,
+            tool_name,
+            &tool_input_raw,
+            tool_kind,
+        ) {
             Ok(block_id) => {
                 let mut out = results.get().init_block_id();
                 set_block_id(&mut out, &block_id);
             }
-            Err(e) => results.get().set_error(e.to_string()),
+            Err(e) => results.get().set_error(e),
         }
         Promise::ok(())
     }
@@ -4996,9 +4246,12 @@ impl kernel::Server for KernelImpl {
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
         let block_id = pry!(parse_block_id(&pry!(p.get_block_id())));
         let status = Status::from(pry!(p.get_status()));
+        let guard = pry!(
+            self.gate
+                .admit_context_or_owner(context_id)
+                .map_err(|e| e.into_capnp())
+        );
 
-        // Tool-call completion uses Status::Error as its error state.
-        // Refuse conflicting wire fields instead of silently choosing one.
         let is_error = p.get_is_error();
         if is_error != (status == Status::Error) {
             results.get().set_success(false);
@@ -5009,23 +4262,12 @@ impl kernel::Server for KernelImpl {
             ));
             return Promise::ok(());
         }
-
-        let store = &self.kernel.documents;
-
-        if p.get_has_exit_code()
-            && let Err(e) = store.set_exit_code(context_id, &block_id, Some(p.get_exit_code()))
-        {
-            results.get().set_success(false);
-            results.get().set_error(format!("set_exit_code failed: {e}"));
-            return Promise::ok(());
-        }
-
-        let by = self.connection.borrow().principal;
-        match store.set_status_by(context_id, &block_id, status, Some(by)) {
+        let exit_code = p.get_has_exit_code().then(|| p.get_exit_code());
+        match guard.complete_block(&block_id, status, exit_code) {
             Ok(()) => results.get().set_success(true),
             Err(e) => {
                 results.get().set_success(false);
-                results.get().set_error(e.to_string());
+                results.get().set_error(e);
             }
         }
         Promise::ok(())
@@ -5043,46 +4285,22 @@ impl kernel::Server for KernelImpl {
         let mime = pry!(pry!(p.get_mime()).to_str()).to_string();
         let cas_hash = pry!(pry!(p.get_cas_hash()).to_str()).to_string();
         let payload = pry!(p.get_payload()).to_vec();
-        let played_by = self.connection.borrow().principal;
-        let kernel = self.kernel.clone();
+        let gate = self.gate.clone();
 
         Promise::from_future(
             async move {
-                if let Err(e) = kernel
-                    .kernel
-                    .broker()
-                    .check_facade(&context_id, "commit_capture")
+                let guard = match gate
+                    .admit_context_facade(context_id, crate::rpc_admission::FacadeReq::CommitCapture)
                     .await
                 {
-                    let refusal = refusal_or_fault(e, "commit_capture")?;
-                    let mut b = results.get().init_outcome().init_refused();
-                    set_refusal(&mut b, &refusal);
-                    return Ok(());
-                }
-
-                if !cas_hash.is_empty() {
-                    return Err(capnp::Error::failed(
-                        "commitCapture: CAS payloads are not built yet — send the batch inline"
-                            .into(),
-                    ));
-                }
-                if mime != kaijutsu_audio::MIDI_CAPTURE_MIME {
-                    return Err(capnp::Error::failed(format!(
-                        "commitCapture: unsupported mime {mime} (this build accepts {})",
-                        kaijutsu_audio::MIDI_CAPTURE_MIME
-                    )));
-                }
-                let rx = kernel
-                    .kernel
-                    .send_capture_commit(context_id, payload, played_by)
-                    .ok_or_else(|| capnp::Error::failed("no beat scheduler is running".into()))?;
-                let block_id = rx
-                    .await
-                    .map_err(|_| {
-                        capnp::Error::failed("beat scheduler dropped the capture commit".into())
-                    })?
-                    .map_err(capnp::Error::failed)?;
-
+                    Ok(g) => g,
+                    Err(crate::rpc_admission::WireAdmissionError::Refused(r)) => {
+                        set_refusal(&mut results.get().init_outcome().init_refused(), &r);
+                        return Ok(());
+                    }
+                    Err(crate::rpc_admission::WireAdmissionError::Rpc(e)) => return Err(e),
+                };
+                let block_id = guard.commit_capture(&mime, &cas_hash, payload).await?;
                 log::info!(
                     "commit_capture: context={} block={}",
                     context_id.short(),
@@ -5104,18 +4322,12 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "report_clock_estimate").entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
+        let guard = pry!(self.gate.admit_clock_estimate(context_id, "reportClockEstimate"));
         let beat = p.get_beat();
         let tempo_bps = p.get_tempo_bps();
         let epoch_ns = p.get_epoch_ns();
         let source = pry!(pry!(p.get_source()).to_str()).to_string();
-
-        // Ungated sensor input; authority sits on `kj transport clock`.
-        if !self.kernel.kernel.send_clock_estimate(context_id, beat, tempo_bps, epoch_ns, source)
-        {
-            return Promise::err(capnp::Error::failed(
-                "no beat scheduler is running".into(),
-            ));
-        }
+        pry!(guard.report_clock_estimate(context_id, beat, tempo_bps, epoch_ns, source));
         Promise::ok(())
     }
 
@@ -5124,17 +4336,15 @@ impl kernel::Server for KernelImpl {
         params: kernel::ReportMidiPresenceParams,
         _results: kernel::ReportMidiPresenceResults,
     ) -> Promise<(), capnp::Error> {
-        use kaijutsu_kernel::midi_presence::{
-            MidiPortFact, MidiPresenceRecord, Recorded, SinkAttribution,
-        };
+        use kaijutsu_kernel::midi_presence::{MidiPortFact, Recorded};
 
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "report_midi_presence").entered();
+        let guard = pry!(self.gate.admit_rig_or_owner("reportMidiPresence"));
         let device = pry!(pry!(p.get_device()).to_str()).to_string();
         let present = p.get_present();
         let backend = pry!(pry!(p.get_backend()).to_str()).to_string();
         let epoch_ns = p.get_epoch_ns();
-        // Display/provenance only; reaping is keyed by connection session_id.
         let sink_host = pry!(pry!(p.get_sink_host()).to_str()).to_string();
         let mut ports: Vec<MidiPortFact> = Vec::new();
         for port in pry!(p.get_ports()).iter() {
@@ -5144,44 +4354,21 @@ impl kernel::Server for KernelImpl {
             });
         }
 
-        // Ungated sensor data; connection attribution lets Drop reap stale presence.
-        let store = self.kernel.kernel.midi_presence().clone();
-        let connection = {
-            let mut conn = self.connection.borrow_mut();
-            conn.attach_midi_presence(store.clone());
-            conn.session_id
-        };
-        let record = MidiPresenceRecord::from_sink(
-            &device,
-            present,
-            &backend,
-            ports,
-            epoch_ns,
-            SinkAttribution::new(connection, sink_host),
-        );
-        match store.record(record) {
-            // A malformed device key would mint an unaddressable /run/midi
-            // path — refuse loudly rather than store a fiction.
-            Err(e) => Promise::err(capnp::Error::failed(format!(
-                "reportMidiPresence: {e}"
-            ))),
-            Ok(Recorded::StaleDropped) => {
+        match pry!(guard.report_midi_presence(&device, present, &backend, ports, epoch_ns, sink_host)) {
+            Recorded::StaleDropped => {
                 log::debug!(
                     "report_midi_presence: dropped stale report for {device} \
                      (at={epoch_ns} is older than the record on file)"
                 );
-                Promise::ok(())
             }
-            Ok(Recorded::Stored) => {
+            Recorded::Stored => {
                 log::info!(
-                    "report_midi_presence: {device} {} via {backend} on \
-                     connection {}",
+                    "report_midi_presence: {device} {} via {backend}",
                     if present { "live" } else { "absent" },
-                    connection.short()
                 );
-                Promise::ok(())
             }
         }
+        Promise::ok(())
     }
 
     fn report_audio_inventory(
@@ -5196,48 +4383,24 @@ impl kernel::Server for KernelImpl {
         let revision = p.get_revision();
         let observed_epoch_ns = p.get_observed_epoch_ns();
         let report = pry!(p.get_report()).to_vec();
+        let guard = pry!(self.gate.admit_audio_node(&node, "reportAudioInventory"));
 
-        // Only the node's own identity reports for it: the report becomes the
-        // kernel's picture of that node's rig.
-        let principal = self.connection.borrow().principal;
-        if let Err(e) = require_audio_node_identity(&self.kernel.kernel_db, principal, &node, "reportAudioInventory") {
-            return Promise::err(capnp::Error::failed(e));
-        }
-
-        // Ungated sensor data; connection attribution lets Drop mark nodes stale.
-        let store = self.kernel.kernel.audio_inventory().clone();
-        let connection = {
-            let mut conn = self.connection.borrow_mut();
-            conn.attach_audio_inventory(store.clone());
-            conn.session_id
-        };
-        let received_epoch_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        match store.record(&node, connection, revision, observed_epoch_ns, &report, received_epoch_ns) {
-            // A malformed node key or a non-JSON report would mint an
-            // unaddressable/unreadable /run/audio path — refuse loudly
-            // rather than project a fiction.
-            Err(e) => Promise::err(capnp::Error::failed(format!(
-                "reportAudioInventory: {e}"
-            ))),
-            Ok(Recorded::Ignored) => {
+        match pry!(guard.report_audio_inventory(&node, revision, observed_epoch_ns, &report)) {
+            (Recorded::Ignored, connection) => {
                 log::debug!(
                     "report_audio_inventory: ignored report for {node} (revision {revision} \
                      from connection {} did not advance the record on file)",
                     connection.short()
                 );
-                Promise::ok(())
             }
-            Ok(Recorded::Stored) => {
+            (Recorded::Stored, connection) => {
                 log::debug!(
                     "report_audio_inventory: {node} revision {revision} via connection {}",
                     connection.short()
                 );
-                Promise::ok(())
             }
         }
+        Promise::ok(())
     }
 
     fn set_block_excluded(
@@ -5251,26 +4414,14 @@ impl kernel::Server for KernelImpl {
         let block_id_reader = pry!(p.get_block_id());
         let block_id = pry!(parse_block_id(&block_id_reader));
         let excluded = p.get_excluded();
-
-        if let Err(e) = self.kernel.kernel.drift().read().require_curatable(context_id) {
-            return Promise::err(capnp::Error::failed(e));
-        }
-
-        if let Err(e) = self
-            .kernel
-            .documents
-            .set_excluded_by(context_id, &block_id, excluded, self.connection.borrow().principal)
-        {
-            return Promise::err(capnp::Error::failed(e.to_string()));
-        }
-
-        match self.kernel.documents.version(context_id) {
-            Ok(ack) => {
-                results.get().set_ack_version(ack);
-                Promise::ok(())
-            }
-            Err(e) => Promise::err(capnp::Error::failed(e.to_string())),
-        }
+        let guard = pry!(
+            self.gate
+                .admit_context_or_owner(context_id)
+                .map_err(|e| e.into_capnp())
+        );
+        let ack = pry!(guard.set_block_excluded(&block_id, excluded));
+        results.get().set_ack_version(ack);
+        Promise::ok(())
     }
 
     fn move_block(
@@ -5289,22 +4440,14 @@ impl kernel::Server for KernelImpl {
         } else {
             None
         };
-
-        if let Err(e) = self
-            .kernel
-            .documents
-            .move_block(context_id, &block_id, after_id.as_ref())
-        {
-            return Promise::err(capnp::Error::failed(e.to_string()));
-        }
-
-        match self.kernel.documents.version(context_id) {
-            Ok(ack) => {
-                results.get().set_ack_version(ack);
-                Promise::ok(())
-            }
-            Err(e) => Promise::err(capnp::Error::failed(e.to_string())),
-        }
+        let guard = pry!(
+            self.gate
+                .admit_context_or_owner(context_id)
+                .map_err(|e| e.into_capnp())
+        );
+        let ack = pry!(guard.move_block(&block_id, after_id.as_ref()));
+        results.get().set_ack_version(ack);
+        Promise::ok(())
     }
 
     /// Cheap liveness probe for the reconnect FSM (touches no DB or context locks).
@@ -5319,7 +4462,7 @@ impl kernel::Server for KernelImpl {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let mut r = results.get();
-        r.set_kernel_id(self.kernel.id.as_bytes());
+        r.set_kernel_id(self.gate.admit_liveness().kernel_id().as_bytes());
         r.set_server_time_ms(now.as_millis() as u64);
         r.set_server_time_ns(now.as_nanos() as u64);
         Promise::ok(())
@@ -5405,13 +4548,17 @@ fn set_render_cue(mut builder: crate::kaijutsu_capnp::render_cue::Builder<'_>, c
 /// and kernel deadline (1s) so timeouts report the layer that wedged.
 const EXCHANGE_CALL_SLACK: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// Live standing check re-evaluated before forwarding each MIDI exchange request.
+pub(crate) type StandingCheck = Box<dyn Fn() -> bool + 'static>;
+
 /// Bridge `MidiExchangeRegistry` requests to one connection's `!Send` sink callback.
 /// Withdraws only its own `epoch` on exit so a re-subscribe's sink survives.
-fn spawn_midi_exchange_bridge(
+pub(crate) fn spawn_midi_exchange_bridge(
     registry: Arc<kaijutsu_kernel::midi_exchange::MidiExchangeRegistry>,
     connection: SessionId,
     callback: crate::kaijutsu_capnp::block_events::Client,
     conn_cancel: CancellationToken,
+    check_standing: StandingCheck,
 ) {
     let registration = registry.register(connection);
     let epoch = registration.epoch;
@@ -5429,6 +4576,14 @@ fn spawn_midi_exchange_bridge(
                     None => break,
                 },
             };
+            if !check_standing() {
+                log::warn!(
+                    "midi exchange: connection {} lost live standing; unregistering",
+                    connection.short()
+                );
+                let _ = req.reply.send(Err("midi exchange: connection standing revoked".into()));
+                break;
+            }
             let mut call = callback.exchange_request();
             {
                 let mut p = call.get();
@@ -5492,7 +4647,7 @@ fn set_peer_info(builder: &mut peer_info::Builder, info: &PeerInfo) {
 // --- Shell Execution Dispatch ---
 
 /// Resolve the approval reviewer for `actor` in `context_id` (`docs/approval-identity.md`).
-async fn context_reviewer_for(
+pub(crate) async fn context_reviewer_for(
     kernel: &SharedKernelState,
     context_id: ContextId,
     actor: PrincipalId,
@@ -5510,7 +4665,7 @@ async fn context_reviewer_for(
 /// independently of the old cwd so a removed directory can be repaired.
 /// `Ok(Err(message))` is a normal validation refusal for the wire result;
 /// outer errors mean the operation itself could not be performed.
-async fn set_context_cwd(
+pub(crate) async fn set_context_cwd(
     kernel: &SharedKernelState,
     connection: &Rc<RefCell<ConnectionState>>,
     context_id: ContextId,
@@ -5547,7 +4702,7 @@ async fn set_context_cwd(
     Ok(Ok(()))
 }
 
-fn require_context_exists(
+pub(crate) fn require_context_exists(
     kernel: &SharedKernelState,
     context_id: ContextId,
 ) -> Result<(), capnp::Error> {
@@ -5564,72 +4719,6 @@ const SKILL_CONTENT_MAX: usize = 64 * 1024;
 /// about 88, so this refuses oversized input before any catalog scan.
 const SKILL_KEY_MAX: usize = 1024;
 
-/// Build the call context for a skills RPC strictly from this connection's
-/// authenticated principal and joined active context. Existence alone is not
-/// authority: the principal must perform the context or hold a current user
-/// key for its live lineage root. Private reads must also pass the same
-/// visibility check as other context reads.
-fn skill_call_context(
-    kernel: &SharedKernelState,
-    connection: &ConnectionState,
-) -> Result<CallContext, capnp::Error> {
-    let principal = connection.principal;
-    if principal == PrincipalId::system() {
-        return Err(capnp::Error::failed(
-            "skills require an authenticated principal".into(),
-        ));
-    }
-    let context_id = connection.require_context()?;
-    let reader = crate::console_assist_wire::Reader::of(connection);
-    reader.may_read(&kernel.kernel, context_id)
-        .map_err(|_| capnp::Error::failed(kaijutsu_kernel::BlockStoreError::DocumentNotFound(context_id).to_string()))?;
-    let user_key = reader.is_user_key();
-    if !kernel.documents.contains(context_id) {
-        return Err(capnp::Error::failed(format!(
-            "skills require an active context: {} is not materialized",
-            context_id.short()
-        )));
-    }
-    let authorized = {
-        let db = kernel.kernel_db.lock();
-        let row = db
-            .get_context(context_id)
-            .map_err(|e| {
-                capnp::Error::failed(format!("skills: context authority unavailable: {e}"))
-            })?
-            .ok_or_else(|| capnp::Error::failed("skills: context not found".into()))?;
-        if row.is_archived() {
-            return Err(capnp::Error::failed(format!(
-                "skills: context {} is archived",
-                context_id.short()
-            )));
-        }
-        if row.performer == Some(principal) {
-            true
-        } else if !user_key {
-            false
-        } else {
-            db.live_lineage_root(context_id)
-                .map_err(|e| {
-                    capnp::Error::failed(format!("skills: context authority unavailable: {e}"))
-                })?
-                == Some(principal)
-        }
-    };
-    if !authorized {
-        return Err(capnp::Error::failed(format!(
-            "skills: context {} is not one this principal performs or owns",
-            context_id.short()
-        )));
-    }
-    Ok(CallContext::new(
-        principal,
-        context_id,
-        connection.session_id,
-        kernel.id,
-    ))
-}
-
 /// Apply a runtime context switch to this connection's session binding.
 fn record_context_switch(connection: &Rc<RefCell<ConnectionState>>, new_id: ContextId) {
     let conn = connection.borrow();
@@ -5637,7 +4726,7 @@ fn record_context_switch(connection: &Rc<RefCell<ConnectionState>>, new_id: Cont
 }
 
 /// Resolve the connected player, then leave accepted execution with the kernel.
-async fn execute_shell_command(
+pub(crate) async fn execute_shell_command(
     source: kaijutsu_kernel::runtime::interactive::ShellSource,
     context_id: ContextId,
     user_principal_id: PrincipalId,
@@ -5693,42 +4782,6 @@ fn refuse_private_read(
     crate::console_assist_wire::Reader::of(&connection.borrow())
         .may_read(kernel, context_id)
         .map_err(|_| capnp::Error::failed(kaijutsu_kernel::BlockStoreError::DocumentNotFound(context_id).to_string()))
-}
-
-async fn execute_kj_command(
-    context_id: ContextId,
-    principal: PrincipalId,
-    argv: &[String],
-    kernel: &SharedKernelState,
-    connection: &Rc<RefCell<ConnectionState>>,
-    quiet: bool,
-) -> Result<Result<ExecutedKj, kaijutsu_types::Refusal>, capnp::Error> {
-    // Help is text from the verb's parser: it names no context's state, raises no
-    // approval ask and writes nothing, so it is answered before the context is
-    // looked at, whatever context the call names.
-    if quiet && kaijutsu_kernel::kj::effect::is_help_request(argv) {
-        return kaijutsu_kernel::runtime::structured::help_kj(&kernel.kernel, argv)
-            .await.map(Ok).map_err(capnp::Error::failed);
-    }
-    refuse_private_read(connection, &kernel.kernel, context_id)?;
-    // A quiet read that needs nothing from this context's own authority is
-    // open, as polling clients rely on. Everything else, an argv that does not
-    // parse included, runs as a shell would: the owner's user key or the
-    // connection's own seat. A refusal reads as a context that is not there.
-    // An enrolled agent key may also make or end its own seat from the person's
-    // root console, and only that.
-    if !(quiet && kaijutsu_kernel::kj::effect::needs_no_context_authority(argv))
-        && crate::console_assist_wire::gate_shell(&connection.borrow(), &kernel.kernel, context_id).is_err()
-        && crate::console_assist_wire::gate_seat_bootstrap(&connection.borrow(), &kernel.kernel, context_id, argv).is_err()
-    {
-        log::debug!("executeKj refused: the connection holds neither the owner's user key, the seat nor an enrolled bootstrap");
-        return Ok(Err(crate::console_assist_wire::input_refusal()));
-    }
-    let session = connection.borrow().session_id;
-    let reviewer = context_reviewer_for(kernel, context_id, principal).await;
-    let identity = ShellIdentity { requester: principal, performer: principal, reviewer, context: context_id, session };
-    kaijutsu_kernel::runtime::structured::execute_kj(&kernel.kernel, identity, argv, quiet)
-        .await.map_err(capnp::Error::failed)
 }
 
 #[cfg(test)]
@@ -6528,33 +5581,6 @@ async fn await_editor_callback<T>(
     }
 }
 
-/// The identity rule for an audio node: `node` is `audio/<host>` and the
-/// connection's principal is the live character of exactly that name. The
-/// daemon's key, not its SSH username, carries the identity.
-fn require_audio_node_identity(
-    kernel_db: &Arc<parking_lot::Mutex<KernelDb>>,
-    principal: PrincipalId,
-    node: &str,
-    rpc: &str,
-) -> Result<(), String> {
-    if !kaijutsu_kernel::audio_nodes::is_audio_node_name(node) {
-        return Err(format!("{rpc}: '{node}' is not an audio node name; expected audio/<host>"));
-    }
-    let db = kernel_db.lock();
-    match db.get_character(principal) {
-        Ok(Some(row)) if row.name == node && row.retired_at.is_some() => {
-            Err(format!("{rpc}: the character '{node}' is retired; an audio node needs a live character"))
-        }
-        Ok(Some(row)) if row.name == node => Ok(()),
-        Ok(_) => Err(format!(
-            "{rpc}: this connection is '{}', not the character '{node}'; the audio daemon \
-             must authenticate with a key bound to the character '{node}'",
-            db.name_for(principal)
-        )),
-        Err(e) => Err(format!("{rpc}: cannot read the character table: {e}")),
-    }
-}
-
 /// Delivery of an `EditorEvents` method added after the first release
 /// (`onRegisterWrite`, `onEditorOpen`). A client that predates it answers
 /// `unimplemented`; that is not a failure of the subscription, only a note
@@ -6953,10 +5979,10 @@ mod background_wire_tests {
 
 // --- VFS Implementation ---
 
-/// Live `Capability::Editor` check for `editorKeys` / `editorInsert`: a
-/// verified `user` key is allowed directly; any other caller must hold
-/// `Capability::Editor` in its active context loadout.
-async fn editor_capability_refusal(
+/// Live `Capability::Editor` check for `editorKeys` / `editorInsert` / `editorSave`:
+/// a verified `user` key is allowed directly; any other caller must perform
+/// its active context (`own_seat`) AND hold `Capability::Editor` there.
+pub(crate) async fn editor_capability_refusal(
     kernel: &Kernel,
     reader: &crate::console_assist_wire::Reader,
     active_ctx: Option<ContextId>,
@@ -6970,6 +5996,12 @@ async fn editor_capability_refusal(
             kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED
         ));
     };
+    if kernel.own_seat(ctx, reader.principal()).is_err() {
+        return Some(format!(
+            "{} (agent keys may only use 'editor' on their own seat; use the person's user key or join your own seat)",
+            kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED
+        ));
+    }
     match kernel.broker().binding_checked(&ctx).await {
         Ok(binding) if binding.allows(&kaijutsu_kernel::mcp::Capability::Editor) => None,
         Ok(_) => Some(kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED.to_string()),
@@ -6983,7 +6015,7 @@ async fn editor_capability_refusal(
 /// The `Vfs` capability one connection holds. A read of a `/v/cas` object is
 /// admitted and recorded against the connection's principal
 /// (`docs/operating.md`, "Stored objects").
-struct VfsImpl {
+pub(crate) struct VfsImpl {
     kernel: Arc<Kernel>,
     principal: PrincipalId,
     /// The connection's session, for the context its reads are made from.
@@ -6997,7 +6029,7 @@ struct VfsImpl {
 }
 
 impl VfsImpl {
-    fn new(
+    pub(crate) fn new(
         kernel: Arc<Kernel>,
         principal: PrincipalId,
         session: Option<(SessionId, kaijutsu_kernel::runtime::context_engine::SessionContextMap)>,
@@ -7057,20 +6089,6 @@ fn set_refusal(
         let mut a = builder.reborrow().init_ask();
         a.set_request_id(&ask.request_id);
         a.set_status(ask.status.into());
-    }
-}
-
-/// Split a broker error into the refusal it carries or the fault it is.
-///
-/// A refusal rides the result; a fault throws. `context` names the call for
-/// the thrown message only — a refusal already says what refused.
-fn refusal_or_fault(
-    e: kaijutsu_kernel::mcp::McpError,
-    context: &str,
-) -> Result<kaijutsu_types::Refusal, capnp::Error> {
-    match e.as_refusal() {
-        Some(r) => Ok(r),
-        None => Err(capnp::Error::failed(format!("{context}: {e}"))),
     }
 }
 
