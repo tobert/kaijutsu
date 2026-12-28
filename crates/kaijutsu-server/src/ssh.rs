@@ -960,11 +960,12 @@ impl Drop for ForgetSessionKey {
 }
 
 /// Explicit Cap'n Proto `ReaderOptions` traversal limit (in 8-byte words) for
-/// `kaijutsu-rpc` (64 MiB). Matches Cap'n Proto's default size while keeping
-/// the bound explicit rather than relying on `Default::default()`.
-pub const RPC_READER_TRAVERSAL_LIMIT_WORDS: usize = 8 * 1024 * 1024;
-/// Explicit Cap'n Proto `ReaderOptions` nesting limit for `kaijutsu-rpc`.
-pub const RPC_READER_NESTING_LIMIT: i32 = 64;
+/// `kaijutsu-rpc` (16 MiB), matching `kaijutsu-kaishd`.
+pub const RPC_READER_TRAVERSAL_LIMIT_WORDS: usize =
+    kaijutsu_types::kaishd::READER_TRAVERSAL_LIMIT_WORDS as usize;
+/// Explicit Cap'n Proto `ReaderOptions` nesting limit for `kaijutsu-rpc`,
+/// matching `kaijutsu-kaishd`.
+pub const RPC_READER_NESTING_LIMIT: i32 = kaijutsu_types::kaishd::READER_NESTING_LIMIT;
 
 /// Explicit Cap'n Proto `ReaderOptions` used by `kaijutsu-rpc`.
 pub fn rpc_reader_options() -> capnp::message::ReaderOptions {
@@ -1768,9 +1769,13 @@ mod tests {
     #[test]
     fn rpc_reader_options_sets_explicit_bounds() {
         let opts = rpc_reader_options();
-        assert_eq!(opts.traversal_limit_in_words, Some(RPC_READER_TRAVERSAL_LIMIT_WORDS));
-        assert_eq!(opts.nesting_limit, RPC_READER_NESTING_LIMIT);
-        assert!(opts.nesting_limit > 0);
+        assert_eq!(
+            opts.traversal_limit_in_words,
+            Some(kaijutsu_types::kaishd::READER_TRAVERSAL_LIMIT_WORDS as usize)
+        );
+        assert_eq!(opts.nesting_limit, kaijutsu_types::kaishd::READER_NESTING_LIMIT);
+        assert!(opts.traversal_limit_in_words.unwrap() < 8 * 1024 * 1024);
+        assert!(opts.nesting_limit > 0 && opts.nesting_limit < 64);
     }
 
     #[test]

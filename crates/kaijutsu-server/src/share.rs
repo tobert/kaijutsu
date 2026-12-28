@@ -147,6 +147,13 @@ where
     run_share_session_with_keepalive(stream, auth, registry, SHARE_KEEPALIVE_INTERVAL).await
 }
 
+async fn check_standing_async(auth: &ShareAuth) -> Result<(), String> {
+    let auth = auth.clone();
+    tokio::task::spawn_blocking(move || auth.standing_is_current())
+        .await
+        .map_err(|e| format!("share standing check task failed: {e}"))?
+}
+
 /// Test entry point with a configurable keepalive interval.
 pub async fn run_share_session_with_keepalive<S>(
     stream: S,
@@ -157,7 +164,7 @@ pub async fn run_share_session_with_keepalive<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let principal = auth.principal();
-    if let Err(e) = auth.standing_is_current() {
+    if let Err(e) = check_standing_async(&auth).await {
         log::warn!("share session for {} refused: {e}", principal.short());
         return;
     }
@@ -165,7 +172,7 @@ pub async fn run_share_session_with_keepalive<S>(
     let wrapped = ClosedSignalStream::new(stream, cancel.clone());
     let raw = RawSftpSession::new(wrapped);
 
-    match register(raw, &principal, &registry).await {
+    match register(raw, &auth, &registry).await {
         Ok((client_id, token)) => {
             log::info!(
                 "share session registered: client={client_id} principal={}",
@@ -178,7 +185,7 @@ pub async fn run_share_session_with_keepalive<S>(
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {}
                 }
-                if let Err(e) = auth.standing_is_current() {
+                if let Err(e) = check_standing_async(&auth).await {
                     log::info!(
                         "share session for client={client_id} ({}) lost standing: {e}; closing",
                         principal.short(),
@@ -223,9 +230,10 @@ pub async fn run_share_session_with_keepalive<S>(
 /// closes the underlying channel.
 async fn register(
     raw: RawSftpSession,
-    principal: &PrincipalId,
+    auth: &ShareAuth,
     registry: &Arc<ShareRegistry>,
 ) -> Result<(String, Uuid), String> {
+    let principal = auth.principal();
     let version = with_timeout("init", raw.init()).await?;
     if version.extensions.get(GENERATION_EXTENSION).map(String::as_str)
         != Some(GENERATION_EXTENSION_VERSION)
@@ -253,8 +261,11 @@ async fn register(
         shares.push(ShareRow { name: row.name.clone(), rw: row.rw });
     }
 
+    // Re-check live standing immediately before publishing the share.
+    check_standing_async(auth).await?;
+
     let token = registry
-        .register(client_id.clone(), *principal, nick, shares, raw)
+        .register(client_id.clone(), principal, nick, shares, raw)
         .await
         .map_err(|e| e.to_string())?;
     Ok((client_id, token))

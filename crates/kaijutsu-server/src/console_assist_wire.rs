@@ -111,6 +111,27 @@ impl Reader {
         self.verified_user().is_ok()
     }
 
+    /// The connection's authenticated principal ID.
+    pub(crate) fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// Whether this connection's SSH key is still present in `auth.db` and
+    /// bound to this connection's principal (any role).
+    pub(crate) fn binding_is_current(&self) -> bool {
+        let (Some(fingerprint), Some(keyring)) = (self.fingerprint.as_deref(), self.keyring.as_ref()) else {
+            return false;
+        };
+        match keyring.lock().role_for(fingerprint) {
+            Ok(Some((principal, _))) => principal == self.principal,
+            Ok(None) => false,
+            Err(error) => {
+                log::error!("auth: could not verify live key binding, refusing: {error}");
+                false
+            }
+        }
+    }
+
     /// May this connection read `ctx` now? Every read RPC and every feed
     /// delivery asks this. A context that is not private never reaches the
     /// keyring; a private one reads only for its owner's `user` key, which
@@ -238,6 +259,8 @@ impl Reader {
     /// these before they rank, count or quote anything. A database error is an
     /// error, never an empty set.
     pub(crate) fn hidden_contexts(&self, kernel: &Kernel) -> Result<std::collections::HashSet<ContextId>, ReadRefusal> {
+        // Read `auth.db` before locking `kernel_db` to preserve lock ordering.
+        let me = self.verified_user().ok();
         let db = kernel.kernel_db().lock();
         let private = db.console_private_contexts().map_err(|error| {
             log::error!("console assist: could not list private contexts, refusing: {error}");
@@ -247,7 +270,6 @@ impl Reader {
             log::error!("isolated context: could not list isolated contexts, refusing: {error}");
             ReadRefusal
         })?;
-        let me = self.verified_user().ok();
         Ok(private
             .into_iter()
             .chain(isolated)

@@ -32,6 +32,7 @@ struct Rig {
     addr: SocketAddr,
     server: SharedKernel,
     auth_path: PathBuf,
+    db_path: PathBuf,
     root: Arc<PrivateKey>,
     owner: PrincipalId,
     performer: PrincipalId,
@@ -45,6 +46,7 @@ impl Rig {
         let addr = listener.local_addr().unwrap();
         let config = SshServerConfig::ephemeral(addr.port());
         let auth_path = config.auth_db_path.clone().expect("ephemeral auth db");
+        let db_path = config.data_dir.as_ref().expect("ephemeral data_dir").join("kernel.db");
         let root = config.root_key();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
@@ -103,6 +105,7 @@ impl Rig {
             addr,
             server,
             auth_path,
+            db_path,
             root,
             owner,
             performer,
@@ -602,5 +605,350 @@ fn s4_share_refuses_unenrolled_unknown_key() {
             !rig.server.kernel.share_registry().is_live(&client_id).await,
             "S4: unenrolled KeyRole::Unknown was admitted to kaijutsu-share"
         );
+    });
+}
+
+/// Kaibo #1: `reportClockEstimate` must reject non-finite, negative, absurd
+/// beats and far-future `epoch_ns` before reaching the beat scheduler.
+#[test]
+fn t5_clock_estimate_rejects_invalid_beats_and_future_epochs() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let ctx = rig.seed_ctx("clock-bounds").await;
+        let owner_handle = rig.session(rig.root.clone()).await;
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        for (beat, tempo, epoch) in [
+            (f64::NAN, 2.0, now_ns),
+            (f64::INFINITY, 2.0, now_ns),
+            (-1.0, 2.0, now_ns),
+            (1e15, 2.0, now_ns),
+            (1.0, 0.0, now_ns),
+            (1.0, f64::INFINITY, now_ns),
+            (1.0, 2.0, now_ns.saturating_add(60_000_000_000)),
+        ] {
+            let err = owner_handle
+                .report_clock_estimate(ctx, beat, tempo, epoch, "test")
+                .await
+                .expect_err("invalid clock estimate must be refused")
+                .to_string();
+            assert!(
+                !err.contains("beat scheduler"),
+                "invalid ({beat}, {tempo}, {epoch}) reached beat scheduler: {err}"
+            );
+        }
+    });
+}
+
+/// Kaibo #3: `reportMidiPresence` must refuse far-future `epoch_ns` stamps.
+#[test]
+fn t5_midi_presence_rejects_future_epoch_ns() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let owner_handle = rig.session(rig.root.clone()).await;
+        let far_future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            + 60_000_000_000;
+        let res = owner_handle
+            .report_midi_presence("future-dev", true, "alsa", &[], far_future, "test-host")
+            .await;
+        assert!(res.is_err(), "future epoch_ns must be rejected in reportMidiPresence");
+    });
+}
+
+/// Kaibo #2: an agent key cannot borrow `Capability::Editor` by joining a
+/// foreign context it neither owns nor performs.
+#[test]
+fn t2_editor_refuses_capability_borrowed_from_foreign_joined_context() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let foreign_ctx = rig.seed_ctx("foreign-editor").await;
+        // Grant `editor` via a host `authority.toml` override for PERFORMER so the test
+        // exercises `editor_capability_refusal` rather than failing at binding setup.
+        if let Some(rc_root) = rig
+            .server
+            .kernel
+            .vfs()
+            .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+        {
+            let auth_path = rc_root.join(PERFORMER).join("authority.toml");
+            let existing = std::fs::read_to_string(&auth_path).unwrap();
+            let updated = existing.replace("\"facade:shell\",", "\"facade:shell\",\n    \"editor\",");
+            assert_ne!(updated, existing, "expected performer authority.toml to contain facade:shell:\n{existing}");
+            std::fs::write(&auth_path, updated).unwrap();
+        }
+        let mut binding = ContextToolBinding::default();
+        binding.grant(Capability::Editor);
+        rig.set_binding(foreign_ctx, binding).await;
+
+        let agent = rig.character("editor-borrower");
+        let (agent_key, _) = rig.key(agent, KeyRole::Unknown);
+        let handle = rig.session(agent_key).await;
+        handle.join_context(foreign_ctx, "borrow").await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "original\n").unwrap();
+        rig.server
+            .kernel
+            .mount(dir.path(), kaijutsu_kernel::vfs::LocalBackend::new(dir.path()))
+            .await;
+
+        let opened = handle.editor_open(&file.display().to_string()).await.unwrap();
+        let err = handle.editor_insert(opened.session, "hacked").await;
+        assert!(
+            err.is_err(),
+            "agent borrowed Capability::Editor from foreign joined context: {err:?}"
+        );
+        let save_err = handle.editor_save(opened.session).await;
+        assert!(
+            save_err.is_err(),
+            "editorSave succeeded using foreign joined context: {save_err:?}"
+        );
+    });
+}
+
+/// Kaibo #6: `replExec` must refuse execution when the running context holds
+/// only `shell_readonly` (since the persistent REPL is writable).
+#[test]
+fn t3_repl_exec_refuses_shell_readonly_only_context() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let ctx = rig.seed_ctx("repl-readonly").await;
+        let owner_handle = rig.session(rig.root.clone()).await;
+        let attached = owner_handle.repl_attach(ctx, "test").await.unwrap();
+
+        if let Some(rc_root) = rig
+            .server
+            .kernel
+            .vfs()
+            .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+        {
+            let auth_path = rc_root.join(PERFORMER).join("authority.toml");
+            let existing = std::fs::read_to_string(&auth_path).unwrap();
+            let updated = existing.replace(
+                "\"facade:shell\",",
+                "\"facade:shell\",\n    \"facade:shell_readonly\",",
+            );
+            assert_ne!(updated, existing, "expected performer authority.toml to contain facade:shell:\n{existing}");
+            std::fs::write(&auth_path, updated).unwrap();
+        }
+        let mut binding = ContextToolBinding::default();
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        rig.set_binding(ctx, binding).await;
+
+        let res = owner_handle.repl_exec(attached.repl_id, "echo should-not-run").await;
+        assert!(
+            res.is_err(),
+            "replExec ran on a shell_readonly-only context: {res:?}"
+        );
+    });
+}
+
+/// Kaibo #7: `driftQueue` must redact a private/isolated `origin` context ID
+/// even when the caller may read the target context.
+#[test]
+fn t1_drift_queue_redacts_hidden_origin_context_id() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let target_ctx = rig.seed_ctx("drift-visible-target").await;
+        let (assist_ctx, _) = rig.assist_context();
+        let (seat_key, _) = rig.key(rig.performer, KeyRole::Unknown);
+        let seat_handle = rig.session(seat_key).await;
+
+        let id = rig.server.kernel.drift().write().stage(
+            DriftOrigin::Context(assist_ctx),
+            target_ctx,
+            "from-private".to_string(),
+            None,
+            DriftKind::Push,
+            rig.owner,
+        ).unwrap();
+
+        let queue = seat_handle.drift_queue().await.unwrap();
+        let row = queue.iter().find(|d| d.id == id).expect("target seat sees its drift");
+        assert_eq!(
+            row.source_ctx,
+            ContextId::nil(),
+            "driftQueue leaked private origin context ID: {:?}",
+            row.source_ctx
+        );
+    });
+}
+
+/// Kaibo #12: isolated contexts stay concealed across `listContexts` and
+/// `getAsk` over the wire for non-owners.
+#[test]
+fn t1_isolated_context_is_concealed_over_rpc() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let isolated = rig.seed_ctx("isolated-wire-test").await;
+        let other = rig.character("observer");
+        let (other_key, _) = rig.key(other, KeyRole::Unknown);
+        let other_handle = rig.session(other_key).await;
+        let owner_handle = rig.session(rig.root.clone()).await;
+
+        assert!(
+            owner_handle.list_contexts().await.unwrap().iter().any(|c| c.id == isolated),
+            "owner should see isolated context"
+        );
+        assert!(
+            !other_handle.list_contexts().await.unwrap().iter().any(|c| c.id == isolated),
+            "non-owner saw isolated context in listContexts"
+        );
+        assert!(
+            other_handle.resolve_context_label("isolated-wire-test").await.unwrap().is_none(),
+            "non-owner resolved isolated context label"
+        );
+    });
+}
+
+/// Kaibo #11/#12: `getAsk` redacts detail fields for asks originating in an
+/// isolated context when queried by a non-owner.
+#[test]
+fn t1_isolated_get_ask_redacts_detail_fields() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let isolated = rig.seed_ctx("isolated-ask-test").await;
+        let other = rig.character("ask-observer");
+        let (other_key, _) = rig.key(other, KeyRole::Unknown);
+        let other_handle = rig.session(other_key).await;
+
+        let ask_id = {
+            let conn = rusqlite::Connection::open(&rig.db_path).unwrap();
+            approval_ledger::ask::create_ask(
+                &conn,
+                &approval_ledger::types::NewAsk {
+                    context_id: isolated.as_bytes().to_vec(),
+                    actor_id: rig.performer.as_bytes().to_vec(),
+                    reviewer_id: rig.owner.as_bytes().to_vec(),
+                    principal_id: rig.owner.as_bytes().to_vec(),
+                    origin: approval_ledger::types::Origin::Hook,
+                    instance: Some("secret-instance".into()),
+                    tool: Some("secret-tool".into()),
+                    hook_id: Some("secret-hook".into()),
+                    description: "secret tool call".into(),
+                    statements: vec![],
+                    authorized_label: Some("secret-label".into()),
+                    rc_run_id: None,
+                    expires_at: None,
+                    options: vec![],
+                    signals: vec![],
+                    cwd: Some("/secret/cwd".into()),
+                    exec_source: Some("secret command".into()),
+                    exec_stdin: None,
+                    continuation_epoch: None,
+                    env: vec![approval_ledger::types::NewAskEnv {
+                        name: "SECRET_KEY".into(),
+                        value: Some("SECRET_VAL".into()),
+                    }],
+                },
+            )
+            .unwrap()
+        };
+
+        let detail = other_handle
+            .get_ask(&ask_id)
+            .await
+            .unwrap()
+            .expect("ask row exists");
+        assert_eq!(detail.summary.context_id, None, "isolated context_id leaked");
+        assert!(!detail.summary.has_exec_source, "has_exec_source leaked");
+        assert_eq!(detail.label, None, "label leaked");
+        assert_eq!(detail.exec_source, None, "exec_source leaked");
+        assert_eq!(detail.cwd, None, "cwd leaked");
+        assert!(detail.env.is_empty(), "env leaked");
+        assert_eq!(detail.redeemed_at_ms, None, "redeemed_at_ms leaked");
+        assert_eq!(detail.publication_abandoned, None, "publication_abandoned leaked");
+    });
+}
+
+/// Kaibo #7: `listTracks` hides private/isolated `score_context` and `attached`
+/// context IDs from non-owners.
+#[test]
+fn t1_list_tracks_filters_hidden_context_ids() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let isolated = rig.seed_ctx("isolated-track-score").await;
+        // `rig.console` is performed by `rig.owner` (distinct from `PERFORMER`) and is visible.
+        let visible = rig.console;
+        let other = rig.character("track-observer");
+        let (other_key, _) = rig.key(other, KeyRole::Unknown);
+        let other_handle = rig.session(other_key).await;
+        let owner_handle = rig.session(rig.root.clone()).await;
+
+        let track_id = kaijutsu_types::TrackId::new("secret-track").unwrap();
+        let attach = |ctx| {
+            rig.server.kernel.send_beat_request(kaijutsu_kernel::hyoushigi::BeatCommand::Attach {
+                track: track_id.clone(),
+                context_id: ctx,
+                attachment: kaijutsu_kernel::hyoushigi::Attachment::musician_default(),
+                policy: kaijutsu_kernel::hyoushigi::BeatPolicy::musician_default(),
+            })
+        };
+        attach(isolated).expect("beat scheduler running").await.unwrap().unwrap();
+        attach(visible).expect("beat scheduler running").await.unwrap().unwrap();
+
+        let owner_tracks = owner_handle.list_tracks().await.unwrap();
+        let owner_track = owner_tracks.iter().find(|t| t.id == track_id.as_str()).expect("owner sees track");
+        let real_score = owner_track.score_context_id;
+        // Mark the track's score context isolated too so we test both `score_context_id` and `attached`.
+        {
+            let conn = rusqlite::Connection::open(&rig.db_path).unwrap();
+            conn.execute(
+                "UPDATE contexts SET label = 'isolated-real-score' WHERE context_id = ?1",
+                [real_score.as_bytes().as_slice()],
+            )
+            .unwrap();
+        }
+        assert!(owner_track.attached.contains(&isolated));
+        assert!(owner_track.attached.contains(&visible));
+
+        let other_tracks = other_handle.list_tracks().await.unwrap();
+        let other_track = other_tracks.iter().find(|t| t.id == track_id.as_str()).expect("other sees track");
+        assert_eq!(
+            other_track.score_context_id,
+            ContextId::nil(),
+            "listTracks leaked hidden score_context_id"
+        );
+        assert!(
+            !other_track.attached.contains(&isolated),
+            "listTracks leaked hidden attached context ID: {:?}",
+            other_track.attached
+        );
+        assert!(other_track.attached.contains(&visible));
+    });
+}
+
+/// Kaibo #10: enrolled agent `seat_bootstrap` succeeds on the owner's root
+/// console even when the console holds no `facade:shell`.
+#[test]
+fn t2_enrolled_seat_bootstrap_works_without_shell_facade() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        rig.set_binding(rig.console, ContextToolBinding::default()).await;
+        let agent = rig.character("bootstrap-agent");
+        let (agent_key, fp) = rig.key(agent, KeyRole::Unknown);
+        AuthDb::open(&rig.auth_path)
+            .unwrap()
+            .enroll_agent_key(&fp, rig.owner)
+            .unwrap();
+        let handle = rig.session(agent_key).await;
+        let reply = handle
+            .execute_kj_quiet(
+                rig.console,
+                &[
+                    "character".into(),
+                    "show".into(),
+                    "bootstrap-agent".into(),
+                ],
+            )
+            .await
+            .expect("seat bootstrap without facade:shell should reach kj");
+        assert_eq!(reply.exit_code, 0, "{}{}", reply.stdout, reply.stderr);
     });
 }

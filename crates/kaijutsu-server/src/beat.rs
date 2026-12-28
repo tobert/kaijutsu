@@ -749,6 +749,14 @@ impl BeatScheduler {
             log::debug!("beat: clock estimate from unattached {context_id} ({source}); dropped");
             return;
         };
+        if !(beat.is_finite() && (0.0..=crate::clock::ModeledClock::MAX_ESTIMATE_BEAT).contains(&beat))
+            || !(tempo_bps.is_finite() && tempo_bps > 0.0 && tempo_bps <= crate::clock::ModeledClock::MAX_ESTIMATE_TEMPO_BPS)
+        {
+            log::warn!(
+                "beat: clock estimate from {source} has invalid beat={beat} or tempo_bps={tempo_bps}; dropped"
+            );
+            return;
+        }
         // Re-anchor the observer's wallclock stamp at receipt into the local
         // Instant domain (the RenderCue receipt+lead move, run backwards; a
         // cross-node wallclock offset lands here — the recorded NTP caveat).
@@ -756,6 +764,13 @@ impl BeatScheduler {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
+        if epoch_ns > now_ns.saturating_add(5_000_000_000) {
+            log::warn!(
+                "beat: clock estimate from {source} is {} ms in the future; dropped",
+                epoch_ns.saturating_sub(now_ns) / 1_000_000
+            );
+            return;
+        }
         let age_ns = now_ns.saturating_sub(epoch_ns);
         if age_ns > 5_000_000_000 {
             log::warn!(

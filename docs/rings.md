@@ -275,10 +275,10 @@ Compile-time `RpcGate` (**Wave 1B**) and the protocol v2 / SSH subsystem split
 
 ### Audited RPC and session deviations (1–21)
 
-`RpcGate` and `T0`–`T5` are **target** designs (today `KernelImpl` still holds
-`SharedKernel` at `crates/kaijutsu-server/src/rpc.rs:1782`). Active RPC count is
-**73 active methods = 2 `World` + 66 `Kernel` + 5 `Vfs`**. Treat the table
-below as the known defect list, not a full coverage map — Wave 1B inventories
+`KernelImpl` holds only `gate: RpcGate` (`crates/kaijutsu-server/src/rpc_admission.rs`),
+enforcing tiers `T0`–`T5` across all **73 active methods = 2 `World` + 66 `Kernel` + 5 `Vfs`**.
+Treat the table below as the historical defect list shipped in Waves 1A–1B;
+`RPC_INVENTORY` in `rpc_admission.rs` is the machine-checked coverage map for
 every active ordinal, returned capability, and callback.
 
 Line numbers reference `crates/kaijutsu-server/src/rpc.rs` unless another file

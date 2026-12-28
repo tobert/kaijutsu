@@ -1918,7 +1918,7 @@ fn set_context_hud(mut info: context_handle_info::Builder<'_>, hud: &kaijutsu_ty
 /// against a `SharedKernelState` in tests, without a capnp/SSH round trip —
 /// see `join_context_heals_registry_for_an_archived_context_after_restart`,
 /// same test file.
-async fn ensure_context_joinable(
+pub(crate) async fn ensure_context_joinable(
     kernel: &SharedKernelState,
     context_id: ContextId,
 ) -> Result<[u8; 16], capnp::Error> {
@@ -2217,7 +2217,7 @@ impl kernel::Server for KernelImpl {
         let callback = pry!(pry!(params.get()).get_callback());
         {
             let guard = self.gate.admit_liveness();
-            let editor_flows = guard.editor_flows();
+            let mut sub = guard.subscribe_editor_events();
             let kernel_id = guard.kernel_id();
             let (conn_cancel, disconnect, conn_principal, conn_session) = (
                 guard.cancel_token(),
@@ -2227,7 +2227,6 @@ impl kernel::Server for KernelImpl {
             );
 
             tokio::task::spawn_local(async move {
-                let mut sub = editor_flows.subscribe("editor.*");
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
                 // An older client answers `onEditorOpen` as unimplemented: it cannot pop editors.
                 let mut cannot_pop_editors = false;
@@ -2338,14 +2337,14 @@ impl kernel::Server for KernelImpl {
         let callback = pry!(pry!(params.get()).get_callback());
         {
             let guard = self.gate.admit_global_read();
-            let kernel_state = guard.shared();
-            let turn_flows = kernel_state.kernel.turn_flows().clone();
-            let kernel_id = kernel_state.id;
-            let (conn_cancel, disconnect) = (guard.cancel_token(), guard.disconnect_token());
-
-            let mut events = turn_flows.subscribe("turn.*");
-            let reader = guard.reader();
-            let kernel = kernel_state.kernel.clone();
+            let crate::rpc_admission::TurnStream {
+                mut events,
+                kernel_id,
+                kernel,
+                reader,
+                conn_cancel,
+                disconnect,
+            } = guard.subscribe_turn_stream();
             tokio::task::spawn_local(async move {
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
                 const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2521,12 +2520,12 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let guard = self.gate.admit_global_read();
         let hidden = pry!(guard.hidden_contexts());
-        let kernel_state = guard.shared();
-        let kernel_arc = kernel_state.kernel.clone();
-        let kernel_db_arc = kernel_state.kernel_db.clone();
-        let _kernel_id = kernel_state.id;
-        let semantic_index = kernel_state.kj_dispatcher.semantic_index();
-        let documents = kernel_state.documents.clone();
+        let crate::rpc_admission::ListContextsDeps {
+            kernel: kernel_arc,
+            kernel_db: kernel_db_arc,
+            semantic_index,
+            documents,
+        } = guard.list_contexts_deps();
 
         let span = extract_rpc_trace(pry!(params.get()).get_trace(), "list_contexts");
         Promise::from_future(
@@ -2649,7 +2648,7 @@ impl kernel::Server for KernelImpl {
                         c.set_origin_host(row.origin_host.as_deref().unwrap_or(""));
                     }
 
-                    if let Some(cwd) = context_cwd(&kernel_state.kernel, ctx.id).map_err(capnp::Error::failed)? {
+                    if let Some(cwd) = context_cwd(&kernel_arc, ctx.id).map_err(capnp::Error::failed)? {
                         c.set_cwd(cwd.to_string_lossy().as_ref());
                     }
 
@@ -2790,17 +2789,16 @@ impl kernel::Server for KernelImpl {
         let span = extract_rpc_trace(params.get_trace(), "join_context");
         Promise::from_future(
             async move {
-                let kernel_state = {
-                    let guard = gate.admit_context_read(context_id)?;
-                    guard.shared()
-                };
+                let (kernel_id, trace_id) = gate
+                    .admit_context_read(context_id)?
+                    .ensure_joinable()
+                    .await?;
                 log::info!(
                     "join_context: context_id={} instance='{}' kernel='{}'",
                     context_id,
                     instance,
-                    kernel_state.id.to_hex()
+                    kernel_id.to_hex()
                 );
-                let trace_id = ensure_context_joinable(&kernel_state, context_id).await?;
                 let _ctx_span =
                     kaijutsu_telemetry::context_root_span(&trace_id, "join_context").entered();
                 // Re-verify read standing after await before mutating the session map.
@@ -3227,18 +3225,17 @@ impl kernel::Server for KernelImpl {
         let callback = pry!(p.get_callback());
         let since = p.get_since_generation();
         let guard = self.gate.admit_global_read();
-        let kernel_state = guard.shared();
-        let ledger_flows = kernel_state.kernel.ledger_flows().clone();
-        let kernel_db = kernel_state.kernel_db.clone();
-        let kernel_id = kernel_state.id;
-        let conn_cancel = guard.cancel_token();
-        let disconnect = guard.disconnect_token();
         // Subscribe before the catch-up read, so a change committed between
         // the two still wakes the loop.
-        let mut sub = ledger_flows.subscribe("ledger.changed");
-        // A drift ask states the drift's text: asked again for each push.
-        let reader = guard.reader();
-        let kernel = kernel_state.kernel.clone();
+        let crate::rpc_admission::LedgerStream {
+            mut sub,
+            kernel_id,
+            kernel,
+            kernel_db,
+            reader,
+            conn_cancel,
+            disconnect,
+        } = guard.subscribe_ledger_stream();
 
         tokio::task::spawn_local(async move {
             const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -3691,11 +3688,10 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::GetConfigResults,
     ) -> Promise<(), capnp::Error> {
         let path = pry!(pry!(pry!(params.get()).get_path()).to_str()).to_owned();
-        let kernel = self.gate.admit_global_read().shared().kernel.clone();
+        let gate = self.gate.clone();
         let span = tracing::info_span!("rpc", method = "get_config");
         Promise::from_future(
             async move {
-                use kaijutsu_kernel::vfs::VfsOps;
                 let canonical = match kaijutsu_kernel::kj::config::config_canonical(&path) {
                     Ok(canonical) => canonical,
                     Err(e) => {
@@ -3704,11 +3700,7 @@ impl kernel::Server for KernelImpl {
                         return Ok(());
                     }
                 };
-                match kernel
-                    .vfs()
-                    .read_all(std::path::Path::new(&canonical))
-                    .await
-                {
+                match gate.admit_global_read().read_config(&canonical).await {
                     Ok(bytes) => match String::from_utf8(bytes) {
                         Ok(content) => {
                             results.get().set_content(&content);
@@ -3754,10 +3746,14 @@ impl kernel::Server for KernelImpl {
         let _span = tracing::info_span!("rpc", method = "drift_queue").entered();
         let queue = self.gate.admit_global_read().visible_drift_queue();
         let mut list = results.get().init_staged(queue.len() as u32);
-        for (i, drift_item) in queue.iter().enumerate() {
+        for (i, (drift_item, origin_visible)) in queue.iter().enumerate() {
             let mut entry = list.reborrow().get(i as u32);
             entry.set_id(drift_item.id);
-            entry.set_source_ctx(&origin_ctx_bytes(&drift_item.origin));
+            if *origin_visible {
+                entry.set_source_ctx(&origin_ctx_bytes(&drift_item.origin));
+            } else {
+                entry.set_source_ctx(&[0u8; 16]);
+            }
             entry.set_target_ctx(drift_item.target_ctx.as_bytes());
             entry.set_content(&drift_item.content);
             entry.set_source_model(drift_item.source_model.as_deref().unwrap_or(""));
@@ -3826,19 +3822,25 @@ impl kernel::Server for KernelImpl {
         params: kernel::ListTracksParams,
         mut results: kernel::ListTracksResults,
     ) -> Promise<(), capnp::Error> {
-        let kernel_arc = self.gate.admit_global_read().shared().kernel.clone();
+        let gate = self.gate.clone();
         let span = extract_rpc_trace(pry!(params.get()).get_trace(), "list_tracks");
         Promise::from_future(
             async move {
-                let tracks = match kernel_arc.request_track_snapshot() {
-                    Some(rx) => rx.await.unwrap_or_default(),
-                    None => Vec::new(),
+                let (hidden, tracks) = {
+                    let guard = gate.admit_global_read();
+                    let hidden = guard.hidden_contexts()?;
+                    let tracks = guard.list_tracks_snapshot().await;
+                    (hidden, tracks)
                 };
                 let mut list = results.get().init_tracks(tracks.len() as u32);
                 for (i, t) in tracks.iter().enumerate() {
                     let mut b = list.reborrow().get(i as u32);
                     b.set_id(t.id.as_str());
-                    b.set_score_context_id(t.score_context.as_bytes());
+                    if hidden.contains(&t.score_context) {
+                        b.set_score_context_id(&[0u8; 16]);
+                    } else {
+                        b.set_score_context_id(t.score_context.as_bytes());
+                    }
                     b.set_playing(t.playing);
                     b.set_playhead_tick(t.playhead);
                     b.set_period_us(t.period.as_micros() as u64);
@@ -3846,8 +3848,10 @@ impl kernel::Server for KernelImpl {
                     b.set_beat_count(t.beat_count);
                     b.set_last_epoch_ns(t.last_epoch_ns);
                     b.set_clock_kind(&t.clock_kind);
-                    let mut att = b.init_attached(t.attached.len() as u32);
-                    for (j, ctx) in t.attached.iter().enumerate() {
+                    let visible_attached: Vec<_> =
+                        t.attached.iter().filter(|ctx| !hidden.contains(*ctx)).collect();
+                    let mut att = b.init_attached(visible_attached.len() as u32);
+                    for (j, ctx) in visible_attached.iter().enumerate() {
                         att.set(j as u32, ctx.as_bytes());
                     }
                 }
@@ -4045,29 +4049,29 @@ impl kernel::Server for KernelImpl {
         guard.try_enroll_midi_exchange(callback.clone());
 
         {
-            let kernel_state = guard.shared();
-            let block_flows = kernel_state.kernel.block_flows().clone();
-            let kernel_id = kernel_state.id;
-            let conn_cancel = guard.cancel_token();
-            let disconnect = guard.disconnect_token();
+            let crate::rpc_admission::BlockStream {
+                block_sub,
+                kernel_id,
+                kernel,
+                reader,
+                conn_cancel,
+                disconnect,
+                subscription_registry,
+            } = guard.subscribe_block_stream(subscribe_pattern);
             let principal_id = guard.principal();
             let session_id = guard.session_id();
             let dedupe_key = (principal_id, instance.clone());
             let wire_filter = if has_filter { Some(filter) } else { None };
-            let reader = guard.reader();
-            let kernel = kernel_state.kernel.clone();
 
             let generation = next_subscription_generation();
-            let registry_for_guard = kernel_state.subscription_registry.clone();
             let cleanup_guard = SubscriptionCleanupGuard {
-                registry: registry_for_guard,
+                registry: subscription_registry,
                 key: dedupe_key.clone(),
                 generation,
             };
 
             let task = tokio::task::spawn_local(async move {
                 let _cleanup_guard = cleanup_guard;
-                let block_sub = block_flows.subscribe(subscribe_pattern);
                 log::debug!(
                     "Started filtered FlowBus subscription for kernel {} (filter_active={}, \
                      pattern={})",
@@ -4317,8 +4321,8 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "report_clock_estimate").entered();
-        let guard = pry!(self.gate.admit_rig_or_owner("reportClockEstimate"));
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
+        let guard = pry!(self.gate.admit_clock_estimate(context_id, "reportClockEstimate"));
         let beat = p.get_beat();
         let tempo_bps = p.get_tempo_bps();
         let epoch_ns = p.get_epoch_ns();
@@ -4544,6 +4548,9 @@ fn set_render_cue(mut builder: crate::kaijutsu_capnp::render_cue::Builder<'_>, c
 /// and kernel deadline (1s) so timeouts report the layer that wedged.
 const EXCHANGE_CALL_SLACK: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// Live standing check re-evaluated before forwarding each MIDI exchange request.
+pub(crate) type StandingCheck = Box<dyn Fn() -> bool + 'static>;
+
 /// Bridge `MidiExchangeRegistry` requests to one connection's `!Send` sink callback.
 /// Withdraws only its own `epoch` on exit so a re-subscribe's sink survives.
 pub(crate) fn spawn_midi_exchange_bridge(
@@ -4551,6 +4558,7 @@ pub(crate) fn spawn_midi_exchange_bridge(
     connection: SessionId,
     callback: crate::kaijutsu_capnp::block_events::Client,
     conn_cancel: CancellationToken,
+    check_standing: StandingCheck,
 ) {
     let registration = registry.register(connection);
     let epoch = registration.epoch;
@@ -4568,6 +4576,14 @@ pub(crate) fn spawn_midi_exchange_bridge(
                     None => break,
                 },
             };
+            if !check_standing() {
+                log::warn!(
+                    "midi exchange: connection {} lost live standing; unregistering",
+                    connection.short()
+                );
+                let _ = req.reply.send(Err("midi exchange: connection standing revoked".into()));
+                break;
+            }
             let mut call = callback.exchange_request();
             {
                 let mut p = call.get();
@@ -5963,9 +5979,9 @@ mod background_wire_tests {
 
 // --- VFS Implementation ---
 
-/// Live `Capability::Editor` check for `editorKeys` / `editorInsert`: a
-/// verified `user` key is allowed directly; any other caller must hold
-/// `Capability::Editor` in its active context loadout.
+/// Live `Capability::Editor` check for `editorKeys` / `editorInsert` / `editorSave`:
+/// a verified `user` key is allowed directly; any other caller must perform
+/// its active context (`own_seat`) AND hold `Capability::Editor` there.
 pub(crate) async fn editor_capability_refusal(
     kernel: &Kernel,
     reader: &crate::console_assist_wire::Reader,
@@ -5980,6 +5996,12 @@ pub(crate) async fn editor_capability_refusal(
             kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED
         ));
     };
+    if kernel.own_seat(ctx, reader.principal()).is_err() {
+        return Some(format!(
+            "{} (agent keys may only use 'editor' on their own seat; use the person's user key or join your own seat)",
+            kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED
+        ));
+    }
     match kernel.broker().binding_checked(&ctx).await {
         Ok(binding) if binding.allows(&kaijutsu_kernel::mcp::Capability::Editor) => None,
         Ok(_) => Some(kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED.to_string()),

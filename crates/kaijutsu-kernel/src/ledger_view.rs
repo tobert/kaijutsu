@@ -71,6 +71,7 @@ pub fn conceal_asks(db: &KernelDb, asks: &mut [AskSummary], as_: &crate::runtime
 pub fn conceal_ask_detail(db: &KernelDb, detail: &mut AskDetail, as_: &crate::runtime::console_assist::ReadAs) {
     if ask_withheld(db, detail.summary.origin, detail.summary.context_id, as_) {
         conceal_asks(db, std::slice::from_mut(&mut detail.summary), as_);
+        detail.summary.has_exec_source = false;
         detail.instance = None;
         detail.tool = None;
         detail.hook_id = None;
@@ -80,7 +81,12 @@ pub fn conceal_ask_detail(db: &KernelDb, detail: &mut AskDetail, as_: &crate::ru
         detail.env.clear();
         if let Some(decision) = &mut detail.decision {
             decision.decided_by = None;
+            decision.option = None;
+            decision.remember_scope = None;
+            decision.auto_reason = None;
         }
+        detail.redeemed_at_ms = None;
+        detail.publication_abandoned = None;
         detail.reassignments.clear();
     }
 }
@@ -389,15 +395,15 @@ mod tests {
             decision: Some(AskDecision {
                 decided_by: Some(PrincipalRef { id: owner, name: "owner".into() }),
                 option: Some("deny".into()),
-                remember_scope: None,
-                auto_reason: None,
+                remember_scope: Some("session".into()),
+                auto_reason: Some("policy".into()),
             }),
-            redeemed_at_ms: None,
-            publication_abandoned: None,
+            redeemed_at_ms: Some(9),
+            publication_abandoned: Some("abandoned".into()),
             reassignments: vec![AskReassignment {
                 from: Some(PrincipalRef { id: owner, name: "owner".into() }),
                 to: PrincipalRef { id: other, name: "other".into() },
-                by: PrincipalRef { id: owner, name: "owner".into() },
+                by: Some(PrincipalRef { id: owner, name: "owner".into() }).unwrap(),
                 at_ms: 3,
             }],
         };
@@ -405,12 +411,19 @@ mod tests {
         let mut hidden = make_detail();
         conceal_ask_detail(&db, &mut hidden, &ReadAs::Other);
         assert_eq!(hidden.summary.context_id, None);
+        assert!(!hidden.summary.has_exec_source);
         assert_eq!(hidden.label, None);
         assert_eq!(hidden.exec_source, None);
         assert_eq!(hidden.cwd, None);
         assert!(hidden.env.is_empty());
         assert!(hidden.reassignments.is_empty());
-        assert_eq!(hidden.decision.as_ref().and_then(|d| d.decided_by.as_ref()), None);
+        let decision = hidden.decision.as_ref().expect("decision retained without details");
+        assert_eq!(decision.decided_by, None);
+        assert_eq!(decision.option, None);
+        assert_eq!(decision.remember_scope, None);
+        assert_eq!(decision.auto_reason, None);
+        assert_eq!(hidden.redeemed_at_ms, None);
+        assert_eq!(hidden.publication_abandoned, None);
         assert_eq!(hidden.instance, None);
         assert_eq!(hidden.tool, None);
         assert_eq!(hidden.hook_id, None);

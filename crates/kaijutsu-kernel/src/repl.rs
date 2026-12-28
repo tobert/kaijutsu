@@ -233,17 +233,37 @@ impl ReplSession {
 
     /// [`Self::execute`] for the connection `caller`.
     pub async fn execute_for(&self, kernel: &crate::Kernel, code: &str, caller: SessionId) -> Result<ReplExecReply, String> {
+        let expected_ctx = self.running_context();
+        self.execute_for_context(kernel, code, caller, expected_ctx).await
+    }
+
+    /// [`Self::execute_for`] pinned to the context `expected_ctx` that the
+    /// caller already admitted, refusing if the REPL switched contexts before
+    /// acquiring `exec_lock` or if `expected_ctx` holds only `shell_readonly`.
+    pub async fn execute_for_context(
+        &self,
+        kernel: &crate::Kernel,
+        code: &str,
+        caller: SessionId,
+        expected_ctx: ContextId,
+    ) -> Result<ReplExecReply, String> {
         let _guard = self.exec_lock.lock().await;
         // The REPL outlives connections; its keys are the caller's.
         kernel.run_session_for(self.session_id, caller);
         let running_ctx = self.running_context();
+        if running_ctx != expected_ctx {
+            return Err("repl: running context changed during admission; retry".into());
+        }
         kernel.kernel_db().lock().require_local_execution(running_ctx).map_err(|e| e.to_string())?;
         // Check the running context's shell facade on every execution (#18).
-        let _policy = kernel
+        let policy = kernel
             .broker()
             .check_shell_facade(&running_ctx)
             .await
             .map_err(|e| e.as_refusal().map_or_else(|| format!("shell: {e}"), |r| r.reason))?;
+        if matches!(policy, crate::runtime::context_shell::ShellPolicy::ReadOnly) {
+            return Err("repl: this context holds only shell_readonly; the persistent REPL is writable".into());
+        }
         // The gate judges names against the running context's stored PATH, and
         // this shell outlives both a switch and a change to it.
         let inputs = ContextShellInputs::load(kernel, running_ctx, false, ShellCwd::Context)

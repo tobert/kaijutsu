@@ -98,14 +98,23 @@ impl ModeledClock {
         }
     }
 
+    /// Maximum accepted master beat coordinate from an external estimate.
+    pub const MAX_ESTIMATE_BEAT: f64 = 1e12;
+    /// Maximum accepted tempo (beats per second) from an external estimate (60,000 BPM).
+    pub const MAX_ESTIMATE_TEMPO_BPS: f64 = 1000.0;
+
     /// Fold one observed reference in: master beat `beat` (with tempo
     /// `tempo_bps`) was true at local instant `at`. Tempo moves at most
     /// [`TEMPO_STEP_LIMIT`] per call; phase slews within
     /// [`PHASE_SLEW_LIMIT`] beats unless the error is a seek
     /// (≥ [`PHASE_SEEK_THRESHOLD`]), which re-anchors outright.
     pub fn apply_estimate(&mut self, beat: f64, tempo_bps: f64, at: Instant) {
-        if !(tempo_bps.is_finite() && tempo_bps > 0.0) {
-            log::warn!("modeled clock: ignoring non-positive tempo estimate {tempo_bps}");
+        if !(beat.is_finite() && (0.0..=Self::MAX_ESTIMATE_BEAT).contains(&beat)) {
+            log::warn!("modeled clock: ignoring invalid beat estimate {beat}");
+            return;
+        }
+        if !(tempo_bps.is_finite() && tempo_bps > 0.0 && tempo_bps <= Self::MAX_ESTIMATE_TEMPO_BPS) {
+            log::warn!("modeled clock: ignoring invalid tempo estimate {tempo_bps}");
             return;
         }
         // Tempo, slew-limited.
@@ -158,13 +167,35 @@ impl ClockSource for ModeledClock {
         // us from scheduling into the past.
         let from = if last > now { last } else { now };
         let beat_now = self.beat_at(&anchor, from);
+        if !beat_now.is_finite() {
+            return from + self.period;
+        }
         let mut next_beat = beat_now.floor() + 1.0;
         let tempo_bps = 1.0 / self.period.as_secs_f64();
-        let mut fire = anchor.at + Duration::from_secs_f64(((next_beat - anchor.beat) / tempo_bps).max(0.0));
-        // Guard float rounding right at a boundary.
+        let next_fire_at = |target_beat: f64| -> Option<Instant> {
+            let secs = (target_beat - anchor.beat) / tempo_bps;
+            if !secs.is_finite() {
+                return None;
+            }
+            Duration::try_from_secs_f64(secs.max(0.0))
+                .ok()
+                .and_then(|d| anchor.at.checked_add(d))
+        };
+        let Some(mut fire) = next_fire_at(next_beat) else {
+            return from + self.period;
+        };
+        // Guard float rounding right at a boundary with a hard iteration bound.
+        let mut steps = 0usize;
         while fire <= from {
+            steps += 1;
+            if steps >= 64 {
+                return from + self.period;
+            }
             next_beat += 1.0;
-            fire = anchor.at + Duration::from_secs_f64(((next_beat - anchor.beat) / tempo_bps).max(0.0));
+            let Some(next) = next_fire_at(next_beat) else {
+                return from + self.period;
+            };
+            fire = next;
         }
         fire
     }
@@ -252,6 +283,23 @@ impl ClockSource for ClockSourceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modeled_clock_rejects_invalid_beats_and_terminates_on_extreme_values() {
+        let mut clock = ModeledClock::new(Duration::from_millis(500));
+        let now = Instant::now();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1e18] {
+            clock.apply_estimate(bad, 2.0, now);
+            assert!(clock.anchor.is_none(), "bad beat {bad} must not anchor clock");
+        }
+        clock.apply_estimate(4.0, 1e12, now);
+        assert!(clock.anchor.is_none(), "absurd tempo must not anchor clock");
+
+        // Even with a valid anchor far in the past, next_fire must return promptly.
+        clock.apply_estimate(4.0, 2.0, now);
+        let fire = clock.next_fire(now + Duration::from_secs(10), now + Duration::from_secs(10));
+        assert!(fire > now + Duration::from_secs(10));
+    }
 
     #[tokio::test]
     async fn system_clock_next_fire_is_now_plus_period() {
