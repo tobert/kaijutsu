@@ -271,13 +271,22 @@ impl TokenFigure {
     /// unit once. A window of a million or more puts each half in its own
     /// unit: `234k/1M`. Warns past 75% of the window, alarms past 90%.
     pub fn figure(&self) -> Figure {
+        self.render(false)
+    }
+
+    fn render(&self, tenths: bool) -> Figure {
+        let own_unit = self.window.is_none_or(|window| window >= 1_000_000);
+        let used = if tenths && (100_000..1_000_000).contains(&self.used) {
+            let unit = if own_unit { "k" } else { "" };
+            format!("{}.{}{unit}", self.used / 1000, self.used / 100 % 10)
+        } else if own_unit {
+            format_count(self.used)
+        } else {
+            format_k(self.used, false)
+        };
         let text = match self.window {
-            Some(window) if window >= 1_000_000 => {
-                format!("{}/{}", format_count(self.used), format_count(window))
-            }
-            Some(window) => format!("{}/{}", format_k(self.used, false), format_k(window, true)),
-            None if self.used >= 1_000_000 => format_count(self.used),
-            None => format_k(self.used, true),
+            Some(window) => format!("{used}/{}", format_count(window)),
+            None => used,
         };
         let severity = match self.window {
             Some(window) if window > 0 && self.used * 100 >= window * 90 => Severity::Alarm,
@@ -410,7 +419,12 @@ impl StatusModel {
     /// The right half: separator, vi mode, tokens, cost, turn age, beat clock,
     /// and connection trouble.
     pub fn right_figures(&self) -> Vec<Figure> {
+        self.right_with_gauge().0
+    }
+
+    fn right_with_gauge(&self) -> (Vec<Figure>, Option<usize>) {
         let mut figures = Vec::new();
+        let mut gauge = None;
         // The separator stands left of the mode whatever else is shown,
         // so the eye finds the mode in the same place every time.
         figures.push(Figure::ok("│"));
@@ -429,6 +443,7 @@ impl StatusModel {
             }
         } else {
             if let Some(tokens) = &self.tokens {
+                gauge = Some(figures.len());
                 figures.push(tokens.figure());
             }
             if let Some(cost) = self.cost.as_ref().and_then(cost_figure) {
@@ -448,7 +463,7 @@ impl StatusModel {
         if !matches!(self.connection, Some(ConnectionStatus::Connected { .. })) {
             figures.push(connection_figure(self.connection.as_ref()));
         }
-        figures
+        (figures, gauge)
     }
 }
 
@@ -479,15 +494,23 @@ pub fn status_line(model: &StatusModel, width: u16, palette: &Palette) -> Line<'
     let mut mode_rendered = mode_full.clone();
 
     let mut left = model.left_figures();
-    let mut right = model.right_figures();
+    let (mut right, mut gauge) = model.right_with_gauge();
 
     // Keep the ledger count beside the separator even as left items fall away.
     let show_asks = model.notice.is_none() && model.pending_asks > 0;
     if show_asks && let Some(asks) = left.pop() {
         right.insert(0, asks);
+        gauge = gauge.map(|index| index + 1);
     }
 
-    if join_width(&left) + join_width(&right) + 2 > width {
+    // Spend two spare cells on changes smaller than a thousand tokens, never
+    // at the expense of a context label, the mode or another figure.
+    let needed = join_width(&left) + join_width(&right) + 2;
+    if needed + 2 <= width && let (Some(index), Some(tokens)) = (gauge, model.tokens) {
+        right[index] = tokens.render(true);
+    }
+
+    if needed > width {
         right.retain(|f| !f.text.starts_with(SIDE_COST));
     }
 
@@ -869,6 +892,37 @@ mod tests {
         assert_eq!(TokenFigure { used: 900, window: None }.figure().text, "0.9k");
         assert_eq!(TokenFigure { used: 96_100, window: Some(128_000) }.figure().severity, Severity::Warning);
         assert_eq!(TokenFigure { used: 120_000, window: Some(128_000) }.figure().severity, Severity::Alarm);
+    }
+
+    #[test]
+    fn the_live_gauge_uses_spare_cells_before_compacting_anything_else() {
+        let model = StatusModel {
+            here: Some(HereCell { label: "lead".into(), ask: false }),
+            mode: "-- NORMAL --".into(), pending_asks: 2,
+            tokens: Some(TokenFigure { used: 207_600, window: Some(272_000) }),
+            ..Default::default()
+        };
+        let compact = "lead*  !2  │  NORMAL  207/272k  ○ offline";
+        let width = crate::width::display_width(compact) as u16;
+        let row = |w| text(&status_line(&model, w, &Palette::builtin()));
+        assert_eq!(row(width), compact);
+        assert_eq!(row(width + 1), compact.replacen("  ", "   ", 1));
+        assert_eq!(row(width + 2), compact.replace("207/", "207.6/"));
+    }
+
+    #[test]
+    fn a_precise_gauge_preserves_units_and_thresholds() {
+        for (used, window, expected) in [
+            (98_200, Some(128_000), "98.2/128k"),
+            (207_600, None, "207.6k"),
+            (999_999, Some(1_000_000), "999.9k/1M"),
+            (1_200_000, Some(2_000_000), "1.2M/2M"),
+        ] {
+            let tokens = TokenFigure { used, window };
+            let detailed = tokens.render(true);
+            assert_eq!(detailed.text, expected);
+            assert_eq!(detailed.severity, tokens.figure().severity);
+        }
     }
 
     /// A window of a million tokens or more is written in millions, so the
