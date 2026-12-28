@@ -26,8 +26,12 @@ Held by `tests/reflow.rs`, `tests/engraving.rs`, and `tests/score`.
 1. **Time map (partial):** `kaijutsu-xr` already renders a live `lay_out`-backed
    beat cursor (`shaders/room.frag`). Repeat-order playback mapping, tapped-bar
    starts, looping, and bar reactions remain open (see [musician.md](musician.md)).
-2. **Playback fidelity:** Dynamics, hairpins, accents, staccato, tempo changes,
-   swing, and D.C./D.S. (currently ignored by `midi.rs`).
+2. **Playback fidelity (partial):** MIDI plays dynamics, accents, and staccato.
+   `!ppp!` to `!ff!` set a voice's velocity from 16 to 112 in steps of 16, and
+   `!fff!` sets 127; before its first mark a voice plays at the caller's
+   velocity. An accent adds 16. Staccato halves the sound, not the time to the
+   next note. JD-Xi note plans keep the session's velocity and play only the
+   staccato. Hairpins, inline `Q:`, swing, and D.C./D.S. remain open.
 3. **Reader clef & transposition:** Per-device clef, key, octave, and chords.
 4. **Pages vs. scrolls:** Rest-aware page breaks sized to reading distance.
 5. **Cheaper Android drawing:** Marks or raw pixels across JNI instead of PNG.

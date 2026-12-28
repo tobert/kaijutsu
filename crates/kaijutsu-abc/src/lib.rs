@@ -80,7 +80,7 @@ pub fn parse_with_mode(input: &str, mode: ParseMode) -> ParseResult<Vec<Tune>> {
 /// Parameters for MIDI generation
 #[derive(Debug, Clone)]
 pub struct MidiParams {
-    /// MIDI velocity for notes (1-127)
+    /// MIDI velocity for notes (1-127), until a voice's first dynamic mark
     pub velocity: u8,
     /// Ticks per quarter note (typically 480)
     pub ticks_per_beat: u16,

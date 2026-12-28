@@ -18,6 +18,9 @@
 //! is ignored; a `%%MIDI program` change, any other meta/system event, or any
 //! unknown `%%MIDI` directive is refused before or during planning.
 //!
+//! Every note takes the session's velocity: dynamic and accent marks are not
+//! applied. Staccato shortens a note as it does elsewhere.
+//!
 //! Bounds: at most [`MAX_NOTES`] notes, at most [`MAX_PHRASE_TICKS`] ticks per
 //! voice, at most [`MAX_NOTE_TICKS`] ticks per note, velocity in
 //! `1..=MAX_VELOCITY`, and at most [`MAX_NOTE_WALL`] of wall time per note at
@@ -374,7 +377,7 @@ fn plan_tune(tune: &Tune, session: &JdXiSession) -> Result<NotePlan, Performance
             channel: channel - 1,
             program: None,
         };
-        let events = midi::events(&single, &params);
+        let events = midi::events_at_one_level(&single, &params);
         let mut open: HashMap<u8, VecDeque<(u32, u8)>> = HashMap::new();
         let mut voice_notes = Vec::new();
 

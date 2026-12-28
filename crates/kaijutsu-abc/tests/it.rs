@@ -10,6 +10,7 @@ mod continuation_lines;
 mod default_tempo;
 mod drums_chair;
 mod engraving;
+mod expression;
 mod file_header_inheritance;
 mod fixture_tests;
 mod inline_info_fields;
