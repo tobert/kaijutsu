@@ -253,9 +253,11 @@ Use [partial status] if any of several workers may need you.
   holds, and abnormal stops of their latest chat turns, not routine idle. It reads
   current conditions, not transitions that have already cleared. `@replies`
   requires a current actor address and reports delivered tracked assignment
-  results addressed to it, not ordinary drifts or `done` reports. Receipts have
-  a typed reason, full IDs, and a time, not content. Waiting does not start a
-  turn, acknowledge a message, or approve an ask.
+  results addressed to it, not ordinary drifts or `done` reports. Each line
+  names the source context and reason, with the ask or turn ID where relevant.
+  A reply names the assignment, message and delivered block. Add `--json` for
+  timestamped `matches`. Neither format includes message or ask text. Waiting
+  does not start a turn, acknowledge a message, or approve an ask.
   Use `--timeout 0` to take a snapshot, and keep the returned `cursor` before
   sending work if you need early replies. Without `--since`, the reply source
   starts at the current delivery position, while already active worker

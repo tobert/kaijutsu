@@ -250,7 +250,12 @@ fn assignments_reply_to_the_assigning_sender_not_the_supervisor() {
         server.kernel_db.lock().set_context_paused(worker, true).unwrap();
         let waited = kj.execute_kj_quiet(sender_a, &quiet(a_cursor)).await.unwrap();
         assert_eq!(waited.exit_code, 0, "{}", waited.stderr);
+        assert!(waited.stdout.contains(&format!("{} paused", worker.to_hex())), "{}", waited.stdout);
+        assert!(waited.stdout.contains(&format!("{} assignment_reply {}", reviewer.to_hex(), assignment_a.0)), "{}", waited.stdout);
+        assert!(waited.stdout.contains(&result.1) && !waited.stdout.contains("result-a-body"), "{}", waited.stdout);
         let a_seen = waited.data.unwrap();
+        let reply = a_seen["matches"].as_array().unwrap().iter().find(|m| m["reason"] == "assignment_reply").unwrap();
+        assert!(waited.stdout.contains(reply["block_id"].as_str().unwrap()), "{}", waited.stdout);
         assert_eq!(a_seen["status"], "matched");
         let matches = a_seen["matches"].as_array().unwrap();
         assert_eq!(matches.len(), 2, "{a_seen}");
