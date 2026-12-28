@@ -1420,7 +1420,7 @@ impl KjDispatcher {
             "appended_bytes": text.len(),
             "content_length": new_len,
         });
-        KjResult::ok_with_data(format!("appended {} bytes\n", text.len()), record)
+        KjResult::ok_with_data(format!("appended {} bytes (total {new_len})\n", text.len()), record)
     }
 
     /// Set a block's status. Mirrors MCP `block_status`. Parses the status

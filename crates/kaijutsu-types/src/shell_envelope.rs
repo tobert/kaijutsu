@@ -241,10 +241,10 @@ impl ShellEnvelope {
     /// empty: a command that printed nothing reads `[no output]`, so every
     /// result has one shape.
     ///
-    /// `data` takes a `[data]` line only when stdout does not already show it
-    /// (`prints_data`): `--json` prints it, and `seq`, `find`, and `glob`
-    /// print its items one per line. `latch` is never read; the command's
-    /// stderr says the same.
+    /// `data` is never added: it is for programs, and a caller who wants it
+    /// passes `--json`, which prints it as stdout. A command must print what
+    /// its reader needs. `latch` is never read; the command's stderr says the
+    /// same.
     pub fn model_text(&self, clean: &str) -> String {
         let operation = |label: &str| match (&self.operation_id, &self.ask_id) {
             (Some(op), Some(ask)) => format!("[{label}: operation {op}, ask {ask}]"),
@@ -269,9 +269,6 @@ impl ShellEnvelope {
             ShellStatus::Timeout => facts.push(operation("timed out waiting; the command may still be running")),
             ShellStatus::StreamClosed => facts.push(operation("the outcome never arrived")),
         }
-        if let Some(data) = self.data.as_ref().filter(|data| !self.prints_data(data)) {
-            facts.push(format!("[data] {data}"));
-        }
         if let Some(cwd) = &self.cwd {
             facts.push(format!("[cwd now {cwd}]"));
         }
@@ -286,26 +283,6 @@ impl ShellEnvelope {
             text.push_str(&fact);
         }
         text
-    }
-
-    /// Whether stdout already shows `data`: stdout is `data` as JSON, or
-    /// `data` is a list of strings, numbers, or booleans that stdout prints
-    /// one per line.
-    fn prints_data(&self, data: &serde_json::Value) -> bool {
-        use serde_json::Value;
-        let out = self.stdout.strip_suffix('\n').unwrap_or(&self.stdout);
-        if serde_json::from_str::<Value>(out).is_ok_and(|printed| &printed == data) {
-            return true;
-        }
-        let Value::Array(items) = data else { return false };
-        let lines: Vec<&str> = if out.is_empty() { Vec::new() } else { out.split('\n').collect() };
-        lines.len() == items.len()
-            && items.iter().zip(&lines).all(|(item, line)| match item {
-                Value::String(s) => s == line,
-                Value::Bool(b) => *line == if *b { "true" } else { "false" },
-                Value::Number(n) => n.to_string() == *line,
-                _ => false,
-            })
     }
 
     /// The keys this envelope always serializes, in declaration order. The
@@ -429,13 +406,10 @@ mod tests {
         env.did_spill = Some(true);
         env.data = Some(serde_json::json!(["a", "b"]));
         env.latch = Some(serde_json::json!({"command": "kj context archive x --confirm"}));
-        env.stdout = "a\nb\n".into();
-        assert_eq!(env.model_text("a\nb\n"), "a\nb\n", "data printed one per line is read once");
-        env.stdout = r#"["a","b"]"#.into();
-        assert_eq!(env.model_text(r#"["a","b"]"#), r#"["a","b"]"#, "data printed as JSON is read once");
-        env.stdout = "listed 2 contexts\n".into();
-        assert_eq!(env.model_text("listed 2 contexts\n"), "listed 2 contexts\n[data] [\"a\",\"b\"]",
-            "data the output does not show is read below it");
+        for out in ["a\nb\n", r#"["a","b"]"#, "listed 2 contexts\n"] {
+            env.stdout = out.into();
+            assert_eq!(env.model_text(out), out, "data is never added to the output");
+        }
         assert_eq!(ShellEnvelope::new(ShellStatus::Rejected).model_text("parse error at 1:4"),
             "parse error at 1:4\n[rejected: the program did not run]");
     }

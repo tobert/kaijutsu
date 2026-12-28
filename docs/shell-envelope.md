@@ -113,11 +113,16 @@ bound to a remote workspace accepts only `command`.
 
 ## Read the remaining lines
 
-- `[data]` gives structured data as JSON. The tool omits it if stdout already
-  shows the same JSON value or lists the array's strings, numbers, or booleans
-  one per line in order. A cut stdout preview drops the structured copy.
 - `[cwd now /work/sub]` gives the new working directory for subsequent calls.
 - `[warning: …]` identifies a condition to correct before continuing.
+
+## Ask for structured data
+
+The result shows a command's text. To read its structured data, such as full
+IDs or fields the text leaves out, run it with `--json`, which prints the data
+as stdout: `kj context info --json | jq '.usage'`. A loop needs no flag:
+`for id in $(kj context list); do …; done` walks the structured values. The
+MCP `shell` tool shows a model the same text.
 
 ## Recover cut output
 
