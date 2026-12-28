@@ -23,6 +23,11 @@ use super::mount::MountTable;
 /// directory.
 pub const CONFIG_WRITES_FILE: &str = "config-writes.toml";
 
+/// Asks a connection's `/config` reach at the moment of a mutating call, so a
+/// key role demotion or `config-writes.toml` edit takes effect on sessions
+/// that are already open.
+pub type ConfigReach = std::sync::Arc<dyn Fn() -> ConfigWrites + Send + Sync>;
+
 /// What a caller may change under `/config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigWrites {
@@ -119,23 +124,116 @@ impl ConfigWrites {
         }
         Ok(())
     }
+
+    /// Gate a raw connection-level mutation (`Vfs.{write, create}` or a
+    /// mutating forward SFTP op). Verified `OwnerUserKey` / kernel callers
+    /// (`ConfigWrites::Open`) follow the mounts; any other caller is allowed
+    /// only at a `/config` target explicitly granted in `config-writes.toml`,
+    /// never outside `/config` where no host write grant covers the path.
+    pub async fn check_raw_mutation(&self, vfs: &MountTable, path: &Path, reach: Reach) -> VfsResult<()> {
+        let (name, paths, unusable) = match self {
+            ConfigWrites::Open => return Ok(()),
+            ConfigWrites::Character { name, paths } => (name, paths.as_slice(), None),
+            ConfigWrites::Unusable { name, reason } => (name, &[][..], Some(reason)),
+        };
+        let targets = vfs.config_targets(path, reach).await?;
+        if targets.is_empty() {
+            return Err(match unusable {
+                Some(reason) => VfsError::permission_denied(format!(
+                    "{}: raw writes are restricted to the person's user key or an explicit host write grant ({reason})",
+                    path.display()
+                )),
+                None => VfsError::permission_denied(format!(
+                    "{}: raw writes are restricted to the person's user key or an explicit host write grant \
+                     (rc/{name}/{CONFIG_WRITES_FILE})",
+                    path.display()
+                )),
+            });
+        }
+        Self::judge(name, paths, unusable, path, targets)
+    }
+
+    /// [`Self::check_raw_mutation`] for both names of a rename.
+    pub async fn check_raw_pair(&self, vfs: &MountTable, from: &Path, to: &Path) -> VfsResult<()> {
+        use super::VfsOps;
+        self.check_raw_mutation(vfs, from, Reach::Name).await?;
+        self.check_raw_mutation(vfs, to, Reach::Name).await?;
+        if !matches!(self, ConfigWrites::Open) && vfs.getattr(from).await.is_ok_and(|attr| attr.is_symlink()) {
+            self.check_raw_link(vfs, to).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuse symlink or hard-link creation on raw connection surfaces for any
+    /// caller whose reach is not [`ConfigWrites::Open`].
+    pub async fn check_raw_link(&self, vfs: &MountTable, link: &Path) -> VfsResult<()> {
+        if matches!(self, ConfigWrites::Open) {
+            return Ok(());
+        }
+        self.check_link(vfs, link).await?;
+        Err(VfsError::permission_denied(format!(
+            "{}: link creation over raw VFS/SFTP is restricted to the person's user key",
+            link.display()
+        )))
+    }
 }
 
 /// The kernel's mount table as one caller sees it: reads pass through, and
 /// every mutation meets the caller's [`ConfigWrites`] first. For surfaces that
-/// speak [`VfsOps`](super::VfsOps) to a connection (SFTP).
+/// speak [`VfsOps`](super::VfsOps) to a connection (forward SFTP).
+///
+/// Read-only reverse shares (`/r`, `kaijutsu-share`) are separate from this
+/// type and never write to the kernel's mounts.
 pub struct ScopedVfs {
     inner: std::sync::Arc<MountTable>,
-    writes: ConfigWrites,
+    reach: ConfigReach,
+    /// When true (forward SFTP sessions), mutations outside `/config` also
+    /// require verified `OwnerUserKey` (`ConfigWrites::Open`).
+    restrict_raw: bool,
 }
 
 impl ScopedVfs {
+    /// Wrap `inner` with a fixed [`ConfigWrites`] snapshot (unit tests).
     pub fn new(inner: std::sync::Arc<MountTable>, writes: ConfigWrites) -> Self {
-        Self { inner, writes }
+        Self { inner, reach: std::sync::Arc::new(move || writes.clone()), restrict_raw: false }
+    }
+
+    /// Wrap `inner` for a live forward SFTP session: re-reads `reach` on
+    /// every mutating call and restricts all mutations to verified
+    /// `OwnerUserKey` or an explicit host write grant in `config-writes.toml`.
+    pub fn live(inner: std::sync::Arc<MountTable>, reach: ConfigReach) -> Self {
+        Self { inner, reach, restrict_raw: true }
+    }
+
+    fn current(&self) -> ConfigWrites {
+        (self.reach)()
     }
 
     async fn check(&self, path: &Path, reach: Reach) -> VfsResult<()> {
-        self.writes.check(&self.inner, path, reach).await
+        let writes = self.current();
+        if self.restrict_raw {
+            writes.check_raw_mutation(&self.inner, path, reach).await
+        } else {
+            writes.check(&self.inner, path, reach).await
+        }
+    }
+
+    async fn check_pair(&self, from: &Path, to: &Path) -> VfsResult<()> {
+        let writes = self.current();
+        if self.restrict_raw {
+            writes.check_raw_pair(&self.inner, from, to).await
+        } else {
+            writes.check_pair(&self.inner, from, to).await
+        }
+    }
+
+    async fn check_link(&self, link: &Path) -> VfsResult<()> {
+        let writes = self.current();
+        if self.restrict_raw {
+            writes.check_raw_link(&self.inner, link).await
+        } else {
+            writes.check_link(&self.inner, link).await
+        }
     }
 }
 
@@ -174,7 +272,7 @@ impl super::VfsOps for ScopedVfs {
         self.inner.rmdir(path).await
     }
     async fn rename(&self, from: &Path, to: &Path) -> VfsResult<()> {
-        self.writes.check_pair(&self.inner, from, to).await?;
+        self.check_pair(from, to).await?;
         self.inner.rename(from, to).await
     }
     async fn truncate(&self, path: &Path, size: u64) -> VfsResult<()> {
@@ -186,14 +284,14 @@ impl super::VfsOps for ScopedVfs {
         self.inner.setattr(path, attr).await
     }
     async fn symlink(&self, path: &Path, target: &Path) -> VfsResult<super::FileAttr> {
-        self.writes.check_link(&self.inner, path).await?;
+        self.check_link(path).await?;
         self.inner.symlink(path, target).await
     }
     async fn link(&self, oldpath: &Path, newpath: &Path) -> VfsResult<super::FileAttr> {
         // A hard link shares the file: a name outside a tree would write a
         // tree's file, and a name inside one could later be swapped.
-        self.writes.check_link(&self.inner, oldpath).await?;
-        self.writes.check_link(&self.inner, newpath).await?;
+        self.check_link(oldpath).await?;
+        self.check_link(newpath).await?;
         self.inner.link(oldpath, newpath).await
     }
     fn read_only(&self) -> bool {

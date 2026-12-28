@@ -77,6 +77,28 @@ pub fn resolve_context_ref(
     gate_private(db, caller, id, ctx_ref)
 }
 
+/// Resolve a context reference when the caller may hold a verified `user` key
+/// for an isolated context (still keeps console-assist contexts opaque to `kj`).
+pub(crate) fn resolve_context_arg_for_owner(
+    arg: Option<&str>,
+    caller: &KjCaller,
+    db: &KernelDb,
+    owner_user_key: Option<kaijutsu_types::PrincipalId>,
+) -> Result<ContextId, String> {
+    let ctx_ref = match arg {
+        None => ContextRef::Current,
+        Some(raw) => parse_context_ref(raw),
+    };
+    let id = resolve_context_ref_from(&ctx_ref, caller.inv.context_id, db)?;
+    if let Some(owner) = owner_user_key
+        && db.console_private_owner(id).ok().flatten().is_none()
+        && db.isolated_context_owner(id).ok().flatten() == Some(owner)
+    {
+        return Ok(id);
+    }
+    gate_private(db, caller, id, &ctx_ref)
+}
+
 /// Refuse `id` unless it may be read by this caller: not private, or the
 /// assist turn reading its own context. The refusal is worded as a query
 /// that matched nothing.

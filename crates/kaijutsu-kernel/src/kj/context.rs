@@ -106,6 +106,12 @@ enum ContextCommand {
         /// create held for approval checks when it runs
         #[arg(long = "cwd-optional", requires = "cwd")]
         cwd_optional: bool,
+        /// Mark the new context isolated: opaque "context not found" to
+        /// non-owners, and `kj drift` refuses inbound and outbound transfers
+        /// unless invoked directly by the owner's verified user key. Labels
+        /// starting with `isolated-` are automatically isolated.
+        #[arg(long)]
+        isolated: bool,
         #[command(flatten)]
         config: Box<ContextConfigArgs>,
     },
@@ -116,6 +122,9 @@ enum ContextCommand {
         /// Render the fork DAG as a tree
         #[arg(long, short = 't')]
         tree: bool,
+        /// Include `private-*` contexts. Requires the person's verified user key
+        #[arg(long, short = 'a')]
+        all: bool,
         /// List the live contexts that answer to this context, including when
         /// it is archived (the way to find contexts stranded under an
         /// archived supervisor). `.` names the current context; ids and labels
@@ -773,7 +782,9 @@ impl KjDispatcher {
         }
 
         match parsed.command {
-            ContextCommand::List { tree, supervisor } => boxed(|| self.context_list(tree, supervisor.as_deref(), caller)).await,
+            ContextCommand::List { tree, all, supervisor } => {
+                boxed(|| self.context_list(tree, all, supervisor.as_deref(), caller)).await
+            }
             ContextCommand::Info { context } => {
                 boxed(|| self.context_info(context.as_deref(), caller)).await
             }
@@ -827,7 +838,7 @@ impl KjDispatcher {
             ContextCommand::Archive { context, children: true, performer } => {
                 boxed(|| self.context_archive_children(context.as_deref(), performer.as_deref(), caller)).await
             }
-            ContextCommand::Create { character, name, parent, supervisor, execution, workspace, cwd_optional, mut config } => {
+            ContextCommand::Create { character, name, parent, supervisor, execution, workspace, cwd_optional, isolated, mut config } => {
                 if let (Some(provider), Some(workspace)) = (execution, workspace) {
                     if let Err(e) = self.require_cap(caller, crate::mcp::Capability::Operator, "context create --execution") {
                         return e;
@@ -837,7 +848,7 @@ impl KjDispatcher {
                         Err(e) => return KjResult::Err(format!("kj context create: {e}")),
                     };
                 }
-                boxed(|| self.context_create(
+                let result = boxed(|| self.context_create(
                     name.as_deref(),
                     parent.as_deref(),
                     supervisor.as_deref(),
@@ -847,7 +858,18 @@ impl KjDispatcher {
                     None,
                     caller,
                 ))
-                .await
+                .await;
+                if isolated
+                    && let KjResult::Ok { data: Some(ref data), .. } = result
+                    && let Some(new_id) = data["context_id"].as_str().and_then(|s| ContextId::parse(s).ok())
+                {
+                    let db = self.kernel_db().lock();
+                    let owner = db.live_lineage_root(new_id).ok().flatten().unwrap_or(caller.inv.principal_id);
+                    if let Err(e) = db.set_context_isolated(new_id, owner) {
+                        return KjResult::Err(format!("kj context create: context was created, but marking it isolated failed: {e}"));
+                    }
+                }
+                result
             }
             ContextCommand::Rotate { context, migrate, drop, dry_run, compact, keep, handoff, continue_work } => {
                 let compact = compact.then(|| keep.map_or(DEFAULT_ROTATE_KEEP, |keep| keep as usize));
@@ -1019,15 +1041,38 @@ impl KjDispatcher {
         Ok(())
     }
 
-    async fn context_list(&self, tree: bool, supervisor: Option<&str>, caller: &KjCaller) -> KjResult {
+    async fn context_list(&self, tree: bool, all: bool, supervisor: Option<&str>, caller: &KjCaller) -> KjResult {
+        let is_user_key = self.kernel().session_holds_user_key(caller.inv.session_id);
+        if all && !is_user_key {
+            return KjResult::Err(
+                "kj context list --all: requires the person's verified user key; agents cannot list private contexts"
+                    .to_string(),
+            );
+        }
+        let owner_user_key = is_user_key.then_some(caller.inv.principal_id);
         let db = self.kernel_db().lock();
+        let visible = |row: &ContextRow| -> bool {
+            if let Ok(Some(owner)) = db.isolated_context_owner(row.context_id)
+                && owner_user_key != Some(owner)
+            {
+                return false;
+            }
+            if !all
+                && let Some(label) = row.label.as_deref()
+                && self.kernel().is_private_label(label)
+            {
+                return false;
+            }
+            true
+        };
         if let Some(supervisor) = supervisor {
             let listed = (|| -> Result<Vec<ContextRow>, String> {
                 let supervisor = resolve_supervisor_arg(supervisor, caller, &db, true)?;
                 db.list_actors(supervisor).map_err(|e| e.to_string())
             })();
             match listed {
-                Ok(contexts) => {
+                Ok(mut contexts) => {
+                    contexts.retain(&visible);
                     let bound = context_bindings(&db, contexts.iter());
                     let text = format_context_table(&contexts, caller.inv.context_id, &bound);
                     let ids = context_handles(contexts.iter());
@@ -1037,7 +1082,8 @@ impl KjDispatcher {
             }
         } else if tree {
             match db.context_dag() {
-                Ok(dag) => {
+                Ok(mut dag) => {
+                    dag.retain(|(row, _)| visible(row));
                     let bound = context_bindings(&db, dag.iter().map(|(row, _)| row));
                     let text = format_context_tree(&dag, caller.inv.context_id, &bound);
                     let ids = context_handles(dag.iter().map(|(row, _)| row));
@@ -1047,7 +1093,8 @@ impl KjDispatcher {
             }
         } else {
             match db.list_active_contexts() {
-                Ok(contexts) => {
+                Ok(mut contexts) => {
+                    contexts.retain(&visible);
                     let bound = context_bindings(&db, contexts.iter());
                     let text = format_context_table(&contexts, caller.inv.context_id, &bound);
                     let ids = context_handles(contexts.iter());
@@ -1537,10 +1584,17 @@ impl KjDispatcher {
             // may archive its own actor. Every other context, and any
             // explicit --supervisor, follows the placing rule.
             let in_rc_lifecycle = caller.privileged && caller.inv.rc_depth > 0;
-            let exempt = !via_flag && (in_rc_lifecycle || match db.is_root_console(context) {
-                Ok(root_console) => root_console,
-                Err(e) => return KjResult::Err(format!("kj context create: {e}")),
+            let enrolled_own_hub = own_seat_only.as_ref().is_some_and(|bootstrap| {
+                matches!(
+                    super::session::live_hub_of_console(&db, bootstrap.console),
+                    Ok(Some(hub)) if hub == context
+                )
             });
+            let exempt = enrolled_own_hub
+                || (!via_flag && (in_rc_lifecycle || match db.is_root_console(context) {
+                    Ok(root_console) => root_console,
+                    Err(e) => return KjResult::Err(format!("kj context create: {e}")),
+                }));
             if !exempt {
                 match db.may_place_under(context, caller.inv.actor_id) {
                     Ok(Ok(_)) => {}
@@ -1553,11 +1607,18 @@ impl KjDispatcher {
 
         if let Some(bootstrap) = &own_seat_only {
             let hub = super::session::live_hub_of_console(&self.kernel_db().lock(), bootstrap.console);
-            let placed_under_console = parent_id == Some(bootstrap.console) || matches!((&hub, parent_id), (Ok(Some(hub)), Some(parent)) if *hub == parent);
-            if performer != bootstrap.agent || !cwd_only || supervisor.is_some() || supervisor_ctx != bootstrap.console || !placed_under_console {
+            let under_console = parent_id == Some(bootstrap.console)
+                && supervisor.is_none()
+                && supervisor_ctx == bootstrap.console;
+            let under_hub = matches!(
+                (&hub, parent_id, supervisor),
+                (Ok(Some(hub)), Some(parent), Some(sup))
+                    if *hub == parent && ContextId::parse(sup).ok() == Some(*hub) && *hub == supervisor_ctx
+            );
+            if performer != bootstrap.agent || !cwd_only || (!under_console && !under_hub) {
                 return KjResult::Err(format!(
                     "kj context create: an enrolled agent key makes only its own seat: performed by {}, under the \
-                     console it works from, answering to it, with no setting but --cwd",
+                     console it works from (or its MCP hub), answering to it, with no setting but --cwd",
                     bootstrap.agent_name
                 ));
             }
@@ -1735,6 +1796,12 @@ impl KjDispatcher {
             };
             if let Err(e) = inserted {
                 return KjResult::Err(format!("kj context create: {e}"));
+            }
+            if self.kernel().is_isolated_label(&label) {
+                let owner = db.live_lineage_root(new_id).ok().flatten().unwrap_or(caller.inv.principal_id);
+                if let Err(e) = db.set_context_isolated(new_id, owner) {
+                    return KjResult::Err(format!("kj context create: {e}"));
+                }
             }
             crate::runtime::admission::ContextAdmission::for_inserted(&row)
         };
@@ -8764,5 +8831,92 @@ mod rebind_tests {
             msg.contains("no loadout") && msg.contains("kj context rebind"),
             "an unbound outcome must be reported with its repair: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn context_list_hides_private_and_restricts_all_to_user_key() {
+        use crate::kj::{KjCaller, KjResult};
+        let d = test_dispatcher().await;
+        let (owner, console) = d.kernel_db().lock().seed_test_root_console().unwrap();
+        let caller = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: owner, actor_id: owner, ..caller_with_context(console).inv },
+            ..caller_with_context(console)
+        };
+        let _pub_ctx = register_context(&d, Some("work-main"), Some(console), owner);
+        let _priv_ctx = register_context(&d, Some("private-notes"), Some(console), owner);
+
+        let default_res = d.dispatch(&[s("context"), s("list")], &caller).await;
+        assert!(default_res.is_ok(), "{}", default_res.message());
+        assert!(default_res.message().contains("work-main"));
+        assert!(!default_res.message().contains("private-notes"), "private-* must be hidden: {}", default_res.message());
+
+        let denied = d.dispatch(&[s("context"), s("list"), s("--all")], &caller).await;
+        assert!(!denied.is_ok(), "--all without verified user key must refuse: {denied:?}");
+
+        d.kernel().register_session_user_key(caller.inv.session_id, std::sync::Arc::new(|| true));
+        let all_res = d.dispatch(&[s("context"), s("list"), s("--all")], &caller).await;
+        assert!(all_res.is_ok(), "{}", all_res.message());
+        assert!(all_res.message().contains("work-main") && all_res.message().contains("private-notes"), "{}", all_res.message());
+        let _ = KjResult::ok("");
+    }
+
+    #[tokio::test]
+    async fn isolated_context_hides_from_non_owners_and_blocks_drift_bidirectionally() {
+        use crate::kj::{KjCaller, KjResult};
+        use crate::runtime::console_assist::{OwnerUserKey, ReadAs, may_read_context};
+        use kaijutsu_types::ContextId;
+        let d = test_dispatcher().await;
+        let (owner, console) = d.kernel_db().lock().seed_test_root_console().unwrap();
+        let stranger = PrincipalId::new();
+        let owner_caller = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: owner, actor_id: owner, ..caller_with_context(console).inv },
+            ..caller_with_context(console)
+        };
+        let mut op = crate::mcp::ContextToolBinding::new();
+        op.grant(crate::mcp::Capability::Operator);
+        op.grant(crate::mcp::Capability::Drift);
+        d.kernel_db().lock().upsert_context_binding(console, &op).unwrap();
+        let created = d.dispatch(&[s("context"), s("create"), s("kohai-tester"), s("--name"), s("vault"), s("--isolated")], &owner_caller).await;
+        assert!(created.is_ok(), "{}", created.message());
+        let vault_id = match created {
+            KjResult::Ok { data: Some(ref data), .. } => ContextId::parse(data["context_id"].as_str().unwrap()).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let prefix_ctx = register_context(&d, Some("isolated-pocket"), Some(console), owner);
+        let peer_ctx = register_context(&d, Some("peer-lane"), Some(console), stranger);
+
+        for iso in [vault_id, prefix_ctx] {
+            let db = d.kernel_db().lock();
+            assert!(may_read_context(&db, iso, &ReadAs::Other).is_err(), "non-owner must get opaque refusal");
+            assert!(may_read_context(&db, iso, &ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(stranger))).is_err());
+            assert!(may_read_context(&db, iso, &ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(owner))).is_ok());
+        }
+
+        // Hidden from default listings for non-owners.
+        let non_owner = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: stranger, actor_id: stranger, ..caller_with_context(peer_ctx).inv },
+            ..caller_with_context(peer_ctx)
+        };
+        let list = d.dispatch(&[s("context"), s("list")], &non_owner).await;
+        assert!(!list.message().contains("vault") && !list.message().contains("isolated-pocket"), "{}", list.message());
+
+        // Inbound drift refused for non-owner and even owner without verified user key.
+        let inbound_non = d.dispatch(&[s("drift"), s("push"), vault_id.to_hex(), s("hi")], &non_owner).await;
+        assert!(!inbound_non.is_ok(), "inbound drift to isolated must refuse: {inbound_non:?}");
+        let inbound_no_key = d.dispatch(&[s("drift"), s("push"), vault_id.to_hex(), s("hi")], &owner_caller).await;
+        assert!(!inbound_no_key.is_ok(), "inbound drift without user key must refuse: {inbound_no_key:?}");
+
+        // Outbound drift from isolated without user key refused.
+        let from_iso = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: owner, actor_id: owner, ..caller_with_context(vault_id).inv },
+            ..caller_with_context(vault_id)
+        };
+        let outbound_no_key = d.dispatch(&[s("drift"), s("push"), peer_ctx.to_hex(), s("leak")], &from_iso).await;
+        assert!(!outbound_no_key.is_ok(), "outbound drift from isolated without user key must refuse: {outbound_no_key:?}");
+
+        // Direct verified OwnerUserKey can drift into and out of its own isolated context.
+        d.kernel().register_session_user_key(owner_caller.inv.session_id, std::sync::Arc::new(|| true));
+        let inbound_ok = d.dispatch(&[s("drift"), s("push"), vault_id.to_hex(), s("allowed")], &owner_caller).await;
+        assert!(inbound_ok.is_ok(), "owner user key inbound drift should succeed: {}", inbound_ok.message());
     }
 }

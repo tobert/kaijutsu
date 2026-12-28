@@ -29,7 +29,7 @@ pub use backends::{
     AuthorityGuard, CasFs, cas_object_at, LocalBackend, MemoryBackend, PricesFs, RosterFs, SHARE_OP_TIMEOUT, ShareFs, ShareRegisterError,
     ShareRegistry, ShareRow,
 };
-pub use config_writes::{CONFIG_WRITES_FILE, ConfigWrites, Reach, ScopedVfs};
+pub use config_writes::{CONFIG_WRITES_FILE, ConfigReach, ConfigWrites, Reach, ScopedVfs};
 pub use error::{ConfigReadOnly, MountRow, ReadOnlyMount, VfsError, VfsResult};
 pub use mount::{
     MountInfo, MountTable, SNAPSHOT_MAX_DEPTH, SNAPSHOT_MAX_ENTRIES, BASELINE_GENERATION,

@@ -1591,3 +1591,44 @@ scripts granted capabilities:
   `authority.toml`, effective views on `builtin.bindings:show` and
   `kj://kernel/tools`, `:` rejection in context-scoped MCP server names, and
   cache invalidation on deletion in `authority.rs::load_tracked`.
+## Wave 1A: Ring 0/1 admission, exact replay, `mcp-<owner>`, and `isolated-*` (December 28)
+
+Closed the immediate Ring 0/1 admission, replay, session, and isolation gaps:
+
+- **Live `ConfigReach` and raw writes (`S2`, `#21`).** Re-exported a shared
+  `ConfigReach` closure from `vfs::config_writes` and replaced snapshotted
+  `ConfigWrites` on `VfsImpl` and `ScopedVfs` (`ScopedVfs::live`). Forward SFTP
+  and RPC `Vfs.{write, create}` now re-read `auth.db` and `config-writes.toml`
+  on every mutating call and restrict mutations outside `/config` to verified
+  `OwnerUserKey` (distinguished from read-only `/r` reverse shares).
+- **Pre-edit editor checks (`#19`).** `editorKeys` and `editorInsert` enforce
+  `Capability::Editor`, current writer, and live `ConfigReach` before mutating
+  shared `FileDocumentCache` buffers (rolling back any mutating key batch
+  before `mirror_ops` without blocking read-only navigation).
+- **Descriptor-safe `/config` writes and `S3`.** `LocalBackend::config_safe()`
+  walks parent directories with `openat` + `O_DIRECTORY | O_NOFOLLOW` and
+  commits writes via `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `renameat` on the
+  verified descriptor (matching `authority.rs::open_beneath`). Threaded
+  `config.auth_db_path` into `AuthorityGuard::with_kernel_state`, and enforced
+  `refuse_host_read` on `kj backend set --api-key-file`.
+- **Exact-admission replay and detail concealment.** Added `approval_admissions`
+  recording exact original admission path (`owner_user_key`, `own_context`,
+  `enrolled_key` + fingerprint, or `kernel_model`) and remote provider
+  atomically with executable asks. `approval_resume.rs` re-verifies exact
+  admission, key fingerprint, target, performer, and provider via live
+  `KeyAdmissionCheck` without delegating reviewer `user` bits. Added
+  `ledger_view::conceal_ask_detail` to redact `decided_by`, `reassignments`,
+  `label`, `exec_source`, `cwd`, and `env` on concealed private/isolated
+  refusal asks.
+- **Session binding & `mcp-<owner>`.** Preserved `93153be0b`, extended
+  own-binding visibility to non-root agents in their own contexts, failed
+  closed on `enrolled_bootstrap_checked` DB/keyring errors, stopped leaking
+  holder short IDs on `kj session attach --label`, placed sessions under
+  `mcp-<owner>` as both `forked_from` and `supervisor_ctx`, and added bounded
+  LRU-pruned `agent_session_lru`.
+- **`private-*` filter and bidirectional `isolated-*`.** Added `--all`
+  (verified `OwnerUserKey` only) filtering `^private-` on `kj context list`
+  and `kj session list`, plus `isolated_contexts` (`--isolated` and
+  `^isolated-` prefix) enforced in `Reader::may_read`, `Reader::hidden_contexts`,
+  listings, and bidirectionally in `kj drift` (`push`, `notify`, `pull`,
+  `merge`, `flush`).

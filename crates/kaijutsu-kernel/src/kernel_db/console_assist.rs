@@ -316,6 +316,69 @@ impl KernelDb {
         Ok(rows.collect::<SqliteResult<_>>()?)
     }
 
+    /// Mark `ctx` as an isolated context owned by `owner` (`isolated-*` prefix
+    /// or `kj context create --isolated`).
+    pub fn set_context_isolated(&self, ctx: ContextId, owner: PrincipalId) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO isolated_contexts (context_id, owner_id) VALUES (?1, ?2)",
+            params![blob_param(ctx.as_bytes()), blob_param(owner.as_bytes())],
+        )?;
+        Ok(())
+    }
+
+    /// Owner of `ctx` if it is isolated (explicit row in `isolated_contexts`
+    /// or label beginning with `isolated-`).
+    pub fn isolated_context_owner(&self, ctx: ContextId) -> KernelDbResult<Option<PrincipalId>> {
+        if let Some(owner) = self.conn.query_row(
+            "SELECT owner_id FROM isolated_contexts WHERE context_id = ?1",
+            params![blob_param(ctx.as_bytes())],
+            |row| read_principal_id(row, 0),
+        ).optional()? {
+            return Ok(Some(owner));
+        }
+        let meta: Option<(Option<String>, PrincipalId)> = self.conn.query_row(
+            "SELECT label, created_by FROM contexts WHERE context_id = ?1",
+            params![blob_param(ctx.as_bytes())],
+            |row| Ok((row.get(0)?, read_principal_id(row, 1)?)),
+        ).optional()?;
+        if let Some((Some(label), created_by)) = meta
+            && label.starts_with("isolated-")
+        {
+            let owner = self.live_lineage_root(ctx)?.unwrap_or(created_by);
+            return Ok(Some(owner));
+        }
+        Ok(None)
+    }
+
+    /// Every isolated context with its owner (explicit row or `isolated-*` label).
+    pub fn isolated_contexts(&self) -> KernelDbResult<Vec<(ContextId, PrincipalId)>> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT context_id, owner_id FROM isolated_contexts")?;
+            let rows = stmt.query_map([], |row| Ok((read_context_id(row, 0)?, read_principal_id(row, 1)?)))?;
+            for row in rows {
+                let (ctx, owner) = row?;
+                seen.insert(ctx);
+                out.push((ctx, owner));
+            }
+        }
+        let prefixed: Vec<(ContextId, PrincipalId)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT context_id, created_by FROM contexts WHERE label LIKE 'isolated-%' ESCAPE '\\'",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((read_context_id(row, 0)?, read_principal_id(row, 1)?)))?;
+            rows.collect::<SqliteResult<_>>()?
+        };
+        for (ctx, created_by) in prefixed {
+            if seen.insert(ctx) {
+                let owner = self.live_lineage_root(ctx)?.unwrap_or(created_by);
+                out.push((ctx, owner));
+            }
+        }
+        Ok(out)
+    }
+
     /// Record `owner`'s assist context at epoch 1. `actor` must be the owner's
     /// internal actor.
     pub fn register_console_assist(

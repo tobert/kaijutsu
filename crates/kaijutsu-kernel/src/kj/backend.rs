@@ -426,7 +426,7 @@ impl KjDispatcher {
                     idle_timeout,
                     max_concurrent,
                     caller,
-                )
+                ).await
             }
             BackendCommand::Login { name, callback } => self.backend_login(&name, callback.as_deref()).await,
             BackendCommand::Logout { name } => self.backend_logout(&name).await,
@@ -927,7 +927,7 @@ impl KjDispatcher {
 
     // One argument per `kj backend set` CLI flag / `backends` table column.
     #[allow(clippy::too_many_arguments)]
-    fn backend_set(
+    async fn backend_set(
         &self,
         name: &str,
         kind: &str,
@@ -940,6 +940,11 @@ impl KjDispatcher {
         max_concurrent: Option<u32>,
         caller: &KjCaller,
     ) -> KjResult {
+        if let Some(ref key_file) = api_key_file {
+            if let Err(e) = self.refuse_host_read(key_file).await {
+                return KjResult::Err(format!("kj backend set: {e}"));
+            }
+        }
         // Unknown kind fails here, naming the closed set — never a silent
         // fallback that would point a typo'd backend at the wrong API.
         let parsed_kind = match BackendKind::parse(kind) {
@@ -1424,6 +1429,33 @@ mod tests {
     ///
     /// Falsified by a decisions backend that registers on a URL that is not
     /// a Decisions endpoint, or a `show` that does not say which API.
+    /// `kj backend set --api-key-file` refuses host-only grant files and
+    /// kernel state paths through `refuse_host_read`.
+    #[tokio::test]
+    async fn set_refuses_host_only_grant_and_kernel_state_key_files() {
+        let d = seeded().await;
+        let c = test_caller();
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join("rc/actor");
+        std::fs::create_dir_all(&rc).unwrap();
+        let grant = rc.join("authority.toml");
+        std::fs::write(&grant, "version = 1\n").unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let kernel_db = state.join("kernel.db");
+        std::fs::write(&kernel_db, b"secret").unwrap();
+        d.kernel().vfs().set_kernel_state(vec![state.canonicalize().unwrap()]);
+        for path in [grant.to_str().unwrap(), kernel_db.to_str().unwrap()] {
+            let res = d
+                .dispatch(&argv(&["backend", "set", "guarded", "--kind", "openai-chat",
+                    "--base-url", "https://api.example.com/v1", "--api-key-file", path]), &c)
+                .await;
+            assert!(matches!(res, KjResult::Err(_)), "expected refusal for {path}: {res:?}");
+            assert!(d.kernel_db().lock().get_backend_by_name("guarded").unwrap().is_none(),
+                "must not store backend referencing {path}");
+        }
+    }
+
     #[tokio::test]
     async fn set_registers_a_decisions_backend_and_show_names_its_api() {
         let d = seeded().await;

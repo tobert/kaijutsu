@@ -909,25 +909,57 @@ impl KjDispatcher {
     /// seat's shape; [`EnrolledBootstrap::shapes`] and the sites that ask
     /// ([`Self::context_create_expecting`], `context archive`, `session list` and
     /// `show`) hold it to its own seat.
-    pub(crate) fn enrolled_bootstrap(&self, caller: &KjCaller) -> Option<EnrolledBootstrap> {
+    /// Like [`Self::enrolled_bootstrap`], preserving DB/keyring errors so
+    /// callers (`session list|show|attach`) fail closed instead of treating a
+    /// read error as unrestricted.
+    pub(crate) fn enrolled_bootstrap_checked(&self, caller: &KjCaller) -> Result<Option<EnrolledBootstrap>, String> {
         if caller.privileged || caller.inv.actor_id != caller.inv.principal_id {
-            return None;
+            return Ok(None);
         }
-        let console = caller.inv.context_id?;
+        let Some(console) = caller.inv.context_id else { return Ok(None) };
         let (agent_name, owner) = {
             let db = self.kernel_db().lock();
-            let agent = db.get_character(caller.inv.actor_id).ok().flatten().filter(|row| !row.root && row.retired_at.is_none())?;
-            let owner = db.get_context(console).ok().flatten()?.performer?;
-            let person = db.get_character(owner).ok().flatten().filter(|row| row.root && row.retired_at.is_none())?;
-            (db.root_console(person.principal_id).ok().flatten() == Some(console)).then_some(())?;
+            let Some(agent) = db
+                .get_character(caller.inv.actor_id)
+                .map_err(|e| format!("could not read caller character sheet: {e}"))?
+                .filter(|row| !row.root && row.retired_at.is_none())
+            else {
+                return Ok(None);
+            };
+            let Some(owner) = db
+                .get_context(console)
+                .map_err(|e| format!("could not read caller context: {e}"))?
+                .and_then(|row| row.performer)
+            else {
+                return Ok(None);
+            };
+            let Some(person) = db
+                .get_character(owner)
+                .map_err(|e| format!("could not read console owner sheet: {e}"))?
+                .filter(|row| row.root && row.retired_at.is_none())
+            else {
+                return Ok(None);
+            };
+            if db
+                .root_console(person.principal_id)
+                .map_err(|e| format!("could not check root console: {e}"))?
+                != Some(console)
+            {
+                return Ok(None);
+            }
             (agent.name, owner)
         };
-        self.kernel().agent_enrolled_to(caller.inv.actor_id, owner).then_some(EnrolledBootstrap {
+        let enrolled = self.kernel().agent_enrolled_to_checked(caller.inv.actor_id, owner)?;
+        Ok(enrolled.then_some(EnrolledBootstrap {
             agent: caller.inv.actor_id,
             agent_name,
             owner,
             console,
-        })
+        }))
+    }
+
+    pub(crate) fn enrolled_bootstrap(&self, caller: &KjCaller) -> Option<EnrolledBootstrap> {
+        self.enrolled_bootstrap_checked(caller).ok().flatten()
     }
 
     /// Whether `argv` is a supervisor-verb shape of an enrolled agent key's own-seat

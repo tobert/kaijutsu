@@ -152,6 +152,9 @@ enum SessionCommand {
         /// Only this agent host
         #[arg(long)]
         agent: Option<String>,
+        /// Include `private-*` contexts. Requires the person's verified user key
+        #[arg(long, short = 'a')]
+        all: bool,
     },
     /// Show one binding, by the agent's session id, its key, or its context.
     Show {
@@ -419,7 +422,7 @@ impl KjDispatcher {
                 self.session_gate_tool(&instance, &tool, &args_json, &description, caller).await
             }
             SessionCommand::AbandonAsk { ask_id } => self.session_abandon_ask(&ask_id, caller),
-            SessionCommand::List { agent } => self.session_list(agent.as_deref(), caller),
+            SessionCommand::List { agent, all } => self.session_list(agent.as_deref(), all, caller),
             SessionCommand::Show { target } => self.session_show(&target, caller),
         }
     }
@@ -806,16 +809,19 @@ impl KjDispatcher {
         }
         let caller_ctx = caller.inv.context_id.ok_or("the caller has no current context to place the session under")?;
         // Takes the database lock itself, so it is read before the block below.
-        let bootstrap = self.enrolled_bootstrap(caller);
+        // Fail closed on DB/keyring errors instead of treating them as unrestricted.
+        let bootstrap = self
+            .enrolled_bootstrap_checked(caller)
+            .map_err(|e| format!("could not verify enrollment: {e}"))?;
 
         let (existing, placement) = {
             let db = self.kernel_db().lock();
+            let own_scope = self.session_own_scope(&db, caller, bootstrap.as_ref())?;
             let existing = db.get_agent_session(agent, session, subagent).map_err(|e| e.to_string())?;
             // Live or dead, another's binding is neither returned nor replaced
-            // for an enrolled key. Nothing of it may reach the refusal, so this
-            // precedes every message that names the bound context.
+            // for an enrolled key or a non-root agent in its own context.
             if let Some(row) = &existing
-                && bootstrap.as_ref().is_some_and(|b| !binding_is_own(&db, b, row.context_id))
+                && own_scope.as_ref().is_some_and(|scope| !scope.allows(&db, row.context_id))
             {
                 return Err("this session is bound to a context that is not your own seat; \
                             nothing was changed. Attach with your own session id"
@@ -849,10 +855,8 @@ impl KjDispatcher {
                 && let Some(other) = db.find_context_by_label(want).map_err(|e| e.to_string())?
                 && is_live(&other)
             {
-                return Err(format!(
-                    "label '{want}' is already used by live context {}",
-                    other.context_id.short()
-                ));
+                // Do not reveal the holding context's short id on collision.
+                return Err(format!("label '{want}' is already in use"));
             }
             let placement = if subagent.is_empty() {
                 place_session(&db, agent, session, cwd, character, label, caller, caller_ctx)?
@@ -917,6 +921,19 @@ impl KjDispatcher {
             db.upsert_agent_session(&row(context))
                 .map_err(|e| format!("context '{}' ({}) was created, but binding it failed: {e}", placement.label, context.short()))?;
         }
+        if subagent.is_empty()
+            && let Some(owner) = bootstrap.as_ref().map(|b| b.owner).or_else(|| db.live_lineage_root(context).ok().flatten())
+        {
+            let _ = db.upsert_agent_session_lru(
+                caller.inv.principal_id,
+                owner,
+                agent,
+                session,
+                context,
+                now_millis() as i64,
+                KernelDb::AGENT_SESSION_LRU_CAP,
+            );
+        }
         if let Some(host) = host.filter(|h| !h.is_empty()) {
             db.set_origin_host(context, Some(host)).map_err(|e| {
                 format!("context '{}' ({}) was created and bound, but recording its origin host failed: {e}", placement.label, context.short())
@@ -934,22 +951,89 @@ impl KjDispatcher {
         })
     }
 
-    /// The bindings `caller` may read. An enrolled agent key sees only its own:
-    /// sessions bound to contexts its character performs under the person it
-    /// works for, whatever filter it names. Everyone else the gate admitted
-    /// sees them all.
-    fn readable_bindings(db: &KernelDb, agent: Option<&str>, bootstrap: Option<&super::EnrolledBootstrap>) -> Result<Vec<AgentSessionRow>, String> {
-        let mut rows = db.list_agent_sessions(agent).map_err(|e| e.to_string())?;
-        if let Some(bootstrap) = bootstrap {
-            rows.retain(|row| binding_is_own(db, bootstrap, row.context_id));
+    /// Which bindings a caller is restricted to: `None` only for privileged rc
+    /// callers and live root persons. An enrolled key at a root console is
+    /// restricted to its own seat under its owner; a non-root agent in its own
+    /// context is restricted to contexts it performs under its lineage root.
+    fn session_own_scope(
+        &self,
+        db: &KernelDb,
+        caller: &KjCaller,
+        bootstrap: Option<&super::EnrolledBootstrap>,
+    ) -> Result<Option<OwnBindingScope>, String> {
+        if let Some(b) = bootstrap {
+            return Ok(Some(OwnBindingScope { agent: b.agent, owner: Some(b.owner) }));
         }
+        if caller.privileged {
+            return Ok(None);
+        }
+        let is_live_root = db
+            .get_character(caller.inv.actor_id)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|c| c.is_live_root());
+        if is_live_root {
+            return Ok(None);
+        }
+        let owner = caller
+            .inv
+            .context_id
+            .and_then(|ctx| db.live_lineage_root(ctx).ok().flatten());
+        Ok(Some(OwnBindingScope { agent: caller.inv.actor_id, owner }))
+    }
+
+    /// The bindings `caller` may read. An enrolled agent key or non-root agent
+    /// in its own context sees only its own bindings. `private-*` contexts are
+    /// hidden unless `include_private` is true (verified `OwnerUserKey` only).
+    /// Isolated contexts are hidden from non-owners.
+    fn readable_bindings(
+        &self,
+        db: &KernelDb,
+        agent: Option<&str>,
+        own_scope: Option<&OwnBindingScope>,
+        owner_user_key: Option<kaijutsu_types::PrincipalId>,
+        include_private: bool,
+    ) -> Result<Vec<AgentSessionRow>, String> {
+        let mut rows = db.list_agent_sessions(agent).map_err(|e| e.to_string())?;
+        rows.retain(|row| {
+            if own_scope.is_some_and(|scope| !scope.allows(db, row.context_id)) {
+                return false;
+            }
+            if let Ok(Some(owner)) = db.isolated_context_owner(row.context_id)
+                && owner_user_key != Some(owner)
+            {
+                return false;
+            }
+            if !include_private
+                && let Ok(Some(ctx)) = db.get_context(row.context_id)
+                && let Some(label) = ctx.label.as_deref()
+                && self.kernel().is_private_label(label)
+            {
+                return false;
+            }
+            true
+        });
         Ok(rows)
     }
 
-    fn session_list(&self, agent: Option<&str>, caller: &KjCaller) -> KjResult {
-        let bootstrap = self.enrolled_bootstrap(caller);
+    fn session_list(&self, agent: Option<&str>, all: bool, caller: &KjCaller) -> KjResult {
+        let is_user_key = self.kernel().session_holds_user_key(caller.inv.session_id);
+        if all && !is_user_key {
+            return KjResult::Err(
+                "kj session list --all: requires the person's verified user key; agents cannot list private contexts"
+                    .to_string(),
+            );
+        }
+        let owner_user_key = is_user_key.then_some(caller.inv.principal_id);
+        let bootstrap = match self.enrolled_bootstrap_checked(caller) {
+            Ok(b) => b,
+            Err(e) => return KjResult::Err(format!("kj session list: could not verify enrollment: {e}")),
+        };
         let db = self.kernel_db().lock();
-        let rows = match Self::readable_bindings(&db, agent, bootstrap.as_ref()) {
+        let own_scope = match self.session_own_scope(&db, caller, bootstrap.as_ref()) {
+            Ok(scope) => scope,
+            Err(e) => return KjResult::Err(format!("kj session list: {e}")),
+        };
+        let rows = match self.readable_bindings(&db, agent, own_scope.as_ref(), owner_user_key, all) {
             Ok(rows) => rows,
             Err(e) => return KjResult::Err(format!("kj session list: {e}")),
         };
@@ -975,9 +1059,20 @@ impl KjDispatcher {
     }
 
     fn session_show(&self, target: &str, caller: &KjCaller) -> KjResult {
-        let bootstrap = self.enrolled_bootstrap(caller);
+        let owner_user_key = self
+            .kernel()
+            .session_holds_user_key(caller.inv.session_id)
+            .then_some(caller.inv.principal_id);
+        let bootstrap = match self.enrolled_bootstrap_checked(caller) {
+            Ok(b) => b,
+            Err(e) => return KjResult::Err(format!("kj session show: could not verify enrollment: {e}")),
+        };
         let db = self.kernel_db().lock();
-        let rows = match Self::readable_bindings(&db, None, bootstrap.as_ref()) {
+        let own_scope = match self.session_own_scope(&db, caller, bootstrap.as_ref()) {
+            Ok(scope) => scope,
+            Err(e) => return KjResult::Err(format!("kj session show: {e}")),
+        };
+        let rows = match self.readable_bindings(&db, None, own_scope.as_ref(), owner_user_key, owner_user_key.is_some()) {
             Ok(rows) => rows,
             Err(e) => return KjResult::Err(format!("kj session show: {e}")),
         };
@@ -999,8 +1094,8 @@ impl KjDispatcher {
                     return KjResult::Err(format!("kj session show: '{target}' is neither a bound session id nor a context"));
                 };
                 match db.agent_session_of_context(context) {
-                    // Another's binding reads as no binding to an enrolled key.
-                    Ok(Some(row)) if bootstrap.as_ref().is_some_and(|b| !binding_is_own(&db, b, row.context_id)) => {
+                    // Another's binding reads as no binding to an enrolled key or non-root agent.
+                    Ok(Some(row)) if own_scope.as_ref().is_some_and(|scope| !scope.allows(&db, row.context_id)) => {
                         return KjResult::Err(format!("kj session show: no binding for '{target}'"));
                     }
                     Ok(Some(row)) => row,
@@ -1035,11 +1130,23 @@ impl KjDispatcher {
     }
 }
 
-/// Whether the context a binding names is the enrolled agent's own seat: its
-/// character performs it and its lineage root is the person it works for.
-fn binding_is_own(db: &KernelDb, bootstrap: &super::EnrolledBootstrap, context: ContextId) -> bool {
-    matches!(db.get_context(context), Ok(Some(row)) if row.performer == Some(bootstrap.agent))
-        && matches!(db.lineage_root(context), Ok(root) if root == bootstrap.owner)
+/// Which context bindings an enrolled key or non-root agent may see/attach.
+struct OwnBindingScope {
+    agent: kaijutsu_types::PrincipalId,
+    owner: Option<kaijutsu_types::PrincipalId>,
+}
+
+impl OwnBindingScope {
+    fn allows(&self, db: &KernelDb, context: ContextId) -> bool {
+        let same_performer = matches!(db.get_context(context), Ok(Some(row)) if row.performer == Some(self.agent));
+        if !same_performer {
+            return false;
+        }
+        match self.owner {
+            Some(owner) => matches!(db.lineage_root(context), Ok(root) if root == owner),
+            None => true,
+        }
+    }
 }
 
 /// One binding as `.data` and as a line of text.
@@ -1161,12 +1268,16 @@ fn place_session(
     caller_ctx: ContextId,
 ) -> Result<Placement, String> {
     let character = performer_name(db, character, caller)?;
-    let parent = live_hub_of_console(db, caller_ctx)?.unwrap_or(caller_ctx);
+    let hub = live_hub_of_console(db, caller_ctx)?;
+    let (parent, supervisor, supervisor_ctx) = match hub {
+        Some(hub) => (hub, Some(hub), hub),
+        None => (caller_ctx, None, caller_ctx),
+    };
     let label = match label_override {
         Some(want) => want.to_string(),
         None => free_label(db, &session_label(agent, session, cwd))?,
     };
-    Ok(Placement { parent, supervisor: None, supervisor_ctx: caller_ctx, label, character, inherited: None })
+    Ok(Placement { parent, supervisor, supervisor_ctx, label, character, inherited: None })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1233,11 +1344,21 @@ mod tests {
         (console, caller)
     }
 
-    /// An MCP hub for ann's sheet.
+    /// An MCP hub for ann's sheet, parented under her root console like production.
     fn hub(d: &KjDispatcher) -> ContextId {
         let ann = test_reviewer_principal();
-        let hub = register_context(d, Some("mcp/ann"), None, ann);
-        d.kernel_db().lock().set_character_mcp_hub_ctx(ann, Some(hub)).unwrap();
+        let db = d.kernel_db().lock();
+        let console = db.root_console(ann).unwrap();
+        drop(db);
+        let hub = register_context(d, Some("mcp/ann"), console, ann);
+        let db = d.kernel_db().lock();
+        if let Some(console) = console {
+            db.assign_test_review(hub, None, None).unwrap();
+            db.conn_for_ledger()
+                .execute("UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2", rusqlite::params![console.as_bytes(), hub.as_bytes()])
+                .unwrap();
+        }
+        db.set_character_mcp_hub_ctx(ann, Some(hub)).unwrap();
         hub
     }
 
@@ -1371,22 +1492,22 @@ mod tests {
         assert_eq!(d.kernel_db().lock().list_active_contexts().unwrap().iter().filter(|c| c.label.as_deref().is_some_and(|l| l.starts_with("cc-"))).count(), 1);
     }
 
-    /// From a root console whose sheet names a live hub the hub is the
-    /// parent and the console the supervisor.
+    /// From a root console whose sheet names a live hub the hub is BOTH the
+    /// parent (`forked_from`) AND the supervisor (`supervisor_ctx`).
     ///
-    /// Falsified by reading the parent from the caller's context only.
+    /// Falsified by reading the parent or supervisor from the caller's context only.
     #[tokio::test]
     async fn a_session_from_a_root_console_lands_under_the_hub() {
         let d = test_dispatcher().await;
-        let (console, caller) = console(&d);
+        let (_console, caller) = console(&d);
         let hub = hub(&d);
         let reply = attach_ok(&d, &caller, AS).await;
         assert_eq!(id(&reply["parent"]), hub);
-        assert_eq!(id(&reply["supervisor"]), console);
+        assert_eq!(id(&reply["supervisor"]), hub);
         let ctx = id(&reply["context_id"]);
         let db = d.kernel_db().lock();
         assert_eq!(db.get_context(ctx).unwrap().unwrap().forked_from, Some(hub));
-        assert_eq!(db.supervisor_of(ctx).unwrap(), Some(console));
+        assert_eq!(db.supervisor_of(ctx).unwrap(), Some(hub));
     }
 
     /// A hub that is archived is not placed under; the console is the parent.
@@ -2724,7 +2845,7 @@ mod tests {
                 &caller,
             )
             .await;
-        assert!(!conflict.is_ok() && conflict.message().contains("already used"), "{}", conflict.message());
+        assert!(!conflict.is_ok() && conflict.message().contains("already in use"), "{}", conflict.message());
     }
 
     #[tokio::test]
@@ -2984,5 +3105,92 @@ mod tests {
         assert_eq!(claude_row.instance.as_deref(), Some("claude"));
         assert_eq!(claude_row.hook_id.as_deref(), Some("claude-acp"));
         assert_eq!(claude_row.authorized_label.as_deref(), Some("claude.Bash"));
+    }
+
+    #[tokio::test]
+    async fn attach_label_collision_does_not_leak_holder_short_id() {
+        let d = test_dispatcher().await;
+        let (_console, caller) = console(&d);
+        let holder = register_context(&d, Some("taken-label"), None, PrincipalId::new());
+        let res = attach(&d, &caller, &["--character", "kohai-tester", "--label", "taken-label"]).await;
+        let msg = res.message();
+        assert!(!res.is_ok(), "{msg}");
+        assert!(msg.contains("already in use"), "{msg}");
+        assert!(!msg.contains(&holder.short()), "must not leak holder short id: {msg}");
+    }
+
+    #[tokio::test]
+    async fn enrolled_bootstrap_db_error_fails_closed() {
+        struct FailingEnrollment;
+        impl crate::KeyAdmissionCheck for FailingEnrollment {
+            fn is_user_key(&self, _: PrincipalId, _: &str) -> Result<bool, String> { Ok(false) }
+            fn is_bound_key(&self, _: PrincipalId, _: &str) -> Result<bool, String> { Ok(false) }
+            fn is_enrolled_key(&self, _: PrincipalId, _: PrincipalId, _: &str) -> Result<bool, String> {
+                Err("auth.db busy".into())
+            }
+            fn is_agent_enrolled(&self, _: PrincipalId, _: PrincipalId) -> Result<bool, String> {
+                Err("auth.db busy".into())
+            }
+        }
+        let e = enrolled().await;
+        e.d.kernel().register_key_admission(std::sync::Arc::new(FailingEnrollment));
+        let listed = e.d.dispatch(&argv(&["session", "list"]), &e.agent).await;
+        assert!(!listed.is_ok(), "list must fail closed on enrollment DB error: {listed:?}");
+        let shown = e.d.dispatch(&argv(&["session", "show", "missing"]), &e.agent).await;
+        assert!(!shown.is_ok(), "show must fail closed on enrollment DB error: {shown:?}");
+        let attached = attach(&e.d, &e.agent, &[]).await;
+        assert!(!attached.is_ok(), "attach must fail closed on enrollment DB error: {attached:?}");
+    }
+
+    #[tokio::test]
+    async fn agent_in_own_context_sees_only_own_bindings() {
+        let d = test_dispatcher().await;
+        let (_console, owner) = console(&d);
+        let a_principal = character(&d, "agent-a", "actor");
+        let b_principal = character(&d, "agent-b", "actor");
+        let a = attach_ok(&d, &owner, &["--character", "agent-a"]).await;
+        let a_ctx = id(&a["context_id"]);
+        let b_res = d.dispatch(&argv(&["session", "attach", "--agent", "claude-code", "--session", "sess-b", "--character", "agent-b"]), &owner).await;
+        assert!(b_res.is_ok(), "{}", b_res.message());
+
+        let mut sup = crate::mcp::ContextToolBinding::new();
+        sup.grant(crate::mcp::Capability::Supervise);
+        d.kernel_db().lock().upsert_context_binding(a_ctx, &sup).unwrap();
+        let base = caller_with_context(a_ctx);
+        let a_caller = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: a_principal, actor_id: a_principal, ..base.inv.clone() },
+            ..base
+        };
+        let listed = data(&d.dispatch(&argv(&["session", "list"]), &a_caller).await);
+        let rows = listed.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "agent-a must only see its own binding: {rows:?}");
+        assert_eq!(rows[0]["session_id"], "sess-0001-abcd");
+        let refused_show = d.dispatch(&argv(&["session", "show", "claude-code/sess-b"]), &a_caller).await;
+        assert!(!refused_show.is_ok(), "agent-a must not show agent-b's binding: {refused_show:?}");
+        let refused_attach = d.dispatch(&argv(&["session", "attach", "--agent", "claude-code", "--session", "sess-b"]), &a_caller).await;
+        assert!(!refused_attach.is_ok(), "agent-a must not attach agent-b's binding: {refused_attach:?}");
+        let _ = b_principal;
+    }
+
+    #[tokio::test]
+    async fn session_list_hides_private_and_restricts_all_to_user_key() {
+        let d = test_dispatcher().await;
+        let (_console, owner) = console(&d);
+        let _pub = attach_ok(&d, &owner, &["--character", "kohai-tester", "--label", "public-sess"]).await;
+        let priv_res = d.dispatch(&argv(&["session", "attach", "--agent", "claude-code", "--session", "sess-priv", "--character", "kohai-tester", "--label", "private-scratch"]), &owner).await;
+        assert!(priv_res.is_ok(), "{}", priv_res.message());
+
+        let default_list = data(&d.dispatch(&argv(&["session", "list"]), &owner).await);
+        let labels: Vec<&str> = default_list.as_array().unwrap().iter().filter_map(|r| r["label"].as_str()).collect();
+        assert!(labels.contains(&"public-sess"));
+        assert!(!labels.contains(&"private-scratch"), "private-* must be hidden by default: {labels:?}");
+
+        let denied = d.dispatch(&argv(&["session", "list", "--all"]), &owner).await;
+        assert!(!denied.is_ok(), "--all without user key must refuse: {denied:?}");
+
+        d.kernel().register_session_user_key(owner.inv.session_id, std::sync::Arc::new(|| true));
+        let all_list = data(&d.dispatch(&argv(&["session", "list", "--all"]), &owner).await);
+        let all_labels: Vec<&str> = all_list.as_array().unwrap().iter().filter_map(|r| r["label"].as_str()).collect();
+        assert!(all_labels.contains(&"public-sess") && all_labels.contains(&"private-scratch"), "{all_labels:?}");
     }
 }

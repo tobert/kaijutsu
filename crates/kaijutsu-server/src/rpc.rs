@@ -1240,6 +1240,7 @@ pub async fn create_shared_kernel_in(
         config_dir,
         config_mounts,
         data_dir,
+        None,
         rw_mounts,
         unlisted,
     )
@@ -1255,6 +1256,7 @@ pub async fn create_shared_kernel_with_confinement(
     config_dir: Option<&Path>,
     config_mounts: &crate::config_mounts::ConfigMounts,
     data_dir: Option<&Path>,
+    auth_db_path: Option<&Path>,
     rw_mounts: &[std::path::PathBuf],
     unlisted: &[std::path::PathBuf],
 ) -> Result<SharedKernel, capnp::Error> {
@@ -1349,7 +1351,9 @@ pub async fn create_shared_kernel_with_confinement(
     // (`kernel.db`, CAS objects, the index) and the directory that keeps
     // `auth.db` and the host key. A `/config` tree kept inside it (a test's
     // ephemeral layout) stays served.
-    let auth_home = crate::auth_db::AuthDb::default_path();
+    let auth_home = auth_db_path
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(crate::auth_db::AuthDb::default_path);
     let kernel_state: Vec<std::path::PathBuf> = [
         Some(resolved_data_dir.clone()),
         auth_home.parent().map(std::path::Path::to_path_buf),
@@ -1403,7 +1407,7 @@ pub async fn create_shared_kernel_with_confinement(
         if config_mounts.is_declared(tree) {
             log::info!("{tree} is declared at {}", host_dir.display());
         }
-        kernel.mount(tree, guarded(LocalBackend::new(&host_dir))).await;
+        kernel.mount(tree, guarded(LocalBackend::new(&host_dir).config_safe())).await;
     }
 
     // Ephemeral sink-fed MIDI presence at /run/midi/<device>.
@@ -1967,8 +1971,16 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let conn = self.connection.borrow();
         let session = Some((conn.session_id, conn.session_contexts.clone()));
-        let config_writes = crate::console_assist_wire::Reader::of(&conn).config_writes(&self.kernel.kernel);
-        let vfs_impl = VfsImpl::new(self.kernel.kernel.clone(), conn.principal, session, config_writes);
+        let reader = crate::console_assist_wire::Reader::of(&conn);
+        let weak = Arc::downgrade(&self.kernel.kernel);
+        let config_reach: kaijutsu_kernel::vfs::ConfigReach = Arc::new(move || match weak.upgrade() {
+            Some(kernel) => reader.config_writes(&kernel),
+            None => kaijutsu_kernel::vfs::ConfigWrites::Unusable {
+                name: "this connection".to_string(),
+                reason: "the kernel is shutting down".to_string(),
+            },
+        });
+        let vfs_impl = VfsImpl::new(self.kernel.kernel.clone(), conn.principal, session, config_reach);
         drop(conn);
         results.get().set_vfs(capnp_rpc::new_client(vfs_impl));
         Promise::ok(())
@@ -2116,10 +2128,19 @@ impl kernel::Server for KernelImpl {
         let keys = pry!(pry!(p.get_keys()).to_str()).to_owned();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
         let kernel = self.kernel.clone();
-        let actor = self.connection.borrow().principal;
+        let (actor, reader, active_ctx) = {
+            let conn = self.connection.borrow();
+            (conn.principal, crate::console_assist_wire::Reader::of(&conn), conn.require_context().ok())
+        };
         Promise::from_future(
             async move {
-                match kernel.kernel.editor_keys_reply(id, &keys, actor).await {
+                let cap_refusal = editor_capability_refusal(&kernel.kernel, &reader, active_ctx).await;
+                let can_write = cap_refusal.is_none();
+                match kernel
+                    .kernel
+                    .editor_keys_guarded(id, &keys, actor, can_write, cap_refusal.as_deref())
+                    .await
+                {
                     Ok(reply) => {
                         let mut out = results.get();
                         set_editor_state(out.reborrow().init_state(), session_id, &reply.state);
@@ -2145,18 +2166,32 @@ impl kernel::Server for KernelImpl {
         mut results: kernel::EditorInsertResults,
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
-        let _guard = extract_rpc_trace(p.get_trace(), "editor_insert").entered();
+        let span = extract_rpc_trace(p.get_trace(), "editor_insert");
         let session_id = p.get_session_id();
         let text = pry!(pry!(p.get_text()).to_str()).to_owned();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
-        let actor = self.connection.borrow().principal;
-        match self.kernel.kernel.editor_insert(id, &text, actor) {
-            Ok(state) => {
-                set_editor_state(results.get().init_state(), session_id, &state);
-                Promise::ok(())
+        let kernel = self.kernel.clone();
+        let (actor, reader, active_ctx) = {
+            let conn = self.connection.borrow();
+            (conn.principal, crate::console_assist_wire::Reader::of(&conn), conn.require_context().ok())
+        };
+        Promise::from_future(
+            async move {
+                let cap_refusal = editor_capability_refusal(&kernel.kernel, &reader, active_ctx).await;
+                match kernel
+                    .kernel
+                    .editor_insert_guarded(id, &text, actor, cap_refusal.as_deref())
+                    .await
+                {
+                    Ok(state) => {
+                        set_editor_state(results.get().init_state(), session_id, &state);
+                        Ok(())
+                    }
+                    Err(e) => Err(capnp::Error::failed(format!("editor_insert failed: {e}"))),
+                }
             }
-            Err(e) => Promise::err(capnp::Error::failed(format!("editor_insert failed: {e}"))),
-        }
+            .instrument(span),
+        )
     }
 
     /// Apply a client's register writes to the caller's store, with this
@@ -3111,7 +3146,7 @@ impl kernel::Server for KernelImpl {
         );
         if let Some(mut detail) = detail {
             crate::console_assist_wire::Reader::of(&self.connection.borrow())
-                .conceal_asks(&self.kernel.kernel, std::slice::from_mut(&mut detail.summary));
+                .conceal_ask_detail(&self.kernel.kernel, &mut detail);
             crate::ledger_wire::set_ask_detail(results.get().init_ask(), &detail);
         }
         Promise::ok(())
@@ -6897,6 +6932,33 @@ mod background_wire_tests {
 
 /// The `Vfs` capability one connection holds. A read of a `/v/cas` object is
 /// admitted and recorded against the connection's principal
+/// Live `Capability::Editor` check for `editorKeys` / `editorInsert`: a
+/// verified `user` key is allowed directly; any other caller must hold
+/// `Capability::Editor` in its active context loadout.
+async fn editor_capability_refusal(
+    kernel: &Kernel,
+    reader: &crate::console_assist_wire::Reader,
+    active_ctx: Option<ContextId>,
+) -> Option<String> {
+    if reader.is_user_key() {
+        return None;
+    }
+    let Some(ctx) = active_ctx else {
+        return Some(format!(
+            "{} (no active context joined; join a context holding 'editor' or use the person's user key)",
+            kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED
+        ));
+    };
+    match kernel.broker().binding_checked(&ctx).await {
+        Ok(binding) if binding.allows(&kaijutsu_kernel::mcp::Capability::Editor) => None,
+        Ok(_) => Some(kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED.to_string()),
+        Err(e) => Some(format!(
+            "{} (could not verify effective loadout: {e})",
+            kaijutsu_kernel::editor::WRITE_CAPABILITY_REFUSED
+        )),
+    }
+}
+
 /// (`docs/operating.md`, "Stored objects").
 struct VfsImpl {
     kernel: Arc<Kernel>,
@@ -6907,8 +6969,8 @@ struct VfsImpl {
     /// chunks; a read at offset 0, or of an object not in this set, is admitted
     /// and recorded, and the chunks that continue it are not.
     admitted: RefCell<HashSet<String>>,
-    /// The connection's `/config` reach, checked before `write` and `create`.
-    config_writes: kaijutsu_kernel::vfs::ConfigWrites,
+    /// Live `/config` reach closure, re-read on every `write` and `create`.
+    config_reach: kaijutsu_kernel::vfs::ConfigReach,
 }
 
 impl VfsImpl {
@@ -6916,9 +6978,9 @@ impl VfsImpl {
         kernel: Arc<Kernel>,
         principal: PrincipalId,
         session: Option<(SessionId, kaijutsu_kernel::runtime::context_engine::SessionContextMap)>,
-        config_writes: kaijutsu_kernel::vfs::ConfigWrites,
+        config_reach: kaijutsu_kernel::vfs::ConfigReach,
     ) -> Self {
-        Self { kernel, principal, session, admitted: RefCell::default(), config_writes }
+        Self { kernel, principal, session, admitted: RefCell::default(), config_reach }
     }
 
     /// Admit a read of `path` at `offset` when it names a stored object:
@@ -7080,10 +7142,11 @@ impl vfs::Server for VfsImpl {
             Err(e) => return Promise::err(capnp::Error::failed(format!("{}", e))),
         };
         let kernel = self.kernel.clone();
-        let config_writes = self.config_writes.clone();
+        let config_reach = self.config_reach.clone();
 
         Promise::from_future(async move {
-            config_writes.check(kernel.vfs(), Path::new(&path), kaijutsu_kernel::vfs::Reach::Follow).await.map_err(vfs_err_to_capnp)?;
+            let writes = (config_reach)();
+            writes.check_raw_mutation(kernel.vfs(), Path::new(&path), kaijutsu_kernel::vfs::Reach::Follow).await.map_err(vfs_err_to_capnp)?;
             let written = kernel
                 .write(Path::new(&path), offset, &data)
                 .await
@@ -7108,10 +7171,11 @@ impl vfs::Server for VfsImpl {
         };
         let mode = params.get_mode();
         let kernel = self.kernel.clone();
-        let config_writes = self.config_writes.clone();
+        let config_reach = self.config_reach.clone();
 
         Promise::from_future(async move {
-            config_writes.check(kernel.vfs(), Path::new(&path), kaijutsu_kernel::vfs::Reach::Follow).await.map_err(vfs_err_to_capnp)?;
+            let writes = (config_reach)();
+            writes.check_raw_mutation(kernel.vfs(), Path::new(&path), kaijutsu_kernel::vfs::Reach::Follow).await.map_err(vfs_err_to_capnp)?;
             let attr = kernel
                 .create(Path::new(&path), mode)
                 .await

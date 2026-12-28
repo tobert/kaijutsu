@@ -105,6 +105,33 @@ CREATE TABLE IF NOT EXISTS approval_refusal_turns (
     turn_id BLOB NOT NULL
 );
 
+-- Exact original admission recorded atomically with every executable ask
+-- (and held-create enrollment ask). Redemption re-verifies this exact path,
+-- key fingerprint, target, performer, and provider rather than delegating a
+-- reviewer's `user` bit.
+CREATE TABLE IF NOT EXISTS approval_admissions (
+    request_id      TEXT PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,
+    admission_kind  TEXT NOT NULL CHECK (admission_kind IN ('owner_user_key', 'own_context', 'enrolled_key', 'kernel_model')),
+    principal_id    BLOB NOT NULL,
+    performer_id    BLOB,
+    key_fingerprint TEXT,
+    owner_id        BLOB,
+    context_id      BLOB NOT NULL,
+    action_kind     TEXT NOT NULL,
+    provider_id     TEXT NOT NULL DEFAULT '',
+    recorded_at     INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
+);
+
+-- First-class isolated contexts (`isolated-*` prefix or `kj context create --isolated`).
+-- Enforced bidirectionally: opaque "context not found" in `Reader::may_read` for
+-- non-owners, and `kj drift` refuses inbound and outbound transfers unless
+-- invoked directly by verified `OwnerUserKey`.
+CREATE TABLE IF NOT EXISTS isolated_contexts (
+    context_id BLOB PRIMARY KEY REFERENCES contexts(context_id) ON DELETE CASCADE,
+    owner_id   BLOB NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
+);
+
 -- Completion delivery is independent of the single-use execution claim.
 CREATE TABLE IF NOT EXISTS execution_notifications (
     kind TEXT NOT NULL CHECK (kind IN ('approval', 'shell')),
@@ -1706,6 +1733,21 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     created_at    INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
     PRIMARY KEY (agent, session_id, subagent_id)
 );
+
+-- Bounded LRU-pruned mapping from `(enrolled_principal, owner_id, agent, session_key)`
+-- to a reserved `context_id` for automatic external MCP session binding under `mcp-<owner>`.
+CREATE TABLE IF NOT EXISTS agent_session_lru (
+    enrolled_principal BLOB NOT NULL,
+    owner_id           BLOB NOT NULL,
+    agent              TEXT NOT NULL CHECK (agent != ''),
+    session_key        TEXT NOT NULL CHECK (session_key != ''),
+    context_id         BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
+    created_at         INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    last_used_at       INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (enrolled_principal, owner_id, agent, session_key)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_session_lru_recent
+    ON agent_session_lru(enrolled_principal, owner_id, last_used_at ASC);
 
 -- Refusals by a character's host authority file of an rc lifecycle's
 -- `kj binding allow`: the cap label, placement, and file path only, never

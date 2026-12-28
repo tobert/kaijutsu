@@ -56,6 +56,10 @@ pub struct LocalBackend {
     read_only: bool,
     opaque: bool,
     workspace: bool,
+    /// When true (`/config` trees), writes walk every directory beneath `root`
+    /// with `openat` + `O_DIRECTORY | O_NOFOLLOW` and operate on the leaf via
+    /// the verified parent descriptor (`O_NOFOLLOW` / `renameat` / `unlinkat`).
+    no_symlinks: bool,
 }
 
 impl LocalBackend {
@@ -71,6 +75,7 @@ impl LocalBackend {
             read_only: false,
             opaque: false,
             workspace: false,
+            no_symlinks: false,
         }
     }
 
@@ -83,7 +88,15 @@ impl LocalBackend {
             read_only: true,
             opaque: false,
             workspace: false,
+            no_symlinks: false,
         }
+    }
+
+    /// Enforce descriptor-safe, symlink-refusing mutations beneath `root`
+    /// (matching `authority.rs::open_beneath`). Used for `/config` mounts.
+    pub fn config_safe(mut self) -> Self {
+        self.no_symlinks = true;
+        self
     }
 
     /// Set whether this filesystem is read-only.
@@ -383,6 +396,153 @@ impl LocalBackend {
         }
     }
 
+    /// Validate `path` as strictly relative beneath `root` with only normal
+    /// components (no `..`, `.`, or root escape), returning `(parents, leaf)`.
+    fn config_components(path: &Path) -> VfsResult<(Vec<std::ffi::OsString>, std::ffi::OsString)> {
+        use std::path::Component;
+        let mut parts: Vec<std::ffi::OsString> = Vec::new();
+        for c in path.components() {
+            match c {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(name) => parts.push(name.to_os_string()),
+                Component::ParentDir => {
+                    return Err(VfsError::permission_denied(format!(
+                        "{}: parent traversal is refused on descriptor-safe /config writes",
+                        path.display()
+                    )));
+                }
+                Component::Prefix(_) => {
+                    return Err(VfsError::permission_denied(format!(
+                        "{}: invalid prefix on descriptor-safe /config writes",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let leaf = parts.pop().ok_or_else(|| {
+            VfsError::permission_denied(format!("{}: cannot mutate mount root", path.display()))
+        })?;
+        Ok((parts, leaf))
+    }
+
+    /// Open the parent directory of `path` beneath `root` without following any
+    /// symlink component (`openat` + `O_DIRECTORY | O_NOFOLLOW`), matching
+    /// `authority.rs::open_beneath`.
+    fn open_parent_beneath(
+        root: &Path,
+        path: &Path,
+        create_parents: bool,
+    ) -> VfsResult<(rustix::fd::OwnedFd, std::ffi::CString)> {
+        use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+        use rustix::io::Errno;
+        use std::os::unix::ffi::OsStrExt;
+
+        let (parents, leaf) = Self::config_components(path)?;
+        let denied = |component: &std::ffi::OsStr, errno: Errno| match errno {
+            Errno::LOOP | Errno::NOTDIR => VfsError::permission_denied(format!(
+                "'{}' is a symlink or not a real directory; /config writes never follow symlinks",
+                component.to_string_lossy()
+            )),
+            e => VfsError::from(std::io::Error::from(e)),
+        };
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir = open(root, dir_flags, Mode::empty()).map_err(|e| denied(root.as_os_str(), e))?;
+        for seg in &parents {
+            let name = std::ffi::CString::new(seg.as_bytes()).map_err(|_| {
+                VfsError::permission_denied("path component contains NUL byte")
+            })?;
+            dir = match openat(&dir, name.as_c_str(), dir_flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) if create_parents => {
+                    mkdirat(&dir, name.as_c_str(), Mode::from_raw_mode(0o755))
+                        .map_err(|e| denied(seg, e))?;
+                    openat(&dir, name.as_c_str(), dir_flags, Mode::empty())
+                        .map_err(|e| denied(seg, e))?
+                }
+                Err(e) => return Err(denied(seg, e)),
+            };
+        }
+        let leaf_c = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| {
+            VfsError::permission_denied("path component contains NUL byte")
+        })?;
+        Ok((dir, leaf_c))
+    }
+
+    /// Descriptor-safe atomic file replacement beneath `root`: opens parent
+    /// directories with `O_NOFOLLOW`, refuses a symlink leaf, writes and syncs
+    /// a temp file via `openat(O_CREAT|O_EXCL|O_NOFOLLOW)`, and commits via
+    /// `renameat` on the same verified parent descriptor.
+    fn replace_file_beneath(
+        root: &Path,
+        path: &Path,
+        data: &[u8],
+        before_commit: impl FnOnce(),
+    ) -> VfsResult<()> {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, fsync, openat, renameat, statat, unlinkat};
+        use rustix::io::Errno;
+        use std::io::Write;
+
+        let (dir, leaf) = Self::open_parent_beneath(root, path, true)?;
+        let existing_mode = match statat(&dir, leaf.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                let kind = FileType::from_raw_mode(st.st_mode);
+                if kind == FileType::Symlink {
+                    return Err(VfsError::permission_denied(format!(
+                        "{}: refusing to write through a symlink in /config",
+                        path.display()
+                    )));
+                }
+                if kind != FileType::RegularFile {
+                    let fd = openat(
+                        &dir,
+                        leaf.as_c_str(),
+                        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| VfsError::from(std::io::Error::from(e)))?;
+                    let mut file = std::fs::File::from(fd);
+                    before_commit();
+                    return file.write_all(data).map_err(VfsError::from);
+                }
+                Some(st.st_mode & 0o7777)
+            }
+            Err(Errno::NOENT) => None,
+            Err(e) => return Err(VfsError::from(std::io::Error::from(e))),
+        };
+        let lossy = leaf.to_string_lossy();
+        let mut keep = lossy.len().min(NAME_MAX - 37);
+        while !lossy.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let temp_name = format!(".{}.kj-{}", &lossy[..keep], uuid::Uuid::new_v4().simple());
+        let temp = std::ffi::CString::new(temp_name).map_err(|_| VfsError::permission_denied("invalid temp name"))?;
+        let mode = Mode::from_raw_mode(existing_mode.unwrap_or(0o644));
+        let fd = openat(
+            &dir,
+            temp.as_c_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )
+        .map_err(|e| VfsError::from(std::io::Error::from(e)))?;
+        let written = (|| -> VfsResult<()> {
+            let mut file = std::fs::File::from(fd);
+            file.write_all(data).map_err(VfsError::from)?;
+            file.sync_all().map_err(VfsError::from)?;
+            drop(file);
+            before_commit();
+            renameat(&dir, temp.as_c_str(), &dir, leaf.as_c_str())
+                .map_err(|e| VfsError::from(std::io::Error::from(e)))
+        })();
+        if written.is_err() {
+            let _ = unlinkat(&dir, temp.as_c_str(), AtFlags::empty());
+        }
+        written?;
+        if let Err(e) = fsync(&dir) {
+            tracing::warn!(path = %path.display(), error = %e, "directory sync failed after replacing /config file");
+        }
+        Ok(())
+    }
+
     /// Convert std::fs::Metadata to FileAttr.
     /// The blocking body of [`VfsOps::write_all`]; `target` is already
     /// resolved, so a live link has become its target and a link still here
@@ -668,6 +828,36 @@ impl VfsOps for LocalBackend {
         use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
         self.check_writable()?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            let data_owned = data.to_vec();
+            return tokio::task::spawn_blocking(move || -> VfsResult<u32> {
+                use rustix::fs::{Mode, OFlags, openat};
+                use std::io::{Seek, SeekFrom, Write};
+                let (dir, leaf) = Self::open_parent_beneath(&root, &path_owned, false)?;
+                let fd = openat(
+                    &dir,
+                    leaf.as_c_str(),
+                    OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| match e {
+                    rustix::io::Errno::LOOP => VfsError::permission_denied(format!(
+                        "{}: refusing to write through a symlink in /config",
+                        path_owned.display()
+                    )),
+                    other => VfsError::from(std::io::Error::from(other)),
+                })?;
+                let mut file = std::fs::File::from(fd);
+                file.seek(SeekFrom::Start(offset)).map_err(VfsError::from)?;
+                file.write_all(&data_owned).map_err(VfsError::from)?;
+                file.flush().map_err(VfsError::from)?;
+                Ok(data_owned.len() as u32)
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("write: blocking task join failed: {e}")))?;
+        }
         let full_path = self.resolve(path).await?;
         let _guard = self.lock_mutation(&full_path).await;
         let _inode = self.lock_inode(&full_path).await;
@@ -700,6 +890,16 @@ impl VfsOps for LocalBackend {
     /// Replacing a file detaches it from its other hard links.
     async fn write_all(&self, path: &Path, data: &[u8]) -> VfsResult<()> {
         self.check_writable()?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            let data = data.to_vec();
+            return tokio::task::spawn_blocking(move || {
+                Self::replace_file_beneath(&root, &path_owned, &data, || {})
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("write_all: blocking task join failed: {e}")))?;
+        }
         let full_path = self.resolve(path).await?;
         let guard = self.lock_mutation(&full_path).await;
         let data = data.to_vec();
@@ -716,6 +916,40 @@ impl VfsOps for LocalBackend {
         &self, path: &Path, data: &[u8], limit: Option<usize>,
     ) -> VfsResult<FilePreimage> {
         self.check_writable()?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            let data = data.to_vec();
+            return tokio::task::spawn_blocking(move || -> VfsResult<FilePreimage> {
+                use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+                use std::io::Read;
+                let (dir, leaf) = Self::open_parent_beneath(&root, &path_owned, true)?;
+                let before = match (statat(&dir, leaf.as_c_str(), AtFlags::SYMLINK_NOFOLLOW), limit) {
+                    (Ok(st), Some(limit)) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+                        && (st.st_size as u64) <= limit as u64 =>
+                    {
+                        match openat(&dir, leaf.as_c_str(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+                            Ok(fd) => {
+                                let mut bytes = Vec::new();
+                                let ok = std::fs::File::from(fd).take((limit as u64).saturating_add(1)).read_to_end(&mut bytes).is_ok();
+                                if ok && !bytes.contains(&0) {
+                                    String::from_utf8(bytes).map(FilePreimage::Text).unwrap_or(FilePreimage::Unavailable)
+                                } else {
+                                    FilePreimage::Unavailable
+                                }
+                            }
+                            Err(_) => FilePreimage::Unavailable,
+                        }
+                    }
+                    (Err(rustix::io::Errno::NOENT), Some(_)) => FilePreimage::Missing,
+                    _ => FilePreimage::Unavailable,
+                };
+                Self::replace_file_beneath(&root, &path_owned, &data, || {})?;
+                Ok(before)
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("write_all: blocking task join failed: {e}")))?;
+        }
         let full_path = self.resolve(path).await?;
         let lexical = self.root.join(path.strip_prefix("/").unwrap_or(path));
         let capture = limit.filter(|_| self.is_workspace() && full_path == lexical);
@@ -733,6 +967,25 @@ impl VfsOps for LocalBackend {
 
     async fn create(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
         self.check_writable()?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            return tokio::task::spawn_blocking(move || -> VfsResult<FileAttr> {
+                use rustix::fs::{Mode, OFlags, openat};
+                let (dir, leaf) = Self::open_parent_beneath(&root, &path_owned, true)?;
+                let fd = openat(
+                    &dir,
+                    leaf.as_c_str(),
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(mode),
+                )
+                .map_err(|e| VfsError::from(std::io::Error::from(e)))?;
+                let meta = std::fs::File::from(fd).metadata().map_err(VfsError::from)?;
+                Ok(Self::metadata_to_attr(&meta))
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("create: blocking task join failed: {e}")))?;
+        }
         let full_path = self.resolve(path).await?;
         let _guard = self.lock_mutation(&full_path).await;
 
@@ -758,6 +1011,36 @@ impl VfsOps for LocalBackend {
 
     async fn mkdir(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
         self.check_writable()?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            return tokio::task::spawn_blocking(move || -> VfsResult<FileAttr> {
+                use rustix::fs::{Mode, OFlags, mkdirat, openat};
+                use rustix::io::Errno;
+                let (dir, leaf) = Self::open_parent_beneath(&root, &path_owned, true)?;
+                match mkdirat(&dir, leaf.as_c_str(), Mode::from_raw_mode(mode)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(VfsError::from(std::io::Error::from(e))),
+                }
+                let fd = openat(
+                    &dir,
+                    leaf.as_c_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| match e {
+                    Errno::LOOP | Errno::NOTDIR => VfsError::permission_denied(format!(
+                        "{}: refusing symlink directory in /config",
+                        path_owned.display()
+                    )),
+                    other => VfsError::from(std::io::Error::from(other)),
+                })?;
+                let meta = std::fs::File::from(fd).metadata().map_err(VfsError::from)?;
+                Ok(Self::metadata_to_attr(&meta))
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("mkdir: blocking task join failed: {e}")))?;
+        }
         let full_path = self.resolve(path).await?;
         let _guard = self.lock_mutation(&full_path).await;
 
@@ -777,6 +1060,18 @@ impl VfsOps for LocalBackend {
     async fn unlink(&self, path: &Path) -> VfsResult<()> {
         self.check_writable()?;
         Self::refuse_mount_root(path)?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            return tokio::task::spawn_blocking(move || -> VfsResult<()> {
+                use rustix::fs::{AtFlags, unlinkat};
+                let (dir, leaf) = Self::open_parent_beneath(&root, &path_owned, false)?;
+                unlinkat(&dir, leaf.as_c_str(), AtFlags::empty())
+                    .map_err(|e| VfsError::from(std::io::Error::from(e)))
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("unlink: blocking task join failed: {e}")))?;
+        }
         // NOT `resolve()` — it canonicalizes the final component, so deleting a
         // symlink would delete what it points at.
         let full_path = self.resolve_nofollow(path).await?;
@@ -793,6 +1088,18 @@ impl VfsOps for LocalBackend {
     async fn rmdir(&self, path: &Path) -> VfsResult<()> {
         self.check_writable()?;
         Self::refuse_mount_root(path)?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            return tokio::task::spawn_blocking(move || -> VfsResult<()> {
+                use rustix::fs::{AtFlags, unlinkat};
+                let (dir, leaf) = Self::open_parent_beneath(&root, &path_owned, false)?;
+                unlinkat(&dir, leaf.as_c_str(), AtFlags::REMOVEDIR)
+                    .map_err(|e| VfsError::from(std::io::Error::from(e)))
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("rmdir: blocking task join failed: {e}")))?;
+        }
         let full_path = self.resolve_nofollow(path).await?;
         let _guard = self.lock_mutation(&full_path).await;
         fs::remove_dir(&full_path).await.map_err(VfsError::from)
@@ -812,6 +1119,20 @@ impl VfsOps for LocalBackend {
         self.check_writable()?;
         Self::refuse_mount_root(from)?;
         Self::refuse_mount_root(to)?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let from_owned = from.to_path_buf();
+            let to_owned = to.to_path_buf();
+            return tokio::task::spawn_blocking(move || -> VfsResult<()> {
+                use rustix::fs::renameat;
+                let (from_dir, from_leaf) = Self::open_parent_beneath(&root, &from_owned, false)?;
+                let (to_dir, to_leaf) = Self::open_parent_beneath(&root, &to_owned, true)?;
+                renameat(&from_dir, from_leaf.as_c_str(), &to_dir, to_leaf.as_c_str())
+                    .map_err(|e| VfsError::from(std::io::Error::from(e)))
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("rename: blocking task join failed: {e}")))?;
+        }
         let from_path = self.resolve_nofollow(from).await?;
         let to_path = self.resolve_nofollow(to).await?;
         let _guards = self.lock_rename(&from_path, &to_path).await;
@@ -828,6 +1149,30 @@ impl VfsOps for LocalBackend {
 
     async fn truncate(&self, path: &Path, size: u64) -> VfsResult<()> {
         self.check_writable()?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            return tokio::task::spawn_blocking(move || -> VfsResult<()> {
+                use rustix::fs::{Mode, OFlags, openat};
+                let (dir, leaf) = Self::open_parent_beneath(&root, &path_owned, false)?;
+                let fd = openat(
+                    &dir,
+                    leaf.as_c_str(),
+                    OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| match e {
+                    rustix::io::Errno::LOOP => VfsError::permission_denied(format!(
+                        "{}: refusing to truncate through a symlink in /config",
+                        path_owned.display()
+                    )),
+                    other => VfsError::from(std::io::Error::from(other)),
+                })?;
+                std::fs::File::from(fd).set_len(size).map_err(VfsError::from)
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("truncate: blocking task join failed: {e}")))?;
+        }
         let full_path = self.resolve(path).await?;
         let _guard = self.lock_mutation(&full_path).await;
         let _inode = self.lock_inode(&full_path).await;
@@ -843,6 +1188,60 @@ impl VfsOps for LocalBackend {
 
     async fn setattr(&self, path: &Path, attr: SetAttr) -> VfsResult<FileAttr> {
         self.check_writable()?;
+        if self.no_symlinks {
+            let root = self.root.clone();
+            let path_owned = path.to_path_buf();
+            tokio::task::spawn_blocking(move || -> VfsResult<()> {
+                use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, statat};
+                let (dir, leaf) = Self::open_parent_beneath(&root, &path_owned, false)?;
+                if attr.uid.is_some() || attr.gid.is_some() {
+                    let st = statat(&dir, leaf.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(|e| VfsError::from(std::io::Error::from(e)))?;
+                    if attr.changes_owner(Some(st.st_uid), Some(st.st_gid)) {
+                        return Err(VfsError::permission_denied(format!(
+                            "{}: changing the owner or group is not supported",
+                            path_owned.display()
+                        )));
+                    }
+                }
+                let fd = openat(
+                    &dir,
+                    leaf.as_c_str(),
+                    OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| match e {
+                    rustix::io::Errno::LOOP => VfsError::permission_denied(format!(
+                        "{}: refusing to modify attributes through a symlink in /config",
+                        path_owned.display()
+                    )),
+                    other => VfsError::from(std::io::Error::from(other)),
+                })?;
+                let file = std::fs::File::from(fd);
+                if let Some(size) = attr.size {
+                    file.set_len(size).map_err(VfsError::from)?;
+                }
+                if let Some(perm) = attr.perm {
+                    file.set_permissions(std::fs::Permissions::from_mode(perm))
+                        .map_err(VfsError::from)?;
+                }
+                if attr.mtime.is_some() || attr.atime.is_some() {
+                    let mut times = std::fs::FileTimes::new();
+                    if let Some(mtime) = attr.mtime {
+                        times = times.set_modified(mtime);
+                    }
+                    if let Some(atime) = attr.atime {
+                        times = times.set_accessed(atime);
+                    }
+                    file.set_times(times).map_err(VfsError::from)?;
+                }
+                let _ = fstat(&file);
+                Ok(())
+            })
+            .await
+            .map_err(|e| VfsError::other(format!("setattr: blocking task join failed: {e}")))??;
+            return self.getattr(path).await;
+        }
         let full_path = self.resolve(path).await?;
         let _guard = self.lock_mutation(&full_path).await;
         let _inode = self.lock_inode(&full_path).await;
@@ -911,6 +1310,12 @@ impl VfsOps for LocalBackend {
     /// is a name, not something to chase.
     async fn symlink(&self, path: &Path, target: &Path) -> VfsResult<FileAttr> {
         self.check_writable()?;
+        if self.no_symlinks {
+            return Err(VfsError::permission_denied(format!(
+                "{}: symlinks are refused in /config trees",
+                path.display()
+            )));
+        }
         let full_path = self.resolve_nofollow(path).await?;
         let _guard = self.lock_mutation(&full_path).await;
 
@@ -926,6 +1331,12 @@ impl VfsOps for LocalBackend {
 
     async fn link(&self, oldpath: &Path, newpath: &Path) -> VfsResult<FileAttr> {
         self.check_writable()?;
+        if self.no_symlinks {
+            return Err(VfsError::permission_denied(format!(
+                "{}: hard links are refused in /config trees",
+                newpath.display()
+            )));
+        }
         // A hard link gives a file a second name, and callers judge the
         // source by the name they were given: following a link here would
         // name a file they never judged.
@@ -2024,5 +2435,34 @@ mod workbench_tests {
         assert!(!outside.join("evil").exists());
         assert!(!root.join("absent.txt").exists());
         assert!(std::fs::symlink_metadata(root.join("link")).unwrap().file_type().is_symlink());
+    }
+
+    /// Descriptor-safe `/config` writes refuse symlinked intermediate dirs and
+    /// symlinked leaves via `openat` + `O_NOFOLLOW`.
+    #[tokio::test]
+    async fn config_safe_refuses_symlinks_on_writes_and_creates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"original").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("symdir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("symfile")).unwrap();
+        let backend = LocalBackend::new(&root).config_safe();
+
+        assert!(backend.write_all(Path::new("/symdir/new.txt"), b"evil").await.is_err());
+        assert!(backend.write_all(Path::new("/symfile"), b"evil").await.is_err());
+        assert!(backend.write(Path::new("/symfile"), 0, b"evil").await.is_err());
+        assert!(backend.create(Path::new("/symdir/created.txt"), 0o644).await.is_err());
+        assert!(backend.truncate(Path::new("/symfile"), 0).await.is_err());
+        assert!(backend.symlink(Path::new("/planted"), Path::new(&outside)).await.is_err());
+        assert!(!outside.join("new.txt").exists());
+        assert!(!outside.join("created.txt").exists());
+        assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), b"original");
+
+        // Regular writes beneath root still succeed.
+        backend.write_all(Path::new("/sub/ok.txt"), b"good").await.unwrap();
+        assert_eq!(std::fs::read(root.join("sub/ok.txt")).unwrap(), b"good");
     }
 }

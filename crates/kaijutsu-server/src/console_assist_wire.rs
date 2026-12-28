@@ -162,6 +162,23 @@ impl Reader {
         }
     }
 
+    /// Conceal both summary and detail fields on `getAsk` (including
+    /// `decided_by`, `reassignments`, `label`, `exec_source`, `cwd`, and `env`
+    /// on concealed private/isolated refusal asks).
+    pub(crate) fn conceal_ask_detail(&self, kernel: &Kernel, detail: &mut kaijutsu_types::AskDetail) {
+        use kaijutsu_types::AskOrigin;
+        let as_ = self.read_as();
+        match detail.summary.origin {
+            AskOrigin::Refusal => {
+                kaijutsu_kernel::ledger_view::conceal_ask_detail(&kernel.kernel_db().lock(), detail, &as_);
+            }
+            AskOrigin::Drift => {
+                kernel.conceal_ask_body(&mut detail.summary, &as_);
+            }
+            _ => {}
+        }
+    }
+
     /// `flow` as this connection may read it, or `None` when it carries
     /// nothing withheld. A change feed and the firehose call this for each
     /// event at delivery, so a role change takes effect on an open feed.
@@ -222,17 +239,28 @@ impl Reader {
         (!kernel.may_read_held(ctx, &held, &self.read_as())).then_some(())
     }
 
-    /// The private contexts this connection may not read: every assist context
-    /// and copy of one except those of the person whose `user` key this is.
-    /// Listings and the search index drop these before they rank, count or
-    /// quote anything. A database error is an error, never an empty set.
+    /// The private and isolated contexts this connection may not read: every
+    /// assist context, copy of one, and isolated context except those of the
+    /// person whose `user` key this is. Listings and the search index drop
+    /// these before they rank, count or quote anything. A database error is an
+    /// error, never an empty set.
     pub(crate) fn hidden_contexts(&self, kernel: &Kernel) -> Result<std::collections::HashSet<ContextId>, ReadRefusal> {
-        let private = kernel.kernel_db().lock().console_private_contexts().map_err(|error| {
+        let db = kernel.kernel_db().lock();
+        let private = db.console_private_contexts().map_err(|error| {
             log::error!("console assist: could not list private contexts, refusing: {error}");
             ReadRefusal
         })?;
+        let isolated = db.isolated_contexts().map_err(|error| {
+            log::error!("isolated context: could not list isolated contexts, refusing: {error}");
+            ReadRefusal
+        })?;
         let me = self.verified_user().ok();
-        Ok(private.into_iter().filter(|(_, owner)| Some(*owner) != me).map(|(ctx, _)| ctx).collect())
+        Ok(private
+            .into_iter()
+            .chain(isolated)
+            .filter(|(_, owner)| Some(*owner) != me)
+            .map(|(ctx, _)| ctx)
+            .collect())
     }
 }
 
