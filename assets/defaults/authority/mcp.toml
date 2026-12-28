@@ -14,6 +14,7 @@ grants = [
     "editor",
     "config-write",
     "system",
+    "context-servers",
 ]
 
 [client]
@@ -30,4 +31,5 @@ grants = [
     "editor",
     "config-write",
     "system",
+    "context-servers",
 ]

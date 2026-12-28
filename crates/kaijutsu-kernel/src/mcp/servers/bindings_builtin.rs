@@ -114,9 +114,9 @@ impl BuiltinBindingsServer {
     ) -> McpResult<serde_json::Value> {
         // A read made for no context has no binding: every instance is
         // reported unbound. Use the full effective check so ceiling-cut and
-        // revoked instances never read as bound.
+        // revoked instances never read as bound, and surface DB read errors.
         let binding = match ctx.inv.context_id {
-            Some(context) => broker.binding(&context).await,
+            Some(context) => Some(broker.binding_checked(&context).await?),
             None => None,
         };
 

@@ -79,9 +79,10 @@ client placement for bridged sessions in `rc.toml` (`[sessions] placement = "cli
 - **Native (`kernel` placement):** Created with `kj context create '<char>'`,
   running on an operator-chosen model (`kj character model set`).
 
-Grants come from host-only `rc/<character>/authority.toml` (never shipped in
-defaults because reseeding would latch unconverted hosts). `rc.toml` supports
-`[sessions]`, `[supervise]`, and `[input]` (`crates/kaijutsu-kernel/src/rc/rc_toml.rs`).
+Grants come from host-only `rc/<character>/authority.toml` (templates ship
+under `assets/defaults/authority/`, outside `assets/defaults/rc/` so `rc reseed`
+never overwrites host files). `rc.toml` supports `[sessions]`, `[supervise]`,
+and `[input]` (`crates/kaijutsu-kernel/src/rc/rc_toml.rs`).
 Neither character grants `builtin.turn` or ships a `done/` hook.
 
 To provision a client-placed character on a host:
@@ -89,8 +90,8 @@ To provision a client-placed character on a host:
 2. Create an ed25519 key, run `kj character create '<name>' --rc '<name>'`, and
    bind it with `kaijutsu-server add-key '<pubkey>' --as '<name>'`.
 3. Author `<config-root>/rc/<name>/authority.toml` with `[native]` and `[client]`
-   tables (keep `exec`/`operator`/`house` narrow; `gemini` defaults omit them
-   and keep `exec` optional) and configure any `[rc.<name>]` `gate.toml` layer.
+   tables (keep `exec`/`operator`/`house` narrow; shipped `gemini.toml` omits
+   them) and configure any `[rc.<name>]` `gate.toml` layer.
 4. Point the external client's `kaijutsu-mcp` config at `--key-file` /
    `--key-fingerprint` and verify via `kj whoami`, `kj context info`,
    `kj binding show`, and `kj ping`.

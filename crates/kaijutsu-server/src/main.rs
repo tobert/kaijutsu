@@ -1187,6 +1187,13 @@ fn cmd_init(
     };
     let comment = extract_comment(key_data.trim());
 
+    let mounts = match into_mounts(config_root, mount) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("init: config mounts: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let kernel_db_path = default_kernel_db_path();
     let kernel_db = match KernelDb::open(&kernel_db_path) {
         Ok(db) => db,
@@ -1205,14 +1212,28 @@ fn cmd_init(
 
     match kaijutsu_server::init::init_root(&kernel_db, &auth_db, &name, &key, comment.as_deref()) {
         Ok(report) => {
-            if let Ok(mounts) = into_mounts(config_root, mount)
-                && let Some(person_body) = kaijutsu_kernel::authority_seed::authority_template("person")
-            {
-                let rc_root = mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
-                if let Err(e) = kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &name, person_body) {
-                    eprintln!("init: failed to seed rc/{name}/authority.toml: {e}");
+            let states = match kernel_db.list_character_authority_states() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("init: failed to read character authority state: {e}");
                     return ExitCode::FAILURE;
                 }
+            };
+            let latched = states.iter().any(|s| s.name == name && s.authority_latched);
+            let rc_root = mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+            if latched {
+                let service = kaijutsu_kernel::authority::AuthorityService::with_root(&rc_root);
+                if matches!(service.load(&name), Ok(None)) {
+                    eprintln!(
+                        "init: rc/{name}/authority.toml is missing and '{name}' is already latched; refusing to reseed it — restore the file manually"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            } else if let Some(person_body) = kaijutsu_kernel::authority_seed::authority_template("person")
+                && let Err(e) = kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &name, person_body)
+            {
+                eprintln!("init: failed to seed rc/{name}/authority.toml: {e}");
+                return ExitCode::FAILURE;
             }
             let character = if report.changed_character { "is now" } else { "was already" };
             let key = if report.bound_key { "bound" } else { "was already bound" };

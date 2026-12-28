@@ -1623,6 +1623,11 @@ impl Broker {
     /// binding gets nothing (fan-out only reaches bound contexts); a failed read of
     /// the binding is logged and refuses, since the answer is unknown.
     async fn may_deliver(&self, context: &ContextId, instance: &InstanceId) -> bool {
+        if super::binding::is_context_scoped(instance)
+            && !Capability::ContextServers.covers_in(&Capability::Instance(instance.clone()), Some(*context))
+        {
+            return false;
+        }
         match self.binding_with_generation(context).await {
             Ok(Some((binding, _))) => binding.is_allowed(instance),
             Ok(None) => false,
@@ -12006,13 +12011,68 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     /// Send `command` as a background shell call past a PreCall hook that asks,
     /// quoting it. `wake` is the call's `wake_on_completion`, or `None` to leave
     /// the key out.
+    /// Seed a character sheet, `authority.toml`, and context binding for
+    /// `ctx`'s performer so tests that call `register_builtin_mcp_servers`
+    /// (which attaches `db` to the broker) exercise hooks instead of failing
+    /// closed at the capability gate.
+    async fn grant_shell_authority_for_test(
+        kernel: &Arc<crate::Kernel>,
+        broker: &Arc<Broker>,
+        ctx: &CallContext,
+        label: &str,
+    ) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let performer = ctx.inv.principal_id;
+        let context = ctx.inv.context_id.unwrap();
+        let char_name = {
+            let mut db = kernel.kernel_db().lock();
+            let name = match db.get_character(performer).unwrap() {
+                Some(ch) => ch.name,
+                None => {
+                    let name = format!("{label}-shell");
+                    db.insert_character(&crate::kernel_db::CharacterRow {
+                        principal_id: performer,
+                        name: name.clone(),
+                        rc_dir: Some("coder".into()),
+                        console_ctx: None,
+                        mcp_hub_ctx: None,
+                        created_at: 0,
+                        retired_at: None,
+                        handoff_ctx: None,
+                        root_ctx: None,
+                        root: false,
+                    })
+                    .unwrap();
+                    name
+                }
+            };
+            db.set_authority(Arc::new(crate::authority::AuthorityService::with_root(dir.path())));
+            name
+        };
+        let char_dir = dir.path().join(&char_name);
+        std::fs::create_dir_all(&char_dir).unwrap();
+        std::fs::write(
+            char_dir.join(crate::authority::AUTHORITY_FILE),
+            "version = 1\n[native]\ngrants = [\"builtin.shell\", \"builtin.shell_readonly\", \"svc\"]\n",
+        )
+        .unwrap();
+        let binding = ContextToolBinding::with_instances(vec![
+            InstanceId::new("builtin.shell"),
+            InstanceId::new("builtin.shell_readonly"),
+            InstanceId::new("svc"),
+        ]);
+        broker.set_binding(context, binding).await.unwrap();
+        dir
+    }
+
     async fn background_call_under_a_hook(
         name: &str, command: &str, wake: Option<bool>, publishes_pair: bool,
-    ) -> (Arc<Broker>, Arc<crate::Kernel>, Arc<crate::kj::KjDispatcher>, CallContext, McpResult<KernelToolResult>) {
+    ) -> (Arc<Broker>, Arc<crate::Kernel>, Arc<crate::kj::KjDispatcher>, CallContext, McpResult<KernelToolResult>, tempfile::TempDir) {
         let (broker, kernel, kj) = wired_kaish_broker(name).await;
         kernel.register_builtin_mcp_servers(kernel.blocks().clone(), kernel.file_cache().clone(), None, kernel.kernel_db().clone())
             .await.unwrap();
         let mut ctx = approval_call_context(&kj, name);
+        let auth_dir = grant_shell_authority_for_test(&kernel, &broker, &ctx, name).await;
         ctx.publishes_pair = publishes_pair;
         kernel.blocks().create_document(ctx.inv.context_id.unwrap(), DocumentKind::Conversation, None).unwrap();
         push_shell_write_hook(&broker, "background-review", HookAction::Ask(AskSpec { description: Some(format!("Review: {command}")) })).await;
@@ -12021,7 +12081,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         if let Some(wake) = wake { call.arguments["wake_on_completion"] = wake.into(); }
         let answer = tokio::time::timeout(Duration::from_secs(5), broker.call_tool(call, &ctx, CancellationToken::new()))
             .await.expect("a call that no turn holds must not wait for its reviewer");
-        (broker, kernel, kj, ctx, answer)
+        (broker, kernel, kj, ctx, answer, auth_dir)
     }
 
     /// Allow the one pending ask, let the approval worker run its command, and
@@ -12072,7 +12132,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     #[tokio::test]
     async fn an_unowned_background_hook_ask_cannot_lose_a_metadata_only_wake() {
         use crate::runtime::completion_notice::{WakeOnCompletion, wake_on_completion};
-        let (_broker, kernel, _kj, ctx, answer) =
+        let (_broker, kernel, _kj, ctx, answer, _auth_dir) =
             background_call_under_a_hook("unowned-wake-true", "echo notice-canary", Some(true), false).await;
         let context = ctx.inv.context_id.unwrap();
         let asks = kernel.kernel_db().lock().list_unresolved_asks().unwrap();
@@ -12096,7 +12156,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     #[tokio::test]
     async fn a_hook_ask_about_an_unparseable_command_stores_nothing_to_run() {
         for (name, wake) in [("unparsed-omitted", None), ("unparsed-false", Some(false)), ("unparsed-true", Some(true))] {
-            let (_broker, kernel, _kj, ctx, answer) =
+            let (_broker, kernel, _kj, ctx, answer, _auth_dir) =
                 background_call_under_a_hook(name, UNPARSEABLE, wake, false).await;
             assert!(answer.as_ref().map_or(true, |result| result.is_error), "{name}: {answer:?}");
             let asks = kernel.kernel_db().lock().list_unresolved_asks().unwrap();
@@ -12112,7 +12172,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     #[tokio::test]
     async fn an_unparseable_background_hook_ask_keeps_a_metadata_only_wake() {
         assert!(kaish_kernel::plan_program(UNPARSEABLE).is_err());
-        let (_broker, kernel, _kj, ctx, answer) =
+        let (_broker, kernel, _kj, ctx, answer, _auth_dir) =
             background_call_under_a_hook("unparsed-wake-true", UNPARSEABLE, Some(true), false).await;
         let context = ctx.inv.context_id.unwrap();
         if kernel.kernel_db().lock().list_unresolved_asks().unwrap().is_empty() {
@@ -12242,6 +12302,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
             .await.unwrap();
         broker.register_silently(Arc::new(MockServer::new("svc").with_tool("shell")), InstancePolicy::default()).await.unwrap();
         let ctx = approval_call_context(&kj, "hook-ask-arguments");
+        let _auth_dir = grant_shell_authority_for_test(&kernel, &broker, &ctx, "hook-ask-arguments").await;
         broker.hooks().write().await.pre_call.entries.push(ask_entry("review-all", None));
         let send = async |instance: &str, tool: &str, arguments: serde_json::Value| {
             let mut call = params(instance, tool);
@@ -12274,7 +12335,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     #[tokio::test]
     async fn an_unowned_background_hook_ask_keeps_the_output_notice_without_a_wake() {
         for (name, wake) in [("unowned-wake-omitted", None), ("unowned-wake-false", Some(false))] {
-            let (_broker, kernel, _kj, ctx, answer) = background_call_under_a_hook(name, "echo notice-canary", wake, false).await;
+            let (_broker, kernel, _kj, ctx, answer, _auth_dir) = background_call_under_a_hook(name, "echo notice-canary", wake, false).await;
             assert_eq!(kernel.kernel_db().lock().list_unresolved_asks().unwrap().len(), 1, "{name}: {answer:?}");
             let (_, notice) = allow_and_read_notice(&kernel, ctx.inv.context_id.unwrap()).await;
             assert!(notice.contains("notice-canary"), "{name}: {notice}");
@@ -12287,7 +12348,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     #[tokio::test]
     async fn an_owned_background_hook_ask_keeps_a_metadata_only_wake() {
         use crate::runtime::{completion_notice::WakeOnCompletion, tool_command::create_operation_with_wake};
-        let (_broker, kernel, _kj, ctx, answer) =
+        let (_broker, kernel, _kj, ctx, answer, _auth_dir) =
             background_call_under_a_hook("owned-wake-true", "echo notice-canary", Some(true), true).await;
         assert!(answer.as_ref().is_err_and(|error| error.is_refusal(RefusalKind::Pending)), "{answer:?}");
         let request = {

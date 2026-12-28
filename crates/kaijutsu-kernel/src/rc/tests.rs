@@ -5905,12 +5905,11 @@ esac
             let caller = console_caller(&d);
             let performer = rc_performer(&d, "steward");
             let file = root.path().join(&performer).join("authority.toml");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             let grants = ["builtin.tool_search", "builtin.turn", "catalog", "facade:commit_capture", "facade:edit_input", "facade:shell", "facade:submit_input"];
-            for (name, converted) in [("unconverted", false), ("converted", true)] {
-                if converted {
-                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                    std::fs::write(&file, format!("version = 1\n[native]\ngrants = {grants:?}\n")).unwrap();
-                }
+            for (name, with_catalog) in [("without_catalog", false), ("with_catalog", true)] {
+                let expected: Vec<_> = grants.into_iter().filter(|g| with_catalog || *g != "catalog").collect();
+                std::fs::write(&file, format!("version = 1\n[native]\ngrants = {expected:?}\n")).unwrap();
                 let r = d.dispatch(&argv(&["context", "create", &performer, "--name", name]), &caller).await;
                 assert!(r.is_ok(), "{r:?}");
                 let ctx = lookup_context_id(&d, name);
@@ -5918,15 +5917,14 @@ esac
                 let binding = d.kernel().broker().binding(&ctx).await.unwrap();
                 let mut held: Vec<_> = binding.capabilities().iter().map(crate::kj::binding::cap_label).collect();
                 held.sort();
-                let expected: Vec<_> = grants.into_iter().filter(|g| converted || *g != "catalog").collect();
                 assert_eq!(held, expected, "{name}");
                 let loaded = crate::mcp::loaded::loaded_set(&d.block_store().block_snapshots(ctx).unwrap());
                 let loaded: Vec<_> = loaded.iter().map(|(i, t)| format!("{}:{t}", i.as_str())).collect();
                 assert_eq!(loaded, ["builtin.shell:shell", "builtin.tool_search:tool_search", "builtin.turn:done"]);
                 let seat = performer_caller(&d, ctx);
                 let price = argv(&["price", "list"]);
-                assert_eq!(d.dispatch(&price, &seat).await.is_ok(), converted);
-                if converted {
+                assert_eq!(d.dispatch(&price, &seat).await.is_ok(), with_catalog);
+                if with_catalog {
                     std::fs::remove_file(&file).unwrap();
                     assert!(!d.dispatch(&price, &seat).await.is_ok(), "the missing latched file grants nothing");
                 }

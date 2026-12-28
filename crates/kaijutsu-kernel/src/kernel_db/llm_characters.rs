@@ -549,8 +549,13 @@ impl KernelDb {
 
     /// Record that the character's authority file was loaded. One-way: no
     /// function clears it, so a deleted file cannot restore rc grants.
+    /// Guarded with `WHERE authority_latched = 0` so repeat reads do not write.
     pub fn latch_character_authority(&self, principal_id: PrincipalId) -> KernelDbResult<()> {
-        self.set_character_column("authority_latched", principal_id, Some(1i64))
+        self.conn.execute(
+            "UPDATE characters SET authority_latched = 1 WHERE principal_id = ?1 AND authority_latched = 0",
+            params![blob_param(principal_id.as_bytes())],
+        )?;
+        Ok(())
     }
 
     /// The character's default guardian character, if one is bound.

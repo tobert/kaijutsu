@@ -83,19 +83,55 @@ pub fn write_authority_file_if_absent(
         })?;
     }
 
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match openat(&dir, crate::authority::AUTHORITY_FILE, flags, Mode::from_raw_mode(0o644)) {
-        Ok(fd) => {
-            let mut file = std::fs::File::from(fd);
-            file.write_all(body.as_bytes())?;
-            file.sync_all()?;
-            Ok(true)
+    // Refuse symlinks at the final component (`O_CREAT|O_EXCL|O_NOFOLLOW`
+    // reports EEXIST on Linux for symlinks, hiding the difference from a real
+    // regular file).
+    use rustix::fs::{linkat, statat, unlinkat, AtFlags, FileType};
+    match statat(&dir, crate::authority::AUTHORITY_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is a symlink; refusing to write through it", crate::authority::AUTHORITY_FILE),
+            ));
         }
-        Err(Errno::EXIST) => Ok(false),
-        Err(Errno::LOOP) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is a symlink; refusing to write through it", crate::authority::AUTHORITY_FILE),
-        )),
+        Ok(_) => return Ok(false),
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(io::Error::from(e)),
+    }
+
+    // Write atomically via a temp file + fsync + linkat so a partial write can
+    // never leave a truncated authority.toml behind, and linkat fails with
+    // EEXIST if anything raced into place.
+    let tmp_name = format!(
+        ".authority.toml.tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(&dir, &tmp_name, flags, Mode::from_raw_mode(0o644)).map_err(io::Error::from)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut file = std::fs::File::from(fd);
+        file.write_all(body.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = unlinkat(&dir, &tmp_name, AtFlags::empty());
+        return Err(e);
+    }
+    let linked = linkat(&dir, &tmp_name, &dir, crate::authority::AUTHORITY_FILE, AtFlags::empty());
+    let _ = unlinkat(&dir, &tmp_name, AtFlags::empty());
+    match linked {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST) => match statat(&dir, crate::authority::AUTHORITY_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is a symlink; refusing to write through it", crate::authority::AUTHORITY_FILE),
+            )),
+            _ => Ok(false),
+        },
         Err(e) => Err(io::Error::from(e)),
     }
 }
@@ -158,5 +194,15 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
         assert!(write_authority_file_if_absent(root.path(), "link", "version = 1\n").is_err());
+
+        // A symlink at the final authority.toml file must be refused, not treated as already existing.
+        let target = outside.path().join("target.toml");
+        std::fs::write(&target, "version = 1\n[native]\ngrants = []\n").unwrap();
+        std::fs::create_dir_all(root.path().join("symfile")).unwrap();
+        std::os::unix::fs::symlink(&target, root.path().join("symfile/authority.toml")).unwrap();
+        assert!(
+            write_authority_file_if_absent(root.path(), "symfile", "version = 1\n[native]\ngrants = []\n").is_err(),
+            "symlinked authority.toml must be refused"
+        );
     }
 }

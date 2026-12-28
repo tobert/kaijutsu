@@ -21,4 +21,5 @@ grants = [
     "exec",
     "editor",
     "cc",
+    "context-servers",
 ]

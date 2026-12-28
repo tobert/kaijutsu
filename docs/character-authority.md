@@ -1,6 +1,6 @@
 # Character authority
 
-Status: built. Characters without a latched authority file keep rc grants.
+Status: built. Universal `authority.toml` is enforced for every non-internal character (`docs/rings.md`, "1A. Universal authority.toml").
 
 A character's host-only `<config-root>/rc/<character>/authority.toml` answers
 one question: what may contexts performed by this character do? The kernel
@@ -127,8 +127,5 @@ Known limits: `exec` runs as the kernel's Unix user (not host isolation), and
 ## Rollout
 
 1. Run `kaijutsu-server rc reseed --diff` (read-only).
-2. Compare what `authority.toml` would grant against each live context's
-   `kj binding show` (save outputs first; automated comparison report is open in
-   [issues.md](issues.md)).
-3. Author `<config-root>/rc/<character>/authority.toml` by hand one character
-   at a time.
+2. Run `kaijutsu-server authority check` (read-only comparison against live `context_bindings`).
+3. Run `kaijutsu-server authority seed` for never-latched characters, then review/author `<config-root>/rc/<character>/authority.toml` for custom character names (`name != rc_dir`).

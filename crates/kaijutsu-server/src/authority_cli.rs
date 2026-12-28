@@ -72,11 +72,14 @@ fn sorted_labels(caps: impl IntoIterator<Item = kaijutsu_kernel::mcp::Capability
 /// Read-only comparison of live characters and `context_bindings` in `data_dir/kernel.db`
 /// against `<rc_root>/<character>/authority.toml`.
 pub fn check_authority(data_dir: &Path, rc_root: &Path) -> Result<AuthorityCheckReport, String> {
+    if !rc_root.is_dir() {
+        return Err(format!("rc directory does not exist: {}", rc_root.display()));
+    }
     let db_path = data_dir.join("kernel.db");
     if !db_path.is_file() {
         return Err(format!("no database at {}", db_path.display()));
     }
-    let db = KernelDb::open(&db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    let db = KernelDb::open_read_only(&db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
     let service = AuthorityService::with_root(rc_root);
     let characters = db
         .list_character_authority_states()
@@ -110,19 +113,21 @@ pub fn check_authority(data_dir: &Path, rc_root: &Path) -> Result<AuthorityCheck
             let placement_name = authority::placement_table(placement).to_string();
             let revocations = db
                 .binding_revocations(ctx.context_id)
-                .map(sorted_labels)
-                .unwrap_or_default();
+                .map_err(|e| format!("context {} revocations: {e}", ctx.context_id.short()))?;
+            let revocation_labels = sorted_labels(revocations.iter().cloned());
             let activations = db
                 .binding_activations(ctx.context_id)
                 .map(sorted_labels)
-                .unwrap_or_default();
-            let stored = db.get_context_binding(ctx.context_id).ok().flatten();
+                .map_err(|e| format!("context {} activations: {e}", ctx.context_id.short()))?;
+            let stored = db
+                .get_context_binding(ctx.context_id)
+                .map_err(|e| format!("context {} binding: {e}", ctx.context_id.short()))?;
             let (cut_by_ceiling, missing_from_stored) = match &parsed {
                 Some(auth_file) => match auth_file.for_placement(placement) {
                     Some(table) => {
                         let ceiling = db
                             .context_ceiling(ctx.context_id, table)
-                            .unwrap_or_else(|_| table.grants.clone());
+                            .map_err(|e| format!("context {} ceiling: {e}", ctx.context_id.short()))?;
                         let cut = stored
                             .as_ref()
                             .map(|b| {
@@ -136,10 +141,9 @@ pub fn check_authority(data_dir: &Path, rc_root: &Path) -> Result<AuthorityCheck
                             .capabilities()
                             .into_iter()
                             .filter(|cap| {
-                                stored
-                                    .as_ref()
-                                    .is_none_or(|b| !b.allows(cap))
-                                    && !revocations.contains(&cap_label(cap))
+                                let held = stored.as_ref().is_some_and(|b| b.allows(cap));
+                                let revoked = revocations.iter().any(|r| r.covers_in(cap, Some(ctx.context_id)));
+                                !held && !revoked
                             })
                             .map(|c| cap_label(&c))
                             .collect::<BTreeSet<_>>()
@@ -163,7 +167,7 @@ pub fn check_authority(data_dir: &Path, rc_root: &Path) -> Result<AuthorityCheck
                 placement: placement_name,
                 cut_by_ceiling,
                 missing_from_stored,
-                revocations,
+                revocations: revocation_labels,
                 activations,
             });
         }
@@ -194,11 +198,15 @@ fn template_for(ch: &CharacterAuthorityState) -> Option<&'static str> {
 /// characters. Refuses to seed over a missing already-latched character.
 /// Never touches `context_binding_revocations` or `context_binding_activations`.
 pub fn seed_authority(data_dir: &Path, rc_root: &Path) -> Result<AuthoritySeedReport, String> {
+    if !rc_root.is_dir() {
+        return Err(format!("rc directory does not exist: {}", rc_root.display()));
+    }
     let db_path = data_dir.join("kernel.db");
     if !db_path.is_file() {
         return Err(format!("no database at {}", db_path.display()));
     }
-    let db = KernelDb::open(&db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
+    let _lock = crate::offline::KernelLock::acquire(data_dir)?;
+    let db = KernelDb::open_read_only(&db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
     let service = AuthorityService::with_root(rc_root);
     let characters = db
         .list_character_authority_states()
@@ -402,5 +410,48 @@ mod tests {
         assert!(checked.ok, "internal actor must not fail authority check: {checked:?}");
         assert!(checked.characters.iter().all(|c| c.name != format!("assist.{}", owner.short()) && c.rc_dir.is_some()));
         let _ = assist;
+    }
+
+    #[test]
+    fn check_is_strictly_read_only_and_flags_missing_placement_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let rc = dir.path().join("rc");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(rc.join("coder")).unwrap();
+        std::fs::write(rc.join("coder/authority.toml"), "version = 1\n[client]\ngrants = []\n").unwrap();
+        let db = KernelDb::open(data.join("kernel.db")).unwrap();
+        let ws = db.get_or_create_default_workspace(PrincipalId::system()).unwrap();
+        let coder = insert_char(&db, "coder", "coder", false, false);
+        let ctx = ContextId::new();
+        let row = kaijutsu_kernel::kernel_db::ContextRow {
+            context_id: ctx, label: Some("c1".into()), system_prompt: None,
+            context_state: ContextState::Live, created_at: 1, created_by: coder,
+            forked_from: None, fork_kind: None, archived_at: None, workspace_id: Some(ws),
+            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None,
+            pinned_slot: None, demoted_at: None, paused_at: None, origin_host: None,
+            performer: Some(coder), supervisor_ctx: None, persona: None, board_id: None,
+        };
+        db.insert_context_with_document(&row, ws).unwrap();
+        drop(db);
+
+        let db_path = data.join("kernel.db");
+        let before_bytes = std::fs::read(&db_path).unwrap();
+        let report = check_authority(&data, &rc).unwrap();
+        let after_bytes = std::fs::read(&db_path).unwrap();
+        assert_eq!(before_bytes, after_bytes, "authority check must not mutate kernel.db");
+        assert!(!report.ok, "missing [native] placement table must fail authority check: {report:?}");
+    }
+
+    #[test]
+    fn seed_errors_on_nonexistent_rc_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db = KernelDb::open(data.join("kernel.db")).unwrap();
+        insert_char(&db, "coder", "coder", false, false);
+        drop(db);
+        let missing = dir.path().join("does-not-exist");
+        assert!(seed_authority(&data, &missing).is_err(), "nonexistent --rc root must fail loudly");
     }
 }

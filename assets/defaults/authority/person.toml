@@ -24,4 +24,5 @@ grants = [
     "facade:edit_input",
     "facade:submit_input",
     "facade:commit_capture",
+    "context-servers",
 ]

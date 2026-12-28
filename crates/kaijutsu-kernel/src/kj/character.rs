@@ -760,7 +760,24 @@ impl KjDispatcher {
             .map_err(|e| format!("root character '{}' root context {}: {e}", character.name, ctx.short()))?;
 
         match self.has_usable_loadout(ctx) {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                match self.bound_with_nothing_loaded(ctx, character.principal_id).await {
+                    Ok(None) => {}
+                    Ok(Some(n)) => tracing::warn!(
+                        character = %character.name,
+                        context = %ctx.short(),
+                        "root context is bound to {n} tools with none loaded after realizing from \
+                         rc/{}/authority.toml; every turn will refuse until `kj tool load -c` is run",
+                        character.name,
+                    ),
+                    Err(e) => tracing::warn!(
+                        character = %character.name,
+                        context = %ctx.short(),
+                        "could not read which tools the root context has loaded after boot rebind: {e}",
+                    ),
+                }
+                Ok(())
+            }
             Ok(false) => Err(format!(
                 "root character '{}' root context {} still has no usable loadout after realizing from \
                  rc/{}/authority.toml (placement native). Check that file's [native] grants and restart.",

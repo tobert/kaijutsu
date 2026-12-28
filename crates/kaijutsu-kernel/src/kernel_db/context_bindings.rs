@@ -7,7 +7,7 @@ use super::*;
 pub struct BindingRead {
     /// The stored binding with its checks attached; `None` with no row.
     pub binding: Option<ContextToolBinding>,
-    /// Only the checks (ceiling, revocations): empty for an unconverted context.
+    /// Only the checks (ceiling, revocations).
     pub checks: ContextToolBinding,
     /// [`KernelDb::binding_generation`] at the read.
     pub generation: u64,
@@ -257,7 +257,7 @@ impl KernelDb {
             return Ok(None);
         }
         let Some(performer) = self.get_context(context_id)?.and_then(|row| row.performer) else { return Ok(None) };
-        let name = self.get_character(performer)?.map(|c| c.name).unwrap_or_default();
+        let Some(name) = self.get_character(performer)?.map(|c| c.name) else { return Ok(None) };
         let placement = crate::authority::placement_table(self.context_placement(context_id)?);
         Ok(Some(format!("rc/{name}/{} (placement {placement})", crate::authority::AUTHORITY_FILE)))
     }

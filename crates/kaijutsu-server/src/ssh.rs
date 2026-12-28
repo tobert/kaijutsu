@@ -256,8 +256,18 @@ fn set_ephemeral_host_exec(rc_root: &Path, root_name: &str, enabled: bool) {
     for (name, body) in kaijutsu_kernel::authority_seed::authority_templates() {
         write_template(name, &strip_exec(body));
     }
+    let append_optional = |body: &str, entries: &[&str]| {
+        if entries.is_empty() {
+            return body.to_string();
+        }
+        let formatted: Vec<String> = entries.iter().map(|e| format!("\"{e}\"")).collect();
+        let line = format!("optional = [{}]\n", formatted.join(", "));
+        let trimmed = body.trim_end();
+        format!("{trimmed}\n{line}")
+    };
     if let Some(person) = kaijutsu_kernel::authority_seed::authority_template("person") {
-        write_template(root_name, &strip_exec(person));
+        let body = append_optional(&strip_exec(person), &["drive"]);
+        write_template(root_name, &body);
     }
     if let Some(banto) = kaijutsu_kernel::authority_seed::authority_template("banto") {
         let body = if enabled && !banto.contains("\"exec\"") {
@@ -268,13 +278,25 @@ fn set_ephemeral_host_exec(rc_root: &Path, root_name: &str, enabled: bool) {
         } else {
             strip_exec(banto)
         };
+        let body = append_optional(
+            &body,
+            &[
+                "fork",
+                "transport",
+                "builtin.block",
+                "builtin.block:block_create",
+                "builtin.block:img_block_from_path",
+                "builtin.file",
+                "builtin.file:glob",
+                "builtin.file:write",
+                "drive",
+            ],
+        );
         write_template(SshServerConfig::EPHEMERAL_PERFORMER, &body);
     }
     // `common::rc_performer` creates `rc-<dir>` characters for role wire tests.
-    for dir in ["toolie", "chomosuke"] {
-        if let Some(tmpl) = kaijutsu_kernel::authority_seed::authority_template(dir) {
-            write_template(&format!("rc-{dir}"), &strip_exec(tmpl));
-        }
+    for (dir, tmpl) in kaijutsu_kernel::authority_seed::authority_templates() {
+        write_template(&format!("rc-{dir}"), &strip_exec(tmpl));
     }
 }
 

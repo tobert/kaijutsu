@@ -577,7 +577,7 @@ impl KjDispatcher {
                 Ok(Some(table)) => table,
                 Ok(None) => {
                     return KjResult::Err(format!(
-                        "kj binding refresh: context {} has no authority file to refresh from; its performer is not converted",
+                        "kj binding refresh: context {} has no authority file to refresh from",
                         ctx_id.short()
                     ));
                 }
@@ -609,10 +609,10 @@ impl KjDispatcher {
         ))
     }
 
-    /// The gate for `allow` on a converted context, or `None` when its
-    /// performer is not converted. Grants come from the authority file: the
-    /// rc lifecycle may repeat one, a live root may switch on an entry under
-    /// the ceiling, and no one may add anything above it.
+    /// The gate for `allow` on a context governed by `authority.toml`. Grants
+    /// come from the authority file: the rc lifecycle may repeat one, a live
+    /// root may switch on an entry under the ceiling, and no one may add
+    /// anything above it.
     fn converted_widening(&self, caller: &KjCaller, target: ContextId, cap: &Capability) -> Result<Option<ConvertedGate>, String> {
         let db = self.kernel_db().lock();
         if !db.context_has_authority(target).map_err(|e| format!("kj binding: {e}"))? {
