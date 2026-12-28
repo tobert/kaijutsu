@@ -1,8 +1,8 @@
-//! A memory backend whose writes a test can pause or fail, and which a test
+//! A memory backend whose reads or writes a test can pause, and which a test
 //! can make opaque to sweeps.
 //!
-//! Only `write` is intercepted: `write_all` (the file cache's flush path)
-//! reaches it after its truncate or create, so a paused flush holds between
+//! `write_all` (the file cache's flush path) reaches the write fault after
+//! its truncate or create, so a paused flush holds between
 //! reading the buffer and landing it on disk, and a failed flush leaves the
 //! file truncated or missing. That is the default `write_all`'s failure;
 //! `LocalBackend` replaces the file whole and keeps the earlier contents.
@@ -24,6 +24,7 @@ pub(crate) struct Faults {
     fail_writes: AtomicBool,
     opaque: AtomicBool,
     pause_next_write: AtomicBool,
+    pause_read: parking_lot::Mutex<Option<String>>,
     paused: Notify,
     release: Notify,
 }
@@ -44,13 +45,27 @@ impl Faults {
         self.pause_next_write.store(true, Ordering::SeqCst);
     }
 
-    /// Wait until a write armed by [`pause_next_write`](Self::pause_next_write)
-    /// is holding.
+    /// Hold the next read of this filename until released.
+    pub(crate) fn pause_next_read(&self, filename: &str) {
+        *self.pause_read.lock() = Some(filename.to_owned());
+    }
+
+    fn should_pause_read(&self, path: &Path) -> bool {
+        let mut pause = self.pause_read.lock();
+        if pause.is_some() && pause.as_deref() == path.file_name().and_then(|name| name.to_str()) {
+            *pause = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Wait until the armed read or write is holding.
     pub(crate) async fn paused(&self) {
         self.paused.notified().await;
     }
 
-    /// Let the held write continue.
+    /// Let the held read or write continue.
     pub(crate) fn release(&self) {
         self.release.notify_one();
     }
@@ -79,6 +94,10 @@ impl VfsOps for FaultyBackend {
     }
 
     async fn read(&self, path: &Path, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
+        if self.faults.should_pause_read(path) {
+            self.faults.paused.notify_one();
+            self.faults.release.notified().await;
+        }
         self.inner.read(path, offset, size).await
     }
 

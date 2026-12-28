@@ -167,8 +167,7 @@ impl Interest {
         let epoch = inv.issuing_epoch().ok_or("wake requires a current continuation")?;
         dispatcher.check_context_input(recipient.current_context, inv.actor_id, caller).await?;
         let kernel = dispatcher.kernel();
-        let config = config(kernel).await?;
-        let window = window_ms(kernel).await?;
+        let (config, window) = authorization_inputs(kernel).await?;
         let db = dispatcher.kernel_db().lock();
         let check = || -> KernelDbResult<Self> {
             let now = now_millis() as i64;
@@ -248,7 +247,8 @@ async fn check_input(kernel: &Kernel, context: ContextId, performer: PrincipalId
 }
 
 async fn authorization_inputs(kernel: &Kernel) -> Result<(GateConfig, i64), String> {
-    Ok((config(kernel).await?, window_ms(kernel).await?))
+    let window = window_ms(kernel).await?;
+    Ok((config(kernel).await?, window))
 }
 
 async fn window_ms(kernel: &Kernel) -> Result<i64, String> {
@@ -261,6 +261,10 @@ fn recipient(db: &KernelDb, receipt: &Receipt, now: i64, window: i64) -> KernelD
     {
         return Ok(None);
     }
+    reply_address(db, receipt)
+}
+
+fn reply_address(db: &KernelDb, receipt: &Receipt) -> KernelDbResult<Option<ActorInstance>> {
     Ok(context_recipient(db, receipt.context, receipt.performer)?.filter(|actor| {
         actor.id.to_hex() == receipt.actor_id && actor.generation == receipt.generation
     }))
@@ -276,11 +280,25 @@ fn stop(db: &KernelDb, id: &str, state: &str, reason: &str) -> KernelDbResult<()
     Ok(())
 }
 
-pub(super) struct Match {
-    id: String,
-    performer: PrincipalId,
+#[derive(PartialEq, Eq)]
+struct ReplyAnchor {
     message: String,
     block: BlockId,
+    position: i64,
+}
+
+fn first_reply(db: &KernelDb, actor: ActorInstance, floor: i64) -> KernelDbResult<Option<ReplyAnchor>> {
+    // Settlement and live delivery only advance over a seen prefix.
+    let Some(reply) = db.delivered_actor_replies_after(actor, floor)?.into_iter().next() else { return Ok(None); };
+    let block = BlockId::from_key(&reply.block_id).filter(|block| block.context_id == actor.current_context)
+        .ok_or_else(|| invalid("reply has no valid delivery anchor"))?;
+    Ok(Some(ReplyAnchor { message: reply.message_id, block, position: reply.position }))
+}
+
+pub(super) struct Match {
+    id: String,
+    floor: i64,
+    reply: ReplyAnchor,
     config: GateConfig,
     window: i64,
 }
@@ -289,16 +307,18 @@ impl Match {
     /// The caller holds the DB guard and has just taken the idle turn lease.
     pub(super) fn claim(&self, db: &KernelDb, turn: TurnId) -> KernelDbResult<bool> {
         db.in_transaction(|db| {
-            let Some(row) = by_id(db, &self.id)?.filter(|r| r.state == "armed") else { return Ok(false); };
+            let Some(row) = by_id(db, &self.id)?.filter(|r| r.state == "armed" && r.floor == self.floor)
+                else { return Ok(false); };
             let now = now_millis() as i64;
-            if recipient(db, &row, now, self.window)?.is_none() || held(db, row.context)? {
+            let Some(actor) = recipient(db, &row, now, self.window)? else { return Ok(false); };
+            if held(db, row.context)? || first_reply(db, actor, self.floor)?.as_ref() != Some(&self.reply) {
                 return Ok(false);
             }
             policy(db, &self.config, row.context, row.performer, row.requester)?;
             if !db.claim_automatic_resume(row.context, row.epoch, now, self.window)? { return Ok(false); }
             Ok(db.conn_for_ledger().execute("UPDATE selection_wakes SET state='admitted',message_id=?2,block_id=?3,turn_id=?4,
                 reason='turn reserved; inference not confirmed' WHERE wake_id=?1 AND state='armed'",
-                params![self.id, self.message, self.block.to_key(), turn.to_hex()])? == 1)
+                params![self.id, self.reply.message, self.reply.block.to_key(), turn.to_hex()])? == 1)
         })
     }
 }
@@ -306,47 +326,67 @@ impl Match {
 async fn reconcile(kernel: &Arc<Kernel>, context: ContextId) -> Result<(), String> {
     if kernel.turn_in_flight(context) || kernel.turns().rotation_settling(context)
         || kernel.turns().reply_settling(context) { return Ok(()); }
-    let check = |config, window| -> KernelDbResult<_> {
+    // Pin evidence before asynchronous policy reads. This scan cannot gain
+    // authority for a reply that commits while it is reading the policy.
+    let snapshot = || -> KernelDbResult<_> {
         let db = kernel.kernel_db().lock();
         if kernel.turn_in_flight(context) { return Ok(None); }
         let Some(row) = armed(&db, context)? else { return Ok(None); };
-        let now = now_millis() as i64;
-        if now >= row.expires {
+        if now_millis() as i64 >= row.expires {
             stop(&db, &row.id, "expired", "wake deadline elapsed")?;
             return Ok(None);
         }
+        let Some(actor) = reply_address(&db, &row)? else {
+            stop(&db, &row.id, "declined", "the reply address is no longer eligible")?;
+            return Ok(None);
+        };
+        let reply = first_reply(&db, actor, row.floor)?;
+        Ok(Some((row, reply)))
+    };
+    let Some((pinned, reply)) = snapshot().map_err(|e| e.to_string())? else { return Ok(()); };
+    let intake_refusal = if reply.is_some() { check_input(kernel, context, pinned.performer).await.err() } else { None };
+    let window = window_ms(kernel).await?;
+    // Even without a match, retire an arm whose continuation closed. Only a
+    // scan with a pinned reply reads the drive gate, after its other awaits.
+    let config = if reply.is_some() && intake_refusal.is_none() { Some(config(kernel).await?) } else { None };
+    let check = || -> KernelDbResult<bool> {
+        let db = kernel.kernel_db().lock();
+        if kernel.turn_in_flight(context) || kernel.turns().rotation_settling(context)
+            || kernel.turns().reply_settling(context) { return Ok(false); }
+        let Some(row) = by_id(&db, &pinned.id)?.filter(|row| row.state == "armed" && row.floor == pinned.floor)
+            else { return Ok(false); };
+        let now = now_millis() as i64;
+        if now >= row.expires {
+            stop(&db, &row.id, "expired", "wake deadline elapsed")?;
+            return Ok(false);
+        }
         let Some(actor) = recipient(&db, &row, now, window)? else {
             stop(&db, &row.id, "declined", "reply address or continuation is no longer eligible")?;
-            return Ok(None);
+            return Ok(false);
         };
         if !db.automatic_resume_allowed(context, row.epoch, now, window)? {
             stop(&db, &row.id, "declined", "the continuation no longer has an idle yield")?;
-            return Ok(None);
+            return Ok(false);
         }
-        if held(&db, context)? { return Ok(None); }
-        // Settlement and live delivery only advance over a seen prefix.
-        let Some(reply) = db.delivered_actor_replies_after(actor, row.floor)?.into_iter().next() else { return Ok(None); };
-        if let Err(error) = policy(&db, &config, context, row.performer, row.requester) {
+        if held(&db, context)? { return Ok(false); }
+        let Some(reply) = &reply else { return Ok(false); };
+        if first_reply(&db, actor, row.floor)?.as_ref() != Some(reply) { return Ok(false); }
+        if let Some(reason) = &intake_refusal {
+            stop(&db, &row.id, "declined", reason)?;
+            return Ok(false);
+        }
+        if let Some(config) = &config
+            && let Err(error) = policy(&db, config, context, row.performer, row.requester)
+        {
             stop(&db, &row.id, "declined", &error.to_string())?;
-            return Ok(None);
+            return Ok(false);
         }
-        let block = BlockId::from_key(&reply.block_id).filter(|block| block.context_id == context)
-            .ok_or_else(|| invalid("reply has no valid delivery anchor"))?;
-        Ok(Some((TurnRequest { context_id: context, after_block_id: block, content: String::new(),
-            principal_id: row.requester, continuation_epoch: Some(row.epoch), score: None },
-            Match { id: row.id, performer: row.performer, message: reply.message_id, block, config, window })))
+        Ok(true)
     };
-    // Most turns/drifts have no interest: avoid policy IO in that case.
-    let interested: bool = kernel.kernel_db().lock().conn_for_ledger().query_row(
-        "SELECT EXISTS(SELECT 1 FROM selection_wakes WHERE context_id=?1 AND state='armed')",
-        [context.to_hex()], |row| row.get(0)).map_err(|e| e.to_string())?;
-    if !interested { return Ok(()); }
-    let (config, window) = authorization_inputs(kernel).await?;
-    if let Some((request, matched)) = check(config, window).map_err(|e| e.to_string())? {
-        if let Err(reason) = check_input(kernel, context, matched.performer).await {
-            stop(&kernel.kernel_db().lock(), &matched.id, "declined", &reason).map_err(|e| e.to_string())?;
-            return Ok(());
-        }
+    if check().map_err(|e| e.to_string())? && let (Some(reply), Some(config)) = (reply, config) {
+        let request = TurnRequest { context_id: context, after_block_id: reply.block, content: String::new(),
+            principal_id: pinned.requester, continuation_epoch: Some(pinned.epoch), score: None };
+        let matched = Match { id: pinned.id, floor: pinned.floor, reply, config, window };
         match kernel.request_selection_wake(request, &matched)? {
             TurnAdmission::Accepted { .. } | TurnAdmission::AlreadyActive => {}
         }
