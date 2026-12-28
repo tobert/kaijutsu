@@ -661,8 +661,7 @@ mod tests {
         assert_eq!(compose.text(), "hi");
     }
 
-    /// Offsets are char offsets, not byte offsets — the bug that eats a draft
-    /// the moment anyone types non-ASCII.
+    /// Offsets are char offsets, not byte offsets.
     #[test]
     fn an_edit_after_a_multibyte_char_is_addressed_in_chars() {
         let mut compose = Compose::new();
@@ -954,7 +953,7 @@ mod tests {
     }
 
     /// The registers are this client's, not one draft's: `dd` in one
-    /// context's draft, a seat switch, and `p` puts the line in the next,
+    /// context's draft, a context switch, and `p` puts the line in the next,
     /// on its own line below the cursor.
     #[test]
     fn a_deleted_line_survives_a_seat_switch() {
@@ -996,7 +995,7 @@ mod tests {
         assert_eq!(compose.take_register_writes(), vec![], "a write is taken once");
     }
 
-    /// A `dd`, then a seat switch that rebuilds the core before anything
+    /// A `dd`, then a context switch that rebuilds the core before anything
     /// takes the write: the write is still there, once.
     #[test]
     fn a_write_survives_a_rebuild_of_the_core_and_is_not_repeated() {
@@ -1074,8 +1073,8 @@ mod tests {
         assert_eq!(compose.text(), "half a\nthought!");
     }
 
-    /// The figure: `❯ and getattr? _`. The mode is the status line's
-    /// figure now, so the row carries only the prompt and the draft.
+    /// The row carries only the prompt and the draft; the status line shows the
+    /// mode.
     #[test]
     fn the_compose_line_is_the_prompt_and_the_draft() {
         let mut compose = Compose::new();
@@ -1251,8 +1250,8 @@ mod tests {
         assert_eq!(action.command.as_deref(), Some(":kj fork"));
     }
 
-    /// The figure: `:kj con` — the bar rides the compose row and draws the
-    /// line as vim draws it, the `:` and then the text, no gap.
+    /// The bar rides the compose row and draws the line as vim draws it, the
+    /// `:` and then the text, no gap.
     #[test]
     fn the_bar_draws_on_the_compose_row_as_vim_does() {
         let mut compose = Compose::new();

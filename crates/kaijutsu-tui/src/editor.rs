@@ -615,8 +615,8 @@ pub fn enter_editor(app: &mut crate::app::App, open: EditorOpen) {
 ///
 /// `EditorClosed` is what `:q`, `ZZ` and `ZQ` produce: the kernel alone knows
 /// the mode, so it alone decides a quit, and this is where the conversation
-/// comes back. A push for another session is not ours — several sessions can be
-/// open at once and the channel is kernel-wide.
+/// comes back. A push for a session not on screen updates or drops its parked
+/// screen: one player can have several sessions open.
 pub fn apply_push(app: &mut crate::app::App, event: &kaijutsu_client::ServerEvent) -> bool {
     use kaijutsu_client::ServerEvent;
     match event {
@@ -1613,8 +1613,8 @@ mod tests {
         assert!(live.state.dirty);
     }
 
-    /// The push channel is kernel-wide, so a sibling's session arrives here
-    /// too. It must not overwrite the buffer on screen.
+    /// Pushes arrive for every session this player may type into, on screen or
+    /// not. One for another session must not overwrite the buffer on screen.
     #[test]
     fn a_state_push_for_another_session_is_not_ours() {
         let mut app = app_with_editor();
@@ -1656,8 +1656,7 @@ mod tests {
         assert_eq!(app.notice(), Some("kernel connection ended; left the editor"));
     }
 
-    /// A reconnecting connection is not a lost one — the actor retries
-    /// forever, and evicting a live editor on a hiccup is the bug.
+    /// A reconnecting connection is not a lost one: the actor retries forever.
     #[test]
     fn a_transient_connection_state_keeps_the_editor_up() {
         let mut app = app_with_editor();
@@ -1673,9 +1672,9 @@ mod tests {
         assert_eq!(app.notice(), Some("editor session lost"));
     }
 
-    // ── parking across a seat switch ────────────────────────────────────────
+    // ── parking across a context switch ─────────────────────────────────────
 
-    /// A seat switch leaves the editor where it is: the other context shows
+    /// A context switch leaves the editor where it is: the other context shows
     /// its conversation, and coming back lands in the same session.
     #[test]
     fn a_seat_switch_parks_the_editor_and_the_way_back_restores_it() {
@@ -1688,8 +1687,8 @@ mod tests {
         assert_eq!(app.screen.editor().map(|e| e.session), Some(7));
     }
 
-    /// The push channel is kernel-wide, so a parked session keeps its state
-    /// current and a close while parked leaves nothing to come back to.
+    /// A parked session keeps its state current, and a close while parked
+    /// leaves nothing to come back to.
     #[test]
     fn a_parked_session_still_takes_its_pushes() {
         let (home, away) = (kaijutsu_types::ContextId::new(), kaijutsu_types::ContextId::new());

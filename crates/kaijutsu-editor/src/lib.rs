@@ -11,8 +11,9 @@
 //! - state accessors ([`EditorCore::text`], [`cursor`](EditorCore::cursor),
 //!   [`mode`](EditorCore::mode)) are what a renderer draws and a test asserts.
 //!
-//! The kernel binds this to a kernel block: load block text in, mirror the
-//! returned [`EditOp`]s onto the block, and feed peer ops back.
+//! The kernel binds this to a kernel block: it loads the block's text, mirrors
+//! the returned [`EditOp`]s onto the block, and hands back text a peer changed
+//! ([`EditorCore::apply_remote_text`]).
 
 use editor_types::application::EmptyInfo;
 use editor_types::context::{EditContext, Resolve};
@@ -73,21 +74,15 @@ pub enum CloseRequest {
 }
 
 /// An ex-command (`:`-line) intent the editor surfaced — the command-mode
-/// sibling of [`CloseRequest`].
+/// sibling of [`CloseRequest`]. The core parses the line and the kernel acts on
+/// it, taking a batch with [`take_commands`](EditorCore::take_commands).
 ///
-/// `kaijutsu-editor` is pure (no kernel, no RPC), so it parses the typed `:`
-/// command into *intents* and lets the kernel act on them (`Write` → checkpoint,
-/// `Quit` → drop/rollback) — exactly the [`take_close`](EditorCore::take_close)
-/// pattern, now for the command line. The kernel consumes a batch via
-/// [`take_commands`](EditorCore::take_commands).
-///
-/// Dialect: `:w :q :wq :q! :x :w!` and argument-list verbs (`:n`, `:N`, `:first`, `:last`).
-/// Substitute is handled separately and do not surface here.
+/// Substitute (`:s`) edits the buffer in the core and never surfaces here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandRequest {
     /// `:w` / `:w!` — checkpoint (save) the buffer; stay open. `force` (`!`)
-    /// overrides the kernel's load-generation check when the file changed on
-    /// disk since open (vim's W12).
+    /// overrides the kernel's refusal when the file's text changed on disk
+    /// (vim's W12).
     Write { force: bool },
     /// `:q` / `:q!` — quit. `force` (`!`) discards changes since the last
     /// checkpoint; without it a *dirty* buffer must refuse (vim's "No write
@@ -105,7 +100,7 @@ pub enum CommandRequest {
 /// Where a [`CommandRequest::Go`] moves in the argument list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArgMove {
-    /// `:n` / `:Nn` — this many files forward.
+    /// `:n` / `:3n` — this many files forward.
     Next(usize),
     /// `:N` / `:prev` — this many files back.
     Prev(usize),
@@ -512,9 +507,8 @@ impl EditorCore {
     }
 
     /// Yank `text` from outside this buffer into the unnamed register and
-    /// `"0`, as a `y` here would: the next `p` puts it. A client's own copy
-    /// surface (the terminal client's copy mode, the app's diff viewer) uses
-    /// this so its yank and the editor's are one.
+    /// `"0`, as a `y` here would: the next `p` puts it. The terminal client's
+    /// copy mode uses this so its yank and the editor's are one.
     pub fn yank(&mut self, yank: &Yank) {
         let shape = if yank.linewise { TargetShape::LineWise } else { TargetShape::CharWise };
         let cell = RegisterCell::new(shape, EditRope::from(yank.text.as_str()));
@@ -672,8 +666,7 @@ impl EditorCore {
     /// modalkit's `EditRope` is line-terminated — it always ends in `\n` — so a
     /// file `"hello"` becomes `"hello\n"` internally. We strip one trailing
     /// newline here, so this cannot distinguish `"hello"` from `"hello\n"`. The
-    /// kernel binding owns terminator fidelity: it remembers the loaded
-    /// terminator and re-applies it on save.
+    /// kernel keeps the block's final newline apart from the buffer.
     pub fn text(&self) -> String {
         strip_one_trailing_newline(&self.buffer.get_text())
     }
@@ -1199,9 +1192,8 @@ enum ParsedLine {
 }
 
 /// Parse the ex-command dialect. Substitute (`[range]s/pat/rep/flags`) is
-/// recognized first (it isn't a bare verb); then the lifecycle verbs `w q wq x
-/// exit` with an optional trailing `!` (force). A bare line is a no-op; an
-/// unknown verb is a fail-loud error the kernel surfaces.
+/// recognized first (it isn't a bare verb); then `[count]verb[!]`. A bare line
+/// is a no-op; an unknown verb is an error for the status line.
 fn parse_ex_command(body: &str) -> Result<ParsedLine, String> {
     use CommandRequest::{Go, Quit, Write};
     let body = body.trim();
@@ -1419,13 +1411,10 @@ fn split_substitute(after_s: &str, delim: char) -> (String, String, String) {
 /// [`EditOp`]. `None` when they are equal.
 ///
 /// Exact for a single contiguous change (every keystroke). A **multi-site**
-/// change — a global `:%s/…/…/g`, or a future macro — collapses to ONE op
-/// spanning first-changed to last-changed: the replacement text is correct
-/// (re-inserting the unchanged middle verbatim), but the op is as large as that
-/// span, not the edits. Fine under the single-writer session lock (the block
-/// ends up right); the caveats are journal size and that a *concurrent* peer
-/// edit inside the spanned-but-unchanged region would be clobbered on mirror. A
-/// true multi-op diff is the fix if/when concurrent same-block editing lands.
+/// change, such as `:%s/…/…/g`, collapses to ONE op spanning first-changed to
+/// last-changed, which re-inserts the unchanged middle verbatim. A peer's edit
+/// inside that middle that has not merged into this buffer yet is overwritten
+/// when the op is mirrored.
 fn diff_op(before: &str, after: &str) -> Option<EditOp> {
     if before == after {
         return None;
@@ -1684,8 +1673,8 @@ mod tests {
 
     #[test]
     fn inserted_zz_is_text_not_close() {
-        // A `ZZ` typed in insert mode must NOT be read as a quit — modalkit's
-        // mode awareness is exactly why this lives in the core, not the app.
+        // A `ZZ` typed in insert mode must NOT be read as a quit; only the
+        // core knows the mode.
         let mut ed = EditorCore::new("");
         ed.apply_keys("iZZ");
         assert_eq!(ed.text(), "ZZ");
@@ -2058,7 +2047,7 @@ mod tests {
         #[test]
         fn bare_s_is_not_a_substitute() {
             // No delimiter → not a substitute; falls through to the verb match,
-            // which doesn't know `s` → fail loud (repeat-last-:s is deferred).
+            // which doesn't know `s` (there is no repeat-last-`:s`).
             let mut ed = EditorCore::new("hello");
             ed.apply_keys(":s<CR>");
             let outcome = ed.take_commands().expect("submit");
@@ -2110,7 +2099,7 @@ mod tests {
         }
     }
 
-    // ── Removed verbs — `:r`, `:r !cmd`, `:e` ────────────────────────────────
+    // ── `:r`, `:r !cmd` and `:e` are not commands ────────────────────────────
     //
     // The ex dialect reads no files and runs no commands. Pulling text in is
     // the Ctrl-Z shell's job, so these lines fail loud like any unknown verb.
@@ -2165,7 +2154,7 @@ mod tests {
         }
     }
 
-    // ── Insertion — the pure half a paste (or an app input path) calls ────────
+    // ── Insertion — the pure half of a paste ─────────────────────────────────
 
     mod insert {
         use super::*;
@@ -2325,11 +2314,7 @@ mod tests {
         assert_eq!(ed.text(), "hello");
     }
 
-    /// Coverage map for the editing surface the e2e can drive end to end. Each
-    /// case is real modalkit vim flowing through `apply_keys` → buffer; the
-    /// *whole* `kj vi`/kernel-session stack observes exactly these
-    /// text/cursor/mode changes. This battery IS the answer to "how much of vi
-    /// can we test headless" — the normal-mode editing surface, in full.
+    /// The normal-mode editing surface: real modalkit vim through `apply_keys`.
     mod coverage {
         use super::*;
 
@@ -2975,8 +2960,8 @@ mod tests {
             );
         }
 
-        /// The headline: `dd` here, the writes applied there, `p` there puts
-        /// the same lines, and the two stores hold the same text registers.
+        /// `dd` here, the writes applied there, `p` there puts the same lines,
+        /// and the two stores hold the same text registers.
         #[test]
         fn applied_writes_converge_two_stores() {
             let mut here = EditorCore::new("one\ntwo\nthree four\nfive");
@@ -3642,15 +3627,15 @@ baz");
     }
 
     /// The `<` operator needs the literal key: `<lt><lt>` is the two-key
-    /// `<<` sequence. (modalkit 0.0.25 stubs the indent edit itself, so the
-    /// buffer does not change; see docs/issues.md.)
+    /// `<<` sequence. This checks the parse only, because modalkit's indent
+    /// edit is a stub that leaves the buffer unchanged.
     #[test]
     fn lt_lt_parses_as_two_less_than_keys() {
         assert_eq!(parse_keys("<lt><lt>"), vec![plain_key('<'), plain_key('<')]);
     }
 
     /// A bare `<` still opens a token: an unterminated one swallows the rest
-    /// and an unknown `<foo>` is skipped, as before.
+    /// and an unknown `<foo>` is skipped.
     #[test]
     fn bare_less_than_still_opens_a_token() {
         let mut ed = EditorCore::new("");

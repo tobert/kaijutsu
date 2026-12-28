@@ -634,7 +634,6 @@ A player's text registers are shared through the kernel's register store: compos
 - **A pushed write can be applied twice.** A client that takes the kernel's copy after a refusal, lost events or `:regpull` can then receive the push of a write the copy already holds; a delete shifts its ring twice. `registersGet` would need a sequence number.
 - **Macros do nothing.** `EditorCore` drops modalkit's macro actions, so `q` and `@` record and replay nothing.
 - **A `ZZ` whose flush fails drops the batch's yank** from the reply.
-- **Code comments still cite `docs/vi.md`** (~35 places), removed in c1e59d00a with the docs consolidation. Repoint them to `docs/input.md`, or restore a short vi doc.
 - **A join whose load fails after the path resolved leaves the path in the list.**
 - **A recovered cursor never rests past the last character.**
 - **`vi -r` resolves every file of the list at reopen** to drop the ones that no longer open.

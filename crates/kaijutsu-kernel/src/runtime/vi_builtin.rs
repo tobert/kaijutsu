@@ -1,6 +1,6 @@
 //! `vi` opens kernel-owned editor sessions through the same entry
 //! point as `kj vi open`. The opener retains the invocation identity and
-//! context at open; editor signals target the requester. See `docs/vi.md`.
+//! context at open; editor signals target the requester.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use crate::vfs::VfsOps;
 use super::context_shell::ShellIdentity;
 use super::context_engine::{SessionContextExt, SessionContextMap};
 
-/// kaish builtin that opens an editor session via `Kernel::editor_open`.
+/// kaish builtin that opens an editor session via `Kernel::editor_open_signaled`.
 ///
 /// Registered under the name `vi`; `name` is the registry key this instance
 /// answers to.
@@ -210,8 +210,8 @@ async fn fold_dotdot(vfs: &impl VfsOps, path: &Path) -> PathBuf {
 
 /// kaish builtin `fg` — re-foreground the editor suspended with Ctrl+Z (the Unix
 /// job-control metaphor: work in vi, Ctrl+Z to the shell, `fg` to come back).
-/// Re-fires the `open_editor` signal for the caller's most-recent session, so the
-/// app pops back to the editor via the same path a fresh `vi` uses.
+/// Sends the open signal again for the caller's most-recent session, so their
+/// renderers show it as they would a fresh `vi`.
 pub struct FgBuiltin {
     dispatcher: Arc<KjDispatcher>,
     /// The principal running `fg` (captured at construction, like [`ViBuiltin`]'s
@@ -242,8 +242,6 @@ impl Tool for FgBuiltin {
     }
 
     async fn execute(&self, _args: ToolArgs, _ctx: &mut dyn ToolCtx) -> ExecResult {
-        // The caller (captured at construction) is whose suspended editor we
-        // re-foreground; the signal fans to their app windows.
         match self.dispatcher.kernel().resume_editor(self.caller).await {
             Ok((id, st)) => {
                 let session = id.as_u64();

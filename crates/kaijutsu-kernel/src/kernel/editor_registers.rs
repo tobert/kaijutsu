@@ -1,6 +1,6 @@
-//! The kernel-owned register store (`docs/vi.md`, "A kernel-owned register
-//! store"): applying a client's register writes, writing them to the table,
-//! and publishing each accepted write.
+//! The kernel-owned register store (`docs/input.md`, "The vi editor and
+//! registers"): applying a client's register writes, writing them to the
+//! table, and publishing each accepted write.
 //!
 //! `EditorSessions` holds the store and stays free of database access; it
 //! loads a player's rows through the loader installed here, and every write

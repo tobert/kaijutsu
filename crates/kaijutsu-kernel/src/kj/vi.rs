@@ -1,12 +1,11 @@
 //! `kj vi` — drive the kernel-owned editor sessions over the kj surface.
 //!
-//! The programmatic face of the in-app editor (`docs/vi.md`): `open` resolves a
-//! path to its owning kernel block and starts a session; `keys` feeds vim input
-//! and mirrors the edits onto the block; `insert` splices text at the cursor
-//! without touching the vim mode — the paste path, for text that should not
-//! be read as key notation; `state` reads the buffer; `save`/`quit`
-//! are `ZZ`/`ZQ`. The Bevy app renders these same kernel sessions, and a model
-//! drives them through here — one surface, many hands.
+//! `open` resolves a path to its owning kernel block and starts a session;
+//! `keys` feeds vim input and mirrors the edits onto the block; `insert`
+//! splices text at the cursor without touching the vim mode — the paste path,
+//! for text that should not be read as key notation; `state` reads the buffer;
+//! `save`/`quit` are `ZZ`/`ZQ`. Clients render these same kernel sessions
+//! (`docs/input.md`, "The vi editor and registers").
 
 use clap::{Parser, Subcommand};
 
@@ -131,9 +130,9 @@ impl KjDispatcher {
         };
 
         let kernel = self.kernel();
-        // Preserve invocation identity for `fg` and later shell reads;
-        // each later edit still carries its own input actor below.
-        // a caller with no joined context degrades to a headless-style open.
+        // The opener keeps the invocation identity for `fg` and shell reads;
+        // each later edit carries its own input actor below. A caller with no
+        // joined context opens a session with no opener.
         let opener = caller.inv.context_id.map(|context_id| crate::editor::EditorOpener {
             principal: caller.inv.principal_id,
             performer: caller.inv.actor_id,
@@ -197,11 +196,10 @@ impl KjDispatcher {
             }
             EditorCommand::Keys { session, keys } => {
                 let id = EditorSessionId::from_u64(session);
-                // Never pre-parse `keys` to guess whether this batch writes —
-                // that heuristic was fragile and is gone. Instead compute the
-                // capability once (the same check `Save` denies on) and carry
-                // it through; the kernel refuses a write intent at the point
-                // its own state machine finds one, not before.
+                // Compute the capability once (the same check `Save` denies
+                // on) and carry it through; the kernel refuses a write intent
+                // where its own state machine finds one. Reading `keys` here
+                // cannot tell a write from inserted text.
                 let can_write = self.require_cap(caller, write_cap(), "editor keys").is_ok();
                 match kernel.editor_keys_checked(id, &keys, caller.inv.actor_id, can_write).await {
                     Ok(reply) => {
@@ -229,8 +227,7 @@ impl KjDispatcher {
             }
             EditorCommand::Insert { session, text } => {
                 let id = EditorSessionId::from_u64(session);
-                // Synchronous, ungated — a paste carries no write intent, the
-                // same as a plain `keys` edit (see `write_cap`'s doc comment).
+                // Ungated: a paste carries no write intent.
                 match kernel.editor_insert(id, &text, caller.inv.actor_id) {
                     // A refusal (the `:` line is open) rides the status
                     // line, not the error path — same as `Keys`.
@@ -409,9 +406,9 @@ impl Classify for EditorCommand {
             | EditorCommand::List
             | EditorCommand::Registers
             | EditorCommand::Recover { pick: None, .. } => Effect::Read,
-            // `open` allocates a new kernel-owned session (and signals it to
-            // attached app windows) even though nothing here writes a file —
-            // a side effect on kernel state, not a pure read.
+            // `open` allocates a kernel-owned session and signals it to the
+            // opener's renderers — a side effect on kernel state, though it
+            // writes no file.
             EditorCommand::Open { .. }
             | EditorCommand::Keys { .. }
             | EditorCommand::Insert { .. }
@@ -601,10 +598,10 @@ mod tests {
         }
     }
 
-    /// The headline e2e for the kj surface: `open` → `keys` mutates the *actual*
-    /// rc file (read back through the VFS, proving editor → block → disk),
-    /// and `quit` rolls it back to the opened content. The caller is a person:
-    /// `/config` is read-only to every other character (`vfs::config_writes`).
+    /// `open` → `keys` → `:w` changes the *actual* rc file (read back through
+    /// the VFS, proving editor → block → disk), and `quit` leaves it at the last
+    /// save. The caller is a person: `/config` is read-only to every other
+    /// character (`vfs::config_writes`).
     #[tokio::test]
     async fn kj_editor_edits_the_rc_doc_and_quit_rolls_back() {
         let d = test_dispatcher_rc().await;
@@ -623,8 +620,7 @@ mod tests {
         let id = session_of(&opened);
 
         // Type "X" at the start; the edit mirrors onto the owning block, but
-        // a plain edit alone must not reach disk — only `:w`/`:wq`/`ZZ`
-        // flush (docs/file-buffers.md).
+        // only `:w`/`:wq`/`ZZ` reach disk.
         d.dispatch(&[s("vi"), s("keys"), id.to_string(), s("iX<Esc>")], &c)
             .await;
         assert_eq!(
@@ -982,8 +978,8 @@ mod tests {
         assert!(matches!(keyed, KjResult::Ok { .. }), "the opener types into its own session: {keyed:?}");
     }
 
-    /// The incident shape: a `:r !cmd` line from the opener changes nothing and
-    /// says it is not an editor command.
+    /// A `:r !cmd` line from the opener changes nothing and says it is not an
+    /// editor command.
     #[tokio::test]
     async fn kj_vi_keys_colon_r_bang_is_not_an_editor_command() {
         let d = test_dispatcher_rc().await;
@@ -1039,8 +1035,7 @@ mod tests {
         }
     }
 
-    /// `kj vi list` is the census: an open session, however it was
-    /// opened, must show up with its session id and path.
+    /// An open session shows up in `kj vi list` with its session id and path.
     #[tokio::test]
     async fn kj_editor_list_reports_the_open_session() {
         let d = test_dispatcher_rc().await;
@@ -1071,13 +1066,9 @@ mod tests {
     /// caller.
     const P2: &str = "/config/rc/editorcaptest/create/S00-foo.kai";
 
-    /// Bind a fresh, unprivileged context and return a caller for it.
-    /// `register_context` seeds a broad test loadout (`*`, `facade:*`,
-    /// admin, drive/fork/drift/transport/operator/config-write) so
-    /// ordinary kj verb-mechanics tests don't trip the gates — it does NOT
-    /// include `editor` (like every authority, deliberately not implied by
-    /// `*`), so this is already the right fixture for "denied without
-    /// editor" without any further narrowing.
+    /// Bind a fresh, unprivileged context and return a caller for it. The
+    /// broad test loadout `register_context` seeds leaves out `editor`, which
+    /// `*` does not imply.
     async fn uncapable_caller(d: &KjDispatcher) -> (kaijutsu_types::ContextId, KjCaller) {
         let ctx = register_context(d, None, None, kaijutsu_types::PrincipalId::system());
         let caller = performer_caller(d, ctx);
@@ -1085,11 +1076,9 @@ mod tests {
     }
 
     /// Grant `Capability::Editor` on `ctx`, writing straight through
-    /// `KernelDb` — the same store `require_cap` reads directly
-    /// (`crates/kaijutsu-kernel/src/kj/mod.rs`'s `require_cap`, not the
-    /// broker's cache) — because this harness never wires the broker's own
-    /// KernelDb handle, so `broker().set_binding()`'s persistence step would
-    /// silently no-op here.
+    /// `KernelDb`, which `require_cap` reads: this harness never gives the
+    /// broker a KernelDb handle, so `broker().set_binding()` would persist
+    /// nothing here.
     fn grant_editor(d: &KjDispatcher, ctx: kaijutsu_types::ContextId) {
         let mut db = d.kernel_db().lock();
         let mut binding = db.get_context_binding(ctx).unwrap().unwrap_or_default();

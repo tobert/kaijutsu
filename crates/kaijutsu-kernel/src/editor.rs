@@ -1,18 +1,16 @@
-//! In-app editor: the kernel-owned editing surface (the `vi` builtin +
-//! `vi` default).
+//! The kernel-owned editor: `vi` and `kj vi`.
 //!
 //! Two parts:
 //! - [`resolve_editor_target`] maps a VFS path to the `(context, block)`
 //!   that *owns* its text, through
 //!   [`FileDocumentCache::try_get_or_load`](crate::file_tools::FileDocumentCache),
-//!   which mints/loads a working-copy file-doc. Every `/config` tree mounts
-//!   as an ordinary host directory (`docs/config-namespace.md`), same as any
-//!   other path.
+//!   which loads the file into a document.
 //! - [`EditorSessions`] is the registry of open editors. Each session is a pure
 //!   [`EditorCore`](kaijutsu_editor::EditorCore) bound to a target; keystrokes
-//!   mirror onto the kernel block, and a checkpoint backs `ZQ` rollback. This is
-//!   the tool-shaped surface the app renders, a model plays, and tests drive —
-//!   all headless. See `docs/vi.md`.
+//!   mirror onto the kernel block, and a checkpoint backs `ZQ` rollback. A
+//!   client renders it, a model drives it and tests run it headless.
+//!
+//! See `docs/input.md`, "The vi editor and registers".
 
 use kaijutsu_types::{BlockId, ContextId};
 use kaijutsu_types::{PrincipalId, SessionId};
@@ -21,20 +19,16 @@ use crate::block_store::SharedBlockStore;
 use crate::file_tools::FileDocumentCache;
 
 /// Status-line message for a write batch (`ZZ`, `:w`, `:wq`, `:x`) refused
-/// because the caller's seat lacks `Capability::Editor`. Vim's read-only-
-/// buffer shape (E45): the buffer stays open and dirty, nothing is
-/// checkpointed or flushed. Used by [`EditorSessions::refuse_write`], the
-/// one write surface that can discover a write intent only mid-batch — `kj
-/// editor save` (`Kernel::editor_save`) is itself always a write intent, so
-/// it denies once at the dispatcher instead of needing this message. See
-/// `docs/vi.md`.
+/// because the caller lacks `Capability::Editor`. Vim's read-only-buffer
+/// shape (E45): the buffer stays open and dirty, nothing is checkpointed or
+/// flushed. `kj vi save` is always a write, so its dispatcher denies it
+/// before the kernel runs and never needs this message.
 pub const WRITE_CAPABILITY_REFUSED: &str =
     "write refused — this seat lacks the 'editor' capability";
 
 /// Status-line message for [`EditorSessions::insert_at_cursor`] (a paste)
-/// while the `:` command line is open. The `:`-line's own keystrokes mean
-/// something different than inserting into the document, and this pure
-/// registry does not guess between them — see `docs/vi.md`.
+/// while the `:` command line is open: the text could be meant for either
+/// the command or the document, and the registry does not guess.
 pub const PASTE_REFUSED_COMMAND_LINE: &str =
     "paste refused — close the ':' command line first";
 
@@ -192,11 +186,10 @@ pub struct EditorSessionInfo {
     pub opener: Option<String>,
 }
 
-/// The result of feeding a key batch to a session via [`EditorSessions::keys`].
-/// Each variant carries a [`KeysUpdate`] — the renderer state plus the save
-/// signal the **kernel** layer (which holds the file-document cache;
-/// `EditorSessions` deliberately does not) needs to decide whether to flush a
-/// file-backed session to disk. See `docs/file-buffers.md`.
+/// The result of feeding a key batch to a session. Each variant carries a
+/// [`KeysUpdate`]: the renderer state plus the save signal the **kernel**
+/// layer (which holds the file-document cache; `EditorSessions` does not)
+/// needs to decide whether to flush the file to disk.
 #[derive(Debug)]
 pub enum KeysOutcome {
     /// The buffer updated; the new renderer state to push.
@@ -211,19 +204,15 @@ pub enum KeysOutcome {
 /// buffer on its own (e.g. an undo) — only the former means "flush to disk."
 ///
 /// `saved: true` does NOT always mean the checkpoint has already advanced.
-/// For a `Closed` outcome it has (there is no separate flush step to gate
-/// on). For an `Updated` outcome — a plain `:w` that leaves the session
-/// open — it has **not**: `state.dirty` is still `true`, and the
+/// For a `Closed` outcome it has (the session is gone, so there is no later
+/// checkpoint). For an `Updated` outcome — a plain `:w` that leaves the
+/// session open — it has **not**: `state.dirty` is still `true`, and the
 /// kernel layer must flush `path` to disk first and only then checkpoint
-/// buffer `buffer`, or the buffer would read clean before the bytes land
-/// (docs/file-buffers.md).
+/// buffer `buffer`, or the buffer would read clean before the bytes land.
 ///
-/// `forced` carries `:w!`'s bang through to the kernel layer's W12
-/// changed-under-us guard (`FileDocumentCache::flush_one_guarded`,
-/// docs/file-buffers.md): a plain `:w` (`forced: false`) refuses when disk
-/// moved under the buffer since it was loaded; `:w!` (`forced: true`)
-/// overrides that refusal. This pure registry has no file cache to check
-/// against, so it only carries the bit — the kernel layer is what acts on it.
+/// `forced` carries `:w!`'s bang to the kernel layer's W12 guard
+/// (`FileDocumentCache::flush_one_guarded`), which refuses a plain `:w` when
+/// the file's text changed on disk under the buffer.
 ///
 /// `quit` reports what a close did to every loaded file (see
 /// [`QuitReport`]); it is empty for every `Updated` outcome.
@@ -283,8 +272,7 @@ pub struct QuitReport {
     /// releases the pins on close.
     pub loaded: Vec<String>,
     /// The files whose rollback rewrote their block. The kernel layer marks
-    /// each dirty in the file cache: the rollback is a raw block edit the
-    /// cache's flush pipeline never sees (docs/file-buffers.md).
+    /// each dirty in the file cache, which does not see a raw block edit.
     pub rolled_back: Vec<String>,
     /// The session's recovery record, which the kernel layer deletes now that
     /// the session is closed. `None` for a headless session.
@@ -390,13 +378,13 @@ impl EditorState {
 }
 
 /// Who opened a session, and the shell context they opened from — captured at
-/// the front door (`vi`, `kj vi`) and recorded on the
-/// session. Three consumers:
+/// the front door (`vi`, `kj vi`) and recorded on the session. Three
+/// consumers:
 ///
 /// - **`fg`** re-foregrounds the caller's most-recent session by `principal`.
 /// - **`vi`** joins the `principal`'s session that already holds a named file.
 /// - **Key ingress** (`editorKeys`, `editorInsert`, `kj vi keys`/`insert`)
-///   accepts input only from `principal`.
+///   accepts input only from `principal` and `performer`.
 ///
 /// `None` for a headless open (a test driver, the wire `editorOpen` handler):
 /// nobody to foreground or join. The wire handler records its connection's
@@ -453,8 +441,8 @@ struct Buffer {
     /// load/save checkpoint — set by [`EditorSessions::reconcile_block`] (a
     /// non-self merge), reset when the checkpoint advances ([`EditorSessions::save`]).
     /// A `ZQ` rollback to the checkpoint would revert that peer work along with
-    /// ours, so [`EditorSessions::quit`] skips the rollback when this is set:
-    /// detach, don't retract (see the entanglement guard in `docs/vi.md`).
+    /// ours, so [`EditorSessions::quit`] skips the rollback when this is set
+    /// (`docs/input.md`, "The vi editor and registers").
     peer_wrote: bool,
 }
 
@@ -662,8 +650,8 @@ pub enum LoadStep {
 /// Every operation is **synchronous**: the `EditorCore` (which is `!Send` via
 /// modalkit) never crosses an `await`. The only async step — resolving a path —
 /// happens *before* [`open`](Self::open) and
-/// [`finish_load`](Self::finish_load), not inside them. So once wired into the
-/// shared kernel this registry can live behind a plain mutex.
+/// [`finish_load`](Self::finish_load), not inside them. The kernel holds the
+/// registry behind a plain mutex ([`SendSessions`]).
 #[derive(Default)]
 pub struct EditorSessions {
     next_id: u64,
@@ -671,7 +659,7 @@ pub struct EditorSessions {
     /// Each player's vi registers, keyed by the principal that sends the
     /// keys. They are lent to a session's core for one key batch and taken
     /// back after it, so every session a player types in shares them, and no
-    /// player reads or overwrites another's (`docs/vi.md`, "Registers").
+    /// player reads or overwrites another's.
     registers: HashMap<PrincipalId, PlayerRegisters>,
     /// Fills a player's entry in `registers` on first use. Without one, a
     /// player starts with empty registers.
@@ -712,12 +700,10 @@ impl EditorSessions {
     /// the initial buffer and its rollback checkpoint; the others load when
     /// first visited. A path named twice is listed once.
     ///
-    /// Two players on one block is a supported state (`docs/vi.md`) — this
-    /// never refuses the open on that account. It only announces: when a
-    /// buffer is already bound to `target`, the returned state's `message`
-    /// names how many sessions hold it, the same status-line channel a bad
-    /// `:s` regex uses, so the caller can go back to the existing session or
-    /// shut it down instead of editing blind to it (Amy, 2026-08-19).
+    /// Two players on one block is a supported state, so this never refuses
+    /// the open on that account. When a buffer is already bound to `target`,
+    /// the returned state's `message` names how many sessions hold it, so the
+    /// caller can go back to the existing session or close it.
     pub fn open<S: AsRef<str>>(
         &mut self,
         paths: &[S],
@@ -884,7 +870,7 @@ impl EditorSessions {
     /// The most recent session `principal` opened whose argument list holds
     /// one of `paths`, and the first such path in `paths` order. Only that
     /// principal's sessions count: `vi` joins a person's own session and
-    /// never another player's (`docs/vi.md`, "The argument list").
+    /// never another player's.
     pub fn find_joinable<S: AsRef<str>>(
         &self,
         principal: PrincipalId,
@@ -965,10 +951,8 @@ impl EditorSessions {
         self.sessions.get_mut(&id).unwrap().buffer().unwrap().terminator
     }
 
-    /// Feed keys to a session, mirror the produced edits onto the kernel block,
-    /// and report the outcome. Every caller in this crate except
-    /// `Kernel::editor_keys_checked` wants the unrestricted case — this is
-    /// [`keys_checked`](Self::keys_checked) with `can_write: true`.
+    /// [`keys_checked`](Self::keys_checked) with `can_write: true`. Tests call
+    /// this; the kernel drives sessions through [`batch`](Self::batch).
     pub fn keys(
         &mut self,
         id: EditorSessionId,
@@ -979,15 +963,13 @@ impl EditorSessions {
         self.keys_checked(id, keys, blocks, actor, true)
     }
 
-    /// [`keys`](Self::keys), gated: a write intent in this batch (`ZZ`, or
-    /// `:w`/`:wq`/`:x` in the parsed command line) refuses when `can_write` is
-    /// false, vim's read-only-buffer shape (E45) — the buffer stays open and
-    /// dirty, nothing is checkpointed or quit, and the status line names the
-    /// missing capability. A plain edit or navigation batch is unaffected
-    /// either way; only a batch that would actually write is gated, and it is
-    /// gated here, at the point this state machine turns a write intent into
-    /// effect — not by scanning the raw key text beforehand. See
-    /// `docs/vi.md`.
+    /// Feed keys to a session, mirror the produced edits onto the kernel block,
+    /// and report the outcome. With `can_write` false, a write intent in the
+    /// batch (`ZZ`, or `:w`/`:wq`/`:x`) is refused in vim's read-only-buffer
+    /// shape (E45): the buffer stays open and dirty, nothing is checkpointed
+    /// or quit, and the status line names the missing capability. The gate
+    /// sits where this state machine turns a write intent into effect, not on
+    /// the raw key text, so plain edits and navigation pass either way.
     ///
     /// If the batch contained a `ZZ`/`ZQ` (which modalkit, owning the real mode,
     /// distinguishes from an inserted `ZZ`), the session is saved/discarded and
@@ -1149,11 +1131,9 @@ impl EditorSessions {
             }
         }
 
-        // A submitted `:`-line (`:w`/`:wq`/`:q!`/`:n`/…). A parsed batch runs in
-        // order; an unknown command or a bad `:s` regex (both arrive as
-        // `Some(Err)`) reports vim-style on the status line and keeps the session
-        // open — never errors the whole `editor_keys` call out from under the
-        // renderer (the front door would otherwise surface it as a hard failure).
+        // A submitted `:`-line. An unknown command or a bad `:s` regex (both
+        // arrive as `Some(Err)`) reports on the status line and keeps the
+        // session open; an `Err` from here would fail the caller's request.
         let mut outcome = match commands {
             Some(Ok(cmds)) => self.run_commands(id, cmds, blocks, actor, can_write)?,
             Some(Err(msg)) => {
@@ -1199,37 +1179,29 @@ impl EditorSessions {
         Ok(KeysOutcome::Updated(update))
     }
 
-    /// Act on a parsed `:`-command batch (`docs/vi.md` → *Command mode*). `Quit`
-    /// closes — refusing a dirty buffer without `!` (vim's E37 "No write since
-    /// last change", reported on the status line like every dialect-level
-    /// failure), and refusing while another file of the argument list is
-    /// dirty (vim's E162). Returns [`KeysOutcome::Closed`] if a `Quit` ran,
-    /// else [`KeysOutcome::Updated`]. The returned `saved` flag (true whenever
-    /// this batch ran a `Write`, including inside `:wq`/`:x`) is the kernel
-    /// layer's cue to flush a file-backed session.
+    /// Act on a parsed `:`-command batch. `Quit` closes. It refuses a dirty
+    /// buffer without `!` (vim's E37 "No write since last change", on the
+    /// status line like every dialect-level failure), and refuses while
+    /// another file of the argument list is dirty (vim's E162). Returns
+    /// [`KeysOutcome::Closed`] if a `Quit` ran, else [`KeysOutcome::Updated`].
+    /// The returned `saved` flag (true whenever this batch ran a `Write`,
+    /// including inside `:wq`/`:x`) is the kernel layer's cue to flush.
     ///
     /// **`Write` does not checkpoint by itself.** The checkpoint must not
-    /// advance until the write actually lands, and this pure registry has no
-    /// file cache to flush through — that lives in the kernel layer
-    /// (`Kernel::editor_keys`/`editor_save`), which flushes first and
-    /// checkpoints only on success (docs/file-buffers.md). A `Quit` in the
-    /// same batch (`:wq`/`:x`) is the one case that checkpoints
-    /// unconditionally: the session is about to be dropped, `quit`'s
-    /// rollback reads the checkpoint to know what to restore, and there is
-    /// no later kernel-layer moment left to defer to — deferring here would
-    /// let quit roll back the very edit `:wq` promised to keep. The disk
-    /// flush that follows in the kernel layer can still fail; that surfaces
-    /// as the existing session-lost hard error on `KeysOutcome::Closed`,
-    /// never a reverted edit.
+    /// advance until the write lands, and only the kernel layer
+    /// (`Kernel::editor_batch`) can flush; it checkpoints after a flush that
+    /// succeeded. A `Quit` in the same batch (`:wq`/`:x`) checkpoints
+    /// unconditionally: `quit`'s rollback reads the checkpoint to know what to
+    /// restore, so without this it would roll back the very edit `:wq`
+    /// promised to keep. If the kernel layer's flush then fails, the caller
+    /// gets an error and the text survives as a swap.
     ///
     /// **`Go` does not move here either.** It rides out on
     /// [`KeysUpdate::go`] so the kernel layer moves only after the batch's
     /// write landed (`:wn`), and can resolve a file not yet loaded.
     ///
-    /// `can_write: false` refuses the `Write` command outright — same
-    /// message and outcome shape as [`refuse_write`](Self::refuse_write) —
-    /// before it can set `write_requested` or advance anything, so a `:wq`
-    /// with no write capability never reaches `Quit` either.
+    /// With `can_write` false a `Write` ends the batch as
+    /// [`refuse_write`](Self::refuse_write), so a `:wq` never reaches `Quit`.
     fn run_commands(
         &mut self,
         id: EditorSessionId,
@@ -1244,13 +1216,6 @@ impl EditorSessions {
         let mut message = None;
         for cmd in commands {
             match cmd {
-                // `force` rides through to the returned `KeysUpdate` for the
-                // kernel layer's W12 changed-under-us guard
-                // (`FileDocumentCache::flush_one_guarded`,
-                // docs/file-buffers.md): a plain `:w` refuses when disk moved
-                // under the buffer since it was loaded, and `:w!` overrides
-                // that refusal. This pure registry has no file cache to check
-                // against — it only carries the bit.
                 CommandRequest::Write { force } => {
                     if !can_write {
                         return self.refuse_write(id);
@@ -1270,10 +1235,8 @@ impl EditorSessions {
                     return Ok(KeysOutcome::Updated(update));
                 }
                 CommandRequest::Quit { force } => {
-                    // A dialect-level refusal, not an RPC failure: ride the
-                    // status line (like E492) and keep the session open. A
-                    // hard error here never reaches the GUI and leaves the
-                    // renderer's `:`-strip showing the stale submitted line.
+                    // A dialect-level refusal, not an RPC failure: it rides the
+                    // status line (like E492) and the session stays open.
                     let refusal = if force {
                         None
                     } else if !write_requested && self.state(id)?.dirty {
@@ -1495,22 +1458,18 @@ impl EditorSessions {
     }
 
     /// Insert `text` at the session's *live* cursor — a paste, not
-    /// keystrokes (`docs/vi.md`: `editor_keys` reads `<` as the start of a
-    /// key token). A paste is synchronous — nothing runs between the caller
-    /// reading the cursor and this call — so
-    /// [`EditorCore::insert_at_cursor`] reads it itself.
+    /// keystrokes, which would read `<` as the start of a key token.
     ///
-    /// `EditorCore::insert_at_cursor` splices the buffer directly; it never
-    /// touches the vim state machine, so the session's mode is exactly what
-    /// it was before the paste — insert stays insert, normal stays normal.
+    /// [`EditorCore::insert_at_cursor`] splices the buffer directly and never
+    /// touches the vim state machine, so insert mode stays insert and normal
+    /// stays normal.
     ///
     /// Refuses while the `:` command line is open ([`PASTE_REFUSED_COMMAND_LINE`]):
     /// the buffer is left unchanged and the message rides the returned
-    /// state, the same dialect-level channel a bad `:s` regex uses — never
-    /// an RPC error the renderer can't display. Both renderers draw an open
-    /// `:` line in preference to the message, so a client that knows the
-    /// line is open refuses the paste itself with its own notice (the tui's
-    /// `paste_target`); this refusal is the backstop for one that does not.
+    /// state. A renderer draws an open `:` line in preference to the message,
+    /// so a client that knows the line is open refuses the paste itself with
+    /// its own notice (the tui's `paste_target`); this refusal is the backstop
+    /// for one that does not.
     pub fn insert_at_cursor(
         &mut self,
         id: EditorSessionId,
@@ -1540,17 +1499,15 @@ impl EditorSessions {
         self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?.state()
     }
 
-    /// The current path of a session, or `None` if no such session. Captured
-    /// before a `ZZ`/`ZQ` (which drops the session) so the caller can
-    /// invalidate the file cache for it afterward.
+    /// The current path of a session, or `None` if no such session.
     pub fn session_path(&self, id: EditorSessionId) -> Option<String> {
         self.sessions.get(&id).map(|s| s.path().to_string())
     }
 
-    /// `ZZ` — checkpoint the current buffer as saved, returning the now-clean
-    /// state. The kernel layer (which holds the file-document cache this pure
-    /// session registry does not) flushes it to disk after this call — see
-    /// `Kernel::editor_save`/`Kernel::editor_keys`.
+    /// Checkpoint the current buffer as saved, returning the now-clean state.
+    /// `ZZ` and `:wq` call this before they close the session; the kernel
+    /// layer flushes to disk afterward. A write that leaves the session open
+    /// flushes first and then calls [`save_at`](Self::save_at).
     pub fn save(&mut self, id: EditorSessionId) -> Result<EditorState, String> {
         let (_, index) = self.current_file(id)?;
         self.save_at(id, index)
@@ -1578,8 +1535,7 @@ impl EditorSessions {
     /// or a peer's write merged in since the checkpoint ([`Buffer::peer_wrote`]),
     /// the merged text is shared work — rolling it back would clobber them. A
     /// shared-session `ZQ` therefore just quits *this* player out of the doc
-    /// and leaves the block's merged truth for the others (Amy, 2026-07-07;
-    /// `docs/vi.md` → Rollback).
+    /// and leaves the block's merged truth for the others.
     ///
     /// Remove the session only after every rollback succeeds. On failure,
     /// callers retain both the session and its file-cache pins so the player
@@ -1643,10 +1599,9 @@ impl EditorSessions {
         self.sessions.contains_key(&id)
     }
 
-    /// A census of every open session — `kj vi list`'s data. A session
-    /// whose opener walked away (a model that opened and never quit, a dead
-    /// headless driver) is otherwise invisible and immortal; this makes it
-    /// visible. No GC/eviction here — observability first, judgment later.
+    /// A census of every open session — `kj vi list`'s data. Nothing evicts a
+    /// session whose opener walked away (a model that never quit, a dead
+    /// headless driver), so this is how one is found.
     /// Sorted by session id ascending (open order).
     pub fn list(&self) -> Vec<EditorSessionInfo> {
         let mut out: Vec<EditorSessionInfo> = self
@@ -1687,8 +1642,7 @@ impl EditorSessions {
 /// (there is no command-bar dialog UI in the kernel), so it carries no
 /// thread-affine state. Every access is serialized through the kernel's mutex
 /// (one thread touches a session at a time); the only thread crossing is the
-/// lock handoff, which moves plain data. This mirrors the app's documented
-/// `unsafe impl Send for VimMachineResource`.
+/// lock handoff, which moves plain data.
 pub struct SendSessions(pub EditorSessions);
 
 // SAFETY: see the type doc above — no thread-affine state; access is serialized.
@@ -1773,8 +1727,7 @@ fn block_text(blocks: &SharedBlockStore, target: &EditorTarget) -> Result<String
 
 #[cfg(test)]
 mod session_tests {
-    //! e2e editor-session lifecycle against a live block store. No GUI: drives
-    //! the same surface the app/model/test all share (vi.md test layer 2).
+    //! Editor-session lifecycle against a live block store, headless.
     use super::*;
     use crate::block_store::shared_block_store_with_db;
     use crate::kernel_db::KernelDb;
@@ -1785,12 +1738,11 @@ mod session_tests {
 
     const RC_PATH: &str = "/config/rc/coder/create/S00.kai";
 
-    /// A block store seeded with one file loaded through an ordinary
-    /// `LocalBackend` mount over a tempdir — the production shape for
-    /// `/config/rc` (`docs/config-namespace.md`) — plus the resolved editor
-    /// target for it. The tempdir is dropped before this returns: resolution
-    /// loads the content into the block store once, and every session
-    /// operation after that reads/writes the block directly, never the file.
+    /// A block store seeded with one file loaded through a `LocalBackend`
+    /// mount over a tempdir — the production shape for `/config/rc` — plus the
+    /// resolved editor target for it. The tempdir is dropped before this
+    /// returns: resolution loads the content into the block store once, and
+    /// every session operation after that uses the block, never the file.
     async fn seeded(initial: &[u8]) -> (SharedBlockStore, EditorTarget) {
         let creator = PrincipalId::system();
         let db = Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()));
@@ -1929,21 +1881,13 @@ mod session_tests {
         assert_eq!(block_text(&blocks, &target).unwrap(), "ZZ");
     }
 
-    /// BUG 1 regression (kaibo review of `d45e0484`/`4369bd77`/`f02f3688`):
-    /// `quit` used to remove the session from the registry *before*
-    /// attempting the rollback, so a rollback failure (`block_text`/
-    /// `edit_text` erroring) returned `Err` with the session already gone.
-    /// Both `Kernel` callers (`editor_keys_checked`, `editor_quit`)
-    /// propagate that `Err` with `?` before ever reaching their `unpin` —
-    /// the file-cache pin taken at open leaked for the kernel's lifetime,
-    /// with no session left to release it and no way to retry.
+    /// `quit` removes the session only after every rollback succeeded. Both
+    /// `Kernel` close paths return its `Err` before they unpin, so a session
+    /// dropped first would leak its file-cache pin with nothing left to retry.
     ///
-    /// Forces the rollback to fail by deleting the target's document out
-    /// from under the session (`block_text`'s `blocks.get(target.context_id)`
-    /// then fails) — a `mocked store error` would work the same way, this is
-    /// just the simplest failure this pure registry can construct without a
-    /// mock. Falsify by reverting to `self.sessions.remove(&id)` at the top
-    /// of `quit`, before the rollback.
+    /// Forces the failure by deleting the target's document out from under the
+    /// session. Falsified by removing the session at the top of `quit`, before
+    /// the rollback.
     #[tokio::test]
     async fn quit_keeps_the_session_when_rollback_fails_instead_of_leaking_it() {
         let (blocks, target) = seeded(b"hello").await;
@@ -1965,15 +1909,8 @@ mod session_tests {
             "must be the block_text failure, got: {err}"
         );
 
-        // The session must still be open — the P1 fix. The old code removed
-        // it unconditionally before attempting the rollback, so a caller
-        // holding a pin on this session's target (`Kernel::editor_open_as`)
-        // would leak it forever: the session was gone (nothing left to call
-        // `unpin`), and `Kernel::editor_quit`/`editor_keys_checked` both
-        // propagate this `Err` via `?` before reaching their own `unpin`
-        // call. A session that's still open here is a session a caller can
-        // still see (`kj vi list`), still holds its rightful pin, and
-        // can still be retried or otherwise resolved — not an orphan.
+        // A session that is still open is visible in `kj vi list`, holds its
+        // pin and can be retried.
         assert!(
             sessions.is_open(id),
             "a failed rollback must not drop the session out from under an \
@@ -2022,9 +1959,7 @@ mod session_tests {
     #[tokio::test]
     async fn paste_ending_in_newline_at_the_tail_does_not_double_the_terminator() {
         // A paste whose own text ends in `\n`, landing exactly at the end of a
-        // block that already ends in `\n`, must not stack a second terminator
-        // (docs/issues.md, "A paste ending in a newline at a newline-terminated
-        // block's end doubles the terminator").
+        // block that already ends in `\n`, must not stack a second terminator.
         let (blocks, target) = seeded(b"end\n").await;
         let mut sessions = EditorSessions::new();
         let (id, st) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
@@ -2082,8 +2017,8 @@ mod session_tests {
 
     #[tokio::test]
     async fn paste_with_no_trailing_newline_at_the_tail_keeps_the_terminator() {
-        // The other side of the same fix: an insert that does not supply its
-        // own terminator must not eat the block's existing one.
+        // An insert that does not supply its own terminator must not eat the
+        // block's existing one.
         let (blocks, target) = seeded(b"end\n").await;
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
@@ -2261,9 +2196,9 @@ mod session_tests {
 
     #[tokio::test]
     async fn zq_with_a_live_sibling_detaches_without_rollback() {
-        // Amy's shared-session semantics (2026-07-07): ZQ quits THIS player out
-        // of the doc and leaves the others going. A's own unsaved edit stays in
-        // the merged truth — no rollback yanks the block out from under B.
+        // ZQ quits this player out of the doc and leaves the others going. A's
+        // own unsaved edit stays in the merged truth — no rollback yanks the
+        // block out from under B.
         let (blocks, target) = seeded(b"hello").await;
         let mut sessions = EditorSessions::new();
         let (a, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
@@ -2348,12 +2283,12 @@ mod session_tests {
         assert!(err.contains("no such session"), "got: {err}");
     }
 
-    // ── `:` command mode (Slice 3) ───────────────────────────────────────────
+    // ── `:` command mode ─────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn colon_wq_saves_and_closes() {
-        // `:wq` is the muscle-memory twin of `ZZ` — save the edit, drop the
-        // session, keep the change on the block.
+        // `:wq` acts as `ZZ`: save the edit, drop the session, keep the change
+        // on the block.
         let (blocks, target) = seeded(b"hello").await;
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
@@ -2370,10 +2305,8 @@ mod session_tests {
 
     #[tokio::test]
     async fn colon_q_refuses_a_dirty_buffer_on_the_status_line() {
-        // Plain `:q` on unsaved changes refuses (vim's E37 "No write since last
-        // change") — reported on the STATUS LINE like E492, not as an RPC error:
-        // a hard error never reaches the GUI, and with no state push the
-        // renderer's `:`-strip kept showing the stale submitted `:q`.
+        // Plain `:q` on unsaved changes refuses (vim's E37) on the status line
+        // like E492, not as an RPC error.
         let (blocks, target) = seeded(b"hello").await;
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
@@ -2419,12 +2352,10 @@ mod session_tests {
 
     #[tokio::test]
     async fn colon_w_defers_the_checkpoint_to_the_kernel_layer() {
-        // At this pure `EditorSessions` level, `:w` mirrors the edit and
-        // reports `saved: true` (the kernel layer's cue to flush), but does
-        // NOT itself advance the checkpoint — that happens only once the
-        // kernel layer's flush to disk (`Kernel::editor_keys`) actually
-        // lands (docs/file-buffers.md). `save` is what a successful flush
-        // calls to clear dirty.
+        // In `EditorSessions` alone, `:w` mirrors the edit and reports
+        // `saved: true` (the kernel layer's cue to flush), but does NOT advance
+        // the checkpoint: the kernel layer (`Kernel::editor_batch`) does that
+        // once its flush lands. `save` stands in for that call here.
         let (blocks, target) = seeded(b"hello").await;
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
@@ -2453,8 +2384,7 @@ mod session_tests {
     #[tokio::test]
     async fn unknown_colon_command_reports_on_the_status_line() {
         // vim's E492: an unknown `:command` shows on the status line and the
-        // session stays put — it does NOT error `editor_keys` (which the front
-        // door would surface as a hard failure, popping the editor).
+        // session stays open — it does NOT fail the whole key batch.
         let (blocks, target) = seeded(b"hello").await;
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
@@ -2600,12 +2530,9 @@ mod session_tests {
 
     #[tokio::test]
     async fn list_censuses_every_open_session_by_id_dirty_and_opener() {
-        // `kj vi list`'s data source: a leaked session (an opener who
-        // walked away) must show up here, since there is no other way to see
-        // it. Two sessions on the same block, only one dirtied — and without
-        // a reconcile the sibling's own buffer stays untouched (that's the
-        // reconcile-is-a-separate-step invariant `reconcile_skips_self_write_
-        // and_merges_a_sibling` covers; here we're only checking `list()`).
+        // Two sessions on the same block, only one dirtied. Without a
+        // reconcile the sibling's own buffer stays untouched
+        // (`reconcile_skips_self_write_and_merges_a_sibling` covers that step).
         let (blocks, target) = seeded(b"hello").await;
         let mut sessions = EditorSessions::new();
         let (a, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
@@ -2654,11 +2581,9 @@ mod session_tests {
 
     #[tokio::test]
     async fn open_on_a_path_with_an_existing_session_announces_it() {
-        // Amy, 2026-08-19: "like vim it should detect that and tell me, so I
-        // can go back to the other one or shut it down." The second open still
-        // succeeds — two players on one block is a supported state
-        // (docs/vi.md) — but it must tell the caller another session already
-        // holds the target.
+        // Two players on one block is a supported state, so the second open
+        // succeeds — but it must tell the caller another session already holds
+        // the target, so they can go back to it or close it.
         let (blocks, target) = seeded(b"hello").await;
         let mut sessions = EditorSessions::new();
         let (_first, st1) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();

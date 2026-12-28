@@ -24,7 +24,7 @@
 //!   • `drive`/`fork`/`drift`/`transport`/`cc`/`listen`/`render`/`operator`/`editor`
 //!     — kj verb authorities (escalation-relevant kj subcommands; explicit,
 //!     NOT implied by `*`) — `editor` gates a write through `kj vi`
-//!     (docs/vi.md), `listen`/`render` gate music observation/rendering
+//!     (`:w`, `ZZ`, `save`), `listen`/`render` gate music observation/rendering
 //!
 //! Semantics: **deny-by-default** — a context with no binding grants nothing.
 //! The rc `create`/`fork` lifecycle assigns the initial loadout (broad roles

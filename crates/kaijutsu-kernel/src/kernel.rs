@@ -2380,7 +2380,7 @@ impl Kernel {
         Ok(EditorKeysReply { state, yank })
     }
 
-    /// One key batch of [`editor_keys_checked`](Self::editor_keys_checked):
+    /// One key batch of [`editor_keys_run`](Self::editor_keys_run):
     /// feed it, mark the swap row, flush a write, and close.
     async fn editor_batch(
         &self,
@@ -2518,8 +2518,8 @@ impl Kernel {
     }
 
     /// Paste ingress (`editorInsert`, `kj vi insert`): the opener check
-    /// ([`require_editor_opener`](Self::require_editor_opener)), then
-    /// [`editor_insert_unchecked`](Self::editor_insert_unchecked).
+    /// ([`require_editor_opener`](Self::require_editor_opener)), then the
+    /// insert.
     pub fn editor_insert(
         &self,
         id: crate::editor::EditorSessionId,
@@ -2958,7 +2958,7 @@ impl Kernel {
         });
     }
 
-    /// Open `paths` and signal app renderers to display the session.
+    /// Open `paths` and signal the opener's renderers to display the session.
     pub async fn editor_open_signaled(
         &self,
         paths: &[String],
@@ -3456,10 +3456,10 @@ mod tests {
         assert_eq!(kernel.editor_state(id).unwrap().text, "hello");
     }
 
-    // ── The gap: the editor never touched the file-document cache ───────────
-    // (docs/file-buffers.md). These cover the fix: an edit to a file-backed
-    // session records the durable swap marker, and `:w`/`:wq`/`ZZ` flush to
-    // disk through the same cache every other writer uses.
+    // ── Writes go through the file-document cache ───────────────────────────
+    // An edit to a file-backed session records the durable swap marker, and
+    // `:w`/`:wq`/`ZZ` flush to disk through the cache every other writer uses
+    // (`docs/input.md`, "File buffers and swap recovery").
 
     /// Mount an ordinary `MemoryBackend` so `resolve_editor_target` routes
     /// through `FileDocumentCache::try_get_or_load`, same as every other
@@ -3856,10 +3856,8 @@ mod tests {
             "precondition: the edit must have recorded a swap row"
         );
 
-        // `kj swap ack` flushes whatever the cache entry currently holds and
-        // clears the row — same primitive, called directly rather than
-        // through the `kj` verb, exactly as the existing `editor_quit`
-        // fix's doc comment already names.
+        // An unforced flush of what the entry holds, as `kj swap ack` does; it
+        // clears the row.
         kernel
             .file_cache()
             .flush_one_guarded("/mem/note.txt", false)
@@ -4190,8 +4188,8 @@ mod tests {
         kernel.editor_keys(id, "iX<Esc>", kaijutsu_types::PrincipalId::system()).await.unwrap();
         let st = kernel.editor_keys(id, ":w<CR>", kaijutsu_types::PrincipalId::system()).await.unwrap();
 
-        // The pin (not a fallback reload) is the fix: `:w` must succeed
-        // outright, never merely fail loud instead of silently no-op'ing.
+        // The pin keeps the entry, so `:w` succeeds outright; a refusal that
+        // reports the missing entry is not enough.
         assert!(
             !st.dirty,
             "the session's cache entry must survive eviction pressure from \
@@ -4264,9 +4262,7 @@ mod tests {
             .expect_err("quit must fail when the rollback can't read the block");
         assert!(err.contains("not found"), "got: {err}");
 
-        // Session side: still open, still answers `editor_state` — not the
-        // "no such session" a leaked-pin caller would get after the old
-        // unconditional removal.
+        // The session is still open and still answers `editor_state`.
         assert!(
             kernel.editor_state(id).is_ok(),
             "a failed quit must not drop the session — that's how the pin \
