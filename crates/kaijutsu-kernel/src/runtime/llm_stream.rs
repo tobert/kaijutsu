@@ -855,6 +855,10 @@ pub(super) async fn spawn_admitted_turn(
             return Err(format!("Could not read this context's performer: {e}. The turn was stopped."));
         }
     };
+    let loadable_tools = kernel_arc.loadable_tools(context_id).await.map_err(|e| {
+        tracing::error!("loadable tools read failed for context {context_id}: {e}");
+        format!("Could not read this context's binding: {e}. The turn was stopped.")
+    })?;
     let situational = crate::SituationalContext {
         context_id: Some(context_id),
         context_label: ctx_label,
@@ -863,6 +867,7 @@ pub(super) async fn spawn_admitted_turn(
         model: Some(model_name.clone()),
         performer: Some(performer.clone()),
         supervisor,
+        loadable_tools,
     };
     let rc_sections = match crate::read_system_prompt_sections(&documents, context_id) {
         Ok(sections) => sections,

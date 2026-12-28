@@ -4097,3 +4097,6 @@ async fn an_early_close_inside_a_hosted_call_is_not_resent() {
     assert!(matches!(event, TurnFlow::Failed { .. }), "{event:?}");
     assert_eq!(requests, 1);
 }
+
+/// The `<loadable-tools>` element of the system prompt.
+mod loadable_tools;

@@ -382,7 +382,7 @@ async fn validate(kernel: &Arc<Kernel>, specs: &[ContextMcpServerSpec]) -> Resul
         .collect();
     for spec in specs {
         let name = spec.name.as_str();
-        if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+        if !super::server_name_usable(name) {
             return Err(ContextMcpError::Invalid(format!(
                 "MCP server name {name:?} is not usable: it must be non-empty, \
                  without surrounding whitespace or control characters"

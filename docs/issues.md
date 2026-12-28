@@ -74,7 +74,8 @@ ships (move lasting narrative to [devlog.md](devlog.md)).
 
 ## Tools, shell, and remote execution
 
-- **`docs/tools.md` S3–S6:** bound-instance system-prompt summary (rest of S3); Anthropic `defer_loading`/`tool_addition` (S4); OpenAI Responses `additional_tools` (S5); embedding rerank (S6); `ToolChanged` live update.
+- **`<loadable-tools>` and the `mcp.toml` reconcile:** offline `kaijutsu-server kj` never reconciles, so its line has no server descriptions and `*` names no external server, unlike the running kernel (`offline.rs`); two overlapping reconciles are not ordered, so the older file's catalog and failure list can win (`mcp/external_registry.rs`).
+- **`docs/tools.md` S4–S6:** Anthropic `defer_loading`/`tool_addition` (S4); OpenAI Responses `additional_tools` (S5); embedding rerank (S6); `ToolChanged` live update.
 - **Tool search recall.** Four of 25 fixture phrasings miss the top five (`KNOWN_MISSES` in `mcp/tool_rank.rs`), mostly because the task's words are not in the tool's text. Measure on a real server's tools before S6.
 - **`tool_search` lists tools as the performer; turns and `kj tool` list them as the requester.** A `ListTools` hook with `match_principal` can make them disagree, so a printed `kj tool load` can name a tool that `kj tool load` refuses.
 - **A bound tool whose visible name collides is dropped.** `apply_resolutions` (`mcp/binding.rs`) skips the second of two names that clean alike, and `kj tool show|load '<instance>:<tool>'` then says it is not bound.

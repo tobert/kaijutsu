@@ -1134,6 +1134,30 @@ impl Kernel {
         Ok(visible)
     }
 
+    /// The `<loadable-tools>` entries for `context_id`: the instances it is
+    /// bound to ([`crate::mcp::Broker::loadable_instances`]), each external
+    /// one with its `mcp.toml` description. A turn and `kj context prompt`
+    /// both use this.
+    ///
+    /// External servers and descriptions are those the last reconcile of
+    /// `mcp.toml` accepted; an edit shows after `kj mcp reload`. A failed
+    /// binding read is an error.
+    pub(crate) async fn loadable_tools(
+        &self,
+        context_id: kaijutsu_types::ContextId,
+    ) -> crate::mcp::McpResult<Vec<crate::llm::LoadableInstance>> {
+        let mut configured = self.broker.external_mcp_catalog().await;
+        let names: Vec<String> = configured.keys().cloned().collect();
+        let instances = self.broker.loadable_instances(context_id, names).await?;
+        Ok(instances.into_iter()
+            .map(|instance| {
+                let description = instance.strip_prefix("external.")
+                    .and_then(|name| configured.remove(name).flatten());
+                crate::llm::LoadableInstance { instance, description }
+            })
+            .collect())
+    }
+
     /// Register builtin virtual MCP servers on the broker (idempotent).
     pub async fn register_builtin_mcp_servers(
         &self,

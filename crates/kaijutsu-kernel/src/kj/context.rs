@@ -1268,6 +1268,10 @@ impl KjDispatcher {
             )),
         };
 
+        let loadable_tools = match self.kernel().loadable_tools(target_id).await {
+            Ok(found) => found,
+            Err(e) => return KjResult::Err(format!("kj context prompt: binding: {e}")),
+        };
         let situational = crate::llm::SituationalContext {
             context_id: Some(target_id),
             context_label: ctx_label.clone(),
@@ -1276,6 +1280,7 @@ impl KjDispatcher {
             model: resolved_model.clone(),
             performer,
             supervisor,
+            loadable_tools,
         };
         let prompt = crate::llm::build_system_prompt(&situational, &rc_sections);
 

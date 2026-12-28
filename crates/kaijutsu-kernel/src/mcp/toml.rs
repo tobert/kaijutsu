@@ -41,7 +41,7 @@
 //! down. Sources resolve here, at load — a running server keeps the
 //! environment it was spawned with, exactly as it does for a literal.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::oauth::{McpOAuthConfig, RESERVED_AUTH_PARAMS};
 use super::servers::external::{DEFAULT_UNIX_SOCKET_URL, McpServerConfig, McpTransport};
@@ -67,7 +67,14 @@ pub struct McpConfigLoad {
     /// showing up as a failed server (CLAUDE.md: silent fallbacks are a
     /// mistake).
     pub invalid: Vec<InvalidServer>,
+    /// What the file configures, for the system prompt: each enabled entry
+    /// with a usable name, shape and `description`. An entry whose `env`,
+    /// `headers` or `oauth` value is refused or does not resolve is here too.
+    pub catalog: ServerCatalog,
 }
+
+/// External server names, each with its `description`.
+pub type ServerCatalog = BTreeMap<String, Option<String>>;
 
 /// One entry from `mcp.toml` that failed to parse semantically (missing
 /// `command`, unrecognized `transport`, …) — the structured (name, reason)
@@ -129,11 +136,37 @@ mod toml_types {
         #[serde(default)]
         pub call_timeout_ms: Option<u64>,
 
+        /// What the server is for, shown to models bound to it.
+        #[serde(default)]
+        pub description: Option<String>,
+
         /// Raw: `true`/`false`, or a `[servers.X.oauth]` table.
         /// `parse_oauth` interprets it.
         #[serde(default)]
         pub oauth: Option<toml::Value>,
     }
+}
+
+/// The longest `description` a server entry may carry, in chars.
+const DESCRIPTION_MAX_CHARS: usize = 120;
+
+/// A `description` is one short line of the system prompt.
+fn check_description(description: &str) -> Result<(), String> {
+    if description.trim().is_empty() {
+        Err("'description' is empty".to_string())
+    } else if description.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        Err("'description' must be one line without control characters".to_string())
+    } else if description.chars().count() > DESCRIPTION_MAX_CHARS {
+        Err(format!("'description' is over {DESCRIPTION_MAX_CHARS} characters"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `name` can name an MCP server: it is written into instance ids,
+/// refusals and the system prompt.
+pub(crate) fn server_name_usable(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
 }
 
 fn default_true() -> bool {
@@ -159,10 +192,20 @@ pub fn load_mcp_config_toml(content: &str) -> Result<McpConfigLoad, String> {
     let mut servers = Vec::new();
     let mut warnings = Vec::new();
     let mut invalid = Vec::new();
+    let mut catalog = ServerCatalog::new();
 
     for name in names {
         let srv = &raw.servers[name];
         if !srv.enabled {
+            continue;
+        }
+
+        if !server_name_usable(name) {
+            let reason = "the server name must be non-empty, without surrounding whitespace or \
+                          control characters"
+                .to_string();
+            warnings.push(format!("server {name:?}: {reason} — skipped"));
+            invalid.push(InvalidServer { name: name.clone(), reason });
             continue;
         }
 
@@ -245,6 +288,15 @@ pub fn load_mcp_config_toml(content: &str) -> Result<McpConfigLoad, String> {
             continue;
         }
 
+        if let Some(Err(reason)) = srv.description.as_deref().map(check_description) {
+            warnings.push(format!("server '{name}': {reason} — skipped"));
+            invalid.push(InvalidServer { name: name.clone(), reason });
+            continue;
+        }
+
+        // Before any value resolves: a missing secret keeps the server named.
+        catalog.insert(name.clone(), srv.description.as_deref().map(|d| d.trim().to_string()));
+
         // `oauth` first: its transport and header-conflict checks are
         // structural, like the misplaced-field check above.
         let resolved = parse_oauth(&transport, srv).and_then(|oauth| {
@@ -287,7 +339,7 @@ pub fn load_mcp_config_toml(content: &str) -> Result<McpConfigLoad, String> {
         });
     }
 
-    Ok(McpConfigLoad { servers, warnings, invalid })
+    Ok(McpConfigLoad { servers, warnings, invalid, catalog })
 }
 
 /// Keys a `[servers.X.oauth]` table may hold.
@@ -913,6 +965,60 @@ call_timeout_ms = 900000
 "##;
         let load = load_mcp_config_toml(toml).unwrap();
         assert_eq!(load.servers[0].call_timeout, Some(Duration::from_millis(900_000)));
+    }
+
+    #[test]
+    fn the_catalog_names_what_is_configured() {
+        let toml = r#"
+[servers.a]
+command = "a"
+description = " issues and sprints "
+[servers.b]
+command = "b"
+[servers.c]
+command = "c"
+enabled = false
+[servers.d]
+command = "d"
+env.KEY = { file = "/nonexistent/key" }
+description = "kept without its secret"
+[servers.e]
+transport = "carrier pigeon"
+[servers.f]
+"#;
+        let load = load_mcp_config_toml(toml).unwrap();
+        assert_eq!(load.catalog.into_iter().collect::<Vec<_>>(), vec![
+            ("a".to_string(), Some("issues and sprints".to_string())),
+            ("b".to_string(), None),
+            ("d".to_string(), Some("kept without its secret".to_string())),
+        ]);
+    }
+
+    #[test]
+    fn an_unusable_server_name_fails_its_server() {
+        for bad in ["", " a", "a ", "two\\nlines", "bell\\u0007"] {
+            let toml = format!("[servers.\"{bad}\"]\ncommand = \"a\"\n[servers.ok]\ncommand = \"ok\"\n");
+            let load = load_mcp_config_toml(&toml).unwrap();
+            assert_eq!(load.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["ok"], "{bad:?}");
+            assert_eq!(load.catalog.keys().collect::<Vec<_>>(), ["ok"], "{bad:?}");
+            assert_eq!(load.invalid.len(), 1, "{bad:?}");
+            assert!(load.invalid[0].reason.contains("server name"), "{bad:?}: {}", load.invalid[0].reason);
+        }
+    }
+
+    #[test]
+    fn an_unusable_description_fails_its_server() {
+        let long = "x".repeat(121);
+        for bad in ["", "   ", "two\\nlines", "bell\\u0007", "sep\\u2028", long.as_str()] {
+            let toml = format!("[servers.a]\ncommand = \"a\"\ndescription = \"{bad}\"\n[servers.ok]\ncommand = \"ok\"\n");
+            let load = load_mcp_config_toml(&toml).unwrap();
+            assert_eq!(load.servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["ok"], "{bad:?}");
+            assert_eq!(load.invalid.len(), 1, "{bad:?}");
+            assert!(load.invalid[0].reason.contains("'description'"), "{bad:?}: {}", load.invalid[0].reason);
+            assert!(!load.catalog.contains_key("a"), "{bad:?}");
+        }
+        let at_limit = format!("[servers.a]\ncommand = \"a\"\ndescription = \"{}\"\n", "é".repeat(120));
+        assert!(load_mcp_config_toml(&at_limit).unwrap().invalid.is_empty());
     }
 
     #[test]

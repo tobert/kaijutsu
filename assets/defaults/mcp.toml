@@ -5,6 +5,12 @@
 #
 # Server fields:
 #   enabled         - Whether to launch this server (default: true)
+#   description     - A few words on what the server is for, at most 120
+#                     characters on one line. Models bound to the server read
+#                     it in their system prompt, so they know to search it
+#                     (`description = "issues and sprints"`).
+#                     An empty, multi-line or longer one stops the server
+#                     from loading; `kj mcp list` shows why.
 #   transport       - "stdio" (default) or "streamable_http"
 #   command         - Executable path (stdio only)
 #   args            - Arguments array (stdio only)

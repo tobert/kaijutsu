@@ -6,7 +6,7 @@ use crate::runtime::embedded_kaish::EmbeddedKaish;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use kaijutsu_types::{AskRef, BlockId, ContextId, NotificationPayload, RefusalKind, ResourcePayload};
 use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
@@ -326,6 +326,9 @@ pub struct Broker {
     /// `(server name, error)` from the most recent external-MCP reconcile pass;
     /// `None` before the first reconcile. Queryable via `kj mcp list`.
     external_mcp_failures: RwLock<Option<Vec<(String, String)>>>,
+    /// The servers `mcp.toml` configured at the last reconcile that parsed
+    /// it; empty before the first.
+    external_mcp_catalog: RwLock<super::ServerCatalog>,
     /// Runs between `list_visible_tools` reading a binding and writing its
     /// sticky names, so a test can land a write in that window.
     #[cfg(test)]
@@ -471,6 +474,7 @@ impl Broker {
             kj_dispatcher: RwLock::new(None),
             enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
             external_mcp_failures: RwLock::new(None),
+            external_mcp_catalog: RwLock::new(Default::default()),
             #[cfg(test)]
             sticky_write_hook: std::sync::Mutex::new(None),
         }
@@ -890,6 +894,14 @@ impl Broker {
     /// Failures from the most recent external-MCP reconcile pass (`None` if none has run yet).
     pub async fn external_mcp_failures(&self) -> Option<Vec<(String, String)>> {
         self.external_mcp_failures.read().await.clone()
+    }
+
+    pub(crate) async fn set_external_mcp_catalog(&self, catalog: super::ServerCatalog) {
+        *self.external_mcp_catalog.write().await = catalog;
+    }
+
+    pub(crate) async fn external_mcp_catalog(&self) -> super::ServerCatalog {
+        self.external_mcp_catalog.read().await.clone()
     }
 
     /// Snapshot registered instances so callers can call `list_tools` without holding the lock.
@@ -1689,13 +1701,7 @@ impl Broker {
         };
         for server in servers {
             let instance = server.instance_id().as_str();
-            if bound
-                && !matches!(
-                    instance,
-                    "builtin.shell" | "builtin.shell_readonly" | "builtin.file"
-                )
-                && !Self::bound_control(instance)
-            {
+            if bound && !Self::offered_remotely(instance) {
                 continue;
             }
             let mut tools = server.list_tools(ctx).await?;
@@ -1788,6 +1794,47 @@ impl Broker {
         // Sorted by visible name to preserve provider prompt prefix caches across restarts.
         out.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(out)
+    }
+
+    /// The instances `context_id` is bound to and may call, by id: the
+    /// `<loadable-tools>` line. Empty when the context cannot run `shell`,
+    /// which is how a model searches them.
+    ///
+    /// Read from the binding, not from which servers are up, so a server
+    /// arriving or leaving does not change it. `*` covers the registered
+    /// instances that are not external, and the `external` server names
+    /// given.
+    pub(crate) async fn loadable_instances(
+        &self,
+        context_id: ContextId,
+        external: impl IntoIterator<Item = String>,
+    ) -> McpResult<BTreeSet<String>> {
+        let binding = self.binding_checked(&context_id).await?;
+        let shell = InstanceId::new(crate::mcp::servers::ShellServer::INSTANCE);
+        if !binding.allows_tool(&shell, "shell") {
+            return Ok(BTreeSet::new());
+        }
+        let mut candidates: BTreeSet<InstanceId> = binding.candidate_instances().into_iter().collect();
+        if binding.all_instances {
+            candidates.extend(self.instances.read().await.keys()
+                .filter(|id| !id.as_str().starts_with("external."))
+                .cloned());
+            candidates.extend(external.into_iter().map(|name| InstanceId::new(format!("external.{name}"))));
+        }
+        let remote = self.execution_binding(context_id).await?.is_some();
+        Ok(candidates.into_iter()
+            .filter(|id| !remote || Self::offered_remotely(id.as_str()))
+            // A grant of single tools names their instance.
+            .filter(|id| binding.is_allowed(id)
+                || binding.allowed_tools.iter().any(|(i, tool)| i == id && binding.allows_tool(i, tool)))
+            .map(|id| id.as_str().to_string())
+            .collect())
+    }
+
+    /// The instances a context bound to a remote workspace is offered.
+    fn offered_remotely(instance: &str) -> bool {
+        matches!(instance, "builtin.shell" | "builtin.shell_readonly" | "builtin.file")
+            || Self::bound_control(instance)
     }
 
     fn bound_control(instance: &str) -> bool {
@@ -6305,6 +6352,7 @@ mod tests {
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
                 db: RwLock::new(None),
                 external_mcp_failures: RwLock::new(None),
+                external_mcp_catalog: RwLock::new(Default::default()),
                 sticky_write_hook: std::sync::Mutex::new(None),
             }
         });
@@ -6641,6 +6689,7 @@ mod tests {
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
                 db: RwLock::new(None),
                 external_mcp_failures: RwLock::new(None),
+                external_mcp_catalog: RwLock::new(Default::default()),
                 sticky_write_hook: std::sync::Mutex::new(None),
             }
         });
@@ -9253,6 +9302,7 @@ mod tests {
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
                 db: RwLock::new(None),
                 external_mcp_failures: RwLock::new(None),
+                external_mcp_catalog: RwLock::new(Default::default()),
                 sticky_write_hook: std::sync::Mutex::new(None),
             }
         });

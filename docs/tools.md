@@ -31,6 +31,23 @@ each request (`kj tool list --loaded`). Binding never implies loading.
   `kj tool load` command for the hits not yet loaded. It matches whole words,
   not meanings: a hand-written fixture of 300 tools pins which task phrasings
   miss the top five.
+- **Bound-instance line (`<loadable-tools>`):** `<situation>` carries one
+  line naming every instance the context is bound to, loaded or not:
+  `<loadable-tools find="kj tool search">builtin.file, external.jira (issues,
+  sprints)</loadable-tools>`. It is present when the context can run `shell`
+  and absent otherwise. It reads the effective binding
+  (`Kernel::loadable_tools`), not the running servers, so loading a tool or a
+  server going down leaves it unchanged. Names are sorted. Built-in instances
+  are named alone; an external server adds its `description` from `mcp.toml`
+  (at most 120 characters, one line), never text the server supplies.
+  Descriptions, and the external names a `*` covers, are the ones the last
+  reconcile of `mcp.toml` accepted, so an edit shows after `kj mcp reload`, and
+  a file that does not parse keeps the previous ones. A server granted by name
+  stays on the line after it leaves the file. A server that failed to connect or
+  resolve a secret is still named. Under `*` it names the built-in instances
+  `*` covers and those configured servers. `kj tool search` cannot find the
+  tools of a server that is down. A `ListTools` hook that hides tools does
+  not change the line.
 - **Measurement (S0):** `llm/request_dump.rs` logs tool count and serialized
   `tool_bytes` on every `llm request` line and dump header.
 
@@ -48,10 +65,9 @@ bound tools on it). Loading an already-loaded tool is a no-op. `show` prints
 one tool's full description and input schema without loading it, and refuses an
 instance that has several.
 
-## Unbuilt slices (S3–S6)
+## Unbuilt slices (S4–S6)
 
-Tracked in [issues.md](issues.md): bound-instance system-prompt summary (the
-rest of S3), Anthropic `defer_loading` /
+Tracked in [issues.md](issues.md): Anthropic `defer_loading` /
 `tool_addition` (S4), OpenAI Responses `additional_tools` (S5), and embedding
 rerank (S6). Unloading is not planned (`kj stage exclude` + `kj fork` covers it).
 

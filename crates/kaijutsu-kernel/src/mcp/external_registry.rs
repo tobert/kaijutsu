@@ -194,6 +194,9 @@ pub async fn reconcile_with_toml(
             return report;
         }
     };
+    // Ahead of every connection, so a turn that starts while one is slow
+    // already names the configured servers.
+    broker.set_external_mcp_catalog(load.catalog.clone()).await;
     for w in &load.warnings {
         tracing::error!("mcp.toml: {w}");
     }

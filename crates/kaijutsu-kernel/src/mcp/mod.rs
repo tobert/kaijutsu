@@ -32,7 +32,8 @@ pub use external_registry::{
     ExternalMcpReconcileReport, external_instance_id, reconcile_external_mcp_servers,
 };
 pub use oauth::{McpOAuthConfig, McpOAuthRegistry, McpOAuthStatus};
-pub use toml::{McpConfigLoad, load_mcp_config_toml};
+pub use toml::{McpConfigLoad, ServerCatalog, load_mcp_config_toml};
+pub(crate) use toml::server_name_usable;
 pub use context::{CallContext, TraceContext};
 pub use context_servers::{
     ContextMcpError, ContextMcpServerSpec, ContextMcpServers, context_instance_id,

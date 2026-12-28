@@ -56,6 +56,15 @@ pub(crate) fn supervisor_fact(
     Ok(supervisor)
 }
 
+/// A bound instance named in `<loadable-tools>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadableInstance {
+    pub instance: String,
+    /// The `description` `mcp.toml` gives an external server. Never text a
+    /// server supplies.
+    pub description: Option<String>,
+}
+
 /// Read the instruction sections currently stored in a context.
 pub fn read_system_prompt_sections(
     documents: &crate::block_store::BlockStore,
@@ -82,6 +91,9 @@ pub struct SituationalContext {
     /// The context this one answers to. Who reviews the performer's asks
     /// follows from it (`kj context info` prints the climb).
     pub supervisor: Option<SupervisorFact>,
+    /// The instances to search with `kj tool search`, from
+    /// `Kernel::loadable_tools`. Sorted: this text is in the cached prefix.
+    pub loadable_tools: Vec<LoadableInstance>,
 }
 
 impl SituationalContext {
@@ -94,6 +106,7 @@ impl SituationalContext {
             && self.model.is_none()
             && self.performer.is_none()
             && self.supervisor.is_none()
+            && self.loadable_tools.is_empty()
     }
 }
 
@@ -168,6 +181,19 @@ pub fn build_system_prompt(situational: &SituationalContext, rc_sections: &[Stri
         out.push_str(&format!(" character=\"{}\"/>\n", xml_escape(&supervisor.character)));
     }
 
+    if !situational.loadable_tools.is_empty() {
+        let instances: Vec<String> = situational.loadable_tools.iter().map(|found| {
+            match &found.description {
+                Some(description) => format!("{} ({})", one_line(&found.instance), one_line(description)),
+                None => one_line(&found.instance),
+            }
+        }).collect();
+        out.push_str(&format!(
+            "  <loadable-tools find=\"kj tool search\">{}</loadable-tools>\n",
+            instances.join(", ")
+        ));
+    }
+
     out.push_str("</situation>\n");
     out
 }
@@ -204,6 +230,21 @@ fn state_to_str(state: ContextState) -> &'static str {
     // Delegates to the canonical mapping so a new lifecycle value can't drift
     // out of sync with the system prompt.
     state.as_str()
+}
+
+/// [`xml_escape`] with control characters and line separators written out,
+/// for text that must not end its line.
+fn one_line(s: &str) -> String {
+    xml_escape(s)
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn xml_escape(s: &str) -> String {
@@ -269,6 +310,7 @@ mod tests {
             model: Some("claude-haiku-4-5".to_string()),
             performer: None,
             supervisor: None,
+            loadable_tools: Vec::new(),
         };
         let out = build_system_prompt(&situational, &[]);
         assert!(out.contains("<situation>"));
