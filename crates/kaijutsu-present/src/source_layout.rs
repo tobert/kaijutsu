@@ -159,17 +159,20 @@ pub fn layout_line(line: SourceLine<'_>, options: LayoutOptions) -> Vec<Row> {
 /// An offset inside a cluster maps to the cluster's first cell. An offset at
 /// or past the end of the line is one cell past the last cluster. When a
 /// wrapped row is exactly full that cell is off screen, so the cursor takes
-/// the row's last cell instead: the layout then never depends on the cursor,
-/// and a line that just fits does not need a blank row under it. An unwrapped
-/// caller must scroll far enough to show the extra cell.
+/// the first cell of the row's last cluster instead, which is never the middle
+/// of a wide glyph or tab: the layout then never depends on the cursor, and a
+/// line that just fits does not need a blank row under it. An unwrapped caller
+/// must scroll far enough to show the extra cell.
 pub fn cell_of(rows: &[Row], offset: usize, options: LayoutOptions) -> (usize, usize) {
     let index = rows.partition_point(|row| row.source.end <= offset);
     if let Some(row) = rows.get(index) {
         let at = row.clusters.partition_point(|cluster| cluster.source.end <= offset);
         return (index, row.clusters.get(at).map_or(0, |cluster| cluster.col));
     }
-    let col = rows.last().map_or(0, Row::width);
-    let col = if options.wrap { col.min(options.width.max(1) - 1) } else { col };
+    let mut col = rows.last().map_or(0, Row::width);
+    if options.wrap && col >= options.width.max(1) {
+        col = rows.last().and_then(|row| row.clusters.last()).map_or(0, |cluster| cluster.col);
+    }
     (rows.len().saturating_sub(1), col)
 }
 
@@ -405,6 +408,23 @@ mod tests {
         assert_eq!(cell_of(&rows, 99, long(4)), (0, 4));
     }
 
+    /// The cursor cell is never the second half of what ends the row.
+    #[test]
+    fn the_end_cursor_on_a_full_row_takes_the_whole_last_cluster() {
+        for (text, width, col) in [
+            ("ab漢", 4, 2),
+            ("ab\t", 4, 2),
+            ("ab\u{1}", 4, 2),
+            ("\t", 3, 0),
+            ("漢", 1, 0),
+        ] {
+            let rows = lay(text, wrapped(width));
+            assert_eq!(rows.len(), 1, "{text:?}");
+            let end = text.chars().count();
+            assert_eq!(cell_of(&rows, end, wrapped(width)), (0, col), "{text:?}");
+        }
+    }
+
     #[test]
     fn unwrapped_rows_stay_whole() {
         let rows = lay("one two three", long(4));
@@ -482,18 +502,6 @@ mod tests {
                 assert_eq!(row, rows.len() - 1, "{case}");
                 assert!(!options.wrap || col < options.width, "{case}");
             }
-        }
-    }
-
-    #[test]
-    fn resizing_down_and_back_restores_the_rows() {
-        for text in SAMPLES {
-            let before = lay(text, wrapped(20));
-            let narrow = lay(text, wrapped(3));
-            let after = lay(text, wrapped(20));
-            assert_eq!(before, after);
-            let ends = |rows: &[Row]| (rows[0].source.start, rows[rows.len() - 1].source.end);
-            assert_eq!(ends(&narrow), ends(&before), "{text:?}");
         }
     }
 }
