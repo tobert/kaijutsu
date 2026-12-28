@@ -53,8 +53,9 @@ async fn check_usage_gauge() {
     }
     let mock = MockClient::new("").with_scripted_stream(vec![
         tool_step(1, Some(207_000), Some(100)),
-        tool_step(2, Some(208_000), Some(200)),
-        tool_step(3, None, None),
+        tool_step(2, Some(207_400), Some(200)),
+        tool_step(3, Some(208_000), Some(200)),
+        tool_step(4, None, None),
         vec![StreamEvent::TextStart, StreamEvent::TextDelta("Finished.".into()), StreamEvent::TextEnd,
             StreamEvent::Done { stop_reason: Some("end_turn".into()), input_tokens: None, output_tokens: None, extra: None }],
     ]);
@@ -94,7 +95,10 @@ async fn check_usage_gauge() {
     // replace its snapshot. Denying them keeps host execution out of the test.
     let mut answered = Vec::new();
     let mut last_call_at = None;
-    for (used, figure) in [(207_100, "207/272k"), (208_200, "208/272k"), (208_200, "208/272k")] {
+    for (used, figure) in [
+        (207_100, "207.1/272k"), (207_600, "207.6/272k"),
+        (208_200, "208.2/272k"), (208_200, "208.2/272k"),
+    ] {
         let pending = |ask: &&kaijutsu_types::AskSummary| ask.context_id == Some(ctx) && !answered.contains(&ask.request_id);
         let ask_id = tokio::time::timeout(Duration::from_secs(10), ledger.wait_for(|l| l.open.values().any(|a| pending(&a))))
             .await.expect("the next tool must reach review").unwrap().open.values().find(pending).unwrap().request_id.clone();
@@ -103,7 +107,7 @@ async fn check_usage_gauge() {
         assert!(row.hud.turn_in_flight, "the snapshot must land before the turn ends");
         assert_eq!((row.context_used_tokens, row.context_window), (Some(used), Some(272_000)), "listContexts snapshot");
         assert!(row.last_call_at.is_some());
-        if answered.len() == 2 {
+        if answered.len() == 3 {
             assert_eq!(row.last_call_at, last_call_at, "no usage leaves the previous measurement intact");
         }
         last_call_at = row.last_call_at;
