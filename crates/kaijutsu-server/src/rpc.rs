@@ -2329,12 +2329,14 @@ impl kernel::Server for KernelImpl {
                                 }
                             };
                             match msg.payload {
+                                // A skipped event says nothing about the callbacks, so it leaves the
+                                // failure streak alone.
                                 // A session's pushes go only to its typists' subscriptions.
                                 EditorFlow::StateChanged { ref typists, .. }
                                 | EditorFlow::Closed { ref typists, .. }
                                     if !typists.contains(&conn_principal) =>
                                 {
-                                    true
+                                    continue
                                 }
                                 EditorFlow::StateChanged { session_id, ref state, .. } => {
                                     let mut req = callback.on_editor_state_request();
@@ -2350,7 +2352,7 @@ impl kernel::Server for KernelImpl {
                                 EditorFlow::OpenRequested { principal, .. }
                                     if principal != conn_principal || cannot_pop_editors =>
                                 {
-                                    true
+                                    continue
                                 }
                                 EditorFlow::OpenRequested { session_id, ref state, .. } => {
                                     let mut req = callback.on_editor_open_request();
@@ -2366,7 +2368,7 @@ impl kernel::Server for KernelImpl {
                                         || origin == Some(conn_session)
                                         || cannot_take_register_writes =>
                                 {
-                                    true
+                                    continue
                                 }
                                 EditorFlow::RegisterWrite { seq, ref write, .. } => {
                                     let mut req = callback.on_register_write_request();
@@ -2385,10 +2387,12 @@ impl kernel::Server for KernelImpl {
                     if !health.record(success) {
                         log::warn!(
                             "editor bridge for kernel {} stopping: callback \
-                             failures continuous for over {:?} — reaping subscriber",
+                             failures continuous for over {:?} — dropping the \
+                             connection so it resubscribes",
                             kernel_id,
                             SUBSCRIBER_FAILURE_STREAK_TIMEOUT,
                         );
+                        disconnect.cancel("an editor subscriber's callbacks kept failing");
                         break;
                     }
                 }
@@ -6542,15 +6546,20 @@ async fn await_newer_editor_callback<T>(
 
 /// Failure tolerance for FlowBus -> client callback bridges.
 ///
-/// Tracks an unbroken failure streak by both duration (`min_streak_duration`)
-/// and count (`SUBSCRIBER_MIN_STREAK_FAILURES`) so neither a single bursty
-/// client stall nor two sparse blips reaps a healthy subscriber, while a
-/// genuinely wedged peer is caught well inside the ~90s SSH keepalive window.
+/// Tracks a failure streak by both duration (`min_streak_duration`) and count
+/// (`SUBSCRIBER_MIN_STREAK_FAILURES`) so neither a single bursty client stall
+/// nor two sparse blips reaps a healthy subscriber, while a genuinely wedged
+/// peer is caught well inside the ~90s SSH keepalive window. A success ends the
+/// streak, and so does a quiet spell: a failure more than `max_gap` after the
+/// previous one starts a new streak, so isolated blips on a quiet feed never
+/// add up.
 #[derive(Debug)]
 struct SubscriberHealth {
     streak_started_at: Option<std::time::Instant>,
     streak_failures: u32,
+    last_failure_at: Option<std::time::Instant>,
     min_streak_duration: std::time::Duration,
+    max_gap: std::time::Duration,
 }
 
 const SUBSCRIBER_MIN_STREAK_FAILURES: u32 = 3;
@@ -6560,8 +6569,16 @@ impl SubscriberHealth {
         Self {
             streak_started_at: None,
             streak_failures: 0,
+            last_failure_at: None,
             min_streak_duration,
+            max_gap: SUBSCRIBER_FAILURE_GAP_LIMIT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_gap_limit(mut self, max_gap: std::time::Duration) -> Self {
+        self.max_gap = max_gap;
+        self
     }
 
     /// Record a callback outcome. Returns `false` once the failure streak
@@ -6572,9 +6589,12 @@ impl SubscriberHealth {
             self.streak_failures = 0;
             true
         } else {
-            let started = *self
-                .streak_started_at
-                .get_or_insert_with(std::time::Instant::now);
+            let now = std::time::Instant::now();
+            if self.last_failure_at.replace(now).is_some_and(|last| now.duration_since(last) > self.max_gap) {
+                self.streak_started_at = None;
+                self.streak_failures = 0;
+            }
+            let started = *self.streak_started_at.get_or_insert(now);
             self.streak_failures += 1;
             started.elapsed() < self.min_streak_duration
                 || self.streak_failures < SUBSCRIBER_MIN_STREAK_FAILURES
@@ -6583,6 +6603,7 @@ impl SubscriberHealth {
 }
 
 const SUBSCRIBER_FAILURE_STREAK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const SUBSCRIBER_FAILURE_GAP_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn resolve_usage_wire_fields(
     usage: Option<&ContextUsageRow>,
@@ -7459,6 +7480,29 @@ mod subscriber_health_tests {
             h.record(false),
             "streak was reset by the success — a fresh failure must not reap"
         );
+    }
+
+    #[test]
+    fn failures_farther_apart_than_the_gap_limit_never_reap() {
+        let mut h = SubscriberHealth::new(Duration::from_millis(10))
+            .with_gap_limit(Duration::from_millis(30));
+        for n in 1..=5 {
+            assert!(h.record(false), "isolated failure #{n} starts its own streak");
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+
+    /// The limit is on the gap between failures, not the age of the streak.
+    #[test]
+    fn a_steady_run_longer_than_the_gap_limit_still_reaps() {
+        let threshold = Duration::from_millis(300);
+        let mut h = SubscriberHealth::new(threshold).with_gap_limit(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        while h.record(false) {
+            assert!(started.elapsed() < threshold * 4, "a steady failing subscriber was never reaped");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(started.elapsed() >= threshold, "reaped before the streak was old enough");
     }
 
     #[test]

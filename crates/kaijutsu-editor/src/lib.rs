@@ -17,8 +17,8 @@
 use editor_types::application::EmptyInfo;
 use editor_types::context::{EditContext, Resolve};
 use editor_types::prelude::{
-    CloseFlags, EditTarget, MoveDir2D, NumberChange, RepeatType, ScrollSize, ScrollStyle, SearchType,
-    TargetShape, ViewportContext,
+    CloseFlags, EditTarget, MoveDir1D, MoveDir2D, MoveType, NumberChange, RangeType, RepeatType, ScrollSize,
+    ScrollStyle, SearchType, TargetShape, ViewportContext,
 };
 use editor_types::{
     Action, CommandBarAction, CursorAction, EditAction, EditorAction, PromptAction, WindowAction,
@@ -842,6 +842,21 @@ impl EditorCore {
                     let ictx = (self.cmdline_group, &self.viewport, &ctx);
                     let _ = self.cmdline.editor_command(&ea, &ictx, &mut self.store);
                 }
+                Action::Editor(EditorAction::Edit(spec, target)) if is_paragraph_target(&target) => {
+                    match target {
+                        EditTarget::Motion(MoveType::ParagraphBegin(dir), count)
+                            if ctx.resolve(&spec) == EditAction::Motion =>
+                        {
+                            self.paragraph_cursor(dir, ctx.resolve(&count));
+                        }
+                        _ => {
+                            self.refuse_paragraph_edit();
+                            // The actions still to come belong to the refused command.
+                            queue.clear();
+                            while self.machine.pop().is_some() {}
+                        }
+                    }
+                }
                 Action::Editor(ea) => self.edit_document(&ea, &ctx),
                 // `.` replays the last change through this loop, like typed
                 // keys. The `.` context overrides the recorded count, and the
@@ -913,6 +928,30 @@ impl EditorCore {
             .is_some_and(|m| m.contains("INSERT") || m.contains("REPLACE"));
         let max_col = if past_end { width } else { width.saturating_sub(1) };
         self.buffer.set_leader(self.group, Cursor::new(target, col.min(max_col)));
+    }
+
+    /// vim's `{`/`}`, which modalkit 0.0.32 binds but does not implement.
+    /// Only the cursor moves, so a visual selection follows it. A count that
+    /// runs out of buffer leaves the cursor where it is.
+    fn paragraph_cursor(&mut self, dir: MoveDir1D, count: usize) {
+        let text = self.text();
+        let (line, _) = line_col(&text, self.cursor());
+        if let Some((line, col)) = paragraph_boundary(&text, line, dir, count) {
+            self.buffer.set_leader(self.group, Cursor::new(line, col));
+        }
+    }
+
+    /// Refuse an operator or text object over a paragraph, leaving text,
+    /// registers and mode as they were.
+    fn refuse_paragraph_edit(&mut self) {
+        // `c` has already put the machine into insert mode.
+        if self.mode().is_some_and(|m| m.contains("INSERT")) {
+            self.machine.reset_mode();
+        }
+        // An older copy of the last change must not answer the next `.`.
+        self.last_change.clear();
+        self.pending_commands =
+            Some(Err("Operators and text objects over paragraphs are not supported".to_string()));
     }
 
     /// Copy modalkit's current edit sequence into `last_change`, unless it is
@@ -1393,6 +1432,53 @@ fn selection_spans(
 /// has no window, so the viewport handed to modalkit stays zero-sized (`H`,
 /// `M`, `L` and `z<CR>` see no window); only `scroll_cursor` uses this.
 const SCROLL_PAGE_LINES: usize = 24;
+
+/// Whether `target` is one that modalkit would resolve over paragraphs.
+fn is_paragraph_target(target: &EditTarget) -> bool {
+    matches!(
+        target,
+        EditTarget::Motion(MoveType::ParagraphBegin(_), _) | EditTarget::Range(RangeType::Paragraph, _, _)
+    )
+}
+
+/// Where `count` of vim's `}` (`Next`) or `{` (`Previous`) goes from `line`,
+/// as `(line, column)`; `None` if the buffer ends before the count does.
+///
+/// A paragraph boundary is an empty line; a line holding only whitespace is
+/// not one. Each step leaves any empty lines it starts on and stops at the next
+/// empty line, or at the first or last line of the buffer. vim's nroff macro
+/// and form feed boundaries are not recognized.
+fn paragraph_boundary(text: &str, mut line: usize, dir: MoveDir1D, count: usize) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let last = lines.len() - 1;
+    let edge = match dir {
+        MoveDir1D::Next => last,
+        MoveDir1D::Previous => 0,
+    };
+    for step in 1..=count {
+        let mut in_paragraph = !lines[line].is_empty();
+        while line != edge {
+            line = match dir {
+                MoveDir1D::Next => line + 1,
+                MoveDir1D::Previous => line - 1,
+            };
+            if !lines[line].is_empty() {
+                in_paragraph = true;
+            } else if in_paragraph {
+                break;
+            }
+        }
+        if line == edge && step < count {
+            return None;
+        }
+    }
+    // Going down, the last line is entered at its last character.
+    let col = match dir {
+        MoveDir1D::Next if line == last => lines[line].chars().count().saturating_sub(1),
+        _ => 0,
+    };
+    Some((line, col))
+}
 
 /// Convert a char offset into a `(line, column)` pair over `text` — the form
 /// modalkit's [`Cursor::new`] wants. Clamps implicitly by stopping at the end.
@@ -2159,6 +2245,202 @@ mod tests {
             ed.apply_keys("fw");
             assert_eq!(ed.text(), "hello world");
             assert_eq!(ed.cursor(), 6, "f w lands on the 'w' of world");
+        }
+    }
+
+    mod paragraph {
+        use super::*;
+
+        // Lines:  0 one  1 two  2 ""  3 ""  4 three  5 "  "  6 four  7 ""  8 last
+        const TEXT: &str = "one\ntwo\n\n\nthree\n  \nfour\n\nlast";
+
+        fn at(ed: &mut EditorCore) -> (usize, usize) {
+            let text = ed.text();
+            line_col(&text, ed.cursor())
+        }
+
+        /// The cursor after `keys` with it first placed at `from`.
+        fn land(text: &str, from: (usize, usize), keys: &str) -> (usize, usize) {
+            let mut ed = EditorCore::new(text);
+            ed.set_cursor(from.0, from.1);
+            ed.apply_keys(keys);
+            assert_eq!(ed.text(), text, "{keys:?} is a motion");
+            assert_eq!(ed.take_commands(), None, "{keys:?} reports nothing");
+            at(&mut ed)
+        }
+
+        #[test]
+        fn close_brace_goes_to_the_next_empty_line_then_the_end() {
+            assert_eq!(land(TEXT, (0, 2), "}"), (2, 0));
+            assert_eq!(land(TEXT, (2, 0), "}"), (7, 0), "a whitespace-only line is not blank");
+            assert_eq!(land(TEXT, (3, 0), "}"), (7, 0));
+            assert_eq!(land(TEXT, (7, 0), "}"), (8, 3), "the last character of the last line");
+            assert_eq!(land(TEXT, (8, 3), "}"), (8, 3));
+            assert_eq!(land(TEXT, (8, 0), "}"), (8, 3));
+        }
+
+        #[test]
+        fn open_brace_goes_to_the_previous_empty_line_then_the_start() {
+            assert_eq!(land(TEXT, (8, 2), "{"), (7, 0));
+            assert_eq!(land(TEXT, (7, 0), "{"), (3, 0), "the nearest line of an empty run");
+            assert_eq!(land(TEXT, (3, 0), "{"), (0, 0), "from inside a run, past the paragraph above");
+            assert_eq!(land(TEXT, (1, 2), "{"), (0, 0));
+            assert_eq!(land(TEXT, (0, 2), "{"), (0, 0));
+            assert_eq!(land(TEXT, (0, 0), "{"), (0, 0));
+        }
+
+        #[test]
+        fn counts_repeat_the_motion() {
+            assert_eq!(land(TEXT, (0, 0), "2}"), (7, 0));
+            assert_eq!(land(TEXT, (0, 0), "3}"), (8, 3));
+            assert_eq!(land(TEXT, (8, 0), "2{"), (3, 0));
+            assert_eq!(land(TEXT, (8, 0), "3{"), (0, 0));
+        }
+
+        /// As in vim, a count that runs out of buffer does not move.
+        #[test]
+        fn a_count_past_the_end_leaves_the_cursor() {
+            assert_eq!(land(TEXT, (1, 1), "4}"), (1, 1));
+            assert_eq!(land(TEXT, (1, 1), "999999999}"), (1, 1));
+            assert_eq!(land(TEXT, (8, 1), "4{"), (8, 1));
+            assert_eq!(land(TEXT, (8, 1), "999999999{"), (8, 1));
+        }
+
+        #[test]
+        fn empty_and_small_buffers() {
+            assert_eq!(land("", (0, 0), "}"), (0, 0));
+            assert_eq!(land("", (0, 0), "{"), (0, 0));
+            assert_eq!(land("hello", (0, 0), "}"), (0, 4));
+            assert_eq!(land("hello", (0, 4), "{"), (0, 0));
+            // The buffer drops one final newline, leaving one trailing empty line.
+            let mut ed = EditorCore::new("a\n\n");
+            ed.apply_keys("}");
+            assert_eq!(at(&mut ed), (1, 0));
+            assert_eq!(land("\n\nabc", (2, 2), "{"), (1, 0), "leading empty lines");
+            assert_eq!(land("\n\nabc", (0, 0), "}"), (2, 2));
+        }
+
+        #[test]
+        fn columns_count_chars_not_bytes() {
+            let text = "héllo ✓\n\n日本語";
+            assert_eq!(land(text, (0, 3), "}"), (1, 0));
+            assert_eq!(land(text, (1, 0), "}"), (2, 2));
+            assert_eq!(land(text, (2, 2), "{"), (1, 0));
+            assert_eq!(land(text, (1, 0), "{"), (0, 0));
+        }
+
+        #[test]
+        fn vertical_motion_after_a_brace_keeps_the_column() {
+            assert_eq!(land(TEXT, (0, 2), "}k"), (1, 0));
+            assert_eq!(land(TEXT, (0, 2), "}j"), (3, 0));
+            assert_eq!(land(TEXT, (8, 2), "{k"), (6, 0));
+            assert_eq!(land("abcdef\nabc\n\nwxyz", (0, 0), "2}k"), (2, 0));
+            assert_eq!(land("abcdef\nabcdef", (0, 0), "}k"), (0, 5));
+        }
+
+        #[test]
+        fn charwise_visual_extends_the_selection() {
+            let mut ed = EditorCore::new(TEXT);
+            ed.apply_keys("lv}");
+            assert_eq!(spans(&mut ed), Some((SelectionShape::Charwise, vec![1..9])));
+            ed.apply_keys("}");
+            assert_eq!(spans(&mut ed), Some((SelectionShape::Charwise, vec![1..25])));
+            ed.apply_keys("{");
+            assert_eq!(spans(&mut ed), Some((SelectionShape::Charwise, vec![1..10])), "it shrinks back");
+            ed.apply_keys("{");
+            assert_eq!(spans(&mut ed), Some((SelectionShape::Charwise, vec![0..2])), "and crosses the anchor");
+            assert_eq!(ed.mode().as_deref(), Some("-- VISUAL --"));
+        }
+
+        #[test]
+        fn linewise_and_blockwise_visual_extend_the_selection() {
+            let mut ed = EditorCore::new(TEXT);
+            ed.apply_keys("V}");
+            assert_eq!(spans(&mut ed), Some((SelectionShape::Linewise, vec![0..9])));
+            ed.apply_keys("d");
+            assert_eq!(ed.text(), "\nthree\n  \nfour\n\nlast");
+
+            let mut ed = EditorCore::new("ab\ncd\n\nef");
+            ed.apply_keys("<C-v>}");
+            assert_eq!(at(&mut ed), (2, 0));
+            assert_eq!(spans(&mut ed), Some((SelectionShape::Blockwise, vec![0..1, 3..4])));
+        }
+
+        #[test]
+        fn braces_are_text_in_insert_mode_and_the_bars() {
+            let mut ed = EditorCore::new("");
+            ed.apply_keys("i{}<Esc>");
+            assert_eq!(ed.text(), "{}");
+            ed.apply_keys(":}{");
+            assert_eq!(ed.command_line().as_deref(), Some(":}{"));
+            ed.apply_keys("<Esc>/{}");
+            assert_eq!(ed.command_line().as_deref(), Some("/{}"));
+        }
+
+        /// Operators and text objects over paragraphs are refused whole.
+        #[test]
+        fn operators_and_text_objects_change_nothing_and_say_so() {
+            for keys in [
+                "d}", "d{", "2d}", "\"ad}", "y}", "y{", "c}", "c{", "3c}", ">}", "<lt>}", "gU}", "dip", "dap", "cip",
+                "cap", "yip", "yap",
+            ] {
+                let mut ed = EditorCore::new(TEXT);
+                ed.apply_keys("yy");
+                ed.take_register_writes();
+                ed.set_cursor(4, 2);
+                let cursor = ed.cursor();
+                let ops = ed.apply_keys(keys);
+                assert!(ops.is_empty(), "{keys:?}: {ops:?}");
+                assert_eq!(ed.text(), TEXT, "{keys:?}");
+                assert_eq!(ed.cursor(), cursor, "{keys:?}");
+                assert_eq!(ed.mode(), None, "{keys:?}");
+                assert!(ed.take_register_writes().is_empty(), "{keys:?}");
+                assert!(matches!(ed.take_commands(), Some(Err(_))), "{keys:?} says so");
+                // The next keys are normal-mode commands.
+                ed.apply_keys("x");
+                assert_eq!(ed.text(), TEXT.replace("three", "thee"), "{keys:?} then x");
+                ed.apply_keys("u");
+                assert_eq!(ed.text(), TEXT, "{keys:?} then x, u");
+            }
+        }
+
+        #[test]
+        fn keys_after_a_refused_change_run_in_normal_mode() {
+            let mut ed = EditorCore::new(TEXT);
+            ed.apply_keys("c}x");
+            let rest = ed.take_rest().expect("the message ends the batch");
+            ed.apply_pending(rest);
+            assert_eq!(ed.text(), &TEXT[1..]);
+            assert_eq!(ed.mode(), None);
+
+        }
+
+        /// Neither the refused command nor an older change is what `.` then
+        /// does.
+        #[test]
+        fn dot_after_a_refused_edit_changes_nothing() {
+            for refused in ["c}", "d}", "cip"] {
+                let mut ed = EditorCore::new(TEXT);
+                ed.apply_keys("x.");
+                let text = ed.text();
+                ed.apply_keys(refused);
+                ed.apply_keys(".");
+                assert_eq!(ed.text(), text, "{refused:?}");
+                assert_eq!(ed.mode(), None, "{refused:?}");
+            }
+        }
+
+        #[test]
+        fn a_text_object_in_visual_mode_keeps_the_selection() {
+            for keys in ["ip", "ap"] {
+                let mut ed = EditorCore::new(TEXT);
+                ed.apply_keys("vl");
+                let before = spans(&mut ed);
+                ed.apply_keys(keys);
+                assert_eq!(spans(&mut ed), before, "{keys:?}");
+                assert_eq!(ed.mode().as_deref(), Some("-- VISUAL --"), "{keys:?}");
+                assert!(matches!(ed.take_commands(), Some(Err(_))), "{keys:?} says so");
+            }
         }
     }
 

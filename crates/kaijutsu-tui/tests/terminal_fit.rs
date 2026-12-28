@@ -2228,9 +2228,10 @@ fn fork_and_seat(session: &TuiSession, label: &str) -> usize {
     seat_of(session, label)
 }
 
-/// [`seat_of`] once the rank has settled. Right after a fork the picker can
-/// still rank the fork first; it has settled when the context on screen, where
-/// the notice command just ran, is back at digit 0.
+/// [`seat_of`] once the rank has settled: when the context on screen, where the
+/// notice command just ran, is back at digit 0. The kernel stamps a context's
+/// activity at most once a second, so a notice run right after other activity
+/// can go uncounted and leave the fork first. Each retry runs it again.
 fn settled_seat(session: &TuiSession, label: &str) -> usize {
     let deadline = std::time::Instant::now() + Duration::from_secs(25);
     loop {
@@ -2239,6 +2240,7 @@ fn settled_seat(session: &TuiSession, label: &str) -> usize {
             let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
             picker_seat_digit(&rows, label).is_some() && rows.iter().any(|row| row.contains(" 0 * "))
         });
+        let ranked = session.dump("picker");
         session.send("\x01\"");
         let closed = session.wait_until(Duration::from_secs(5), |screen| {
             !screen_contains_str(screen, "Roster ·") && screen_contains(screen, '\u{276f}')
@@ -2247,7 +2249,8 @@ fn settled_seat(session: &TuiSession, label: &str) -> usize {
         if settled {
             return seat_of(session, label);
         }
-        assert!(std::time::Instant::now() < deadline, "the rank never settled: {}", session.dump("rank"));
+        assert!(std::time::Instant::now() < deadline, "the rank never settled: {ranked}");
+        clear_status_notice(session);
     }
 }
 
