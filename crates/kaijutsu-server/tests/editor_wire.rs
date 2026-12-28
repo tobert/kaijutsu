@@ -800,7 +800,21 @@ fn dirty_quit_refusal_reports_on_the_status_line_over_the_wire() {
 #[test]
 fn read_only_model_shell_cannot_drive_editor_mutations_over_the_wire() {
     run_local(|| async {
-        let addr = start_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = kaijutsu_server::SshServerConfig::ephemeral(addr.port());
+        common::register_root_key(addr, config.root_key());
+        let rc_dir = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT).join("tester");
+        let auth_path = rc_dir.join("authority.toml");
+        let existing = std::fs::read_to_string(&auth_path).unwrap();
+        let updated = existing.replace("optional = [\"drive\"]", "optional = [\"drive\", \"facade:shell_readonly\"]");
+        assert_ne!(updated, existing, "expected ephemeral tester authority.toml to contain optional = [\"drive\"]");
+        std::fs::write(&auth_path, updated).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_local(async move {
+            kaijutsu_server::SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
+        });
+        let _owner = rx.await.unwrap();
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
         let contexts = kernel.list_contexts().await.unwrap();

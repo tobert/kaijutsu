@@ -639,6 +639,7 @@ impl SshServer {
             self.config.config_dir.as_deref(),
             &self.config.config_mounts,
             self.config.data_dir.as_deref(),
+            self.config.auth_db_path.as_deref(),
             &self.config.rw_mounts,
             &self.config.unlisted,
         )
@@ -662,9 +663,46 @@ impl SshServer {
         shared_kernel.kernel.warn_if_unguarded().await;
 
         // The kernel asks the keyring whether an agent is enrolled to a person
-        // each time an enrolled key's own-seat bootstrap is used, so it is
-        // registered before anything can call in. A fault answers no.
+        // each time an enrolled key's own-seat bootstrap is used, and checks
+        // exact SSH key fingerprints on approval replay, so both are
+        // registered before anything can call in.
         let auth_db = Arc::new(Mutex::new(auth_db));
+        struct AuthDbAdmission(Arc<Mutex<AuthDb>>);
+        impl kaijutsu_kernel::KeyAdmissionCheck for AuthDbAdmission {
+            fn is_user_key(&self, principal: PrincipalId, fingerprint: &str) -> Result<bool, String> {
+                match self.0.lock().role_for(fingerprint) {
+                    Ok(Some((p, KeyRole::User))) => Ok(p == principal),
+                    Ok(_) => Ok(false),
+                    Err(e) => Err(format!("could not read key role: {e}")),
+                }
+            }
+            fn is_bound_key(&self, principal: PrincipalId, fingerprint: &str) -> Result<bool, String> {
+                match self.0.lock().role_for(fingerprint) {
+                    Ok(Some((p, role))) => Ok(p == principal && role != KeyRole::Kaishd),
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(format!("could not read key binding: {e}")),
+                }
+            }
+            fn is_enrolled_key(
+                &self,
+                agent: PrincipalId,
+                owner: PrincipalId,
+                fingerprint: &str,
+            ) -> Result<bool, String> {
+                self.0
+                    .lock()
+                    .enrolled_owner(fingerprint, agent)
+                    .map(|found| found == Some(owner))
+                    .map_err(|e| format!("could not read enrollment: {e}"))
+            }
+            fn is_agent_enrolled(&self, agent: PrincipalId, owner: PrincipalId) -> Result<bool, String> {
+                self.0
+                    .lock()
+                    .agent_enrolled_to(agent, owner)
+                    .map_err(|e| format!("could not read enrollment: {e}"))
+            }
+        }
+        shared_kernel.kernel.register_key_admission(Arc::new(AuthDbAdmission(auth_db.clone())));
         let enrollment_keyring = auth_db.clone();
         shared_kernel.kernel.register_agent_enrollment(Arc::new(move |agent, owner| {
             match enrollment_keyring.lock().agent_enrolled_to(agent, owner) {
@@ -935,6 +973,7 @@ async fn run_rpc(
     let (reader, writer) = futures::AsyncReadExt::split(stream);
 
     let session_contexts = registry.kernel.session_contexts.clone();
+    let fingerprint_for_kernel = key_fingerprint.clone();
     let connection = Rc::new(RefCell::new(ConnectionState::new(
         principal,
         key_fingerprint,
@@ -946,6 +985,9 @@ async fn run_rpc(
     // a `kj ledger` run through any door here needs the user key as `decideAsk` does.
     let key_reader = crate::console_assist_wire::Reader::of(&connection.borrow());
     registry.kernel.kernel.register_session_user_key(session_id, Arc::new(move || key_reader.is_user_key()));
+    if let Some(fp) = fingerprint_for_kernel {
+        registry.kernel.kernel.register_session_key_fingerprint(session_id, fp);
+    }
     let _forget = ForgetSessionKey { kernel: registry.kernel.kernel.clone(), session: session_id };
     // Fired on slow-subscriber overflow so the client hits reconnect + full resync.
     let disconnect = connection.borrow().disconnect_token();
@@ -1310,13 +1352,23 @@ impl server::Handler for ConnectionHandler {
                 // this runs on the server's ambient runtime — no dedicated
                 // thread. `run` spawns the per-connection processing loop and
                 // returns; the loop owns the channel stream until EOF.
-                // The connection's `/config` reach is read once, when the
-                // session opens.
+                // Forward SFTP re-reads `auth.db` and `config-writes.toml` on
+                // every mutating call and restricts all mutations to verified
+                // `OwnerUserKey` or an explicit host write grant. Read-only
+                // reverse shares (`/r`, `SSH_SHARE_SUBSYSTEM`) remain separate.
                 let kernel = &self.registry.kernel.kernel;
                 let reader = crate::console_assist_wire::Reader::new(
                     principal, self.key_fingerprint.clone(), Some(self.registry.auth_db.clone()));
-                let vfs = std::sync::Arc::new(kaijutsu_kernel::vfs::ScopedVfs::new(
-                    kernel.vfs().clone(), reader.config_writes(kernel)));
+                let weak = Arc::downgrade(kernel);
+                let reach: kaijutsu_kernel::vfs::ConfigReach = Arc::new(move || match weak.upgrade() {
+                    Some(kernel) => reader.config_writes(&kernel),
+                    None => kaijutsu_kernel::vfs::ConfigWrites::Unusable {
+                        name: "this connection".to_string(),
+                        reason: "the kernel is shutting down".to_string(),
+                    },
+                });
+                let vfs = std::sync::Arc::new(kaijutsu_kernel::vfs::ScopedVfs::live(
+                    kernel.vfs().clone(), reach));
                 let session_handler = crate::sftp::SftpSession::new(principal, vfs, self.registry.kernel.kernel_db.clone());
                 russh_sftp::server::run(chan.into_stream(), session_handler).await;
                 session.channel_success(channel)?;
@@ -1493,9 +1545,18 @@ mod tests {
                     retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
                 }).unwrap();
                 drop(db);
+                let rc_dir = dir.join("config/rc/signal-test");
+                std::fs::create_dir_all(&rc_dir).unwrap();
+                std::fs::write(
+                    rc_dir.join("authority.toml"),
+                    "version = 1\n[native]\ngrants = [\"facade:shell_readonly\"]\n",
+                ).unwrap();
                 let shared = crate::rpc::create_shared_kernel(None,
                     &crate::config_mounts::ConfigMounts::new(dir.join("config")), Some(&dir), &[], &[]).await.unwrap();
                 let context = shared.kernel_db.lock().get_character(principal).unwrap().unwrap().root_ctx.unwrap();
+                if !shared.kernel.blocks().contains(context) {
+                    shared.kernel.blocks().create_document(context, kaijutsu_kernel::DocumentKind::Conversation, None).unwrap();
+                }
                 let mut binding = ContextToolBinding::new();
                 binding.grant(Capability::Facade("shell_readonly".into()));
                 shared.kernel.broker().set_binding(context, binding).await.unwrap();

@@ -607,6 +607,30 @@ impl KjDispatcher {
         Some(format!("context '{name}' is {why}"))
     }
 
+    /// Enforce bidirectional isolation on `kj drift`: refuse both inbound
+    /// (target is isolated) and outbound (source is isolated) transfers unless
+    /// invoked directly by the isolated context owner's verified `user` key.
+    fn drift_isolated_refusal(&self, source: ContextId, target: ContextId, caller: &KjCaller) -> Option<String> {
+        let is_user_key = self.kernel().session_holds_user_key(caller.inv.session_id);
+        let db = self.kernel_db().lock();
+        for ctx in [source, target] {
+            match db.isolated_context_owner(ctx) {
+                Ok(None) => {}
+                Ok(Some(owner)) if is_user_key && caller.inv.principal_id == owner => {}
+                Ok(Some(_)) => {
+                    return Some(
+                        "context not found (drifts into and out of isolated contexts require the owner's verified user key)"
+                            .to_string(),
+                    );
+                }
+                Err(e) => {
+                    return Some(format!("could not verify isolated context boundary: {e}"));
+                }
+            }
+        }
+        None
+    }
+
     /// For a push to the caller's own archived supervisor, the two ways to reach
     /// a live supervisor again; empty for any other refused target.
     fn archived_supervisor_way_out(&self, from: ContextId, target: ContextId) -> &'static str {
@@ -673,9 +697,13 @@ impl KjDispatcher {
             return KjResult::Err("kj drift notify: requires a message".to_string());
         }
 
+        let owner_user_key = self
+            .kernel()
+            .session_holds_user_key(caller.inv.session_id)
+            .then_some(caller.inv.principal_id);
         let target_id = {
             let db = self.kernel_db().lock();
-            match refs::resolve_context_arg(Some(dst_query), caller, &db) {
+            match refs::resolve_context_arg_for_owner(Some(dst_query), caller, &db, owner_user_key) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj drift notify: {e}")),
             }
@@ -686,6 +714,10 @@ impl KjDispatcher {
         } else {
             dst_query.to_string()
         };
+
+        if let Some(why) = self.drift_isolated_refusal(context_id, target_id, caller) {
+            return KjResult::Err(format!("kj drift notify: {why}"));
+        }
 
         if let Some(why) = self.drift_target_refusal(target_id) {
             return KjResult::Err(format!(
@@ -758,9 +790,13 @@ impl KjDispatcher {
         // `.parent`, UUIDs, labels, hex prefixes) via KernelDb so archived
         // contexts are caught by the state check rather than delivered through
         // a still-registered DriftRouter handle.
+        let owner_user_key = self
+            .kernel()
+            .session_holds_user_key(caller.inv.session_id)
+            .then_some(caller.inv.principal_id);
         let target_id = {
             let db = self.kernel_db().lock();
-            match refs::resolve_context_arg(Some(dst_query), caller, &db) {
+            match refs::resolve_context_arg_for_owner(Some(dst_query), caller, &db, owner_user_key) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj drift push: {e}")),
             }
@@ -778,6 +814,10 @@ impl KjDispatcher {
         // below, which would otherwise run an LLM call for content that can
         // never land) — on both the immediate-delivery and `--stage` paths,
         // since both share this one resolution point.
+        if let Some(why) = self.drift_isolated_refusal(context_id, target_id, caller) {
+            return KjResult::Err(format!("kj drift push: {why}"));
+        }
+
         if let Some(why) = self.drift_target_refusal(target_id) {
             return KjResult::Err(format!("kj drift push: {why}{}", self.archived_supervisor_way_out(context_id, target_id)));
         }
@@ -908,9 +948,13 @@ impl KjDispatcher {
         caller: &KjCaller,
     ) -> KjResult {
         // Resolve source context
+        let owner_user_key = self
+            .kernel()
+            .session_holds_user_key(caller.inv.session_id)
+            .then_some(caller.inv.principal_id);
         let source_id = {
             let db = self.kernel_db().lock();
-            match refs::resolve_context_arg(Some(src_query), caller, &db) {
+            match refs::resolve_context_arg_for_owner(Some(src_query), caller, &db, owner_user_key) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj drift pull: {e}")),
             }
@@ -923,6 +967,10 @@ impl KjDispatcher {
 
         if source_id == context_id {
             return KjResult::Err("kj drift pull: cannot pull from self".to_string());
+        }
+
+        if let Some(why) = self.drift_isolated_refusal(source_id, context_id, caller) {
+            return KjResult::Err(format!("kj drift pull: {why}"));
         }
 
         // Directed prompt is everything after the source ref
@@ -996,9 +1044,13 @@ impl KjDispatcher {
 
         // kj drift merge [ctx]
         // Default target = caller's forked_from parent
+        let owner_user_key = self
+            .kernel()
+            .session_holds_user_key(caller.inv.session_id)
+            .then_some(caller.inv.principal_id);
         let target_id = if let Some(target_query) = target_arg {
             let db = self.kernel_db().lock();
-            match refs::resolve_context_arg(Some(target_query), caller, &db) {
+            match refs::resolve_context_arg_for_owner(Some(target_query), caller, &db, owner_user_key) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj drift merge: {e}")),
             }
@@ -1022,6 +1074,9 @@ impl KjDispatcher {
 
         if target_id == context_id {
             return KjResult::Err("kj drift merge: cannot merge into self".to_string());
+        }
+        if let Some(why) = self.drift_isolated_refusal(context_id, target_id, caller) {
+            return KjResult::Err(format!("kj drift merge: {why}"));
         }
         if let Some(why) = self.drift_target_refusal(target_id) {
             return KjResult::Err(format!("kj drift merge: {why}"));
@@ -1142,6 +1197,15 @@ impl KjDispatcher {
             // Treated as an ordinary delivery failure — it requeues and
             // converges on dead-letter/lost+found like any other
             // undeliverable item, rather than a new sink.
+            if let Some(why) = self.drift_isolated_refusal(source_ctx, drift.target_ctx, caller) {
+                tracing::warn!(
+                    source = %source_ctx.short(),
+                    target = %drift.target_ctx.short(),
+                    "drift flush: {why}, requeuing"
+                );
+                failed.push(drift);
+                continue;
+            }
             if let Some(why) = self.drift_target_refusal(drift.target_ctx) {
                 tracing::warn!(
                     target = %drift.target_ctx.short(),

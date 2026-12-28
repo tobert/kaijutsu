@@ -14,6 +14,77 @@ use kaijutsu_types::{
 
 use crate::kernel_db::KernelDb;
 
+/// Whether an ask on `context_id` must be withheld from `as_`.
+/// Private console-assist contexts conceal `Refusal` asks; isolated contexts
+/// conceal all asks for non-owners.
+fn ask_withheld(
+    db: &KernelDb,
+    origin: AskOrigin,
+    context_id: Option<ContextId>,
+    as_: &crate::runtime::console_assist::ReadAs,
+) -> bool {
+    let isolated = match context_id {
+        Some(context) => db.isolated_context_owner(context),
+        None => Ok(None),
+    };
+    let isolated_withheld = match (isolated, as_) {
+        (Ok(None), _) => false,
+        (Ok(Some(owner)), crate::runtime::console_assist::ReadAs::OwnerUserKey(key)) => key.owner() != owner,
+        _ => true,
+    };
+    if isolated_withheld {
+        return true;
+    }
+    if origin != AskOrigin::Refusal {
+        return false;
+    }
+    let private = match context_id {
+        Some(context) => db.console_private_owner(context),
+        None => Ok(None),
+    };
+    match (private, as_) {
+        (Ok(None), _) => false,
+        (Ok(Some(owner)), crate::runtime::console_assist::ReadAs::OwnerUserKey(key)) => key.owner() != owner,
+        _ => true,
+    }
+}
+
+/// Redact summary fields for a concealed private refusal ask or isolated ask.
+pub fn conceal_asks(db: &KernelDb, asks: &mut [AskSummary], as_: &crate::runtime::console_assist::ReadAs) {
+    for ask in asks.iter_mut() {
+        if ask_withheld(db, ask.origin, ask.context_id, as_) {
+            ask.context_id = None;
+            ask.tool_call_block_id = None;
+            ask.description = crate::runtime::console_assist::HELD_PLACEHOLDER.to_string();
+            ask.statements.clear();
+            ask.requester = None;
+            ask.performer = None;
+            ask.reviewer = None;
+            ask.lineage_root = None;
+        }
+    }
+}
+
+/// Redact both summary and detail fields (`decided_by`, `reassignments`,
+/// `label`, `exec_source`, `cwd`, `env`, and tool/hook targets) for a
+/// concealed private refusal ask or isolated ask.
+pub fn conceal_ask_detail(db: &KernelDb, detail: &mut AskDetail, as_: &crate::runtime::console_assist::ReadAs) {
+    if ask_withheld(db, detail.summary.origin, detail.summary.context_id, as_) {
+        conceal_asks(db, std::slice::from_mut(&mut detail.summary), as_);
+        detail.instance = None;
+        detail.tool = None;
+        detail.hook_id = None;
+        detail.label = None;
+        detail.exec_source = None;
+        detail.cwd = None;
+        detail.env.clear();
+        if let Some(decision) = &mut detail.decision {
+            decision.decided_by = None;
+        }
+        detail.reassignments.clear();
+    }
+}
+
 /// A ledger listing: the asks, the generation they were read at, and how
 /// many matched before the limit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,5 +341,87 @@ mod tests {
         let (_, pushed) = asks_changed_since(&db, 0).unwrap();
         assert!(pushed.is_empty(), "feed: {pushed:?}");
         assert!(summary(&db, &db.get_approval(&request).unwrap().unwrap()).is_err(), "a card is never made of one");
+    }
+
+    #[test]
+    fn conceal_ask_detail_redacts_private_refusal_metadata() {
+        use crate::runtime::console_assist::{OwnerUserKey, ReadAs};
+        let db = KernelDb::temporary().unwrap();
+        let (owner, console) = db.seed_test_root_console().unwrap();
+        let other = PrincipalId::new();
+        let assist = ContextId::new();
+        let ws = db.get_or_create_default_workspace(owner).unwrap();
+        let row = crate::kernel_db::ContextRow {
+            context_id: assist, label: Some("assist-priv".into()), system_prompt: None,
+            context_state: kaijutsu_types::ContextState::Live, created_at: 1, created_by: owner,
+            forked_from: None, fork_kind: None, archived_at: None, workspace_id: None, preset_id: None,
+            concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None, demoted_at: None, paused_at: None,
+            origin_host: None, performer: None, supervisor_ctx: None, persona: None, board_id: None,
+        };
+        db.insert_context_with_document(&row, ws).unwrap();
+        let actor = db.ensure_internal_actor(owner).unwrap();
+        db.register_console_assist(assist, owner, console, actor).unwrap();
+
+        let make_detail = || AskDetail {
+            summary: AskSummary {
+                request_id: "req-1".into(),
+                status: AskStatus::Denied,
+                origin: AskOrigin::Refusal,
+                context_id: Some(assist),
+                description: "secret refusal".into(),
+                statements: vec!["stmt".into()],
+                requester: Some(PrincipalRef { id: owner, name: "owner".into() }),
+                performer: Some(PrincipalRef { id: actor, name: "internal".into() }),
+                reviewer: Some(PrincipalRef { id: owner, name: "owner".into() }),
+                created_at_ms: 1,
+                decided_at_ms: Some(2),
+                tool_call_block_id: None,
+                lineage_root: Some(PrincipalRef { id: owner, name: "owner".into() }),
+                has_exec_source: true,
+            },
+            instance: Some("inst".into()),
+            tool: Some("tool".into()),
+            hook_id: Some("hook".into()),
+            label: Some("secret-label".into()),
+            exec_source: Some("echo secret".into()),
+            cwd: Some("/work/private".into()),
+            env: vec![AskEnv { name: "TOKEN".into(), value: Some("shh".into()) }],
+            decision: Some(AskDecision {
+                decided_by: Some(PrincipalRef { id: owner, name: "owner".into() }),
+                option: Some("deny".into()),
+                remember_scope: None,
+                auto_reason: None,
+            }),
+            redeemed_at_ms: None,
+            publication_abandoned: None,
+            reassignments: vec![AskReassignment {
+                from: Some(PrincipalRef { id: owner, name: "owner".into() }),
+                to: PrincipalRef { id: other, name: "other".into() },
+                by: PrincipalRef { id: owner, name: "owner".into() },
+                at_ms: 3,
+            }],
+        };
+
+        let mut hidden = make_detail();
+        conceal_ask_detail(&db, &mut hidden, &ReadAs::Other);
+        assert_eq!(hidden.summary.context_id, None);
+        assert_eq!(hidden.label, None);
+        assert_eq!(hidden.exec_source, None);
+        assert_eq!(hidden.cwd, None);
+        assert!(hidden.env.is_empty());
+        assert!(hidden.reassignments.is_empty());
+        assert_eq!(hidden.decision.as_ref().and_then(|d| d.decided_by.as_ref()), None);
+        assert_eq!(hidden.instance, None);
+        assert_eq!(hidden.tool, None);
+        assert_eq!(hidden.hook_id, None);
+
+        let mut owned = make_detail();
+        conceal_ask_detail(&db, &mut owned, &ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(owner)));
+        assert_eq!(owned.label.as_deref(), Some("secret-label"));
+        assert_eq!(owned.exec_source.as_deref(), Some("echo secret"));
+        assert_eq!(owned.cwd.as_deref(), Some("/work/private"));
+        assert_eq!(owned.env.len(), 1);
+        assert_eq!(owned.reassignments.len(), 1);
+        assert!(owned.decision.as_ref().and_then(|d| d.decided_by.as_ref()).is_some());
     }
 }

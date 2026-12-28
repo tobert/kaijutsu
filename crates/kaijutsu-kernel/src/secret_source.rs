@@ -13,11 +13,47 @@
 //! Error strings are safe to log and to show a player — they name the source
 //! (a path, a variable name), never the value read from it.
 
-/// Read a secret from a host file: expand `~`, read, trim surrounding
-/// whitespace. A file that is empty after trimming is an error.
+/// Read a secret from a host file: expand `~`, refuse host-only grant files
+/// and kernel state databases, open with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+/// require a regular file, read, and trim surrounding whitespace. A file that
+/// is empty after trimming is an error.
 pub fn read_secret_file(path: &str) -> Result<String, String> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+    use std::io::Read;
+    use std::path::Path;
+
     let expanded = shellexpand::tilde(path);
-    let raw = std::fs::read_to_string(expanded.as_ref())
+    let p = Path::new(expanded.as_ref());
+    if crate::vfs::config_writes::is_host_only_grant(p, p) {
+        return Err(format!("refusing to read host-only grant file '{path}' as a secret"));
+    }
+    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        matches!(
+            n.to_ascii_lowercase().as_str(),
+            "kernel.db" | "kernel.db-wal" | "kernel.db-shm" | "auth.db" | "auth.db-wal" | "auth.db-shm"
+        )
+    }) {
+        return Err(format!("refusing to read kernel state file '{path}' as a secret"));
+    }
+    let fd = open(
+        p,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        if e == rustix::io::Errno::LOOP {
+            format!("refusing to follow symlink '{path}' when reading secret")
+        } else {
+            format!("cannot read '{path}': {}", std::io::Error::from(e))
+        }
+    })?;
+    let st = fstat(&fd).map_err(|e| format!("cannot stat '{path}': {}", std::io::Error::from(e)))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(format!("refusing to read non-regular file '{path}' as a secret"));
+    }
+    let mut file = std::fs::File::from(fd);
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
         .map_err(|e| format!("cannot read '{path}': {e}"))?;
     let value = raw.trim().to_string();
     if value.is_empty() {
@@ -110,6 +146,24 @@ mod tests {
         // SAFETY: single-threaded test cleanup.
         unsafe {
             std::env::remove_var("KAIJUTSU_SECRET_SOURCE_TEST_BLANK");
+        }
+    }
+
+    #[test]
+    fn refuses_symlinks_and_host_only_grant_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-secret");
+        std::fs::write(&target, "super-secret\n").unwrap();
+        let link = dir.path().join("api-key-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = read_secret_file(link.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("symlink") || err.contains("too many") || err.contains("ELOOP") || err.contains("loop"), "{err}");
+
+        for name in ["authority.toml", "config-writes.toml"] {
+            let grant = dir.path().join(name);
+            std::fs::write(&grant, "version = 1\n").unwrap();
+            let err = read_secret_file(grant.to_str().unwrap()).unwrap_err();
+            assert!(err.contains("host-only") || err.contains("refusing"), "{name}: {err}");
         }
     }
 }

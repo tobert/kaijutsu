@@ -257,6 +257,9 @@ impl KernelDb {
             return Ok(None);
         }
         let Some(performer) = self.get_context(context_id)?.and_then(|row| row.performer) else { return Ok(None) };
+        if self.is_internal_actor(performer)? {
+            return Ok(Some(format!("internal console assist ceiling ({})", crate::runtime::console_assist::ASSIST_INSTANCE)));
+        }
         let Some(name) = self.get_character(performer)?.map(|c| c.name) else { return Ok(None) };
         let placement = crate::authority::placement_table(self.context_placement(context_id)?);
         Ok(Some(format!("rc/{name}/{} (placement {placement})", crate::authority::AUTHORITY_FILE)))

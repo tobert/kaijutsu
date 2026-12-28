@@ -203,20 +203,31 @@ impl std::fmt::Display for ReadRefusal {
 
 impl std::error::Error for ReadRefusal {}
 
-/// Whether `ctx`'s content may be read as `as_`. A context that is not
-/// private is always readable. A private one, an assist context or a copy of
-/// one, reads only for its owner's `user` key or for the assist turn itself.
-/// A database error refuses: a context that cannot be classified is not
-/// served. The answer comes from the tables on every call.
+/// Whether `ctx`'s content may be read as `as_`. A context that is neither
+/// private nor isolated is always readable. A private assist context reads
+/// only for its owner's `user` key or for the assist turn itself. An isolated
+/// context (`isolated_contexts` row or `isolated-*` label) reads only for its
+/// owner's `user` key. A database error refuses: a context that cannot be
+/// classified is not served. The answer comes from the tables on every call.
 pub fn may_read_context(db: &KernelDb, ctx: ContextId, as_: &ReadAs) -> Result<(), ReadRefusal> {
     let owner = db.console_private_owner(ctx).map_err(|error| {
         tracing::error!(%ctx, %error, "console assist: could not classify a context for reading, refusing");
         ReadRefusal
     })?;
-    let Some(owner) = owner else { return Ok(()) };
+    if let Some(owner) = owner {
+        return match as_ {
+            ReadAs::OwnerUserKey(key) if key.owner == owner => Ok(()),
+            ReadAs::KernelAssist(assist) if *assist == ctx => Ok(()),
+            _ => Err(ReadRefusal),
+        };
+    }
+    let isolated_owner = db.isolated_context_owner(ctx).map_err(|error| {
+        tracing::error!(%ctx, %error, "isolated context: could not classify a context for reading, refusing");
+        ReadRefusal
+    })?;
+    let Some(isolated_owner) = isolated_owner else { return Ok(()) };
     match as_ {
-        ReadAs::OwnerUserKey(key) if key.owner == owner => Ok(()),
-        ReadAs::KernelAssist(assist) if *assist == ctx => Ok(()),
+        ReadAs::OwnerUserKey(key) if key.owner == isolated_owner => Ok(()),
         _ => Err(ReadRefusal),
     }
 }

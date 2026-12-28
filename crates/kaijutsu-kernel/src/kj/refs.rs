@@ -77,12 +77,44 @@ pub fn resolve_context_ref(
     gate_private(db, caller, id, ctx_ref)
 }
 
-/// Refuse `id` unless it may be read by this caller: not private, or the
-/// assist turn reading its own context. The refusal is worded as a query
-/// that matched nothing.
+/// Resolve a context reference when the caller may hold a verified `user` key
+/// for an isolated context (still keeps console-assist contexts opaque to `kj`).
+pub(crate) fn resolve_context_arg_for_owner(
+    arg: Option<&str>,
+    caller: &KjCaller,
+    db: &KernelDb,
+    owner_user_key: Option<kaijutsu_types::PrincipalId>,
+) -> Result<ContextId, String> {
+    let ctx_ref = match arg {
+        None => ContextRef::Current,
+        Some(raw) => parse_context_ref(raw),
+    };
+    let id = resolve_context_ref_from(&ctx_ref, caller.inv.context_id, db)?;
+    if let Some(owner) = owner_user_key {
+        let private_owner = db.console_private_owner(id).map_err(|e| format!("db error: {e}"))?;
+        let isolated_owner = db.isolated_context_owner(id).map_err(|e| format!("db error: {e}"))?;
+        if private_owner.is_none() && isolated_owner == Some(owner) {
+            return Ok(id);
+        }
+    }
+    gate_private(db, caller, id, &ctx_ref)
+}
+
+/// Refuse `id` unless it may be read by this caller: not private, the
+/// assist turn reading its own context, or a performer turn inside its own
+/// non-private isolated context addressing `.`. The refusal is worded as a
+/// query that matched nothing.
 fn gate_private(db: &KernelDb, caller: &KjCaller, id: ContextId, ctx_ref: &ContextRef) -> Result<ContextId, String> {
     let assist_turn = caller.inv.context_id == Some(id)
         && db.is_internal_actor(caller.inv.principal_id).unwrap_or(false);
+    if !assist_turn
+        && matches!(ctx_ref, ContextRef::Current)
+        && caller.inv.context_id == Some(id)
+        && db.console_private_owner(id).map_err(|e| format!("db error: {e}"))?.is_none()
+        && db.get_context(id).map_err(|e| format!("db error: {e}"))?.is_some_and(|r| r.performer == Some(caller.inv.actor_id))
+    {
+        return Ok(id);
+    }
     let as_ = if assist_turn { ReadAs::KernelAssist(id) } else { ReadAs::Other };
     may_read_context(db, id, &as_).map(|()| id).map_err(|_| {
         let shown = match ctx_ref {

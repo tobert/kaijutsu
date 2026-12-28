@@ -1114,8 +1114,54 @@ async fn run_gate_once(
         let mut ask = ask;
         ask.reviewer_id = reviewer.as_bytes().to_vec();
         let tool_call = spec.tool_call;
+        let admission_to_record = {
+            use crate::kernel_db::{AdmissionKind, ApprovalAdmission};
+            let performer_id = db.get_context(context).ok().flatten().and_then(|r| r.performer);
+            let owner_id = db.live_lineage_root(context).ok().flatten();
+            let key_fingerprint = kernel.session_key_fingerprint(caller.inv.session_id);
+            let provider_id = crate::runtime::remote_run::RemoteSubmission::capture(&db, context)
+                .ok()
+                .flatten()
+                .and_then(|r| serde_json::to_string(&r.binding).ok())
+                .unwrap_or_default();
+            let action_kind = crate::kernel_db::admission_action_kind(spec.origin).to_string();
+            let kind = if kernel.session_holds_user_key(caller.inv.session_id)
+                && owner_id == Some(caller.inv.principal_id)
+            {
+                AdmissionKind::OwnerUserKey
+            } else if let (Some(fp), Some(owner)) = (key_fingerprint.as_deref(), owner_id)
+                && kernel
+                    .key_admission()
+                    .is_some_and(|a| a.is_enrolled_key(caller.inv.principal_id, owner, fp).unwrap_or(false))
+            {
+                AdmissionKind::EnrolledKey
+            } else if key_fingerprint.is_some()
+                && owner_id.is_some_and(|owner| kernel.agent_enrolled_to(caller.inv.principal_id, owner))
+            {
+                AdmissionKind::EnrolledKey
+            } else if performer_id == Some(caller.inv.principal_id) && key_fingerprint.is_some() {
+                AdmissionKind::OwnContext
+            } else if performer_id == Some(caller.inv.actor_id) && key_fingerprint.is_none() {
+                AdmissionKind::KernelModel
+            } else if performer_id == Some(caller.inv.principal_id) {
+                AdmissionKind::OwnContext
+            } else {
+                AdmissionKind::KernelModel
+            };
+            ApprovalAdmission {
+                kind,
+                principal_id: caller.inv.principal_id,
+                performer_id,
+                key_fingerprint,
+                owner_id,
+                context_id: context,
+                action_kind,
+                provider_id,
+            }
+        };
         let mut decision_id = None;
         let recorded = |conn: &rusqlite::Connection, request: &str| {
+            crate::kernel_db::record_approval_admission(conn, request, &admission_to_record)?;
             if let Some(call) = &tool_call {
                 crate::kernel_db::record_approval_tool_call(conn, request, context, call)?;
             }

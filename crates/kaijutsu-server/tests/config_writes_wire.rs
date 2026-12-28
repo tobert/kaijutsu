@@ -92,7 +92,8 @@ impl Rig {
 
 /// The RPC `Vfs` capability writes `/config` for the person's `user` key
 /// only: an agent's key and the person's bridge key are refused, and the
-/// refusal names the setting a person changes.
+/// refusal names the setting a person changes. Outside `/config`, raw
+/// `Vfs.{write, create}` is restricted to verified `OwnerUserKey` too.
 #[test]
 fn the_vfs_capability_writes_config_only_for_the_persons_user_key() {
     run_local(|| async {
@@ -109,10 +110,12 @@ fn the_vfs_capability_writes_config_only_for_the_persons_user_key() {
                 assert!(written.is_err(), "{who} write: {written:?}");
                 assert_eq!(rig.read(path).await, None, "{who}: {path}");
             }
-            // Outside `/config` the capability is unchanged.
+            // Outside `/config`, raw VFS writes are also restricted to verified OwnerUserKey.
             let scratch = format!("/tmp/kaijutsu-config-writes-{who}-{}.txt", std::process::id());
-            kernel.vfs_create(&scratch, 0o644).await.expect("outside /config");
-            kernel.vfs_write(&scratch, 0, b"ok").await.expect("outside /config");
+            let created = kernel.vfs_create(&scratch, 0o644).await;
+            assert!(created.is_err(), "{who} must not create {scratch} via raw Vfs");
+            let written = kernel.vfs_write(&scratch, 0, b"ok").await;
+            assert!(written.is_err(), "{who} must not write {scratch} via raw Vfs");
             let _ = std::fs::remove_file(&scratch);
         }
         assert_ne!(rig.read("/config/kernel/theme.toml").await.as_deref(), Some(b"clobbered".as_slice()));
@@ -124,9 +127,73 @@ fn the_vfs_capability_writes_config_only_for_the_persons_user_key() {
     });
 }
 
-/// The editor over RPC saves `/config` for the person's `user` key only:
-/// the person's bridge key opens and types, but its save is refused, names
-/// the setting a person changes, and leaves the host file as it was.
+/// Demoting a `user` key mid-session takes effect immediately on already-open
+/// RPC `Vfs` capabilities and forward SFTP sessions (live `ConfigReach`).
+#[test]
+fn live_config_reach_revokes_open_vfs_and_sftp_sessions_after_demotion() {
+    run_local(|| async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
+        let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
+        let data_dir = config.data_dir.clone().expect("an ephemeral data dir");
+        let db = kaijutsu_kernel::KernelDb::open(data_dir.join("kernel.db")).unwrap();
+        let ann = db.get_character_by_name("ann").unwrap().expect("ann is root").principal_id;
+        drop(db);
+        let key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+        let auth = AuthDb::open(&auth_path).unwrap();
+        let fp = auth.add_key(ann, key.public_key(), Some("demote-me")).unwrap();
+        auth.set_key_role(&fp, KeyRole::User).unwrap();
+        drop(auth);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_local(async move {
+            SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
+        });
+        let kernel = rx.await.unwrap();
+
+        let make_ssh = || SshClient::new(SshConfig {
+            host: addr.ip().to_string(), port: addr.port(), username: "demote-me".to_string(),
+            key_source: KeySource::InMemory(key.clone()),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        });
+        let mut ssh_rpc = make_ssh();
+        let ch = ssh_rpc.connect().await.unwrap();
+        let mut client = RpcClient::new(ch.into_stream()).await.unwrap();
+        client.retain_ssh_session(ssh_rpc);
+        let (handle, _) = client.bind_kernel().await.unwrap();
+
+        let mut ssh_sftp = make_ssh();
+        let ch_sftp = ssh_sftp.connect_subsystem("sftp").await.unwrap();
+        let sftp = SftpSession::new(ch_sftp.into_stream()).await.unwrap();
+
+        // Both succeed while the key is a `user` key.
+        handle.vfs_create("/config/kernel/before-demote-rpc.txt", 0o644).await.unwrap();
+        let mut f = sftp.create("/config/kernel/before-demote-sftp.txt").await.unwrap();
+        f.write_all(b"before").await.unwrap();
+        f.shutdown().await.unwrap();
+
+        // Demote the key in auth.db while both channels remain open.
+        AuthDb::open(&auth_path).unwrap().set_key_role(&fp, KeyRole::SpecializedMcp).unwrap();
+
+        assert!(handle.vfs_create("/config/kernel/after-demote-rpc.txt", 0o644).await.is_err(),
+            "open Vfs capability must refuse create after key demotion");
+        assert!(handle.vfs_write("/config/kernel/before-demote-rpc.txt", 0, b"after").await.is_err(),
+            "open Vfs capability must refuse write after key demotion");
+        assert!(sftp.create("/config/kernel/after-demote-sftp.txt").await.is_err(),
+            "open SFTP session must refuse create after key demotion");
+        assert!(sftp.remove_file("/config/kernel/before-demote-sftp.txt").await.is_err(),
+            "open SFTP session must refuse remove after key demotion");
+
+        use kaijutsu_kernel::VfsOps;
+        assert!(kernel.kernel.vfs().read_all(std::path::Path::new("/config/kernel/after-demote-rpc.txt")).await.is_err());
+        assert!(kernel.kernel.vfs().read_all(std::path::Path::new("/config/kernel/after-demote-sftp.txt")).await.is_err());
+        assert_eq!(kernel.kernel.vfs().read_all(std::path::Path::new("/config/kernel/before-demote-sftp.txt")).await.unwrap(), b"before");
+    });
+}
+
+/// The editor refuses edits from a caller lacking `ConfigReach` BEFORE
+/// mutating the shared buffer, so a person's later save cannot flush them.
 #[test]
 fn the_editor_saves_config_only_for_the_persons_user_key() {
     run_local(|| async {
@@ -135,22 +202,69 @@ fn the_editor_saves_config_only_for_the_persons_user_key() {
         let before = rig.read(path).await.expect("seeded theme");
         let bridge = rig.session("mcp").await;
         let opened = bridge.editor_open(path).await.expect("the bridge key opens");
-        bridge.editor_insert(opened.session, "# from the bridge\n").await.expect("and types");
+        let insert = bridge.editor_insert(opened.session, "# from the bridge\n").await;
+        assert!(insert.is_err(), "bridge editor_insert must be refused before mutating buffer: {insert:?}");
+        let keys = bridge.editor_keys(opened.session, "i# from bridge keys<Esc>").await;
+        assert!(keys.is_err(), "bridge editor_keys must be refused before mutating buffer: {keys:?}");
         let saved = bridge.editor_save(opened.session).await;
         let message = format!("{saved:?}");
         assert!(message.contains("read-only for") && message.contains("config-writes.toml"), "{message}");
-        assert!(saved.is_err() || saved.as_ref().is_ok_and(|state| state.dirty), "an unsaved buffer stays dirty: {message}");
         assert_eq!(rig.read(path).await.as_deref(), Some(before.as_slice()), "nothing written");
         let _ = bridge.editor_quit(opened.session).await;
 
         let person = rig.session("user").await;
         let opened = person.editor_open(path).await.expect("the person opens");
+        let current = person.editor_state(opened.session).await.expect("state");
+        assert!(!current.text.contains("# from the bridge") && !current.text.contains("# from bridge keys"),
+            "refused bridge edits must not sit dirty in shared buffer: {}", current.text);
         person.editor_insert(opened.session, "# from the person\n").await.expect("and types");
         let saved = person.editor_save(opened.session).await.expect("the person saves");
         assert!(!saved.dirty, "{saved:?}");
         let after = rig.read(path).await.expect("theme");
         assert!(String::from_utf8_lossy(&after).contains("# from the person"), "the person's save landed");
         let _ = person.editor_quit(opened.session).await;
+    });
+}
+
+/// A custom `--auth-db` located outside the data directory is still guarded
+/// by `AuthorityGuard` (S3).
+#[test]
+fn custom_auth_db_outside_data_dir_is_guarded_from_vfs_reads() {
+    run_local(|| async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = SshServerConfig::ephemeral_with_root(addr.port(), "ann");
+        let custom_dir = tempfile::tempdir().unwrap();
+        let custom_auth = custom_dir.path().join("auth.db");
+        let data_dir = config.data_dir.clone().unwrap();
+        let db = kaijutsu_kernel::KernelDb::open(data_dir.join("kernel.db")).unwrap();
+        let ann = db.get_character_by_name("ann").unwrap().unwrap().principal_id;
+        drop(db);
+        let key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+        let auth = AuthDb::open(&custom_auth).unwrap();
+        let fp = auth.add_key(ann, key.public_key(), Some("ann")).unwrap();
+        auth.set_key_role(&fp, KeyRole::User).unwrap();
+        drop(auth);
+        config.auth_db_path = Some(custom_auth.clone());
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_local(async move {
+            SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
+        });
+        let _kernel = rx.await.unwrap();
+
+        let mut ssh = SshClient::new(SshConfig {
+            host: addr.ip().to_string(), port: addr.port(), username: "ann".to_string(),
+            key_source: KeySource::InMemory(key),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        });
+        let channel = ssh.connect().await.unwrap();
+        let mut client = RpcClient::new(channel.into_stream()).await.unwrap();
+        client.retain_ssh_session(ssh);
+        let (handle, _) = client.bind_kernel().await.unwrap();
+        let path = custom_auth.canonicalize().unwrap();
+        let read = handle.vfs_read_all(&path.display().to_string()).await;
+        assert!(read.is_err(), "custom auth.db at {} must not be readable through Vfs", path.display());
     });
 }
 

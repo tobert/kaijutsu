@@ -415,6 +415,10 @@ impl AuthorityService {
         placement: ContextPlacement,
         outcome: &str,
     ) -> Result<PlacementAuthority, String> {
+        if db.is_internal_actor(character).map_err(|e| e.to_string())? {
+            let binding = crate::runtime::console_assist::assist_binding();
+            return Ok(PlacementAuthority { grants: binding.clone(), ceiling: binding, optional: Vec::new() });
+        }
         let sheet = db
             .get_character(character)
             .map_err(|e| e.to_string())?
@@ -465,6 +469,14 @@ impl AuthorityService {
             }
         };
         let Some(performer) = row.performer else { return None };
+        match db.is_internal_actor(performer) {
+            Ok(true) => return Some(crate::runtime::console_assist::assist_binding()),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!(context = %ctx, error = %e, "authority: internal actor check failed; denying");
+                return deny();
+            }
+        }
         let character = match db.get_character(performer) {
             Ok(Some(character)) => character,
             Ok(None) => {

@@ -74,6 +74,83 @@ pub(crate) fn record_approval_refusal_turn(conn: &Connection, request: &str, tur
     Ok(())
 }
 
+/// How an executable (or held-create enrollment) ask was originally admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionKind {
+    OwnerUserKey,
+    OwnContext,
+    EnrolledKey,
+    KernelModel,
+}
+
+impl AdmissionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdmissionKind::OwnerUserKey => "owner_user_key",
+            AdmissionKind::OwnContext => "own_context",
+            AdmissionKind::EnrolledKey => "enrolled_key",
+            AdmissionKind::KernelModel => "kernel_model",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "owner_user_key" => Some(AdmissionKind::OwnerUserKey),
+            "own_context" => Some(AdmissionKind::OwnContext),
+            "enrolled_key" => Some(AdmissionKind::EnrolledKey),
+            "kernel_model" => Some(AdmissionKind::KernelModel),
+            _ => None,
+        }
+    }
+}
+
+/// Exact original admission snapshot recorded atomically with an ask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalAdmission {
+    pub kind: AdmissionKind,
+    pub principal_id: PrincipalId,
+    pub performer_id: Option<PrincipalId>,
+    pub key_fingerprint: Option<String>,
+    pub owner_id: Option<PrincipalId>,
+    pub context_id: ContextId,
+    pub action_kind: String,
+    pub provider_id: String,
+}
+
+/// Action-kind string recorded on `approval_admissions` and re-verified on replay.
+pub(crate) fn admission_action_kind(origin: approval_ledger::types::Origin) -> &'static str {
+    match origin {
+        approval_ledger::types::Origin::ShellGate => "shell",
+        approval_ledger::types::Origin::KjVerb => "kj_verb",
+        _ => "mcp_call",
+    }
+}
+
+/// Record the exact original admission for `request` inside the ask's transaction.
+pub(crate) fn record_approval_admission(
+    conn: &Connection,
+    request: &str,
+    admission: &ApprovalAdmission,
+) -> KernelDbResult<()> {
+    conn.execute(
+        "INSERT INTO approval_admissions
+            (request_id, admission_kind, principal_id, performer_id, key_fingerprint, owner_id, context_id, action_kind, provider_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
+            request,
+            admission.kind.as_str(),
+            super::blob_param(admission.principal_id.as_bytes()),
+            admission.performer_id.as_ref().map(|p| super::blob_param(p.as_bytes())),
+            admission.key_fingerprint.as_deref(),
+            admission.owner_id.as_ref().map(|p| super::blob_param(p.as_bytes())),
+            super::blob_param(admission.context_id.as_bytes()),
+            admission.action_kind.as_str(),
+            admission.provider_id.as_str(),
+        ],
+    )?;
+    Ok(())
+}
+
 /// What ending a turn's hold did to its ask (`KernelDb::end_held_ask`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeldAskEnd {
@@ -421,6 +498,40 @@ impl KernelDb {
         bytes.map(|bytes| kaijutsu_types::TurnId::try_from_slice(&bytes)
             .ok_or_else(|| KernelDbError::Validation(format!("ask {request} records a malformed turn id"))))
             .transpose()
+    }
+
+    /// Read the exact original admission recorded for `request`, if any.
+    pub fn approval_admission(&self, request: &str) -> KernelDbResult<Option<ApprovalAdmission>> {
+        let row: Option<(String, Vec<u8>, Option<Vec<u8>>, Option<String>, Option<Vec<u8>>, Vec<u8>, String, String)> =
+            self.conn.query_row(
+                "SELECT admission_kind, principal_id, performer_id, key_fingerprint, owner_id, context_id, action_kind, provider_id
+                 FROM approval_admissions WHERE request_id = ?1",
+                [request],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            ).optional()?;
+        row.map(|(kind_raw, principal_raw, performer_raw, key_fingerprint, owner_raw, context_raw, action_kind, provider_id)| {
+            let kind = AdmissionKind::parse(&kind_raw)
+                .ok_or_else(|| KernelDbError::Validation(format!("ask {request} has invalid admission_kind '{kind_raw}'")))?;
+            let principal_id = PrincipalId::try_from_slice(&principal_raw)
+                .ok_or_else(|| KernelDbError::Validation(format!("ask {request} has malformed principal_id")))?;
+            let performer_id = performer_raw
+                .as_deref()
+                .map(|b| PrincipalId::try_from_slice(b).ok_or_else(|| KernelDbError::Validation(format!("ask {request} has malformed performer_id"))))
+                .transpose()?;
+            let owner_id = owner_raw
+                .as_deref()
+                .map(|b| PrincipalId::try_from_slice(b).ok_or_else(|| KernelDbError::Validation(format!("ask {request} has malformed owner_id"))))
+                .transpose()?;
+            let context_id = ContextId::try_from_slice(&context_raw)
+                .ok_or_else(|| KernelDbError::Validation(format!("ask {request} has malformed context_id")))?;
+            Ok(ApprovalAdmission { kind, principal_id, performer_id, key_fingerprint, owner_id, context_id, action_kind, provider_id })
+        }).transpose()
+    }
+
+    /// Record an exact original admission for `request` (tests only).
+    #[cfg(test)]
+    pub(crate) fn record_approval_admission(&self, request: &str, admission: &ApprovalAdmission) -> KernelDbResult<()> {
+        record_approval_admission(&self.conn, request, admission)
     }
 
     /// The held drift block recorded with a drift ask.

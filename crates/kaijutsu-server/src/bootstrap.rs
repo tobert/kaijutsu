@@ -190,10 +190,10 @@ pub async fn bootstrap(config: &SshServerConfig, opts: &BootstrapOptions) -> Res
     let data_dir = resolve_data_dir(config.data_dir.as_deref());
     let _lock = KernelLock::acquire(&data_dir)?;
 
+    let auth_path = config.auth_db_path.clone().unwrap_or_else(AuthDb::default_path);
     {
         let kernel_db = KernelDb::open(data_dir.join("kernel.db"))
             .map_err(|e| format!("open {}: {e}", data_dir.join("kernel.db").display()))?;
-        let auth_path = config.auth_db_path.clone().unwrap_or_else(AuthDb::default_path);
         let auth_db = AuthDb::open(&auth_path).map_err(|e| format!("open {}: {e}", auth_path.display()))?;
         crate::init::init_root(&kernel_db, &auth_db, &opts.root, &opts.root_key, opts.key_comment.as_deref())?;
     }
@@ -251,10 +251,11 @@ pub async fn bootstrap(config: &SshServerConfig, opts: &BootstrapOptions) -> Res
         notes
     };
 
-    let shared = crate::rpc::create_shared_kernel(
+    let shared = crate::rpc::create_shared_kernel_with_auth_db(
         config.config_dir.as_deref(),
         &config.config_mounts,
         config.data_dir.as_deref(),
+        Some(&auth_path),
         &config.rw_mounts,
         &config.unlisted,
     )

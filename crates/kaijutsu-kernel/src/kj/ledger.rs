@@ -915,7 +915,25 @@ impl KjDispatcher {
             (detail, signal_rows, completion_notification, denial_reason)
         };
         let mut detail = detail;
-        self.kernel().conceal_ask_body_for_kj(&mut detail.summary);
+        let (was_concealed, mut completion_notification, mut denial_reason) = (false, completion_notification, denial_reason);
+        {
+            let db = self.kernel_db.lock();
+            crate::ledger_view::conceal_ask_detail(
+                &db,
+                &mut detail,
+                &crate::runtime::console_assist::ReadAs::Other,
+            );
+        }
+        let was_concealed = was_concealed
+            || (detail.summary.context_id.is_none()
+                && detail.summary.description == crate::runtime::console_assist::HELD_PLACEHOLDER);
+        if was_concealed {
+            completion_notification = None;
+            denial_reason = None;
+            detail.summary.description = crate::runtime::console_assist::HELD_KJ_PLACEHOLDER.to_string();
+        } else {
+            self.kernel().conceal_ask_body_for_kj(&mut detail.summary);
+        }
         let ask = &detail.summary;
         let result_review = if ask.origin == AskOrigin::HookResult {
             let Some(context) = ask.context_id else {
@@ -929,11 +947,11 @@ impl KjDispatcher {
         if compact && can_compact_ask(&detail, result_review.is_some(), completion_notification.is_some(), show_signals) {
             return Ok((format_ask_compact(&detail, denial_reason.as_deref()), None, true));
         }
-        let context_display = match (ask.context_id, ask.origin) {
-            (Some(context), _) => context.to_string(),
+        let context_display = match (ask.context_id, was_concealed, ask.origin) {
+            (Some(context), _, _) => context.to_string(),
             // Withheld from this reader, not malformed.
-            (None, AskOrigin::Refusal) => "-".to_string(),
-            (None, _) => "<malformed context id>".to_string(),
+            (None, true, _) | (None, _, AskOrigin::Refusal) => "-".to_string(),
+            (None, false, _) => "<malformed context id>".to_string(),
         };
         // A reader who may not see the ask's principals gets none (see `conceal_ask_body`).
         let requester = ask.requester.as_ref();
@@ -6164,5 +6182,54 @@ mod tests {
         d.kernel_db.lock().update_performer(other, Some(reviewer)).unwrap();
         let seen = d.dispatch(&[s("ledger"), s("list"), s("--answerable")], &tick_shaped(other)).await;
         assert_eq!(data_ids(&seen).len(), 1, "the reviewer's tick sees the ask: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn ledger_show_redacts_concealed_private_and_isolated_refusal_ask_details() {
+        use approval_ledger::ask::create_ask;
+        use approval_ledger::decide::{Answerer, DecideInput, decide};
+        use approval_ledger::types::{NewAsk, Origin};
+        let d = test_dispatcher().await;
+        let owner = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let iso = register_context(&d, Some("isolated-secret"), None, owner);
+        d.kernel_db.lock().set_context_isolated(iso, owner).unwrap();
+        let req = {
+            let db = d.kernel_db.lock();
+            let req = create_ask(db.conn_for_ledger(), &NewAsk {
+                context_id: iso.as_bytes().to_vec(),
+                actor_id: owner.as_bytes().to_vec(),
+                reviewer_id: reviewer.as_bytes().to_vec(),
+                principal_id: owner.as_bytes().to_vec(),
+                origin: Origin::Refusal,
+                instance: Some("secret.inst".into()),
+                tool: Some("secret_tool".into()),
+                hook_id: None,
+                description: "top-secret-description".into(),
+                statements: vec![],
+                authorized_label: Some("secret-label".into()),
+                rc_run_id: None,
+                expires_at: None,
+                options: vec![],
+                signals: vec![],
+                cwd: Some("/secret/cwd".into()),
+                exec_source: Some("echo TOP_SECRET".into()),
+                exec_stdin: None,
+                continuation_epoch: None,
+                env: vec![approval_ledger::types::NewAskEnv { name: "SECRET_KEY".into(), value: Some("SECRET_VAL".into()) }],
+            }).unwrap();
+            decide(db.conn_for_ledger(), &req, DecideInput {
+                allow: false,
+                decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }),
+                ..Default::default()
+            }).unwrap();
+            req
+        };
+        let caller = test_caller();
+        let shown = d.dispatch(&[s("ledger"), s("show"), s("--verbose"), req], &caller).await;
+        let text = shown.message();
+        for needle in ["top-secret-description", "secret-label", "TOP_SECRET", "/secret/cwd", "SECRET_KEY", "SECRET_VAL", "secret.inst", "secret_tool"] {
+            assert!(!text.contains(needle), "kj ledger show leaked '{needle}': {text}");
+        }
     }
 }

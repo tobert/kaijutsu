@@ -63,6 +63,29 @@ pub enum KernelMode {
 /// Asks whether an agent character has a live enrolled key for a person.
 pub type AgentEnrollmentCheck = Arc<dyn Fn(kaijutsu_types::PrincipalId, kaijutsu_types::PrincipalId) -> bool + Send + Sync>;
 
+/// Live keyring queries registered by the server at boot so exact-admission
+/// replay and `enrolled_bootstrap` can distinguish `Ok(false)` from database
+/// errors and verify exact SSH key fingerprints.
+pub trait KeyAdmissionCheck: Send + Sync {
+    /// Whether `fingerprint` is currently a `KeyRole::User` key bound to `principal`.
+    fn is_user_key(&self, principal: kaijutsu_types::PrincipalId, fingerprint: &str) -> Result<bool, String>;
+    /// Whether `fingerprint` is currently bound to `principal`.
+    fn is_bound_key(&self, principal: kaijutsu_types::PrincipalId, fingerprint: &str) -> Result<bool, String>;
+    /// Whether `fingerprint` is currently bound to `agent` and enrolled to `owner`.
+    fn is_enrolled_key(
+        &self,
+        agent: kaijutsu_types::PrincipalId,
+        owner: kaijutsu_types::PrincipalId,
+        fingerprint: &str,
+    ) -> Result<bool, String>;
+    /// Whether any key bound to `agent` is currently enrolled to `owner`.
+    fn is_agent_enrolled(
+        &self,
+        agent: kaijutsu_types::PrincipalId,
+        owner: kaijutsu_types::PrincipalId,
+    ) -> Result<bool, String>;
+}
+
 /// Version tag stored with every `kj context status` cursor. Bumping it
 /// invalidates old opaque cursor IDs cleanly.
 pub(crate) const CONTEXT_STATUS_CURSOR_VERSION: u32 = 1;
@@ -245,6 +268,8 @@ pub struct Kernel {
     /// connection and asked at decision time, so a demotion takes effect on
     /// the next answer. A session nobody registered holds no user key.
     session_user_keys: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Exact SSH key fingerprint behind each live RPC session.
+    session_key_fingerprints: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, String>>,
     /// Sessions that run for another: a REPL's own session, and the
     /// connection whose statement it last ran.
     session_callers: parking_lot::Mutex<std::collections::HashMap<kaijutsu_types::SessionId, kaijutsu_types::SessionId>>,
@@ -253,6 +278,14 @@ pub struct Kernel {
     /// asked at each use, so a revocation, rebind or role change shows on the
     /// next one. Unregistered, nobody is enrolled.
     agent_enrollment: parking_lot::RwLock<Option<AgentEnrollmentCheck>>,
+    /// Checked keyring queries for exact-admission replay and fail-closed
+    /// enrollment reads.
+    key_admission: parking_lot::RwLock<Option<Arc<dyn KeyAdmissionCheck>>>,
+    /// Configurable label prefixes hidden from default `context list` /
+    /// `session list` output (`--all` reveals to `OwnerUserKey` only).
+    private_label_prefixes: parking_lot::RwLock<Vec<String>>,
+    /// Configurable label prefixes automatically marked `isolated`.
+    isolated_label_prefixes: parking_lot::RwLock<Vec<String>>,
     /// Sessions the host's own offline `kj` runs as: same-uid administration of
     /// the kernel's files, which is not a verified `user` key. Only the offline
     /// command registers one; a connection never does.
@@ -539,8 +572,12 @@ impl Kernel {
             editor_flows: shared_editor_flow_bus(default_flow_capacity()),
             ledger_flows: shared_ledger_flow_bus(default_flow_capacity()),
             session_user_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            session_key_fingerprints: parking_lot::Mutex::new(std::collections::HashMap::new()),
             session_callers: Default::default(),
             agent_enrollment: parking_lot::RwLock::new(None),
+            key_admission: parking_lot::RwLock::new(None),
+            private_label_prefixes: parking_lot::RwLock::new(vec!["private-".to_string()]),
+            isolated_label_prefixes: parking_lot::RwLock::new(vec!["isolated-".to_string()]),
             host_admin_sessions: parking_lot::Mutex::new(std::collections::HashSet::new()),
             shell_operations: {
                 let operations = crate::shell_operations::ShellOperationRegistry::new(db.clone())
@@ -1696,28 +1733,8 @@ impl Kernel {
     pub fn conceal_ask_body(
         &self, ask: &mut kaijutsu_types::AskSummary, as_: &crate::runtime::console_assist::ReadAs,
     ) {
-        if ask.origin == kaijutsu_types::AskOrigin::Refusal {
-            // A refusal ask opened before private contexts stopped opening
-            // them names the context, its internal performer and its owner.
-            let private = match ask.context_id {
-                Some(context) => self.kernel_db().lock().console_private_owner(context),
-                None => Ok(None),
-            };
-            let withheld = match (private, as_) {
-                (Ok(None), _) => false,
-                (Ok(Some(owner)), crate::runtime::console_assist::ReadAs::OwnerUserKey(key)) => key.owner() != owner,
-                // A database error withholds, as `may_read_context` refuses.
-                _ => true,
-            };
-            if withheld {
-                ask.context_id = None;
-                ask.description = crate::runtime::console_assist::HELD_PLACEHOLDER.to_string();
-                ask.statements.clear();
-                ask.requester = None;
-                ask.performer = None;
-                ask.reviewer = None;
-                ask.lineage_root = None;
-            }
+        crate::ledger_view::conceal_asks(&self.kernel_db().lock(), std::slice::from_mut(ask), as_);
+        if ask.context_id.is_none() {
             return;
         }
         if ask.origin != kaijutsu_types::AskOrigin::Drift {
@@ -1780,6 +1797,29 @@ impl Kernel {
     /// Forget a closed connection's session.
     pub fn forget_session_user_key(&self, session: kaijutsu_types::SessionId) {
         self.session_user_keys.lock().remove(&session);
+        self.session_key_fingerprints.lock().remove(&session);
+    }
+
+    /// Record the exact SSH key fingerprint behind `session`.
+    pub fn register_session_key_fingerprint(&self, session: kaijutsu_types::SessionId, fingerprint: String) {
+        self.session_key_fingerprints.lock().insert(session, fingerprint);
+    }
+
+    /// Look up the SSH key fingerprint behind `session`, if any.
+    pub fn session_key_fingerprint(&self, session: kaijutsu_types::SessionId) -> Option<String> {
+        let session = self.caller_of(session);
+        self.session_key_fingerprints.lock().get(&session).cloned()
+    }
+
+    /// Register live keyring queries for exact-admission replay and fail-closed
+    /// enrollment checks.
+    pub fn register_key_admission(&self, check: Arc<dyn KeyAdmissionCheck>) {
+        *self.key_admission.write() = Some(check);
+    }
+
+    /// Borrow the registered [`KeyAdmissionCheck`], if any.
+    pub fn key_admission(&self) -> Option<Arc<dyn KeyAdmissionCheck>> {
+        self.key_admission.read().clone()
     }
 
     /// Record how to ask whether a key bound to `agent` is enrolled to work
@@ -1792,8 +1832,45 @@ impl Kernel {
     /// Whether a key bound to `agent` is enrolled to work for `owner` right now.
     /// Only the own-seat bootstrap of `kj` asks it ([`crate::kj`]).
     pub fn agent_enrolled_to(&self, agent: kaijutsu_types::PrincipalId, owner: kaijutsu_types::PrincipalId) -> bool {
+        self.agent_enrolled_to_checked(agent, owner).unwrap_or(false)
+    }
+
+    /// Like [`Self::agent_enrolled_to`], preserving keyring/DB read errors so
+    /// callers can fail closed instead of treating an error as unenrolled.
+    pub fn agent_enrolled_to_checked(
+        &self,
+        agent: kaijutsu_types::PrincipalId,
+        owner: kaijutsu_types::PrincipalId,
+    ) -> Result<bool, String> {
+        if let Some(admission) = self.key_admission.read().clone() {
+            return admission.is_agent_enrolled(agent, owner);
+        }
         let check = self.agent_enrollment.read().clone();
-        check.is_some_and(|check| check(agent, owner))
+        Ok(check.is_some_and(|check| check(agent, owner)))
+    }
+
+    /// Whether `label` matches a configured private list-filter prefix
+    /// (default `private-`).
+    pub fn is_private_label(&self, label: &str) -> bool {
+        self.private_label_prefixes.read().iter().any(|prefix| !prefix.is_empty() && label.starts_with(prefix))
+    }
+
+    /// Replace the configured private list-filter prefixes.
+    pub fn set_private_label_prefixes(&self, prefixes: Vec<String>) {
+        *self.private_label_prefixes.write() = prefixes;
+    }
+
+    /// Whether `label` matches a configured isolated context prefix
+    /// (default `isolated-`).
+    pub fn is_isolated_label(&self, label: &str) -> bool {
+        self.isolated_label_prefixes.read().iter().any(|prefix| !prefix.is_empty() && label.starts_with(prefix))
+    }
+
+    /// Replace the configured isolated context prefixes (kept in sync with
+    /// [`KernelDb::set_isolated_label_prefixes`](crate::kernel_db::KernelDb::set_isolated_label_prefixes)).
+    pub fn set_isolated_label_prefixes(&self, prefixes: Vec<String>) {
+        self.db.lock().set_isolated_label_prefixes(prefixes.clone());
+        *self.isolated_label_prefixes.write() = prefixes;
     }
 
     /// Whether `session` belongs to a connection whose key is a verified
@@ -2300,19 +2377,37 @@ impl Kernel {
     }
 
     /// Key ingress for the `editorKeys` RPC: only the session's opener may type
-    /// into it ([`require_editor_opener`](Self::require_editor_opener)). Also
-    /// returns the latest yank in the batch.
+    /// into it ([`require_editor_opener`](Self::require_editor_opener)), and
+    /// `can_write` (`Capability::Editor` or verified user key) plus live
+    /// `ConfigReach` are enforced BEFORE mutating the shared
+    /// `FileDocumentCache` buffer. Also returns the latest yank in the batch.
     pub async fn editor_keys_reply(
         &self,
         id: crate::editor::EditorSessionId,
         keys: &str,
         actor: PrincipalId,
     ) -> Result<EditorKeysReply, String> {
-        self.editor_keys_checked(id, keys, actor, true).await
+        self.editor_keys_guarded(id, keys, actor, true, None).await
+    }
+
+    /// Key ingress enforcing `require_editor_opener`, `can_write`, and
+    /// `ConfigReach` (plus optional `cap_refusal` when the caller lacks
+    /// `Capability::Editor`) BEFORE mutating shared `FileDocumentCache` buffers.
+    pub async fn editor_keys_guarded(
+        &self,
+        id: crate::editor::EditorSessionId,
+        keys: &str,
+        actor: PrincipalId,
+        can_write: bool,
+        cap_refusal: Option<&str>,
+    ) -> Result<EditorKeysReply, String> {
+        self.require_editor_opener(id, actor)?;
+        self.editor_keys_run_guarded(id, keys, actor, can_write, cap_refusal).await
     }
 
     /// Key ingress for `kj vi keys`: the opener check, then the batch gated by
-    /// `can_write` (`Capability::Editor`).
+    /// `can_write` (`Capability::Editor`) and live `ConfigReach`. Refuses
+    /// mutating shared `FileDocumentCache` buffers before any edit lands.
     pub(crate) async fn editor_keys_checked(
         &self,
         id: crate::editor::EditorSessionId,
@@ -2321,7 +2416,8 @@ impl Kernel {
         can_write: bool,
     ) -> Result<EditorKeysReply, String> {
         self.require_editor_opener(id, actor)?;
-        self.editor_keys_run(id, keys, actor, can_write).await
+        let cap_refusal = (!can_write).then_some(crate::editor::WRITE_CAPABILITY_REFUSED);
+        self.editor_keys_run_guarded(id, keys, actor, can_write, cap_refusal).await
     }
 
     /// Refuse `actor` unless it opened session `id`: the opener's requester or
@@ -2353,6 +2449,7 @@ impl Kernel {
     }
 
     /// The batch loop behind every key entry, after any owner check.
+    #[cfg(test)]
     async fn editor_keys_run(
         &self,
         id: crate::editor::EditorSessionId,
@@ -2360,13 +2457,29 @@ impl Kernel {
         actor: PrincipalId,
         can_write: bool,
     ) -> Result<EditorKeysReply, String> {
+        self.editor_keys_run_guarded(id, keys, actor, can_write, None).await
+    }
+
+    async fn editor_keys_run_guarded(
+        &self,
+        id: crate::editor::EditorSessionId,
+        keys: &str,
+        actor: PrincipalId,
+        can_write: bool,
+        cap_refusal: Option<&str>,
+    ) -> Result<EditorKeysReply, String> {
         // Split at kernel-handled intents (`:` lines, `ZZ`, `ZQ`), acting on
         // each before running trailing keys in the resulting buffer.
         let mut input = crate::editor::BatchInput::Keys(keys);
         let mut message = None;
         let mut yank = None;
         loop {
-            match self.editor_batch(id, input, actor, can_write).await? {
+            // Recompute `/config` reach per iteration so in-batch `:n`/`:N`/
+            // `:first`/`:last` moves cannot inherit the previous file's allowance.
+            let config_refusal = self.editor_current_config_refusal(id).await;
+            let buffer_edit_refusal = cap_refusal.map(str::to_owned).or(config_refusal);
+            let effective_write = can_write && buffer_edit_refusal.is_none();
+            match self.editor_batch_guarded(id, input, actor, effective_write, buffer_edit_refusal.as_deref()).await? {
                 EditorBatchEnd::Closed(state, closing_yank) => {
                     return Ok(EditorKeysReply { state, yank: closing_yank.or(yank) });
                 }
@@ -2406,12 +2519,13 @@ impl Kernel {
 
     /// One key batch of [`editor_keys_run`](Self::editor_keys_run):
     /// feed it, mark the swap row, flush a write, and close.
-    async fn editor_batch(
+    async fn editor_batch_guarded(
         &self,
         id: crate::editor::EditorSessionId,
         input: crate::editor::BatchInput<'_>,
         actor: PrincipalId,
         can_write: bool,
+        buffer_edit_refusal: Option<&str>,
     ) -> Result<EditorBatchEnd, String> {
         let blocks = self.blocks();
         let (outcome, register_error, typists, recorded) = {
@@ -2419,7 +2533,7 @@ impl Kernel {
             // Before the batch: a closing batch removes the session.
             let typists = sessions.0.session_typists(id);
             let recorded = sessions.0.config_reach(id);
-            let mut outcome = sessions.0.batch(id, input, blocks, actor, can_write)?;
+            let mut outcome = sessions.0.batch_guarded(id, input, blocks, actor, can_write, buffer_edit_refusal)?;
             let register_batch = match &mut outcome {
                 crate::editor::KeysOutcome::Updated(u) | crate::editor::KeysOutcome::Closed(u) => {
                     std::mem::take(&mut u.registers)
@@ -2552,6 +2666,35 @@ impl Kernel {
     ) -> Result<crate::editor::EditorState, String> {
         self.require_editor_opener(id, actor)?;
         self.editor_insert_run(id, text, actor)
+    }
+
+    /// Async paste ingress enforcing `require_editor_opener`, optional
+    /// `Capability::Editor` refusal, and live `ConfigReach` BEFORE mutating
+    /// shared `FileDocumentCache` buffers.
+    pub async fn editor_insert_guarded(
+        &self,
+        id: crate::editor::EditorSessionId,
+        text: &str,
+        actor: PrincipalId,
+        cap_refusal: Option<&str>,
+    ) -> Result<crate::editor::EditorState, String> {
+        self.require_editor_opener(id, actor)?;
+        if let Some(reason) = cap_refusal {
+            return Err(reason.to_string());
+        }
+        if let Some(refused) = self.editor_current_config_refusal(id).await {
+            return Err(refused);
+        }
+        self.editor_insert_run(id, text, actor)
+    }
+
+    /// Current file's `/config` refusal for editor session `id`, if any.
+    async fn editor_current_config_refusal(&self, id: crate::editor::EditorSessionId) -> Option<String> {
+        if self.is_board_editor(id) {
+            return None;
+        }
+        let fp = self.editor_sessions.lock().0.session_path(id)?;
+        self.editor_config_refusal(id, &fp).await
     }
 
     /// [`editor_insert`](Self::editor_insert) with no owner check, for tests.

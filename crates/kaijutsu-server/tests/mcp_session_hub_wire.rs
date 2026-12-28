@@ -64,6 +64,15 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
             keys.push((name, principal, Arc::new(key)));
         }
         drop(auth);
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        for name in ["claude", "bob"] {
+            let dir = rc_root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("authority.toml"),
+                kaijutsu_kernel::authority_seed::authority_template("mcp").unwrap(),
+            ).unwrap();
+        }
         let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
             kaijutsu_server::SshServer::new(config).run_on_listener_with_kernel_sink(listener, kernel_tx).await.unwrap();
@@ -96,13 +105,13 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
             let db = kernel.kernel_db.lock();
             let hub = db.find_context_by_label("mcp/ann").unwrap().expect("ann has a hub");
             assert_eq!(hub.performer, None, "a hub has no performer");
-            let console = db.find_context_by_label("ann").unwrap().expect("ann has a console");
+            let _console = db.find_context_by_label("ann").unwrap().expect("ann has a console");
             for (session, name) in [(claude_session, "claude"), (bob_session, "bob")] {
                 let row = db.get_context(session).unwrap().unwrap();
                 assert_eq!(row.forked_from, Some(hub.context_id), "{name}'s session is forked from the hub");
                 assert_eq!(row.created_by, db.get_character_by_name(name).unwrap().unwrap().principal_id);
                 let character = db.context_character(session).unwrap().expect("a session has a context character");
-                assert_eq!(character.supervisor_ctx, Some(console.context_id), "the root console is the senpai");
+                assert_eq!(character.supervisor_ctx, Some(hub.context_id), "the MCP hub is both parent and supervisor");
                 assert_eq!(db.get_character(character.principal_id).unwrap().unwrap().name, name);
             }
             assert!(db.list_pending_asks().unwrap().is_empty(), "registration raised no ask: {:?}", db.list_pending_asks().unwrap());

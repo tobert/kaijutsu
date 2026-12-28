@@ -407,3 +407,16 @@ fn a_database_from_before_console_assist_gains_its_tables_and_keeps_its_rows() {
     let request = propose(&db, &a, "scribe");
     assert!(db.decide_console_proposal(&request, a.owner, true).unwrap().allowed);
 }
+
+#[test]
+fn isolated_prefix_is_case_sensitive_and_matches_owner_lookup() {
+    let db = KernelDb::temporary().unwrap();
+    let ws = setup_test_db(&db);
+    let mixed = context_in(&db, ws, "Isolated-Case");
+    let lower = context_in(&db, ws, "isolated-lower");
+    assert_eq!(db.isolated_context_owner(mixed).unwrap(), None);
+    assert!(db.isolated_context_owner(lower).unwrap().is_some());
+    let listed: Vec<ContextId> = db.isolated_contexts().unwrap().into_iter().map(|(id, _)| id).collect();
+    assert!(!listed.contains(&mixed), "SQLite LIKE matched mixed-case Isolated-Case: {listed:?}");
+    assert!(listed.contains(&lower));
+}

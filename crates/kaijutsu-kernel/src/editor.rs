@@ -528,7 +528,7 @@ impl ArgFile {
 
 /// Asks a connection's `/config` reach (`vfs::config_writes`) at the moment
 /// of a save, so a key's role changing mid-session takes effect.
-pub type ConfigReach = std::sync::Arc<dyn Fn() -> crate::vfs::ConfigWrites + Send + Sync>;
+pub use crate::vfs::ConfigReach;
 
 /// One open editor: an argument list of files and the current one. The
 /// current file is always loaded. The id never changes as the current file
@@ -997,9 +997,24 @@ impl EditorSessions {
         actor: PrincipalId,
         can_write: bool,
     ) -> Result<KeysOutcome, String> {
+        self.batch_guarded(id, input, blocks, actor, can_write, None)
+    }
+
+    /// Like [`batch`](Self::batch), except when `buffer_edit_refusal` is
+    /// `Some(reason)` any key batch that produces buffer mutations is rolled
+    /// back in memory and refused before touching the shared block store.
+    pub fn batch_guarded(
+        &mut self,
+        id: EditorSessionId,
+        input: BatchInput<'_>,
+        blocks: &SharedBlockStore,
+        actor: PrincipalId,
+        can_write: bool,
+        buffer_edit_refusal: Option<&str>,
+    ) -> Result<KeysOutcome, String> {
         let mut yank = None;
         let mut registers = RegisterBatch::default();
-        let mut outcome = self.run_batch(id, input, blocks, actor, can_write, &mut yank, &mut registers)?;
+        let mut outcome = self.run_batch(id, input, blocks, actor, can_write, buffer_edit_refusal, &mut yank, &mut registers)?;
         match &mut outcome {
             KeysOutcome::Updated(update) | KeysOutcome::Closed(update) => {
                 update.yank = yank;
@@ -1021,6 +1036,7 @@ impl EditorSessions {
         blocks: &SharedBlockStore,
         actor: PrincipalId,
         can_write: bool,
+        buffer_edit_refusal: Option<&str>,
         yank: &mut Option<Yank>,
         registers: &mut RegisterBatch,
     ) -> Result<KeysOutcome, String> {
@@ -1032,6 +1048,7 @@ impl EditorSessions {
             let session = self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?;
             let player = self.registers.get_mut(&actor).expect("loaded above");
             let buffer = session.buffer()?;
+            let before_text = buffer_edit_refusal.is_some().then(|| buffer.core.text());
             let before = player.registers.text_cells();
             buffer.core.give_registers(std::mem::take(&mut player.registers));
             let ops = match input {
@@ -1040,6 +1057,21 @@ impl EditorSessions {
             };
             player.registers = buffer.core.take_registers();
             registers.writes = buffer.core.take_register_writes();
+            if let Some(reason) = buffer_edit_refusal
+                && !ops.is_empty()
+            {
+                if let Some(text) = before_text {
+                    buffer.core = kaijutsu_editor::EditorCore::new(&text);
+                }
+                if !registers.writes.is_empty() {
+                    player
+                        .registers
+                        .replace_text(&before)
+                        .expect("a snapshot of text registers names only text registers");
+                    *registers = RegisterBatch::default();
+                }
+                return Err(reason.to_string());
+            }
             if let Some(last) = registers.writes.iter().rev().find(|w| w.kind == RegisterWriteKind::Yank) {
                 *yank = Some(Yank { text: last.text.clone(), linewise: last.shape == RegisterShape::Linewise });
             }

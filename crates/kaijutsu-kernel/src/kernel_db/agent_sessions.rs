@@ -92,6 +92,79 @@ impl KernelDb {
         let rows = stmt.query_map(params![agent], read_row)?;
         Ok(rows.collect::<SqliteResult<_>>()?)
     }
+
+    /// Default per-`(enrolled_principal, owner_id)` capacity of `agent_session_lru`.
+    pub const AGENT_SESSION_LRU_CAP: usize = 256;
+
+    /// Record or refresh `(enrolled_principal, owner_id, agent, session_key) -> context_id`
+    /// in `agent_session_lru`, pruning least-recently-used rows beyond `cap`
+    /// for that `(enrolled_principal, owner_id)` pair. Returns the pruned
+    /// `context_id`s in eviction order.
+    pub fn upsert_agent_session_lru(
+        &self,
+        enrolled_principal: PrincipalId,
+        owner_id: PrincipalId,
+        agent: &str,
+        session_key: &str,
+        context_id: ContextId,
+        now_ms: i64,
+        cap: usize,
+    ) -> KernelDbResult<Vec<ContextId>> {
+        self.conn.execute(
+            "INSERT INTO agent_session_lru (enrolled_principal, owner_id, agent, session_key, context_id, created_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT (enrolled_principal, owner_id, agent, session_key) DO UPDATE SET
+                 context_id = excluded.context_id,
+                 last_used_at = excluded.last_used_at",
+            params![
+                blob_param(enrolled_principal.as_bytes()),
+                blob_param(owner_id.as_bytes()),
+                agent,
+                session_key,
+                blob_param(context_id.as_bytes()),
+                now_ms,
+            ],
+        )?;
+        let cap = cap.max(1) as i64;
+        let overflow: Vec<(String, String, ContextId)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT agent, session_key, context_id FROM agent_session_lru
+                 WHERE enrolled_principal = ?1 AND owner_id = ?2
+                 ORDER BY last_used_at DESC, rowid DESC
+                 LIMIT -1 OFFSET ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![blob_param(enrolled_principal.as_bytes()), blob_param(owner_id.as_bytes()), cap],
+                |r| Ok((r.get(0)?, r.get(1)?, read_context_id(r, 2)?)),
+            )?;
+            rows.collect::<SqliteResult<_>>()?
+        };
+        let mut evicted = Vec::with_capacity(overflow.len());
+        for (ev_agent, ev_key, ev_ctx) in overflow {
+            self.conn.execute(
+                "DELETE FROM agent_session_lru WHERE enrolled_principal = ?1 AND owner_id = ?2 AND agent = ?3 AND session_key = ?4",
+                params![blob_param(enrolled_principal.as_bytes()), blob_param(owner_id.as_bytes()), ev_agent, ev_key],
+            )?;
+            evicted.push(ev_ctx);
+        }
+        Ok(evicted)
+    }
+
+    /// Look up the reserved `context_id` for `(enrolled_principal, owner_id, agent, session_key)`.
+    pub fn get_agent_session_lru(
+        &self,
+        enrolled_principal: PrincipalId,
+        owner_id: PrincipalId,
+        agent: &str,
+        session_key: &str,
+    ) -> KernelDbResult<Option<ContextId>> {
+        Ok(self.conn.query_row(
+            "SELECT context_id FROM agent_session_lru
+             WHERE enrolled_principal = ?1 AND owner_id = ?2 AND agent = ?3 AND session_key = ?4",
+            params![blob_param(enrolled_principal.as_bytes()), blob_param(owner_id.as_bytes()), agent, session_key],
+            |r| read_context_id(r, 0),
+        ).optional()?)
+    }
 }
 
 #[cfg(test)]
@@ -150,5 +223,28 @@ mod tests {
         let first = bound(&db, ws, "claude-code", "s1", "");
         let err = db.upsert_agent_session(&AgentSessionRow { session_id: "s2".into(), ..first }).unwrap_err();
         assert!(err.to_string().to_lowercase().contains("unique"), "{err}");
+    }
+
+    #[test]
+    fn agent_session_lru_evicts_least_recently_used_per_owner_and_agent() {
+        let (db, ws) = db();
+        let agent_p = PrincipalId::new();
+        let owner = PrincipalId::new();
+        let c1 = make_context_row(Some("lru-1"));
+        let c2 = make_context_row(Some("lru-2"));
+        let c3 = make_context_row(Some("lru-3"));
+        insert_context_with_doc(&db, &c1, ws);
+        insert_context_with_doc(&db, &c2, ws);
+        insert_context_with_doc(&db, &c3, ws);
+
+        assert!(db.upsert_agent_session_lru(agent_p, owner, "claude-code", "k1", c1.context_id, 10, 2).unwrap().is_empty());
+        assert!(db.upsert_agent_session_lru(agent_p, owner, "claude-code", "k2", c2.context_id, 20, 2).unwrap().is_empty());
+        // Touch k1 so k2 becomes least recently used.
+        assert!(db.upsert_agent_session_lru(agent_p, owner, "claude-code", "k1", c1.context_id, 30, 2).unwrap().is_empty());
+        let evicted = db.upsert_agent_session_lru(agent_p, owner, "claude-code", "k3", c3.context_id, 40, 2).unwrap();
+        assert_eq!(evicted, vec![c2.context_id]);
+        assert_eq!(db.get_agent_session_lru(agent_p, owner, "claude-code", "k1").unwrap(), Some(c1.context_id));
+        assert_eq!(db.get_agent_session_lru(agent_p, owner, "claude-code", "k2").unwrap(), None);
+        assert_eq!(db.get_agent_session_lru(agent_p, owner, "claude-code", "k3").unwrap(), Some(c3.context_id));
     }
 }
