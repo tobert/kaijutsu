@@ -45,13 +45,20 @@ def running_image():
     return Path(f'/proc/{pid}/exe')
 
 
-def schema(path, table):
+def schema(path, table, *, warn_missing_roles=False):
     # Read the WAL too. An immutable connection can miss a committed migration.
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
         require(db.execute('PRAGMA quick_check').fetchall() == [('ok',)], f'{path} failed quick_check')
         definitions = db.execute('SELECT type, name, sql FROM sqlite_schema ORDER BY type, name').fetchall()
         require(any(row[:2] == ('table', table) for row in definitions), f'{path} missing {table}')
+        if warn_missing_roles and not any(col[1].lower() == 'role' for col in db.execute('PRAGMA table_info(credentials)')):
+            print('Warning: auth.db has no key roles (missing credentials.role). '
+                  'Before upgrading, convert a copy with last-migrations. '
+                  'After installation, keep the hold. Before kjc probes the new server, manually run '
+                  'kaijutsu-server list-keys, set-key-role (user) for your console key and '
+                  'enroll-agent-key for each verified bridge key. See docs/operating.md, '
+                  '"A database too old to open" and "Agent key enrollment".', file=sys.stderr)
         migrations = []
         if table == 'kernel_migrations':
             migrations = db.execute('SELECT name FROM kernel_migrations ORDER BY name').fetchall()
@@ -59,10 +66,10 @@ def schema(path, table):
         return hashlib.sha256(json.dumps([version, definitions, migrations]).encode()).hexdigest()
 
 
-def schemas(data, backup=False):
+def schemas(data, backup=False, *, warn_missing_roles=False):
     kernel = data if backup else data / 'kernel'
     return {'kernel': schema(kernel / 'kernel.db', 'kernel_migrations'),
-            'auth': schema(data / 'auth.db', 'credentials')}
+            'auth': schema(data / 'auth.db', 'credentials', warn_missing_roles=warn_missing_roles)}
 
 
 def buffers_schema(path):
@@ -129,7 +136,8 @@ def prepare(stage, data, rc, context, console, clients, migrate_as=None, previou
     image = running_image()
     require(image, 'service is not running')
     record = dict(revision=revision, files=files, previous=digest(image), data=str(data.resolve()), rc_root=str(rc.resolve()),
-                  schemas=schemas(data), buffers=buffers_schema(data / 'kernel/buffers.db'), rc=rc_changes(stage / 'kaijutsu-server', rc),
+                  schemas=schemas(data, warn_missing_roles=True), buffers=buffers_schema(data / 'kernel/buffers.db'),
+                  rc=rc_changes(stage / 'kaijutsu-server', rc),
                   context=context, console=probe(stage, context, console, None, before), before_client=before,
                   hold='deploy-' + secrets.token_hex(16))
     if migrate_as:
