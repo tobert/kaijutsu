@@ -2,6 +2,7 @@
 //! point as `kj vi open`. The opener retains the invocation identity and
 //! context at open; editor signals target the requester. See `docs/vi.md`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -49,7 +50,8 @@ impl Tool for ViBuiltin {
         ToolSchema::new(
             self.name,
             "Open a vi editor session over one or more files (kernel-owned; \
-             drive it with `kj vi keys/state/save/quit`). Several paths make an \
+             drive it with `kj vi keys/state/save/quit`). A relative path is \
+             read from the current directory. Several paths make an \
              argument list: `:n` and `:N` move through it. A path already open in \
              one of your sessions joins that session. `vi -r` lists the argument \
              lists a restart cut off, newest first: number, recovery id, age, the \
@@ -75,15 +77,15 @@ impl Tool for ViBuiltin {
                 .with_description("List recoverable argument lists, or reopen the one named"),
         )
         .example(
-            "Edit a coder stance script",
-            "vi /config/rc/coder/create/S00-stance.kai",
+            "Edit one file",
+            "vi /work/project/notes.md",
         )
         .example("Edit every Rust file here, one after another", "vi *.rs")
         .example("List the lists a restart cut off", "vi -r")
         .example("Reopen the second one", "vi -r 2")
     }
 
-    async fn execute(&self, args: ToolArgs, _ctx: &mut dyn ToolCtx) -> ExecResult {
+    async fn execute(&self, args: ToolArgs, ctx: &mut dyn ToolCtx) -> ExecResult {
         // kaish expands globs before the builtin runs, so `vi *.rs` arrives
         // as one word per file. A path with a space must be quoted to stay
         // one word.
@@ -130,6 +132,24 @@ impl Tool for ViBuiltin {
         let opener = EditorOpener {
             principal: self.identity.requester, performer: self.identity.performer,
             reviewer: self.identity.reviewer, context_id, session_id: self.identity.session,
+        };
+        // The VFS roots a bare name at `/`, so name each file from the caller's
+        // cwd. Not `ctx.resolve_path`: it folds `..` from the spelling, and
+        // only the backend knows where a link before it leads. `components`
+        // drops `.` and repeated separators and keeps `..`.
+        let paths: Vec<String> = if recover {
+            // A list selector, not a path.
+            paths
+        } else {
+            let mut resolved = Vec::with_capacity(paths.len());
+            for path in &paths {
+                let full: PathBuf = ctx.cwd().join(path).components().collect();
+                match full.into_os_string().into_string() {
+                    Ok(full) => resolved.push(full),
+                    Err(full) => return ExecResult::failure(1, format!("{}: path is not UTF-8: {full:?}", self.name)),
+                }
+            }
+            resolved
         };
         let kernel = self.dispatcher.kernel();
         let (opened, verb) = if recover {
@@ -382,5 +402,106 @@ mod tests {
             !res.ok(),
             "vi on a missing path must not silently open empty"
         );
+    }
+
+    /// A kaish shell over a dispatcher whose `/work` is a host tempdir holding
+    /// `files`, each file's content being its own name under `/work`.
+    async fn work_shell(files: &[&str]) -> (tempfile::TempDir, EmbeddedKaish) {
+        let work = tempfile::tempdir().unwrap();
+        for file in files {
+            let host = work.path().join(file);
+            std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+            std::fs::write(host, file).unwrap();
+        }
+        let d = Arc::new(test_dispatcher_rc().await);
+        d.kernel().mount("/work", crate::vfs::backends::LocalBackend::new(work.path())).await;
+        (work, embedded_with_vi(d, ContextId::new()).await)
+    }
+
+    /// Run `script` and hand back the editor state `vi` reported.
+    async fn opened(kaish: &EmbeddedKaish, script: &str) -> serde_json::Value {
+        let res = kaish.execute_with_options(script, ExecuteOptions::default()).await.expect("kaish exec");
+        assert!(res.ok(), "`{script}` should succeed: {res:?}");
+        kaish_kernel::interpreter::value_to_json(res.data.as_ref().expect("session data"))
+    }
+
+    fn path_and_text(state: &serde_json::Value) -> (&str, &str) {
+        (state["path"].as_str().unwrap(), state["text"].as_str().unwrap())
+    }
+
+    /// A relative name is the caller's cwd plus the name, not `/` plus the name.
+    #[tokio::test]
+    async fn vi_reads_a_relative_path_from_the_callers_cwd() {
+        for (script, path, text) in [
+            ("cd /work; vi notes.md", "/work/notes.md", "notes.md"),
+            ("cd /work; vi ./notes.md", "/work/notes.md", "notes.md"),
+            ("cd /work; vi sub/inner.md", "/work/sub/inner.md", "sub/inner.md"),
+            // `..` is the backend's to resolve, so it stays in the name.
+            ("cd /work/sub; vi ../notes.md", "/work/sub/../notes.md", "notes.md"),
+        ] {
+            let (_work, kaish) = work_shell(&["notes.md", "sub/inner.md"]).await;
+            let state = opened(&kaish, script).await;
+            assert_eq!(path_and_text(&state), (path, text), "{script}");
+        }
+    }
+
+    /// `..` after a link goes to the parent of the link's target, as the host
+    /// does. Folding it from the name would open the file beside the link.
+    #[tokio::test]
+    async fn vi_leaves_dotdot_after_a_link_to_the_backend() {
+        let (work, kaish) = work_shell(&["x.md", "deep/x.md", "deep/inner/keep"]).await;
+        std::os::unix::fs::symlink("deep/inner", work.path().join("link")).unwrap();
+        let state = opened(&kaish, "cd /work; vi link/../x.md").await;
+        assert_eq!(path_and_text(&state), ("/work/link/../x.md", "deep/x.md"));
+    }
+
+    #[tokio::test]
+    async fn vi_resolves_every_file_of_a_glob_and_of_a_list() {
+        for script in ["cd /work; vi *.rs", "cd /work; vi a.rs ./b.rs"] {
+            let (_work, kaish) = work_shell(&["a.rs", "b.rs"]).await;
+            let state = opened(&kaish, script).await;
+            assert_eq!(path_and_text(&state), ("/work/a.rs", "a.rs"), "{script}");
+            assert_eq!(state["arg_count"], 2, "{script}");
+            // The second file is in the list under its resolved spelling.
+            let joined = opened(&kaish, "vi /work/b.rs").await;
+            assert_eq!(joined["session"], state["session"], "{script}");
+            assert_eq!(path_and_text(&joined), ("/work/b.rs", "b.rs"), "{script}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vi_passes_an_absolute_path_through() {
+        let (_work, kaish) = work_shell(&["notes.md", "sub/inner.md"]).await;
+        let state = opened(&kaish, "cd /work/sub; vi /work/notes.md").await;
+        assert_eq!(path_and_text(&state), ("/work/notes.md", "notes.md"));
+    }
+
+    #[tokio::test]
+    async fn vi_joins_one_session_for_two_spellings_of_a_file() {
+        let (_work, kaish) = work_shell(&["notes.md"]).await;
+        let first = opened(&kaish, "cd /work; vi notes.md").await;
+        for script in ["cd /work; vi ./notes.md", "vi /work/notes.md", "cd /; vi work//notes.md"] {
+            assert_eq!(opened(&kaish, script).await["session"], first["session"], "{script}");
+        }
+    }
+
+    /// The argument of `vi -r` picks a list; the cwd must not turn it into a path.
+    #[tokio::test]
+    async fn vi_dash_r_selector_is_not_resolved_against_the_cwd() {
+        use crate::kernel_db::{RecoveryFile, RecoveryId};
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("notes.md"), "notes").unwrap();
+        let d = Arc::new(test_dispatcher_rc().await);
+        d.kernel().mount("/work", crate::vfs::backends::LocalBackend::new(work.path())).await;
+        let file = RecoveryFile { path: "/work/notes.md".to_string(), visited: true, cursor_line: 0, cursor_col: 1 };
+        for _ in 0..2 {
+            d.kernel_db()
+                .lock()
+                .write_editor_recovery(RecoveryId::new(), PrincipalId::system(), ContextId::new(), 0, std::slice::from_ref(&file))
+                .unwrap();
+        }
+        let kaish = embedded_with_vi(d.clone(), ContextId::new()).await;
+        let state = opened(&kaish, "cd /work; vi -r 2").await;
+        assert_eq!(path_and_text(&state), ("/work/notes.md", "notes"));
     }
 }
