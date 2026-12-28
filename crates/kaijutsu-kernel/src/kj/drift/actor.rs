@@ -282,6 +282,8 @@ impl KjDispatcher {
         let assignment = delivery.assignment.to_hex();
         let summary = format!("assignment {assignment} message {message}");
         let model = self.bound_model_name(delivery.source_context);
+        let reply = matches!(plan.action, Send::Reply { .. } | Send::Retry { .. });
+        let settling = reply.then(|| self.kernel().turns().settling_reply(target));
         let block = match self.block_store().insert_authorized_actor_drift(&delivery, model.clone(), authorize) {
             Ok(Some(block)) => block,
             Ok(None) => return KjResult::ok(format!("{summary} already delivered")),
@@ -289,6 +291,10 @@ impl KjDispatcher {
         };
         let drift = crate::rc::DriftInfo { kind: DriftKind::Push, source_ctx: delivery.source_context, target_ctx: target, source_model: model };
         let result = self.publish_drift(admission, drift, block, summary.clone(), None, caller).await;
+        drop(settling);
+        if reply {
+            crate::runtime::selection_wake::reconsider(self.kernel(), target).await;
+        }
         let receipt = format!("{summary} delivered to {}", target.to_hex());
         match result {
             Ok(DriftDeliveryOutcome::Complete(None)) => KjResult::ok_with_data(receipt, serde_json::json!({

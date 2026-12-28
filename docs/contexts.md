@@ -63,8 +63,9 @@ Three distinct edges connect contexts:
   `kj drift cancel '<id>'`.
 - **Distillation.** `kj drift push --summarize`, `kj drift pull '<src>'`, and
   `kj drift merge` distill a context using the caller's `distill` slot.
-- **Turn boundary.** A drift never starts or extends a turn on its own unless
-  the destination's `drift` rc script calls `kj drive`.
+- **Turn boundary.** A drift does not start or extend a turn on its own.
+  The destination's `drift` rc script can call `kj drive`. A delivered
+  assignment reply can also satisfy the recipient's [opt-in wake](shell-envelope.md#end-the-turn-and-wake-once-on-a-tracked-reply).
 - **Console gate.** A drift into a person's console (`characters.console_ctx`)
   lands held (`Status::Pending` and `excluded = true`) and opens an ask;
   `kj ledger allow '<id>'` releases it.

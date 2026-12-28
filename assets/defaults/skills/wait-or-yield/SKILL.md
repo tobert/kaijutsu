@@ -41,6 +41,16 @@ kj wait --on '@actors,@replies' --since '<cursor>' --timeout 90
 
 `@actors` checks current direct-worker attention, not every idle transition. `@replies` checks delivered tracked results addressed to this actor, not `done` reports or ordinary drifts. Check the assignment ID. If the cursor is stale, reconcile outstanding work with `kj drift assignments` before relying on a new snapshot. Waiting never asks for a later turn.
 
+## End the turn and wake once for a tracked reply
+
+If `kj yield --help` lists `--wake-on`, a kernel-driven actor with a local shell can request one later turn. Use this only when you own the follow-up and no other return path is needed.
+
+1. **Before sending work**, run `kj wait --on '@replies' --timeout 0`. Keep that cursor. A combined `@actors,@replies` cursor will not work.
+2. Send a tracked assignment with `--reply-to .`. Check any replies you already have. If you still need one, send only `kj yield --wake-on '@replies' --since '<cursor>' --expires 5m` in a foreground shell call.
+3. A wake needs `drive` and a standing allow for `kj drive --if-idle`. A refusal leaves this turn open. Expiry never extends the continuation window or starts a turn by itself.
+
+The wake is for the first unseen tracked reply, not a specific assignment. On return, check the assignment ID and reconcile the rest with `kj drift assignments`. Inspect the receipt with `kj context wake-status '<id>'` or cancel a still-armed wake with `kj context wake-cancel '<id>'`. It does not follow rotation.
+
 ## Wait for one peer without losing an early reply
 
 If the return route is a drift, take a cursor **before** sending the assignment. The sender is a character, not a context id.

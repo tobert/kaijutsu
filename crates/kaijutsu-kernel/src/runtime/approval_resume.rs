@@ -4,7 +4,7 @@
 //! The kernel worker owns delivery, cancellation, and joined settlement.
 
 use std::{collections::{HashMap, HashSet}, panic::AssertUnwindSafe, sync::Arc};
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, StreamExt, future::{Fuse, FusedFuture}, stream::FuturesUnordered};
 use crate::{Kernel, KernelDb};
 use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, Status};
 use kaijutsu_types::ToolKind as TypesToolKind;
@@ -1188,6 +1188,12 @@ async fn run_delivery(
     let mut scan_after: Option<ContextId> = None;
     let mut pending_messages = HashMap::new();
     let mut reviewer_wake = super::reviewer_wake::Tracker::default();
+    // A recovery scan can wait on policy files. Poll one batch alongside the
+    // approval lanes, never inside a ledger pass. Shutdown can drop a pending
+    // read: the wake stays durable until its synchronous claim.
+    let mut selection_after = String::new();
+    let selection = Fuse::terminated();
+    tokio::pin!(selection);
     let mut retry = tokio::time::interval(std::time::Duration::from_secs(1));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stopping = false;
@@ -1218,7 +1224,20 @@ async fn run_delivery(
                 }
                 continue;
             }
-            _ = retry.tick(), if !stopping => {},
+            after = &mut selection, if !stopping => {
+                selection_after = after;
+                continue;
+            }
+            _ = retry.tick(), if !stopping => {
+                if selection.is_terminated() {
+                    let Some(kernel) = owner.upgrade() else { return; };
+                    let mut after = std::mem::take(&mut selection_after);
+                    selection.set(async move {
+                        super::selection_wake::scan(&kernel, &mut after).await;
+                        after
+                    }.fuse());
+                }
+            }
             event = sub.recv(), if !stopping => if event.is_none() {
                 stop.cancel();
                 continue;
@@ -2870,6 +2889,9 @@ mod answerer_tests {
 }
 
 #[cfg(test)]
+pub(super) use resumed_outcome_log_tests::approved_echo_in_new_context;
+
+#[cfg(test)]
 mod resumed_outcome_log_tests {
     use super::*;
     use crate::runtime::command_outcome::{CommandExecution, CommandHookEffect, CommandOutcome};
@@ -3179,6 +3201,15 @@ mod resumed_outcome_log_tests {
         }).unwrap();
         crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
         (request, receipt)
+    }
+
+    pub(in crate::runtime) fn approved_echo_in_new_context(dispatcher: &crate::kj::KjDispatcher)
+        -> crate::shell_operations::ShellOperationReceipt
+    {
+        let actor = PrincipalId::new();
+        let reviewer = PrincipalId::new();
+        let context = delivery_fixture_context(dispatcher, "other-operation", actor, reviewer);
+        delivery_fixture_answer(dispatcher.kernel(), context, actor, reviewer, "echo approved", true).1
     }
 
     #[tokio::test(start_paused = true)]

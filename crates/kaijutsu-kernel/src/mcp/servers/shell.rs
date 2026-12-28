@@ -182,6 +182,9 @@ async fn run_bound_shell(
                 return Ok(envelope_result(env));
             }
         };
+        if matches!(intent, YieldIntent::Wake { .. }) {
+            return Ok(rejected("kj yield --wake-on is unavailable in a remotely bound shell"));
+        }
         let Some(sink) = ctx.yield_intent.as_ref() else {
             return Ok(rejected(YIELD_NOT_SOLE_CALL));
         };
@@ -955,6 +958,17 @@ impl McpServerLike for ShellServer {
             if let Some(reason) = self.yield_refusal(&parsed, &intent, ctx, dispatcher.kernel(), context, &cancel).await {
                 return Ok(rejected(reason));
             }
+            let intent = if let YieldIntent::Wake { since, expires_ms } = intent {
+                let caller = crate::KjCaller::new(ctx.inv.clone());
+                match crate::runtime::selection_wake::Interest::prepare(&dispatcher, &caller, &since, expires_ms).await {
+                    Ok(interest) => {
+                        env.data = Some(interest.preview());
+                        env.stdout = interest.preview_text();
+                        YieldIntent::PreparedWake(interest)
+                    }
+                    Err(error) => return Ok(rejected(&format!("kj yield: {error}"))),
+                }
+            } else { intent };
             let Some(sink) = ctx.yield_intent.as_ref() else { return Ok(rejected(YIELD_NOT_SOLE_CALL)) };
             let mut staged = sink.lock();
             if staged.is_some() || cancel.is_cancelled() {

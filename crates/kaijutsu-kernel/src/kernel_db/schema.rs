@@ -318,6 +318,25 @@ CREATE TABLE IF NOT EXISTS context_continuations (
     interrupted_by BLOB
 );
 
+-- One continuation-scoped wake budget and its durable disposition.
+CREATE TABLE IF NOT EXISTS selection_wakes (
+    wake_id TEXT PRIMARY KEY NOT NULL,
+    context_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_generation INTEGER NOT NULL,
+    performer_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    reply_floor INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    message_id TEXT,
+    block_id TEXT,
+    turn_id TEXT UNIQUE,
+    reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS selection_wakes_armed ON selection_wakes(context_id) WHERE state = 'armed';
+
 -- ── Context Edges ───────────────────────────────────────────────
 -- Drift edges only. A context's parent is `contexts.forked_from`.
 CREATE TABLE IF NOT EXISTS context_edges (

@@ -1328,6 +1328,22 @@ CREATE TABLE script_bodies (
     first_seen_at INTEGER NOT NULL
         DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
+CREATE TABLE selection_wakes (
+    wake_id TEXT PRIMARY KEY NOT NULL,
+    context_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_generation INTEGER NOT NULL,
+    performer_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    reply_floor INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    message_id TEXT,
+    block_id TEXT,
+    turn_id TEXT UNIQUE,
+    reason TEXT
+);
 CREATE TABLE senpai_migration_report (
     context_id   BLOB NOT NULL PRIMARY KEY REFERENCES contexts(context_id) ON DELETE CASCADE,
     senpai_ctx   BLOB REFERENCES contexts(context_id) ON DELETE SET NULL,
@@ -1700,6 +1716,8 @@ INSERT INTO roster_status VALUES('entity_kind-1', X'0101010101010101010101010101
 INSERT INTO roster_status VALUES('entity_kind-2', X'02020202020202020202020202020202', 'status_text-2', 'availability-2', 2, 2);
 INSERT INTO script_bodies VALUES('sha256-1', 'body-1', 1);
 INSERT INTO script_bodies VALUES('sha256-2', 'body-2', 2);
+INSERT INTO selection_wakes VALUES('wake_id-1', 'context_id-1', 'actor_id-1', 1, 'performer_id-1', 'requester_id-1', 1, 1, 1, 'state-1', 'message_id-1', 'block_id-1', 'turn_id-1', 'reason-1');
+INSERT INTO selection_wakes VALUES('wake_id-2', 'context_id-2', 'actor_id-2', 2, 'performer_id-2', 'requester_id-2', 2, 2, 2, 'state-2', 'message_id-2', 'block_id-2', 'turn_id-2', 'reason-2');
 INSERT INTO senpai_migration_report VALUES(X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'note-1', X'01010101010101010101010101010101', 1);
 INSERT INTO senpai_migration_report VALUES(X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'note-2', X'02020202020202020202020202020202', 2);
 INSERT INTO shadow_renditions VALUES(X'01010101010101010101010101010101', X'01010101010101010101010101010101', 1, X'01010101010101010101010101010101', X'01010101010101010101010101010101', 1, 1, 1, 1);
@@ -1988,6 +2006,7 @@ FOR EACH ROW WHEN NEW.entity_kind = 'context' AND NOT EXISTS (
 BEGIN
     SELECT RAISE(ABORT, 'roster_entity: entity_kind=context but entity_id has no contexts row — refusing a source-asserted identity the kernel never minted');
 END;
+CREATE UNIQUE INDEX selection_wakes_armed ON selection_wakes(context_id) WHERE state = 'armed';
 CREATE TRIGGER tool_prices_no_delete BEFORE DELETE ON tool_prices
 BEGIN SELECT RAISE(ABORT, 'tool_prices is append-only: insert a later price instead'); END;
 CREATE TRIGGER tool_prices_no_update BEFORE UPDATE ON tool_prices

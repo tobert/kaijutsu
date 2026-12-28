@@ -12,12 +12,13 @@ choice of what merits attention in one place and reuse it across
 those tools. No fleet service, extra inbox or periodic supervisor.
 
 **Available now:** [partial status], [exact waits], `kj wait --on`
-for `@actors` and `@replies`, and [ending a turn]. See [exact waits]
-for cursor lifetime, worker changes and the reply batch limit.
+for `@actors` and `@replies`, and [ending a turn] with an opt-in
+one-shot wake on `@replies`. See [exact waits] for cursor lifetime,
+worker changes and the reply batch limit. A wait never requests a model
+turn.
 
-**Proposed:** the timeline, additional selectors, sharing the matcher
-with the dashboard and `kj yield --wake-on`. None of the existing
-waits requests a new model turn.
+**Proposed:** the timeline, additional selectors, and sharing the matcher
+with the dashboard.
 
 ## One question, three ways to follow it
 
@@ -48,12 +49,13 @@ kj wait --on '@actors,@replies' --timeout 0
 kj wait --on '@actors,@replies' --since '<cursor>' --timeout 90
 ```
 
-**Come back later (proposed).** The supervisor could end the turn and
-keep the assignment. Start at the cursor it just inspected so a reply
-that arrived between the two calls still counts.
+**Come back later.** A kernel-driven model actor with self-drive authority
+can end its turn and request one wake. Use a cursor from a reply-only wait
+so a reply that arrives between the two calls still counts.
 
 ```sh
-kj yield --wake-on '@actors,@replies' --since '<cursor>' --expires 2h
+kj wait --on '@replies' --timeout 0
+kj yield --wake-on '@replies' --since '<cursor>' --expires 5m
 ```
 
 End the turn only if the kernel accepts the wake. One matching batch
