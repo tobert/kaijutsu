@@ -75,7 +75,7 @@ Reuse [client CAS resolution](../crates/kaijutsu-client/src/sftp.rs) and [server
 
 Heavy host I/O and external command execution belong in `kaijutsu-kaishd`, not directly under the kernel process. Until all local execution moves behind a local `kaijutsu-kaishd`, both the kernel's embedded kaish runtime and `kaijutsu-kaishd` share the same confinement and telemetry crate.
 
-Same-UID cgroups are **resource control for cooperative workloads**, not an adversarial security sandbox (`docs/instrument-design.md`). A process holding `exec` under the service's Unix account still shares that Unix trust boundary.
+Same-UID cgroups are **resource control for cooperative workloads**, not an adversarial security sandbox (`docs/rings.md`). A process holding `exec` under the service's Unix account still shares that Unix trust boundary.
 
 ### Shared confinement crate and thin kaish seam
 

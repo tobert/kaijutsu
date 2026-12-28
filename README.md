@@ -166,7 +166,7 @@ see [crates/kaijutsu-mcp/README.md](crates/kaijutsu-mcp/README.md).
 | Doc | Purpose |
 |-----|---------|
 | [AGENTS.md](AGENTS.md) | System architecture, crate map, and working rules |
-| [docs/instrument-design.md](docs/instrument-design.md) | The instrument stance, shared trust, and capabilities/loadouts |
+| [docs/rings.md](docs/rings.md) | Four-ring trust boundaries, authority ceilings, wire admission, and cooperative focus |
 | [docs/character.md](docs/character.md) | Characters, performers, and supervisor–actor |
 | [docs/contexts.md](docs/contexts.md) | Contexts, conversations, forks, drift, rotations, and shadows |
 | [docs/rc.md](docs/rc.md) | `/config`, rc lifecycles, system prompts, and kaish execution |

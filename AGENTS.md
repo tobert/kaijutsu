@@ -2,7 +2,10 @@
 
 People, models and apps play one instrument. One `Kernel` per server process
 sequences their work. Keep the shared pulse moving while models think and
-media travels. Read `docs/instrument-design.md` for the design and trust model.
+media travels. Firm, explicit boundaries at the outer rings (host conservation,
+principal and SSH-subsystem isolation, and per-character authority ceilings)
+keep the cooperative interior light, scriptable, and focused; see
+`docs/rings.md` and `docs/ssh-subsystems.md`.
 
 ## Working together
 
@@ -55,11 +58,14 @@ Crates live under `crates/`; names below omit `kaijutsu-` except `approval-ledge
   performer, requester (`created_by`), SSH principal, `forked_from` (provenance)
   and supervisor (accountability; none for a root console). Placement determines
   who drives inference. Never start a kernel turn for a client-driven context.
-- **Authority.** Bound tools and definitions loaded into a model request differ.
-  Check effective permissions, not stored grants alone. Host-only
-  `rc/<character>/authority.toml` follows the character, not its rc directory.
-  Once latched, a missing or invalid file grants nothing. Capabilities do not
-  isolate programs sharing a Unix account.
+- **Authority.** Outer rings enforce isolation (host and person conservation,
+  principal and context ownership, and `authority.toml` capability ceilings
+  plus action gates); the inner ring manages active focus (`ToolLoaded`
+  definitions, staging exclusions, and stances). Check effective permissions,
+  not stored grants alone. Host-only `rc/<character>/authority.toml` follows
+  the character, not its rc directory. Once latched, a missing or invalid file
+  grants nothing. Same-UID capabilities do not isolate host subprocesses
+  sharing a Unix account.
 - **Execution.** `EmbeddedKaish` owns `ExternalExec` policy. Configured MCP
   stdio launch via `rmcp` is the exception. Discuss new `Command::new` or
   `/bin/sh -c` paths first. Disk owns file content; respect generations and swaps.
