@@ -1373,8 +1373,8 @@ while the kernel heap stayed near 0.7 GB (`docs/issues.md`). We updated
 `docs/kaishd.md` with a shared standalone `kaijutsu-confinement` design and an
 executable Wave 1 pilot, plus an in-memory, fail-fast `kaijutsu-kaishd` v2
 direction (`boot_id`, monotonic `conn_seq`, server `attach_id`, and dual-sided
-`Ping`/`Pong` dead-peer detection modeled on `AudioNodeRegistry` and
-`docs/device-commands.md` — no on-disk provider journal or output spool).
+`Ping`/`Pong` dead-peer detection modeled on `AudioNodeRegistry` and the
+surface-command pattern — no on-disk provider journal or output spool).
 
 A design review by `reviewer-sol` (`gpt-plan/gpt-6.2-sol`) surfaced three P0
 constraints folded directly into `docs/kaishd.md` before implementation:
@@ -1529,3 +1529,29 @@ text. `ShellEnvelope::model_text` no longer adds `data`; `--json` prints it.
 The stored envelope and `$(kj ...)` iteration keep it. The MCP `shell` tool
 did the reverse and showed `data` in place of the text, which reduced
 `kj block read` to its metadata. It now shows the text too.
+
+## Docs tightening & mid-turn tool load rebuild (December 28)
+
+Audited all 51 files under `docs/` (~13.8k lines) against the codebase and
+trimmed the directory to 27 tight contract/ops docs (~5.2k lines) plus a
+rewritten `docs/issues.md`:
+
+- **Folded & relocated:** `claude-character.md`/`gemini-character.md` →
+  `character.md`, `authority.md` ingress table → `character-authority.md`,
+  shipped `actors.md` → `contexts.md`, `hosted-tools.md` → `tools.md`,
+  `device-commands.md` → `ssh-subsystems.md`, `playable-room.md` rules +
+  `xr-design.md` → `xr.md`, `vi-sweep.md` review contract → `artifacts.md`,
+  `frames.md` → `musician.md`, and `claude-code-peer-protocol.md` →
+  `crates/claude-code-peer/PROTOCOL.md`.
+- **Retired:** `handoff-design.md` (pilot shipped in `skills/handoff/SKILL.md`),
+  `vi-sweep.md`, `tech-debt.md`, `astra.md`, `opus-4-5-signoff.md`,
+  `dashboard.md`, `cold-contexts.md`, `decide.md` (offline slice 1 shipped),
+  `cost-and-usage.md`, `device-skills.md`, `tmux-agent.md`,
+  `listening-lab.md`, and `docs/skills/*.md` drafts — open work consolidated
+  into `docs/issues.md`.
+- **Code fix:** Rebuilt loaded tool definitions between agentic loop steps in
+  `runtime/llm_stream.rs` after new `ToolLoaded` blocks land, matching the
+  promise in `tool_search` and `kj tool load`. Removed the empty leftover
+  `crates/kaijutsu-app/` directory.
+- **Links:** Repointed stale `docs/*.md` references and broken anchors across
+  `assets/defaults/`, `contrib/`, and `crates/`.
