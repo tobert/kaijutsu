@@ -4,7 +4,10 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{Accidental, Bar, Chord, Clef, Element, Key, Note, NoteName, Tune, UnitLength, Voice};
+use crate::ast::{
+    Accidental, Bar, Chord, Clef, Decoration, Dynamic, Element, Key, Note, NoteName, Tune, UnitLength,
+    Voice,
+};
 use crate::MidiParams;
 
 /// Get the combined pitch offset from voice properties (transpose + octave)
@@ -194,6 +197,49 @@ pub(crate) fn expand_repeats(elements: &[Element]) -> Vec<Element> {
     result
 }
 
+/// The velocity a dynamic mark sets (ABC v2.1 §4.14). `mf` is the default
+/// [`MidiParams::velocity`], and each step is 16 up to the top of the MIDI range.
+fn dynamic_velocity(dynamic: Dynamic) -> u8 {
+    match dynamic {
+        Dynamic::PPP => 16,
+        Dynamic::PP => 32,
+        Dynamic::P => 48,
+        Dynamic::MP => 64,
+        Dynamic::MF => 80,
+        Dynamic::F => 96,
+        Dynamic::FF => 112,
+        Dynamic::FFF => 127,
+    }
+}
+
+/// What an accent adds to one note or chord: one dynamic step.
+const ACCENT: u8 = 16;
+
+/// Whether the writer plays the dynamic and accent marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Levels {
+    Marked,
+    /// Every note sounds at [`MidiParams::velocity`].
+    One,
+}
+
+/// The accent and staccato marks waiting for, or written on, one note or chord.
+#[derive(Debug, Clone, Copy, Default)]
+struct Articulation {
+    accent: bool,
+    staccato: bool,
+}
+
+/// How one note or chord sounds.
+#[derive(Debug, Clone, Copy)]
+struct Stroke {
+    /// Time to the next onset.
+    ticks: u32,
+    /// Time until the release, at most `ticks`.
+    sounding: u32,
+    velocity: u8,
+}
+
 /// GM percussion channel index (channel 10 in 1-based notation).
 const PERCUSSION_CHANNEL: u8 = 9;
 
@@ -231,7 +277,7 @@ pub fn generate(tune: &Tune, params: &MidiParams) -> Vec<u8> {
     }
 
     // Single voice - use format 0: frame the shared writer's events as an SMF blob.
-    build_single_track_writer(tune, params).finish()
+    build_single_track_writer(tune, params, Levels::Marked).finish()
 }
 
 /// The timed MIDI event stream for a tune — the per-event view the SMF blob from
@@ -243,16 +289,27 @@ pub fn generate(tune: &Tune, params: &MidiParams) -> Vec<u8> {
 /// messages. This is the single-track (format-0) merge: a multi-voice tune
 /// collapses onto one channel, every voice starting at tick 0. The channel is
 /// the tune's `%%MIDI channel`, else 9 for a percussion clef, else
-/// `params.channel`.
+/// `params.channel`. A dynamic mark replaces `params.velocity` for its voice from
+/// there on, and an accent adds to the level in effect.
 pub fn events(tune: &Tune, params: &MidiParams) -> Vec<MidiEvent> {
-    let mut writer = build_single_track_writer(tune, params);
+    sorted_events(tune, params, Levels::Marked)
+}
+
+/// [`events`] with every note at `params.velocity`, for a caller whose velocity
+/// is a limit that dynamics and accents must not move. Staccato still plays.
+pub(crate) fn events_at_one_level(tune: &Tune, params: &MidiParams) -> Vec<MidiEvent> {
+    sorted_events(tune, params, Levels::One)
+}
+
+fn sorted_events(tune: &Tune, params: &MidiParams, levels: Levels) -> Vec<MidiEvent> {
+    let mut writer = build_single_track_writer(tune, params, levels);
     writer.events.sort_by_key(|e| e.tick);
     writer.events
 }
 
 /// Build the single-track (SMF format-0) writer for a tune — all voices merged
 /// onto the tune's named channel, else `params.channel`. Shared by [`generate`] and [`events`].
-fn build_single_track_writer(tune: &Tune, params: &MidiParams) -> MidiWriter {
+fn build_single_track_writer(tune: &Tune, params: &MidiParams, levels: Levels) -> MidiWriter {
     let channel = tune_channel(tune).unwrap_or(params.channel);
     let mut writer = MidiWriter::new(params.ticks_per_beat, channel);
 
@@ -273,7 +330,7 @@ fn build_single_track_writer(tune: &Tune, params: &MidiParams) -> MidiWriter {
     // starts at tick 0 so the voices sound together.
     for voice in &tune.voices {
         writer.current_tick = 0;
-        emit_voice(&mut writer, tune, voice, params);
+        emit_voice(&mut writer, tune, voice, params, levels);
     }
 
     writer
@@ -290,7 +347,12 @@ fn scaled(ticks: u32, tuplets: &[(u32, u32)]) -> u32 {
 /// writer's channel.
 struct VoiceWalker<'a> {
     writer: &'a mut MidiWriter,
+    // Level in effect: the caller's until a dynamic mark, then that mark's.
     velocity: u8,
+    levels: Levels,
+    // Accent and staccato marks read ahead of their note or chord. A rest or a
+    // bar leaves them waiting, as on the page.
+    marks: Articulation,
     pitch_offset: i16,
     // Bar-scoped accidentals reset at each bar line
     bar_accidentals: HashMap<NoteName, Accidental>,
@@ -308,11 +370,19 @@ struct VoiceWalker<'a> {
 }
 
 /// Write one voice from the writer's current tick.
-fn emit_voice(writer: &mut MidiWriter, tune: &Tune, voice: &Voice, params: &MidiParams) {
+fn emit_voice(
+    writer: &mut MidiWriter,
+    tune: &Tune,
+    voice: &Voice,
+    params: &MidiParams,
+    levels: Levels,
+) {
     let key_accidentals = compute_key_accidentals(&tune.header.key);
     let unit_length = tune.header.unit_length.unwrap_or_default();
     let mut walker = VoiceWalker {
         velocity: params.velocity,
+        levels,
+        marks: Articulation::default(),
         // Pitch offset from voice properties (transpose, octave)
         pitch_offset: pitch_offset(&tune.header, voice),
         bar_accidentals: key_accidentals.clone(),
@@ -349,13 +419,18 @@ impl VoiceWalker<'_> {
                     let mut ticks = scaled(chord.duration.to_ticks(self.unit_ticks), tuplets);
                     // Gracenotes ornament the chord too; steal from its duration.
                     ticks = ticks.saturating_sub(self.grace(ticks));
+                    // An empty chord sounds nothing; the marks wait for the next.
+                    let stroke = if chord.notes.is_empty() {
+                        Stroke { ticks, sounding: ticks, velocity: self.velocity }
+                    } else {
+                        self.stroke(ticks, chord.notes.iter().flat_map(|n| &n.decorations))
+                    };
                     play_chord(
                         self.writer,
                         chord,
-                        ticks,
+                        stroke,
                         &mut self.bar_accidentals,
                         self.pitch_offset,
-                        self.velocity,
                         &mut self.held_notes,
                         &mut self.tie_carry,
                     );
@@ -397,7 +472,15 @@ impl VoiceWalker<'_> {
                     self.play(&tuplet.elements, tuplets);
                     tuplets.pop();
                 }
-                // Decorations, slurs, etc. - ignored in MVP MIDI output
+                Element::Decoration(decoration) => match decoration {
+                    Decoration::Dynamic(dynamic) if self.levels == Levels::Marked => {
+                        self.velocity = dynamic_velocity(*dynamic);
+                    }
+                    Decoration::Accent => self.marks.accent = true,
+                    Decoration::Staccato => self.marks.staccato = true,
+                    _ => {}
+                },
+                // Chord symbols, lyrics and layout marks make no sound.
                 _ => {}
             }
         }
@@ -419,6 +502,27 @@ impl VoiceWalker<'_> {
         stolen
     }
 
+    /// Take the waiting marks, with those `written` on the note itself, for a
+    /// note or chord lasting `ticks`.
+    fn stroke<'n>(&mut self, ticks: u32, written: impl Iterator<Item = &'n Decoration>) -> Stroke {
+        let mut marks = std::mem::take(&mut self.marks);
+        for decoration in written {
+            match decoration {
+                Decoration::Accent => marks.accent = true,
+                Decoration::Staccato => marks.staccato = true,
+                _ => {}
+            }
+        }
+        let velocity = if marks.accent && self.levels == Levels::Marked {
+            self.velocity.saturating_add(ACCENT).min(127)
+        } else {
+            self.velocity
+        };
+        // Staccato halves the sound and keeps at least one tick of it.
+        let sounding = if marks.staccato { (ticks / 2).max(1).min(ticks) } else { ticks };
+        Stroke { ticks, sounding, velocity }
+    }
+
     fn note(&mut self, note: &Note, mut ticks: u32) {
         // Resolve the accidental (own > bar > tie-carry), then pitch.
         let carried = self.tie_carry.remove(&(note.pitch, note.octave));
@@ -429,25 +533,21 @@ impl VoiceWalker<'_> {
 
         // Gracenotes take their time from this note so the beat grid stays intact.
         ticks = ticks.saturating_sub(self.grace(ticks));
+        let Stroke { ticks, sounding, velocity } = self.stroke(ticks, note.decorations.iter());
 
-        if let Some(held_ticks) = self.held_notes.remove(&midi_pitch) {
-            // Continue a tied note - add duration, advance time
+        // A tied note continues with no new attack, so an accent on it is not heard.
+        let held = self.held_notes.remove(&midi_pitch);
+        if held.is_none() {
+            self.writer.note_on(midi_pitch, velocity);
+        }
+        if note.tie {
+            // Held on: staccato has no release here to shorten.
             self.writer.advance(ticks);
-            if note.tie {
-                // Still tied, keep accumulating
-                self.held_notes.insert(midi_pitch, held_ticks + ticks);
-            } else {
-                // Tie ends here - emit note off
-                self.writer.note_off(midi_pitch);
-            }
-        } else if note.tie {
-            // Start a new tied note
-            self.writer.note_on(midi_pitch, self.velocity);
-            self.writer.advance(ticks);
-            self.held_notes.insert(midi_pitch, ticks);
+            self.held_notes.insert(midi_pitch, held.unwrap_or(0) + ticks);
         } else {
-            // Regular note, emit immediately
-            self.writer.note(midi_pitch, self.velocity, ticks);
+            self.writer.advance(sounding);
+            self.writer.note_off(midi_pitch);
+            self.writer.advance(ticks - sounding);
         }
 
         // A tie carries the effective accidental to the next note.
@@ -501,7 +601,7 @@ fn generate_multitrack(tune: &Tune, params: &MidiParams) -> Vec<u8> {
             writer.program_change(program);
         }
 
-        emit_voice(&mut writer, tune, voice, params);
+        emit_voice(&mut writer, tune, voice, params, Levels::Marked);
 
         tracks.push(writer.encode_track());
     }
@@ -550,10 +650,9 @@ pub(crate) fn effective_accidental(
 fn play_chord(
     writer: &mut MidiWriter,
     chord: &Chord,
-    ticks: u32,
+    stroke: Stroke,
     bar_accidentals: &mut HashMap<NoteName, Accidental>,
     pitch_offset: i16,
-    velocity: u8,
     held: &mut HashMap<u8, u32>,
     tie_carry: &mut HashMap<(NoteName, i8), Accidental>,
 ) {
@@ -575,18 +674,19 @@ fn play_chord(
     }
     for &(p, _) in &pitches {
         if !held.contains_key(&p) {
-            writer.note_on(p, velocity);
+            writer.note_on(p, stroke.velocity);
         }
     }
-    writer.advance(ticks);
+    writer.advance(stroke.sounding);
     for &(p, tie) in &pitches {
         if tie {
-            held.insert(p, ticks);
+            held.insert(p, stroke.ticks);
         } else {
             held.remove(&p);
             writer.note_off(p);
         }
     }
+    writer.advance(stroke.ticks - stroke.sounding);
 }
 
 /// MIDI pitch for a note with its accidental already resolved.
