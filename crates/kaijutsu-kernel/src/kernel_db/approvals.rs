@@ -388,24 +388,27 @@ impl KernelDb {
             [block.to_key()], |row| row.get(0)).optional()?)
     }
 
-    /// Whether the drift ask recorded with this held drift block was allowed:
-    /// `None` when no ask records the block (it was never held), `Some(false)`
-    /// for any other ending or a still open ask.
-    pub(crate) fn drift_block_release(&self, block: &BlockId) -> KernelDbResult<Option<bool>> {
-        Ok(self.conn.query_row(
-            "SELECT a.status = 'allowed' FROM approval_drift_blocks d
-             JOIN approvals a ON a.request_id = d.request_id WHERE d.block_id = ?1",
-            [block.to_key()], |row| row.get::<_, bool>(0)).optional()?)
+    /// Record a dismissal in the same transaction as the block settlement.
+    pub(crate) fn record_held_drift_dismissal(&self, block: &BlockId) -> KernelDbResult<()> {
+        self.conn.execute("INSERT INTO dismissed_held_drifts (block_id) VALUES (?1)", [block.to_key()])?;
+        Ok(())
     }
 
-    /// Whether the drift ask recorded with this held drift block was allowed.
-    /// `false` for a dismissed, expired, abandoned or cancelled ask, an ask
-    /// still open, and a block no ask records (a legacy row).
-    ///
-    /// An answer is terminal (`approvals_decided_is_immutable`) and is
-    /// committed before the block is settled, so a settled block always agrees
-    /// with it: an `allowed` ask released the block, any other ending
-    /// dismissed it.
+    /// Whether the recorded ask allowed this drift, unless its settlement
+    /// recorded a dismissal. `None` means neither fact was recorded; an
+    /// older dismissal without an ask cannot be identified by this lookup.
+    pub(crate) fn drift_block_release(&self, block: &BlockId) -> KernelDbResult<Option<bool>> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(
+                 (SELECT 0 FROM dismissed_held_drifts WHERE block_id = ?1),
+                 (SELECT a.status = 'allowed' FROM approval_drift_blocks d
+                  JOIN approvals a ON a.request_id = d.request_id WHERE d.block_id = ?1)
+             )",
+            [block.to_key()], |row| row.get(0))?)
+    }
+
+    /// Whether the ask allowed the drift without a dismissal being recorded.
+    /// This is not proof that an allowed drift's block has been settled.
     #[cfg(test)]
     pub(crate) fn drift_block_released(&self, block: &BlockId) -> KernelDbResult<bool> {
         Ok(self.drift_block_release(block)?.unwrap_or(false))

@@ -6,8 +6,8 @@ ships (move lasting narrative to [devlog.md](devlog.md)).
 
 ## Release blockers
 
-- **Ask-less held-drift dismissal loses privacy after rotation or `--no-console`.** `is_held_private` (`runtime/console_assist.rs`) relies on the drift's ask; `reconcile_root_held_drifts` and failed `open_drift_ask` (`kj/drift.rs`) dismiss without an ask row. Needs a distinct marker.
-- **`kj wait <console>` cursors run over the redacted log.** A held drift released after a newer visible block sits before the cursor; `approval_drift_blocks` lacks an index on `block_id`.
+- **Older drift dismissals without review records.** An excluded, completed drift with neither an ask nor a dismissal record could also be a manual exclusion. `is_held_private` withholds it only while the context is a console. Decide how to handle those rows after rotation, archive or `--no-console`.
+- **`kj wait <console>` can skip a late release.** A drift released after a newer visible block sits before the cursor returned by `kj wait`. Resuming with `--since` misses it.
 - **`kj session attach` returns another agent's live binding.** The early return in `kj/session.rs` skips `binding_is_own` (unlike `show`/`list`).
 - **A resumed approval carries no key.** `runtime/approval_resume.rs` runs held commands with a synthetic session (`performer: ask.actor`); decide whether resumed runs re-read `auth.db` like enrolled creates.
 - **`claude` session subagent attach is refused.** `assets/defaults/rc/claude/create/S10-binding.kai` grants no `house`/`operator`/`supervise`, so `kj session attach --subagent` fails the verb gate.

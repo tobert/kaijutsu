@@ -1608,7 +1608,11 @@ mod tests {
     }
 
     async fn root_house() -> RootHouse {
-        let d = std::sync::Arc::new(test_dispatcher().await);
+        root_house_with_dispatcher(test_dispatcher().await)
+    }
+
+    fn root_house_with_dispatcher(d: crate::kj::KjDispatcher) -> RootHouse {
+        let d = std::sync::Arc::new(d);
         d.set_self_arc();
         let [ann, rootbot, coder] = std::array::from_fn(|_| PrincipalId::new());
         let root = register_context(&d, Some("ann"), None, ann);
@@ -2156,6 +2160,43 @@ mod tests {
         let orphan = kernel.blocks().get_block_snapshot(h.console, &orphan).unwrap().unwrap();
         assert!(!orphan.is_held_drift() && orphan.excluded, "dismissed and kept: {orphan:?}");
         assert!(kernel.blocks().get_block_snapshot(h.console, &kept).unwrap().unwrap().is_held_drift());
+
+        let ask = drift_ask(&h.d);
+        let allowed = h.d.dispatch(&[s("ledger"), s("allow"), ask.request_id.clone()], &human_seat(&h.d, h.console, h.ann)).await;
+        assert!(allowed.is_ok(), "{}", allowed.message());
+        settle_drift_answer(&kernel, &ask.request_id, true).unwrap();
+        kernel.blocks().set_excluded(h.console, &kept, true).unwrap();
+        assert!(kernel.kernel_db().lock().archive_context(h.console).unwrap());
+        assert!(!kernel.kernel_db().lock().context_facts(h.console).unwrap().is_console);
+
+        let fresh = restarted(&h.d, dir.path()).await;
+        fresh.blocks().load_one_from_db(h.console).unwrap();
+        assert!(strangers_read(&fresh, h.console, &orphan.id).is_empty(), "the archived dismissal leaked");
+        let visible = fresh.blocks().block_snapshots_without_held(h.console).unwrap();
+        assert!(!visible.iter().any(|b| b.id == orphan.id));
+        assert!(visible.iter().any(|b| b.id == kept && b.excluded), "the curated release must stay ordinary");
+    }
+
+    #[tokio::test]
+    async fn a_failed_drift_ask_leaves_a_private_dismissal_after_console_removal() {
+        let h = root_house().await;
+        h.d.kernel_db().lock().conn_for_test_mut().execute_batch(
+            "CREATE TEMP TRIGGER refuse_drift_ask BEFORE INSERT ON approval_drift_blocks
+             BEGIN SELECT RAISE(ABORT, 'fixture refused the drift ask'); END;",
+        ).unwrap();
+        let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("unreviewed body")], &seat(h.lane, h.coder)).await;
+        assert!(!pushed.is_ok() && pushed.message().contains("fixture refused the drift ask"), "{}", pushed.message());
+        let drift = drift_in(&h.d, h.console);
+        assert!(drift.status == kaijutsu_types::Status::Done && drift.excluded, "{drift:?}");
+        assert!(h.d.kernel_db().lock().approval_for_drift_block(&drift.id).unwrap().is_none());
+        assert!(approval_ledger::ask::list_pending(h.d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
+
+        let cleared = h.d.dispatch(&[s("character"), s("set"), s("house-ann"), s("--no-console")], &test_caller()).await;
+        assert!(cleared.is_ok(), "{}", cleared.message());
+        assert!(!h.d.kernel_db().lock().context_facts(h.console).unwrap().is_console);
+        let read = h.d.dispatch(&[s("block"), s("read"), drift.id.to_key()], &seat(h.lane, h.coder)).await;
+        assert!(!read.message().contains("unreviewed body") && read.message().contains("held"), "{}", read.message());
+        assert!(h.d.block_store().set_excluded(h.console, &drift.id, false).is_err(), "dismissal cannot be included");
     }
 
     /// The console is not archived while it holds a drift: the archived context
@@ -4599,16 +4640,50 @@ mod tests {
 
     /// Startup reconciliation includes root consoles (`root_ctx`), not only
     /// legacy `console_ctx` consoles, when dismissing an orphan held drift.
-    #[tokio::test]
-    async fn an_orphan_held_drift_in_the_root_console_is_dismissed_at_start() {
-        let h = root_house().await;
-        let orphan = h.d.block_store().insert_held_drift_block_as(h.root, None, "orphan", h.lane, None,
+    #[test]
+    fn an_orphan_held_drift_stays_private_when_the_root_console_rotates() {
+        crate::on_rc_thread(an_orphan_held_drift_stays_private_when_the_root_console_rotates_body);
+    }
+
+    async fn an_orphan_held_drift_stays_private_when_the_root_console_rotates_body() {
+        let h = root_house_with_dispatcher(test_dispatcher_rc().await);
+        h.d.kernel().broker().set_db(h.d.kernel_db().clone()).await;
+        let orphan = h.d.block_store().insert_held_drift_block_as(h.root, None, "orphan body", h.lane, None,
             DriftKind::Push, h.coder).unwrap();
+        assert_eq!(reconcile_root_held_drifts(h.d.kernel()).unwrap(), 1);
+        let drift = h.d.block_store().get_block_snapshot(h.root, &orphan).unwrap().unwrap();
+        assert!(!drift.is_held_drift() && drift.excluded, "dismissed and kept: {drift:?}");
+
+        let rotated = h.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &human_seat(&h.d, h.root, h.ann)).await;
+        assert!(rotated.is_ok(), "{}", rotated.message());
+        let successor = {
+            let db = h.d.kernel_db().lock();
+            assert!(!db.context_facts(h.root).unwrap().is_root_console);
+            db.get_character(h.ann).unwrap().unwrap().root_ctx.unwrap()
+        };
+        assert_ne!(successor, h.root);
+        assert!(h.d.block_store().block_snapshots(successor).unwrap().iter().all(|b| !b.content.contains("orphan body")));
+        assert!(strangers_read(h.d.kernel(), h.root, &orphan).is_empty(), "the rotated predecessor leaked the dismissal");
+    }
+
+    #[tokio::test]
+    async fn refusing_the_dismissal_record_leaves_the_drift_held_in_storage() {
+        let h = root_house().await;
+        let orphan = h.d.block_store().insert_held_drift_block_as(h.root, None, "orphan body", h.lane, None,
+            DriftKind::Push, h.coder).unwrap();
+        h.d.kernel_db().lock().conn_for_test_mut().execute_batch(
+            "CREATE TEMP TRIGGER refuse_dismissal BEFORE INSERT ON dismissed_held_drifts
+             BEGIN SELECT RAISE(ABORT, 'fixture refused the dismissal record'); END;",
+        ).unwrap();
+        let error = reconcile_root_held_drifts(h.d.kernel()).unwrap_err();
+        assert!(error.contains("fixture refused the dismissal record"), "{error}");
+
         let dir = tempfile::tempdir().unwrap();
-        let kernel = restarted(&h.d, dir.path()).await;
-        assert_eq!(reconcile_root_held_drifts(&kernel).unwrap(), 1);
-        let orphan = kernel.blocks().get_block_snapshot(h.root, &orphan).unwrap().unwrap();
-        assert!(!orphan.is_held_drift() && orphan.excluded, "dismissed and kept: {orphan:?}");
+        let fresh = restarted(&h.d, dir.path()).await;
+        fresh.blocks().load_one_from_db(h.root).unwrap();
+        let drift = fresh.blocks().get_block_snapshot(h.root, &orphan).unwrap().unwrap();
+        assert!(drift.is_held_drift() && drift.excluded, "failed settlement did not commit: {drift:?}");
+        assert!(strangers_read(&fresh, h.root, &orphan).is_empty());
     }
 }
 

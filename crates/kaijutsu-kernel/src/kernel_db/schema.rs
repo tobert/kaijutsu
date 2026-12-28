@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS approval_drift_blocks (
     request_id TEXT NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,
     block_id TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_approval_drift_blocks_block
+    ON approval_drift_blocks(block_id);
+
+-- Recorded with the block change, even when no ask could be recorded.
+CREATE TABLE IF NOT EXISTS dismissed_held_drifts (
+    block_id TEXT NOT NULL PRIMARY KEY
+);
 
 -- An ask only a person answers: every judge found the submission changes
 -- kaijutsu itself. Recorded with the ask.
