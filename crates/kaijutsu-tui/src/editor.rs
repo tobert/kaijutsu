@@ -73,16 +73,14 @@ pub struct EditorScreen {
     top: usize,
     /// First cell drawn of an unwrapped line.
     left: usize,
-    /// The file `top`, `left` and `styles` belong to; `:n` moves `state.path`.
+    /// The file `top`, `left`, `text` and `spans` belong to; `:n` moves
+    /// `state.path`.
     path: String,
-    /// Markdown styles, kept while the text is unchanged: every cursor move
-    /// replaces `state` whole.
-    styles: Option<StyledSource>,
-}
-
-struct StyledSource {
+    /// The text as of the last frame, to see where an edit moved `top`.
     text: String,
-    spans: Vec<SourceSpan>,
+    /// Markdown styles of `text`, kept while it is unchanged: every cursor
+    /// move replaces `state` whole. `None` until a Markdown file is framed.
+    spans: Option<Vec<SourceSpan>>,
 }
 
 impl EditorScreen {
@@ -90,10 +88,11 @@ impl EditorScreen {
         Self {
             session,
             path: state.path.clone(),
+            text: state.text.clone(),
             state,
             top: 0,
             left: 0,
-            styles: None,
+            spans: None,
         }
     }
 
@@ -101,18 +100,82 @@ impl EditorScreen {
     fn follow_state(&mut self) {
         if self.path != self.state.path {
             self.path.clone_from(&self.state.path);
+            self.text.clone_from(&self.state.text);
             self.top = 0;
             self.left = 0;
-            self.styles = None;
+            self.spans = None;
+        } else if self.text != self.state.text {
+            self.top = follow_edit(&self.text, &self.state.text, self.top);
+            self.text.clone_from(&self.state.text);
+            self.spans = None;
         }
         if !is_markdown_path(&self.path) {
-            self.styles = None;
-        } else if self.styles.as_ref().is_none_or(|styled| styled.text != self.state.text) {
-            self.styles = Some(StyledSource {
-                text: self.state.text.clone(),
-                spans: markdown_source_spans(&self.state.text),
-            });
+            self.spans = None;
+        } else if self.spans.is_none() {
+            self.spans = Some(markdown_source_spans(&self.text));
         }
+    }
+}
+
+/// Where the char offset `top`, a row start in `old`, belongs in `new`.
+///
+/// The edit is what lies between the two texts' common prefix and suffix. One
+/// before `top` moves it along, and one after it changes nothing. One that
+/// covers it keeps the same line there if it adds and removes no lines, and
+/// otherwise leaves it where the change begins.
+fn follow_edit(old: &str, new: &str, top: usize) -> usize {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let shorter = a.len().min(b.len());
+    let mut prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let mut suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    if prefix + suffix > shorter {
+        // Text inserted or deleted beside a repeat of itself (the same
+        // indentation, say) could sit anywhere in the overlap. Whole lines are
+        // the likelier edit, so take a line start when the overlap has one.
+        let line = a[..prefix].iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+        if line >= shorter - suffix {
+            prefix = line;
+        }
+        suffix = shorter - prefix;
+    }
+    // Shared lead or trail bytes can end either run inside a char.
+    while !old.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    while !old.is_char_boundary(old.len() - suffix) {
+        suffix -= 1;
+    }
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    let chars = |text: &str| text.chars().count();
+    let start = chars(&old[..prefix]);
+    let removed_to = start + chars(&old[prefix..old_end]);
+    let added_to = start + chars(&new[prefix..new_end]);
+    if removed_to < top {
+        top - removed_to + added_to
+    } else if removed_to == top {
+        // The edit touches the top row. A top that began a line keeps showing
+        // that line from its start. A continuation row stays with text typed
+        // into its line, and moves past whole lines.
+        if old[..old_end].is_empty() || old[..old_end].ends_with('\n') {
+            let line = new[..new_end].rfind('\n').map_or(0, |at| at + 1);
+            chars(&new[..line])
+        } else if new[prefix..new_end].contains('\n') {
+            added_to
+        } else {
+            start
+        }
+    } else if start < top && old[prefix..old_end].matches('\n').count() == new[prefix..new_end].matches('\n').count() {
+        // Lines changed in place on both sides of the top, as `:%s` does: the
+        // same line stays there.
+        let (mut line, mut col) = (0, 0);
+        for ch in old.chars().take(top) {
+            (line, col) = if ch == '\n' { (line + 1, 0) } else { (line, col + 1) };
+        }
+        let mut lines = new.split('\n').map(chars);
+        let line_start: usize = lines.by_ref().take(line).map(|len| len + 1).sum();
+        line_start + col.min(lines.next().unwrap_or(0))
+    } else {
+        start.min(top)
     }
 }
 
@@ -258,9 +321,9 @@ pub fn editor_frame(
         width: text_w,
         // Only the spans that reach the rows on screen.
         styles: screen
-            .styles
+            .spans
             .iter()
-            .flat_map(|styled| &styled.spans)
+            .flatten()
             .filter(|span| span.source.end > start && span.source.start <= end)
             .collect(),
         selected: screen.state.selection.as_ref().map_or(&[], |s| &s.spans),
@@ -279,9 +342,19 @@ pub fn editor_frame(
 
     let line = laid.source.at(cursor);
     let char_col = (cursor - line.start).min(line.text.chars().count());
-    lines.push(mode_line(screen, line.number, char_col, cols, palette));
+    let mode = mode_line(screen, line.number, char_col, cols, palette);
     let (strip, strip_cursor) = strip_line(&screen.state, cols, palette);
-    lines.push(strip);
+    // A short screen has rows for only some of these. An active `:` line or
+    // message outranks the mode line. Only the `:` line, which takes the
+    // cursor, may replace the last buffer row.
+    let typing = screen.state.command_line.is_some();
+    let active = typing || screen.state.message.is_some();
+    match (height as usize).saturating_sub(body_h) {
+        0 if typing => lines = vec![strip],
+        0 => {}
+        1 => lines.push(if active { strip } else { mode }),
+        _ => lines.extend([mode, strip]),
+    }
 
     let (x, y) = match strip_cursor {
         Some(col) => (col, height.saturating_sub(1) as usize),
@@ -1211,6 +1284,198 @@ mod tests {
         }
         s.state.cursor = text.chars().count() as u64 - 1;
         timed(&mut s, "jump to end");
+    }
+
+    // ── the view across edits ───────────────────────────────────────────────
+
+    /// The source text on the first painted row, without its gutter.
+    fn first_row(screen: &mut EditorScreen) -> String {
+        let (buffer, _) = painted(screen, 40, 8);
+        let mut row = String::new();
+        let mut x = 4;
+        while x < 40 {
+            let symbol = buffer[(x, 0)].symbol();
+            row.push_str(symbol);
+            // The cell after a wide glyph is ratatui's, not the source's.
+            x += (crate::width::display_width(symbol) as u16).max(1);
+        }
+        row.trim().to_string()
+    }
+
+    /// Sixty distinct multibyte lines, each long enough to wrap at 36 cells.
+    fn long_lines() -> Vec<String> {
+        (0..60).map(|i| format!("行{i:02} é🎵 {}", "alpha beta gamma delta ".repeat(2))).collect()
+    }
+
+    /// A screen scrolled well into `lines`, the cursor inside the window. In a
+    /// wrapped file of long lines the top is a continuation row.
+    fn scrolled(lines: &[String], path: &str) -> EditorScreen {
+        let text = lines.join("\n");
+        let mut s = screen(&text, 0);
+        s.state.path = path.to_string();
+        for line in [40, 38] {
+            s.state.cursor = line_start(&text, line);
+            rows(&mut s, 40, 8);
+        }
+        assert!(painted(&mut s, 40, 8).1.1 > 0, "the cursor is under the top");
+        s
+    }
+
+    /// Replace the text as a push would, the cursor staying on its own text.
+    fn push(screen: &mut EditorScreen, text: String) {
+        let tail = screen.state.text.chars().count() as u64 - screen.state.cursor;
+        screen.state.cursor = text.chars().count() as u64 - tail;
+        screen.state.text = text;
+    }
+
+    #[test]
+    fn an_edit_above_the_window_keeps_the_view() {
+        for path in ["a.rs", "a.md"] {
+            let mut lines = long_lines();
+            let mut s = scrolled(&lines, path);
+            let first = first_row(&mut s);
+            let cursor = painted(&mut s, 40, 8).1;
+            lines.splice(3..3, ["新しい 🎵".to_string(), "é".to_string()]);
+            push(&mut s, lines.join("\n"));
+            assert_eq!(first_row(&mut s), first, "{path}: insert");
+            lines.drain(0..20);
+            push(&mut s, lines.join("\n"));
+            assert_eq!(first_row(&mut s), first, "{path}: delete");
+            assert_eq!(painted(&mut s, 40, 8).1, cursor, "{path}: the cursor stays put");
+            lines[1] = "短".to_string();
+            push(&mut s, lines.join("\n"));
+            assert_eq!(first_row(&mut s), first, "{path}: replace");
+        }
+    }
+
+    /// The new line shares its indentation with the top line, so a plain
+    /// common prefix would place the insertion inside the top line.
+    #[test]
+    fn a_line_inserted_or_deleted_against_the_top_keeps_the_top_line() {
+        for path in ["a.rs", "a.md"] {
+            let mut lines: Vec<String> = (0..60).map(|i| format!("    漢 item {i}")).collect();
+            let mut s = scrolled(&lines, path);
+            let top = (0..60).find(|&i| lines[i].trim_start() == first_row(&mut s)).expect("top line");
+            let first = first_row(&mut s);
+            lines.insert(top, "    漢 new".to_string());
+            push(&mut s, lines.join("\n"));
+            assert_eq!(first_row(&mut s), first, "{path}: insert");
+            lines.remove(top);
+            push(&mut s, lines.join("\n"));
+            assert_eq!(first_row(&mut s), first, "{path}: delete");
+            lines.remove(top - 1);
+            push(&mut s, lines.join("\n"));
+            assert_eq!(first_row(&mut s), first, "{path}: delete the line above");
+        }
+    }
+
+    #[test]
+    fn an_edit_below_the_top_leaves_the_view() {
+        for path in ["a.rs", "a.md"] {
+            let mut lines = long_lines();
+            let mut s = scrolled(&lines, path);
+            let top = s.top;
+            lines.insert(50, "é new".to_string());
+            lines.remove(45);
+            s.state.text = lines.join("\n");
+            rows(&mut s, 40, 8);
+            assert_eq!(s.top, top, "{path}");
+        }
+    }
+
+    #[test]
+    fn typing_at_the_start_of_the_top_line_does_not_scroll() {
+        let short: Vec<String> = (0..60).map(|i| format!("漢 item {i}")).collect();
+        for (lines, path) in [(long_lines(), "a.rs"), (long_lines(), "a.md"), (short, "a.md")] {
+            let mut s = scrolled(&lines, path);
+            let top = s.top;
+            s.state.cursor = top as u64;
+            rows(&mut s, 40, 8);
+            for typed in 0..50 {
+                let at = s.state.cursor as usize;
+                let mut chars: Vec<char> = s.state.text.chars().collect();
+                chars.insert(at, if typed % 5 == 4 { ' ' } else { 'é' });
+                s.state.text = chars.into_iter().collect();
+                s.state.cursor += 1;
+                rows(&mut s, 40, 8);
+                assert_eq!(s.top, top, "{path} after {typed}");
+            }
+        }
+    }
+
+    /// A deletion that takes the top row leaves the window where it began.
+    #[test]
+    fn a_deletion_across_the_top_starts_the_view_at_the_deletion() {
+        let mut lines: Vec<String> = (0..60).map(|i| format!("漢 item {i}")).collect();
+        let mut s = scrolled(&lines, "a.rs");
+        assert_eq!(first_row(&mut s), "漢 item 35");
+        s.state.cursor = line_start(&lines.join("\n"), 37);
+        lines.drain(30..36);
+        push(&mut s, lines.join("\n"));
+        assert_eq!(first_row(&mut s), "漢 item 36");
+    }
+
+    /// `:%s` changes lines on both sides of the window's top.
+    #[test]
+    fn a_replace_through_the_whole_file_keeps_the_top_line() {
+        let old: String = (1..=9).map(|n| format!("a{n} 漢\n")).collect();
+        let new = old.replace('a', "longer");
+        let top = old[..old.find("a5").unwrap()].chars().count();
+        let want = new[..new.find("longer5").unwrap()].chars().count();
+        assert_eq!(follow_edit(&old, &new, top), want);
+        assert_eq!(follow_edit(&new, &old, want), top);
+        // A continuation row stays in its line, however short that becomes.
+        assert_eq!(follow_edit("ab\nabcdef\nab\n", "b\nb\nb\n", 7), 3);
+    }
+
+    /// Offsets are chars. `é`/`è` share a lead byte and `é`/`ĩ` a trail byte,
+    /// so a byte comparison can end inside a char.
+    #[test]
+    fn an_edit_moves_the_top_offset_by_chars() {
+        for (old, new, top, want) in [
+            ("é\nx", "è\nx", 2, 2),
+            ("é\nx", "ĩ\nx", 2, 2),
+            ("é\nx", "éé\nx", 2, 3),
+            ("éé\nx", "é\nx", 3, 2),
+            ("aé\nx", "a漢字\nx", 3, 4),
+            ("漢\nx", "x", 2, 0),
+            ("x", "漢\nx", 0, 2),
+            ("漢\nabc", "漢\nac", 3, 3),
+            ("漢字abc", "漢zzc", 3, 3),
+            ("abc", "", 2, 0),
+        ] {
+            assert_eq!(follow_edit(old, new, top), want, "{old:?} -> {new:?} top {top}");
+        }
+    }
+
+    #[test]
+    fn another_file_starts_the_view_again() {
+        let mut s = scrolled(&long_lines(), "a.rs");
+        s.state.path = "b.rs".to_string();
+        s.state.cursor = 0;
+        rows(&mut s, 40, 8);
+        assert_eq!(s.top, 0);
+        s.state.path = "a.rs".to_string();
+        s.state.text = "short".to_string();
+        assert_eq!(rows(&mut s, 40, 8)[0], "  1 short");
+    }
+
+    #[test]
+    fn a_short_screen_gives_the_command_or_message_the_mode_lines_row() {
+        let mut s = screen("alpha", 0);
+        assert!(rows(&mut s, 30, 2)[1].starts_with("notes.kai"));
+        assert_eq!(rows(&mut s, 30, 1), ["  1 alpha"]);
+
+        s.state.message = Some("E37".to_string());
+        assert_eq!(rows(&mut s, 30, 2), ["  1 alpha", "E37"]);
+        // The buffer holds the cursor, so a message does not cover it.
+        assert_eq!(rows(&mut s, 30, 1), ["  1 alpha"]);
+
+        s.state.command_line = Some(":wq".to_string());
+        assert_eq!(rows(&mut s, 30, 2), ["  1 alpha", ":wq"]);
+        assert_eq!(painted(&mut s, 30, 2).1, (3, 1));
+        assert_eq!(rows(&mut s, 30, 1), [":wq"]);
+        assert_eq!(painted(&mut s, 30, 1).1, (3, 0));
     }
 
     // ── key notation ────────────────────────────────────────────────────────
