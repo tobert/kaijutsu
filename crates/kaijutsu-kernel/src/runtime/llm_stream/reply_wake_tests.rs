@@ -199,25 +199,59 @@ async fn reply_wake_rearm_in_independent_same_epoch_turn_refuses_with_existing_i
 
 #[tokio::test]
 async fn reply_wake_cannot_spend_self_drive_after_the_gate_changes() {
+    use crate::runtime::selection_wake::reconsider;
+    use crate::vfs::backends::faulty::FaultyBackend;
+    use std::path::Path;
+
     let rig = Rig::new().await;
     let reply = rig.reserved_replies(1).pop().unwrap();
     let (mock, sent) = MockClient::new("unexpected wake")
         .with_scripted_stream(vec![rig.yield_batch("")]).recording_sent_messages();
     let kernel = rig.kernel();
-    kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
+    let provider = Provider::Mock(mock);
+    kernel.llm().write().await.register("mock", Arc::new(provider.clone()));
     let mut requested = kernel.turn_flows().subscribe("turn.requested");
-    let mut completed = kernel.turn_flows().subscribe("turn.completed");
-    ended(&mut completed, rig.turn(None)).await;
-    requested.try_recv().expect("initial request");
+    let epoch = kernel.kernel_db().lock().begin_continuation(rig.lead, kaijutsu_types::now_millis() as i64).unwrap().epoch;
+    let mut turn = TurnParams::for_test(kernel, provider, rig.lead, rig.seed, rig.player);
+    turn.tools = build_tool_definitions(kernel, rig.lead, rig.player).await.unwrap();
+    turn.continuation_epoch = Some(epoch);
+    turn.origin = TurnOrigin::Interactive;
+    // Await the real model shell and its whole drain before controlling the next sweep.
+    tokio::time::timeout(WAIT, turn.run()).await.unwrap();
     let before = rig.receipts();
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].1, "armed");
-    kernel.vfs().write_all(std::path::Path::new("/config/kernel/gate.toml"),
-        b"[global]\nuncovered = 'allow'\nask = ['kj drive']\n").await.unwrap();
+
+    let policy = Path::new("/config/kernel/gate.toml");
+    let (backend, faults) = FaultyBackend::new();
+    assert!(kernel.vfs().mount("/config/kernel", backend).await);
+    kernel.vfs().write_all(policy, b"[global]\nuncovered = 'allow'\n").await.unwrap();
+    kernel.vfs().write_all(Path::new("/config/kernel/continuation.toml"), b"[gate_resume]\nwindow_secs = 1800\n").await.unwrap();
+    faults.pause_next_read("continuation.toml");
+    let earlier = reconsider(kernel, rig.lead);
+    tokio::pin!(earlier);
+    // On the defective path the scan loads the old allow, then parks reading the window.
+    // A scan that needs no authorization yet can either finish or park without a reply.
+    let parked = tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            _ = &mut earlier => false,
+            _ = faults.paused() => true,
+        }
+    }).await.unwrap();
+    kernel.vfs().write_all(policy, b"[global]\nuncovered = 'allow'\nask = ['kj drive']\n").await.unwrap();
     rig.deliver(&reply);
-    crate::runtime::selection_wake::reconsider(kernel, rig.lead).await;
+    faults.release();
+    if parked { tokio::time::timeout(WAIT, earlier).await.unwrap(); }
+    assert!(requested.try_recv().is_none(), "pre-reply scan authorized a turn with stale policy");
+    assert_eq!(rig.receipts(), before, "a pre-reply scan cannot decide a later delivery");
+    assert!(kernel.kernel_db().lock().automatic_resume_allowed(rig.lead, epoch,
+        kaijutsu_types::now_millis() as i64, 1_800_000).unwrap(), "pre-reply scan spent the yield");
+
+    tokio::time::timeout(WAIT, reconsider(kernel, rig.lead)).await.unwrap();
     assert_eq!(rig.receipts()[0].1, "declined");
     assert!(requested.try_recv().is_none(), "revoked drive still requested a turn");
+    assert!(kernel.kernel_db().lock().automatic_resume_allowed(rig.lead, epoch,
+        kaijutsu_types::now_millis() as i64, 1_800_000).unwrap(), "refusing this wake spent the yield");
     assert_eq!(sent.lock().len(), 1);
     assert!(kernel.kernel_db().lock().list_unresolved_asks().unwrap().is_empty());
     kernel.shutdown_runtime_worker().await.unwrap();
