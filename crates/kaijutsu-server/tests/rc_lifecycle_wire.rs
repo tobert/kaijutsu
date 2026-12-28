@@ -15,6 +15,12 @@ async fn install_nested_lifecycle(server: &SharedKernel, child_label: &str) {
         "/config/rc/nested-child", "/config/rc/nested-child/create"] {
         vfs.mkdir(Path::new(path), 0o755).await.unwrap();
     }
+    if let Some(rc_root) = vfs.resolve_real_path_sync(Path::new(kaijutsu_types::paths::RC_ROOT)) {
+        let auth = "version = 1\n[native]\ngrants = [\"builtin.block\", \"facade:shell\", \"operator\"]\n";
+        for name in ["rc-nested-parent", "rc-nested-child"] {
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, auth).unwrap();
+        }
+    }
     vfs.write_all(Path::new("/config/rc/nested-parent/create/S00-child.kai"),
         format!("kj context create rc-nested-child --name {child_label}").as_bytes()).await.unwrap();
     vfs.write_all(Path::new("/config/rc/nested-child/create/S00-wait.kai"),
@@ -145,6 +151,10 @@ fn client_reads_complete_rc_output_from_successful_and_failed_scripts() {
             let script = format!("printf '%s' '{stdout}'; printf '%s' '{stderr}' >&2; {ending}");
             vfs.write_all(Path::new(&format!("{base}/create/S00-output.kai")), script.as_bytes()).await.unwrap();
             let performer = rc_performer(&kernel, label).await.unwrap();
+            if let Some(rc_root) = vfs.resolve_real_path_sync(Path::new(kaijutsu_types::paths::RC_ROOT)) {
+                let auth = "version = 1\n[native]\ngrants = [\"builtin.block\", \"facade:shell\"]\n";
+                kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &performer, auth).unwrap();
+            }
             let result = kernel.execute_kj(parent, &[
                 "context".into(), "create".into(), performer, "--name".into(), label.into(),
             ]).await.unwrap();

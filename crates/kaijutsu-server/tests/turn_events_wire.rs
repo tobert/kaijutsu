@@ -59,6 +59,17 @@ pub(crate) fn assign_turn_identity(
     .unwrap();
     db.assign_test_review_recasting(context, Some(actor), Some(reviewer))
         .unwrap();
+    drop(db);
+    if let Some(rc_root) = server
+        .kernel
+        .vfs()
+        .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+    {
+        let auth = "version = 1\n[native]\ngrants = [\n  \"builtin.block\", \"builtin.file\", \"builtin.resources\", \"builtin.tool_search\", \"builtin.kernel_info\", \"builtin.tasks\", \"builtin.turn\",\n  \"facade:shell\", \"facade:edit_input\", \"facade:submit_input\", \"facade:commit_capture\",\n  \"supervise\", \"drive\", \"fork\", \"drift\", \"editor\"\n]\noptional = [\"facade:shell_readonly\"]\n";
+        for name in ["turn-actor", "turn-reviewer"] {
+            let _ = kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, auth);
+        }
+    }
 }
 
 /// Drain the turn push channel until a terminal event for `context` arrives.
@@ -985,12 +996,20 @@ async fn create_musician_with_env(
 
 /// Create the character `name` with the shipped `musician` rc directory from
 /// the kernel's only root context, as `kj character create` does for a chair.
-async fn musician_character(kj: &KernelHandle, name: &str) -> String {
+async fn musician_character(kj: &KernelHandle, server: &kaijutsu_server::SharedKernel, name: &str) -> String {
     let contexts = kj.list_contexts().await.unwrap();
     let root = kaijutsu_client::choose_parent(None, &contexts).unwrap();
     let argv = ["character", "create", name, "--rc", "musician"].map(String::from).to_vec();
     let result = kj.execute_kj_quiet(root.context_id, &argv).await.unwrap();
     assert_eq!(result.exit_code, 0, "kj character create {name}: {}", result.stderr);
+    if let Some(rc_root) = server
+        .kernel
+        .vfs()
+        .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+        && let Some(tmpl) = kaijutsu_kernel::authority_seed::authority_template("musician")
+    {
+        kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, tmpl).unwrap();
+    }
     name.to_string()
 }
 
@@ -1007,7 +1026,7 @@ fn two_musicians_share_a_band_track_with_their_own_chairs() {
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
         let performer = common::rc_performer(&kj, "musician").await.unwrap();
-        let drummer = musician_character(&kj, "drummer").await;
+        let drummer = musician_character(&kj, &server, "drummer").await;
         let bass_chair = include_str!("../../../assets/defaults/rc/musician/chairs/bass.md");
         let drums_chair = include_str!("../../../assets/defaults/rc/musician/chairs/drums.md");
         let blocks_of = |context: ContextId| server.documents.block_snapshots(context).unwrap();

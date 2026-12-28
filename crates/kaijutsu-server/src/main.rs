@@ -1229,11 +1229,24 @@ fn cmd_init(
                     );
                     return ExitCode::FAILURE;
                 }
-            } else if let Some(person_body) = kaijutsu_kernel::authority_seed::authority_template("person")
-                && let Err(e) = kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &name, person_body)
-            {
-                eprintln!("init: failed to seed rc/{name}/authority.toml: {e}");
-                return ExitCode::FAILURE;
+            } else if let Some(person_body) = kaijutsu_kernel::authority_seed::authority_template("person") {
+                // On a fresh rc tree, seed the rc scripts before writing
+                // host-only authority.toml so the tree does not look non-empty
+                // and skip rc seeding on the first server start.
+                let rc_empty = !rc_root.exists()
+                    || std::fs::read_dir(&rc_root)
+                        .map(|mut it| it.next().is_none())
+                        .unwrap_or(false);
+                if rc_empty
+                    && let Err(e) = kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(&rc_root)
+                {
+                    eprintln!("init: failed to seed rc scripts under {}: {e}", rc_root.display());
+                    return ExitCode::FAILURE;
+                }
+                if let Err(e) = kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &name, person_body) {
+                    eprintln!("init: failed to seed rc/{name}/authority.toml: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
             let character = if report.changed_character { "is now" } else { "was already" };
             let key = if report.bound_key { "bound" } else { "was already bound" };

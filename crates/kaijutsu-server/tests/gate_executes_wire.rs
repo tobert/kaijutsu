@@ -134,6 +134,11 @@ async fn seats() -> Seats {
     // uncovered, which the PreCall cases use to reach the hook chain.
     common::allow_in_shipped_gate(&config, &["kj context create", "kj binding allow", "kj block create", "echo", "seq", "tee", "ls", "false"]);
     config.auth_db_path = Some(auth_db_path);
+    let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+    let seat_auth = "version = 1\n[native]\ngrants = [\n  \"builtin.block\", \"builtin.file\", \"builtin.resources\", \"builtin.tool_search\", \"builtin.kernel_info\", \"builtin.tasks\", \"builtin.turn\", \"builtin.bindings\",\n  \"facade:shell\", \"facade:edit_input\", \"facade:submit_input\", \"facade:commit_capture\",\n  \"supervise\", \"drive\", \"fork\", \"drift\", \"editor\", \"operator\", \"house\"\n]\n";
+    for name in ["ann", "gate-worker", "gate-approver"] {
+        kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, seat_auth).unwrap();
+    }
     let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
     let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_local(async move {

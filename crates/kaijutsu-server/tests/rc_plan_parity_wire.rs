@@ -68,6 +68,14 @@ fn create_plan_matches_native_and_session_create() {
         let (kernel, _) = client.bind_kernel().await.unwrap();
         install(server.kernel.vfs().as_ref()).await;
         let character = rc_performer(&kernel, DIR).await.unwrap();
+        if let Some(rc_root) = server
+            .kernel
+            .vfs()
+            .resolve_real_path_sync(Path::new(kaijutsu_types::paths::RC_ROOT))
+        {
+            let auth = "version = 1\n[native]\ngrants = [\"builtin.block\", \"facade:shell\"]\n[client]\ngrants = [\"builtin.block\", \"facade:shell\"]\n";
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &character, auth).unwrap();
+        }
         let contexts = kernel.list_contexts().await.unwrap();
         let root = kaijutsu_client::choose_parent(None, &contexts).unwrap().context_id;
 

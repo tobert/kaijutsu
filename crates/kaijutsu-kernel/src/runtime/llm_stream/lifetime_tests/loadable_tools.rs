@@ -44,6 +44,14 @@ async fn rig(mcp_toml: &str) -> Rig {
 
 impl Rig {
     async fn bind(&self, caps: &[Capability]) {
+        let auth_path = self.config.path().join("rc/performer/authority.toml");
+        if !auth_path.exists() {
+            std::fs::write(
+                &auth_path,
+                "version = 1\n[native]\ngrants = [\"*\", \"facade:*\"]\n",
+            )
+            .unwrap();
+        }
         let mut binding = ContextToolBinding::new();
         for cap in caps {
             binding.grant(cap.clone());
