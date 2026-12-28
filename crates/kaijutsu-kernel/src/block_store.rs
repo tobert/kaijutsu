@@ -302,8 +302,10 @@ impl DocumentEntry {
 
 /// Store for block-based documents with per-document locking.
 pub struct BlockStore {
-    /// Concurrent document storage.
+    /// Concurrent document storage (loaded documents only under metadata-only boot).
     documents: DashMap<ContextId, DocumentEntry>,
+    /// Metadata for durable documents loaded at boot before their blocks are touched.
+    doc_metadata: DashMap<ContextId, (DocKind, Option<String>)>,
     /// Database for persistence (unified KernelDb).
     db: Option<DbHandle>,
     /// When `true`, a missing `db` handle at journal time returns `NoDatabaseConfigured`.
@@ -364,6 +366,7 @@ impl BlockStore {
     pub fn new(principal_id: PrincipalId) -> Self {
         Self {
             documents: DashMap::new(),
+            doc_metadata: DashMap::new(),
             db: None,
             persistent: false,
                         default_workspace_id: None,
@@ -391,6 +394,7 @@ impl BlockStore {
     pub fn with_flows(principal_id: PrincipalId, block_flows: SharedBlockFlowBus) -> Self {
         Self {
             documents: DashMap::new(),
+            doc_metadata: DashMap::new(),
             db: None,
             persistent: false,
                         default_workspace_id: None,
@@ -422,6 +426,7 @@ impl BlockStore {
     ) -> Self {
         Self {
             documents: DashMap::new(),
+            doc_metadata: DashMap::new(),
             db: Some(db),
             persistent: true,
                         default_workspace_id: Some(default_workspace_id),
@@ -454,6 +459,7 @@ impl BlockStore {
     ) -> Self {
         Self {
             documents: DashMap::new(),
+            doc_metadata: DashMap::new(),
             db: Some(db),
             persistent: true,
                         default_workspace_id: Some(default_workspace_id),
@@ -934,11 +940,10 @@ impl BlockStore {
         })
     }
 
-    /// Current document version for a context, or `DocumentNotFound` if the
-    /// context is not resident. Prefer this over `get(..).map(|e| e.version())`
-    /// when a missing document should be an error rather than silently
-    /// collapsing to 0 — RPC acknowledgements, for example.
+    /// Current document version for a context, lazy-loading if needed, or
+    /// `DocumentNotFound` if the context does not exist.
     pub fn version(&self, context_id: ContextId) -> BlockStoreResult<u64> {
+        self.ensure_loaded(context_id)?;
         self.get(context_id)
             .map(|entry| entry.version())
             .ok_or(BlockStoreError::DocumentNotFound(context_id))
@@ -968,7 +973,37 @@ impl BlockStore {
             .collect()
     }
 
-    /// Check if a document exists.
+    /// Check if a document is currently resident in memory.
+    pub fn is_loaded(&self, context_id: ContextId) -> bool {
+        self.documents.contains_key(&context_id)
+    }
+
+    /// Check if a document exists (resident in memory or known from metadata/DB).
+    pub fn exists(&self, context_id: ContextId) -> bool {
+        if self.documents.contains_key(&context_id) || self.doc_metadata.contains_key(&context_id) {
+            return true;
+        }
+        self.db
+            .as_ref()
+            .and_then(|db| db.lock().get_document(context_id).ok().flatten())
+            .is_some()
+    }
+
+    /// Ensure a document is resident in memory, lazy-loading it from the DB on
+    /// first touch. Returns `Ok(true)` if resident after the call, `Ok(false)`
+    /// if no such document exists.
+    pub fn ensure_loaded(&self, context_id: ContextId) -> BlockStoreResult<bool> {
+        if self.documents.contains_key(&context_id) {
+            return Ok(true);
+        }
+        if self.db.is_none() {
+            return Ok(false);
+        }
+        self.load_one_from_db(context_id)?;
+        Ok(self.documents.contains_key(&context_id))
+    }
+
+    /// Check if a document is resident in memory.
     pub fn contains(&self, context_id: ContextId) -> bool {
         self.documents.contains_key(&context_id)
     }
@@ -985,6 +1020,7 @@ impl BlockStore {
         if let Entry::Occupied(entry) = slot {
             entry.remove();
         }
+        self.doc_metadata.remove(&context_id);
         self.live_status.remove(&context_id);
         Ok(())
     }
@@ -1021,9 +1057,11 @@ impl BlockStore {
                 .map(|_| ());
         }
 
-        let source_entry = self
-            .get(source_id)
-            .ok_or(BlockStoreError::DocumentNotFound(source_id))?;
+        let source_entry = {
+            self.ensure_loaded(source_id)?;
+            self.get(source_id)
+                .ok_or(BlockStoreError::DocumentNotFound(source_id))?
+        };
 
         let principal_id = self.principal_id();
         let forked_store = source_entry.doc.fork(new_id, principal_id);
@@ -1111,9 +1149,11 @@ impl BlockStore {
             &held_filter
         };
 
-        let source_entry = self
-            .get(source_id)
-            .ok_or(BlockStoreError::DocumentNotFound(source_id))?;
+        let source_entry = {
+            self.ensure_loaded(source_id)?;
+            self.get(source_id)
+                .ok_or(BlockStoreError::DocumentNotFound(source_id))?
+        };
 
         if expected_version.is_some_and(|version| source_entry.doc.version() != version) {
             return Err(BlockStoreError::Validation(
@@ -1334,19 +1374,23 @@ impl BlockStore {
         }
         self.journaling_db()?;
         let before = entry.doc.version();
+        let before_agent = *entry.last_agent.read();
         entry.poisoned = true;
         entry.foreign_change = None;
         let (payload, events, result) = match mutate(entry) {
             Ok(prepared) => prepared,
             Err(error) => {
-                entry.poisoned = entry.doc.version() != before;
-                if entry.poisoned { self.live_status.remove(&context_id); }
+                if entry.doc.version() != before {
+                    self.restore_entry_on_failure(context_id, entry, before_agent, db_guard.as_deref());
+                } else {
+                    entry.poisoned = false;
+                }
                 return Err(error);
             }
         };
         if let Err(error) = self.journal_op(context_id, entry, payload, db_guard.as_deref(), |db| record(db, &result)) {
-            self.live_status.remove(&context_id);
-            tracing::error!(%context_id, %error, "document acceptance failed; restart required");
+            self.restore_entry_on_failure(context_id, entry, before_agent, db_guard.as_deref());
+            tracing::error!(%context_id, %error, "document acceptance failed; rolled back in-memory state");
             return Err(error);
         }
         drop(db_guard);
@@ -1354,6 +1398,56 @@ impl BlockStore {
         self.emit_group(anchor_inserts(&entry.doc, events));
         entry.poisoned = false;
         Ok(result)
+    }
+
+    /// Roll back a single document's in-memory state to its committed SQLite
+    /// block rows after a failed write, leaving it unpoisoned when the rows
+    /// reload cleanly. Keeps `poisoned = true` only when durable rows cannot
+    /// be read back.
+    pub(crate) fn restore_entry_on_failure(
+        &self,
+        context_id: ContextId,
+        entry: &mut DocumentEntry,
+        before_agent: PrincipalId,
+        supplied_db: Option<&KernelDb>,
+    ) -> bool {
+        let Some(handle) = self.db.as_ref() else {
+            self.live_status.remove(&context_id);
+            return false;
+        };
+        let owned_guard;
+        let db = match supplied_db {
+            Some(db) => db,
+            None => {
+                owned_guard = handle.lock();
+                &owned_guard
+            }
+        };
+        let can_reload = entry.kind != DocKind::File
+            && db.block_rows_available().unwrap_or(false)
+            && db.document_has_block_rows(context_id).unwrap_or(false);
+        if can_reload
+            && let Ok(rows) = db.read_block_rows(context_id)
+            && rows.tombstone_faults.is_empty()
+            && let Ok(doc) = BlockDocument::from_block_rows(
+                context_id,
+                self.principal_id(),
+                rows.live,
+                rows.tombstones,
+                &rows.lanes,
+                rows.version,
+            )
+        {
+            entry.doc = doc;
+            entry.version.store(rows.version, Ordering::SeqCst);
+            *entry.last_agent.write() = before_agent;
+            entry.foreign_change = None;
+            entry.poisoned = false;
+            self.recompute_live_status(context_id, &entry.doc.statuses_ordered());
+            return true;
+        }
+        self.live_status.remove(&context_id);
+        false
     }
 
     /// Commit the operation and activity stamp before advancing the journal
@@ -3562,8 +3656,9 @@ impl BlockStore {
         Ok(entry.doc.last_block_where(pick))
     }
 
-    /// Get block snapshots for a document.
+    /// Get block snapshots for a document, lazy-loading if not yet resident.
     pub fn block_snapshots(&self, context_id: ContextId) -> BlockStoreResult<Vec<BlockSnapshot>> {
+        self.ensure_loaded(context_id)?;
         let entry = self
             .get(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
@@ -3594,6 +3689,7 @@ impl BlockStore {
         context_id: ContextId,
         query: &BlockQuery,
     ) -> BlockStoreResult<(Vec<BlockSnapshot>, u64)> {
+        self.ensure_loaded(context_id)?;
         let entry = self
             .get(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
@@ -3630,12 +3726,13 @@ impl BlockStore {
             .insert(context_id, derive_context_live_status(statuses));
     }
 
-    /// Get a single block snapshot by ID.
+    /// Get a single block snapshot by ID, lazy-loading if not yet resident.
     pub fn get_block_snapshot(
         &self,
         context_id: ContextId,
         block_id: &BlockId,
     ) -> BlockStoreResult<Option<BlockSnapshot>> {
+        self.ensure_loaded(context_id)?;
         let entry = self
             .get(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
@@ -3648,6 +3745,7 @@ impl BlockStore {
         context_id: ContextId,
         ids: &[BlockId],
     ) -> BlockStoreResult<Vec<BlockSnapshot>> {
+        self.ensure_loaded(context_id)?;
         let entry = self
             .get(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
@@ -3663,6 +3761,7 @@ impl BlockStore {
         context_id: ContextId,
         filter: &BlockFilter,
     ) -> BlockStoreResult<Vec<BlockSnapshot>> {
+        self.ensure_loaded(context_id)?;
         let entry = self
             .get(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
@@ -3901,6 +4000,25 @@ impl BlockStore {
             uncompacted_bytes: AtomicU64::new(bytes),
             activity_stamped_at: AtomicI64::new(0),
         })
+    }
+
+    /// Metadata-only boot: read `documents` rows into memory without loading
+    /// any document's blocks. Documents hydrate lazily on first touch via
+    /// [`Self::ensure_loaded`] / [`Self::load_one_from_db`].
+    pub fn load_metadata_from_db(&self) -> BlockStoreResult<usize> {
+        let Some(db) = self.db.as_ref() else {
+            return Ok(0);
+        };
+        let docs = db
+            .lock()
+            .list_documents()
+            .map_err(|e| BlockStoreError::Db(e.to_string()))?;
+        let count = docs.len();
+        for doc in docs {
+            self.doc_metadata
+                .insert(doc.document_id, (doc.doc_kind, doc.language));
+        }
+        Ok(count)
     }
 
     /// Load documents from database on startup.
@@ -4550,11 +4668,33 @@ impl BlockStore {
     }
 
     /// Close orphaned writers after execution and approval recovery at startup.
-    /// Each context commits its statuses and explanation together. A failure
-    /// stops the sweep and must refuse startup; committed contexts are safe
-    /// to visit again. Pending work and unsubmitted drafts remain untouched.
+    /// Scans only documents with open (`running`/`waiting`) blocks via
+    /// `idx_blocks_open` when block rows are available, lazy-loading each
+    /// affected document instead of loading every document at boot.
     pub fn abandon_running_blocks_on_restart(&self, reason: &str) -> BlockStoreResult<usize> {
-        self.list_ids().into_iter().try_fold(0, |count, context| {
+        let targets = if let Some(db) = self.db.as_ref() {
+            let db_guard = db.lock();
+            if db_guard.block_rows_available().unwrap_or(false) {
+                let mut ids = db_guard
+                    .documents_with_open_blocks()
+                    .map_err(|e| BlockStoreError::Db(e.to_string()))?;
+                for id in self.list_ids() {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                ids
+            } else {
+                self.list_ids()
+            }
+        } else {
+            self.list_ids()
+        };
+        targets.into_iter().try_fold(0, |count, context| {
+            self.ensure_loaded(context)?;
+            if !self.is_loaded(context) {
+                return Ok(count);
+            }
             self.abandon_open_blocks(context, reason).map(|closed| count + closed)
         })
     }
@@ -5861,10 +6001,10 @@ mod tests {
         assert!(store.append_text(ctx, &block, "uncommitted").is_err());
         assert!(drain_text_changes(&mut sub, &block).is_empty());
         assert_eq!(replay_journal(&db, ctx).full_text(), "accepted");
-        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.get_content(ctx)));
-        assert!(read.is_err(), "failed persistence must make uncommitted memory inaccessible");
-        let write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.append_text(ctx, &block, "retry")));
-        assert!(write.is_err(), "a failed document cannot accept another mutation");
+        assert_eq!(store.get_content(ctx).unwrap(), "accepted", "failed persistence must roll back memory to committed rows");
+        db.lock().set_query_only_for_test(false).unwrap();
+        store.append_text(ctx, &block, " after").unwrap();
+        assert_eq!(store.get_content(ctx).unwrap(), "accepted after");
     }
 
     /// Falsified by an unanchored notification (a rotation receipt, a

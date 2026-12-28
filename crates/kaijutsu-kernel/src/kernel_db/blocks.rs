@@ -507,7 +507,99 @@ pub(crate) const DIVERGENCE_SEEN_SQL: &str =
     "UPDATE block_row_divergences SET last_seen_at = ?5, seen_count = seen_count + 1, detail = ?6
      WHERE document_id = ?1 AND principal_id IS ?2 AND seq IS ?3 AND field = ?4";
 
+/// Find documents that currently hold open (`running` or `waiting`) live
+/// blocks, served by the partial index `idx_blocks_open`.
+pub(crate) const OPEN_BLOCKS_DOCS_SQL: &str =
+    "SELECT DISTINCT document_id FROM blocks
+     WHERE deleted_at IS NULL AND status IN ('running', 'waiting')";
+
 impl KernelDb {
+    /// Documents that currently hold at least one live `running` or `waiting`
+    /// block, queried through `idx_blocks_open` without loading any document.
+    pub(crate) fn documents_with_open_blocks(&self) -> KernelDbResult<Vec<ContextId>> {
+        let mut stmt = self.conn.prepare_cached(OPEN_BLOCKS_DOCS_SQL)?;
+        let rows = stmt.query_map([], |row| read_context_id(row, 0))?;
+        Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
+    }
+
+    /// Copy live, non-draft block rows (plus their chunks and payloads) from
+    /// `source` to `target` using `INSERT ... SELECT` inside the caller's
+    /// active transaction. References pointing inside `source` are remapped to
+    /// `target` when their target block is also copied, matching
+    /// `BlockDocument::fork`.
+    pub(crate) fn copy_block_rows_for_fork(
+        conn: &Connection,
+        source: ContextId,
+        target: ContextId,
+    ) -> KernelDbResult<()> {
+        let src = blob_param(source.as_bytes());
+        let dst = blob_param(target.as_bytes());
+        // Select columns explicitly with context-id remaps on the three
+        // BlockId reference columns.
+        let copy_cols: Vec<String> = BLOCK_COLUMNS
+            .iter()
+            .map(|c| match *c {
+                "parent_context" =>
+                    "CASE WHEN b.parent_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.parent_principal AND p.seq = b.parent_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN ?2 ELSE NULL END".to_string(),
+                "parent_principal" =>
+                    "CASE WHEN b.parent_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.parent_principal AND p.seq = b.parent_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.parent_principal ELSE NULL END".to_string(),
+                "parent_seq" =>
+                    "CASE WHEN b.parent_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.parent_principal AND p.seq = b.parent_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.parent_seq ELSE NULL END".to_string(),
+                "tool_call_context" =>
+                    "CASE WHEN b.tool_call_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.tool_call_principal AND p.seq = b.tool_call_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN ?2 ELSE NULL END".to_string(),
+                "tool_call_principal" =>
+                    "CASE WHEN b.tool_call_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.tool_call_principal AND p.seq = b.tool_call_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.tool_call_principal ELSE NULL END".to_string(),
+                "tool_call_seq" =>
+                    "CASE WHEN b.tool_call_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.tool_call_principal AND p.seq = b.tool_call_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN b.tool_call_seq ELSE NULL END".to_string(),
+                "edge_context" =>
+                    "CASE WHEN b.edge_context = ?1 AND EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.edge_principal AND p.seq = b.edge_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN ?2 ELSE b.edge_context END".to_string(),
+                "edge_shown" =>
+                    "CASE WHEN b.edge_context = ?1 AND NOT EXISTS (SELECT 1 FROM blocks p WHERE p.document_id = ?1 AND p.principal_id = b.edge_principal AND p.seq = b.edge_seq AND p.deleted_at IS NULL AND p.status != 'draft') THEN NULL ELSE b.edge_shown END".to_string(),
+                other => format!("b.{other}"),
+            })
+            .collect();
+        let blocks_sql = format!(
+            "INSERT INTO blocks (document_id, principal_id, seq, {})
+             SELECT ?2, b.principal_id, b.seq, {}
+             FROM blocks b
+             WHERE b.document_id = ?1 AND b.deleted_at IS NULL AND b.status != 'draft'",
+            BLOCK_COLUMNS.join(", "),
+            copy_cols.join(", ")
+        );
+        conn.execute(&blocks_sql, params![src, dst])?;
+        conn.execute(
+            "INSERT INTO block_chunks (document_id, principal_id, seq, chunk_no, body)
+             SELECT ?2, c.principal_id, c.seq, c.chunk_no, c.body
+             FROM block_chunks c
+             JOIN blocks b
+               ON b.document_id = c.document_id
+              AND b.principal_id = c.principal_id
+              AND b.seq = c.seq
+             WHERE c.document_id = ?1 AND b.deleted_at IS NULL AND b.status != 'draft'",
+            params![src, dst],
+        )?;
+        let p_cols = PAYLOAD_COLUMNS.join(", ");
+        let p_select = PAYLOAD_COLUMNS.iter().map(|c| format!("p.{c}")).collect::<Vec<_>>().join(", ");
+        let payloads_sql = format!(
+            "INSERT INTO block_payloads (document_id, principal_id, seq, {p_cols})
+             SELECT ?2, p.principal_id, p.seq, {p_select}
+             FROM block_payloads p
+             JOIN blocks b
+               ON b.document_id = p.document_id
+              AND b.principal_id = p.principal_id
+              AND b.seq = p.seq
+             WHERE p.document_id = ?1 AND b.deleted_at IS NULL AND b.status != 'draft'"
+        );
+        conn.execute(&payloads_sql, params![src, dst])?;
+        let changed = conn.execute(
+            "UPDATE documents SET version = 1, rows_written = 1 WHERE document_id = ?1",
+            params![dst],
+        )?;
+        if changed != 1 {
+            return Err(KernelDbError::NotFound(format!("document {target} has no row for fork copy")));
+        }
+        Ok(())
+    }
     /// Apply one journaled mutation to the document's block rows and set the
     /// document's version, inside the caller's transaction. `doc` and
     /// `version` are the document as the mutation left it.

@@ -85,7 +85,7 @@ pub async fn submit(
                 Some(cwd) => crate::mcp::CallContext::new(principal, context, session, kernel.id()).with_cwd(cwd),
                 None => crate::mcp::CallContext::new(principal, context, session, kernel.id()),
             };
-            if documents.get(context).is_none() {
+            if !documents.ensure_loaded(context).unwrap_or(false) {
                 return Err(format!("context {context} not found — call join_context first").into());
             }
             deliver_watches(kernel, context)?;
@@ -99,7 +99,7 @@ pub async fn submit(
                 Some(cwd) => crate::mcp::CallContext::new(principal, context, session, kernel.id()).with_cwd(cwd),
                 None => crate::mcp::CallContext::new(principal, context, session, kernel.id()),
             };
-            if documents.get(context).is_none() {
+            if !documents.ensure_loaded(context).unwrap_or(false) {
                 return Err(format!("context {context} not found — call join_context first").into());
             }
             deliver_watches(kernel, context)?;

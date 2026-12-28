@@ -1441,7 +1441,7 @@ impl KjDispatcher {
     /// context owns. Returns text for the caller's message, ending in "; ",
     /// when there was a copy.
     pub(super) fn discard_unowned_document(&self, successor: ContextId) -> String {
-        if !self.block_store().contains(successor) {
+        if !self.block_store().exists(successor) {
             return String::new();
         }
         match self.block_store().delete_document(successor) {

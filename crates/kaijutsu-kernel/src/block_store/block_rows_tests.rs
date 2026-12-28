@@ -524,7 +524,7 @@ impl Rig {
 }
 
 #[test]
-fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_poisons_the_document() {
+fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_rolls_back_without_poisoning() {
     for (table, mutate) in [
         ("blocks", 0), ("block_chunks", 1), ("block_payloads", 2), ("documents", 3),
     ] {
@@ -533,6 +533,7 @@ fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_poisons_the_documen
         let block = rig.store
             .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "seed", Status::Running, ContentType::Plain)
             .unwrap();
+        let expected = rig.store.block_snapshots(ctx).unwrap();
         let counts = |rig: &Rig| -> (i64, i64, i64, i64) {
             (
                 rig.sql("SELECT count(*) FROM oplog WHERE document_id = ?1", ctx),
@@ -555,7 +556,8 @@ fn a_failed_row_write_commits_neither_the_op_nor_any_row_and_poisons_the_documen
         };
         assert!(error.to_string().contains("injected row fault"), "{table}: {error}");
         assert_eq!(counts(&rig), before, "{table}: neither op nor rows committed");
-        assert!(rig.store.documents.get(&ctx).unwrap().poisoned, "{table}: the document is poisoned");
+        assert!(!rig.store.documents.get(&ctx).unwrap().poisoned, "{table}: failed commit rolls back without poisoning");
+        assert_eq!(rig.store.block_snapshots(ctx).unwrap(), expected, "{table}: memory matches committed rows");
         rig.exec("DROP TRIGGER inject");
         // The journal agrees with the rows: a restart finds them equal.
         rig.assert_rows_equal_memory(&rig.reopen(), ctx);
@@ -1259,4 +1261,145 @@ fn load_from_db_reads_directly_from_block_rows_without_journal() {
 
     let store = rig.reopen();
     assert_eq!(store.block_snapshots(ctx).unwrap(), expected);
+}
+
+#[test]
+fn a_failed_commit_rolls_back_memory_without_poisoning() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "seed", Status::Running, ContentType::Plain)
+        .unwrap();
+    let expected = rig.store.block_snapshots(ctx).unwrap();
+    let version_before = rig.store.version(ctx).unwrap();
+
+    rig.exec("CREATE TRIGGER inject_chunk_fault BEFORE INSERT ON block_chunks BEGIN SELECT RAISE(ABORT, 'injected rollback fault'); END;");
+    let err = rig.store.append_text(ctx, &block, " uncommitted").unwrap_err();
+    assert!(err.to_string().contains("injected rollback fault"), "{err}");
+
+    assert!(!rig.store.documents.get(&ctx).unwrap().poisoned, "failed commit must roll back without poisoning");
+    assert_eq!(rig.store.block_snapshots(ctx).unwrap(), expected, "memory must match committed rows");
+    assert_eq!(rig.store.version(ctx).unwrap(), version_before, "version must match committed rows");
+
+    rig.exec("DROP TRIGGER inject_chunk_fault");
+    rig.store.append_text(ctx, &block, " committed").unwrap();
+    assert_eq!(rig.store.block_snapshots(ctx).unwrap()[0].content, "seed committed");
+}
+
+#[test]
+fn a_failed_companion_row_commit_rolls_back_block_rows_and_memory() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let seed = rig.store
+        .insert_block(ctx, None, None, Role::User, BlockKind::Text, "seed", Status::Done, ContentType::Plain)
+        .unwrap();
+    let expected = rig.store.block_snapshots(ctx).unwrap();
+    let version_before = rig.store.version(ctx).unwrap();
+
+    rig.exec("CREATE TRIGGER fail_delivery BEFORE INSERT ON drift_deliveries BEGIN SELECT RAISE(ABORT, 'injected delivery fault'); END;");
+    let err = rig.store
+        .insert_delivered_drift_as(ctx, Some(&seed), "incoming", ContextId::new(), None, DriftKind::Push, PrincipalId::new())
+        .unwrap_err();
+    assert!(err.to_string().contains("injected delivery fault"), "{err}");
+
+    assert!(!rig.store.documents.get(&ctx).unwrap().poisoned, "failed companion write must roll back without poisoning");
+    assert_eq!(rig.store.block_snapshots(ctx).unwrap(), expected);
+    assert_eq!(rig.store.version(ctx).unwrap(), version_before);
+    assert_eq!(rig.sql::<i64>("SELECT count(*) FROM drift_deliveries WHERE context_id = ?1", ctx), 0);
+}
+
+#[test]
+fn documents_with_open_blocks_uses_idx_blocks_open() {
+    let rig = rig();
+    let open = rig.conversation();
+    let closed = rig.conversation();
+    rig.store.insert_block(open, None, None, Role::Model, BlockKind::Text, "running", Status::Running, ContentType::Plain).unwrap();
+    rig.store.insert_block(closed, None, None, Role::Model, BlockKind::Text, "done", Status::Done, ContentType::Plain).unwrap();
+
+    let db = rig.db.lock();
+    let found = db.documents_with_open_blocks().unwrap();
+    assert_eq!(found, vec![open]);
+
+    let conn = db.conn_for_ledger();
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::kernel_db::OPEN_BLOCKS_DOCS_SQL)).unwrap();
+    let plan: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(|s| s.unwrap())
+        .collect();
+    let plan = plan.join("\n");
+    assert!(plan.contains("idx_blocks_open"), "expected idx_blocks_open in plan:\n{plan}");
+}
+
+#[test]
+fn metadata_only_boot_loads_no_blocks_until_first_touch() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "lazy body", Status::Done, ContentType::Plain)
+        .unwrap();
+    let lazy = BlockStore::with_db(rig.db.clone(), rig.ws, PrincipalId::system());
+    assert_eq!(lazy.load_metadata_from_db().unwrap(), 1);
+    assert!(!lazy.is_loaded(ctx), "metadata-only boot must not load blocks");
+    assert!(lazy.exists(ctx), "metadata-only boot must know document exists");
+
+    let snap = lazy.get_block_snapshot(ctx, &block).unwrap().unwrap();
+    assert_eq!(snap.content, "lazy body");
+    assert!(lazy.is_loaded(ctx), "first touch lazy-loads document");
+}
+
+#[test]
+fn single_tx_fork_copies_block_rows_and_rolls_back_on_config_failure() {
+    let rig = rig();
+    let parent = rig.conversation();
+    rig.store.insert_block(parent, None, None, Role::User, BlockKind::Text, "hi", Status::Done, ContentType::Plain).unwrap();
+    let child = ContextId::new();
+    let ws = rig.ws;
+    {
+        let mut db = rig.db.lock();
+        let parent_row = crate::kernel_db::ContextRow {
+            context_id: parent,
+            label: Some("p".into()),
+            system_prompt: None,
+            context_state: kaijutsu_types::ContextState::Live,
+            created_at: 1,
+            created_by: PrincipalId::system(),
+            forked_from: None,
+            fork_kind: None,
+            archived_at: None,
+            workspace_id: Some(ws),
+            preset_id: None,
+            concluded_at: None,
+            last_activity_at: None,
+            promoted_at: None,
+            pinned_slot: None,
+            demoted_at: None,
+            paused_at: None,
+            origin_host: None,
+            performer: None,
+            supervisor_ctx: None,
+            persona: None,
+            board_id: None,
+        };
+        db.insert_context(&parent_row).unwrap();
+        db.set_context_env(parent, "K", "V").unwrap();
+        db.conn_for_ledger().execute_batch(
+            "CREATE TRIGGER boom_env BEFORE INSERT ON context_env BEGIN SELECT RAISE(ABORT, 'env fault'); END;",
+        ).unwrap();
+        let child_row = crate::kernel_db::ContextRow { context_id: child, label: Some("c".into()), forked_from: Some(parent), ..parent_row };
+        let res = db.insert_forked_context_with_block_copy(&child_row, ws, parent, None);
+        assert!(res.is_err());
+        db.conn_for_ledger().execute_batch("DROP TRIGGER boom_env").unwrap();
+        assert!(db.get_context(child).unwrap().is_none(), "context rolled back");
+        assert!(db.get_document(child).unwrap().is_none(), "document rolled back");
+        assert_eq!(
+            db.conn_for_ledger()
+                .query_row("SELECT count(*) FROM blocks WHERE document_id = ?1", [child.as_bytes().as_slice()], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "copied blocks rolled back"
+        );
+        db.insert_forked_context_with_block_copy(&child_row, ws, parent, None).unwrap();
+        assert_eq!(db.read_block_rows(child).unwrap().live[0].content, "hi");
+    }
 }

@@ -674,10 +674,10 @@ fn create_block_store_with_kernel_db(
 ) -> Result<SharedBlockStore, String> {
     let inner = BlockStore::with_db_and_flows(db, default_workspace_id, principal_id, block_flows);
     let store = Arc::new(inner);
-    store.load_from_db().map_err(|e| {
-        format!("Failed to load documents from DB (refusing to start with empty store): {e}")
+    let count = store.load_metadata_from_db().map_err(|e| {
+        format!("Failed to load document metadata from DB (refusing to start with empty store): {e}")
     })?;
-    log::info!("Loaded {} documents from database", store.len());
+    log::info!("Loaded metadata for {count} documents from database");
     Ok(store)
 }
 

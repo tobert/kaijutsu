@@ -51,7 +51,7 @@ pub use watches::WatchRow;
 pub(crate) use blocks::{ReadRowsError, RowDivergence, compare_block_rows};
 // Reads of recorded divergences have no caller outside tests yet.
 #[allow(unused_imports)]
-pub(crate) use blocks::{APPEND_CHUNK_SQL, DIVERGENCE_SEEN_SQL, BlockRowDivergences, BlockRows, RecordedDivergence};
+pub(crate) use blocks::{APPEND_CHUNK_SQL, DIVERGENCE_SEEN_SQL, OPEN_BLOCKS_DOCS_SQL, BlockRowDivergences, BlockRows, RecordedDivergence};
 mod well_known;
 mod workspaces;
 mod roster;

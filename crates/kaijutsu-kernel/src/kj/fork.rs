@@ -752,6 +752,7 @@ impl KjDispatcher {
         let new_id = ContextId::new();
 
         let (source_version, source_blocks) = {
+            let _ = self.block_store().ensure_loaded(source_id);
             let Some(entry) = self.block_store().get(source_id) else {
                 return KjResult::Err("kj fork --compact: source document is missing".into());
             };

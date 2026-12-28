@@ -35,6 +35,7 @@ impl BlockStore {
             .get_mut(next)
             .ok_or(BlockStoreError::DocumentNotFound(next))?;
         let before = entry.doc.version();
+        let before_agent = *entry.last_agent.read();
         let base_seq = entry.next_accepted_seq();
         let mut prepared: Vec<(u64, SyncPayload, Vec<u8>)> = Vec::with_capacity(letters.len());
         let mut receipts: Vec<(BlockId, u64)> = Vec::with_capacity(letters.len());
@@ -94,7 +95,7 @@ impl BlockStore {
             Ok(value) => value,
             Err(error) => {
                 if !prepared.is_empty() {
-                    self.live_status.remove(&next);
+                    self.restore_entry_on_failure(next, &mut entry, before_agent, Some(&db_guard));
                 }
                 return Err(BlockStoreError::Db(error.to_string()));
             }
@@ -372,8 +373,10 @@ mod tests {
         assert_eq!(rig.count_for_document("blocks", rig.target), 0);
         assert_eq!(rig.count_for_document("oplog", rig.target), 0);
         assert_eq!(rig.count("drift_deliveries"), 0);
-        assert!(rig.store.documents.get(&rig.target).unwrap().poisoned,
-            "the document refuses uncommitted memory");
+        assert!(!rig.store.documents.get(&rig.target).unwrap().poisoned,
+            "the document rolls back cleanly without poisoning");
+        assert!(rig.store.block_snapshots(rig.target).unwrap().is_empty(),
+            "in-memory state matches rolled-back rows");
         assert_eq!(rig.db.lock().check_actor_delivery(&delivery).unwrap(), None,
             "the actor receipt rolls back with the block");
         rig.exec("DROP TRIGGER fail_drift_cursor;");
@@ -406,6 +409,7 @@ mod tests {
         assert_eq!(rig.count_for_document("oplog", rig.target), 0);
         assert_eq!(rig.count("drift_deliveries"), 0);
         assert_eq!(rig.db.lock().check_actor_delivery(&delivery).unwrap(), None);
-        assert!(rig.store.documents.get(&rig.target).unwrap().poisoned);
+        assert!(!rig.store.documents.get(&rig.target).unwrap().poisoned);
+        assert!(rig.store.block_snapshots(rig.target).unwrap().is_empty());
     }
 }

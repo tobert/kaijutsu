@@ -106,7 +106,7 @@ async fn prepare(
         } => result?,
     };
     let documents = kernel.blocks();
-    if documents.get(context).is_none() { return Err(format!("context {context} is not materialized")); }
+    if !documents.ensure_loaded(context).unwrap_or(false) { return Err(format!("context {context} is not materialized")); }
     let receipt = documents.start_shell_operation(crate::shell_operations::ShellOperationStart {
             notify: false, issuing_epoch: None,
         context, principal: identity.requester, actor: identity.performer, source: &code,
