@@ -1225,7 +1225,8 @@ mod tests {
         }
     }
 
-    /// Params targeting the writable `shell` tool (`ExternalExec::Allow`).
+    /// Params targeting the writable `shell` tool (in-kernel `ExternalExec::Deny`;
+    /// external commands run through a bound `kaijutsu-kaishd` provider).
     fn call_write(command: &str) -> KernelCallParams {
         KernelCallParams {
             instance: InstanceId::new(ShellServer::INSTANCE),
@@ -2651,10 +2652,8 @@ mod tests {
         }
     }
 
-    /// `facade:shell` with the `exec` authority (host spawning is gated on
-    /// that authority, see `EmbeddedKaish::for_context`) runs a real external
-    /// binary (`id`), not just a kaish builtin, so the assertion exercises
-    /// `ExternalExec::Allow`.
+    /// `facade:shell` with the `exec` authority never spawns host binaries
+    /// in-kernel (`ContextShellInputs::load` forces `ExternalExec::Deny`).
     ///
     /// The `exec` grant must land on TWO brokers: `wired()`'s standalone
     /// broker (what `call_tool` gates against) AND `d.kernel().broker()`
@@ -2696,10 +2695,10 @@ mod tests {
         );
     }
 
-    /// The read-only tool under a `facade:shell_readonly` grant never reaches
-    /// `ExternalExec::Allow`. Same real-binary probe as the test above (`id`)
-    /// on the same real host mount. `exec` is granted too, to prove the
-    /// refusal follows from the tool and not from a missing authority.
+    /// The read-only tool under a `facade:shell_readonly` grant never spawns
+    /// host binaries. Same real-binary probe as the test above (`id`) on the
+    /// same real host mount. `exec` is granted too, to prove the refusal
+    /// follows from the tool and not from a missing authority.
     #[tokio::test]
     async fn stale_shell_name_never_reaches_external_exec_allow() {
         let (broker, d) = wired().await;

@@ -7,10 +7,10 @@ rules into their owning documents (`AGENTS.md`, [`rings.md`](rings.md),
 [`opposed-mirrors.md`](opposed-mirrors.md), [`storage.md`](storage.md),
 [`artifacts.md`](artifacts.md), and [`time.md`](time.md)) and delete this file.
 
-This plan sequences **immediate admission and replay fixes** alongside
-independent migration tracks for universal `authority.toml`, separate-UID
-`kaijutsu-kaishd`, and [`storage.md`](storage.md) so a swarm can advance
-parallel worktrees without blocking Ring 1 fixes behind full-stack cutovers.
+This plan sequences the remaining architecture waves after Wave 1 (admission
+fixes, staged `RpcGate`, universal `authority.toml`, out-of-kernel
+`kaijutsu-kaishd`, and [`storage.md`](storage.md) Steps 5–10) shipped to
+`main`.
 
 ## Architectural thesis: conservation laws plus a composable interior
 
@@ -57,98 +57,8 @@ role sharpens: enforce hard, uniform conservation laws at the outer rings
 
 ## Ordered execution waves
 
-Wave 1 runs **five parallel swarm-ready tracks** (immediate admission fixes,
-staged `RpcGate`, and the three independent sunset migrations), unlocking the
-protocol v2 subsystem split, unified `kj` matrix, runtime/artifact hardening,
-and cross-kernel labs.
-
-### Wave 1 — Admission fixes, staged `RpcGate`, and independent sunsets
-
-Tracks 1A–1E can run in parallel worktrees with clean boundaries. Details live
-in [`rings.md`](rings.md) and [`storage.md`](storage.md).
-
-- **1A. Immediate Ring 0/1 admission, replay, `mcp-<owner>`, and `isolated-*`.**
-  - Replace cached `ConfigWrites` on `VfsImpl` and `SftpSession` with live
-    `ConfigReach` closures backed by `auth.db` role re-reads; distinguish
-    read-only reverse `/r` shares from forward SFTP/VFS writes.
-  - Restrict raw `Vfs.{write, create}` and mutating forward SFTP ops to
-    verified `OwnerUserKey` (or explicit grant).
-  - Reuse editor `ConfigReach` (`rpc.rs:2080-2096`) and check
-    `Capability::Editor` plus the current writer *before* `editorKeys` or
-    `editorInsert` mutates shared `FileDocumentCache` buffers.
-  - Use `openat` + `O_NOFOLLOW` on `/config` writes, pass `config.auth_db_path`
-    into `AuthorityGuard::with_kernel_state`, and run `refuse_host_read` on
-    `kj backend set --api-key-file`.
-  - Fix `approval_resume.rs` by recording the **exact original admission**
-    atomically with each executable ask (approval is never delegated identity;
-    re-verify path, key fingerprint, target, grants, and pinned action/provider
-    at redemption — never run as reviewer).
-  - Enrolled console callers now get ownership checks on live and archived
-    `session attach` bindings. Own-context visibility and failed enrollment
-    reads remain open ([issues.md](issues.md)). Move automatic external MCP
-    binding under `mcp-<owner>` (both `forked_from` and
-    `supervisor_ctx`) using `(host_id, ppid, proc_start)` fallback and a
-    bounded LRU-pruned `agent_sessions` table.
-  - Add configurable `^private-` (`--all` for `OwnerUserKey` only) list
-    filters and bidirectional `isolated-*` Ring 1 context isolation.
-- **1B. Incremental tier-by-tier `RpcGate` (no wire break).**
-  - Inventory every active ordinal (`2 World + 66 Kernel + 5 Vfs = 73`),
-    returned capability, and callback.
-  - Seal `KernelImpl` in `crates/kaijutsu-server/src/rpc_admission.rs` stage by
-    stage (`T0`/`T1` with per-event stream checks, then `T2` action-specific
-    guards forbidding caller-selected `FacadeReq::None` on mutating effects,
-    then `T3` verified input distinct from session mirror and bootstrap, then
-    `T4` ledger actor, then `T5` verified `audio/<host>` rig identity).
-  - Fix all 21 audited deviations with failing-then-passing regression tests,
-    including per-target authorization on `driftQueue`/`driftCancel` while
-    preserving `kaijutsu-mcp` recipient consumption.
-- **1C. Universal `authority.toml` (independent track).**
-  - Ship embedded default templates in `assets/defaults/authority/<name>.toml`
-    (outside `assets/defaults/rc/`, preserving `seed_scripts.rs`'s rule that
-    `kaijutsu-server rc reseed` never embeds or overwrites host-only
-    `rc/<character>/authority.toml`) for every entry in
-    `shipped_characters()`, `person` (copied to `rc/<root_name>/authority.toml`
-    on `init` and `kj character create --root`), `collaborator`, and `mcp`.
-  - Add offline `kaijutsu-server authority check` (read-only effective
-    placement deltas; never auto-copying runtime grants) and
-    `kaijutsu-server authority seed` (**never** seeding over a missing
-    already-latched file). Preserve revocations and
-    `context_binding_activations`. Update deploy preflight checks to refuse
-    starting without a valid file for every non-internal character.
-  - Shrink `assets/defaults/rc/*/create/S10-binding.kai` down to `kj tool load`
-    lines (keeping narrowing scripts such as `companion/fork/S25-binding.kai`).
-  - Delete `authority_latched == false` unconverted fallback branches in
-    `crates/kaijutsu-kernel/src/authority.rs`, `kernel_db/context_bindings.rs`,
-    and `mcp/broker.rs` (`resource_standing`), and fix the open authority gaps
-    listed in [`rings.md`](rings.md#1a-universal-authoritytoml).
-- **1D. Out-of-kernel host `exec` (independent track).**
-  - Ship `contrib/kaijutsu-kaishd@.service` with `Delegate=cpu io memory pids`
-    and `ConfinementMode::Required` for `Profile::Exec`. Running under a
-    separate `kaijutsu-work` Unix account is **required** for hard OS-level
-    Ring 0 isolation from `kernel.db`, `auth.db`, `host_key`, and
-    `rc/*/authority.toml`.
-  - Finish `context_execution` inheritance on `kj fork` and `kj context rotate`,
-    context-scoped MCP stdio launch delegation, and CAS artifact staging
-    (using shareable fixtures until [`artifacts.md`](artifacts.md) private
-    revision shares land) *before* disabling local `exec`.
-  - Change `ContextShellInputs::load`
-    (`crates/kaijutsu-kernel/src/runtime/context_shell.rs`) from
-    `ExternalExec::Allow` to `ExternalExec::Deny`. Replace
-    `SshServerConfig::with_host_exec()` in tests with a loopback
-    `kaijutsu-kaishd` harness.
-- **1E. Storage dual-write sunset and rollback ([`storage.md`](storage.md), independent track).**
-  - Steps 1–4 are already on `main`. Finish steps 5–10: load from `blocks`,
-    `block_chunks`, and `block_payloads`; switch streaming text to pull-based
-    `readText`; fold single-context failed-commit rollback and companion-row
-    atomicity into the SQL-row cutover; delete `oplog` and `doc_snapshots`
-    compaction; delete unreferenced file documents and vacuum.
-
-**Done when:** Every active RPC method compiles through `RpcGate` with
-regression tests; approval replay revalidates exact original admission; MCP
-sessions auto-bind under `mcp-<owner>` with `isolated-*` isolation; no
-unconverted character mode exists; `kaijutsu-server` never spawns arbitrary
-host commands under `ExternalExec::Allow`; `kernel.db` loads directly from
-normalized block rows with no `oplog` dual-write.
+Wave 1 has shipped to `main`. Waves 2–6 unlock the protocol v2 subsystem split,
+unified `kj` matrix, runtime/artifact hardening, and cross-kernel labs.
 
 ### Wave 2 — Protocol v2 reset and SSH subsystem split
 
@@ -285,12 +195,11 @@ context metadata or adding load to the beat thread.
 
 ## Current status
 
-Ready to merge to `main` ahead of parallel Wave 1 swarming (no runtime
-prototyping started). Historical note: `docs/instrument-design.md` was retired
-into `AGENTS.md` and [`rings.md`](rings.md); confirmed decisions include
-automatic `mcp-<owner>` session binding with `private-*` / `isolated-*`
-filtering, `kaijutsu-control` alongside separate `audio`/`video`/`xr`
-namespaces, pre-dispatch tool-call guardians aimed at accidental leakage and
-composable policy, defensive `scout`, human-only tuned `steward` with periodic
-portal audits, and splitting Wave 5 (opposed mirrors) from Wave 6 (operational
-weather).
+Wave 1 (tracks 1A–1E) is merged to `main`; Waves 2–6 are next. Historical note:
+`docs/instrument-design.md` was retired into `AGENTS.md` and
+[`rings.md`](rings.md); confirmed decisions include automatic `mcp-<owner>`
+session binding with `private-*` / `isolated-*` filtering, `kaijutsu-control`
+alongside separate `audio`/`video`/`xr` namespaces, pre-dispatch tool-call
+guardians aimed at accidental leakage and composable policy, defensive `scout`,
+human-only tuned `steward` with periodic portal audits, and splitting Wave 5
+(opposed mirrors) from Wave 6 (operational weather).

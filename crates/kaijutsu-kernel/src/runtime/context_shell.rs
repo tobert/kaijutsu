@@ -1957,10 +1957,10 @@ mod tests {
             let opener = crate::editor::EditorOpener { principal: who, performer: who, reviewer: None,
                 context_id: context, session_id: SessionId::new() };
             let (id, _) = d.kernel().editor_open_as(path, Some(opener)).await.unwrap();
-            let state = d.kernel().editor_keys(id, "ggdGiedited<Esc>:w<CR>", who).await.unwrap();
+            let result = d.kernel().editor_keys(id, "ggdGiedited<Esc>:w<CR>", who).await;
             let saved = d.kernel().vfs().read_all(std::path::Path::new(path)).await.unwrap();
             if who == agent {
-                let message = state.message.unwrap_or_default();
+                let message = result.expect_err("agent edit into /config/kernel must be refused pre-edit");
                 assert!(message.contains(&format!("read-only for {TEST_PERFORMER}")), "{message}");
                 assert_eq!(saved, b"held");
                 let message = d.kernel().editor_save(id).await.unwrap().message.unwrap_or_default();
@@ -1968,6 +1968,7 @@ mod tests {
                 assert_eq!(d.kernel().vfs().read_all(std::path::Path::new(path)).await.unwrap(), b"held");
                 d.kernel().editor_quit(id, who).unwrap();
             } else {
+                let state = result.unwrap();
                 assert_eq!(String::from_utf8(saved).unwrap().trim_end(), "edited", "{:?}", state.message);
             }
         }

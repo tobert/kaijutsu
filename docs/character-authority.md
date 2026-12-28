@@ -120,9 +120,12 @@ under a grant). Host-path verbs (`kj block cat --out`, `kj block original --out`
 `kj audio render --soundfont`) enforce the same reach and refuse kernel state
 or grant files. `kj db backup` is person-only.
 
-Known limits: `exec` runs as the kernel's Unix user (not host isolation), and
-`config_writes.rs` checks paths before writing (TOCTOU race tracked in
-[issues.md](issues.md)).
+Known limits: in-kernel host `exec` is disabled (`ExternalExec::Deny`);
+separate-UID OS isolation for host execution requires running `kaijutsu-kaishd`
+under a dedicated `kaijutsu-work` account ([kaishd.md](kaishd.md)). `/config`
+writes use descriptor-safe `openat`/`O_NOFOLLOW` traversal via
+`LocalBackend::config_safe`. Remaining open items are tracked in
+[issues.md](issues.md).
 
 ## Rollout
 

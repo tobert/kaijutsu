@@ -151,10 +151,11 @@ impl Tool for ReadOnlyJobsBuiltin {
 }
 
 /// Whether a materialized shell may spawn host subprocesses, and the `$PATH`
-/// it sees. Decided at materialization from the context's loadout (the `exec`
-/// authority — see `Capability::Exec`): kaish's `subprocess` feature is
-/// compiled in workspace-wide, so *every* shell must pass an explicit policy —
-/// deny-by-default, never inherited from kaish's feature-driven default.
+/// it sees. Kaish's `subprocess` feature is compiled in workspace-wide, so
+/// *every* shell must pass an explicit policy — deny-by-default, never
+/// inherited from kaish's feature-driven default. Production context shells
+/// use `ExternalExec::Deny` (or `LookupOnly`) and delegate host execution to
+/// `kaijutsu-kaishd`.
 #[derive(Clone, Debug, Default)]
 pub enum ExternalExec {
     /// No host subprocesses: unknown commands fail fast as `command not found`.

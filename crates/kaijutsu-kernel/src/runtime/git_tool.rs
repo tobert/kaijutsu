@@ -7,8 +7,9 @@
 //! `Limits`. Read-only-ness is a property of this crate's construction, not
 //! a flag this module toggles: see `crates/kaijutsu-kernel/src/runtime/git_tool.rs` in
 //! `~/src/kaish-extras`, "The read-only story: five layers, stated
-//! precisely". The writable shell never registers this tool; it keeps host
-//! `git` reachable through `ExternalExec::Allow` instead.
+//! precisely". The writable shell never registers this tool; in-kernel shells
+//! run with `ExternalExec::Deny` (host `git` runs through a bound
+//! `kaijutsu-kaishd` provider instead).
 
 /// Build the read-only `git` tool a read-only context shell registers.
 ///
