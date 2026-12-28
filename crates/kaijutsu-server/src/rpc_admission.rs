@@ -9,7 +9,7 @@
 //! operation helper (`FacadeReq` has no `None` variant), so a caller cannot
 //! drop a facade check by passing an empty requirement.
 //!
-//! ## Active RPC inventory (73 methods = 2 World + 66 Kernel + 5 Vfs)
+//! ## Active RPC inventory (74 methods = 2 World + 67 Kernel + 5 Vfs)
 //!
 //! See [`RPC_INVENTORY`] for the machine-checked table covering every active
 //! ordinal in `kaijutsu.capnp`, its target tier, returned capability, and
@@ -64,7 +64,7 @@ pub struct RpcInventoryEntry {
     pub notes: &'static str,
 }
 
-/// Complete inventory of all 73 active RPC methods (`2 World + 66 Kernel + 5 Vfs`).
+/// Complete inventory of all 74 active RPC methods (`2 World + 67 Kernel + 5 Vfs`).
 /// Retired `World.retired1 @1` is excluded.
 pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     // World (2 active)
@@ -143,6 +143,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "Kernel", ordinal: 63, method: "consoleAssistStop", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
     RpcInventoryEntry { interface: "Kernel", ordinal: 64, method: "listSkills", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner" },
     RpcInventoryEntry { interface: "Kernel", ordinal: 65, method: "readSkill", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner" },
+    RpcInventoryEntry { interface: "Kernel", ordinal: 66, method: "readText", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "admit_context_read before & after waitMs + held/isolated redaction (gen=0)" },
 ];
 
 /// Required Ring 2 facade check bound to an operation helper.
@@ -1045,6 +1046,55 @@ pub(crate) struct ContextReadGuard<'a> {
 impl ContextReadGuard<'_> {
     pub(crate) fn context_id(&self) -> ContextId {
         self.ctx
+    }
+
+    /// Pull streaming block text tails for this admitted context without
+    /// bypassing `RpcGate`. Callers should re-admit via `admit_context_read`
+    /// and call [`Self::redact_text_slices`] after awaiting `waitMs`.
+    pub(crate) async fn read_text_wait(
+        &self,
+        requests: &[kaijutsu_types::TextReadRequest],
+        wait_ms: u64,
+    ) -> Result<kaijutsu_types::TextReadResponse, capnp::Error> {
+        self.gate
+            .kernel
+            .kernel
+            .blocks()
+            .read_text_wait(self.ctx, requests, wait_ms)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("read_text: {e}")))
+    }
+
+    /// Redact any held or isolated console drift the caller may not read.
+    /// Fails closed if block inspection fails, returns `gen = 0`, and keeps
+    /// `finished` honest rather than forcing `true` on running blocks.
+    pub(crate) fn redact_text_slices(
+        &self,
+        response: &mut kaijutsu_types::TextReadResponse,
+    ) {
+        let kernel = &self.gate.kernel.kernel;
+        let read_as = self.reader().read_as();
+        for slice in &mut response.slices {
+            if !slice.missing {
+                let redact = match kernel.blocks().get_block_snapshot(self.ctx, &slice.block_id) {
+                    Ok(Some(snap)) => {
+                        kaijutsu_kernel::runtime::console_assist::is_held_candidate(&snap)
+                            && !kernel.may_read_held(self.ctx, &snap, &read_as)
+                    }
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
+                if redact {
+                    let placeholder = kaijutsu_kernel::runtime::console_assist::HELD_PLACEHOLDER;
+                    slice.generation = 0;
+                    slice.is_append = false;
+                    slice.offset = 0;
+                    slice.len = placeholder.chars().count() as u64;
+                    slice.text = placeholder.to_string();
+                    slice.rate = 0.0;
+                }
+            }
+        }
     }
 
     pub(crate) async fn ensure_joinable(&self) -> Result<(kaijutsu_types::KernelId, [u8; 16]), capnp::Error> {
@@ -2089,14 +2139,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rpc_inventory_covers_all_73_active_methods_with_unique_ordinals() {
+    fn rpc_inventory_covers_all_74_active_methods_with_unique_ordinals() {
         let world: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "World").collect();
         let vfs: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "Vfs").collect();
         let kernel: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "Kernel").collect();
         assert_eq!(world.len(), 2, "World active methods");
         assert_eq!(vfs.len(), 5, "Vfs active methods");
-        assert_eq!(kernel.len(), 66, "Kernel active methods");
-        assert_eq!(RPC_INVENTORY.len(), 73, "total active methods");
+        assert_eq!(kernel.len(), 67, "Kernel active methods");
+        assert_eq!(RPC_INVENTORY.len(), 74, "total active methods");
 
         let mut seen = HashSet::new();
         for entry in RPC_INVENTORY {
@@ -2114,13 +2164,13 @@ mod tests {
         for ordinal in 0..5u16 {
             assert!(seen.contains(&("Vfs", ordinal)), "missing Vfs ordinal @{ordinal}");
         }
-        for ordinal in 0..66u16 {
+        for ordinal in 0..67u16 {
             assert!(
                 seen.contains(&("Kernel", ordinal)),
                 "missing Kernel ordinal @{ordinal}"
             );
         }
-        for read_method in ["subscribeLedgerEvents", "listAsks", "getAsk"] {
+        for read_method in ["subscribeLedgerEvents", "listAsks", "getAsk", "readText"] {
             let entry = RPC_INVENTORY.iter().find(|e| e.method == read_method).unwrap();
             assert_eq!(entry.tier, RpcTier::T1, "{read_method} must match its T1 read gate");
         }

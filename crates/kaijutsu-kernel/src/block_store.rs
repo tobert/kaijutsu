@@ -658,7 +658,6 @@ impl BlockStore {
     ) -> BlockStoreResult<()> {
         use dashmap::mapref::entry::Entry;
 
-        self.ensure_loaded(context_id)?;
         match self.documents.entry(context_id) {
             Entry::Occupied(_) => Err(BlockStoreError::DocumentAlreadyExists(context_id)),
             Entry::Vacant(vacant) => {
@@ -786,7 +785,6 @@ impl BlockStore {
     ) -> BlockStoreResult<BlockId> {
         use dashmap::mapref::entry::Entry;
 
-        self.ensure_loaded(context_id)?;
         match self.documents.entry(context_id) {
             Entry::Occupied(_) => Err(BlockStoreError::DocumentAlreadyExists(context_id)),
             Entry::Vacant(vacant) => {

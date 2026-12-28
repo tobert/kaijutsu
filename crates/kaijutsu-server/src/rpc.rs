@@ -3712,47 +3712,18 @@ impl kernel::Server for KernelImpl {
                 have: item.get_have(),
             });
         }
-        let reader = crate::console_assist_wire::Reader::of(&self.connection.borrow());
-        if let Err(refusal) = reader.may_read(&self.kernel.kernel, context_id) {
-            return Promise::err(capnp::Error::failed(refusal.to_string()));
-        }
-        let kernel = self.kernel.kernel.clone();
+        let gate = self.gate.clone();
         Promise::from_future(
             async move {
-                let mut response = kernel
-                    .blocks()
-                    .read_text_wait(context_id, &requests, wait_ms)
-                    .await
-                    .map_err(|e| capnp::Error::failed(format!("read_text: {e}")))?;
+                let mut response = gate
+                    .admit_context_read(context_id)?
+                    .read_text_wait(&requests, wait_ms)
+                    .await?;
                 // Re-check read access after any waitMs sleep so a key demoted
-                // mid-wait cannot receive newly appended text.
-                if let Err(refusal) = reader.may_read(&kernel, context_id) {
-                    return Err(capnp::Error::failed(refusal.to_string()));
-                }
-                // Redact any held console drift the caller may not read (fail
-                // closed if block inspection fails, return gen=0, and keep
-                // `finished` honest rather than forcing true on running blocks).
-                for slice in &mut response.slices {
-                    if !slice.missing {
-                        let redact = match kernel.blocks().get_block_snapshot(context_id, &slice.block_id) {
-                            Ok(Some(snap)) => {
-                                kaijutsu_kernel::runtime::console_assist::is_held_candidate(&snap)
-                                    && !kernel.may_read_held(context_id, &snap, &reader.read_as())
-                            }
-                            Ok(None) => false,
-                            Err(_) => true,
-                        };
-                        if redact {
-                            let placeholder = kaijutsu_kernel::runtime::console_assist::HELD_PLACEHOLDER;
-                            slice.generation = 0;
-                            slice.is_append = false;
-                            slice.offset = 0;
-                            slice.len = placeholder.chars().count() as u64;
-                            slice.text = placeholder.to_string();
-                            slice.rate = 0.0;
-                        }
-                    }
-                }
+                // mid-wait cannot receive newly appended text, and redact any
+                // held console drift the caller may not read.
+                gate.admit_context_read(context_id)?
+                    .redact_text_slices(&mut response);
                 let mut out = results.get();
                 out.set_next_poll_ms(response.next_poll_ms);
                 let mut list = out.init_slices(response.slices.len() as u32);
