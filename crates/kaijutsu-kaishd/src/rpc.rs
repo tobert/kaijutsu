@@ -8,8 +8,9 @@ use capnp::message::ReaderOptions;
 use kaijutsu_types::kaishd::{
     EnvVar, FileEditMode, FileEditReply, FileEditRequest, FileReadReply, FileReadRequest,
     FileWriteReply, FileWriteRequest, Hello, MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState,
-    Profile, READER_NESTING_LIMIT, READER_TRAVERSAL_LIMIT_WORDS, Reject, RejectReason,
-    RunKaishReply, RunKaishRequest, RunOutcome, Termination,
+    Profile, READER_NESTING_LIMIT, READER_TRAVERSAL_LIMIT_WORDS, ReadArtifactReply,
+    ReadArtifactRequest, Reject, RejectReason, RunKaishReply, RunKaishRequest, RunOutcome,
+    Termination,
 };
 
 use crate::kaishd_capnp::{self, kaishd_provider};
@@ -185,6 +186,24 @@ impl kaishd_provider::Server for KaishdProviderImpl {
         write_file_write_reply(results.get().init_res(), &reply);
         Promise::ok(())
     }
+
+    fn read_artifact(
+        self: Rc<Self>,
+        params: kaishd_provider::ReadArtifactParams,
+        mut results: kaishd_provider::ReadArtifactResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = match params
+            .get()
+            .and_then(|p| p.get_req())
+            .and_then(read_artifact_req)
+        {
+            Ok(r) => r,
+            Err(e) => return Promise::err(e),
+        };
+        let reply = self.ops.read_artifact(&req);
+        write_read_artifact_reply(results.get().init_res(), &reply);
+        Promise::ok(())
+    }
 }
 
 pub(crate) fn write_hello(mut builder: kaishd_capnp::hello::Builder<'_>, hello: &Hello) {
@@ -282,6 +301,35 @@ fn read_file_write_req(
         path: reader.get_path()?.to_str()?.to_string(),
         content: reader.get_content()?.to_vec(),
     })
+}
+
+fn read_artifact_req(
+    reader: kaishd_capnp::read_artifact_request::Reader<'_>,
+) -> capnp::Result<ReadArtifactRequest> {
+    Ok(ReadArtifactRequest {
+        workspace: reader.get_workspace()?.to_str()?.to_string(),
+        generation: reader.get_generation()?.to_str()?.to_string(),
+        cwd: reader.get_cwd()?.to_str()?.to_string(),
+        path: reader.get_path()?.to_str()?.to_string(),
+        offset: reader.get_offset(),
+        max_bytes: reader.get_max_bytes(),
+    })
+}
+
+fn write_read_artifact_reply(
+    builder: kaishd_capnp::read_artifact_reply::Builder<'_>,
+    reply: &ReadArtifactReply,
+) {
+    match reply {
+        ReadArtifactReply::Ok(o) => {
+            let mut b = builder.init_ok();
+            b.set_data(&o.data);
+            b.set_total_bytes(o.total_bytes);
+            b.set_eof(o.eof);
+            b.set_path(&o.path);
+        }
+        ReadArtifactReply::Rejected(r) => write_reject(builder.init_rejected(), r),
+    }
 }
 
 fn write_reject(mut builder: kaishd_capnp::reject::Builder<'_>, rej: &Reject) {

@@ -14,8 +14,8 @@ use std::time::Instant;
 use kaijutsu_confinement::ConfinementHandle;
 use kaijutsu_types::kaishd::{
     FileEditReply, FileEditRequest, FileReadReply, FileReadRequest, FileWriteReply,
-    FileWriteRequest, OpStatus, OpStatusState, Profile, Reject, RejectReason, RunKaishReply,
-    RunKaishRequest,
+    FileWriteRequest, OpStatus, OpStatusState, Profile, ReadArtifactReply, ReadArtifactRequest,
+    Reject, RejectReason, RunKaishReply, RunKaishRequest,
 };
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -216,6 +216,16 @@ impl OpTable {
             });
         }
         self.workspace.file_write_confined(req)
+    }
+
+    pub(crate) fn read_artifact(&self, req: &ReadArtifactRequest) -> ReadArtifactReply {
+        if req.workspace != self.workspace_label || req.generation != self.generation {
+            return ReadArtifactReply::Rejected(Reject {
+                reason: RejectReason::WorkspaceMismatch,
+                message: "workspace or generation mismatch".into(),
+            });
+        }
+        self.workspace.read_artifact_chunk(req)
     }
 
     fn finish(

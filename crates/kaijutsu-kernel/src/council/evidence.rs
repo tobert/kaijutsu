@@ -653,7 +653,7 @@ async fn bounds(
     };
     out.push_str(&format!("writable mounts: {}\nread-only mounts: {}\n", mounts(false), mounts(true)));
     out.push_str(match exec {
-        Some(true) => "host programs: may run, and are not limited by the mounts\n",
+        Some(true) => "host programs: may run on a bound Profile::Exec provider (in-kernel shells deny host execution)\n",
         Some(false) => "host programs: may not run\n",
         None => "host programs: not known\n",
     });

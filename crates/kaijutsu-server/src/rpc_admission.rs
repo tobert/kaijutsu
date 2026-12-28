@@ -503,41 +503,24 @@ impl RpcGate {
         })
     }
 
-    /// Admission for `declareContextMcpServers`. Keeps existing `own_seat + exec`
-    /// behavior until `wave1-1d` restricts host-side launch strictly to `OwnerUserKey`.
+    /// Admission for `declareContextMcpServers`. Host-side stdio MCP launches
+    /// run on the server host, so only the verified `user` key of the person
+    /// who owns `ctx` is admitted (`docs/rings.md`, "1B. Out-of-kernel host exec").
     pub(crate) async fn admit_context_mcp_declare(
         &self,
         ctx: ContextId,
     ) -> Result<ContextMcpGuard, Result<String, capnp::Error>> {
         self.may_read_context(ctx).map_err(Err)?;
-        let (owner_key, own_seat) = {
+        let owner_key = {
             let conn = self.connection.borrow();
-            (
-                console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_ok(),
-                self.kernel.kernel.own_seat(ctx, conn.principal).is_ok(),
-            )
+            console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_ok()
         };
         if !owner_key {
-            let missing = if !own_seat {
-                Some("this connection does not perform this context")
-            } else {
-                let binding = self
-                    .kernel
-                    .kernel
-                    .broker()
-                    .binding_checked(&ctx)
-                    .await
-                    .map_err(|e| Err(capnp::Error::failed(format!("failed to read the context's permissions: {e}"))))?;
-                (!binding.allows(&Capability::Exec))
-                    .then_some("this connection performs this context, which does not hold `exec`")
-            };
-            if let Some(missing) = missing {
-                return Err(Ok(format!(
-                    "declaring MCP servers starts programs on the server host, which takes the `user` key \
-                     of the person who owns this context, or a connection that performs it while it holds \
-                     `exec`: {missing}"
-                )));
-            }
+            return Err(Ok(
+                "declaring MCP servers starts programs on the server host, which takes the `user` key \
+                 of the person who owns this context"
+                    .to_string(),
+            ));
         }
         Ok(ContextMcpGuard {
             kernel: self.kernel.clone(),

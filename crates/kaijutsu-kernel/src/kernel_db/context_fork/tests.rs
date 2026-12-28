@@ -153,3 +153,60 @@ fn insert_forked_context_drops_context_scoped_mcp_grants() {
     );
 }
 
+/// A fork of a context bound to a remote `kaijutsu-kaishd` provider inherits
+/// its `context_execution` binding and workspace-relative `rel_cwd` atomically.
+#[test]
+fn insert_forked_context_inherits_execution_binding_and_rel_cwd() {
+    let mut db = KernelDb::temporary().unwrap();
+    let ws_id = setup_test_db(&db);
+    let src = make_context_row(Some("ifc-exec-src"));
+    insert_context_with_doc(&db, &src, ws_id);
+    let binding = crate::execution::Binding {
+        provider: "SHA256:provider".into(),
+        workspace: "project".into(),
+        generation: "gen1".into(),
+        fingerprint: "SHA256:provider".into(),
+    };
+    db.insert_execution_binding(src.context_id, &binding).unwrap();
+    db.set_execution_rel_cwd(src.context_id, "crates/app").unwrap();
+
+    let tgt = make_context_row(Some("ifc-exec-tgt"));
+    db.insert_forked_context(&tgt, ws_id, src.context_id, None).unwrap();
+
+    assert_eq!(db.execution_binding(tgt.context_id).unwrap().as_ref(), Some(&binding));
+    assert_eq!(db.execution_rel_cwd(tgt.context_id).unwrap().as_deref(), Some("crates/app"));
+}
+
+/// If copying `context_execution` fails during fork, the child context and
+/// document rows roll back atomically.
+#[test]
+fn insert_forked_context_rolls_back_on_execution_copy_failure() {
+    let mut db = KernelDb::temporary().unwrap();
+    let ws_id = setup_test_db(&db);
+    let src = make_context_row(Some("ifc-exec-rb-src"));
+    insert_context_with_doc(&db, &src, ws_id);
+    let binding = crate::execution::Binding {
+        provider: "SHA256:provider".into(),
+        workspace: "project".into(),
+        generation: "gen1".into(),
+        fingerprint: "SHA256:provider".into(),
+    };
+    db.insert_execution_binding(src.context_id, &binding).unwrap();
+
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER boom_exec BEFORE INSERT ON context_execution
+             BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+        )
+        .unwrap();
+
+    let tgt = make_context_row(Some("ifc-exec-rb-tgt"));
+    let result = db.insert_forked_context(&tgt, ws_id, src.context_id, None);
+    assert!(result.is_err(), "aborted context_execution copy must fail the fork");
+
+    db.conn.execute_batch("DROP TRIGGER boom_exec;").unwrap();
+    assert!(db.get_context(tgt.context_id).unwrap().is_none());
+    assert!(db.get_document(tgt.context_id).unwrap().is_none());
+    assert!(db.execution_binding(tgt.context_id).unwrap().is_none());
+}
+

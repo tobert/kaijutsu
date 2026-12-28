@@ -76,8 +76,8 @@ impl Rig {
         let addr = listener.local_addr().unwrap();
         // A collaborator is made only from the shipped, reviewed create scripts. The
         // ephemeral rc tree strips the exec grant from `kohai/create/S10-binding.kai`,
-        // so without this the pin check refuses it. Nothing here runs a subprocess.
-        let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann").with_host_exec();
+        // so without this the pin check refuses it. In-kernel host exec stays off.
+        let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann").with_exec_capability();
         // `scout` uses the `actor` rc directory with a different character name,
         // so seed its host-only authority.toml directly.
         if let Some(actor_tmpl) = kaijutsu_kernel::authority_seed::authority_template("actor") {

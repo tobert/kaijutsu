@@ -39,7 +39,7 @@ impl Rig {
         let addr = listener.local_addr().unwrap();
         let mut config = SshServerConfig::ephemeral(addr.port());
         if host_exec {
-            config = config.with_host_exec();
+            config = config.with_exec_capability();
         }
         prepare(&config);
         let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
@@ -133,7 +133,7 @@ fn another_character_is_refused_before_anything_starts() {
         let other = rig.character("other");
         let handle = rig.session(rig.key(other, KeyRole::Unknown)).await;
         let message = rig.declare(&handle, context).await;
-        assert_refused(&rig.marker(), &message, "does not perform");
+        assert_refused(&rig.marker(), &message, "`user` key");
     });
 }
 
@@ -146,7 +146,7 @@ fn an_archived_seat_is_refused() {
         context_verb(&person, "archive", context, &["--confirm"]).await;
         let handle = rig.session(rig.key(rig.performer, KeyRole::Unknown)).await;
         let message = rig.declare(&handle, context).await;
-        assert_refused(&rig.marker(), &message, "does not perform");
+        assert_refused(&rig.marker(), &message, "`user` key");
     });
 }
 
@@ -157,18 +157,18 @@ fn the_own_seat_without_exec_is_refused() {
         let context = rig.context("no-exec").await;
         let handle = rig.session(rig.key(rig.performer, KeyRole::Unknown)).await;
         let message = rig.declare(&handle, context).await;
-        assert_refused(&rig.marker(), &message, "does not hold `exec`");
+        assert_refused(&rig.marker(), &message, "`user` key");
     });
 }
 
 #[test]
-fn the_own_seat_with_exec_starts_the_server() {
+fn the_own_seat_with_exec_is_refused() {
     run_local(|| async {
         let rig = Rig::new(true).await;
         let context = rig.context("with-exec").await;
         let handle = rig.session(rig.key(rig.performer, KeyRole::Unknown)).await;
         let message = rig.declare(&handle, context).await;
-        assert_started(&rig.marker(), &message);
+        assert_refused(&rig.marker(), &message, "`user` key");
     });
 }
 

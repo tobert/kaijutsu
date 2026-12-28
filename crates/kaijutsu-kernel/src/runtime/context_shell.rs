@@ -75,10 +75,10 @@ pub(crate) struct ContextShellInputs {
 
 impl ContextShellInputs {
     pub async fn load(kernel: &crate::Kernel, context: ContextId, read_only: bool, cwd: ShellCwd) -> Result<Self> {
-        let external_exec = if !read_only && kernel.broker().binding_checked(&context).await?
-            .allows(&crate::mcp::Capability::Exec) {
-            super::embedded_kaish::ExternalExec::Allow { path: kernel.host_path().map(str::to_string) }
-        } else if read_only {
+        // In-kernel EmbeddedKaish never spawns arbitrary host subprocesses;
+        // `Capability::Exec` authorizes remote `Profile::Exec` kaijutsu-kaishd
+        // dispatch (`docs/rings.md`, "1B. Out-of-kernel host exec").
+        let external_exec = if read_only {
             super::embedded_kaish::ExternalExec::LookupOnly { path: kernel.host_path().map(str::to_string) }
         } else {
             super::embedded_kaish::ExternalExec::Deny
@@ -251,9 +251,9 @@ impl EmbeddedKaish {
                 // refusal after tool registration.
                 tools.register(crate::runtime::curl_tool::curl_tool(&egress_hosts));
                 // Read-only `git` (`runtime/git_tool.rs`): registered only
-                // here, so only a `ShellPolicy::ReadOnly` shell ever sees it.
-                // The writable shell keeps host `git` reachable through
-                // `ExternalExec::Allow` instead of this builtin.
+                // here, so only a `ShellPolicy::ReadOnly` shell sees it.
+                // Writable in-kernel shells keep `ExternalExec::Deny`; host
+                // `git` runs on a bound `Profile::Exec` `kaijutsu-kaishd`.
                 if read_only {
                     tools.register(crate::runtime::git_tool::git_tool());
                 }
@@ -374,7 +374,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn contextual_shell_reports_binding_read_failure() {
+    async fn contextual_shell_denies_host_exec_without_reading_bindings() {
         let d = Arc::new(test_dispatcher().await);
         d.set_self_arc();
         let principal = PrincipalId::new();
@@ -385,15 +385,10 @@ mod tests {
             db.upsert_context_binding(ctx, &crate::mcp::ContextToolBinding::default()).unwrap();
             db.poison_context_binding_detail_table_for_test().unwrap();
         }
-        let result = EmbeddedKaish::for_context(&d, "broken-binding", ShellIdentity {
-            requester: principal, performer: principal, reviewer: None,
-            context: ctx, session: SessionId::new(),
-        }, ShellPolicy::Internal, ShellCwd::Context, None, Arc::new(NoopBlockSource)).await;
-        let error = match result {
-            Ok(_) => panic!("a binding read failure must refuse construction"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains(&ctx.to_string()), "{error}");
+        let inputs = ContextShellInputs::load(d.kernel(), ctx, false, ShellCwd::Context)
+            .await
+            .expect("in-kernel writable shell always uses ExternalExec::Deny");
+        assert!(matches!(inputs.external_exec, crate::runtime::embedded_kaish::ExternalExec::Deny));
     }
 
     #[tokio::test]
@@ -1101,13 +1096,11 @@ mod tests {
         );
     }
 
-    /// Granted host execution resolves a real binary and rejects unknown names.
-    /// `id` has bounded output, keeping this independent of the output spill cap.
+    /// Even when `Capability::Exec` is granted, an unbound in-kernel shell
+    /// keeps `ExternalExec::Deny` and refuses host subprocesses without hanging.
     #[tokio::test]
     async fn unknown_command_fails_fast_exec_granted_shell() {
         let d = dispatcher_with_full_broker().await;
-        // Real host root so the shell's default cwd ($HOME) resolves to a real
-        // directory — the same shape as production's read-only "/" mount.
         d.kernel()
             .mount("/", crate::vfs::backends::LocalBackend::read_only("/"))
             .await;
@@ -1129,17 +1122,22 @@ mod tests {
             .await
             .expect("materialize context shell");
 
-        // A real host binary resolves on PATH and spawns — must return promptly.
+        // In-kernel host exec is permanently disabled: `id` must be refused with 127.
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             kaish.execute_with_options("id", ExecuteOptions::default()),
         )
         .await
-        .expect("`id` must return promptly, not hang the shell timeout")
+        .expect("`id` must fail fast, not hang the shell timeout")
         .expect("exec returns");
+        assert_eq!(
+            res.code, 127,
+            "in-kernel host exec must be denied even with Capability::Exec: {}",
+            res.err
+        );
         assert!(
-            res.ok(),
-            "`id` should run and exit 0 in an exec-granted shell: {}",
+            res.err.contains("external commands are disabled"),
+            "expected external-command denial, got: {}",
             res.err
         );
 
@@ -1185,7 +1183,14 @@ mod tests {
                 requester: principal, performer: principal, reviewer: None, context, session: SessionId::new(),
             }, if read_only { ShellPolicy::ReadOnly } else { ShellPolicy::Agent },
                 ShellCwd::Context, None, Arc::new(NoopBlockSource)).await.unwrap();
-            assert_eq!(captured.get("PATH").map(String::as_str), if overridden { Some("/configured-bin") } else { d.kernel().host_path() });
+            let expected_path = if overridden {
+                Some("/configured-bin")
+            } else if read_only {
+                d.kernel().host_path()
+            } else {
+                None
+            };
+            assert_eq!(captured.get("PATH").map(String::as_str), expected_path);
             for name in ["HOME", "PWD", "PATH", "UNSET"] {
                 let value = shell.get_var(name).await.map(|value| kaish_kernel::interpreter::value_to_string(&value));
                 assert_eq!(value.as_ref(), captured.get(name), "{name}, read_only={read_only}");

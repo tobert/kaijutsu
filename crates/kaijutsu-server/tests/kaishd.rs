@@ -235,6 +235,7 @@ struct MockProvider {
     await_map: Rc<RefCell<HashMap<String, OpStatusState>>>,
     hang_run_ids: Rc<RefCell<HashMap<String, oneshot::Sender<()>>>>,
     seen_programs: Rc<RefCell<Vec<String>>>,
+    artifact_bytes: Rc<RefCell<HashMap<String, Vec<u8>>>>,
 }
 
 impl MockProvider {
@@ -246,6 +247,7 @@ impl MockProvider {
             await_map: Rc::new(RefCell::new(HashMap::new())),
             hang_run_ids: Rc::new(RefCell::new(HashMap::new())),
             seen_programs: Rc::new(RefCell::new(Vec::new())),
+            artifact_bytes: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 }
@@ -374,6 +376,37 @@ impl kaishd_provider::Server for MockProvider {
         let mut r = results.get().init_res().init_rejected();
         r.set_reason(kaishd_capnp::RejectReason::PolicyDenied);
         r.set_message("mock file_write unconfigured");
+        Promise::ok(())
+    }
+
+    fn read_artifact(
+        self: Rc<Self>,
+        params: kaishd_provider::ReadArtifactParams,
+        mut results: kaishd_provider::ReadArtifactResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = params.get().unwrap().get_req().unwrap();
+        let path = req.get_path().unwrap().to_str().unwrap().to_string();
+        let offset = req.get_offset() as usize;
+        let max_bytes = req.get_max_bytes() as usize;
+        let map = self.artifact_bytes.borrow();
+        let Some(bytes) = map.get(&path) else {
+            let mut r = results.get().init_res().init_rejected();
+            r.set_reason(kaishd_capnp::RejectReason::PolicyDenied);
+            r.set_message(format!("artifact not found: {path}"));
+            return Promise::ok(());
+        };
+        if offset > bytes.len() {
+            let mut r = results.get().init_res().init_rejected();
+            r.set_reason(kaishd_capnp::RejectReason::InvalidProgram);
+            r.set_message("offset past eof");
+            return Promise::ok(());
+        }
+        let end = offset.saturating_add(max_bytes).min(bytes.len());
+        let mut ok = results.get().init_res().init_ok();
+        ok.set_data(&bytes[offset..end]);
+        ok.set_total_bytes(bytes.len() as u64);
+        ok.set_eof(end >= bytes.len());
+        ok.set_path(&path);
         Promise::ok(())
     }
 }
@@ -1036,6 +1069,77 @@ fn background_remote_op_resolves_label_survives_bounce_and_settles_receipt() {
         .expect("background remote op did not settle after bounce");
 
         conn2.disconnect().await;
+    });
+}
+
+#[test]
+fn stage_remote_artifact_over_ssh_stores_multichunk_bytes_in_kernel_cas() {
+    use kaijutsu_cas::ContentStore;
+    use kaijutsu_types::kaishd::MAX_ARTIFACT_CHUNK_BYTES;
+
+    run_local(|| async {
+        let f = Fixture::start().await;
+        // Larger than one 256 KiB chunk so the test exercises multi-chunk staging.
+        let payload: Vec<u8> = (0u8..=255)
+            .cycle()
+            .take((MAX_ARTIFACT_CHUNK_BYTES as usize) + 12_345)
+            .collect();
+        let mock = MockProvider::new(|_| RunKaishReply::Completed(ok_outcome("", "")));
+        mock.artifact_bytes
+            .borrow_mut()
+            .insert("out/render.bin".into(), payload.clone());
+        let h = hello_v2(&f.fingerprint, "/work/checkout", "g1", [9u8; 16], 1);
+        let conn = MockConnection::connect_and_register(&f.provider, &h, capnp_rpc::new_client(mock))
+            .await
+            .unwrap();
+        let binding = kaijutsu_kernel::execution::Binding {
+            provider: f.fingerprint.clone(),
+            workspace: "checkout".into(),
+            generation: "g1".into(),
+            fingerprint: f.fingerprint.clone(),
+        };
+
+        let (hash, size, rel) = f
+            .server
+            .kernel
+            .execution()
+            .stage_remote_artifact(
+                &binding,
+                "",
+                "out/render.bin",
+                "application/octet-stream",
+                f.server.kernel.cas().as_ref(),
+            )
+            .await
+            .expect("stage multi-chunk artifact into kernel CAS");
+        assert_eq!(rel, "out/render.bin");
+        assert_eq!(size, payload.len() as u64);
+        let stored = f
+            .server
+            .kernel
+            .cas()
+            .retrieve(&hash)
+            .unwrap()
+            .expect("staged artifact must exist in kernel CAS");
+        assert_eq!(stored, payload);
+
+        // Missing artifact fails loudly without storing empty data.
+        let err = f
+            .server
+            .kernel
+            .execution()
+            .stage_remote_artifact(
+                &binding,
+                "",
+                "out/missing.bin",
+                "application/octet-stream",
+                f.server.kernel.cas().as_ref(),
+            )
+            .await
+            .expect_err("missing artifact must fail");
+        assert!(err.contains("missing.bin"), "{err}");
+
+        conn.disconnect().await;
     });
 }
 

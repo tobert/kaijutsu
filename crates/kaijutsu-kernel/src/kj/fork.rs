@@ -534,7 +534,16 @@ impl KjDispatcher {
     /// a child never starts in a missing directory, where its fork rc would
     /// not run.
     async fn fork_cwd(&self, caller: &KjCaller, source: ContextId, pwd: Option<&str>) -> Result<Option<String>, String> {
-        self.kernel_db().lock().require_local_execution(source).map_err(|e| e.to_string())?;
+        if self.kernel_db().lock().execution_binding(source).map_err(|e| e.to_string())?.is_some() {
+            if pwd.is_some() {
+                return Err(
+                    "--pwd is unsupported for a context bound to a remote execution provider; \
+                     the child inherits the parent's workspace-relative cwd"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        }
         let identity = crate::runtime::context_shell::ShellIdentity {
             requester: caller.inv.principal_id, performer: caller.inv.actor_id, reviewer: caller.inv.reviewer_id,
             context: source, session: caller.inv.session_id,

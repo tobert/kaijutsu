@@ -15,8 +15,7 @@
 //!
 //! [`declare`](ContextMcpServers::declare) starts the programs it is given.
 //! The caller decides who may ask; the server's `declareContextMcpServers`
-//! takes the context owner's `user` key, or a performer of the context that
-//! holds `exec`.
+//! admits only the context owner's verified `user` key.
 //!
 //! An owner is the connection that declared the server. A declaration
 //! replaces that owner's whole set for the context: a name it no longer
@@ -26,7 +25,7 @@
 //! spec changed.
 //!
 //! See `docs/character-authority.md` for the `context-servers` authority that
-//! admits them on a converted character.
+//! admits them on a character governed by `authority.toml`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

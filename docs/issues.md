@@ -76,7 +76,7 @@ ships (move lasting narrative to [devlog.md](devlog.md)).
 - **`tool_search` lists tools as the performer; turns and `kj tool` list them as the requester.** A `ListTools` hook with `match_principal` can make them disagree, so a printed `kj tool load` can name a tool that `kj tool load` refuses.
 - **A bound tool whose visible name collides is dropped.** `apply_resolutions` (`mcp/binding.rs`) skips the second of two names that clean alike, and `kj tool show|load '<instance>:<tool>'` then says it is not bound.
 - **Hosted tools:** Verify ChatGPT plan `web_search` acceptance/billing; `web_fetch` domain lists from `context_egress`; code-execution per-context container state; `web_search_20260209` decoder blocks; strict OpenAI-compatible servers rejecting foreign history calls; transient resend guard on hosted search.
-- **`kaishd` Wave 3+:** CAS artifact transfer from ephemeral providers; local parity defaults (disabling direct host exec); character/context priority tiers; per-job sub-cgroups; pluggable sandboxes (Landlock/seccomp/`bwrap`).
+- **`kaishd` follow-ups:** Wave 4 private artifact revision authorization on `readArtifact` ([artifacts.md](artifacts.md)); character/context priority tiers; per-job sub-cgroups; pluggable sandboxes (Landlock/seccomp/`bwrap`).
 - **Stopping a running shell command:** No stop path for read-only shell (`kill` denied) or during `PreCall` hooks (no job exists yet).
 - **Shell output & MCP:**
   - kaish `--json` prints `.output` instead of `.data`; some `kj` verbs omit IDs from text (`drift history`, `audio beats`); broker 64 KiB budget can cut combined stdout+stderr without `/v/cas` copy; `HELP_BUDGET_BYTES` vs small `--preview-kib`; scripted MCP bridge gets whole envelope.

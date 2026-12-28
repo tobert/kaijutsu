@@ -24,7 +24,7 @@ impl KernelDb {
         source: ContextId,
         cwd: Option<&str>,
     ) -> KernelDbResult<()> {
-        self.require_local_execution(source)?;
+        let execution = self.execution_binding_with_cwd(source)?;
         let env = self.get_context_env(source)?;
         let egress = self.list_context_egress(source)?;
         // A parent's context-scoped MCP grants name servers declared for the
@@ -61,6 +61,9 @@ impl KernelDb {
         }
         for host in &egress {
             Self::write_context_egress(&tx, row.context_id, host)?;
+        }
+        if let Some((binding, rel_cwd)) = &execution {
+            Self::write_execution_binding(&tx, row.context_id, binding, rel_cwd)?;
         }
         if let Some(binding) = binding {
             Self::write_binding(&tx, row.context_id, &binding)?;

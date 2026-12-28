@@ -80,6 +80,30 @@ struct Args {
     /// (for non-delegated dev hosts or loopback test fixtures).
     #[arg(long)]
     allow_unconfined_exec: bool,
+    /// Explicitly allow `--profile exec` when a guarded kernel path is owned by
+    /// the same Unix UID as this process (only for non-root test fixtures).
+    #[arg(long)]
+    allow_same_uid: bool,
+    /// Absolute path to the kernel's data directory. Under `--profile exec`
+    /// (unless `--allow-unconfined-exec` is set), startup fails if the path is
+    /// empty/relative/missing, overlaps `--root`, shares UID with this process,
+    /// or exposes `kernel.db`, `kernel/kernel.db`, `auth.db`, `host_key`,
+    /// `config-writes.toml`, `mcp.toml`, or `rc/*/authority.toml`.
+    #[arg(long)]
+    kernel_data_dir: Option<PathBuf>,
+    /// Absolute path to the kernel's config directory (`~/.config/kaijutsu/config`
+    /// equivalent containing `rc/*/authority.toml`, `config-writes.toml`, `mcp.toml`).
+    #[arg(long)]
+    kernel_config_dir: Option<PathBuf>,
+    /// Absolute path to the kernel's `auth.db` when stored outside `--kernel-data-dir`.
+    #[arg(long)]
+    auth_db: Option<PathBuf>,
+    /// Absolute path to the kernel's SSH `host_key` when stored outside `--kernel-data-dir`.
+    #[arg(long)]
+    host_key: Option<PathBuf>,
+    /// Additional absolute Ring 0 paths that must remain unreadable and distinct in UID.
+    #[arg(long = "forbid-path")]
+    forbid_paths: Vec<PathBuf>,
     /// Hard memory cap (bytes) for the `exec/` cgroup leaf.
     #[arg(long)]
     exec_memory_max: Option<u64>,
@@ -160,6 +184,25 @@ fn main() -> Result<()> {
     let confinement_backend = format!("{:?}", confinement.backend_status().kind).to_lowercase();
 
     let workspace = Arc::new(Workspace::open(&args.root, args.deny_git)?);
+    if profile == Profile::Exec && !args.allow_unconfined_exec {
+        check_workspace_writable(workspace.root_path())?;
+    }
+    let targets = IsolationTargets {
+        kernel_data_dir: args.kernel_data_dir.as_deref(),
+        kernel_config_dir: args.kernel_config_dir.as_deref(),
+        auth_db: args.auth_db.as_deref(),
+        host_key: args.host_key.as_deref(),
+        forbid_paths: &args.forbid_paths,
+    };
+    if targets.any_set() {
+        verify_kernel_isolation(
+            workspace.root_path(),
+            &targets,
+            profile,
+            args.allow_unconfined_exec,
+            args.allow_same_uid,
+        )?;
+    }
     let key = Arc::new(load_secret_key(&args.key_file, None)?);
     let provider_fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
     let boot_id = *uuid::Uuid::new_v4().as_bytes();
@@ -193,6 +236,282 @@ fn main() -> Result<()> {
         )
         .await
     })
+}
+
+/// Kernel Ring 0 locations verified unreadable and UID-isolated under `--profile exec`.
+#[derive(Default)]
+pub(crate) struct IsolationTargets<'a> {
+    pub(crate) kernel_data_dir: Option<&'a std::path::Path>,
+    pub(crate) kernel_config_dir: Option<&'a std::path::Path>,
+    pub(crate) auth_db: Option<&'a std::path::Path>,
+    pub(crate) host_key: Option<&'a std::path::Path>,
+    pub(crate) forbid_paths: &'a [PathBuf],
+}
+
+impl IsolationTargets<'_> {
+    fn any_set(&self) -> bool {
+        self.kernel_data_dir.is_some()
+            || self.kernel_config_dir.is_some()
+            || self.auth_db.is_some()
+            || self.host_key.is_some()
+            || !self.forbid_paths.is_empty()
+    }
+}
+
+/// Fail loudly at startup if `--profile exec` cannot write to its workspace
+/// (for example when `ProtectSystem=strict` is missing a `ReadWritePaths` drop-in).
+pub(crate) fn check_workspace_writable(workspace_root: &std::path::Path) -> Result<()> {
+    let probe = workspace_root.join(format!(".kaishd-write-probe-{}", uuid::Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    let _file = opts.open(&probe).map_err(|e| {
+        anyhow::anyhow!(
+            "workspace '{}' is not writable for --profile exec ({e}); add a ReadWritePaths drop-in matching KAISHD_ROOT",
+            workspace_root.display()
+        )
+    })?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+fn validate_guarded_path(label: &str, path: &std::path::Path, expect_dir: bool) -> Result<PathBuf> {
+    ensure!(
+        !path.as_os_str().is_empty(),
+        "{label} must not be empty"
+    );
+    ensure!(
+        path.is_absolute(),
+        "{label} '{}' must be an absolute path",
+        path.display()
+    );
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if expect_dir {
+                ensure!(
+                    meta.is_dir(),
+                    "{label} '{}' must be an existing directory",
+                    path.display()
+                );
+            }
+            Ok(path.to_path_buf())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // An unreadable guarded path inside a 0700 parent dir owned by
+            // kaijutsu-server is the expected isolated state.
+            Ok(path.to_path_buf())
+        }
+        Err(e) => anyhow::bail!(
+            "{label} '{}' could not be verified: {e}",
+            path.display()
+        ),
+    }
+}
+
+fn check_no_overlap(ws: &std::path::Path, label: &str, guarded: &std::path::Path) -> Result<()> {
+    let g = guarded.canonicalize().unwrap_or_else(|_| guarded.to_path_buf());
+    ensure!(
+        !ws.starts_with(&g) && !g.starts_with(ws),
+        "workspace root '{}' overlaps {label} '{}'; refuse to run --profile exec",
+        ws.display(),
+        g.display()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_distinct_uid(path: &std::path::Path, allow_same_uid: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if allow_same_uid {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let euid = unsafe { libc_geteuid() };
+            ensure!(
+                meta.uid() != euid,
+                "Ring 0 isolation check failed: '{}' is owned by this process's UID ({euid}); \
+                 run kaijutsu-kaishd under a separate kaijutsu-work Unix account",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => anyhow::bail!(
+            "Ring 0 isolation check failed while inspecting '{}': {e}",
+            path.display()
+        ),
+    }
+}
+
+#[cfg(not(unix))]
+fn check_distinct_uid(_path: &std::path::Path, _allow_same_uid: bool) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+unsafe fn libc_geteuid() -> u32 {
+    // Use rustix already linked into kaijutsu-kaishd on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::geteuid().as_raw()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        u32::MAX
+    }
+}
+
+fn check_file_unreadable(path: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        match openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(_) => anyhow::bail!(
+                "Ring 0 isolation check failed: '{}' is readable by this process; \
+                 run kaijutsu-kaishd under a separate kaijutsu-work Unix account",
+                path.display()
+            ),
+            Err(rustix::io::Errno::LOOP) => anyhow::bail!(
+                "Ring 0 isolation check failed: '{}' is a symlink; \
+                 refuse to run --profile exec against a symlinked Ring 0 path",
+                path.display()
+            ),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS | rustix::io::Errno::PERM | rustix::io::Errno::NOTDIR) => Ok(()),
+            Err(e) => anyhow::bail!(
+                "Ring 0 isolation check failed while probing '{}': {e}",
+                path.display()
+            ),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match std::fs::File::open(path) {
+            Ok(_) => anyhow::bail!(
+                "Ring 0 isolation check failed: '{}' is readable by this process; \
+                 run kaijutsu-kaishd under a separate kaijutsu-work Unix account",
+                path.display()
+            ),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => anyhow::bail!(
+                "Ring 0 isolation check failed while probing '{}': {e}",
+                path.display()
+            ),
+        }
+    }
+}
+
+fn check_rc_authority_unreadable(rc_dir: &std::path::Path) -> Result<()> {
+    match std::fs::read_dir(rc_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    anyhow::anyhow!(
+                        "Ring 0 isolation check failed reading '{}': {e}",
+                        rc_dir.display()
+                    )
+                })?;
+                check_file_unreadable(&entry.path().join("authority.toml"))?;
+            }
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => anyhow::bail!(
+            "Ring 0 isolation check failed reading '{}': {e}",
+            rc_dir.display()
+        ),
+    }
+}
+
+/// Verify OS-level Ring 0 isolation from the kernel's data/config paths.
+///
+/// Under `--profile exec` without `--allow-unconfined-exec`, refuses startup if
+/// any guarded path is empty/relative/missing, overlaps the workspace, shares
+/// UID with this process (unless `allow_same_uid`), is a symlink, or exposes
+/// readable `kernel.db`, `kernel/kernel.db`, `auth.db`, `host_key`,
+/// `config-writes.toml`, `mcp.toml`, or `rc/*/authority.toml`.
+pub(crate) fn verify_kernel_isolation(
+    workspace_root: &std::path::Path,
+    targets: &IsolationTargets<'_>,
+    profile: Profile,
+    allow_unconfined_exec: bool,
+    allow_same_uid: bool,
+) -> Result<()> {
+    if profile != Profile::Exec || allow_unconfined_exec {
+        return Ok(());
+    }
+    let ws = workspace_root.canonicalize().unwrap_or_else(|_| workspace_root.to_path_buf());
+
+    for (label, maybe_dir) in [
+        ("--kernel-data-dir", targets.kernel_data_dir),
+        ("--kernel-config-dir", targets.kernel_config_dir),
+    ] {
+        let Some(raw) = maybe_dir else { continue };
+        let dir = validate_guarded_path(label, raw, true)?;
+        check_no_overlap(&ws, label, &dir)?;
+        check_distinct_uid(&dir, allow_same_uid)?;
+        for rel in [
+            "kernel.db",
+            "kernel/kernel.db",
+            "auth.db",
+            "host_key",
+            "config-writes.toml",
+            "kernel/config-writes.toml",
+            "mcp.toml",
+            "kernel/mcp.toml",
+        ] {
+            let candidate = dir.join(rel);
+            check_file_unreadable(&candidate)?;
+            check_distinct_uid(&candidate, allow_same_uid)?;
+        }
+        check_rc_authority_unreadable(&dir.join("rc"))?;
+        check_rc_authority_unreadable(&dir.join("config/rc"))?;
+    }
+
+    for (label, maybe_file) in [
+        ("--auth-db", targets.auth_db),
+        ("--host-key", targets.host_key),
+    ] {
+        let Some(raw) = maybe_file else { continue };
+        let path = validate_guarded_path(label, raw, false)?;
+        check_no_overlap(&ws, label, &path)?;
+        check_file_unreadable(&path)?;
+        check_distinct_uid(&path, allow_same_uid)?;
+    }
+
+    for raw in targets.forbid_paths {
+        let path = validate_guarded_path("--forbid-path", raw, false)?;
+        check_no_overlap(&ws, "--forbid-path", &path)?;
+        check_file_unreadable(&path)?;
+        check_distinct_uid(&path, allow_same_uid)?;
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

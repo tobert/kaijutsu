@@ -13,7 +13,8 @@ use anyhow::{Result, bail, ensure};
 use kaish_kernel::vfs::DirEntry;
 use kaijutsu_types::kaishd::{
     FileEditMode, FileEditOutcome, FileEditReply, FileEditRequest, FileReadOutcome, FileReadReply,
-    FileReadRequest, FileWriteOutcome, FileWriteReply, FileWriteRequest, Reject, RejectReason,
+    FileReadRequest, FileWriteOutcome, FileWriteReply, FileWriteRequest, MAX_ARTIFACT_CHUNK_BYTES,
+    ReadArtifactOutcome, ReadArtifactReply, ReadArtifactRequest, Reject, RejectReason,
     fnv1a_line_hash, normalize_rel_cwd,
 };
 
@@ -696,6 +697,80 @@ impl Workspace {
         }
         FileWriteReply::Ok(FileWriteOutcome {
             bytes_written: req.content.len() as u64,
+            path: rel,
+        })
+    }
+
+    /// Bounded chunked read of a regular single-link workspace file for CAS
+    /// artifact staging (strictly confined via `openat2`).
+    pub(crate) fn read_artifact_chunk(&self, req: &ReadArtifactRequest) -> ReadArtifactReply {
+        use std::io::{Seek, SeekFrom};
+
+        let rel = match self.resolve_user_path(&req.cwd, &req.path) {
+            Ok(r) if !r.is_empty() => r,
+            Ok(_) => {
+                return ReadArtifactReply::Rejected(Reject {
+                    reason: RejectReason::InvalidCwd,
+                    message: "cannot stage workspace root directory as an artifact".into(),
+                });
+            }
+            Err(msg) => {
+                return ReadArtifactReply::Rejected(Reject {
+                    reason: RejectReason::PolicyDenied,
+                    message: msg,
+                });
+            }
+        };
+        let mut file = match self.open_file_ro(&rel) {
+            Ok(f) => f,
+            Err(e) => {
+                return ReadArtifactReply::Rejected(Reject {
+                    reason: RejectReason::PolicyDenied,
+                    message: format!("open artifact '{rel}': {e}"),
+                });
+            }
+        };
+        let total_bytes = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                return ReadArtifactReply::Rejected(Reject {
+                    reason: RejectReason::PolicyDenied,
+                    message: format!("stat artifact '{rel}': {e}"),
+                });
+            }
+        };
+        if req.offset > total_bytes {
+            return ReadArtifactReply::Rejected(Reject {
+                reason: RejectReason::InvalidProgram,
+                message: format!(
+                    "artifact offset {} exceeds total size {} for '{rel}'",
+                    req.offset, total_bytes
+                ),
+            });
+        }
+        if let Err(e) = file.seek(SeekFrom::Start(req.offset)) {
+            return ReadArtifactReply::Rejected(Reject {
+                reason: RejectReason::PolicyDenied,
+                message: format!("seek artifact '{rel}': {e}"),
+            });
+        }
+        let max_bytes = if req.max_bytes == 0 {
+            MAX_ARTIFACT_CHUNK_BYTES
+        } else {
+            req.max_bytes.min(MAX_ARTIFACT_CHUNK_BYTES)
+        };
+        let mut data = Vec::new();
+        if let Err(e) = file.take(max_bytes as u64).read_to_end(&mut data) {
+            return ReadArtifactReply::Rejected(Reject {
+                reason: RejectReason::PolicyDenied,
+                message: format!("read artifact '{rel}': {e}"),
+            });
+        }
+        let eof = req.offset.saturating_add(data.len() as u64) >= total_bytes;
+        ReadArtifactReply::Ok(ReadArtifactOutcome {
+            data,
+            total_bytes,
+            eof,
             path: rel,
         })
     }

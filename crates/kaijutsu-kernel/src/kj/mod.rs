@@ -1538,8 +1538,9 @@ pub(crate) mod test_helpers {
         test_dispatcher_rc_configured(false).await
     }
 
-    /// Create an rc test dispatcher with host subprocess execution enabled.
-    pub async fn test_dispatcher_rc_with_host_exec() -> KjDispatcher {
+    /// Create an rc test dispatcher with shipped `exec` capability grants in
+    /// temporary rc files (in-kernel `EmbeddedKaish` still keeps `ExternalExec::Deny`).
+    pub async fn test_dispatcher_rc_with_exec_capability() -> KjDispatcher {
         test_dispatcher_rc_configured(true).await
     }
 

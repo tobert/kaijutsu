@@ -2686,12 +2686,13 @@ mod tests {
         let result = broker
             .call_tool(call_write("id"), &cc, CancellationToken::new())
             .await
-            .expect("an allowed shell_write call runs");
-        assert!(!result.is_error, "`id` should run and exit 0: {result:?}");
+            .expect("the call itself returns structurally while ExternalExec::Deny refuses `id`");
+        assert!(result.is_error, "in-kernel host exec must be disabled: {result:?}");
         let out = streams_of(&result);
+        assert!(!out.contains("uid="), "`id` must never spawn in-kernel, got: {out:?}");
         assert!(
-            out.contains("uid="),
-            "`id` must have actually spawned as a real external process, got: {out:?}"
+            out.contains("external commands are disabled"),
+            "expected external-command denial, got: {out:?}"
         );
     }
 

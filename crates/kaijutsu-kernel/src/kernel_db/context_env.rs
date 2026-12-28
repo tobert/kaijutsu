@@ -29,12 +29,57 @@ impl KernelDb {
         ).optional()?)
     }
 
-    pub(crate) fn insert_execution_binding(&self, context: ContextId, binding: &crate::execution::Binding) -> KernelDbResult<()> {
-        self.conn.execute(
-            "INSERT INTO context_execution (context_id, provider, workspace, generation, fingerprint, rel_cwd) VALUES (?1, ?2, ?3, ?4, ?5, '')",
-            params![blob_param(context.as_bytes()), binding.provider, binding.workspace, binding.generation, binding.fingerprint],
+    pub(super) fn write_execution_binding(
+        conn: &Connection,
+        context: ContextId,
+        binding: &crate::execution::Binding,
+        rel_cwd: &str,
+    ) -> KernelDbResult<()> {
+        let norm = kaijutsu_types::kaishd::normalize_rel_cwd(rel_cwd)
+            .map_err(KernelDbError::Validation)?;
+        conn.execute(
+            "INSERT INTO context_execution (context_id, provider, workspace, generation, fingerprint, rel_cwd) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![blob_param(context.as_bytes()), binding.provider, binding.workspace, binding.generation, binding.fingerprint, norm],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn insert_execution_binding(&self, context: ContextId, binding: &crate::execution::Binding) -> KernelDbResult<()> {
+        Self::write_execution_binding(&self.conn, context, binding, "")
+    }
+
+    /// Read both the provider binding and workspace-relative `rel_cwd` for `context`.
+    pub(crate) fn execution_binding_with_cwd(
+        &self,
+        context: ContextId,
+    ) -> KernelDbResult<Option<(crate::execution::Binding, String)>> {
+        Ok(self.conn.query_row(
+            "SELECT provider, workspace, generation, fingerprint, rel_cwd FROM context_execution WHERE context_id = ?1",
+            params![blob_param(context.as_bytes())],
+            |row| Ok((
+                crate::execution::Binding {
+                    provider: row.get(0)?,
+                    workspace: row.get(1)?,
+                    generation: row.get(2)?,
+                    fingerprint: row.get(3)?,
+                },
+                row.get(4)?,
+            )),
+        ).optional()?)
+    }
+
+    /// Copy `context_execution` (binding and `rel_cwd`) from `source` to `target`.
+    /// Returns `true` if `source` had a binding.
+    pub(crate) fn copy_context_execution(
+        &self,
+        source: ContextId,
+        target: ContextId,
+    ) -> KernelDbResult<bool> {
+        let Some((binding, rel_cwd)) = self.execution_binding_with_cwd(source)? else {
+            return Ok(false);
+        };
+        Self::write_execution_binding(&self.conn, target, &binding, &rel_cwd)?;
+        Ok(true)
     }
 
     /// Read the workspace-relative cwd stored on a remotely bound context (`""` = workspace root).

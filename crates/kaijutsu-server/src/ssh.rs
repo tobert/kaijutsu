@@ -415,14 +415,16 @@ impl SshServerConfig {
         self.root_key.clone().expect("root_key is set only by SshServerConfig::ephemeral")
     }
 
-    /// Allow host subprocesses in an ephemeral test server.
+    /// Restore the shipped `exec` capability grants in an ephemeral server's
+    /// temporary rc binding files.
     ///
-    /// Ephemeral servers deny them by default. This only changes their
-    /// temporary rc binding bodies; production rc remains unchanged.
-    pub fn with_host_exec(self) -> Self {
+    /// In-kernel `EmbeddedKaish` keeps `ExternalExec::Deny` unconditionally;
+    /// this only enables `Capability::Exec` for remote `kaijutsu-kaishd`
+    /// `Profile::Exec` dispatch and shipped-seed pin checks.
+    pub fn with_exec_capability(self) -> Self {
         assert!(
             self._cleanup.is_some(),
-            "with_host_exec is only valid on an ephemeral server config"
+            "with_exec_capability is only valid on an ephemeral server config"
         );
         let rc_root = self.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
         let mut root_name = Self::EPHEMERAL_ROOT.to_string();

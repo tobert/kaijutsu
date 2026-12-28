@@ -434,3 +434,215 @@ async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_
         FileWriteReply::Rejected(_)
     ));
 }
+
+#[test]
+fn read_artifact_chunks_regular_files_and_rejects_escapes() {
+    use kaijutsu_types::kaishd::{ReadArtifactReply, ReadArtifactRequest};
+
+    let (dir, ws) = setup_repo();
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
+    fs::write(dir.path().join("build.bin"), &payload).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret");
+    fs::write(&secret, b"nope").unwrap();
+    symlink(&secret, dir.path().join("link.bin")).unwrap();
+
+    let conf = ConfinementHandle::noop_for_tests();
+    let table = OpTable::new(ws, conf, "checkout".into(), "g1".into(), Profile::ReadOnly, 2, None);
+
+    // Multi-chunk read reconstructs exact payload.
+    let mut got = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let ReadArtifactReply::Ok(chunk) = table.read_artifact(&ReadArtifactRequest {
+            workspace: "checkout".into(),
+            generation: "g1".into(),
+            cwd: String::new(),
+            path: "build.bin".into(),
+            offset,
+            max_bytes: 300,
+        }) else {
+            panic!("expected read_artifact Ok at offset {offset}");
+        };
+        assert_eq!(chunk.path, "build.bin");
+        assert_eq!(chunk.total_bytes, payload.len() as u64);
+        offset += chunk.data.len() as u64;
+        got.extend_from_slice(&chunk.data);
+        if chunk.eof {
+            break;
+        }
+    }
+    assert_eq!(got, payload);
+
+    // Symlink escape and parent traversal are rejected.
+    for bad in ["link.bin", "../escape.bin", ""] {
+        assert!(
+            matches!(
+                table.read_artifact(&ReadArtifactRequest {
+                    workspace: "checkout".into(),
+                    generation: "g1".into(),
+                    cwd: String::new(),
+                    path: bad.into(),
+                    offset: 0,
+                    max_bytes: 64,
+                }),
+                ReadArtifactReply::Rejected(_)
+            ),
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    // Offset past EOF is rejected.
+    assert!(matches!(
+        table.read_artifact(&ReadArtifactRequest {
+            workspace: "checkout".into(),
+            generation: "g1".into(),
+            cwd: String::new(),
+            path: "build.bin".into(),
+            offset: (payload.len() as u64) + 1,
+            max_bytes: 64,
+        }),
+        ReadArtifactReply::Rejected(_)
+    ));
+
+    // max_bytes == 0 uses the default chunk cap and returns the full small file.
+    let ReadArtifactReply::Ok(all) = table.read_artifact(&ReadArtifactRequest {
+        workspace: "checkout".into(),
+        generation: "g1".into(),
+        cwd: String::new(),
+        path: "build.bin".into(),
+        offset: 0,
+        max_bytes: 0,
+    }) else {
+        panic!("expected max_bytes == 0 Ok");
+    };
+    assert_eq!(all.data, payload);
+    assert!(all.eof);
+
+    // 0-byte file returns empty payload with eof == true.
+    fs::write(dir.path().join("empty.bin"), b"").unwrap();
+    let ReadArtifactReply::Ok(empty) = table.read_artifact(&ReadArtifactRequest {
+        workspace: "checkout".into(),
+        generation: "g1".into(),
+        cwd: String::new(),
+        path: "empty.bin".into(),
+        offset: 0,
+        max_bytes: 64,
+    }) else {
+        panic!("expected 0-byte file Ok");
+    };
+    assert!(empty.data.is_empty());
+    assert_eq!(empty.total_bytes, 0);
+    assert!(empty.eof);
+
+    // FIFO is rejected rather than blocking or reading a non-regular file.
+    let fifo_path = dir.path().join("pipe.fifo");
+    let rc = std::process::Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(rc.success(), "mkfifo failed");
+    assert!(matches!(
+        table.read_artifact(&ReadArtifactRequest {
+            workspace: "checkout".into(),
+            generation: "g1".into(),
+            cwd: String::new(),
+            path: "pipe.fifo".into(),
+            offset: 0,
+            max_bytes: 64,
+        }),
+        ReadArtifactReply::Rejected(_)
+    ));
+
+    // Workspace and generation mismatches are rejected loudly.
+    for (ws_label, gen_label) in [("other", "g1"), ("checkout", "g2")] {
+        assert!(matches!(
+            table.read_artifact(&ReadArtifactRequest {
+                workspace: ws_label.into(),
+                generation: gen_label.into(),
+                cwd: String::new(),
+                path: "build.bin".into(),
+                offset: 0,
+                max_bytes: 64,
+            }),
+            ReadArtifactReply::Rejected(r) if r.reason == RejectReason::WorkspaceMismatch
+        ));
+    }
+}
+
+#[test]
+fn verify_kernel_isolation_rejects_overlap_and_readable_ring0_files() {
+    use std::path::Path;
+
+    let ws = tempfile::tempdir().unwrap();
+    let kd = tempfile::tempdir().unwrap();
+    fn targets<'a>(
+        d: Option<&'a Path>,
+        c: Option<&'a Path>,
+        a: Option<&'a Path>,
+        h: Option<&'a Path>,
+    ) -> crate::IsolationTargets<'a> {
+        crate::IsolationTargets {
+            kernel_data_dir: d,
+            kernel_config_dir: c,
+            auth_db: a,
+            host_key: h,
+            forbid_paths: &[],
+        }
+    }
+
+    // Empty separate directory passes when same-UID is explicitly allowed for tests.
+    crate::verify_kernel_isolation(ws.path(), &targets(Some(kd.path()), None, None, None), Profile::Exec, false, true).unwrap();
+
+    // Same UID fails loudly unless explicitly allowed.
+    let uid_err = crate::verify_kernel_isolation(ws.path(), &targets(Some(kd.path()), None, None, None), Profile::Exec, false, false)
+        .expect_err("same-UID directory must fail isolation check");
+    assert!(uid_err.to_string().contains("kaijutsu-work"), "{uid_err}");
+
+    // Empty, relative, and nonexistent paths fail loudly.
+    for bad in [Path::new(""), Path::new("relative/dir"), Path::new("/nonexistent-kaishd-isolation-dir")] {
+        assert!(
+            crate::verify_kernel_isolation(ws.path(), &targets(Some(bad), None, None, None), Profile::Exec, false, true).is_err(),
+            "expected failure for {bad:?}"
+        );
+    }
+
+    // Overlapping directory fails under Exec unless explicitly opted out.
+    assert!(crate::verify_kernel_isolation(kd.path(), &targets(Some(kd.path()), None, None, None), Profile::Exec, false, true).is_err());
+    assert!(crate::verify_kernel_isolation(kd.path(), &targets(Some(kd.path()), None, None, None), Profile::Exec, true, true).is_ok());
+
+    // Any readable Ring 0 file fails under Exec (including config-writes.toml and mcp.toml).
+    for rel in [
+        "kernel.db",
+        "kernel/kernel.db",
+        "auth.db",
+        "host_key",
+        "config-writes.toml",
+        "mcp.toml",
+        "rc/actor/authority.toml",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"secret").unwrap();
+        let err = crate::verify_kernel_isolation(ws.path(), &targets(Some(dir.path()), None, None, None), Profile::Exec, false, true)
+            .expect_err(&format!("readable {rel} must fail isolation check"));
+        assert!(err.to_string().contains("kaijutsu-work"), "{err}");
+    }
+
+    // Separate --auth-db, --host-key, --kernel-config-dir, and --forbid-path are checked too.
+    let separate = tempfile::tempdir().unwrap();
+    let auth_db = separate.path().join("custom-auth.db");
+    fs::write(&auth_db, b"secret").unwrap();
+    assert!(crate::verify_kernel_isolation(ws.path(), &targets(None, None, Some(&auth_db), None), Profile::Exec, false, true).is_err());
+    let link = separate.path().join("auth_link");
+    symlink(&auth_db, &link).unwrap();
+    let sym_err = crate::verify_kernel_isolation(ws.path(), &targets(None, None, Some(&link), None), Profile::Exec, false, true)
+        .expect_err("symlinked Ring 0 path must fail");
+    assert!(sym_err.to_string().contains("symlink"), "{sym_err}");
+
+    let cfg_dir = tempfile::tempdir().unwrap();
+    fs::write(cfg_dir.path().join("mcp.toml"), b"[servers]").unwrap();
+    assert!(crate::verify_kernel_isolation(ws.path(), &targets(None, Some(cfg_dir.path()), None, None), Profile::Exec, false, true).is_err());
+
+    // Workspace writability check succeeds on temp dir and fails loudly on missing/non-dir path.
+    crate::check_workspace_writable(ws.path()).unwrap();
+    assert!(crate::check_workspace_writable(&ws.path().join("missing")).is_err());
+}

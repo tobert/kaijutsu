@@ -2601,3 +2601,86 @@ async fn fork_exclude_of_a_persons_message_is_named_body() {
 fn fork_exclude_of_a_persons_message_is_named() {
     crate::on_rc_thread(fork_exclude_of_a_persons_message_is_named_body);
 }
+
+/// Both `kj fork` and `kj context rotate` preserve `context_execution`
+/// (provider binding and normalized `rel_cwd`). `kj fork --pwd` refuses
+/// local paths on a remotely bound context rather than mixing VFS namespaces.
+async fn fork_and_rotate_inherit_context_execution_body() {
+    let f = rotation_fixture().await;
+    seed_story(&f, 1);
+    let binding = crate::execution::Binding {
+        provider: "SHA256:provider".into(),
+        workspace: "project".into(),
+        generation: "gen1".into(),
+        fingerprint: "SHA256:provider".into(),
+    };
+    {
+        let db = f.d.kernel_db().lock();
+        db.insert_execution_binding(f.seat, &binding).unwrap();
+        db.set_execution_rel_cwd(f.seat, "crates/app").unwrap();
+    }
+
+    let caller = rotation_caller(f.seat, f.banto);
+    let refused_pwd = f.d.dispatch(&[s("fork"), s("--name"), s("bound-bad-pwd"), s("--pwd"), s("/tmp")], &caller).await;
+    assert!(!refused_pwd.is_ok(), "kj fork --pwd must refuse on a bound context");
+
+    let forked = f.d.dispatch(&[s("fork"), s("--name"), s("bound-child")], &caller).await;
+    assert!(forked.is_ok(), "kj fork on bound context failed: {}", forked.message());
+    let child = f.d.kernel_db().lock().resolve_context("bound-child").unwrap();
+    {
+        let db = f.d.kernel_db().lock();
+        assert_eq!(db.execution_binding(child).unwrap().as_ref(), Some(&binding));
+        assert_eq!(db.execution_rel_cwd(child).unwrap().as_deref(), Some("crates/app"));
+    }
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &caller).await;
+    assert!(rotated.is_ok(), "kj context rotate on bound context failed: {}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+    let db = f.d.kernel_db().lock();
+    assert_eq!(db.execution_binding(successor).unwrap().as_ref(), Some(&binding));
+    assert_eq!(db.execution_rel_cwd(successor).unwrap().as_deref(), Some("crates/app"));
+}
+
+#[test]
+fn fork_and_rotate_inherit_context_execution() {
+    crate::on_rc_thread(fork_and_rotate_inherit_context_execution_body);
+}
+
+/// If copying `context_execution` fails during `kj context rotate`, the
+/// successor context/document rows roll back and the predecessor stays live.
+async fn rotate_rolls_back_on_execution_copy_failure_body() {
+    let f = rotation_fixture().await;
+    seed_story(&f, 1);
+    let binding = crate::execution::Binding {
+        provider: "SHA256:provider".into(),
+        workspace: "project".into(),
+        generation: "gen1".into(),
+        fingerprint: "SHA256:provider".into(),
+    };
+    {
+        let db = f.d.kernel_db().lock();
+        db.insert_execution_binding(f.seat, &binding).unwrap();
+        db.conn_for_ledger()
+            .execute_batch(
+                "CREATE TRIGGER boom_rotate_exec BEFORE INSERT ON context_execution
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+            )
+            .unwrap();
+    }
+
+    let before_count = f.d.kernel_db().lock().list_all_contexts().unwrap().len();
+    let caller = rotation_caller(f.seat, f.banto);
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &caller).await;
+    assert!(!rotated.is_ok(), "aborted context_execution copy must fail rotate");
+
+    let db = f.d.kernel_db().lock();
+    db.conn_for_ledger().execute_batch("DROP TRIGGER boom_rotate_exec;").unwrap();
+    assert_eq!(db.list_all_contexts().unwrap().len(), before_count, "no orphan successor row");
+    assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived(), "predecessor stays live");
+}
+
+#[test]
+fn rotate_rolls_back_on_execution_copy_failure() {
+    crate::on_rc_thread(rotate_rolls_back_on_execution_copy_failure_body);
+}
