@@ -883,7 +883,7 @@ impl KjDispatcher {
     /// Check the recipient's live declaration, not the sender's directory or
     /// the label used to address it. A flush must account for the original
     /// author as well: the person flushing a queue does not endorse its text.
-    async fn check_context_input(&self, target: ContextId, author: PrincipalId, caller: &KjCaller) -> Result<(), String> {
+    pub(crate) async fn check_context_input(&self, target: ContextId, author: PrincipalId, caller: &KjCaller) -> Result<(), String> {
         let performer = gate_policy::performer_of(&self.kernel_db().lock(), Some(target))?;
         let Some(dir) = performer.and_then(|p| p.rc_dir) else { return Ok(()) };
         if !crate::rc::rc_toml::declaration(self, &dir).await?.human_only {

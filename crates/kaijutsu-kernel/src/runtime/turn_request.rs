@@ -60,7 +60,7 @@ impl Kernel {
         admission: super::admission::ContextAdmission,
     ) -> Result<TurnAdmission, String> {
         let idle_only = request.continuation_epoch.is_some();
-        self.admit_turn(request, slot, admission, idle_only)
+        self.admit_turn(request, slot, admission, idle_only, None)
     }
 
     /// [`Self::request_turn`] for a wake: starts a turn only when the context
@@ -78,7 +78,15 @@ impl Kernel {
         self: &Arc<Self>, request: TurnRequest, slot: crate::runtime::RuntimeSlot,
         admission: super::admission::ContextAdmission,
     ) -> Result<TurnAdmission, String> {
-        self.admit_turn(request, slot, admission, true)
+        self.admit_turn(request, slot, admission, true, None)
+    }
+
+    pub(super) fn request_selection_wake(self: &Arc<Self>, request: TurnRequest,
+        matched: &super::selection_wake::Match,
+    ) -> Result<TurnAdmission, String> {
+        let slot = self.reserve_runtime_slot()?;
+        let admission = self.admit_context(request.context_id)?;
+        self.admit_turn(request, slot, admission, true, Some(matched))
     }
 
     /// `Err` when the provider declined the context's latest turn. A drive or
@@ -118,6 +126,7 @@ impl Kernel {
     fn admit_turn(
         self: &Arc<Self>, request: TurnRequest, slot: crate::runtime::RuntimeSlot,
         admission: super::admission::ContextAdmission, idle_only: bool,
+        matched: Option<&super::selection_wake::Match>,
     ) -> Result<TurnAdmission, String> {
         assert_eq!(admission.context(), request.context_id, "admission belongs to its request");
         self.client_placement_hold(request.context_id)?;
@@ -128,8 +137,8 @@ impl Kernel {
         // The lease begins under the database guard, as the admission mint
         // does in `prompt::submit`, so both stay ordered against archive.
         let mut lease = {
-            let _db = self.kernel_db().lock();
-            if idle_only {
+            let db = self.kernel_db().lock();
+            let lease = if idle_only {
                 match self.turns().begin_if_idle(request.context_id) {
                     // Check after taking the idle slot: the predecessor may
                     // unregister between a prior check and begin_if_idle.
@@ -140,7 +149,15 @@ impl Kernel {
                 }
             } else {
                 self.turns().begin(request.context_id)
+            };
+            if let Some(matched) = matched {
+                if self.turns().reply_settling(request.context_id)
+                    || !matched.claim(&db, lease.id()).map_err(|e| e.to_string())?
+                {
+                    return Ok(TurnAdmission::AlreadyActive);
+                }
             }
+            lease
         };
         let turn_id = lease.id();
         let score = request.score.as_ref().map(|intent|
@@ -156,12 +173,19 @@ impl Kernel {
         }, Some(ready), slot);
         if let Err(error) = admitted {
             if let Some((id, timeline)) = score { timeline.lock().cancel(id); }
+            if matched.is_some() { stop_selection_startup(self, turn_id, &error); }
             return Err(error);
         }
         request.publish_start(self, turn_id);
         // The worker cannot publish a terminal event ahead of Requested.
         let _ = release.send(());
         Ok(TurnAdmission::Accepted { turn_id, work_id })
+    }
+}
+
+fn stop_selection_startup(kernel: &Kernel, turn: TurnId, reason: &str) {
+    if let Err(error) = super::selection_wake::startup_stopped(&kernel.kernel_db().lock(), turn, reason) {
+        tracing::warn!(%turn, %error, "could not settle reply wake startup");
     }
 }
 
@@ -241,6 +265,11 @@ pub(crate) fn queue_startup(
                     .map_err(|e| format!("could not read the placement of context {}: {e}", request.context_id.short()))?
                     == crate::kernel_db::ContextPlacement::Client;
                 if is_client {
+                    if request.continuation_epoch.is_some()
+                        && super::selection_wake::is_selection_turn(&host.kernel_db().lock(), turn_id).map_err(|e| e.to_string())?
+                    {
+                        return Err("reply wakes require kernel placement".into());
+                    }
                     host.sidecars().admit_turn(&host, lease, admission, request.clone(), origin)?;
                     // Autonomous turns already published Requested before releasing `ready`.
                     if origin == TurnOrigin::Interactive {
@@ -280,6 +309,7 @@ pub(crate) fn queue_startup(
         match outcome {
             Ok(result) => {
                 if let Err(error) = &result {
+                    if request.continuation_epoch.is_some() { stop_selection_startup(&host, turn_id, error); }
                     if cancel.is_cancelled() {
                         host.turn_flows().publish(TurnFlow::Completed {
                             turn_id, context_id: request.context_id, principal_id: request.principal_id,

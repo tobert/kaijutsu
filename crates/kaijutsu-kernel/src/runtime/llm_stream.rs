@@ -874,7 +874,9 @@ pub(super) async fn spawn_admitted_turn(
     );
 
 
-    // Automatic continuation claims its epoch before starting inference.
+    // Selection wakes claimed their epoch together with the durable budget.
+    let selection_start = continuation_epoch.is_some()
+        && super::selection_wake::is_selection_turn(&kernel_db.lock(), turn_lease.id()).map_err(|e| e.to_string())?;
     let continuation_epoch = match continuation_epoch {
         Some(epoch) => {
             let window = kernel_arc.gate_resume_window().await?;
@@ -883,9 +885,10 @@ pub(super) async fn spawn_admitted_turn(
             if kernel_arc.turns().rotation_settling(context_id) {
                 return Err("automatic continuation refused during rotation settlement".into());
             }
-            if !kernel_db.lock().claim_automatic_resume(
-                context_id, epoch, kaijutsu_types::now_millis() as i64, window_ms,
-            ).map_err(|error| error.to_string())? {
+            let db = kernel_db.lock();
+            if !selection_start && !db.claim_automatic_resume(context_id, epoch, kaijutsu_types::now_millis() as i64, window_ms)
+                    .map_err(|error| error.to_string())?
+            {
                 return Err("automatic continuation window closed before startup".into());
             }
             Some(epoch)
@@ -934,7 +937,7 @@ pub(super) async fn spawn_admitted_turn(
                 tools, after_block_id, system_prompt, max_output_tokens, context_window,
                 stream_timeouts, tunables, conversation_cache, user_principal_id,
                 provenance: Some(TurnProvenance { performer, reviewer, review_source: review.source }),
-                tool_ctx, interrupt, origin, continuation_epoch, assist,
+                tool_ctx, interrupt, origin, continuation_epoch, assist, selection_start,
             },
             turn_lease,
         );
@@ -2058,6 +2061,7 @@ fn settle_continuation(
     let db = kernel_db.lock();
     let now = kaijutsu_types::now_millis() as i64;
     match disposition {
+        Disposition::Wake => Ok(()), // The interest and yield stamp committed together.
         Disposition::Ordinary => {
             db.record_continuation_yield(context_id, epoch, now)?;
             Ok(())
@@ -2112,6 +2116,8 @@ struct TurnParams {
     /// tool calls need: no retry, no ceiling or pause continuation, no done
     /// nudge and no follow-up turn. A failure ends the turn with its error.
     assist: bool,
+    /// Recheck the claimed reply wake before the first provider request.
+    selection_start: bool,
 }
 
 #[tracing::instrument(
@@ -2146,11 +2152,11 @@ async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
     let conversation_cache = params.conversation_cache.clone();
     let interrupt = params.interrupt.clone();
     let TurnParams {
-        context_id, after_block_id, user_principal_id, origin, continuation_epoch, assist, ..
+        context_id, after_block_id, user_principal_id, origin, continuation_epoch, assist, selection_start, ..
     } = params;
     let turn_id = turn_lease.id();
     let records_turn = params.provenance.is_some();
-    if !assist {
+    if !assist && !selection_start {
         crate::runtime::summarizer::spawn_user_prompt_gloss(&kernel, context_id, after_block_id);
     }
     let panic_anchor = after_block_id;
@@ -2198,6 +2204,16 @@ async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
     }));
 
     if outcome.is_err() { turn_lease.interrupt().hard(); }
+    let selection_unstarted = selection_start && {
+        let reason = match &outcome {
+            Ok(TurnFlow::Failed { error, .. }) => error.as_str(),
+            _ => "turn ended before reply wake inference was admitted",
+        };
+        super::selection_wake::startup_stopped(&kernel_db.lock(), turn_id, reason).unwrap_or_else(|error| {
+            tracing::warn!(%context_id, %error, "could not settle reply wake startup");
+            true
+        })
+    };
     let (cleanup, mut cleanup_panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| turn_lease.settle_blocks(&documents))) {
         Ok(result) => (result, None),
         Err(panic) => (Err("block cleanup panicked; the document may require recovery".into()), Some(panic)),
@@ -2206,7 +2222,7 @@ async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
     // Signoff arbitration ended with ingress. Settle before unregistering so
     // pending, closing and idle deliveries all consult the same durable fence.
     let disposition = turn_lease.take_disposition();
-    if let Err(error) = settle_continuation(&kernel_db, context_id, continuation_epoch, &disposition) {
+    if !selection_unstarted && let Err(error) = settle_continuation(&kernel_db, context_id, continuation_epoch, &disposition) {
         // A fresh or claimed epoch has no yield stamp. Never fall back to
         // setting one when signoff failed: that would authorize a paid wake.
         tracing::error!(%context_id, ?continuation_epoch, %error, "could not settle continuation");
@@ -2271,10 +2287,11 @@ async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
             // even in a turn a person prompted (`DoneInfo::from_signoff`).
             let rotation = turn_lease.take_rotation();
             let ending = match disposition {
+                _ if selection_unstarted => None,
                 Disposition::Report(report) if rotation.is_some() => crate::rc::DoneInfo::from_signoff(&event, report),
                 Disposition::Report(report) => crate::rc::DoneInfo::from_ending(&event, origin, Some(report), turn_lease.refused()),
-                Disposition::Retained if matches!(&event, TurnFlow::Completed { .. }) => None,
-                Disposition::Retained | Disposition::Ordinary =>
+                Disposition::Wake | Disposition::Retained if matches!(&event, TurnFlow::Completed { .. }) => None,
+                Disposition::Wake | Disposition::Retained | Disposition::Ordinary =>
                     crate::rc::DoneInfo::from_ending(&event, origin, None, turn_lease.refused()),
             };
             let interrupt = turn_lease.interrupt();
@@ -2309,6 +2326,9 @@ async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
                 && let Some(panic) = wake_undelivered_input(&kernel, &documents, context_id, undelivered).await
             {
                 cleanup_panic.get_or_insert(panic);
+            }
+            if follow_up && cleanup_panic.is_none() && continuation_epoch.is_some() {
+                super::selection_wake::reconsider(&kernel, context_id).await;
             }
             if let Some(panic) = cleanup_panic { std::panic::resume_unwind(panic); }
         }
@@ -2354,7 +2374,7 @@ async fn run_llm_stream(
         provider, documents, context_id, model_name, kernel, kernel_db, tools, mut after_block_id,
         system_prompt, max_output_tokens, context_window, stream_timeouts, tunables,
         conversation_cache, user_principal_id, provenance, mut tool_ctx, interrupt, origin,
-        continuation_epoch, assist,
+        continuation_epoch, assist, mut selection_start,
     } = params;
     let turn_id = turn_lease.id();
     tool_ctx.inv.bind_turn(turn_id, continuation_epoch);
@@ -2700,6 +2720,13 @@ async fn run_llm_stream(
                 // A refused control list records no inference request.
                 let stamp = if controls_refusal.is_some() {
                     Ok(None)
+                } else if std::mem::take(&mut selection_start) {
+                    match super::selection_wake::start_inference(&kernel, turn_id, &interrupt.cancel,
+                        |block| mailbox.has_seen(&block)).await {
+                        Ok(true) => Ok(Some(true)),
+                        Ok(false) => return Err(StreamFailure::TurnRecord("reply wake closed before inference".into())),
+                        Err(error) => return Err(StreamFailure::TurnRecord(error.to_string())),
+                    }
                 } else if let Some(wake) = &completion_wake {
                     let Some(window) = super::completion_notice::LiveCompletion::window_ms(&kernel, context_id).await else {
                         break 'agentic;
@@ -3322,6 +3349,12 @@ async fn run_llm_stream(
             break;
         }
         completion_wake = None;
+        if let Some(epoch) = continuation_epoch && (iteration == 1 || !carried_input.is_empty())
+            && let Err(error) = super::selection_wake::coalesce(&kernel_db.lock(), context_id, epoch, turn_id,
+                |block| carried_input.contains(&block) || mailbox.has_seen(&block))
+        {
+            tracing::warn!(%context_id, %error, "could not coalesce a delivered reply wake");
+        }
         if !carried_input.is_empty() {
             kernel.turns().settle_input(context_id, turn_id, &std::mem::take(&mut carried_input));
         }
@@ -3677,25 +3710,42 @@ async fn run_llm_stream(
 
         // Recheck after persistence. A signoff may arrive during that check;
         // commit_yield arbitrates under the ingress lock before we leave the loop.
-        let mut yield_refused = false;
+        let mut yield_refused = None;
         if let Some(intent) = staged.filter(|_| sole_success && !signoff_call && !interrupt.signoff_requested()) {
-            let authorized = !matches!(&intent, YieldIntent::Report { .. })
-                || can_report_yield(&kernel, context_id, actor_principal).await;
-            // Order the claim against archive, without holding a database
-            // guard across the broker's asynchronous authority check.
-            let db = kernel_db.lock();
-            if authorized && let Some(epoch) = continuation_epoch
-                && matches!(db.continuation_epoch(context_id), Ok(Some(current)) if current == epoch)
-                && matches!(db.continuation_interrupt(context_id), Ok(None))
-                && matches!(db.context_placement(context_id), Ok(crate::kernel_db::ContextPlacement::Kernel))
-                && let Ok(Some(row)) = db.get_context(context_id)
-                && !row.is_archived() && row.context_state == kaijutsu_types::ContextState::Live
-                && row.performer == Some(actor_principal)
-                && kernel.turns().commit_yield(turn_lease, intent)
-            {
-                break;
+            if let YieldIntent::PreparedWake(interest) = &intent {
+                let armed = match interest.settlement_inputs(&kernel).await {
+                    Ok((config, window)) => {
+                        let db = kernel_db.lock();
+                        kernel.turns().commit_yield_with(turn_lease, Disposition::Wake, |delivered| {
+                            interest.arm(&db, &config, window, |block| delivered.contains(&block) || mailbox.has_seen(&block))
+                        }).map_err(|e| e.to_string())
+                    }
+                    Err(error) => Err(error),
+                };
+                match armed {
+                    Ok(true) => break,
+                    Ok(false) => yield_refused = Some("the turn was interrupted or handed off".to_string()),
+                    Err(error) => yield_refused = Some(error),
+                }
+            } else {
+                let authorized = !matches!(&intent, YieldIntent::Report { .. })
+                    || can_report_yield(&kernel, context_id, actor_principal).await;
+                // Order the claim against archive, without holding a database
+                // guard across the broker's asynchronous authority check.
+                let db = kernel_db.lock();
+                if authorized && let Some(epoch) = continuation_epoch
+                    && matches!(db.continuation_epoch(context_id), Ok(Some(current)) if current == epoch)
+                    && matches!(db.continuation_interrupt(context_id), Ok(None))
+                    && matches!(db.context_placement(context_id), Ok(crate::kernel_db::ContextPlacement::Kernel))
+                    && let Ok(Some(row)) = db.get_context(context_id)
+                    && !row.is_archived() && row.context_state == kaijutsu_types::ContextState::Live
+                    && row.performer == Some(actor_principal)
+                    && kernel.turns().commit_yield(turn_lease, intent)
+                {
+                    break;
+                }
+                yield_refused = Some("check the turn's authority before retrying".to_string());
             }
-            yield_refused = true;
         }
 
         // A rotation requested during this turn asks for one signoff
@@ -3728,10 +3778,10 @@ async fn run_llm_stream(
             tracing::info!(%context_id, "the rotation signoff call ran; the turn ends and the rotation settles");
             break;
         }
-        if yield_refused && !interrupt.stop_waiting.is_cancelled() {
+        if let Some(reason) = yield_refused && !interrupt.stop_waiting.is_cancelled() {
             instruct(&kernel, &documents, &kernel_db, &media_slots, context_id, turn_id, mailbox,
                 conversation_cache.media_cache(), &mut messages, &mut last_block_id, &mut carried_input,
-                "kj yield was not accepted at settlement. No report was sent. Check the turn's authority before retrying.").await?;
+                &format!("kj yield was not accepted at settlement: {reason}. No wake or report was scheduled.")).await?;
         }
         // The model called `done`, it succeeded, and nothing beside it failed:
         // the task is over, so the turn ends after this batch. Input that arrived meanwhile stays

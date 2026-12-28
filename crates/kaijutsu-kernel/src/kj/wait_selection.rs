@@ -143,6 +143,21 @@ fn actor_attention(db: &KernelDb, workers: &[ContextId]) -> Result<BTreeSet<Atte
 }
 
 impl KjDispatcher {
+    pub(crate) fn reply_wake_position(&self, caller: &KjCaller, token: &str) -> Result<(ActorInstance, i64), String> {
+        let context = caller.inv.context_id.ok_or("no current context")?;
+        let plan = self.resolve_wait_selection(&self.kernel_db().lock(), context, Selection::Replies, caller)?;
+        let baseline = self.selection_cursor(&plan, Selection::Replies, token)?;
+        Ok((plan.recipient.expect("reply selection has a recipient"),
+            baseline.reply_seq.ok_or("--since cursor has no reply position")?))
+    }
+
+    fn selection_cursor(&self, plan: &SelectionPlan, selection: Selection, token: &str) -> Result<Position, String> {
+        let command = format!("kj wait --on '{}' --timeout 0", selection.canonical());
+        let (encoded, _) = self.kernel().validate_scoped_snapshot_cursor(token, &plan.binding, &command)
+            .map_err(|why| format!("--since cursor {why}"))?;
+        serde_json::from_str(&encoded).map_err(|_| "invalid --since snapshot; take a fresh snapshot without --since".into())
+    }
+
     fn resolve_wait_selection(&self, db: &KernelDb, context: ContextId, selection: Selection, caller: &KjCaller)
         -> Result<SelectionPlan, String>
     {
@@ -200,14 +215,9 @@ impl KjDispatcher {
             Err(why) => return err(why),
         };
         let mut baseline = if let Some(token) = args.since.as_deref() {
-            let command = format!("kj wait --on '{}' --timeout 0", selection.canonical());
-            let (encoded, _) = match self.kernel().validate_scoped_snapshot_cursor(token, &plan.binding, &command) {
-                Ok(value) => value,
-                Err(why) => return err(format!("--since cursor {why}")),
-            };
-            match serde_json::from_str::<Position>(&encoded) {
+            match self.selection_cursor(&plan, selection, token) {
                 Ok(baseline) => baseline,
-                Err(_) => return err("invalid --since snapshot; take a fresh snapshot without --since".into()),
+                Err(why) => return err(why),
             }
         } else {
             Position::default()

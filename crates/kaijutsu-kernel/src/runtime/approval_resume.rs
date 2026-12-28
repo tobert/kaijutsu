@@ -1138,6 +1138,7 @@ async fn run_delivery(
     const DELIVERY_CAP_PER_SCAN: usize = 4;
     let mut pending_messages = std::collections::HashMap::new();
     let mut reviewer_wake = super::reviewer_wake::Tracker::default();
+    let mut selection_after = String::new();
     let mut retry = tokio::time::interval(std::time::Duration::from_secs(1));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1152,6 +1153,7 @@ async fn run_delivery(
         #[cfg(any(test, feature = "test-util"))]
         let _pass = Pass(kernel.id());
         super::reviewer_wake::scan(kernel, &mut reviewer_wake);
+        super::selection_wake::scan(kernel, &mut selection_after).await;
         if let Err(error) = super::command::retry_retained_outcomes(kernel, DELIVERY_CAP_PER_SCAN) {
             tracing::error!(%error, "could not retry captured outcomes");
         }

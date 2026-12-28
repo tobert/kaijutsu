@@ -38,6 +38,7 @@ impl TurnParams {
             origin: TurnOrigin::Autonomous,
             continuation_epoch: None,
             assist: false,
+            selection_start: false,
         }
     }
 

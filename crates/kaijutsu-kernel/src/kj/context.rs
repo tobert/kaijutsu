@@ -174,6 +174,10 @@ enum ContextCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect a reply wake by its full ID. For its performer or verified lineage owner.
+    WakeStatus { id: String },
+    /// Cancel a pending reply wake by its full ID. Does not interrupt admitted turns or jobs.
+    WakeCancel { id: String },
     /// List a context's model turns, newest first: who performed each, which
     /// model answered, how it ended, and the provider's token counts
     /// (default: current).
@@ -782,6 +786,8 @@ impl KjDispatcher {
                     caller,
                 )).await
             }
+            ContextCommand::WakeStatus { id } => self.reply_wake_receipt(&id, false, caller),
+            ContextCommand::WakeCancel { id } => self.reply_wake_receipt(&id, true, caller),
             ContextCommand::Turns { context, limit } => {
                 self.context_turns(context.as_deref(), limit, caller)
             }
@@ -3277,6 +3283,7 @@ impl Classify for ContextCommand {
             Self::List { .. }
             | Self::Info { .. }
             | Self::Status { .. }
+            | Self::WakeStatus { .. }
             | Self::Turns { .. }
             | Self::Prompt { .. }
             | Self::Current
@@ -3294,6 +3301,7 @@ impl Classify for ContextCommand {
             | Self::Promote { .. }
             | Self::Demote { .. }
             | Self::Pause { .. }
+            | Self::WakeCancel { .. }
             | Self::Resume { .. }
             | Self::Hydrate { .. } => Effect::Write,
             Self::Archive { .. } | Self::Retag { .. } => Effect::Destroy,

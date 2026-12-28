@@ -67,16 +67,47 @@ normally where allowed. Keep the operation ID either way.
 Send `kj yield` as the only tool call of a reply, as one foreground
 `shell` command with literal arguments. Add no pipe, redirect, stdin,
 second command or flag before `yield`. Run `kj yield --help` alone
-for the available modes. The [dashboard proposal](dashboard.md)
-describes a separate `--wake-on` mode that isn't available yet.
+for the available modes.
 
-A yield only ends the caller's own turn, so it needs no gate key and no
-judge is asked about it. A `deny` or `ask` entry for `kj yield` in
-`/config/kernel/gate.toml` still refuses it.
+Inert and reporting yields need no gate key. A `deny` or `ask` entry
+for `kj yield` in `/config/kernel/gate.toml` still refuses any yield.
 
 A yield never waits for approval. If the policy would ask about it,
 the call is rejected, no ask is opened, and the turn continues. Correct the
 call, or continue the work and finish the turn as usual.
+
+### End the turn and wake once on a tracked reply
+
+In a kernel-driven model actor, take a read-only baseline, then yield with
+its cursor in a separate foreground shell call:
+
+```sh
+kj wait --on '@replies' --timeout 0
+kj yield --wake-on '@replies' --since '<cursor>' --expires 5m
+```
+
+The second call needs effective `drive` authority and a gate that allows
+`kj drive --if-idle` without asking. It does not extend the current
+continuation window. The receipt gives the effective expiry in Unix
+milliseconds, clipped to that window. Only a delivered tracked assignment
+reply addressed to this actor generation can match. Ordinary drifts and
+worker status changes do not match. Remote execution shells do not support
+arming a reply wake.
+
+The shell returns a proposed wake ID. Registration commits at turn
+settlement; if it fails, the turn continues with the reason. `kj context
+wake-status '<id>'` shows whether a wake is armed, coalesced, expired,
+declined, canceled, admitted or started. `kj context wake-cancel '<id>'`
+cancels a still-armed wake without changing its replies or jobs. The
+performer and a verified lineage owner can use both commands.
+
+A reply the running turn already received needs no extra turn. Otherwise,
+the kernel admits at most one idle continuation with the existing reply
+block as its anchor. An armed wake survives restart within its original
+deadline; it does not follow rotation. If the kernel stops after admitting
+but before starting the wake, the receipt keeps the admission and does not
+retry it. The reply is still available with `kj wait --on '@replies'` and
+its original cursor while that cursor remains valid, or in the context log.
 
 ## When a hook asks about a command
 
