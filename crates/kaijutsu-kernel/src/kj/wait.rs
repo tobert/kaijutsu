@@ -678,6 +678,12 @@ impl KjDispatcher {
                 if settled && let Some(outcome) = outcome {
                     message.push_str(&outcome);
                 }
+                if args.ask.is_some() && let Some(decision) = state["status"].as_str() {
+                    message.push_str(&format!(" ({decision})"));
+                }
+                if args.brief && let Some(ask) = state["receipt"]["ask_id"].as_str() {
+                    message.push_str(&format!("; last ask: {ask}"));
+                }
                 if args.brief && state["has_retention_error"] == true {
                     message.push_str("\nCould not retain the outcome. Read the full receipt before retrying.");
                 }
@@ -1804,6 +1810,20 @@ mod tests {
         assert_eq!(data["ask"]["request_id"], request_id);
         assert_eq!(data["ask"]["description"], "shell_write: cargo check");
         assert!(r.message().contains(&format!("kj ledger show '{request_id}'")), "{}", r.message());
+    }
+
+    #[tokio::test]
+    async fn ask_wait_names_the_decision_in_text() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("review"), None, PrincipalId::new());
+        let c = caller_with_context(ctx);
+        let request = pending_ask(&d, ctx, PrincipalId::new(), c.inv.actor_id);
+        let args = [s("wait"), s("--ask"), request.clone(), s("--timeout"), s("0")];
+        let open = d.dispatch(&args, &c).await;
+        assert!(open.message().contains("running (pending)"), "{}", open.message());
+        approval_ledger::decide::abandon(d.kernel_db().lock().conn_for_ledger(), &request, None).unwrap();
+        let closed = d.dispatch(&args, &c).await;
+        assert!(closed.message().contains("done (abandoned)"), "{}", closed.message());
     }
 
     /// An ask the waiter cannot answer does not end its wait.

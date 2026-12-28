@@ -47,8 +47,14 @@ fn wait_on_actor_snapshot_over_rpc() {
         };
         turn(TurnId::new(), "model", "end_turn", at);
         turn(TurnId::new(), "distill", "failed", at + 1);
-        let resumed = command(&kj, root, &["wait", "--on", "@actors:attention", "--since",
-            snapshot["cursor"].as_str().unwrap(), "--timeout", "0"]).await.unwrap();
+        let response = kj.execute_kj_quiet(root, &["wait", "--on", "@actors:attention", "--since",
+            snapshot["cursor"].as_str().unwrap(), "--timeout", "0"].map(String::from)).await.unwrap();
+        assert_eq!(response.exit_code, 0, "{}", response.stderr);
+        for id in &asks {
+            assert!(response.stdout.contains(&format!("{} pending_ask {id}", worker.to_hex())), "{}", response.stdout);
+        }
+        assert!(!response.stdout.contains(&other) && !response.stdout.contains("fixture ask body"));
+        let resumed = response.data.unwrap();
         assert_eq!(resumed["status"], "matched");
         let rows = resumed["matches"].as_array().unwrap();
         assert_eq!(rows.len(), 21);
