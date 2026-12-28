@@ -25,7 +25,7 @@
 //! spec changed.
 //!
 //! See `docs/character-authority.md` for the `context-servers` authority that
-//! admits them on a converted character.
+//! admits them on a character governed by `authority.toml`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

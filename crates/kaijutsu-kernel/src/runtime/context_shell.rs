@@ -251,9 +251,9 @@ impl EmbeddedKaish {
                 // refusal after tool registration.
                 tools.register(crate::runtime::curl_tool::curl_tool(&egress_hosts));
                 // Read-only `git` (`runtime/git_tool.rs`): registered only
-                // here, so only a `ShellPolicy::ReadOnly` shell ever sees it.
-                // The writable shell keeps host `git` reachable through
-                // `ExternalExec::Allow` instead of this builtin.
+                // here, so only a `ShellPolicy::ReadOnly` shell sees it.
+                // Writable in-kernel shells keep `ExternalExec::Deny`; host
+                // `git` runs on a bound `Profile::Exec` `kaijutsu-kaishd`.
                 if read_only {
                     tools.register(crate::runtime::git_tool::git_tool());
                 }

@@ -7,8 +7,9 @@ After=network-online.target
 [Service]
 Type=simple
 # Run under a dedicated unprivileged account separate from kaijutsu-server so
-# OS permissions isolate kernel.db, auth.db, host_key, and rc/*/authority.toml
-# from workspace commands (see docs/kaishd.md and docs/rings.md).
+# OS permissions isolate kernel.db, auth.db, host_key, config-writes.toml,
+# mcp.toml, and rc/*/authority.toml from workspace commands (see docs/kaishd.md
+# and docs/rings.md).
 User=kaijutsu-work
 Group=kaijutsu-work
 EnvironmentFile=/etc/kaijutsu/kaishd-%i.env
@@ -25,25 +26,38 @@ ExecStart=/usr/local/bin/kaijutsu-kaishd \
   --profile exec \
   --confinement required \
   --exec-memory-max ${KAISHD_EXEC_MEMORY_MAX} \
-  --kernel-data-dir ${KAISHD_KERNEL_DATA_DIR}
+  --kernel-data-dir ${KAISHD_KERNEL_DATA_DIR} \
+  --kernel-config-dir ${KAISHD_KERNEL_CONFIG_DIR} \
+  --auth-db ${KAISHD_AUTH_DB} \
+  --host-key ${KAISHD_HOST_KEY}
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
 
 # Delegate cgroup v2 controllers so kaishd moves itself into service/ and every
 # external child into exec/ under ConfinementMode::Required (see docs/kaishd.md).
+# Leave ProtectControlGroups unset so cgroup.procs remains writable.
 Delegate=cpu io memory pids
 # Size KAISHD_EXEC_MEMORY_MAX strictly below MemoryMax (for example, 12G under
 # 16G) so exec/ hits its own ceiling before an ancestor OOM kills service/.
 # MemoryMax=16G
 # Do not set OOMScoreAdjust=-1000: children inherit it and resist exec/memory.max.
 
-# Basic host hardening. Add a systemd drop-in setting ReadWritePaths=<checkout>
-# to match KAISHD_ROOT (systemd does not expand EnvironmentFile vars there).
+# Basic host hardening. REQUIRED: add a systemd drop-in setting
+# ReadWritePaths=<checkout> matching KAISHD_ROOT (systemd does not expand
+# EnvironmentFile vars in ReadWritePaths). Startup fails loudly on --profile exec
+# if KAISHD_ROOT is not writable.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadWritePaths=%S/kaijutsu-work/%i
 
 Environment=RUST_LOG=info

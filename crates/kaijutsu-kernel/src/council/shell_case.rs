@@ -253,15 +253,23 @@ pub(crate) async fn gather(
     mounts.extend(SHELL_MOUNTS.iter().map(|(point, read_only)| (point.to_string(), *read_only)));
 
     let shell = ContextShellInputs::load(kernel, context, false, ShellCwd::Context).await;
-    let env = shell.as_ref().map(|inputs| inputs.environment()).unwrap_or_default();
-    let path = env.get("PATH").cloned().unwrap_or_default();
+    let mut env = shell.as_ref().map(|inputs| inputs.environment()).unwrap_or_default();
     // Static evidence still resolves and pins PATH scripts whenever a context
     // holds `Capability::Exec` (remote `Profile::Exec` execution), even though
-    // in-kernel `EmbeddedKaish` keeps `ExternalExec::Deny`.
+    // in-kernel `EmbeddedKaish` keeps `ExternalExec::Deny`. Populate `PATH`
+    // from `kernel.host_path()` when the shell itself returned `Deny` and the
+    // context did not override `PATH`.
     let exec = match kernel.broker().binding_checked(&context).await {
         Ok(binding) => Ok(binding.allows(&crate::mcp::Capability::Exec)),
         Err(e) => Err(format!("the context shell's settings could not be read: {e}")),
     };
+    if matches!(exec, Ok(true))
+        && !env.contains_key("PATH")
+        && let Some(host_path) = kernel.host_path()
+    {
+        env.insert("PATH".into(), host_path.to_string());
+    }
+    let path = env.get("PATH").cloned().unwrap_or_default();
     let defined = defined_tools(command);
     let mut tools: Option<Result<HashMap<String, String>, String>> = None;
     let mut names = HashMap::new();

@@ -45,7 +45,7 @@ impl RemoteSubmission {
         let unread = |e: crate::kernel_db::KernelDbError| format!("the context's execution binding could not be read: {e}");
         let Some(binding) = db.execution_binding(context).map_err(unread)? else { return Ok(None) };
         let rel_cwd = db.execution_rel_cwd(context).map_err(unread)?.unwrap_or_default();
-        let env = db.get_context_env(context).map_err(unread)?.into_iter().map(|row| (row.key, row.value)).collect();
+        let env = db.get_context_exports(context).map_err(unread)?.into_iter().map(|row| (row.key, row.value)).collect();
         Ok(Some(Self { binding, rel_cwd, env }))
     }
 
@@ -184,4 +184,78 @@ pub(crate) async fn run_approved(
     let outcome = CommandOutcome::new(execution, started.elapsed().as_millis() as u64);
     super::command::settle_operation(kernel, receipt, &outcome, None)?;
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel_db::ContextRow;
+    use kaijutsu_types::{ContextState, PrincipalId};
+
+    #[test]
+    fn capture_filters_reserved_shell_vars() {
+        let db = KernelDb::temporary().unwrap();
+        let ws = db.get_or_create_default_workspace(PrincipalId::system()).unwrap();
+        let ctx = ContextId::new();
+        db.insert_document(&crate::kernel_db::DocumentRow {
+            document_id: ctx,
+            workspace_id: ws,
+            doc_kind: kaijutsu_types::DocKind::Conversation,
+            language: None,
+            path: None,
+            created_at: 0,
+            created_by: PrincipalId::system(),
+        })
+        .unwrap();
+        db.insert_context(&ContextRow {
+            context_id: ctx,
+            label: Some("remote-env".into()),
+            system_prompt: None,
+            context_state: ContextState::Live,
+            created_at: 0,
+            created_by: PrincipalId::system(),
+            forked_from: None,
+            fork_kind: None,
+            archived_at: None,
+            workspace_id: Some(ws),
+            preset_id: None,
+            concluded_at: None,
+            last_activity_at: None,
+            promoted_at: None,
+            pinned_slot: None,
+            demoted_at: None,
+            paused_at: None,
+            origin_host: None,
+            performer: None,
+            supervisor_ctx: None,
+            persona: None,
+            board_id: None,
+        })
+        .unwrap();
+        db.insert_execution_binding(
+            ctx,
+            &Binding {
+                provider: "SHA256:p".into(),
+                workspace: "repo".into(),
+                generation: "g1".into(),
+                fingerprint: "SHA256:p".into(),
+            },
+        )
+        .unwrap();
+        db.set_context_env(ctx, "USER_VAR", "keep").unwrap();
+        // Simulate legacy stored reserved kernel vars that set_context_env rejects.
+        for key in ["KJ_TURN", "KJ_RC_DEPTH"] {
+            db.conn_for_ledger()
+                .execute(
+                    "INSERT INTO context_env (context_id, key, value) VALUES (?1, ?2, 'spoofed')",
+                    rusqlite::params![ctx.as_bytes().as_slice(), key],
+                )
+                .unwrap();
+        }
+
+        let captured = RemoteSubmission::capture(&db, ctx).unwrap().unwrap();
+        assert_eq!(captured.env.get("USER_VAR").map(String::as_str), Some("keep"));
+        assert!(!captured.env.contains_key("KJ_TURN"));
+        assert!(!captured.env.contains_key("KJ_RC_DEPTH"));
+    }
 }

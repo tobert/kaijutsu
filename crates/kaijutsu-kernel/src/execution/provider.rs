@@ -820,10 +820,16 @@ impl Registry {
                 ReadArtifactReply::Rejected(rej) => return Err(rej.message),
             };
             if let Some(prev) = expected_total {
+                if chunk.path != normalized_path {
+                    return Err(format!(
+                        "remote artifact changed path mid-transfer ('{normalized_path}' -> '{}')",
+                        chunk.path
+                    ));
+                }
                 if chunk.total_bytes != prev {
                     return Err(format!(
-                        "remote artifact '{}' changed size mid-transfer ({prev} -> {})",
-                        chunk.path, chunk.total_bytes
+                        "remote artifact '{normalized_path}' changed size mid-transfer ({prev} -> {})",
+                        chunk.total_bytes
                     ));
                 }
             } else {
@@ -1170,5 +1176,61 @@ mod tests {
             panic!("expected CancelOnDrop");
         };
         assert_eq!(op_id, "op-cancel");
+    }
+
+    #[tokio::test]
+    async fn stage_remote_artifact_rejects_inconsistent_or_oversized_transfers() {
+        use kaijutsu_types::kaishd::ReadArtifactOutcome;
+
+        async fn run_case(replies: Vec<ReadArtifactReply>) -> Result<(kaijutsu_cas::ContentHash, u64, String), String> {
+            let r = Arc::new(Registry::new());
+            let (info, mut cmds) = r
+                .register("key".into(), test_hello("key", "g1", [4u8; 16], 1))
+                .await
+                .unwrap();
+            let responder = tokio::spawn(async move {
+                for rep in replies {
+                    if let Some(ProviderCommand::ReadArtifact { reply, .. }) = cmds.recv().await {
+                        let _ = reply.send(Ok(rep));
+                    }
+                }
+            });
+            let store = kaijutsu_cas::FileStore::at_path(tempfile::tempdir().unwrap().keep());
+            let out = r.stage_remote_artifact(&info.binding, "", "out.bin", "application/octet-stream", &store).await;
+            let _ = responder.await;
+            out
+        }
+
+        // Mid-transfer size change.
+        let err = run_case(vec![
+            ReadArtifactReply::Ok(ReadArtifactOutcome { data: vec![1; 4], total_bytes: 8, eof: false, path: "out.bin".into() }),
+            ReadArtifactReply::Ok(ReadArtifactOutcome { data: vec![2; 4], total_bytes: 12, eof: true, path: "out.bin".into() }),
+        ]).await.unwrap_err();
+        assert!(err.contains("changed size"), "{err}");
+
+        // Mid-transfer path change.
+        let err = run_case(vec![
+            ReadArtifactReply::Ok(ReadArtifactOutcome { data: vec![1; 4], total_bytes: 8, eof: false, path: "out.bin".into() }),
+            ReadArtifactReply::Ok(ReadArtifactOutcome { data: vec![2; 4], total_bytes: 8, eof: true, path: "other.bin".into() }),
+        ]).await.unwrap_err();
+        assert!(err.contains("changed path"), "{err}");
+
+        // Over 16 MiB total size cap.
+        let err = run_case(vec![
+            ReadArtifactReply::Ok(ReadArtifactOutcome { data: vec![], total_bytes: MAX_ARTIFACT_STAGE_BYTES + 1, eof: false, path: "out.bin".into() }),
+        ]).await.unwrap_err();
+        assert!(err.contains("staging limit"), "{err}");
+
+        // Early EOF size mismatch.
+        let err = run_case(vec![
+            ReadArtifactReply::Ok(ReadArtifactOutcome { data: vec![1; 4], total_bytes: 8, eof: true, path: "out.bin".into() }),
+        ]).await.unwrap_err();
+        assert!(err.contains("size mismatch"), "{err}");
+
+        // Empty non-EOF chunk.
+        let err = run_case(vec![
+            ReadArtifactReply::Ok(ReadArtifactOutcome { data: vec![], total_bytes: 8, eof: false, path: "out.bin".into() }),
+        ]).await.unwrap_err();
+        assert!(err.contains("empty non-EOF"), "{err}");
     }
 }

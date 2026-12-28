@@ -2646,3 +2646,41 @@ async fn fork_and_rotate_inherit_context_execution_body() {
 fn fork_and_rotate_inherit_context_execution() {
     crate::on_rc_thread(fork_and_rotate_inherit_context_execution_body);
 }
+
+/// If copying `context_execution` fails during `kj context rotate`, the
+/// successor context/document rows roll back and the predecessor stays live.
+async fn rotate_rolls_back_on_execution_copy_failure_body() {
+    let f = rotation_fixture().await;
+    seed_story(&f, 1);
+    let binding = crate::execution::Binding {
+        provider: "SHA256:provider".into(),
+        workspace: "project".into(),
+        generation: "gen1".into(),
+        fingerprint: "SHA256:provider".into(),
+    };
+    {
+        let db = f.d.kernel_db().lock();
+        db.insert_execution_binding(f.seat, &binding).unwrap();
+        db.conn_for_ledger()
+            .execute_batch(
+                "CREATE TRIGGER boom_rotate_exec BEFORE INSERT ON context_execution
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+            )
+            .unwrap();
+    }
+
+    let before_count = f.d.kernel_db().lock().list_all_contexts().unwrap().len();
+    let caller = rotation_caller(f.seat, f.banto);
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &caller).await;
+    assert!(!rotated.is_ok(), "aborted context_execution copy must fail rotate");
+
+    let db = f.d.kernel_db().lock();
+    db.conn_for_ledger().execute_batch("DROP TRIGGER boom_rotate_exec;").unwrap();
+    assert_eq!(db.list_all_contexts().unwrap().len(), before_count, "no orphan successor row");
+    assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived(), "predecessor stays live");
+}
+
+#[test]
+fn rotate_rolls_back_on_execution_copy_failure() {
+    crate::on_rc_thread(rotate_rolls_back_on_execution_copy_failure_body);
+}

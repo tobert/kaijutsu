@@ -1668,33 +1668,44 @@ artifact revision shares:
 
 - **Systemd unit & Ring 0 isolation check:** Shipped
   `contrib/kaijutsu-kaishd@.service` with `User=kaijutsu-work`,
-  `Delegate=cpu io memory pids`, and `--profile exec --confinement required`.
-  Added `--kernel-data-dir` / `verify_kernel_isolation` in
-  `kaijutsu-kaishd/src/main.rs` to refuse startup if the workspace overlaps the
-  kernel data directory or if `kernel.db`, `auth.db`, `host_key`, or
-  `rc/*/authority.toml` is readable.
+  `Delegate=cpu io memory pids`, host hardening directives (leaving
+  `ProtectControlGroups=` unset for `cgroup.procs`), and
+  `--profile exec --confinement required`. Added `--kernel-data-dir`,
+  `--kernel-config-dir`, `--auth-db`, `--host-key`, `--forbid-path`, and
+  `verify_kernel_isolation` in `kaijutsu-kaishd/src/main.rs` to validate
+  absolute non-overlapping paths, reject symlinks (`O_NOFOLLOW`), enforce
+  distinct Unix UID ownership (unless `--allow-same-uid` in tests), probe
+  workspace writability, and fail loudly on readable `kernel.db`, `auth.db`,
+  `host_key`, `config-writes.toml`, `mcp.toml`, or `rc/*/authority.toml`.
 - **Execution binding inheritance:** Added `write_execution_binding`,
   `execution_binding_with_cwd`, and `copy_context_execution` in
   `kernel_db/context_env.rs`; updated `insert_forked_context`, `kj fork`, and
   `kj context rotate` to inherit provider binding and `rel_cwd` atomically
-  while refusing `--pwd` on bound contexts.
+  while refusing `--pwd` on bound contexts. Filtered reserved `SHELL_VARS`
+  (`KJ_TURN`, `KJ_RC_DEPTH`, etc.) in `runtime/remote_run.rs` via
+  `get_context_exports`.
 - **`declareContextMcpServers` & `Command::new` audit:** Restricted host-side
   stdio MCP server launches strictly to verified `OwnerUserKey` (removing the
   `own_seat` + `exec` host-launch fallback). Audited every `Command::new` in
   `kaijutsu-kernel`/`kaijutsu-server`: `mcp/servers/external.rs:547` is the
-  only non-test production `Command::new` (Ring 0 person-gated via `mcp.toml`
-  + `kj mcp reload`, or `OwnerUserKey` via `declareContextMcpServers`); all
-  other matches are `#[cfg(test)]` fixtures or non-subprocess builders
-  (`clap::Command`, `PlannedCommand`, `WrappedCommand`).
-- **CAS artifact staging:** Added `readArtifact @8` on `KaishdProvider`
+  only non-test production `Command::new` (`mcp.toml` reloads/restarts via
+  `kj mcp reload|restart` are gated on `Capability::ConfigWrite`, while
+  `declareContextMcpServers` requires `OwnerUserKey`); all other matches are
+  `#[cfg(test)]` fixtures or non-subprocess builders (`clap::Command`,
+  `PlannedCommand`, `WrappedCommand`).
+- **CAS artifact staging seam:** Added `readArtifact @8` on `KaishdProvider`
   (`kaishd.capnp`) backed by `openat2(BENEATH | NO_SYMLINKS | NO_XDEV)`
   chunked reads (`MAX_ARTIFACT_CHUNK_BYTES = 256 KiB`) and
-  `Registry::stage_remote_artifact` (`MAX_ARTIFACT_STAGE_BYTES = 16 MiB`)
-  storing shareable fixtures into the kernel CAS without granting `kaishd`
-  direct access to the kernel data directory.
+  `Registry::stage_remote_artifact` (`MAX_ARTIFACT_STAGE_BYTES = 16 MiB`,
+  checking size and normalized path consistency on every chunk) without
+  granting `kaishd` direct access to the kernel data directory. Production
+  caller wiring and private revision authorization land with Wave 3/4.
 - **Disabled in-kernel `ExternalExec::Allow`:** Flipped
   `ContextShellInputs::load` (`runtime/context_shell.rs`) from
-  `ExternalExec::Allow` to `ExternalExec::Deny`. Removed
-  `SshServerConfig::with_host_exec()` in favor of `with_exec_capability()` and
-  a reusable loopback `kaijutsu-kaishd` `Profile::Exec` test harness
+  `ExternalExec::Allow` to `ExternalExec::Deny`. Kept static
+  PATH/script-pinning evidence in `council/shell_case.rs` reading
+  `Capability::Exec` and `kernel.host_path()` fallback (noting in-kernel
+  shells never spawn host binaries). Removed `SshServerConfig::with_host_exec()`
+  in favor of `with_exec_capability()` and a reusable loopback
+  `kaijutsu-kaishd` `Profile::Exec` test harness
   (`tests/common/kaishd_harness.rs`).
