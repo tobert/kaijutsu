@@ -304,6 +304,15 @@ fn status_changes_arrive_on_the_same_feed_as_text() {
 
         let kv = kernel_version(&kernel, context_id).await;
         drain_until(&mut mirror, &mut rx, kv).await;
+        let resp = kernel
+            .read_text(
+                context_id,
+                &[kaijutsu_types::TextReadRequest { block_id, generation: 0, have: 0 }],
+                0,
+            )
+            .await
+            .unwrap();
+        mirror.apply_text_slice(&resp.slices[0]);
 
         let seen = mirror.block(&block_id).unwrap();
         assert_eq!(seen.content, "output");
@@ -367,6 +376,15 @@ fn a_feed_carries_only_its_own_context() {
         // `receive` REFUSES a foreign delivery, so a leak fails this loop
         // rather than being quietly absorbed.
         drain_until(&mut mirror, &mut rx, kv).await;
+        let resp = kernel
+            .read_text(
+                watched,
+                &[kaijutsu_types::TextReadRequest { block_id: watched_block, generation: 0, have: 0 }],
+                0,
+            )
+            .await
+            .unwrap();
+        mirror.apply_text_slice(&resp.slices[0]);
 
         assert!(
             mirror.block(&other_block).is_none(),
@@ -431,6 +449,15 @@ fn a_released_feed_does_not_end_the_session_or_other_feeds() {
         .await;
         let kv = kernel_version(&kernel, kept).await;
         drain_until(&mut mirror, &mut kept_rx, kv).await;
+        let resp = kernel
+            .read_text(
+                kept,
+                &[kaijutsu_types::TextReadRequest { block_id: kept_block, generation: 0, have: 0 }],
+                0,
+            )
+            .await
+            .unwrap();
+        mirror.apply_text_slice(&resp.slices[0]);
         assert!(
             mirror
                 .block(&kept_block)
@@ -484,28 +511,39 @@ fn an_append_crosses_the_wire_as_a_suffix() {
         )
         .await;
 
-        let mut appended = None;
+        let mut saw_text_appended = false;
         let kv = kernel_version(&kernel, context_id).await;
         while mirror.version() < kv {
             let delivery = match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
                 Ok(Some(FeedEvent::Changed(d))) => d,
                 other => panic!("expected a delivery, got {other:?}"),
             };
+            // `textAppended` is retired from the wire change feed in wire v7;
+            // pull streaming text with `readText` instead.
             for change in delivery.changes() {
-                if let ContextChange::TextAppended { block_id: id, suffix } = change
+                if let ContextChange::TextReplaced { block_id: id, content } = change
                     && *id == block_id
                 {
-                    appended = Some(suffix.clone());
+                    let _ = content;
+                    saw_text_appended = true;
                 }
             }
             mirror.receive(delivery).unwrap();
         }
-
-        assert_eq!(
-            appended.as_deref(),
-            Some(" and more"),
-            "an append must cross the wire as its suffix alone, never as the whole block"
+        assert!(
+            !saw_text_appended,
+            "an append must not cross the wire as a full-block TextReplaced"
         );
+        let resp = kernel
+            .read_text(
+                context_id,
+                &[kaijutsu_types::TextReadRequest { block_id, generation: 0, have: 0 }],
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.slices.len(), 1);
+        assert!(resp.slices[0].text.ends_with(" and more"), "got {:?}", resp.slices[0]);
     });
 }
 

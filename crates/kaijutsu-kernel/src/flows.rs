@@ -366,10 +366,12 @@ impl BlockFlow {
         }
     }
 
-    pub fn kind(&self) -> BlockFlowKind {
-        match self {
+    /// Wire event discriminant, or `None` for internal-only events
+    /// (`TextAppended`, retired from the wire in version 7 in favor of `readText`).
+    pub fn kind(&self) -> Option<BlockFlowKind> {
+        Some(match self {
             Self::Inserted { .. } => BlockFlowKind::Inserted,
-            Self::TextAppended { .. } => BlockFlowKind::TextAppended,
+            Self::TextAppended { .. } => return None,
             Self::TextReplaced { .. } => BlockFlowKind::TextReplaced,
             Self::Deleted { .. } => BlockFlowKind::Deleted,
             Self::StatusChanged { .. } => BlockFlowKind::StatusChanged,
@@ -382,7 +384,7 @@ impl BlockFlow {
             Self::ContextSwitched { .. } => BlockFlowKind::ContextSwitched,
             Self::RenderCue { .. } => BlockFlowKind::RenderCue,
             Self::BeatSync { .. } => BlockFlowKind::BeatSync,
-        }
+        })
     }
 
     pub fn matches_filter(&self, filter: &BlockEventFilter) -> bool {
@@ -390,7 +392,9 @@ impl BlockFlow {
         if matches!(self, Self::RenderCue { .. } | Self::BeatSync { .. }) {
             return true;
         }
-        if !filter.event_types.is_empty() && !filter.event_types.contains(&self.kind()) {
+        if !filter.event_types.is_empty()
+            && !self.kind().is_some_and(|k| filter.event_types.contains(&k))
+        {
             return false;
         }
         if !filter.context_ids.is_empty() && !filter.context_ids.contains(&self.context_id()) {

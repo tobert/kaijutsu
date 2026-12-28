@@ -592,6 +592,57 @@ impl KernelHandle {
         Ok(response.get()?.get_content()?.to_string()?)
     }
 
+    /// Pull streaming block text tails using opaque `gen` tokens and 0-based
+    /// Unicode scalar (`char`) offsets (`have`, `len`).
+    #[tracing::instrument(skip(self, requests), name = "rpc_client.read_text")]
+    pub async fn read_text(
+        &self,
+        context_id: ContextId,
+        requests: &[kaijutsu_types::TextReadRequest],
+        wait_ms: u64,
+    ) -> Result<kaijutsu_types::TextReadResponse, RpcError> {
+        let mut request = self.kernel.read_text_request();
+        {
+            let mut p = request.get();
+            p.set_context_id(context_id.as_bytes());
+            p.set_wait_ms(wait_ms);
+            let mut list = p.reborrow().init_requests(requests.len() as u32);
+            for (i, item) in requests.iter().enumerate() {
+                let mut b = list.reborrow().get(i as u32);
+                kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), &item.block_id);
+                b.set_gen(item.generation);
+                b.set_have(item.have);
+            }
+            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
+            let mut trace = p.init_trace();
+            trace.set_traceparent(&traceparent);
+            trace.set_tracestate(&tracestate);
+        }
+        let response = request.send().promise.await?;
+        let reader = response.get()?;
+        let next_poll_ms = reader.get_next_poll_ms();
+        let list = reader.get_slices()?;
+        let mut slices = Vec::with_capacity(list.len() as usize);
+        for item in list.iter() {
+            slices.push(kaijutsu_types::TextReadSlice {
+                block_id: kaijutsu_wire::parse_block_id(&item.get_block_id()?)?,
+                generation: item.get_gen(),
+                is_append: item.get_is_append(),
+                offset: item.get_offset(),
+                len: item.get_len(),
+                text: item.get_text()?.to_string()?,
+                finished: item.get_finished(),
+                missing: item.get_missing(),
+                rate: item.get_rate(),
+                last_delta_age_ms: item.get_last_delta_age_ms(),
+            });
+        }
+        Ok(kaijutsu_types::TextReadResponse {
+            slices,
+            next_poll_ms,
+        })
+    }
+
     /// Resolve a label directly against `KernelDb` (indexed lookup; reaches archived contexts too).
     #[tracing::instrument(skip(self), name = "rpc_client.resolve_context_label")]
     pub async fn resolve_context_label(&self, label: &str) -> Result<Option<ContextInfo>, RpcError> {

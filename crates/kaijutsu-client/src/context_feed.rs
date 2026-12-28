@@ -44,12 +44,8 @@ pub enum ContextChange {
         block_id: BlockId,
         after_id: Option<BlockId>,
     },
-    /// Text was added at the end. Append `suffix` to what you hold.
-    TextAppended {
-        block_id: BlockId,
-        suffix: String,
-    },
-    /// Text changed in some other way. Replace what you hold with `content`.
+    /// Text changed. Replace what you hold with `content`. (Streaming appends
+    /// are pulled via `Kernel.readText` instead of riding this feed.)
     TextReplaced {
         block_id: BlockId,
         content: String,
@@ -267,12 +263,10 @@ fn parse_change(reader: context_event::Reader<'_>) -> Result<ContextChange, capn
                 },
             }
         }
-        context_event::TextAppended(r) => {
-            let r = r?;
-            ContextChange::TextAppended {
-                block_id: parse_block_id(&r.get_block_id()?)?,
-                suffix: r.get_suffix()?.to_str()?.to_owned(),
-            }
+        context_event::Retired4(()) => {
+            return Err(capnp::Error::failed(
+                "server emitted retired ContextEvent ordinal 4 (textAppended); streaming text uses readText".into(),
+            ));
         }
         context_event::TextReplaced(r) => {
             let r = r?;
@@ -607,6 +601,30 @@ impl ContextMirror {
         Err(error)
     }
 
+    /// Apply a `readText` streaming slice without changing `self.version()`.
+    pub fn apply_text_slice(&mut self, slice: &kaijutsu_types::TextReadSlice) {
+        if slice.missing {
+            return;
+        }
+        let Some(&idx) = self.index.get(&slice.block_id) else {
+            return;
+        };
+        if slice.is_append {
+            if !slice.text.is_empty() {
+                self.blocks[idx].content.push_str(&slice.text);
+                self.revisions.insert(slice.block_id, next_revision());
+            }
+        } else {
+            self.blocks[idx].content.clear();
+            self.blocks[idx].content.push_str(&slice.text);
+            self.revisions.insert(slice.block_id, next_revision());
+        }
+        if slice.finished && !self.blocks[idx].status.is_terminal() {
+            self.blocks[idx].status = Status::Done;
+            self.revisions.insert(slice.block_id, next_revision());
+        }
+    }
+
     fn apply_change(&mut self, change: ContextChange) -> Result<(), MirrorError> {
         // The block whose drawn form this change moves. A move changes order
         // only, and a delete leaves nothing to draw.
@@ -617,8 +635,7 @@ impl ContextMirror {
                 None
             }
             ContextChange::BlockMoved { .. } => None,
-            ContextChange::TextAppended { block_id, .. }
-            | ContextChange::TextReplaced { block_id, .. }
+            ContextChange::TextReplaced { block_id, .. }
             | ContextChange::StatusChanged { block_id, .. }
             | ContextChange::CollapsedChanged { block_id, .. }
             | ContextChange::ExcludedChanged { block_id, .. }
@@ -648,10 +665,6 @@ impl ContextMirror {
                 let at = self.position_after(after_id.as_ref())?;
                 self.blocks.insert(at, block);
                 self.reindex();
-            }
-            ContextChange::TextAppended { block_id, suffix } => {
-                let i = self.require(&block_id)?;
-                self.blocks[i].content.push_str(&suffix);
             }
             ContextChange::TextReplaced { block_id, content } => {
                 let i = self.require(&block_id)?;
@@ -790,7 +803,7 @@ mod tests {
     fn a_mirror_without_a_snapshot_stops_buffering_at_the_cap() {
         let context = ctx();
         let mut mirror = ContextMirror::new(context);
-        let text = || ContextChange::TextAppended { block_id: BlockId::new(context, PrincipalId::new(), 1), suffix: "x".into() };
+        let text = || ContextChange::TextReplaced { block_id: BlockId::new(context, PrincipalId::new(), 1), content: "x".into() };
         for version in 1..=MAX_BUFFERED_DELIVERIES as u64 {
             mirror.receive(delivery(context, version, vec![text()])).unwrap();
         }
@@ -849,7 +862,7 @@ mod tests {
         let mut mirror = ContextMirror::new(c);
         mirror.apply_snapshot(vec![b], 1).unwrap();
         let group = delivery(c, 2, vec![
-            ContextChange::TextAppended { block_id: id, suffix: "!".into() },
+            ContextChange::TextReplaced { block_id: id, content: "start!".into() },
             ContextChange::StatusChanged { block_id: id, status: Status::Done },
         ]);
         mirror.receive(group.clone()).unwrap();
@@ -866,9 +879,9 @@ mod tests {
         let id = b.id;
         let mut mirror = ContextMirror::new(c);
         mirror.receive(batched(c, vec![
-            (2, ContextChange::TextAppended { block_id: id, suffix: "!".into() }),
+            (2, ContextChange::TextReplaced { block_id: id, content: "start!".into() }),
             (2, ContextChange::StatusChanged { block_id: id, status: Status::Done }),
-            (3, ContextChange::TextAppended { block_id: id, suffix: "next".into() }),
+            (3, ContextChange::TextReplaced { block_id: id, content: "start!next".into() }),
         ])).unwrap();
         mirror.apply_snapshot(vec![b], 2).unwrap();
         assert_eq!(mirror.block(&id).unwrap().content, "start!next");
@@ -892,16 +905,12 @@ mod tests {
                 vec![
                     (
                         11,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "こんにちは".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "こんにちは".into(),
                         },
                     ),
                     (
                         12,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "、世界".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "、世界".into(),
                         },
                     ),
                 ],
@@ -1089,9 +1098,7 @@ mod tests {
             .receive(delivery(
                 c,
                 6,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "e".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "abce".into(),
                 }],
             ))
             .unwrap();
@@ -1099,9 +1106,7 @@ mod tests {
             .receive(delivery(
                 c,
                 5,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "d".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "abcd".into(),
                 }],
             ))
             .unwrap();
@@ -1137,9 +1142,7 @@ mod tests {
             .receive(delivery(
                 c,
                 5,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "c".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "c".into(),
                 }],
             ))
             .expect("a straggler the snapshot covers is not an error");
@@ -1147,9 +1150,7 @@ mod tests {
             .receive(delivery(
                 c,
                 3,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "b".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "b".into(),
                 }],
             ))
             .expect("an older straggler likewise");
@@ -1179,9 +1180,7 @@ mod tests {
             .receive(delivery(
                 c,
                 7,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "d".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "abcd".into(),
                 }],
             ))
             .unwrap();
@@ -1193,9 +1192,7 @@ mod tests {
             .receive(delivery(
                 c,
                 6,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "MISSING".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "MISSING".into(),
                 }],
             ))
             .unwrap_err();
@@ -1223,23 +1220,17 @@ mod tests {
                 vec![
                     (
                         5,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "a".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "a".into(),
                         },
                     ),
                     (
                         6,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "b".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "b".into(),
                         },
                     ),
                     (
                         7,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "c".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "abc".into(),
                         },
                     ),
                 ],
@@ -1366,16 +1357,12 @@ mod tests {
                 vec![
                     (
                         2,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "-ok".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "start-ok".into(),
                         },
                     ),
                     (
                         3,
-                        ContextChange::TextAppended {
-                            block_id: stranger,
-                            suffix: "-boom".into(),
+                        ContextChange::TextReplaced { block_id: stranger, content: "-boom".into(),
                         },
                     ),
                 ],
@@ -1390,9 +1377,7 @@ mod tests {
             .receive(delivery(
                 c,
                 4,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "-more".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "start-ok-more".into(),
                 }],
             ))
             .unwrap_err();
@@ -1408,9 +1393,7 @@ mod tests {
             .receive(delivery(
                 c,
                 4,
-                vec![ContextChange::TextAppended {
-                    block_id: id,
-                    suffix: "-more".into(),
+                vec![ContextChange::TextReplaced { block_id: id, content: "start-ok-more".into(),
                 }],
             ))
             .expect("a rehydrated mirror works again");
@@ -1479,9 +1462,7 @@ mod tests {
                 vec![
                     (
                         2,
-                        ContextChange::TextAppended {
-                            block_id: id,
-                            suffix: "done.\n".into(),
+                        ContextChange::TextReplaced { block_id: id, content: "done.\n".into(),
                         },
                     ),
                     (

@@ -330,7 +330,6 @@ fn carries(flow: &BlockFlow) -> bool {
         BlockFlow::Inserted { .. }
             | BlockFlow::Deleted { .. }
             | BlockFlow::Moved { .. }
-            | BlockFlow::TextAppended { .. }
             | BlockFlow::TextReplaced { .. }
             | BlockFlow::StatusChanged { .. }
             | BlockFlow::CollapsedChanged { .. }
@@ -371,13 +370,6 @@ fn write_event(builder: context_event::Builder<'_>, flow: &BlockFlow) {
             if let Some(after) = after_id {
                 kaijutsu_wire::set_block_id(&mut b.reborrow().init_after_id(), after);
             }
-        }
-        BlockFlow::TextAppended {
-            block_id, suffix, ..
-        } => {
-            let mut b = builder.init_text_appended();
-            b.set_suffix(suffix);
-            kaijutsu_wire::set_block_id(&mut b.reborrow().init_block_id(), block_id);
         }
         BlockFlow::TextReplaced {
             block_id, content, ..
@@ -504,8 +496,8 @@ mod tests {
             let id = BlockId::new(ctx, PrincipalId::new(), 1);
             let bus = FlowBus::new(8);
             let sub = bus.subscribe("block.>");
-            let publish = |version| bus.publish(BlockFlow::TextAppended {
-                context_id: ctx, block_id: id, suffix: "x".into(), version, source: OpSource::Local,
+            let publish = |version| bus.publish(BlockFlow::TextReplaced {
+                context_id: ctx, block_id: id, content: "x".into(), version, source: OpSource::Local,
             });
             let (deliveries, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let (terminations, mut ended) = tokio::sync::mpsc::unbounded_channel();
@@ -559,8 +551,8 @@ mod tests {
             let feed = start_context_feed(
                 observer, ctx, &bus, KernelId::new(), cancel.clone(), DisconnectToken::default(), Box::new(|| true), Box::new(|_| None),
             );
-            bus.publish(BlockFlow::TextAppended {
-                context_id: ctx, block_id: id, suffix: "x".into(), version: 1,
+            bus.publish(BlockFlow::TextReplaced {
+                context_id: ctx, block_id: id, content: "x".into(), version: 1,
                 source: OpSource::Local,
             });
             let feed = tokio::task::spawn_local(feed);
@@ -599,10 +591,10 @@ mod tests {
             let sub = bus.subscribe("block.>");
             let mut mirror = ContextMirror::new(ctx);
             mirror.apply_snapshot(store.block_snapshots(ctx).unwrap(), store.get(ctx).unwrap().version()).unwrap();
-            for _ in 0..FEED_BATCH_MAX - 1 { store.append_text(ctx, &id, "x").unwrap(); }
+            for _ in 0..FEED_BATCH_MAX - 1 { store.replace_text_as(ctx, &id, "hello", None).unwrap(); }
             store.submit_draft(ctx, me, None).unwrap();
             let submitted_version = store.get(ctx).unwrap().version();
-            store.append_text(ctx, &id, "after").unwrap();
+            store.replace_text_as(ctx, &id, "hello after", None).unwrap();
             let target = store.get(ctx).unwrap().version();
             let (observer, mut rx) = context_feed_channel(8);
             let cancel = CancellationToken::new();
@@ -650,8 +642,8 @@ mod tests {
             let bus = FlowBus::new(8);
             let sub = bus.subscribe("block.>");
             for version in [2, 1] {
-                bus.publish(BlockFlow::TextAppended { context_id: ctx, block_id: id,
-                    suffix: "x".into(), version, source: OpSource::Local });
+                bus.publish(BlockFlow::TextReplaced { context_id: ctx, block_id: id,
+                    content: "x".into(), version, source: OpSource::Local });
             }
             let (observer, mut rx) = context_feed_channel(8);
             let disconnect = DisconnectToken::default();
@@ -669,8 +661,8 @@ mod tests {
         use kaijutsu_kernel::flows::OpSource;
         let ctx = ContextId::new();
         let id = BlockId::new(ctx, PrincipalId::new(), 1);
-        let flow = BlockFlow::TextAppended { context_id: ctx, block_id: id,
-            suffix: "x".into(), version: 1, source: OpSource::Local };
+        let flow = BlockFlow::TextReplaced { context_id: ctx, block_id: id,
+            content: "x".into(), version: 1, source: OpSource::Local };
         let mut first = FlowMessage::new(flow.subject(), flow.clone());
         first.group_end = false;
         let mut batch = Vec::new();

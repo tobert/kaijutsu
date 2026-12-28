@@ -245,14 +245,14 @@ fn test_bind_kernel_rejects_stale_kernel() {
 fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
     run_local(|| async {
         let addr = start_server().await;
-        assert_eq!(kaijutsu_types::WIRE_VERSION, 6);
+        assert_eq!(kaijutsu_types::WIRE_VERSION, 7);
 
-        let msg = bind_kernel_raw_expect_refused(addr, 5).await;
-        assert!(msg.contains("client wire version 5") && msg.contains("kernel wire version 6"), "{msg}");
+        let msg = bind_kernel_raw_expect_refused(addr, 6).await;
+        assert!(msg.contains("client wire version 6") && msg.contains("kernel wire version 7"), "{msg}");
         assert!(msg.contains("client is stale"), "{msg}");
 
-        let msg = bind_kernel_raw_expect_refused(addr, 7).await;
-        assert!(msg.contains("client wire version 7") && msg.contains("kernel wire version 6"), "{msg}");
+        let msg = bind_kernel_raw_expect_refused(addr, 8).await;
+        assert!(msg.contains("client wire version 8") && msg.contains("kernel wire version 7"), "{msg}");
         assert!(msg.contains("kernel is stale"), "{msg}");
 
         let msg = bind_kernel_raw_expect_refused(addr, 0).await;

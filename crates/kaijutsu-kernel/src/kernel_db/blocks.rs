@@ -600,6 +600,34 @@ impl KernelDb {
         }
         Ok(())
     }
+    /// Append one asynchronously flushed streaming chunk to `block_chunks` and
+    /// update `blocks.char_len` without bumping `documents.version`.
+    /// No-op if the block was already deleted or replaced.
+    pub(crate) fn flush_stream_chunk(
+        &self,
+        document_id: ContextId,
+        block_id: &BlockId,
+        tail: &str,
+        char_len: usize,
+    ) -> KernelDbResult<()> {
+        if tail.is_empty() || !self.block_rows_available()? {
+            return Ok(());
+        }
+        self.in_transaction(|db| {
+            let [d, p, s] = key(block_id, &document_id)?;
+            let changed = db.conn
+                .prepare_cached(
+                    "UPDATE blocks SET char_len = ?4
+                     WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3 AND deleted_at IS NULL",
+                )?
+                .execute(rusqlite::params![d, p, s, char_len as i64])?;
+            if changed == 1 {
+                append_chunk(&db.conn, &document_id, block_id, tail)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Apply one journaled mutation to the document's block rows and set the
     /// document's version, inside the caller's transaction. `doc` and
     /// `version` are the document as the mutation left it.

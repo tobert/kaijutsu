@@ -320,6 +320,8 @@ pub struct BlockStore {
     block_flows: Option<SharedBlockFlowBus>,
     /// Incremental live-status cache updated in `journal_op` and populated lazily on miss.
     live_status: DashMap<ContextId, Status>,
+    /// In-memory streaming tail state and async `block_chunks` flush tracker.
+    stream_tracker: stream_text::StreamTracker,
     /// Test fault injection: `insert_from_snapshot_as` fails when this countdown hits 1.
     #[cfg(test)]
     fail_insert_countdown: std::sync::atomic::AtomicUsize,
@@ -373,6 +375,7 @@ impl BlockStore {
             principal_id: RwLock::new(principal_id),
             block_flows: None,
             live_status: DashMap::new(),
+            stream_tracker: stream_text::StreamTracker::default(),
             #[cfg(test)]
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -401,6 +404,7 @@ impl BlockStore {
             principal_id: RwLock::new(principal_id),
             block_flows: Some(block_flows),
             live_status: DashMap::new(),
+            stream_tracker: stream_text::StreamTracker::default(),
             #[cfg(test)]
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -433,6 +437,7 @@ impl BlockStore {
             principal_id: RwLock::new(principal_id),
             block_flows: None,
             live_status: DashMap::new(),
+            stream_tracker: stream_text::StreamTracker::default(),
             #[cfg(test)]
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -466,6 +471,7 @@ impl BlockStore {
             principal_id: RwLock::new(principal_id),
             block_flows: Some(block_flows),
             live_status: DashMap::new(),
+            stream_tracker: stream_text::StreamTracker::default(),
             #[cfg(test)]
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1377,6 +1383,9 @@ impl BlockStore {
         let before_agent = *entry.last_agent.read();
         entry.poisoned = true;
         entry.foreign_change = None;
+        // Drain any unflushed streamed tails into `block_chunks` before a
+        // structural mutation updates headers, replaces text, or deletes blocks.
+        self.flush_context_stream_chunks(context_id, entry, db_guard.as_deref());
         let (payload, events, result) = match mutate(entry) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1395,6 +1404,20 @@ impl BlockStore {
         }
         drop(db_guard);
         self.recompute_live_status(context_id, &entry.doc.statuses_ordered());
+        for ev in &events {
+            match ev {
+                BlockFlow::TextReplaced { block_id, content, .. } => {
+                    self.stream_tracker.bump_gen(context_id, block_id, content.len());
+                }
+                BlockFlow::Deleted { block_id, .. } => {
+                    self.stream_tracker.forget_block(context_id, block_id);
+                }
+                BlockFlow::StatusChanged { .. } => {
+                    self.stream_tracker.notify_context(context_id);
+                }
+                _ => {}
+            }
+        }
         self.emit_group(anchor_inserts(&entry.doc, events));
         entry.poisoned = false;
         Ok(result)
@@ -10035,3 +10058,5 @@ mod tests {
 
 #[cfg(test)]
 mod block_rows_tests;
+mod stream_text;
+pub use stream_text::{MAX_READ_TEXT_WAIT_MS, STREAM_FLUSH_INTERVAL, spawn_stream_flusher};

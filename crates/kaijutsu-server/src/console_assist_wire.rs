@@ -154,7 +154,7 @@ impl Reader {
     /// On whose behalf this connection reads a held console drift: the
     /// person's `user` key when it is one now, anyone else otherwise. The role
     /// is re-read on every call.
-    fn read_as(&self) -> ReadAs {
+    pub(crate) fn read_as(&self) -> ReadAs {
         match self.verified_user() {
             Ok(principal) => ReadAs::OwnerUserKey(OwnerUserKey::from_verified_user_key(principal)),
             Err(_) => ReadAs::Other,

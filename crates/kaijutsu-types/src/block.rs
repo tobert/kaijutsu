@@ -2585,15 +2585,49 @@ pub enum BlockQuery {
 // BlockFlow Event Filter (server-side subscription filtering)
 // ============================================================================
 
+/// One block cursor in a `readText` poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextReadRequest {
+    pub block_id: BlockId,
+    /// Opaque generation token returned by the previous `readText` for this
+    /// block. Pass `0` on first read (or after a replacement).
+    pub generation: u64,
+    /// 0-based Unicode scalar (`char`) offset the caller already holds for `gen`.
+    pub have: u64,
+}
+
+/// One block's text delta or full replacement returned by `readText`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextReadSlice {
+    pub block_id: BlockId,
+    pub generation: u64,
+    /// `true` when `text` appends at `offset` within `gen`; `false` when `gen`
+    /// changed or `have > len` and `text` replaces from offset `0`.
+    pub is_append: bool,
+    pub offset: u64,
+    pub len: u64,
+    pub text: String,
+    pub finished: bool,
+    pub missing: bool,
+    pub rate: f32,
+    pub last_delta_age_ms: u64,
+}
+
+/// Reply payload of `Kernel.readText`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextReadResponse {
+    pub slices: Vec<TextReadSlice>,
+    pub next_poll_ms: u64,
+}
+
 /// Discriminant for BlockFlow variants (no payload).
 ///
 /// Used in [`BlockEventFilter`] to specify which event types a subscription
-/// should receive. Maps 1:1 to `BlockFlow` enum variants.
+/// should receive. Maps 1:1 to wire `BlockFlowKind` (ordinal 11,
+/// `TextAppended`, is retired in wire version 7 in favor of `readText`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockFlowKind {
     Inserted,
-    /// Classified append: block text grew by a suffix.
-    TextAppended,
     /// A classified non-append text change: the block's whole text follows.
     TextReplaced,
     Deleted,

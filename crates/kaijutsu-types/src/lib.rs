@@ -101,7 +101,7 @@ pub const XR_WIRE_VERSION: u32 = 1;
 /// Bump on any breaking change (retiring a method, changing method/field
 /// semantics). Additive fields/methods do not require a bump. `0` is reserved
 /// for pre-versioned clients.
-pub const WIRE_VERSION: u32 = 6;
+pub const WIRE_VERSION: u32 = 7;
 
 /// Human-facing diagnosis for a `bindKernel` [`WIRE_VERSION`] mismatch
 /// (caller must ensure `client_version != kernel_version`).
@@ -134,7 +134,7 @@ pub use block::{
     ErrorSeverity, ErrorSpan, InputEdge, KIND_NAMES, LogLevel, MAX_DAG_DEPTH, NotificationKind,
     NotificationPayload, ROLE_NAMES, STATUS_NAMES,
     ProvenanceTag, ResourcePayload, Role, Status, StyleAttrs, StyleColor, StyleSpan, TaskStatus,
-    ToolKind, VfsErrorKind, ERROR_DETAIL_HYDRATION_BUDGET,
+    TextReadRequest, TextReadResponse, TextReadSlice, ToolKind, VfsErrorKind, ERROR_DETAIL_HYDRATION_BUDGET,
     NOTIFICATION_DETAIL_HYDRATION_BUDGET, RESOURCE_CONTENT_HYDRATION_BUDGET,
     TOOL_CONTENT_HYDRATION_BUDGET, format_error_for_llm, format_error_payload_for_llm, format_notification_for_llm,
     format_resource_for_llm, format_task_for_llm, format_tool_content_envelope,

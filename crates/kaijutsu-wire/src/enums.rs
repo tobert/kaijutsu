@@ -33,11 +33,54 @@ wire_enum!(BlockKind {
 });
 wire_enum!(ToolKind { Shell, Mcp, Builtin, Hosted });
 wire_enum!(DriftKind { Push, Pull, Merge, Distill, Notification, Fork });
-wire_enum!(BlockFlowKind {
-    Inserted, Deleted, StatusChanged, CollapsedChanged, Moved, OutputChanged, MetadataChanged,
-    ContextSwitched, ExcludedChanged, RenderCue, BeatSync, TextAppended, TextReplaced,
-    SpansChanged,
-});
+impl From<kaijutsu_types::BlockFlowKind> for wire::BlockFlowKind {
+    fn from(value: kaijutsu_types::BlockFlowKind) -> Self {
+        use kaijutsu_types::BlockFlowKind as K;
+        match value {
+            K::Inserted => Self::Inserted,
+            K::Deleted => Self::Deleted,
+            K::StatusChanged => Self::StatusChanged,
+            K::CollapsedChanged => Self::CollapsedChanged,
+            K::Moved => Self::Moved,
+            K::OutputChanged => Self::OutputChanged,
+            K::MetadataChanged => Self::MetadataChanged,
+            K::ContextSwitched => Self::ContextSwitched,
+            K::ExcludedChanged => Self::ExcludedChanged,
+            K::RenderCue => Self::RenderCue,
+            K::BeatSync => Self::BeatSync,
+            K::TextReplaced => Self::TextReplaced,
+            K::SpansChanged => Self::SpansChanged,
+        }
+    }
+}
+
+/// Convert a wire `BlockFlowKind`, returning `None` for retired ordinals
+/// (`retired11`, formerly `textAppended`).
+pub fn parse_block_flow_kind(value: wire::BlockFlowKind) -> Option<kaijutsu_types::BlockFlowKind> {
+    use kaijutsu_types::BlockFlowKind as K;
+    Some(match value {
+        wire::BlockFlowKind::Inserted => K::Inserted,
+        wire::BlockFlowKind::Deleted => K::Deleted,
+        wire::BlockFlowKind::StatusChanged => K::StatusChanged,
+        wire::BlockFlowKind::CollapsedChanged => K::CollapsedChanged,
+        wire::BlockFlowKind::Moved => K::Moved,
+        wire::BlockFlowKind::OutputChanged => K::OutputChanged,
+        wire::BlockFlowKind::MetadataChanged => K::MetadataChanged,
+        wire::BlockFlowKind::ContextSwitched => K::ContextSwitched,
+        wire::BlockFlowKind::ExcludedChanged => K::ExcludedChanged,
+        wire::BlockFlowKind::RenderCue => K::RenderCue,
+        wire::BlockFlowKind::BeatSync => K::BeatSync,
+        wire::BlockFlowKind::Retired11 => return None,
+        wire::BlockFlowKind::TextReplaced => K::TextReplaced,
+        wire::BlockFlowKind::SpansChanged => K::SpansChanged,
+    })
+}
+
+impl From<wire::BlockFlowKind> for kaijutsu_types::BlockFlowKind {
+    fn from(value: wire::BlockFlowKind) -> Self {
+        parse_block_flow_kind(value).unwrap_or(Self::TextReplaced)
+    }
+}
 wire_enum!(ErrorCategory { Tool, Stream, Rpc, Render, Parse, Validation, Kernel, Context });
 wire_enum!(ErrorSeverity { Warning, Error, Fatal });
 wire_enum!(NotificationKind {
@@ -130,7 +173,13 @@ mod tests {
         assert!(covers::<wire::BlockKind, t::BlockKind>() > 0);
         assert!(covers::<wire::ToolKind, t::ToolKind>() > 0);
         assert!(covers::<wire::DriftKind, t::DriftKind>() > 0);
-        assert!(covers::<wire::BlockFlowKind, t::BlockFlowKind>() > 0);
+        for ordinal in 0u16.. {
+            let Ok(value) = wire::BlockFlowKind::try_from(ordinal) else { break };
+            match parse_block_flow_kind(value) {
+                None => assert_eq!(value, wire::BlockFlowKind::Retired11),
+                Some(kind) => assert_eq!(wire::BlockFlowKind::from(kind), value),
+            }
+        }
         assert!(covers::<wire::ErrorCategory, t::ErrorCategory>() > 0);
         assert!(covers::<wire::ErrorSeverity, t::ErrorSeverity>() > 0);
         assert!(covers::<wire::NotificationKind, t::NotificationKind>() > 0);

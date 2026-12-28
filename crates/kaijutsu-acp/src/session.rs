@@ -306,7 +306,6 @@ fn deliver_updates(
             ContextChange::BlockDeleted { block_id } => deleted.push(*block_id),
             ContextChange::BlockInserted { block, .. } => touched.push(block.id),
             ContextChange::BlockMoved { block_id, .. }
-            | ContextChange::TextAppended { block_id, .. }
             | ContextChange::TextReplaced { block_id, .. }
             | ContextChange::StatusChanged { block_id, .. }
             | ContextChange::CollapsedChanged { block_id, .. }
@@ -749,9 +748,9 @@ mod tests {
             events: vec![
                 kaijutsu_client::context_feed::VersionedChange {
                     version: 2,
-                    change: ContextChange::TextAppended {
+                    change: ContextChange::TextReplaced {
                         block_id: id,
-                        suffix: "hello from the feed".into(),
+                        content: "hello from the feed".into(),
                     },
                 },
                 kaijutsu_client::context_feed::VersionedChange {

@@ -474,9 +474,9 @@ mod tests {
             vec![
                 (
                     2,
-                    ContextChange::TextAppended {
+                    ContextChange::TextReplaced {
                         block_id: id,
-                        suffix: "hello".into(),
+                        content: "hello".into(),
                     },
                 ),
                 (

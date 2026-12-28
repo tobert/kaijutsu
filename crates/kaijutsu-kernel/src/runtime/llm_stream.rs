@@ -2995,7 +2995,7 @@ async fn run_llm_stream(
 
                 StreamEvent::ThinkingDelta(text) => {
                     let block_id = open_content.expect("validated thinking delta").id();
-                    documents.append_text_as(context_id, &block_id, &text, Some(actor_principal))?;
+                    documents.append_stream_text_as(context_id, &block_id, &text, Some(actor_principal))?;
                     let Some(ContentBlock::Reasoning { text: open, .. }) = assistant_content.last_mut() else {
                         unreachable!("ThinkingStart opened reasoning")
                     };
@@ -3050,7 +3050,7 @@ async fn run_llm_stream(
 
                 StreamEvent::TextDelta(text) => {
                     let block_id = open_content.expect("validated text delta").id();
-                    documents.append_text_as(context_id, &block_id, &text, Some(actor_principal))?;
+                    documents.append_stream_text_as(context_id, &block_id, &text, Some(actor_principal))?;
                     // Citations may arrive before the block's last text.
                     let Some(ContentBlock::Text { text: open } | ContentBlock::CitedText { text: open, .. }) = assistant_content.last_mut() else {
                         unreachable!("TextStart opened text")

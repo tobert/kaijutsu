@@ -918,7 +918,7 @@ pub(super) mod tests {
                 context_id: id,
                 events: vec![VersionedChange {
                     version,
-                    change: ContextChange::TextAppended { block_id: a.id, suffix: "x".into() },
+                    change: ContextChange::TextReplaced { block_id: a.id, content: "x".into() },
                 }],
                 version,
             })
@@ -1037,7 +1037,7 @@ pub(super) mod tests {
             context_id: id,
             events: vec![VersionedChange {
                 version: 9,
-                change: ContextChange::TextAppended { block_id: other, suffix: "x".into() },
+                change: ContextChange::TextReplaced { block_id: other, content: "x".into() },
             }],
             version: 9,
         });
@@ -1066,7 +1066,7 @@ pub(super) mod tests {
                 context_id: id,
                 events: vec![VersionedChange {
                     version,
-                    change: ContextChange::TextAppended { block_id: unknown, suffix: "x".into() },
+                    change: ContextChange::TextReplaced { block_id: unknown, content: "x".into() },
                 }],
                 version,
             })
@@ -1152,7 +1152,7 @@ pub(super) mod tests {
         let next = draft_block(id, principal, 10, "x");
         deliver(&mut app, &mut feeds, id, 13, ContextChange::BlockInserted { block: Box::new(next.clone()), after_id: None });
         assert_eq!(app.current_draft().map(|(text, _)| text).as_deref(), Some("x"), "the new draft is ours to read");
-        deliver(&mut app, &mut feeds, id, 14, ContextChange::TextAppended { block_id: next.id, suffix: "y".into() });
+        deliver(&mut app, &mut feeds, id, 14, ContextChange::TextReplaced { block_id: next.id, content: "y".into() });
         assert_eq!(app.compose.text(), "xy", "a sibling's newer edit to the new draft still lands");
     }
 
