@@ -1,0 +1,327 @@
+# Synthetic tool definitions for the recall test. `@instance` starts a group;
+# each line is `tool|description|param:description;param:description`.
+@external.issue_tracker
+create_issue|Create an issue in a project. Use it to record a bug or a piece of work.|project:Project key;title:One-line summary;body:Details in markdown;priority:Urgency level
+get_issue|Read one issue with its fields and history.|issue_id:Issue identifier
+update_issue|Change fields on an existing issue.|issue_id:Issue identifier;title:New summary;priority:New urgency
+close_issue|Close an issue as finished or rejected.|issue_id:Issue identifier;resolution:Why it closed
+search_issues|Find issues that match a filter expression.|query:Filter expression;limit:Maximum rows
+add_comment|Add a comment to an issue.|issue_id:Issue identifier;body:Comment text
+assign_issue|Set who is responsible for an issue.|issue_id:Issue identifier;assignee:User handle
+link_issues|Record that two issues are related or blocking.|source:First issue;target:Second issue;relation:Kind of link
+list_projects|List projects you can see.|
+create_milestone|Add a milestone to a project.|project:Project key;name:Milestone name;due:Due date
+list_labels|List the labels a project defines.|project:Project key
+add_label|Attach a label to an issue.|issue_id:Issue identifier;label:Label name
+@external.support_desk
+create_ticket|Open a support ticket on behalf of a customer.|customer:Customer email;subject:Ticket subject;message:First message
+get_ticket|Read a support ticket and its thread.|ticket_id:Ticket identifier
+reply_ticket|Reply to the customer on a ticket.|ticket_id:Ticket identifier;message:Reply text
+add_internal_note|Add a note on a ticket that the customer cannot see.|ticket_id:Ticket identifier;note:Note text
+close_ticket|Mark a support ticket solved.|ticket_id:Ticket identifier
+search_tickets|Search support tickets by text or status.|query:Search words;status:Open or solved
+merge_tickets|Merge duplicate tickets into one.|primary:Ticket to keep;duplicate:Ticket to fold in
+escalate_ticket|Escalate a ticket to engineering.|ticket_id:Ticket identifier;reason:Why it needs escalation
+list_macros|List canned replies.|
+get_customer|Look up a customer profile.|email:Customer email
+set_priority|Set the priority of a ticket.|ticket_id:Ticket identifier;priority:Urgency level
+get_satisfaction|Read satisfaction survey scores.|since:Start date
+@external.chat
+post_message|Post a message to a channel.|channel:Channel name;text:Message text
+reply_in_thread|Reply inside a message thread.|channel:Channel name;thread_id:Parent message;text:Reply text
+send_direct_message|Send a private message to one person.|user:Recipient handle;text:Message text
+list_channels|List channels you can post in.|
+read_history|Read recent messages from a channel.|channel:Channel name;limit:Maximum messages
+search_messages|Search chat messages across channels.|query:Search words
+add_reaction|React to a message with an emoji.|message_id:Message identifier;emoji:Emoji name
+upload_file|Share a file into a channel.|channel:Channel name;path:File to share
+create_channel|Make a new channel.|name:Channel name;private:Whether it is invite only
+invite_users|Invite people to a channel.|channel:Channel name;users:Handles to invite
+set_topic|Set the topic line of a channel.|channel:Channel name;topic:Topic text
+pin_message|Pin a message in a channel.|message_id:Message identifier
+@external.mail
+send_email|Send an email message.|to:Recipient addresses;subject:Subject line;body:Message body;attachments:Files to attach
+draft_email|Save an email as a draft without sending it.|to:Recipient addresses;subject:Subject line;body:Message body
+read_email|Read one email.|message_id:Message identifier
+search_mail|Search the mailbox.|query:Search words;folder:Folder name
+reply_email|Reply to an email.|message_id:Message identifier;body:Reply body
+forward_email|Forward an email to someone else.|message_id:Message identifier;to:Recipient addresses
+list_folders|List mail folders.|
+move_email|Move an email to a folder.|message_id:Message identifier;folder:Destination folder
+delete_email|Delete an email.|message_id:Message identifier
+download_attachment|Save an attachment from an email.|message_id:Message identifier;name:Attachment name
+set_filter|Create a rule that sorts incoming mail.|match:Match expression;folder:Destination folder
+set_auto_reply|Turn on an out of office reply.|message:Reply text;until:End date
+@external.sms
+send_sms|Send a text message to a phone number.|number:Phone number;text:Message text
+list_messages|List recent text messages.|limit:Maximum rows
+get_delivery_status|Check whether a text message arrived.|message_id:Message identifier
+schedule_sms|Send a text message at a later time.|number:Phone number;text:Message text;at:Send time
+list_numbers|List the phone numbers you can send from.|
+buy_number|Purchase a phone number.|area_code:Area code
+release_number|Give up a phone number.|number:Phone number
+send_verification|Send a one-time code to a phone.|number:Phone number
+check_verification|Check a one-time code.|number:Phone number;code:Code the person typed
+block_number|Stop messages from a number.|number:Phone number
+get_usage|Report message volume and cost.|month:Month to report
+list_templates|List message templates.|
+@external.repo
+create_pull_request|Propose merging a branch.|head:Source branch;base:Target branch;title:Title;body:Description
+get_pull_request|Read a pull request and its status.|number:Pull request number
+list_pull_requests|List open pull requests.|state:Open or closed
+merge_pull_request|Merge an approved pull request.|number:Pull request number;method:Merge, squash, or rebase
+add_review_comment|Comment on a specific line in a pull request diff.|number:Pull request number;path:File path;line:Line number;body:Comment text
+submit_review|Approve or request changes on a pull request.|number:Pull request number;verdict:Approve or request changes
+create_branch|Create a branch from a ref.|name:Branch name;from:Starting ref
+list_commits|List commits on a branch.|branch:Branch name;since:Start date
+get_blame|Show which commit and author last modified each line of a file.|path:File path;ref:Revision
+get_file|Read a file at a revision.|path:File path;ref:Revision
+search_code|Search source code across repositories.|query:Search words;repo:Repository name
+create_release|Tag a version and publish release notes.|tag:Version tag;notes:Release notes
+@external.ci
+list_pipelines|List recent pipeline runs.|branch:Branch name
+get_pipeline|Read the status of one pipeline run.|run_id:Run identifier
+trigger_pipeline|Start a pipeline on a branch.|branch:Branch name;variables:Extra variables
+cancel_pipeline|Stop a running pipeline.|run_id:Run identifier
+retry_job|Run a failed job again.|job_id:Job identifier
+get_job_log|Read the console output of a build job, including the error that failed it.|job_id:Job identifier;tail:Lines from the end
+list_artifacts|List files a run produced.|run_id:Run identifier
+download_artifact|Fetch a file a run produced.|artifact_id:Artifact identifier
+list_runners|List build machines and their load.|
+pause_runner|Stop a build machine from taking new jobs.|runner_id:Runner identifier
+get_test_report|Summarize passing and failing tests for a run.|run_id:Run identifier
+list_schedules|List timed pipeline triggers.|
+@external.deploy
+create_release|Deploy a new version of a service.|service:Service name;version:Version to ship;environment:Target environment
+rollback_release|Return a service to an earlier version.|service:Service name;environment:Target environment;revision:Release to restore
+get_release|Read the state of a deployment.|release_id:Release identifier
+list_releases|List deployment history for a service.|service:Service name
+promote_release|Move a release from staging to production.|release_id:Release identifier
+pause_rollout|Halt a deployment that is in progress.|release_id:Release identifier
+resume_rollout|Continue a halted deployment.|release_id:Release identifier
+list_environments|List environments.|
+get_environment_config|Read the settings of an environment.|environment:Environment name
+set_environment_variable|Set a configuration value for a service.|service:Service name;key:Variable name;value:Variable value
+lock_environment|Freeze deployments to an environment.|environment:Environment name;reason:Why it is frozen
+unlock_environment|Lift a deployment freeze.|environment:Environment name
+@external.cluster
+list_pods|List running containers in a namespace.|namespace:Namespace
+get_pod|Describe one pod.|name:Pod name;namespace:Namespace
+restart_pod|Kill a pod so the controller starts a fresh one.|name:Pod name;namespace:Namespace
+get_pod_logs|Read the output of a container.|name:Pod name;tail:Lines from the end
+exec_in_pod|Run a command inside a container.|name:Pod name;command:Command to run
+scale_deployment|Change how many replicas run.|name:Deployment name;replicas:Replica count
+restart_deployment|Rolling restart of every pod in a deployment.|name:Deployment name;namespace:Namespace
+list_nodes|List machines in the cluster.|
+drain_node|Evict workloads from a machine before maintenance.|node:Node name
+get_events|Read recent cluster events.|namespace:Namespace
+apply_manifest|Apply a resource definition.|manifest:YAML document
+delete_resource|Delete a cluster resource.|kind:Resource kind;name:Resource name
+@external.database
+run_query|Run a read-only SQL statement.|sql:Statement;database:Database name
+execute_statement|Run SQL that changes data.|sql:Statement;database:Database name
+list_tables|List tables in a database.|database:Database name
+describe_table|Show columns and indexes of a table.|table:Table name
+explain_query|Show the execution plan of a statement.|sql:Statement
+list_slow_queries|Report the statements that take the longest to run.|since:Start time;limit:Maximum rows
+list_locks|Show sessions waiting on locks.|
+kill_session|Terminate a database session.|session_id:Session identifier
+create_index|Add an index to speed up lookups.|table:Table name;columns:Indexed columns
+create_backup|Take a snapshot of a database.|database:Database name
+restore_backup|Restore a database from a snapshot.|backup_id:Snapshot identifier
+get_replication_lag|Measure how far replicas are behind.|database:Database name
+@external.metrics
+query_instant|Evaluate a metric expression at one moment.|expression:Metric expression;time:Timestamp
+query_range|Evaluate a metric expression over a time window for charting.|expression:Metric expression;start:Window start;end:Window end;step:Resolution
+list_metrics|List metric names.|prefix:Name prefix
+list_label_values|List the values a metric label takes.|label:Label name
+create_dashboard|Create a dashboard of charts.|title:Dashboard title;panels:Chart definitions
+get_dashboard|Read a dashboard.|dashboard_id:Dashboard identifier
+create_alert_rule|Notify when a metric crosses a threshold.|expression:Metric expression;threshold:Limit;notify:Contact point
+list_alert_rules|List alert rules.|
+silence_alert|Mute an alert for a while.|alert_id:Alert identifier;duration:How long
+create_annotation|Mark an event on charts.|text:Annotation text;time:Timestamp
+get_service_health|Summarize error rate and latency for a service.|service:Service name
+export_chart|Render a chart as an image.|dashboard_id:Dashboard identifier;panel:Panel name
+@external.logs
+search_logs|Search log lines by text and time window.|query:Search words;start:Window start;end:Window end;service:Service name
+tail_logs|Stream new log lines.|service:Service name
+aggregate_logs|Count log lines grouped by a field.|query:Search words;group_by:Field name
+list_log_sources|List services that send logs.|
+get_log_context|Read the lines around one log entry.|entry_id:Entry identifier
+save_search|Store a log search for later.|name:Search name;query:Search words
+list_saved_searches|List stored log searches.|
+create_log_alert|Notify when matching lines appear.|query:Search words;notify:Contact point
+export_logs|Download matching lines as a file.|query:Search words
+get_trace|Read the spans of one distributed trace.|trace_id:Trace identifier
+search_traces|Find traces by service and duration.|service:Service name;min_duration:Shortest duration
+set_retention|Change how long logs are kept.|source:Log source;days:Days to keep
+@external.oncall
+get_current_oncall|Show who is on call now for a schedule.|schedule:Schedule name
+list_schedules|List on-call rotations.|
+create_override|Cover someone else's on-call shift.|schedule:Schedule name;user:Who covers;start:Start time;end:End time
+create_incident|Declare an incident and page the responder.|title:Summary;severity:Severity level;service:Service name
+acknowledge_incident|Acknowledge a page so it stops escalating.|incident_id:Incident identifier
+resolve_incident|Mark an incident over.|incident_id:Incident identifier
+list_incidents|List open and recent incidents.|status:Triggered or resolved
+add_incident_note|Add a note to an incident timeline.|incident_id:Incident identifier;note:Note text
+page_user|Page a specific person.|user:User handle;message:Why
+list_escalation_policies|List escalation policies.|
+create_postmortem|Start a written review of an incident.|incident_id:Incident identifier
+get_incident_timeline|Read what happened during an incident.|incident_id:Incident identifier
+@external.calendar
+create_event|Create a calendar event and invite attendees.|title:Event title;start:Start time;end:End time;attendees:Email addresses
+update_event|Change an event.|event_id:Event identifier;start:New start;end:New end
+delete_event|Cancel an event.|event_id:Event identifier
+get_event|Read one event.|event_id:Event identifier
+list_events|List events in a date range.|start:Range start;end:Range end
+find_free_slots|Find times when all attendees are available.|attendees:Email addresses;duration:Meeting length;window:Date range
+respond_to_event|Accept or decline an invitation.|event_id:Event identifier;response:Accept or decline
+list_calendars|List calendars you can see.|
+book_room|Reserve a meeting room.|room:Room name;start:Start time;end:End time
+list_rooms|List meeting rooms and capacity.|
+set_working_hours|Set when you accept meetings.|start:Day start;end:Day end
+create_reminder|Remind yourself at a time.|text:Reminder text;at:Time
+@external.drive
+upload_file|Upload a local file to the shared drive.|path:Local file;folder:Destination folder
+download_file|Download a file from the drive.|file_id:File identifier
+search_files|Search drive files by name or content.|query:Search words
+list_folder|List a folder's contents.|folder:Folder identifier
+create_folder|Make a folder.|name:Folder name;parent:Parent folder
+move_file|Move a file to another folder.|file_id:File identifier;folder:Destination folder
+rename_file|Rename a file.|file_id:File identifier;name:New name
+share_file|Give people access to a file.|file_id:File identifier;users:Email addresses;role:Viewer or editor
+trash_file|Move a file to the trash.|file_id:File identifier
+restore_file|Recover a trashed file.|file_id:File identifier
+get_permissions|See who can access a file.|file_id:File identifier
+get_storage_quota|Report space used.|
+@external.object_store
+put_object|Store a blob under a key in a bucket.|bucket:Bucket name;key:Object key;path:Local file
+get_object|Fetch a blob by key.|bucket:Bucket name;key:Object key
+delete_object|Delete a blob.|bucket:Bucket name;key:Object key
+list_objects|List keys in a bucket.|bucket:Bucket name;prefix:Key prefix
+list_buckets|List buckets.|
+create_bucket|Create a bucket.|name:Bucket name;region:Region
+delete_bucket|Delete an empty bucket.|name:Bucket name
+presign_url|Make a temporary link to a blob.|bucket:Bucket name;key:Object key;expires:Lifetime
+copy_object|Copy a blob between keys.|source:Source key;destination:Destination key
+set_lifecycle|Expire old blobs automatically.|bucket:Bucket name;days:Age limit
+set_bucket_policy|Change who can read a bucket.|bucket:Bucket name;policy:Policy document
+get_bucket_size|Measure the bytes stored in a bucket.|bucket:Bucket name
+@external.docs
+create_page|Create a wiki page.|space:Space name;title:Page title;body:Page content
+get_page|Read a wiki page.|page_id:Page identifier
+update_page|Edit a wiki page.|page_id:Page identifier;body:New content
+search_pages|Search the wiki.|query:Search words
+list_spaces|List wiki spaces.|
+add_page_comment|Comment on a wiki page.|page_id:Page identifier;body:Comment text
+move_page|Move a page under another.|page_id:Page identifier;parent:New parent
+delete_page|Delete a wiki page.|page_id:Page identifier
+get_page_history|List earlier versions of a page.|page_id:Page identifier
+restore_version|Restore an earlier version.|page_id:Page identifier;version:Version number
+export_page|Export a page as PDF.|page_id:Page identifier
+attach_file|Attach a file to a page.|page_id:Page identifier;path:Local file
+@external.feature_flags
+list_flags|List feature flags.|environment:Environment name
+get_flag|Read one flag and its targeting.|key:Flag key
+create_flag|Define a new feature flag.|key:Flag key;description:What it controls
+toggle_flag|Switch a flag fully on or off.|key:Flag key;enabled:On or off
+set_rollout_percentage|Serve a flag to a fraction of users.|key:Flag key;percentage:Share of users from 0 to 100
+add_target_rule|Serve a flag to users matching a condition.|key:Flag key;condition:Attribute match
+remove_target_rule|Remove a targeting condition.|key:Flag key;rule_id:Rule identifier
+archive_flag|Retire a flag that is no longer needed.|key:Flag key
+get_flag_history|See who changed a flag.|key:Flag key
+list_segments|List user segments.|
+create_segment|Define a group of users.|name:Segment name;condition:Attribute match
+get_experiment_results|Read the results of an A/B test.|experiment_id:Experiment identifier
+@external.secrets
+list_secrets|List secret names without their values.|path:Path prefix
+read_secret|Read a secret value.|name:Secret name
+write_secret|Store a secret value.|name:Secret name;value:Secret value
+delete_secret|Delete a secret.|name:Secret name
+rotate_secret|Replace a credential with a newly generated one and retire the old.|name:Secret name
+list_versions|List versions of a secret.|name:Secret name
+revoke_token|Invalidate an access token.|token_id:Token identifier
+create_token|Issue a scoped access token.|scopes:Permissions;ttl:Lifetime
+list_tokens|List access tokens.|
+get_audit_log|See who accessed which secret.|since:Start time
+set_access_policy|Change who may read a secret.|path:Path prefix;policy:Policy document
+issue_certificate|Issue a TLS certificate.|domain:Domain name
+@external.dns
+list_zones|List DNS zones.|
+list_records|List records in a zone.|zone:Zone name
+create_record|Add a DNS record such as A, CNAME, or TXT.|zone:Zone name;name:Host name;type:Record type;value:Target
+update_record|Change a DNS record.|record_id:Record identifier;value:New target
+delete_record|Remove a DNS record.|record_id:Record identifier
+check_propagation|Check whether resolvers see a change.|name:Host name
+create_zone|Add a DNS zone.|name:Zone name
+set_ttl|Change how long a record is cached.|record_id:Record identifier;ttl:Seconds
+list_domains|List registered domains.|
+renew_domain|Renew a domain registration.|domain:Domain name
+purge_cache|Drop cached content at the edge.|url:Address to purge
+get_load_balancer|Read load balancer backends and health.|name:Balancer name
+@external.billing
+list_customers|List paying customers.|limit:Maximum rows
+get_invoice|Read one invoice.|invoice_id:Invoice identifier
+list_invoices|List invoices for a customer.|customer_id:Customer identifier
+create_invoice|Bill a customer.|customer_id:Customer identifier;items:Line items
+void_invoice|Cancel an unpaid invoice.|invoice_id:Invoice identifier
+list_charges|List card charges for a customer.|customer_id:Customer identifier
+create_refund|Return money for a charge.|charge_id:Charge identifier;amount:Amount, or the whole charge
+get_subscription|Read a subscription.|subscription_id:Subscription identifier
+cancel_subscription|End a subscription.|subscription_id:Subscription identifier
+update_plan|Move a subscription to another plan.|subscription_id:Subscription identifier;plan:New plan
+apply_coupon|Discount a subscription.|subscription_id:Subscription identifier;coupon:Coupon code
+get_revenue_report|Summarize revenue by month.|month:Month to report
+@external.crm
+search_contacts|Find contacts by name or company.|query:Search words
+create_contact|Add a contact.|name:Full name;email:Email address;company:Company
+update_contact|Change a contact.|contact_id:Contact identifier
+get_company|Read a company record.|company_id:Company identifier
+create_deal|Open a sales opportunity.|company_id:Company identifier;value:Expected value
+update_deal_stage|Move a deal along the pipeline.|deal_id:Deal identifier;stage:Stage name
+list_deals|List open deals.|owner:Salesperson
+log_call|Record a phone call with a contact.|contact_id:Contact identifier;notes:Call notes
+add_task|Create a follow-up task.|contact_id:Contact identifier;due:Due date
+list_activities|Show recent activity on a contact.|contact_id:Contact identifier
+merge_contacts|Merge duplicate contacts.|primary:Contact to keep;duplicate:Contact to fold in
+export_contacts|Download contacts as CSV.|segment:Segment name
+@external.translate
+translate_text|Translate text from one language into another.|text:Text to translate;target_language:Language to produce;source_language:Language of the input
+detect_language|Identify which language a text is written in.|text:Text to check
+translate_document|Translate a whole document file, keeping its layout.|path:Document file;target_language:Language to produce
+list_languages|List supported languages.|
+add_glossary_term|Fix how a term is rendered.|term:Source term;rendering:Required rendering
+list_glossaries|List glossaries.|
+transliterate|Convert text between writing systems.|text:Text;script:Target script
+check_grammar|Find grammar and spelling mistakes.|text:Text to check
+summarize_text|Shorten a long text to its main points.|text:Text;length:Target length
+rewrite_tone|Rewrite text in a given tone.|text:Text;tone:Formal or casual
+count_words|Count words and characters.|text:Text
+extract_keywords|Pull the important terms out of a text.|text:Text
+@external.browser
+open_page|Load a web address in a browser tab.|url:Address
+click_element|Click an element on the page.|selector:CSS selector
+type_text|Type into a form field.|selector:CSS selector;text:Text to type
+take_screenshot|Capture an image of the current page.|full_page:Capture the whole page
+read_page_text|Return the visible text of the page.|
+fill_form|Fill several form fields at once.|fields:Selector and value pairs
+wait_for_element|Wait until an element appears.|selector:CSS selector;timeout:Seconds
+go_back|Return to the previous page.|
+list_tabs|List open tabs.|
+close_tab|Close a tab.|tab_id:Tab identifier
+get_console_messages|Read the browser console.|
+get_network_requests|List requests the page made.|
+@external.search
+web_search|Search the public web.|query:Search words;count:Number of results
+fetch_url|Download a web page as text.|url:Address
+news_search|Search recent news articles.|query:Search words;since:Start date
+image_search|Search for pictures.|query:Search words
+academic_search|Search research papers.|query:Search words
+get_paper|Read a paper's abstract and citations.|paper_id:Paper identifier
+lookup_definition|Define a word.|word:Word
+get_weather|Get the forecast for a place.|location:City or coordinates
+get_exchange_rate|Convert between currencies.|from:Source currency;to:Target currency
+get_stock_quote|Read a share price.|symbol:Ticker symbol
+geocode_address|Turn an address into coordinates.|address:Street address
+get_directions|Plan a route between places.|origin:Start;destination:End

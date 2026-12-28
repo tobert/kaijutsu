@@ -197,10 +197,21 @@ async fn list_visible_tools_surfaces_expected_names() {
     }
 }
 
+/// The visible name of each hit: the first word of every line between the
+/// header and the load command.
+fn hit_names(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with("load the hits") && !line.starts_with("every hit"))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect()
+}
+
 #[tokio::test]
-async fn tool_search_returns_scored_matches() {
-    // M3-D2: tool_search runs against the calling context's visible
-    // tools and returns highest-scoring matches in JSON.
+async fn tool_search_returns_ranked_matches() {
+    // tool_search runs against the calling context's visible tools and
+    // returns one line per hit, best first.
     let fx = setup().await;
 
     // Seed the binding so every builtin (including builtin.tool_search)
@@ -223,23 +234,11 @@ async fn tool_search_returns_scored_matches() {
         .expect("dispatch");
     assert!(exec.success, "tool_search should succeed: {}", exec.stderr);
 
-    let payload: serde_json::Value =
-        serde_json::from_str(&exec.stdout).expect("structured output is JSON");
-    let matches = payload
-        .get("matches")
-        .and_then(|m| m.as_array())
-        .expect("matches array");
-    assert!(!matches.is_empty(), "expected at least one match for 'block'");
-    // First entry has the highest score (block_* tools have 'block' in
-    // the name, so name-match scoring should put them on top).
-    let first = matches.first().unwrap();
+    let names = hit_names(&exec.stdout);
     assert!(
-        first
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .contains("block"),
-        "top match should contain 'block' in name, got: {first:?}"
+        names.first().is_some_and(|name| name.contains("block")),
+        "top match should contain 'block' in name, got: {}",
+        exec.stdout
     );
 }
 
@@ -517,9 +516,8 @@ async fn empty_binding_denies_at_call_tool() {
 }
 
 #[tokio::test]
-async fn tool_search_no_match_returns_empty() {
-    // A query that nothing matches should return success with an empty
-    // matches array — not an error, not a missing field.
+async fn tool_search_no_match_says_so() {
+    // A query that nothing matches succeeds and says so.
     let fx = setup().await;
     let _ = fx
         .kernel
@@ -531,7 +529,7 @@ async fn tool_search_no_match_returns_empty() {
         .kernel
         .dispatch_tool_via_broker_with_cancel(
             "tool_search",
-            &serde_json::json!({"query": "xyzzy_no_such_tool"}).to_string(),
+            &serde_json::json!({"query": "xyzzy_plugh"}).to_string(),
             &fx.exec_ctx,
             tokio_util::sync::CancellationToken::new(),
         )
@@ -539,26 +537,13 @@ async fn tool_search_no_match_returns_empty() {
         .expect("dispatch");
     assert!(exec.success, "tool_search should succeed: {}", exec.stderr);
 
-    let payload: serde_json::Value =
-        serde_json::from_str(&exec.stdout).expect("structured output is JSON");
-    let matches = payload
-        .get("matches")
-        .and_then(|m| m.as_array())
-        .expect("matches array present even when empty");
-    assert!(
-        matches.is_empty(),
-        "expected empty matches for unmatched query, got: {matches:?}"
-    );
-    assert_eq!(
-        payload.get("query").and_then(|q| q.as_str()),
-        Some("xyzzy_no_such_tool"),
-        "query echo should preserve the original (untrimmed/uncased) input"
-    );
+    assert!(exec.stdout.starts_with("no match among "), "{}", exec.stdout);
+    assert!(hit_names(&exec.stdout).is_empty(), "{}", exec.stdout);
 }
 
 #[tokio::test]
 async fn tool_search_tiebreak_is_alphabetical() {
-    // Tools that match by name only share a score and sort by resolved name.
+    // Tools that differ only in one name word each score alike and sort by resolved name.
     let fx = setup().await;
     let mut server = LocalMock::new("svc.tie");
     server.tool_names = vec!["tie_delta", "tie_alpha", "tie_charlie", "tie_bravo"];
@@ -577,7 +562,7 @@ async fn tool_search_tiebreak_is_alphabetical() {
         .kernel
         .dispatch_tool_via_broker_with_cancel(
             "tool_search",
-            &serde_json::json!({"query": "tie_"}).to_string(),
+            &serde_json::json!({"query": "tie"}).to_string(),
             &fx.exec_ctx,
             tokio_util::sync::CancellationToken::new(),
         )
@@ -585,13 +570,12 @@ async fn tool_search_tiebreak_is_alphabetical() {
         .expect("dispatch");
     assert!(exec.success, "tool_search should succeed: {}", exec.stderr);
 
-    let payload: serde_json::Value =
-        serde_json::from_str(&exec.stdout).expect("structured output is JSON");
-    let matches = payload["matches"].as_array().expect("matches array");
-    let names: Vec<&str> = matches.iter().filter_map(|m| m["name"].as_str()).collect();
-    assert_eq!(names, vec!["tie_alpha", "tie_bravo", "tie_charlie", "tie_delta"]);
-    let scores: Vec<u64> = matches.iter().filter_map(|m| m["score"].as_u64()).collect();
-    assert_eq!(scores, vec![3; 4]);
+    assert_eq!(
+        hit_names(&exec.stdout),
+        vec!["tie_alpha", "tie_bravo", "tie_charlie", "tie_delta"],
+        "{}",
+        exec.stdout
+    );
 }
 
 #[tokio::test]

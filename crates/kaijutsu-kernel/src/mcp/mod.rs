@@ -22,6 +22,7 @@ pub mod schema;
 pub mod server_like;
 pub mod servers;
 pub mod toml;
+pub mod tool_rank;
 pub mod types;
 
 pub use binding::{Capability, ContextToolBinding, ResolvedName};

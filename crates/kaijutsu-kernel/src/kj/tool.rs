@@ -3,6 +3,8 @@
 //!
 //! ```text
 //! kj tool list [-c <ctx>] [--loaded]
+//! kj tool search <query> [--limit N]
+//! kj tool show <name>
 //! kj tool load [-c <ctx>] <name>…
 //! ```
 //!
@@ -17,6 +19,7 @@ use clap::{Parser, Subcommand};
 use kaijutsu_types::{ContentType, ContextId};
 
 use crate::mcp::loaded::{LoadedTool, load_payload, loaded_set};
+use crate::mcp::tool_rank;
 use crate::mcp::{ContextToolBinding, InstanceId, KernelTool};
 
 use super::effect::{Classify, Effect};
@@ -26,7 +29,7 @@ use super::{KjCaller, KjDispatcher, KjResult};
 #[derive(Parser, Debug)]
 #[command(
     name = "tool",
-    about = "List a context's bound tools and load them into its requests",
+    about = "Find bound tools and load them into a context's requests",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -47,6 +50,21 @@ enum ToolCommand {
         #[arg(long)]
         loaded: bool,
     },
+    /// Search the current context's bound tools by words that describe the
+    /// task, best first. Each hit says whether it is loaded.
+    Search {
+        /// Words to match against instance, tool, description, and parameters.
+        query: String,
+        /// Most hits to print (default 10, at most 50). 0 means the default.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Print a bound tool's full description and input schema without
+    /// loading it.
+    Show {
+        /// A tool's visible name, or <instance>:<tool>.
+        name: String,
+    },
     /// Load bound tools so the context's next request carries their
     /// definitions. Takes effect at the next model call.
     Load {
@@ -64,7 +82,7 @@ enum ToolCommand {
 impl Classify for ToolArgs {
     fn effect(&self) -> Effect {
         match self.command {
-            ToolCommand::List { .. } => Effect::Read,
+            ToolCommand::List { .. } | ToolCommand::Search { .. } | ToolCommand::Show { .. } => Effect::Read,
             ToolCommand::Load { .. } => Effect::Write,
         }
     }
@@ -98,6 +116,16 @@ fn resolve_name(
     (!all.is_empty()).then_some((all, false))
 }
 
+/// The refusal for a name that resolves to nothing `target` is bound to.
+fn not_bound(name: &str, target: ContextId, bound: &[(String, KernelTool)]) -> String {
+    format!(
+        "'{name}' is not bound to {}. Bound instances: {}. \
+         `kj tool list` names each tool; `kj binding allow` widens the binding.",
+        target.short(),
+        bound_instances(bound)
+    )
+}
+
 /// `builtin.file (3), builtin.shell (1)`: each bound instance and its tool count.
 fn bound_instances(bound: &[(String, KernelTool)]) -> String {
     let mut counts: Vec<(&str, usize)> = Vec::new();
@@ -113,6 +141,14 @@ fn bound_instances(bound: &[(String, KernelTool)]) -> String {
     counts.iter().map(|(i, n)| format!("{i} ({n})")).collect::<Vec<_>>().join(", ")
 }
 
+/// What a list of names resolved to.
+#[derive(Default)]
+struct Resolved {
+    tools: Vec<LoadedTool>,
+    /// The names whose instance is not registered yet.
+    pending: Vec<String>,
+}
+
 impl KjDispatcher {
     pub(crate) async fn dispatch_tool(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         let parsed = match super::parse_args::<ToolArgs>("tool", argv) {
@@ -121,6 +157,8 @@ impl KjDispatcher {
         };
         match parsed.command {
             ToolCommand::List { context, loaded } => self.tool_list(context.as_deref(), loaded, caller).await,
+            ToolCommand::Search { query, limit } => self.tool_search(&query, limit, caller).await,
+            ToolCommand::Show { name } => self.tool_show(&name, caller).await,
             ToolCommand::Load { context, names } => self.tool_load(context.as_deref(), &names, caller).await,
         }
     }
@@ -173,6 +211,112 @@ impl KjDispatcher {
         }
         let data = serde_json::json!(shown.iter().map(|(visible, _)| visible).collect::<Vec<_>>());
         KjResult::ok_ephemeral_with_data(lines.join("\n"), ContentType::Plain, data)
+    }
+
+    async fn tool_search(&self, query: &str, limit: Option<u32>, caller: &KjCaller) -> KjResult {
+        let state = match self.tool_target(None, caller) {
+            Ok(target) => self.tool_state(target, caller).await,
+            Err(e) => Err(e),
+        };
+        let found = state.and_then(|(bound, loaded)| tool_rank::search(&bound, &loaded, query, limit));
+        match found {
+            Ok(found) => {
+                let names: Vec<&serde_json::Value> = found.hits.iter().map(|hit| &hit["name"]).collect();
+                let data = serde_json::json!(names);
+                KjResult::ok_ephemeral_with_data(found.text, ContentType::Plain, data)
+            }
+            Err(e) => KjResult::Err(format!("kj tool search: {e}")),
+        }
+    }
+
+    async fn tool_show(&self, name: &str, caller: &KjCaller) -> KjResult {
+        let target = match self.tool_target(None, caller) {
+            Ok(t) => t,
+            Err(e) => return KjResult::Err(format!("kj tool show: {e}")),
+        };
+        let (bound, loaded) = match self.tool_state(target, caller).await {
+            Ok(s) => s,
+            Err(e) => return KjResult::Err(format!("kj tool show: {e}")),
+        };
+        let resolved = match self.resolve_tool_names(target, &bound, std::slice::from_ref(&name.to_string())).await {
+            Ok(resolved) => resolved,
+            Err(e) => return KjResult::Err(format!("kj tool show: {e}")),
+        };
+        if !resolved.pending.is_empty() {
+            return KjResult::Err(format!(
+                "kj tool show: '{name}' is bound, but its instance is not running, so it has no definition yet"
+            ));
+        }
+
+        // A server's definitions together can pass the shell's output limit.
+        if resolved.tools.len() > 1 {
+            return KjResult::Err(format!(
+                "kj tool show: '{name}' is an instance with {} bound tools; name one of them. \
+                 `kj tool search '<words>'` finds it by task",
+                resolved.tools.len()
+            ));
+        }
+
+        let mut sections = Vec::new();
+        let mut data = Vec::new();
+        for (visible, kt) in &bound {
+            let key = (kt.instance.clone(), kt.name.clone());
+            if !resolved.tools.contains(&key) {
+                continue;
+            }
+            let is_loaded = loaded.contains(&key);
+            let state = if is_loaded { "loaded" } else { "not loaded" };
+            let schema = match serde_json::to_string_pretty(&kt.input_schema) {
+                Ok(schema) => schema,
+                Err(e) => return KjResult::Err(format!("kj tool show: could not print the schema of '{visible}': {e}")),
+            };
+            sections.push(format!(
+                "{visible}  ({}:{})  {state}\n\n{}\n\ninput schema:\n{schema}",
+                kt.instance.as_str(),
+                kt.name,
+                kt.description.as_deref().unwrap_or("(no description)")
+            ));
+            data.push(serde_json::json!({
+                "name": visible,
+                "instance": kt.instance.as_str(),
+                "tool": kt.name,
+                "loaded": is_loaded,
+                "description": kt.description,
+                "input_schema": kt.input_schema,
+            }));
+        }
+        KjResult::ok_ephemeral_with_data(sections.join("\n\n"), ContentType::Plain, serde_json::json!(data))
+    }
+
+    /// Resolve every one of `names` against `target`'s bound tools, or refuse
+    /// the first that names none. `load` and `show` share it.
+    async fn resolve_tool_names(
+        &self,
+        target: ContextId,
+        bound: &[(String, KernelTool)],
+        names: &[String],
+    ) -> Result<Resolved, String> {
+        let broker = self.kernel().broker();
+        let binding = broker
+            .binding_checked(&target)
+            .await
+            .map_err(|e| format!("could not read the binding of {}: {e}", target.short()))?;
+        let registered: HashSet<InstanceId> = broker.instances_snapshot().await.into_keys().collect();
+        let mut resolved = Resolved::default();
+        for name in names {
+            let Some((tools, is_pending)) = resolve_name(name, bound, &binding, &registered) else {
+                return Err(not_bound(name, target, bound));
+            };
+            if is_pending {
+                resolved.pending.push(name.clone());
+            }
+            for tool in tools {
+                if !resolved.tools.contains(&tool) {
+                    resolved.tools.push(tool);
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     /// A context's performer and its rc lifecycle load into it; a
@@ -252,34 +396,11 @@ impl KjDispatcher {
             Ok(s) => s,
             Err(e) => return KjResult::Err(format!("kj tool load: {e}")),
         };
-        let broker = self.kernel().broker();
-        let binding = match broker.binding_checked(&target).await {
-            Ok(b) => b,
-            Err(e) => return KjResult::Err(format!("kj tool load: could not read the binding of {}: {e}", target.short())),
-        };
-        let registered: HashSet<InstanceId> = broker.instances_snapshot().await.into_keys().collect();
-
         // Resolve every name before writing anything.
-        let mut wanted: Vec<LoadedTool> = Vec::new();
-        let mut pending: Vec<String> = Vec::new();
-        for name in names {
-            let Some((tools, is_pending)) = resolve_name(name, &bound, &binding, &registered) else {
-                return KjResult::Err(format!(
-                    "kj tool load: '{name}' is not bound to {}. Bound instances: {}. \
-                     `kj tool list` names each tool; `kj binding allow` widens the binding.",
-                    target.short(),
-                    bound_instances(&bound)
-                ));
-            };
-            if is_pending {
-                pending.push(name.clone());
-            }
-            for tool in tools {
-                if !wanted.contains(&tool) {
-                    wanted.push(tool);
-                }
-            }
-        }
+        let Resolved { tools: wanted, pending } = match self.resolve_tool_names(target, &bound, names).await {
+            Ok(resolved) => resolved,
+            Err(e) => return KjResult::Err(format!("kj tool load: {e}")),
+        };
         let (already, new): (Vec<LoadedTool>, Vec<LoadedTool>) =
             wanted.into_iter().partition(|t| loaded.contains(t));
 
@@ -568,5 +689,84 @@ mod tests {
         assert!(loaded(&d, ctx).contains(&(desk, "status".to_string())));
         let r = d.dispatch(&argv(&["tool", "load", "external.desk:chair_set"]), &me).await;
         assert!(!r.is_ok(), "an ungranted tool is refused: {}", r.message());
+    }
+
+    #[tokio::test]
+    async fn search_prints_the_command_that_loads_its_hits() {
+        let d = dispatcher().await;
+        let ctx = bound_context(&d, "worker", &file_and_shell()).await;
+        let me = performer(&d, ctx);
+        assert!(d.dispatch(&argv(&["tool", "load", "edit"]), &me).await.is_ok());
+        let before = block_count(&d, ctx);
+
+        let r = d.dispatch(&argv(&["tool", "search", "read a file"]), &me).await;
+        let KjResult::Ok { message, data, .. } = &r else { panic!("{r:?}") };
+        assert_eq!(data.as_ref().unwrap()[0], "read", "{message}");
+        assert!(message.lines().any(|l| l.starts_with("edit  builtin.file  loaded  ")), "{message}");
+        assert_eq!(block_count(&d, ctx), before, "a search loads nothing");
+
+        let command = message.lines().last().unwrap();
+        let words: Vec<&str> = command
+            .strip_prefix("kj ")
+            .unwrap_or_else(|| panic!("no load command: {message}"))
+            .split(' ')
+            .map(|w| w.trim_matches('\''))
+            .collect();
+        let r = d.dispatch(&argv(&words), &me).await;
+        assert!(r.is_ok(), "{command}: {}", r.message());
+        assert!(loaded(&d, ctx).contains(&(file(), "read".to_string())));
+
+        let r = d.dispatch(&argv(&["tool", "search", "file", "--limit", "1"]), &me).await;
+        let KjResult::Ok { data, .. } = &r else { panic!("{r:?}") };
+        assert_eq!(data.as_ref().unwrap().as_array().unwrap().len(), 1);
+        assert!(!d.dispatch(&argv(&["tool", "search", "--", "--"]), &me).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn search_and_show_reach_only_bound_tools() {
+        let d = dispatcher().await;
+        let ctx = bound_context(&d, "worker", &file_and_shell()).await;
+        let me = performer(&d, ctx);
+        // `builtin.notes` is registered in this kernel and not bound here.
+        let r = d.dispatch(&argv(&["tool", "search", "notes"]), &me).await;
+        assert!(r.is_ok(), "{}", r.message());
+        assert!(!r.message().contains("builtin.notes"), "{}", r.message());
+        let r = d.dispatch(&argv(&["tool", "show", "notes"]), &me).await;
+        assert!(!r.is_ok() && r.message().contains("'notes' is not bound"), "{}", r.message());
+
+        // The same query finds it once it is bound.
+        d.kernel().broker().bind(ctx, InstanceId::new("builtin.notes")).await.unwrap();
+        let r = d.dispatch(&argv(&["tool", "search", "notes"]), &me).await;
+        assert!(r.message().contains("builtin.notes"), "{}", r.message());
+    }
+
+    #[tokio::test]
+    async fn show_prints_the_schema_and_loads_nothing() {
+        let d = dispatcher().await;
+        let ctx = bound_context(&d, "worker", &file_and_shell()).await;
+        let me = performer(&d, ctx);
+        let before = block_count(&d, ctx);
+
+        for name in ["read", "builtin.file:read"] {
+            let r = d.dispatch(&argv(&["tool", "show", name]), &me).await;
+            let KjResult::Ok { message, data, .. } = &r else { panic!("{r:?}") };
+            assert!(message.starts_with("read  (builtin.file:read)  not loaded\n\n"), "{message}");
+            assert!(message.contains("input schema:\n{") && message.contains("\"properties\""), "{message}");
+            assert_eq!(data.as_ref().unwrap().as_array().unwrap().len(), 1);
+        }
+        let r = d.dispatch(&argv(&["tool", "show", "builtin.file"]), &me).await;
+        assert!(!r.is_ok() && r.message().contains("an instance with 5 bound tools"), "{}", r.message());
+        assert_eq!(block_count(&d, ctx), before);
+        assert!(loaded(&d, ctx).is_empty());
+    }
+
+    /// An instance that is not registered yet has no definition to print.
+    #[tokio::test]
+    async fn show_of_a_pending_tool_says_it_is_not_running() {
+        let d = dispatcher().await;
+        let desk = InstanceId::new("external.desk");
+        let ctx = bound_context(&d, "engineer", &[Capability::Tool { instance: desk, tool: "status".into() }]).await;
+        let r = d.dispatch(&argv(&["tool", "show", "external.desk:status"]), &performer(&d, ctx)).await;
+        assert!(!r.is_ok() && r.message().contains("is not running"), "{}", r.message());
     }
 }
