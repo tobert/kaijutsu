@@ -542,22 +542,6 @@ impl BlockStore {
     /// - `Ok(())` — inserted cleanly.
     /// - `DuplicateDocument` — a row already exists at this `document_id`.
     ///   Read it back and compare against `row`: if `doc_kind`,
-    ///   `workspace_id`, and `path` all match, this is the benign
-    ///   already-in-DB-not-in-memory recovery (a differing `language` is
-    ///   logged but not divergence). Any of those three differing — or the
-    ///   row vanishing between the insert and the read-back — is
-    ///   `DocumentDiverged`, which must NOT be silently recovered.
-    /// - anything else — wrapped as `BlockStoreError::Db`, as before.
-    fn insert_or_reconcile_document(db: &KernelDb, row: &DocumentRow) -> BlockStoreResult<()> {
-        match db.insert_document(row) {
-            Ok(()) => Ok(()),
-            Err(KernelDbError::DuplicateDocument(id)) => {
-                Self::reconcile_persisted_document(db, id, row)
-            }
-            Err(e) => Err(BlockStoreError::Db(e.to_string())),
-        }
-    }
-
     /// Decide whether the row already persisted at `id` is the same document
     /// `row` describes. `Ok(())` is the benign already-in-DB-not-in-memory
     /// recovery; `DocumentDiverged` means a different document is squatting
@@ -663,6 +647,7 @@ impl BlockStore {
             Entry::Vacant(vacant) => {
                 let principal_id = self.principal_id();
 
+                let mut entry = DocumentEntry::new(context_id, kind, language.clone(), principal_id);
                 // Persist metadata if we have a DB
                 if let Some(db) = &self.db {
                     let db_guard = db.lock();
@@ -675,10 +660,21 @@ impl BlockStore {
                         created_at: kaijutsu_types::now_millis() as i64,
                         created_by: principal_id,
                     };
-                    Self::insert_or_reconcile_document(&db_guard, &row)?;
+                    match db_guard.insert_document(&row) {
+                        Ok(()) => {}
+                        Err(KernelDbError::DuplicateDocument(id)) => {
+                            Self::reconcile_persisted_document(&db_guard, id, &row)?;
+                            if db_guard
+                                .document_has_block_rows(id)
+                                .map_err(|e| BlockStoreError::Db(e.to_string()))?
+                            {
+                                entry = Self::load_entry_from_block_rows(&db_guard, &row, principal_id)?;
+                            }
+                        }
+                        Err(e) => return Err(BlockStoreError::Db(e.to_string())),
+                    }
                 }
 
-                let entry = DocumentEntry::new(context_id, kind, language, principal_id);
                 vacant.insert(entry);
 
                 Ok(())
@@ -854,6 +850,12 @@ impl BlockStore {
                             // left to make atomic — but it has to be the SAME
                             // document, not a different one squatting this id.
                             Self::reconcile_persisted_document(&db_guard, id, &row)?;
+                            if db_guard
+                                .document_has_block_rows(id)
+                                .map_err(|e| BlockStoreError::Db(e.to_string()))?
+                            {
+                                return Err(BlockStoreError::DocumentAlreadyExists(id));
+                            }
                             unjournaled = Some(payload);
                         }
                         Err(e) => return Err(BlockStoreError::Db(e.to_string())),
@@ -1062,8 +1064,10 @@ impl BlockStore {
             self.get(source_id)
                 .ok_or(BlockStoreError::DocumentNotFound(source_id))?
         };
-        // Flush any unpersisted streamed tail while holding the source guard so
-        // concurrent writers cannot race the SQL `INSERT ... SELECT` fork copy.
+        // Flush any unpersisted streamed tail and run the SQL `INSERT ... SELECT`
+        // fork copy while holding the source read guard — WITHOUT touching
+        // `self.documents.entry(new_id)` (avoids DashMap self-deadlock on same
+        // shard and AB/BA deadlock on concurrent X->Y / Y->X forks).
         self.flush_context_stream_chunks(source_id, &source_entry, None);
 
         let principal_id = self.principal_id();
@@ -1083,9 +1087,17 @@ impl BlockStore {
             sync_generation: AtomicU64::new(0),
             activity_stamped_at: AtomicI64::new(0),
         };
-        let result = self.publish_fork(source_id, new_id, entry, true);
+        self.persist_fork_rows(source_id, new_id, &entry, true)?;
         drop(source_entry);
-        result
+
+        use dashmap::mapref::entry::Entry;
+        match self.documents.entry(new_id) {
+            Entry::Occupied(_) => Err(BlockStoreError::DocumentAlreadyExists(new_id)),
+            Entry::Vacant(vacant) => {
+                vacant.insert(entry);
+                Ok(())
+            }
+        }
     }
 
     /// Fork a document at a specific timestamp with block filtering.
@@ -1513,21 +1525,15 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Persist a fork's document row and block rows in one transaction, then
-    /// expose it. Uses pure SQL `INSERT ... SELECT` for unfiltered full forks
-    /// when the source already has written block rows.
-    fn publish_fork(
+    /// Persist a fork's document row and block rows in one transaction without
+    /// acquiring any `DashMap` lock on `self.documents`.
+    fn persist_fork_rows(
         &self,
         source_id: ContextId,
         context_id: ContextId,
-        entry: DocumentEntry,
+        entry: &DocumentEntry,
         unfiltered: bool,
     ) -> BlockStoreResult<()> {
-        use dashmap::mapref::entry::Entry;
-        let vacant = match self.documents.entry(context_id) {
-            Entry::Occupied(_) => return Err(BlockStoreError::DocumentAlreadyExists(context_id)),
-            Entry::Vacant(vacant) => vacant,
-        };
         if let Some(db) = self.journaling_db()? {
             let row = DocumentRow {
                 document_id: context_id,
@@ -1549,6 +1555,25 @@ impl BlockStore {
                 Ok(())
             }).map_err(|e| BlockStoreError::Db(e.to_string()))?;
         }
+        Ok(())
+    }
+
+    /// Persist a fork's document row and block rows in one transaction, then
+    /// expose it. Uses pure SQL `INSERT ... SELECT` for unfiltered full forks
+    /// when the source already has written block rows.
+    fn publish_fork(
+        &self,
+        source_id: ContextId,
+        context_id: ContextId,
+        entry: DocumentEntry,
+        unfiltered: bool,
+    ) -> BlockStoreResult<()> {
+        use dashmap::mapref::entry::Entry;
+        let vacant = match self.documents.entry(context_id) {
+            Entry::Occupied(_) => return Err(BlockStoreError::DocumentAlreadyExists(context_id)),
+            Entry::Vacant(vacant) => vacant,
+        };
+        self.persist_fork_rows(source_id, context_id, &entry, unfiltered)?;
         vacant.insert(entry);
         Ok(())
     }
@@ -2602,22 +2627,20 @@ impl BlockStore {
             "block must exist: the edit against it just succeeded under this same guard",
         );
         let change = classify_text_edit(len_before, pos, delete);
-        // Replace ships full after-text; append ships only the inserted suffix.
-        let after_text = match change {
-            TextChange::Appended => None,
-            TextChange::Replaced => Some(entry.doc.block_text(block_id).expect(
-                "block must exist: the edit against it just succeeded under this same guard",
-            )),
-        };
+        // Non-streaming edits always emit `TextReplaced` on the wire because
+        // `BlockFlow::TextAppended` is internal-only (`kind() -> None`, used
+        // strictly by `append_stream_text_as` / `editor-reconciler`).
+        let after_text = Some(entry.doc.block_text(block_id).expect(
+            "block must exist: the edit against it just succeeded under this same guard",
+        ));
         let version = entry.version();
-        // The edit we just applied, journaled for the durable oplog
-        // exactly as it was applied — never shipped to the wire.
         let ops = SyncPayload::from_text_edit(
             *block_id,
             TextEdit { pos: Some(pos), insert: insert.to_string(), delete },
         );
 
-        events.push(Self::text_change(context_id, block_id, change, after_text, insert, version));
+        events.push(Self::text_change(context_id, block_id, TextChange::Replaced, after_text, insert, version));
+        let _ = change;
 
         Ok((ops, events, ()))
     }
@@ -3480,11 +3503,12 @@ impl BlockStore {
                 TextEdit { pos: None, insert: text.to_string(), delete: 0 },
             );
 
+            let after_text = entry.doc.block_text(block_id);
             events.push(Self::text_change(
                 context_id,
                 block_id,
-                TextChange::Appended,
-                None,
+                TextChange::Replaced,
+                after_text,
                 text,
                 version,
             ));
@@ -3579,6 +3603,7 @@ impl BlockStore {
     /// Each block's header and content length, in document order, for a
     /// reader that picks a few blocks to read ([`Self::blocks_without_held`]).
     pub(crate) fn block_outline(&self, context_id: ContextId) -> BlockStoreResult<Vec<(kaijutsu_types::BlockHeader, usize)>> {
+        self.ensure_loaded(context_id)?;
         let entry = self.get(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
         Ok(entry.doc.outline())
     }
@@ -3839,7 +3864,7 @@ impl BlockStore {
                         return Err(BlockStoreError::UnreadableRow {
                             context: row.document_id,
                             reason: format!(
-                                "rows_written=0 but legacy table {table} still holds {count} row(s); run block-row backfill before retiring oplog"
+                                "rows_written=0 but legacy table {table} still holds {count} row(s); restore or migrate with a pre-Wave-1E binary before loading"
                             ),
                         });
                     }
@@ -6210,8 +6235,8 @@ mod tests {
             // deleted in the 2026-08-15 flag day, docs/storage.md).
             let msg = sub.try_recv().expect("should receive the classified event");
             match msg.payload {
-                BlockFlow::TextAppended { ref suffix, .. } => assert_eq!(&**suffix, chunk),
-                _ => panic!("expected TextAppended event, got {:?}", msg.payload),
+                BlockFlow::TextReplaced { ref content, .. } => assert!(content.ends_with(chunk), "expected suffix {chunk:?} in {content:?}"),
+                _ => panic!("expected TextReplaced event, got {:?}", msg.payload),
             }
         }
 
@@ -9471,9 +9496,9 @@ mod tests {
         while sub.try_recv().is_some() {}
 
         store.replace_text_if_unchanged_as(ctx, &block, "héllo\nwörld\n", "héllo\nwörld\nmore\n", Some(test_agent())).unwrap();
-        match sub.try_recv().expect("the append is published").payload {
-            BlockFlow::TextAppended { ref suffix, .. } => assert_eq!(&**suffix, "more\n"),
-            other => panic!("expected TextAppended, got {other:?}"),
+        match sub.try_recv().expect("the non-streaming edit is published on wire").payload {
+            BlockFlow::TextReplaced { ref content, .. } => assert_eq!(&**content, "héllo\nwörld\nmore\n"),
+            other => panic!("expected TextReplaced, got {other:?}"),
         }
 
         store.replace_text_if_unchanged_as(ctx, &block, "héllo\nwörld\nmore\n", "héllo\nwürld\nmore\n", Some(test_agent())).unwrap();

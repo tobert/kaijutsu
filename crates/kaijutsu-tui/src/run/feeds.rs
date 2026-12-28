@@ -60,8 +60,9 @@ pub(super) struct Feeds {
     reruns: std::collections::HashMap<ContextId, u8>,
     /// Per-context pull-based `readText` streaming cursors.
     text_states: std::collections::HashMap<ContextId, kaijutsu_client::context_feed::TextPollState>,
-    /// Per-context suggested backoff (`nextPollMs`) from the last `readText` reply.
-    text_backoff_ms: std::collections::HashMap<ContextId, u64>,
+    /// Absolute deadline for the next `readText` poll (survives `select!`
+    /// cancellation on the 80 ms UI tick).
+    text_poll_after: std::collections::HashMap<ContextId, tokio::time::Instant>,
 }
 
 /// One context's place in a hydrate round in flight.
@@ -87,7 +88,7 @@ impl Feeds {
             stale: std::collections::HashSet::new(),
             reruns: std::collections::HashMap::new(),
             text_states: std::collections::HashMap::new(),
-            text_backoff_ms: std::collections::HashMap::new(),
+            text_poll_after: std::collections::HashMap::new(),
             actor,
         }
     }
@@ -105,9 +106,20 @@ impl Feeds {
             })
     }
 
-    /// Suggested wait before the next `readText` poll for `context_id`.
-    pub(super) fn text_wait_ms(&self, context_id: ContextId) -> u64 {
-        self.text_backoff_ms.get(&context_id).copied().unwrap_or(0)
+    /// Absolute deadline for the next `readText` poll for `context_id`.
+    pub(super) fn text_poll_deadline(&self, context_id: ContextId) -> tokio::time::Instant {
+        self.text_poll_after
+            .get(&context_id)
+            .copied()
+            .unwrap_or_else(tokio::time::Instant::now)
+    }
+
+    /// Schedule the next `readText` poll `wait_ms` from now.
+    pub(super) fn set_text_backoff_ms(&mut self, context_id: ContextId, wait_ms: u64) {
+        self.text_poll_after.insert(
+            context_id,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms),
+        );
     }
 
     /// Apply a `readText` response to `context_id`'s mirror without bumping version.
@@ -124,7 +136,7 @@ impl Feeds {
         let state = self.text_states.entry(context_id).or_default();
         let (changed, needs_refetch) = state.apply_response(&mut view.mirror, response);
         let backoff = if needs_refetch { 0 } else { response.next_poll_ms };
-        self.text_backoff_ms.insert(context_id, backoff);
+        self.set_text_backoff_ms(context_id, backoff);
         !changed.is_empty()
     }
 
@@ -181,7 +193,7 @@ impl Feeds {
         self.hydrating.remove(&context_id);
         self.reruns.remove(&context_id);
         self.text_states.remove(&context_id);
-        self.text_backoff_ms.remove(&context_id);
+        self.text_poll_after.remove(&context_id);
         if let Some(task) = self.tasks.remove(&context_id) {
             task.abort();
         }

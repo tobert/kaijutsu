@@ -76,7 +76,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "Vfs", ordinal: 2, method: "create", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "live ConfigReach + OwnerUserKey (#21)" },
     RpcInventoryEntry { interface: "Vfs", ordinal: 3, method: "snapshot", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "VFS snapshot" },
     RpcInventoryEntry { interface: "Vfs", ordinal: 4, method: "getattr", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "VFS metadata" },
-    // Kernel (66 active: @0..@65)
+    // Kernel (67 active: @0..@66)
     RpcInventoryEntry { interface: "Kernel", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
     RpcInventoryEntry { interface: "Kernel", ordinal: 1, method: "shellExecute", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "FacadeReq::Shell" },
     RpcInventoryEntry { interface: "Kernel", ordinal: 2, method: "vfs", tier: RpcTier::T0, returns_capability: Some("Vfs"), callback: None, notes: "returns Vfs capability" },
@@ -1066,14 +1066,16 @@ impl ContextReadGuard<'_> {
     }
 
     /// Redact any held or isolated console drift the caller may not read.
-    /// Fails closed if block inspection fails, returns `gen = 0`, and keeps
-    /// `finished` honest rather than forcing `true` on running blocks.
+    /// Fails closed if block inspection fails, returns `gen = 0`, marks
+    /// `finished = true` and `last_delta_age_ms = 0`, and recomputes
+    /// `next_poll_ms` so held-drift open state and delta timing are never leaked.
     pub(crate) fn redact_text_slices(
         &self,
         response: &mut kaijutsu_types::TextReadResponse,
     ) {
         let kernel = &self.gate.kernel.kernel;
         let read_as = self.reader().read_as();
+        let mut any_redacted = false;
         for slice in &mut response.slices {
             if !slice.missing {
                 let redact = match kernel.blocks().get_block_snapshot(self.ctx, &slice.block_id) {
@@ -1085,15 +1087,41 @@ impl ContextReadGuard<'_> {
                     Err(_) => true,
                 };
                 if redact {
+                    any_redacted = true;
                     let placeholder = kaijutsu_kernel::runtime::console_assist::HELD_PLACEHOLDER;
                     slice.generation = 0;
                     slice.is_append = false;
                     slice.offset = 0;
                     slice.len = placeholder.chars().count() as u64;
                     slice.text = placeholder.to_string();
+                    slice.finished = true;
                     slice.rate = 0.0;
+                    slice.last_delta_age_ms = 0;
                 }
             }
+        }
+        if any_redacted {
+            let mut any_open = false;
+            let mut min_age_ms = u64::MAX;
+            let mut max_rate = 0.0f32;
+            for s in &response.slices {
+                if !s.finished && !s.missing {
+                    any_open = true;
+                    min_age_ms = min_age_ms.min(s.last_delta_age_ms);
+                    if s.rate > max_rate {
+                        max_rate = s.rate;
+                    }
+                }
+            }
+            response.next_poll_ms = if !any_open {
+                0
+            } else if min_age_ms < 200 || max_rate > 20.0 {
+                50
+            } else if min_age_ms < 1_000 {
+                150
+            } else {
+                400
+            };
         }
     }
 

@@ -300,7 +300,13 @@ pub async fn run_pump(
                                 }
                             }
                         }
-                        let wait_ms = if needs_refetch { 0 } else { response.next_poll_ms };
+                        let wait_ms = if needs_refetch {
+                            0
+                        } else if !text_poll.requests_for(&mirror).is_empty() {
+                            response.next_poll_ms.max(50)
+                        } else {
+                            response.next_poll_ms
+                        };
                         poll_after = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
                     }
                     Err(e) => {

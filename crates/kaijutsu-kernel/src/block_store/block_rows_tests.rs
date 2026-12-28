@@ -761,6 +761,61 @@ fn block_row_summary_persists_across_reopen() {
 }
 
 #[test]
+fn fork_document_does_not_deadlock_and_remaps_internal_edge() {
+    let rig = rig();
+    let src = rig.conversation();
+    let target = rig.store
+        .insert_block(src, None, None, Role::Model, BlockKind::Text, "reply", Status::Done, ContentType::Plain)
+        .unwrap();
+    let who = PrincipalId::new();
+    let draft = rig.store.get_or_create_draft(src, who).unwrap();
+    rig.store.append_text(src, &draft, "follow up").unwrap();
+    rig.store
+        .submit_draft(src, who, Some(kaijutsu_types::InputEdge { block: target, shown: Some(3) }))
+        .unwrap();
+
+    // Fork into a sibling id that could hash to the same DashMap shard.
+    let child = ContextId::new();
+    rig.store.fork_document(src, child).unwrap();
+    let child_rows = rig.rows(child);
+    let edged = child_rows.live.iter().find(|b| b.content == "follow up").expect("forked block");
+    let edge = edged.edge_block.expect("internal edge must survive fork");
+    assert_eq!(edge.context_id, child, "internal edge must remap to child context");
+    assert_eq!(edged.edge_shown, Some(3));
+}
+
+#[test]
+fn create_document_recovers_existing_blocks_and_refuses_seq_zero_collision() {
+    let rig = rig();
+    let ctx = rig.conversation();
+    let block = rig.store
+        .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "persisted", Status::Done, ContentType::Plain)
+        .unwrap();
+    let reopened = rig.store_for_lazy_load();
+    // `create_document` on an unwritten-in-memory persisted doc must load its existing blocks.
+    reopened.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+    assert_eq!(reopened.block_snapshots(ctx).unwrap().len(), 1);
+    assert_eq!(reopened.block_snapshots(ctx).unwrap()[0].id, block);
+
+    // `create_document_with_block` on a persisted doc with existing rows must refuse instead of colliding on seq 0.
+    let reopened2 = rig.store_for_lazy_load();
+    let err = reopened2
+        .create_document_with_block(
+            ctx,
+            PrincipalId::system(),
+            DocumentKind::Conversation,
+            None,
+            Role::System,
+            BlockKind::Text,
+            "clobber",
+            Status::Done,
+            ContentType::Plain,
+        )
+        .unwrap_err();
+    assert!(matches!(err, BlockStoreError::DocumentAlreadyExists(id) if id == ctx), "got {err:?}");
+}
+
+#[test]
 fn every_public_mutation_journals_once_and_rows_follow_it() {
     use kaijutsu_types::{OutputData, StyleSpan};
     let rig = rig();

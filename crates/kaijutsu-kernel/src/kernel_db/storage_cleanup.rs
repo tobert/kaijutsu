@@ -130,6 +130,11 @@ pub fn cleanup_orphan_file_documents_and_vacuum(
     create_backup: bool,
     dry_run: bool,
 ) -> KernelDbResult<StorageCleanupReport> {
+    if dry_run && create_backup {
+        return Err(KernelDbError::Validation(
+            "cannot combine --dry-run with --create-backup".into(),
+        ));
+    }
     let bytes_before = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
     if dry_run {
         // Strictly read-only so `--dry-run` never bumps `ledger_generation` or
@@ -144,9 +149,6 @@ pub fn cleanup_orphan_file_documents_and_vacuum(
             vacuum_error: None,
         });
     }
-
-    let db = KernelDb::open(db_path)?;
-    let orphans = db.find_orphan_file_documents()?;
 
     let backup = backup_path.ok_or_else(|| {
         KernelDbError::Validation(
@@ -164,11 +166,31 @@ pub fn cleanup_orphan_file_documents_and_vacuum(
         let target = backup.to_str().ok_or_else(|| {
             KernelDbError::Validation("backup path must be valid UTF-8".into())
         })?;
-        db.conn.execute("VACUUM INTO ?1", params![target])?;
+        // Snapshot via read-only open BEFORE mutating `db_path` with `KernelDb::open`.
+        let ro = KernelDb::open_read_only(db_path)?;
+        ro.conn.execute("VACUUM INTO ?1", params![target])?;
     }
     verify_sealed_backup(db_path, backup)?;
 
+    let db = KernelDb::open(db_path)?;
+    let orphans = db.find_orphan_file_documents()?;
     if !orphans.is_empty() {
+        // Confirm every document slated for deletion is actually present in the
+        // verified backup (rules out an empty/stale backup sharing user_version).
+        let bak_conn = Connection::open_with_flags(backup, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        for id in &orphans {
+            let found: i64 = bak_conn.query_row(
+                "SELECT COUNT(*) FROM documents WHERE document_id = ?1",
+                params![blob_param(id.as_bytes())],
+                |r| r.get(0),
+            )?;
+            if found != 1 {
+                return Err(KernelDbError::Validation(format!(
+                    "backup {} is missing orphan document {id}; refusing to delete",
+                    backup.display()
+                )));
+            }
+        }
         db.in_transaction(|db| {
             for id in &orphans {
                 db.conn.execute(
@@ -299,5 +321,10 @@ mod tests {
         drop(conn);
         let err = verify_sealed_backup(&db_path, &other_db).unwrap_err();
         assert!(err.to_string().contains("not a kernel database"), "{err}");
+
+        let bak_path = dir.path().join("cannot-combine.db");
+        let err = cleanup_orphan_file_documents_and_vacuum(&db_path, Some(&bak_path), true, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot combine --dry-run"), "{err}");
     }
 }

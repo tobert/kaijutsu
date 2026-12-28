@@ -398,15 +398,13 @@ async fn event_loop(
                 if requests.is_empty() {
                     return std::future::pending().await;
                 }
-                let wait_ms = wires.feeds.text_wait_ms(ctx);
-                if wait_ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-                }
+                let deadline = wires.feeds.text_poll_deadline(ctx);
+                tokio::time::sleep_until(deadline).await;
                 match bridge.actor().read_text(ctx, requests, 250).await {
                     Ok(resp) => Some((ctx, resp)),
                     Err(e) => {
                         tracing::debug!(context = %ctx.short(), error = %e, "readText poll failed");
-                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        wires.feeds.set_text_backoff_ms(ctx, 400);
                         None
                     }
                 }

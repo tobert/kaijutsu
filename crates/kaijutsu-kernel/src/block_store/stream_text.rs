@@ -22,6 +22,10 @@ use crate::flows::BlockFlow;
 /// Hard server cap on `readText`'s `waitMs` parameter.
 pub const MAX_READ_TEXT_WAIT_MS: u64 = 5_000;
 
+/// Maximum total text bytes returned in one `readText` response (prevents 128
+/// gen-mismatch full-block copies from blowing memory on a single RPC).
+pub const MAX_READ_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Default periodic flush interval for the background `block_chunks` flusher.
 pub const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -42,6 +46,9 @@ pub(crate) struct StreamTracker {
     ctx_notify: DashMap<ContextId, Arc<Notify>>,
     flush_notify: Arc<Notify>,
     flush_scheduled: AtomicBool,
+    /// Serializes read-`flushed_byte_len` -> SQL write -> `set_flushed_byte_len`
+    /// across concurrent background flushers, structural flushes, and fork copies.
+    flush_mu: parking_lot::Mutex<()>,
 }
 
 impl Default for StreamTracker {
@@ -59,6 +66,7 @@ impl Default for StreamTracker {
             ctx_notify: DashMap::new(),
             flush_notify: Arc::new(Notify::new()),
             flush_scheduled: AtomicBool::new(false),
+            flush_mu: parking_lot::Mutex::new(()),
         }
     }
 }
@@ -338,6 +346,7 @@ impl BlockStore {
         entry: &super::DocumentEntry,
         supplied_db: Option<&crate::kernel_db::KernelDb>,
     ) {
+        let _flush_guard = self.stream_tracker.flush_mu.lock();
         let dirty = self.stream_tracker.take_dirty_for_context(context_id);
         if dirty.is_empty() {
             return;
@@ -381,11 +390,13 @@ impl BlockStore {
     }
 
     /// Flush all pending streamed chunks across every context without holding
-    /// any `DashMap` guard across blocking SQLite calls.
+    /// any `DashMap` guard across blocking SQLite calls, serialized under
+    /// `flush_mu` so concurrent flushers cannot double-append a tail.
     pub fn flush_all_stream_chunks(&self) -> usize {
+        let _flush_guard = self.stream_tracker.flush_mu.lock();
         self.stream_tracker.clear_flush_scheduled();
         let dirty = self.stream_tracker.take_all_dirty();
-        let mut pending: Vec<(ContextId, BlockId, String, usize, usize)> = Vec::new();
+        let mut pending: Vec<(ContextId, BlockId, String, usize, usize, u64)> = Vec::new();
         for (context_id, block_id) in dirty {
             let Some(entry) = self.documents.get(&context_id) else {
                 continue;
@@ -398,6 +409,7 @@ impl BlockStore {
                 self.stream_tracker.forget_block(context_id, &block_id);
                 continue;
             };
+            let (generation, _, _) = self.stream_tracker.metrics(&block_id, snap.content.len());
             let flushed = self
                 .stream_tracker
                 .flushed_byte_len(&block_id)
@@ -407,14 +419,19 @@ impl BlockStore {
                 let tail = snap.content[flushed..].to_string();
                 let char_len = snap.content.chars().count();
                 let new_len = snap.content.len();
-                pending.push((context_id, block_id, tail, char_len, new_len));
+                pending.push((context_id, block_id, tail, char_len, new_len, generation));
             }
         }
         let mut flushed_count = 0;
         let Some(handle) = self.db.as_ref() else {
             return 0;
         };
-        for (context_id, block_id, tail, char_len, new_len) in pending {
+        for (context_id, block_id, tail, char_len, new_len, expected_gen) in pending {
+            // Skip if `replace_text`/`bump_gen` replaced the block since snapshot.
+            let current_gen = self.stream_tracker.blocks.get(&block_id).map(|e| e.generation);
+            if current_gen != Some(expected_gen) {
+                continue;
+            }
             match handle.lock().flush_stream_chunk(context_id, &block_id, &tail, char_len) {
                 Ok(()) => {
                     self.stream_tracker.set_flushed_byte_len(&block_id, new_len);
@@ -440,6 +457,7 @@ impl BlockStore {
             .get(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
         let mut slices = Vec::with_capacity(requests.len());
+        let mut total_bytes: usize = 0;
         for req in requests {
             let Some(snap) = entry.doc.get_block_snapshot(&req.block_id) else {
                 slices.push(TextReadSlice {
@@ -477,6 +495,10 @@ impl BlockStore {
                     snap.content,
                 )
             };
+            if total_bytes.saturating_add(text.len()) > MAX_READ_TEXT_BYTES && !slices.is_empty() {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(text.len());
             slices.push(TextReadSlice {
                 block_id: req.block_id,
                 generation,
@@ -508,6 +530,10 @@ impl BlockStore {
         let clamped = wait_ms.min(MAX_READ_TEXT_WAIT_MS);
         let notify = self.stream_tracker.notifier(context_id);
         let notified = notify.notified();
+        tokio::pin!(notified);
+        // Register the waiter BEFORE calling `read_text` so a delta landing
+        // between `read_text` and awaiting cannot be lost.
+        notified.as_mut().enable();
         let first = self.read_text(context_id, requests)?;
         if clamped == 0 {
             return Ok(first);
@@ -700,5 +726,40 @@ mod tests {
         let msg = sub.try_recv().expect("editor-reconciler receives internal TextAppended");
         assert!(matches!(msg.payload, BlockFlow::TextAppended { .. }));
         assert!(msg.payload.kind().is_none(), "TextAppended must never map to a wire BlockFlowKind");
+    }
+
+    #[tokio::test]
+    async fn concurrent_flush_all_stream_chunks_never_double_appends() {
+        let (_dir, db, store, ctx, block) = rig();
+        let store = Arc::new(store);
+        store.append_stream_text_as(ctx, &block, " once", None).unwrap();
+        let a = store.clone();
+        let b = store.clone();
+        let t1 = std::thread::spawn(move || a.flush_all_stream_chunks());
+        let t2 = std::thread::spawn(move || b.flush_all_stream_chunks());
+        let total = t1.join().unwrap() + t2.join().unwrap();
+        assert_eq!(total, 1, "exactly one flusher must commit the pending tail");
+        let rows = db.lock().read_block_rows(ctx).unwrap();
+        assert_eq!(rows.live[0].content, "a once");
+    }
+
+    #[tokio::test]
+    async fn read_text_caps_total_bytes_on_gen_mismatch() {
+        let (_dir, _db, store, ctx, first) = rig();
+        let big = "x".repeat(MAX_READ_TEXT_BYTES / 2 + 1024);
+        store.append_stream_text_as(ctx, &first, &big, None).unwrap();
+        let second = store
+            .insert_block(ctx, None, None, Role::Model, BlockKind::Text, &big, Status::Running, ContentType::Plain)
+            .unwrap();
+        let resp = store
+            .read_text(
+                ctx,
+                &[
+                    TextReadRequest { block_id: first, generation: 0, have: 0 },
+                    TextReadRequest { block_id: second, generation: 0, have: 0 },
+                ],
+            )
+            .unwrap();
+        assert_eq!(resp.slices.len(), 1, "byte cap must stop before exceeding MAX_READ_TEXT_BYTES");
     }
 }

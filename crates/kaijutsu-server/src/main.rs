@@ -680,6 +680,9 @@ async fn async_main(
                 Ok(report) => {
                     if report.dry_run {
                         println!("dry-run (read-only): {} unreferenced file document(s) would be deleted", report.deleted_documents.len());
+                        for id in &report.deleted_documents {
+                            println!("  {id}");
+                        }
                         ExitCode::SUCCESS
                     } else if let Some(err) = report.vacuum_error {
                         eprintln!(

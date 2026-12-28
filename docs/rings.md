@@ -244,7 +244,7 @@ Compile-time `RpcGate` (**Wave 1B**) and the protocol v2 / SSH subsystem split
 
 - **Wave 1B (`RpcGate`):** Seals `KernelImpl` inside `kaijutsu-rpc`
   incrementally by tier with zero wire break, backed by a full active-ordinal
-  inventory (`2 World + 66 Kernel + 5 Vfs = 73` active methods).
+  inventory (`2 World + 67 Kernel + 5 Vfs = 74` active methods).
 - **Wave 2 (Subsystem split):** Extracts `console.capnp`, `control.capnp`,
   `audio.capnp`, reserved `video.capnp`, `xr.capnp`, and `ui.capnp` onto
   handshake-gated SSH subsystems while `RpcGate` continues enforcing `T1`
@@ -276,7 +276,7 @@ Compile-time `RpcGate` (**Wave 1B**) and the protocol v2 / SSH subsystem split
 ### Audited RPC and session deviations (1–21)
 
 `KernelImpl` holds only `gate: RpcGate` (`crates/kaijutsu-server/src/rpc_admission.rs`),
-enforcing tiers `T0`–`T5` across all **73 active methods = 2 `World` + 66 `Kernel` + 5 `Vfs`**.
+enforcing tiers `T0`–`T5` across all **74 active methods = 2 `World` + 67 `Kernel` + 5 `Vfs`**.
 Treat the table below as the historical defect list shipped in Waves 1A–1B;
 `RPC_INVENTORY` in `rpc_admission.rs` is the machine-checked coverage map for
 every active ordinal, returned capability, and callback.

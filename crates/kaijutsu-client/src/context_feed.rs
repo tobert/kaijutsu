@@ -644,24 +644,37 @@ pub struct TextPollState {
 
 impl TextPollState {
     /// Build `readText` requests for every open (`Running`/`Waiting`) model
-    /// block currently in `mirror`.
+    /// block in `mirror`, PLUS any block that still holds an active cursor
+    /// (so a `StatusChanged(Done)` arriving ahead of the final poll cannot drop
+    /// the last streamed tail before the server confirms `finished`/`missing`).
     pub fn requests_for(&self, mirror: &ContextMirror) -> Vec<kaijutsu_types::TextReadRequest> {
-        mirror
-            .blocks()
-            .iter()
-            .filter(|b| {
-                b.role == kaijutsu_types::Role::Model
-                    && matches!(b.status, Status::Running | Status::Waiting)
-            })
-            .map(|b| {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for b in mirror.blocks() {
+            let is_open = b.role == kaijutsu_types::Role::Model
+                && matches!(b.status, Status::Running | Status::Waiting);
+            if is_open || self.cursors.contains_key(&b.id) {
                 let (generation, have) = self.cursors.get(&b.id).copied().unwrap_or((0, 0));
-                kaijutsu_types::TextReadRequest {
+                seen.insert(b.id);
+                out.push(kaijutsu_types::TextReadRequest {
                     block_id: b.id,
                     generation,
                     have,
-                }
-            })
-            .collect()
+                });
+            }
+        }
+        // Keep requesting tracked cursors even if not yet visible in mirror so
+        // a `missing` response clears them cleanly instead of leaking.
+        for (&block_id, &(generation, have)) in &self.cursors {
+            if seen.insert(block_id) {
+                out.push(kaijutsu_types::TextReadRequest {
+                    block_id,
+                    generation,
+                    have,
+                });
+            }
+        }
+        out
     }
 
     /// Apply a `TextReadResponse` to `mirror`. Returns `(changed_blocks, needs_refetch)`.
@@ -1563,5 +1576,65 @@ mod tests {
         let seen = mirror.block(&id).unwrap();
         assert_eq!(seen.content, "done.\n");
         assert_eq!(seen.status, Status::Done);
+    }
+
+    #[test]
+    fn text_poll_state_keeps_cursor_after_done_until_finished_and_drops_missing() {
+        let ctx = ContextId::new();
+        let id = BlockId::new(ctx, PrincipalId::new(), 1);
+        let mut mirror = ContextMirror::new(ctx);
+        let running = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .role(kaijutsu_types::Role::Model)
+            .status(Status::Running)
+            .content("a")
+            .build();
+        mirror.apply_snapshot(vec![running], 1).unwrap();
+
+        let mut poll = TextPollState::default();
+        let r1 = kaijutsu_types::TextReadResponse {
+            slices: vec![kaijutsu_types::TextReadSlice {
+                block_id: id,
+                generation: 42,
+                is_append: false,
+                offset: 0,
+                len: 1,
+                text: "a".into(),
+                finished: false,
+                missing: false,
+                rate: 10.0,
+                last_delta_age_ms: 10,
+            }],
+            next_poll_ms: 50,
+        };
+        poll.apply_response(&mut mirror, &r1);
+
+        let done = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .role(kaijutsu_types::Role::Model)
+            .status(Status::Done)
+            .content("a")
+            .build();
+        mirror.apply_snapshot(vec![done], 2).unwrap();
+        let reqs = poll.requests_for(&mirror);
+        assert_eq!(reqs.len(), 1, "active cursor must be polled once more after StatusChanged(Done)");
+        assert_eq!((reqs[0].generation, reqs[0].have), (42, 1));
+
+        let r2 = kaijutsu_types::TextReadResponse {
+            slices: vec![kaijutsu_types::TextReadSlice {
+                block_id: id,
+                generation: 0,
+                is_append: false,
+                offset: 0,
+                len: 0,
+                text: String::new(),
+                finished: true,
+                missing: true,
+                rate: 0.0,
+                last_delta_age_ms: 0,
+            }],
+            next_poll_ms: 0,
+        };
+        let (_changed, refetch) = poll.apply_response(&mut mirror, &r2);
+        assert!(!refetch);
+        assert!(poll.requests_for(&mirror).is_empty(), "missing slice must stop re-polling");
     }
 }
