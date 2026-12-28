@@ -8,7 +8,7 @@ dispatch, runtime, storage, and cross-kernel testing, see
 ## Why four rings (0–3)
 
 An earlier design note (`docs/instrument-design.md`) described the interior of
-Kaijutsu as one flat cooperative space (`*ba*`) where capabilities were only
+Kaijutsu as one flat cooperative space where capabilities were only
 ergonomic nudges rather than security boundaries. As Kaijutsu gained external
 client bridges (`claude`, `gemini`, `acp`), SSH key roles, agent enrollments,
 host-only `authority.toml`, read-only `/config` mounts, and confined
@@ -43,11 +43,11 @@ Rings 0–2 is what makes cooperative freedom inside Ring 3 safe.
 
 ## Summary of rings and sanctioned crossings
 
-| Ring | Scope and invariant | Enforcing mechanism (today -> target) | Sanctioned crossings |
+| Ring | Scope and invariant | Enforcing mechanism (today and target) | Sanctioned crossings |
 |---|---|---|---|
-| **Ring 0** | Agents never alter Kaijutsu itself, forge person input or approvals, read or write kernel state (`kernel.db`, `auth.db`, host keys) or grant files (`authority.toml`, `config-writes.toml`), or escape OS confinement. | **Today:** `auth_db.rs` (`KeyRole::User` CLI-only), `console_assist_wire.rs` (live `auth.db` re-reads minting `OwnerUserKey` and `HumanOrigin`), `AuthorityGuard` + `ConfigWrites` (`open_beneath` with `O_NOFOLLOW`), `kj/person.rs` (`kj.person` on expanded argv), `kaijutsu-confinement` cgroup v2.<br>**Target:** Zero `ExternalExec::Allow` inside `kaijutsu-server` (all `exec` in `kaijutsu-kaishd`, optionally under a separate Unix account); live `ConfigReach` on VFS and SFTP; `openat`/`O_NOFOLLOW` `/config` writes; pre-edit `ConfigReach` checks on `FileDocumentCache`. | **1. Interactive person ask (`kj.person`):** `Origin::KjVerb` pinned to exact argv, resolved context/character UUIDs, hook file body, `--from` template snapshot, or `mcp.toml` diff digest. Routed to `live_lineage_root`; answerable only by `OwnerUserKey`; never covered by `--remember`, supervisors, or guardians; authorizes one call.<br>**2. Host-only `config-writes.toml`:** Person grants narrow `/config/...` subtrees on disk (never covers grant files; forbids links).<br>**3. `Catalog` narrow exception:** Append-only `kj price` plus inert tunables on existing non-guardian `backend_models` rows (`steward`).<br>**4. Offline host CLI:** `kaijutsu-server init \| add-key \| set-key-role \| enroll-agent-key` and direct host edits to `authority.toml`. |
-| **Ring 1** | One `Kernel` sequences mutations atomically; a caller acts only in seats it performs (`OwnSeat`) or owns via `OwnerUserKey`; SSH subsystems are role-partitioned; private `console_assist` contexts and held root-console drifts stay concealed. | **Today:** `ssh.rs::admits_subsystem` (`KeyRole::Kaishd` isolated on `kaijutsu-kaishd`), `own_seat()` / `may_input()`, `holds_context_authority`, `gate_session_mirror`, `Reader::{may_read, conceal_blocks, conceal_asks, concealed_flow}`, `contexts.senpai_ctx` reviewer walk (forbids self-review), `execution::Registry` (`boot_id` / `conn_seq` / `attach_id`).<br>**Target:** Compile-time sealed `RpcGate` in `crates/kaijutsu-server/src/rpc_admission.rs` plus uniform `SeatScope` in `kj/matrix.rs`. | **1. Supervisor lineage governance:** Performer of `contexts.senpai_ctx` or `live_lineage_root` executes `GovernedAct` (`Move`, `Rotate`, `Archive`, `LoadTools`, `EscalateAsk`) on subordinate seats.<br>**2. Cross-context messaging:** `drift`, `ping`, and `drive` along `contexts.senpai_ctx` (or direct actors under `supervise`). Drift into a root console lands held private (`AskOrigin::Drift`) until released by `OwnerUserKey`.<br>**3. Enrolled agent bootstrap:** `auth.db` `agent_enrollments` + `gate_seat_bootstrap` admits only `session attach\|list\|show`, `context create <self>`, `character show <self>`, and `context archive <own>` on the owner's root console.<br>**4. Execution provider dispatch:** Kernel routes parsed workspace AST and typed file RPCs over `kaishd.capnp` to the enrolled `Kaishd` key matching `(provider, workspace, generation)`. |
-| **Ring 2** | Every seat is bounded by `(stored ∩ (grants ∪ activated_optional)) \ revocations` from universal `authority.toml`, and every mutating or external action passes static policy plus guardian/reviewer gate with hash- and env-pinned execution (`RunCheck`). | **Today:** `authority.rs`, `ContextToolBinding`, `Broker::{call_tool_inner, check_facade, resource_standing}`, `gate_policy::evaluate`, `council::gate::consult` (council, chat `guardian`, `decisions` panel + `reviewer`), CAS-pinned `council_evidence`, `RunCheck`.<br>**Target:** Universal `authority.toml` (no unconverted mode), declarative `CapExpr` per `kj` leaf ([`verb-matrix.md`](verb-matrix.md)), guardian judging extended to MCP and cross-context asks, and artifact-scoped CAS access ([`runtime-and-metabolism.md`](runtime-and-metabolism.md#artifact-scoped-cas-boundaries-and-retention)). | **1. Automated guardian crossing:** Uncovered actions consult the bound guardian (`council`, chat `guardian`, or `decisions` panel). `Allow` writes an auto-decision row plus CAS `council_evidence` and enforces `RunCheck`. `Bump` returns `[gate bump]` guidance inside Ring 3 up to `bump_limit` / `escalate` streak.<br>**2. Reviewer ledger ask:** Escalated bumps, `Ask`/`Report` verdicts, or judge misses open a durable ask routed along `contexts.senpai_ctx` (`decideAsk` / `kj ledger allow [--remember session\|character\|always]`). Unanimous `decisions` `kaijutsu` likely escalates to `OwnerUserKey`.<br>**3. Optional capability activation:** `OwnerUserKey` runs `kj binding allow '<cap>' '<ctx>'` for an exact entry listed in `authority.toml` `optional = [...]` (stored in `context_binding_activations`, pruned on file edit, not inherited across `kj fork`). |
+| **Ring 0** | Agents never alter Kaijutsu itself, forge person input or approvals, read or write kernel state (`kernel.db`, `auth.db`, host keys) or grant files (`authority.toml`, `config-writes.toml`), or escape OS confinement. | **Today:** `auth_db.rs` (`KeyRole::User` CLI-only), `console_assist_wire.rs` (live `auth.db` re-reads minting `OwnerUserKey` and `HumanOrigin`), `AuthorityGuard` + `ConfigWrites` (`open_beneath` with `O_NOFOLLOW`), `kj/person.rs` (`kj.person` on expanded argv), `kaijutsu-confinement` cgroup v2.<br>**Target:** Zero `ExternalExec::Allow` inside `kaijutsu-server` (all `exec` in `kaijutsu-kaishd`, optionally under a separate Unix account); live `ConfigReach` on VFS and SFTP; `openat`/`O_NOFOLLOW` `/config` writes; pre-edit `ConfigReach` checks on `FileDocumentCache`. | **1. Interactive person ask (`kj.person`):** `Origin::KjVerb` pinned to exact argv, resolved context/character UUIDs, hook file body, `--from` template snapshot, or `mcp.toml` diff digest. Routed to `live_lineage_root`; answerable only by `OwnerUserKey`; never covered by `--remember`, supervisors, or guardians; authorizes one call.<br>**2. Host-only `config-writes.toml`:** Person grants narrow `/config/...` subtrees on disk (never covers grant files; forbids links).<br>**3. `Catalog` narrow exception:** Append-only `kj price` is live today; inert tunables on existing non-guardian `backend_models` rows (`steward`) activate in Wave 3 when `kj/person.rs::is_catalog_keeper` (`UnlessCatalogInert`) turns on.<br>**4. Offline host CLI:** `kaijutsu-server init \| add-key \| set-key-role \| enroll-agent-key` and direct host edits to `authority.toml`. |
+| **Ring 1** | One `Kernel` sequences mutations atomically; a caller acts only in contexts it performs (`own_seat()`) or owns via `OwnerUserKey`; SSH subsystems are role-partitioned; private `console_assist` contexts and held root-console drifts stay concealed. | **Today:** `ssh.rs::admits_subsystem` (`KeyRole::Kaishd` isolated on `kaijutsu-kaishd`), `own_seat()` / `may_input()`, `holds_context_authority`, `gate_session_mirror`, `Reader::{may_read, conceal_blocks, conceal_asks, concealed_flow}`, `contexts.senpai_ctx` reviewer walk (forbids self-review), `execution::Registry` (`boot_id` / `conn_seq` / `attach_id`).<br>**Target:** Compile-time sealed `RpcGate` in `crates/kaijutsu-server/src/rpc_admission.rs`, uniform `CallerScope` in `kj/matrix.rs`, and Wave 2B phased SSH subsystem extraction ([`ssh-subsystems.md`](ssh-subsystems.md)). | **1. Supervisor lineage governance:** Performer of `contexts.senpai_ctx` or `live_lineage_root` executes `GovernedAct` (`Move`, `Rotate`, `Archive`, `LoadTools`, `EscalateAsk`) on subordinate contexts.<br>**2. Cross-context messaging:** `drift`, `ping`, and `drive` along `contexts.senpai_ctx` (or direct actors under `supervise`). Drift into a root console lands held private (`AskOrigin::Drift`) until released by `OwnerUserKey`.<br>**3. Enrolled agent bootstrap:** `auth.db` `agent_enrollments` + `gate_seat_bootstrap` admits only `session attach\|list\|show`, `context create <self>`, `character show <self>`, and `context archive <own>` on the owner's root console.<br>**4. Execution provider dispatch:** Kernel routes parsed workspace AST and typed file RPCs over `kaishd.capnp` to the enrolled `Kaishd` key matching `(provider, workspace, generation)`. |
+| **Ring 2** | Every context is bounded by `(stored ∩ (grants ∪ activated_optional)) \ revocations` from universal `authority.toml`, and every mutating or external action passes static policy plus guardian/reviewer gate with hash- and env-pinned execution (`RunCheck`). | **Today:** `authority.rs`, `ContextToolBinding`, `Broker::{call_tool_inner, check_facade, resource_standing}`, `gate_policy::evaluate`, `council::gate::consult` (council, chat `guardian`, `decisions` panel + `reviewer`), CAS-pinned `council_evidence`, `RunCheck`.<br>**Target:** Universal `authority.toml` (no unconverted mode), declarative `CapExpr` per `kj` leaf ([`verb-matrix.md`](verb-matrix.md)), universal tool-call guardian judging across broker (`builtin.*`, `external.*`, `context.<hex>.*`), ACP sidecar (`kj session gate-tool`), and gated cross-context transfers, and artifact-scoped CAS access ([`runtime-and-metabolism.md`](runtime-and-metabolism.md#3-artifact-scoped-cas-boundaries-and-retention)). | **1. Automated guardian crossing:** Uncovered actions consult the bound guardian (`council`, chat `guardian`, or `decisions` panel). `Allow` writes an auto-decision row plus CAS `council_evidence` and enforces `RunCheck`. `Bump` returns `[gate bump]` guidance inside Ring 3 up to `bump_limit` / `escalate` streak.<br>**2. Reviewer ledger ask:** Escalated bumps, `Ask`/`Report` verdicts, or judge misses open a durable ask routed along `contexts.senpai_ctx` (`decideAsk` / `kj ledger allow [--remember session\|character\|always]`). Unanimous `decisions` `kaijutsu` likely escalates to `OwnerUserKey`.<br>**3. Optional capability activation:** `OwnerUserKey` runs `kj binding allow '<cap>' '<ctx>'` for an exact entry listed in `authority.toml` `optional = [...]` (stored in `context_binding_activations`, pruned on file edit, not inherited across `kj fork`). |
 | **Ring 3** | Keep active tool schemas small for prompt-cache warmth and focus, curate block history without losing audit records, and keep real-time/UI feeds non-blocking. | `mcp/loaded.rs` (`ToolLoaded`, BM25 `tool_search`, Anthropic `defer_loading`/`tool_addition`), `BlockKind::{Notification, Trace}`, `ephemeral`/`excluded` staging, RC stances (`S00-stance.md`, `S05-env.md`, `<situation>`), `FlowBus` ordered vs timing lanes. | **Self-service within Ring 2 ceiling:** `kj tool load '<name>'` (or supervisor `kj tool load -c '<actor>'`), `kj stage exclude` / `include`, and retrying a `[gate bump]` with a safer command. No privilege crossing occurs because Ring 3 cannot exceed Ring 2. |
 
 ## Relationship to `AGENTS.md` and [`ssh-subsystems.md`](ssh-subsystems.md)
@@ -68,12 +68,16 @@ complexity across authority, execution, and resource gating.
 Retire the unconverted (`authority_latched == false`) mode where RC scripts
 grant capabilities:
 
-- **Seeded templates:** Add `assets/defaults/rc/<name>/authority.toml` for all
-  18 shipped characters (`actor`, `assistant`, `astra`, `banto`, `chomosuke`,
-  `claude`, `coder`, `companion`, `council`, `gemini`, `guardian`, `judge`,
-  `musician`, `reviewer`, `steward`, `storyteller`, `supervisor`, `toolie`),
-  plus `collaborator`, `mcp`, and `person` (copied to
-  `rc/<root_name>/authority.toml` by `init` and `kj character create --root`).
+- **Seeded templates:** Add `assets/defaults/authority/<name>.toml` for every
+  character in `seed_scripts::shipped_characters()` (18 today: `actor`,
+  `assistant`, `astra`, `banto`, `chomosuke`, `claude`, `coder`, `companion`,
+  `council`, `gemini`, `guardian`, `judge`, `musician`, `reviewer`, `steward`,
+  `storyteller`, `supervisor`, `toolie`; 19 once `scout` lands in Wave 3), plus
+  `collaborator`, `mcp`, and `person` (copied to `rc/<root_name>/authority.toml`
+  by `init` and `kj character create --root`). Keeping templates outside
+  `assets/defaults/rc/` preserves `seed_scripts.rs`'s invariant that
+  `kaijutsu-server rc reseed` never embeds or overwrites host-only
+  `authority.toml` files.
 - **Offline migration tools:**
   - `kaijutsu-server authority check`: read-only report comparing every live
     character and `context_bindings` row in `kernel.db` against
@@ -146,7 +150,7 @@ Remove arbitrary host command execution from inside `kaijutsu-server`:
 
 1. **Live `ConfigReach` closures:** Replace the snapshotted `ConfigWrites`
    value in `VfsImpl` (`crates/kaijutsu-server/src/rpc.rs:1970`) and
-   `ScopedVfs` (`crates/kaijutsu-server/src/ssh.rs:1233`) with a live
+   `ScopedVfs` (`crates/kaijutsu-server/src/ssh.rs:1241`) with a live
    `ConfigReach` closure (`Arc<dyn Fn() -> ConfigWrites + Send + Sync>`) that
    re-reads `auth.db` and `config-writes.toml` on every mutating call.
 2. **No raw VFS or SFTP writes for ungranted agent keys:** Restrict
@@ -163,7 +167,7 @@ Remove arbitrary host command execution from inside `kaijutsu-server`:
    the write side of `LocalBackend` for `/config` trees (matching
    `authority.rs::open_beneath`). Pass `config.auth_db_path` rather than
    `AuthDb::default_path().parent()` into `AuthorityGuard::with_kernel_state`
-   (`rpc.rs:1357`). Run `refuse_host_read` on `kj backend set --api-key-file`.
+   (`rpc.rs:1362`). Run `refuse_host_read` on `kj backend set --api-key-file`.
 
 ## SSH subsystems as protocol-level ring boundaries
 
@@ -177,8 +181,8 @@ message parses**:
 | `kaijutsu-console` | `console.capnp` | Verified `KeyRole::User` root person keys only (refused at handshake for agent, sidecar, `kaishd`, and device keys) | An agent key cannot even open or address the console administration surface. |
 | `kaijutsu-kaishd` | `kaishd.capnp` | `KeyRole::Kaishd` execution providers only (live today) | Isolates remote/local confined execution from general RPC and identity stores. |
 | `kaijutsu-audio` | `audio.capnp` | `audio/<host>` rig daemon keys only | Pulls `AudioNodeCommands`, clock sync, and inventory feeds out of UI traffic. |
-| `kaijutsu-xr` | `xr.capnp` | Connected headset device/seat keys | Typed `kj xr` scene commands and live queries with hard provenance and no replay hazards. |
-| `kaijutsu-ui` | `ui.capnp` | Authenticated user, agent, or device keys (bounded by `Reader::may_read` and seat rules) | Interactive transcript, roster, compose, board, and editor surface with a stable `WIRE_VERSION` across TUI, Android, and XR displays. |
+| `kaijutsu-xr` | `xr.capnp` | Enrolled headset device keys (adds `KeyRole::Device` in `auth.db` alongside `User`, `SpecializedMcp`, and `Kaishd`) | Typed `kj xr` scene commands and live queries with hard provenance and no replay hazards. |
+| `kaijutsu-ui` | `ui.capnp` | Authenticated user, agent, or device keys (bounded by `Reader::may_read` and per-context admission rules) | Interactive transcript, roster, compose, board, and editor surface with a stable `WIRE_VERSION` across TUI, Android, and XR displays. |
 | `sftp`, `kaijutsu-share` | SFTP | Existing session-scoped mounts and read-only `/r` reverse shares | File transfer and reverse read-only mounts. |
 
 Compile-time `RpcGate` (**Wave 2A**) and SSH subsystem extraction (**Wave 2B**)
@@ -190,7 +194,7 @@ reinforce each other:
 - **Wave 2B (Subsystem split):** Extracts `xr.capnp`, `console.capnp`,
   `audio.capnp`, and `ui.capnp` onto handshake-gated SSH subsystems, while
   `RpcGate` continues enforcing `T1` private-context concealment, `T2`
-  `OwnSeat` isolation, and `T3` `OwnerUserKey` compose checks inside shared
+  `OwnContext` (`own_seat()`) isolation, and `T3` `OwnerUserKey` compose checks inside shared
   `kaijutsu-ui`.
 
 ## Wire admission and `RpcGate`
@@ -201,7 +205,7 @@ reinforce each other:
 |---|---|---|
 | **T0** | Public-authenticated liveness | Valid non-`Kaishd` SSH connection (`conn.principal`). Principal-scoped metadata only; zero context content or private metadata. |
 | **T1** | Concealed read | Authenticated connection; private `console_assist` contexts (`Reader::may_read` / `hidden_contexts`) and held root-console drift bodies (`conceal_blocks`, `conceal_asks`, `concealed_flow`) withheld live per call and per stream event. |
-| **T2** | Seat-or-owner execution | `may_read` plus (`OwnSeat(conn.principal, ctx)` or `OwnerUserKey` for `live_lineage_root(ctx)`) plus required Ring 2 facade/capability (or `EnrolledBootstrap` for the 5 own-seat shapes on `executeKj`). |
+| **T2** | Context-or-owner execution | `may_read` plus (`OwnContext(conn.principal, ctx)` or `OwnerUserKey` for `live_lineage_root(ctx)`) plus required Ring 2 facade/capability (or `EnrolledBootstrap` for the 5 own-context shapes on `executeKj`). |
 | **T3** | Verified person input | Live `KeyRole::User` key for `live_lineage_root(ctx)` (or `root_console(owner)` for `consoleAssist*`), re-read from `auth.db` on every call, plus required input facade. Exception on `authorBlock`: `gate_session_mirror` for `PrincipalId::for_agent_session` into `OwnSeat` or attached `driver/<ctx>`. |
 | **T4** | Ledger actor | Kernel-wide ledger operations pairing `conn.principal` with live `is_user_key()`. Enforces assigned `reviewer_id` / `live_lineage_root`, forbids self-approval, and requires `user_key == true` for `kj.person`, held console drifts, and `--remember`. |
 | **T5** | Rig daemon identity | `conn.principal` is the live character matching `audio/<host>`, or holds explicit rig/sensor standing. |
@@ -210,9 +214,9 @@ reinforce each other:
 
 | Id | Surface | Current gap | Fix |
 |---|---|---|---|
-| **S1** | `kaijutsu-rpc` (`ssh.rs:902`) | `twoparty::VatNetwork::new` uses `ReaderOptions::default()` instead of bounded limits like `kaishd.rs`. | Configure explicit `traversal_limit_in_words` and `nesting_limit`. |
-| **S2** | `sftp` (`ssh.rs:1233`) | `reader.config_writes(kernel)` is evaluated once at subsystem open; demotions or `config-writes.toml` edits do not affect open SFTP channels. | Use live `ConfigReach` closure re-checking `auth.db` and `config-writes.toml` per write. |
-| **S3** | `AuthorityGuard` (`rpc.rs:1357`) | Guards `AuthDb::default_path().parent()` rather than `config.auth_db_path`, leaving custom `--auth-db` paths unguarded on `/`. | Pass `config.auth_db_path` explicitly. |
+| **S1** | `kaijutsu-rpc` (`ssh.rs:898`) | `twoparty::VatNetwork::new` uses `ReaderOptions::default()` instead of bounded limits like `kaishd.rs`. | Configure explicit `traversal_limit_in_words` and `nesting_limit`. |
+| **S2** | `sftp` (`ssh.rs:1241`) | `reader.config_writes(kernel)` is evaluated once at subsystem open; demotions or `config-writes.toml` edits do not affect open SFTP channels. | Use live `ConfigReach` closure re-checking `auth.db` and `config-writes.toml` per write. |
+| **S3** | `AuthorityGuard` (`rpc.rs:1362`) | Guards `AuthDb::default_path().parent()` rather than `config.auth_db_path`, leaving custom `--auth-db` paths unguarded on `/`. | Pass `config.auth_db_path` explicitly. |
 | **S4** | `kaijutsu-share` (`share.rs:116`) | Keepalive loop never re-checks `auth.db` and admits `KeyRole::Unknown` keys without enrollment. | Re-check key validity on keepalive ticks and verify principal standing. |
 
 ### Complete RPC and session deviations (1–21)
@@ -241,7 +245,7 @@ is named.
 | 17 | `prompt @4` (`rpc.rs:2555`) | T3 (`submit_input`) | Skips `check_facade("submit_input")`, bypassing `authority.toml` when that facade is absent or revoked. |
 | 18 | `replAttach @55`, `replExec @56` (`rpc.rs:3180`, `3227`) | T3 | `ReplSession` pins `ShellIdentity.session` to the opening connection, breaking `session_acts_as_owner` after reconnect; `replExec` skips `check_shell_facade`, `PostCall` hooks, and receipts. |
 | 19 | `editorOpen @24`..`Insert @47` (`rpc.rs:2070`–`2285`) | T2 / T3 (`editor` + `ConfigReach`) | Never checks `Capability::Editor`; `editorKeys`/`editorInsert` mutate shared `/config` buffers before `editorSave` checks `ConfigReach`. |
-| 20 | `reportClockEstimate @34`, `reportMidiPresence @35` (`rpc.rs:5045`, `5068`) | T5 | Ungated; any key can spoof rig MIDI presence or clock slews. Require `OwnerUserKey`, `audio/<host>`, or joined seat with `transport`/`listen`. |
+| 20 | `reportClockEstimate @34`, `reportMidiPresence @35` (`rpc.rs:5045`, `5068`) | T5 | Ungated; any key can spoof rig MIDI presence or clock slews. Require `OwnerUserKey`, `audio/<host>`, or joined context with `transport`/`listen`. |
 | 21 | `Vfs.{write @1, create @2}` (`rpc.rs:7028`, `7060`) | Live `ConfigReach` + T3 | Snapshots `ConfigWrites` once in `Kernel.vfs()`; non-person agent keys bypass `Capability::Editor` / `builtin.file:write` on writable host mounts. |
 
 Also close these companion non-`rpc.rs` gaps in Wave 2:
@@ -287,11 +291,11 @@ impl RpcGate {
     pub fn admit_context_read(&self, ctx: ContextId) -> Result<ContextReadGuard<'_>, capnp::Error>;
 
     /// T2: `may_read` + (`gate_input` || `own_seat`) + `FacadeReq`.
-    pub async fn admit_seat_or_owner(
+    pub async fn admit_context_or_owner(
         &self,
         ctx: ContextId,
         facade: FacadeReq,
-    ) -> Result<SeatGuard, WireAdmissionError>;
+    ) -> Result<ContextActGuard, WireAdmissionError>;
 
     /// T3: Live `KeyRole::User` + `live_lineage_root` + `FacadeReq`; mints `OwnerUserKey`.
     pub async fn admit_owner_input(
@@ -316,7 +320,7 @@ impl RpcGate {
 
 Any new method added to `impl kernel::Server for KernelImpl` must declare its
 tier by choosing one constructor; block mutation methods live only on
-`SeatGuard` and `OwnerInputGuard`, and context reads live only on
+`ContextActGuard` and `OwnerInputGuard`, and context reads live only on
 `ContextReadGuard` / `GlobalReadGuard`.
 
 ## Universal tool-call guardians: accidental leakage and flexible policy
@@ -389,7 +393,7 @@ data-loss prevention. They serve two practical goals:
 
 Provider-hosted tools (`web_search`, `web_fetch`, `google_search`; see
 [`hosted-tools.md`](hosted-tools.md)) execute inside the provider's own
-sampling loop without returning to the kernel before the query leaves. Seats
+sampling loop without returning to the kernel before the query leaves. Contexts
 where per-query leakage review matters (such as `scout`) should therefore use
 broker-dispatched search/fetch MCP tools (judged at `PreCall` before leaving
 the host) or tight `--allow-domain` allowlists with no private mounts or

@@ -10,8 +10,8 @@ declarative matrix verified against the `clap::Command` tree. Part of
 Today, deciding whether a `kj` call may run, needs `--confirm`, or waits for a
 person is split across four places that drift out of sync:
 
-1. **`crates/kaijutsu-kernel/src/kj/effect.rs`:** `Classify::effect() -> Effect`,
-   `QUIET_READS`, and `seat_bootstrap`.
+1. **`crates/kaijutsu-kernel/src/kj/effect.rs`:** `Classify::effect()`
+   returning `Effect`, `QUIET_READS`, and `seat_bootstrap`.
 2. **`crates/kaijutsu-kernel/src/kj/house.rs`:** coarse **top-level-only**
    `HOUSE_VERBS`, `SUPERVISOR_VERBS`, `WORKER_VERBS`, `allows_without_catalog`,
    and imperative `require_non_catalog_entry` calls scattered through `rc.rs`,
@@ -26,10 +26,10 @@ person is split across four places that drift out of sync:
 
 Concrete bugs caused by this split:
 
-- `kj transport list` is unreachable for seats without `transport` even though
+- `kj transport list` is unreachable for contexts without `transport` even though
   the handler wants read-only listing open: top-level
   `house::allows("transport")` blocks the entire verb first.
-- A `claude` session seat cannot run `kj session attach --subagent` because its
+- A `claude` session context cannot run `kj session attach --subagent` because its
   binding omits `house`.
 - Worker verbs (`block`, `drift`, `context`, `stage`, `watch`, `cache`) skip
   `verb_restrictions` in `KjDispatcher::dispatch` (`kj/mod.rs:494`), relying on
@@ -37,7 +37,7 @@ Concrete bugs caused by this split:
 
 ## Design: `crates/kaijutsu-kernel/src/kj/matrix.rs`
 
-Consolidate effect, caller-seat scope, capability expression, Ring 0 person
+Consolidate effect, caller-context scope, capability expression, Ring 0 person
 rule, and builtin gate fast-path into one static slice `VERB_MATRIX: &[VerbSpec]`
 keyed by canonical space-joined `clap` leaf path.
 
@@ -48,29 +48,29 @@ pub struct VerbSpec {
     /// Effect: Read, Write, Destroy, or flag-conditional (e.g. `--out`, `--dry-run`).
     pub effect: EffectRule,
     /// Ring 1 caller-to-context relationship checked before spending any loadout.
-    pub seat_scope: SeatScope,
+    pub caller_scope: CallerScope,
     /// Ring 2 capability expression evaluated over effective `ContextToolBinding`.
     pub capability: CapExpr,
-    /// Ring 0 conservation rule ("changes Kaijutsu itself" -> `OwnerUserKey`).
+    /// Ring 0 conservation rule ("changes Kaijutsu itself"; requires `OwnerUserKey`).
     pub person_rule: PersonRule,
     /// Ring 2 builtin gate fast-path (Read, SupervisorEdgeDrift, DirectActorArchive, None).
     pub gate_fast_path: GateFastPath,
 }
 
-pub enum SeatScope {
+pub enum CallerScope {
     /// Pure parser, global, or CAS reads needing no authority on caller context.
     ContextFree,
     /// Caller holds `holds_context_authority(caller, current_ctx)`.
-    OwnSeat,
-    /// Caller holds `OwnSeat` on target or governs target along `contexts.senpai_ctx`.
+    OwnContext,
+    /// Caller holds `OwnContext` on target or governs target along `contexts.senpai_ctx`.
     GovernedTarget {
         target_arg: Option<&'static str>,
         act: GovernedAct,
     },
     /// Client-placed context + attached `driver/<ctx>` or lineage root.
     SidecarDriver,
-    /// `OwnSeat` / `Supervise` or `EnrolledBootstrap` on owner's root console.
-    EnrolledOrSeat(SeatBootstrapShape),
+    /// `OwnContext` / `Supervise` or `EnrolledBootstrap` on owner's root console.
+    EnrolledOrOwn(SeatBootstrapShape),
     /// Direct live person (`person_at_hand`) only (`db backup`, `binding refresh`).
     PersonDirect,
 }
@@ -83,7 +83,7 @@ pub enum CapExpr {
     /// True when the caller holds `Catalog` and only inert flags on an existing
     /// non-guardian model row are present.
     CatalogInertOnly,
-    /// True when a client-session seat attaches a subagent under its own session.
+    /// True when a client-session context attaches a subagent under its own session.
     SubagentOwnSession,
 }
 
@@ -113,8 +113,8 @@ before entering any domain handler:
 1. **Parse and help:** Normalize aliases, handle `is_help_request` (rendering
    only leaves whose `CapExpr` admits the caller), and resolve
    `(canonical_leaf, ArgMatches)`.
-2. **Ring 1 (`spec.seat_scope`):** Enforce `ContextFree`, `OwnSeat`,
-   `GovernedTarget`, `SidecarDriver`, `EnrolledOrSeat`, or `PersonDirect`.
+2. **Ring 1 (`spec.caller_scope`):** Enforce `ContextFree`, `OwnContext`,
+   `GovernedTarget`, `SidecarDriver`, `EnrolledOrOwn`, or `PersonDirect`.
    Closes ungated worker verbs uniformly.
 3. **Ring 2 (`spec.capability`):** Evaluate `CapExpr` against the caller's
    effective `ContextToolBinding` (live root and `privileged` RC callers
@@ -128,25 +128,30 @@ before entering any domain handler:
 
 ## Representative `VERB_MATRIX` rows
 
-| Canonical leaf | `EffectRule` | `SeatScope` | `CapExpr` | `PersonRule` |
+| Canonical leaf | `EffectRule` | `CallerScope` | `CapExpr` | `PersonRule` |
 |---|---|---|---|---|
-| `context list`, `block read`, `cas get` (no `--out`) | `Read` (`FlagWrite("out")`) | `ContextFree` (`OwnSeat` with `--out`) | `Open` | `Open` |
-| `stage exclude`, `block edit replace` | `Write` | `OwnSeat` | `Open` | `Open` |
-| `fork` | `Write` | `OwnSeat` | `Cap(Fork)` | `Open` |
+| `context list`, `block read`, `cas get` (no `--out`) | `Read` (`FlagWrite("out")`) | `ContextFree` (`OwnContext` with `--out`) | `Open` | `Open` |
+| `stage exclude`, `block edit replace` | `Write` | `OwnContext` | `Open` | `Open` |
+| `fork` | `Write` | `OwnContext` | `Cap(Fork)` | `Open` |
 | `drive`, `interrupt` | `Write` | `GovernedTarget(Drive)` | `Any([House, Supervise, Drive])` | `Open` |
 | `transport list`, `transport status` | `Read` | `ContextFree` | `Open` *(fixes `transport list` bug)* | `Open` |
-| `transport play`, `transport tempo` | `Write` | `OwnSeat` | `Any([House, Transport])` | `Open` |
-| `audio devices`, `midi list` | `Read` | `OwnSeat` | `Any([House, Listen])` | `Open` |
-| `audio render` | `Write` | `OwnSeat` | `Any([House, Render])` | `Open` |
-| `audio keep`, `midi send *` | `Write` | `OwnSeat` | `Cap(House)` | `Open` |
-| `price list`, `backend list`, `gate status`, `config show`, `rc plan` | `Read` | `OwnSeat` | `Any([House, Catalog])` | `Open` |
-| `price set`, `price set-tool`, `price import` | `FlagRead("dry_run")` | `OwnSeat` | `Any([All([House, ConfigWrite]), Catalog])` | `Open` |
-| `backend model set` | `Write` | `OwnSeat` | `Any([All([House, ConfigWrite]), CatalogInertOnly])` | `UnlessCatalogInert` |
-| `backend set`, `alias set`, `mcp reload`, `hook add` | `Write` | `OwnSeat` | `All([House, ConfigWrite])` | `Always` |
-| `rc add`, `rc rm`, `config reset` | `Write` | `OwnSeat` | `Cap(House)` | `UnlessConfigWriteGrant { path_arg: "path" }` |
+| `transport play`, `transport tempo` | `Write` | `OwnContext` | `Any([House, Transport])` | `Open` |
+| `audio devices`, `midi list` | `Read` | `OwnContext` | `Any([House, Listen])` | `Open` |
+| `audio render` | `Write` | `OwnContext` | `Any([House, Render])` | `Open` |
+| `audio keep`, `midi send *` | `Write` | `OwnContext` | `Cap(House)` | `Open` |
+| `price list`, `backend list`, `gate status`, `config show`, `rc plan` | `Read` | `OwnContext` | `Any([House, Catalog])` | `Open` |
+| `price set`, `price set-tool`, `price import` | `FlagRead("dry_run")` | `OwnContext` | `Any([All([House, ConfigWrite]), Catalog])` | `Open` |
+| `backend model set` | `Write` | `OwnContext` | `Any([All([House, ConfigWrite]), CatalogInertOnly])` | `UnlessCatalogInert` |
+| `backend set`, `alias set`, `mcp reload`, `hook add` | `Write` | `OwnContext` | `All([House, ConfigWrite])` | `Always` |
+| `rc add`, `rc rm`, `config reset` | `Write` | `OwnContext` | `Cap(House)` | `UnlessConfigWriteGrant { path_arg: "path" }` |
 | `context set` | `Write` | `GovernedTarget(Configure)` | `Any([House, Operator, SuperviseOwnActor])` | `WhenFlags { person: ["guardian", "no_guardian", "egress_allow", "supervisor"], open: ["context", "egress_deny", "cwd", "env"] }` |
-| `session attach` | `Write` | `EnrolledOrSeat` | `Any([House, Supervise, SubagentOwnSession])` *(fixes `claude` subagent bug)* | `Open` |
+| `session attach` | `Write` | `EnrolledOrOwn` | `Any([House, Supervise, SubagentOwnSession])` *(fixes `claude` subagent bug)* | `Open` |
 | `db backup` | `Write` | `PersonDirect` | `All([House, Operator])` | `Always` |
+
+On `main` today, `kj/person.rs::is_catalog_keeper` returns `false`, so
+`steward` still opens a person ask on `kj backend model set`. Wave 3 enables
+`CatalogInertOnly` and `UnlessCatalogInert` under `steward.md` guardian
+coverage.
 
 `filter_help` and `getKjCommandCatalog` derive directly from `VERB_MATRIX`:
 a top-level verb appears in `kj help` if and only if at least one leaf under it
@@ -175,10 +180,14 @@ cannot silently drift from CLI structs:
 
 Once `authority.toml` is universal ([`rings.md`](rings.md#1a-universal-authoritytoml))
 and `VERB_MATRIX` drives dispatch, adding a specialized character requires only
-data files under `/config`: `rc/<character>/authority.toml`,
-`rc/<rc_dir>/rc.toml`, `create/S00-stance.md`, `create/S05-env.md`,
-`create/S10-tools.kai` (`kj tool load`), an optional guardian profile, and
-skills.
+data files under `/config`: host-only `rc/<character>/authority.toml`
+(default templates shipped in `assets/defaults/authority/<character>.toml`,
+outside `assets/defaults/rc/` so `kaijutsu-server rc reseed` never embeds or
+overwrites them), `rc/<rc_dir>/rc.toml`, `create/S00-stance.md`,
+`create/S05-env.md`, `create/S10-binding.kai` (trimmed to `kj tool load` calls;
+keeping the `S10-binding.kai` filename avoids a numeric slot-10 collision on
+installed `/config/rc` trees during non-force `kaijutsu-server rc reseed`), an
+optional guardian profile, and skills.
 
 | Archetype | `rc.toml` | Key `authority.toml` grants (`optional`) | Guardian profile | Role |
 |---|---|---|---|---|
@@ -193,7 +202,7 @@ skills.
 `scout` is the five-letter read-only peer beside `coder`
 (`kj context create 'scout' --name 'auth-map'`). It explores unfamiliar or
 untrusted repositories, third-party dependencies, and external web sources
-**ahead of `coder`**, before any `Profile::Exec` seat touches the code.
+**ahead of `coder`**, before any `Profile::Exec` context touches the code.
 
 - **No workspace writes and no repo code execution:** Binds `builtin.file:read`
   and `facade:shell_readonly` under `kaijutsu-kaishd` `Profile::ReadOnly`

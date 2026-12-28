@@ -3,7 +3,8 @@
 Ephemeral hub coordinating the next systemic architectural swing in Kaijutsu.
 Delete each wave as it ships. When every wave is complete, fold any enduring
 rules into their owning documents (`AGENTS.md`, [`rings.md`](rings.md),
-[`verb-matrix.md`](verb-matrix.md), [`storage.md`](storage.md),
+[`verb-matrix.md`](verb-matrix.md), [`runtime-and-metabolism.md`](runtime-and-metabolism.md),
+[`opposed-mirrors.md`](opposed-mirrors.md), [`storage.md`](storage.md),
 [`artifacts.md`](artifacts.md), and [`time.md`](time.md)) and delete this file.
 
 This plan puts **dual-mode sunset first** so every subsequent wave builds on
@@ -47,7 +48,7 @@ role sharpens: enforce hard, uniform conservation laws at the outer rings
 | [`rings.md`](rings.md) | 4-Ring model (0–3), sanctioned crossings, alignment with `AGENTS.md` and `ssh-subsystems.md`, full 73-method RPC + 5-SSH-subsystem audit, compile-time `RpcGate`, and universal tool-call guardian judging | Enduring |
 | [`verb-matrix.md`](verb-matrix.md) | Unified declarative `kj` verb-and-flag authorization matrix (`kj/matrix.rs`), 4 exhaustive `clap` reflection invariants, and zero-Rust-edit character specialization including `scout` | Enduring |
 | [`runtime-and-metabolism.md`](runtime-and-metabolism.md) | Class-split `RuntimePool`, RC lifecycle trampoline, offloading blocking work from `beat-scheduler`, bounding `hyoushigi::Timeline`, non-poisoning `BlockStore` recovery, artifact-scoped CAS retention/GC, and operational-weather ambient presence | Enduring |
-| [`opposed-mirrors.md`](opposed-mirrors.md) | Cross-linked containerized kernels (`kaijutsu-mcp` + `kaijutsu-acp sidecar`), failure modes under symmetric wiring, 5 surgical fixes, and 3 lab experiments | Enduring |
+| [`opposed-mirrors.md`](opposed-mirrors.md) | Cross-linked containerized kernels (`kaijutsu-mcp` + `kaijutsu-acp sidecar`), failure modes under symmetric wiring, 5 peering fixes, 6 architectural design opportunities, and 3 container lab experiments | Enduring |
 | [`storage.md`](storage.md) | No clean-read file documents, `buffers.db`, blocks as SQL rows, pull-based `readText`, and retiring `oplog` / `doc_snapshots` | Sibling |
 | [`artifacts.md`](artifacts.md) | Named CAS references, origins, multi-model annotations, collections, and private-import policy | Sibling |
 | [`kaishd.md`](kaishd.md) | Out-of-process execution daemon, `kaishd.capnp`, cgroup v2 confinement, and local parity | Sibling |
@@ -66,9 +67,12 @@ Details live in [`rings.md`](rings.md#dual-mode-sunset) and
 [`storage.md`](storage.md).
 
 - **1A. Universal `authority.toml`.**
-  - Ship embedded default `authority.toml` templates for all shipped characters,
-    `person` (copied to `rc/<root_name>/authority.toml` on `init` and
-    `kj character create --root`), `collaborator`, and `mcp`.
+  - Ship embedded default templates in `assets/defaults/authority/<name>.toml`
+    (outside `assets/defaults/rc/`, preserving `seed_scripts.rs`'s rule that
+    `kaijutsu-server rc reseed` never embeds or overwrites host-only
+    `rc/<character>/authority.toml`) for every entry in
+    `shipped_characters()`, `person` (copied to `rc/<root_name>/authority.toml`
+    on `init` and `kj character create --root`), `collaborator`, and `mcp`.
   - Add offline `kaijutsu-server authority check` (read-only diff against live
     `context_bindings`, never auto-copying runtime grants) and
     `kaijutsu-server authority seed`. Update deploy preflight checks to refuse
@@ -159,7 +163,7 @@ archetype. Details live in [`verb-matrix.md`](verb-matrix.md) and
 - Enforce the 4 exhaustive `clap` reflection invariants in tests (bijective
   leaf coverage, flag classification, alias equivalence, help-matches-dispatch).
 - Fix `kj transport list` reachability, `claude` subagent
-  `kj session attach --subagent`, and uniform `SeatScope` enforcement on worker
+  `kj session attach --subagent`, and uniform `CallerScope` enforcement on worker
   verbs.
 - Widen `council::gate::eligible` to judge `Origin::Hook` tool calls across
   `builtin.*`, `external.*`, `context.<hex>.*` (passing `council: true` in
@@ -184,7 +188,7 @@ clocks, or storage. Details live in
 
 - Move `approval_resume::run_delivery` out of pool admission and split
   `RuntimePool` into `Turn`, `Burst`, and `Background` classes.
-- Trampoline nested RC lifecycles (`rotate` -> `fork` -> `attach`) through
+- Trampoline nested RC lifecycles (`rotate` invoking `fork` and `attach`) through
   `rc_lifecycle::submit` and `rc_runs` settlement instead of recursing on the
   16 MiB `LocalSet` stack.
 - Move `materialize_committed`, CAS I/O, `AbcToMidiDeriver`, and `$HEARD`
@@ -248,6 +252,9 @@ Out for architectural review on branch `rings-and-waves` (no runtime prototyping
 yet). Confirmed choices: `scout` for defensive forward reconnaissance, universal
 tool-call guardians aimed at accidental leakage and composable policy, retiring
 `docs/instrument-design.md` into `AGENTS.md`, and splitting Wave 5 (opposed
-mirrors) from Wave 6 (operational weather). Open check with `sup`: confirm
-alignment with any newer or unwritten SSH subsystem plans beyond
-[`ssh-subsystems.md`](ssh-subsystems.md) (including `ssh-xr` work).
+mirrors) from Wave 6 (operational weather). `sup` confirmed that `ssh-xr-1`
+(`edcbc4de5`) was the loopback XR rehearsal after enrollment fixture
+stabilization (not a live subsystem activation) and `ssh-xr-check` checks out
+`vi-text-check`, confirming [`ssh-subsystems.md`](ssh-subsystems.md) is the
+current SSH subsystem plan. A `gpt-6.3-astra` cross-doc review is running in
+`rings-review`.

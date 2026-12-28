@@ -57,7 +57,7 @@ Current state (`crates/kaijutsu-kernel/src/rc/mod.rs`,
 `crates/kaijutsu-kernel/src/lib.rs:86`):
 
 - `KAISH_RC_THREAD_STACK = 16 MiB` exists because a single chain such as
-  `kj context rotate` -> `kj fork` -> child `rc::run(...).await` ->
+  `kj context rotate` invoking `kj fork`, child `rc::run(...).await`, and
   `kj transport attach` recurses inline on one `LocalSet` stack
   (`rc/mod.rs:344`, `878`).
 - Direct recursive callers include `kj/rotate.rs:728`, `kj/fork.rs:940`,
@@ -207,10 +207,10 @@ system working without polling dashboards:
    channels to `/run/pulse/weather.json` (and publish on a `FlowBus` `Timing`
    topic so slow listeners drop stale frames). A lightweight MIDI bridge or
    `kaijutsu-xr` room view maps them gently:
-   - `exec/` CPU/PSI swell -> subtle rhythmic subdivision or filter movement.
-   - Provider TTFT / waiting turns -> sustained tension or harmonic suspension.
-   - Open person ask -> quiet recurring interval until answered.
-   - Settled wave / idle -> open low-density drone or silence.
+   - `exec/` CPU/PSI swell drives subtle rhythmic subdivision or filter movement.
+   - Provider TTFT / waiting turns drives sustained tension or harmonic suspension.
+   - Open person ask sounds a quiet recurring interval until answered.
+   - Settled wave / idle settles to an open low-density drone or silence.
 3. **Slow musical phrase layer (beat-attached `musician` chair):** Add opt-in
    `KJ_LISTEN_SYSTEM=1` to `assets/defaults/rc/musician/tick/S10-drive.kai`
    (beside `KJ_LISTEN` and `KJ_LISTEN_INPUT`) injecting a compact two-line

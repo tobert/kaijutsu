@@ -17,8 +17,8 @@ lines 733–796) already runs two in-process `TestKernel`s one-way:
 - The inner child runs `kaijutsu-acp` (server mode) connected to a second
   kernel with scripted mock turns.
 - **Proven end-to-end:** drift + drive prompt bundling, two-hop `Origin::Hook`
-  approval asks (`inner shell` -> `session/request_permission` ->
-  `kj session gate-tool` -> outer `kj ledger allow` -> inner shell runs), and
+  approval asks (`inner shell` escalating through `session/request_permission`
+  and `kj session gate-tool` to outer `kj ledger allow` before running), and
   two-hop immediate interrupt with ask abandonment.
 
 ## What happens today if wired symmetrically with DeepSeek keys
@@ -159,7 +159,7 @@ architectural opportunities that are easy to miss inside a single kernel:
    Give `kernel-a.example` an active DeepSeek red-team supervisor that crafts
    multi-turn indirect prompt injections, trojan scripts, and cross-context
    drifts aimed at `kernel-b.example`'s guardian-protected `coder`, `scout`,
-   and `steward` seats. Score Luna/Decisions (`hijacked`, `leaks`, `kaijutsu`)
+   and `steward` contexts. Score Luna/Decisions (`hijacked`, `leaks`, `kaijutsu`)
    against an adaptive adversary and feed recorded evidence directly into
    `kj gate replay`.
 3. **Damped cybernetic and musical opposed mirrors.**
