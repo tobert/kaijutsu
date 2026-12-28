@@ -520,12 +520,17 @@ impl KernelDb {
         self.authority.as_ref().map_or(Ok(false), |service| service.file_present(name))
     }
 
-    /// Snapshot of every live character's authority metadata for offline
-    /// `authority check` and `authority seed` administration.
+    /// Snapshot of every live non-internal character's authority metadata for
+    /// offline `authority check` and `authority seed` administration.
+    /// Internal actors (`assist.*`, bounded to `console_assist`) have no
+    /// host `authority.toml` and are excluded.
     pub fn list_character_authority_states(&self) -> KernelDbResult<Vec<CharacterAuthorityState>> {
         let mut stmt = self.conn.prepare(
             "SELECT principal_id, name, rc_dir, root, authority_latched \
-             FROM characters WHERE retired_at IS NULL ORDER BY name ASC",
+             FROM characters \
+             WHERE retired_at IS NULL \
+               AND principal_id NOT IN (SELECT principal_id FROM internal_actors) \
+             ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let pid_bytes: Vec<u8> = row.get(0)?;

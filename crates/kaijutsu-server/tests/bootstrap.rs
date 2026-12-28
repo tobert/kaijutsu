@@ -169,3 +169,33 @@ fn an_existing_kernel_gets_only_the_missing_characters() {
         assert!(db.get_character_model(actor.principal_id).unwrap().is_none(), "and gets no model it did not have");
     });
 }
+
+/// Re-running bootstrap against an existing DB where an already-latched
+/// character's `authority.toml` was deleted must never silently restore the
+/// shipped template.
+#[test]
+fn bootstrap_never_reseeds_a_missing_latched_character() {
+    run_local(|| async {
+        let config = SshServerConfig::ephemeral_with_root(0, "console");
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        let coder_file = rc_root.join("coder").join(kaijutsu_kernel::authority::AUTHORITY_FILE);
+        {
+            let db = kernel_db(&config);
+            let pid = kaijutsu_types::PrincipalId::new();
+            db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
+                principal_id: pid, name: "coder".into(), created_at: 0, retired_at: None,
+                handoff_ctx: None, root: false, root_ctx: None, rc_dir: Some("coder".into()),
+                console_ctx: None, mcp_hub_ctx: None,
+            }).unwrap();
+            db.latch_character_authority(pid).unwrap();
+        }
+        std::fs::remove_file(&coder_file).unwrap();
+        let report = bootstrap(&config, &options(&config, Some(BackendChoice::mock("mock-model")))).await.expect("bootstrap");
+        assert!(!coder_file.exists(), "bootstrap must never seed over a missing already-latched character");
+        assert!(
+            report.notes.iter().any(|n| n.contains("coder") && n.contains("latched")),
+            "bootstrap must note refused latched character: {:?}",
+            report.notes
+        );
+    });
+}

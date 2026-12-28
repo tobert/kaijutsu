@@ -2679,6 +2679,11 @@ mod tests {
     #[tokio::test]
     async fn boot_rebinds_a_root_context_with_no_binding() {
         let d = rc_capable_dispatcher().await;
+        d.kernel_db()
+            .lock()
+            .set_authority(std::sync::Arc::new(crate::authority::AuthorityService::from_mounts(
+                d.kernel().vfs().clone(),
+            )));
         let character = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
@@ -2689,6 +2694,11 @@ mod tests {
             }).unwrap();
         }
         let ctx = super::super::test_helpers::register_context(&d, Some("keeper"), None, character);
+        if let Some(rc_root) = d.kernel().vfs().resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+            && let Some(person) = crate::authority_seed::authority_template("person")
+        {
+            crate::authority_seed::write_authority_file_if_absent(&rc_root, "keeper", person).unwrap();
+        }
         {
             let db = d.kernel_db().lock();
             db.update_performer(ctx, Some(character)).expect("update_performer");
@@ -2736,9 +2746,10 @@ mod tests {
         let err = d
             .ensure_root_contexts(PrincipalId::system())
             .await
-            .expect_err("no root bucket to rebind from — boot must refuse rather than serve");
-        assert!(err.contains("/config/rc/person/create"), "{err}");
-        assert!(err.contains("rc reseed"), "{err}");
+            .expect_err("no authority file to realize from — boot must refuse rather than serve");
+        assert!(err.contains("rc/ann/authority.toml"), "{err}");
+        assert!(err.contains("authority.toml"), "{err}");
+        assert!(!err.contains("rc reseed"), "{err}");
         assert!(!err.contains("context rebind"), "{err}");
     }
 

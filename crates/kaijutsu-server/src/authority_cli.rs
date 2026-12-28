@@ -382,4 +382,25 @@ mod tests {
         let after = db.get_context_binding(ctx).unwrap().unwrap();
         assert!(after.allows(&kaijutsu_kernel::mcp::Capability::Transport));
     }
+
+    #[test]
+    fn internal_actors_are_excluded_from_check_and_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let rc = dir.path().join("rc");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&rc).unwrap();
+        let db = KernelDb::open(data.join("kernel.db")).unwrap();
+        let owner = insert_char(&db, "ann", "person", true, false);
+        let assist = db.ensure_internal_actor(owner).unwrap();
+        drop(db);
+
+        let seeded = seed_authority(&data, &rc).unwrap();
+        assert_eq!(seeded.written, vec!["ann"]);
+        assert!(seeded.missing_template.is_empty(), "internal actor must not require a template: {seeded:?}");
+        let checked = check_authority(&data, &rc).unwrap();
+        assert!(checked.ok, "internal actor must not fail authority check: {checked:?}");
+        assert!(checked.characters.iter().all(|c| c.name != format!("assist.{}", owner.short()) && c.rc_dir.is_some()));
+        let _ = assist;
+    }
 }
