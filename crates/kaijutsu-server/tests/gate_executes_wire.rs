@@ -1288,10 +1288,8 @@ fn an_allowed_ask_whose_cwd_is_gone_runs_nothing_and_names_the_directory() {
 /// refuses an archived context's ask, so the archive has to land AFTER the
 /// answer, which is exactly the gap the second check exists for.
 ///
-/// The driver is held inside a long-running approved command from an
-/// unrelated context while the archive lands, so the answer under test is
-/// read after it. Falsified by deleting the Live check the driver makes
-/// before acting: the marker would appear.
+/// Commit the answer and archive under the fixture's database guard, so
+/// the worker cannot read the allowed ask until the context is archived.
 #[test]
 fn an_archived_context_runs_nothing_after_its_ask_is_answered() {
     run_local(|| async {
@@ -1299,59 +1297,21 @@ fn an_archived_context_runs_nothing_after_its_ask_is_answered() {
         let s = seats().await;
         let marker = scratch.marker();
 
-        // A third context whose approved command holds the single-threaded
-        // driver busy. Its performer cannot approve the ask, so the assigned
-        // reviewer does — same as every other answer here.
-        let worker_principal = s.kernel.kernel_db.lock().get_context(s.worker).unwrap().unwrap().created_by;
-        let blocker_ctx = common::seed_context(&s.kernel, worker_principal, "gate-exec-blocker").await.unwrap();
-        let actor = s
-            .kernel
-            .kernel_db
-            .lock()
-            .get_context(s.worker)
-            .unwrap()
-            .and_then(|row| row.performer)
-            .expect("worker has its explicit performer");
-        let reviewer = s
-            .kernel
-            .kernel_db
-            .lock()
-            .route_review(kaijutsu_kernel::kernel_db::ReviewQuery::ask(s.worker, actor))
-            .expect("worker routes to its senpai's holder")
-            .reviewer();
-        s.kernel.kernel_db.lock().assign_test_review_recasting(blocker_ctx, Some(actor), Some(reviewer)).unwrap();
-        let mut binding = s.kernel.kernel.broker().binding(&blocker_ctx).await.unwrap();
-        binding.grant(kaijutsu_kernel::mcp::Capability::Exec);
-        s.kernel.kernel.broker().set_binding(blocker_ctx, binding).await.unwrap();
-        let blocker_refusal = s.native_shell_write(blocker_ctx, "/bin/sleep 5", false).await;
-        assert!(blocker_refusal.is_err(), "the blocker must be gated too");
-        let blocker_ask = s
-            .kernel
-            .kernel_db
-            .lock()
-            .list_pending_asks()
-            .unwrap()
-            .into_iter()
-            .find(|r| r.exec_source.as_deref() == Some("/bin/sleep 5"))
-            .expect("the blocker ask")
-            .request_id;
-
         let code = format!("echo archived-should-not-run > {}", marker.display());
         let ask = s.raise(&code).await;
-
-        s.answer(&blocker_ask, true).await;
-        // The driver redeems an ask before it runs it, so a decided answer
-        // that is no longer undelivered means the run has started.
-        wait_for("the blocker to start running", || {
-            s.decided(&blocker_ask) && !s.undelivered(&blocker_ask)
-        })
-        .await;
-
-        s.answer(&ask, true).await;
-        assert!(
-            s.kernel.kernel_db.lock().archive_context(s.worker).unwrap(),
-            "the worker context was Live before this"
-        );
+        {
+            use approval_ledger::decide::{Answerer, DecideInput, decide};
+            let db = s.kernel.kernel_db.lock();
+            let reviewer = db.get_approval(&ask).unwrap().unwrap().reviewer_id.unwrap();
+            let ledger = rusqlite::Connection::open(&s.db_path).unwrap();
+            let row = decide(&ledger, &ask, DecideInput {
+                allow: true,
+                decided_by: Some(Answerer { principal: &reviewer, context: Some(s.approver.as_bytes()) }),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(row.status, approval_ledger::types::ApprovalStatus::Allowed);
+            assert!(db.archive_context(s.worker).unwrap(), "the worker context was Live before this");
+        }
 
         // A pass that starts now reads the archived context's answered ask,
         // and would run it if the check were missing.
