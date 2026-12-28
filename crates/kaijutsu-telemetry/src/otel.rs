@@ -18,6 +18,8 @@ use opentelemetry_sdk::trace::{
 use crate::file_export::{FileLogExporter, FileMetricExporter, FileSpanExporter};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Guard that shuts down the OTel tracer provider on drop, flushing pending spans.
 /// Also keeps the Tokio runtime alive when one was created for tonic channel setup
@@ -48,13 +50,13 @@ impl Drop for OtelGuard {
     }
 }
 
-/// Build the OpenTelemetry instrumentation layer and a lifetime guard,
-/// panicking if OTLP exporter setup fails. Interactive clients that must
-/// degrade rather than abort when `OTEL_EXPORTER_OTLP_*` is misconfigured
-/// should call [`try_otel_layer`].
-pub fn otel_layer<S>(
-    service_name: &str,
-) -> (Vec<Box<dyn Layer<S> + Send + Sync + 'static>>, OtelGuard)
+/// Install `base` as the global subscriber, with the OTel layers when export
+/// is enabled ([`crate::otel_enabled`]). Keep the guard until the process ends.
+///
+/// When the exporter cannot be built, `base` is installed alone and the cause
+/// is logged at error level through it. Nothing is exported then, to the
+/// network or to files.
+pub fn init_subscriber<S>(base: S, service_name: &str) -> Option<OtelGuard>
 where
     S: tracing::Subscriber
         + for<'span> tracing_subscriber::registry::LookupSpan<'span>
@@ -62,10 +64,24 @@ where
         + Sync
         + 'static,
 {
-    try_otel_layer(service_name).unwrap_or_else(|e| panic!("{e}"))
+    if !crate::otel_enabled() {
+        base.init();
+        return None;
+    }
+    match try_otel_layer(service_name) {
+        Ok((layer, guard)) => {
+            base.with(layer).init();
+            Some(guard)
+        }
+        Err(error) => {
+            base.init();
+            tracing::error!(%error, "OpenTelemetry export is off: exporter setup failed");
+            None
+        }
+    }
 }
 
-/// Fallible counterpart to [`otel_layer`].
+/// Build the OpenTelemetry instrumentation layers and a lifetime guard.
 ///
 /// Returns `(layer, guard)`, or an error string if the dedicated Tokio runtime
 /// or any OTLP gRPC exporter (`SpanExporter`, `MetricExporter`, `LogExporter`)

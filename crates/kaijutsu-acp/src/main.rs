@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt};
 
 use kaijutsu_acp::bridge::KernelBridge;
 use kaijutsu_acp::sidecar::{SidecarArgs, run_sidecar};
@@ -96,14 +96,7 @@ fn main() -> Result<()> {
         .with(filter)
         .with(fmt::layer().with_writer(std::io::stderr).with_ansi(false));
 
-    let _otel_guard = if kaijutsu_telemetry::otel_enabled() {
-        let (otel_layer, guard) = kaijutsu_telemetry::otel_layer("kaijutsu-acp");
-        registry.with(otel_layer).init();
-        Some(guard)
-    } else {
-        registry.init();
-        None
-    };
+    let _otel_guard = kaijutsu_telemetry::init_subscriber(registry, "kaijutsu-acp");
 
     let cli = Cli::parse();
 

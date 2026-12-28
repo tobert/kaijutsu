@@ -4,7 +4,7 @@
 use anyhow::Result;
 use kaijutsu_client::{ActorHandle, FeedEvent, ServerEvent};
 use kaijutsu_types::ContextId;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{App, ContextView};
 use crate::bridge::KernelBridge;
@@ -33,9 +33,10 @@ pub(super) struct Feeds {
     /// The actor whose `context_feeds` map a release must also clear — see
     /// [`Self::stop`].
     actor: ActorHandle,
-    /// The contexts a background hydrate is in flight for. The round owns
-    /// the task; the ids live here because every watch path already carries
-    /// `Feeds` and every one of them has to check them.
+    /// The contexts a background hydrate is in flight for, each with the
+    /// [`Round`] that owes its answer. The round owns the task; the ids live
+    /// here because every watch path already carries `Feeds` and every one of
+    /// them has to check them.
     ///
     /// The actor keeps one feed sender per context and a second
     /// `subscribe_context` replaces it, so two hydrates of one context race:
@@ -44,7 +45,9 @@ pub(super) struct Feeds {
     /// updating after a reconnect. One hydrate per context at a time closes
     /// it; a switch to a context already being hydrated waits for that one
     /// rather than starting a second.
-    pub(super) hydrating: std::collections::HashSet<ContextId>,
+    pub(super) hydrating: std::collections::HashMap<ContextId, Round>,
+    /// The number the last [`Round`] took.
+    rounds: u64,
     /// Contexts whose running rehydrate round needs another: the mirror
     /// asked for a snapshot again (a buffer overflow dropped deliveries, or
     /// a second resubscribe) while a round was already in flight, and that
@@ -57,6 +60,15 @@ pub(super) struct Feeds {
     reruns: std::collections::HashMap<ContextId, u8>,
 }
 
+/// One context's place in a hydrate round in flight.
+pub(super) struct Round {
+    /// Tells this round's answer from one that a stopped round had already
+    /// sent.
+    pub(super) number: u64,
+    /// Dropping this ends the round for this context ([`Feeds::stop`]).
+    _cancel: oneshot::Sender<()>,
+}
+
 /// Reruns in a row before the view gives up and says it may be stale.
 const MAX_RERUNS: u8 = 3;
 
@@ -66,7 +78,8 @@ impl Feeds {
             tx,
             tasks: std::collections::HashMap::new(),
             hydrated_tx,
-            hydrating: std::collections::HashSet::new(),
+            hydrating: std::collections::HashMap::new(),
+            rounds: 0,
             stale: std::collections::HashSet::new(),
             reruns: std::collections::HashMap::new(),
             actor,
@@ -93,13 +106,37 @@ impl Feeds {
         }
     }
 
+    /// Record a round in flight for `context_id`. Returns its number, and the
+    /// receiver that resolves when the round is no longer wanted.
+    fn begin_round(&mut self, context_id: ContextId) -> (u64, oneshot::Receiver<()>) {
+        self.rounds += 1;
+        let number = self.rounds;
+        let (cancel, cancelled) = oneshot::channel();
+        self.hydrating.insert(context_id, Round { number, _cancel: cancel });
+        (number, cancelled)
+    }
+
+    /// Take `context_id`'s round out of flight when `number` is its number.
+    /// `false` is an answer from a round that was stopped.
+    pub(super) fn finish_round(&mut self, context_id: ContextId, number: u64) -> bool {
+        let current = self.hydrating.get(&context_id).is_some_and(|round| round.number == number);
+        if current {
+            self.hydrating.remove(&context_id);
+        }
+        current
+    }
+
     /// Stop forwarding `context_id`'s feed and let the subscription go.
     ///
     /// Non-blocking: `unsubscribe_context` only touches the actor's own
     /// in-memory map, no wire round trip, so this stays safe to call from
     /// inside `event_loop` without awaiting anything.
+    ///
+    /// A hydrate in flight for the context ends too, so it cannot subscribe
+    /// or unsubscribe behind the next one.
     fn stop(&mut self, context_id: ContextId) {
         self.stale.remove(&context_id);
+        self.hydrating.remove(&context_id);
         self.reruns.remove(&context_id);
         if let Some(task) = self.tasks.remove(&context_id) {
             task.abort();
@@ -123,7 +160,7 @@ pub(super) async fn watch_context(
     context_id: ContextId,
     feeds: &mut Feeds,
 ) -> Result<()> {
-    if app.views.contains_key(&context_id) || feeds.hydrating.contains(&context_id) {
+    if app.views.contains_key(&context_id) || feeds.hydrating.contains_key(&context_id) {
         return Ok(());
     }
     let (mirror, rx) = bridge.hydrate_context(context_id).await?;
@@ -165,38 +202,52 @@ pub(super) enum HydrateOutcome {
     Rebuilt(Result<(Vec<kaijutsu_types::BlockSnapshot>, u64)>),
 }
 
-/// One hydrate or rehydrate answered in the background: the id asked for,
-/// and what the kernel answered.
-pub(super) type Hydrated = (ContextId, HydrateOutcome);
+/// One hydrate or rehydrate answered in the background: the id asked for, the
+/// [`Round::number`] it was asked under, and what the kernel answered.
+pub(super) type Hydrated = (ContextId, u64, HydrateOutcome);
 
 /// The contexts a round hydrates: every hot context this client is not
 /// watching and is not already hydrating. Pure, so a test can ask what a
 /// round would take on without a kernel.
-fn hydrate_round(app: &App, in_flight: &std::collections::HashSet<ContextId>) -> Vec<ContextId> {
+fn hydrate_round(app: &App, in_flight: &std::collections::HashMap<ContextId, Round>) -> Vec<ContextId> {
     app.unwatched_hot()
         .into_iter()
-        .filter(|id| !in_flight.contains(id))
+        .filter(|id| !in_flight.contains_key(id))
         .collect()
 }
 
 /// Hydrate all missing hot-set contexts sequentially in one background task
 /// so key handling doesn't queue behind kernel round trips.
 pub(super) fn start_hydrate(bridge: &KernelBridge, app: &App, feeds: &mut Feeds) {
-    let round = hydrate_round(app, &feeds.hydrating);
+    let round: Vec<_> = hydrate_round(app, &feeds.hydrating)
+        .into_iter()
+        .map(|context_id| {
+            let (number, cancelled) = feeds.begin_round(context_id);
+            (context_id, number, cancelled)
+        })
+        .collect();
     if round.is_empty() {
         return;
     }
-    feeds.hydrating.extend(round.iter().copied());
     let bridge = bridge.clone();
     let tx = feeds.hydrated_tx.clone();
     tokio::spawn(async move {
-        let mut guard = HydrateGuard { remaining: round.clone(), tx: tx.clone(), wrap: fresh_failed };
-        for context_id in round {
-            let hydrated = bridge.hydrate_context(context_id).await;
-            if tx.send((context_id, HydrateOutcome::Fresh(hydrated))).await.is_err() {
+        let remaining = round.iter().map(|(id, number, _)| (*id, *number)).collect();
+        let mut guard = HydrateGuard { remaining, tx: tx.clone(), wrap: fresh_failed };
+        for (context_id, number, cancelled) in round {
+            // `biased`, so a context stopped before its turn is never asked
+            // for: a late subscribe would replace the next round's.
+            let hydrated = tokio::select! {
+                biased;
+                _ = cancelled => None,
+                hydrated = bridge.hydrate_context(context_id) => Some(hydrated),
+            };
+            if let Some(hydrated) = hydrated
+                && tx.send((context_id, number, HydrateOutcome::Fresh(hydrated))).await.is_err()
+            {
                 break;
             }
-            guard.remaining.retain(|id| *id != context_id);
+            guard.remaining.retain(|(id, _)| *id != context_id);
         }
     });
 }
@@ -216,19 +267,29 @@ pub(super) fn start_hydrate(bridge: &KernelBridge, app: &App, feeds: &mut Feeds)
 /// second `Resubscribed` for a context already being rebuilt waits for that
 /// round instead of racing it.
 fn start_rehydrate(bridge: &KernelBridge, context_id: ContextId, feeds: &mut Feeds) {
-    if !feeds.hydrating.insert(context_id) {
+    if feeds.hydrating.contains_key(&context_id) {
         return;
     }
+    let (number, cancelled) = feeds.begin_round(context_id);
     let bridge = bridge.clone();
     let tx = feeds.hydrated_tx.clone();
     // `tokio::spawn`, not `spawn_local` like `Feeds::pump`: this task only
     // touches the `Send` `KernelBridge`/`ActorHandle` and plain data, no
     // Cap'n Proto types, so it does not need the caller's `LocalSet`.
     tokio::spawn(async move {
-        let mut guard = HydrateGuard { remaining: vec![context_id], tx: tx.clone(), wrap: rebuilt_failed };
-        let rehydrated = bridge.rehydrate_context(context_id).await;
-        if tx.send((context_id, HydrateOutcome::Rebuilt(rehydrated))).await.is_ok() {
-            guard.remaining.clear();
+        let mut guard = HydrateGuard { remaining: vec![(context_id, number)], tx: tx.clone(), wrap: rebuilt_failed };
+        let rehydrated = tokio::select! {
+            biased;
+            _ = cancelled => None,
+            rehydrated = bridge.rehydrate_context(context_id) => Some(rehydrated),
+        };
+        match rehydrated {
+            Some(rehydrated) => {
+                if tx.send((context_id, number, HydrateOutcome::Rebuilt(rehydrated))).await.is_ok() {
+                    guard.remaining.clear();
+                }
+            }
+            None => guard.remaining.clear(),
         }
     });
 }
@@ -242,8 +303,9 @@ fn start_rehydrate(bridge: &KernelBridge, context_id: ContextId, feeds: &mut Fee
 /// for each id still outstanding as it drops, which the loop's own error arm
 /// clears.
 struct HydrateGuard {
-    /// The round's ids, each removed once its own answer has been sent.
-    remaining: Vec<ContextId>,
+    /// The round's ids and round numbers, each removed once its own answer
+    /// has been sent or it was stopped.
+    remaining: Vec<(ContextId, u64)>,
     tx: mpsc::Sender<Hydrated>,
     /// How a stranded id's error is wrapped for the landing arm:
     /// [`fresh_failed`] for [`start_hydrate`]'s round, [`rebuilt_failed`] for
@@ -255,7 +317,7 @@ struct HydrateGuard {
 
 impl Drop for HydrateGuard {
     fn drop(&mut self) {
-        for context_id in self.remaining.drain(..) {
+        for (context_id, number) in self.remaining.drain(..) {
             // `try_send`, because a `Drop` cannot await. The channel holds
             // more slots than a round has answers to give, so a full channel
             // means the loop has stopped draining it — it is shutting down,
@@ -265,7 +327,7 @@ impl Drop for HydrateGuard {
                 "the hydrate round ended before {} was answered",
                 context_id.short()
             ));
-            if self.tx.try_send((context_id, answer)).is_err() {
+            if self.tx.try_send((context_id, number, answer)).is_err() {
                 tracing::warn!(
                     context = %context_id.short(),
                     "a hydrate answer was dropped; the context stays marked in flight"
@@ -310,6 +372,10 @@ pub(super) fn note_hydrate_failure(app: &mut App, context_id: ContextId, error: 
 pub(super) fn release_cold(app: &mut App, feeds: &mut Feeds) {
     for context_id in app.cold_contexts() {
         feeds.stop(context_id);
+        // A stopped round answers nothing, so its notice comes down here.
+        if app.notice() == Some(hydrating_notice(app, context_id).as_str()) {
+            app.clear_notice();
+        }
         app.release(context_id);
         tracing::debug!(context = %context_id.short(), "released a cold context");
     }
@@ -337,7 +403,7 @@ pub(super) fn apply_feed(
         // A round already in flight read its snapshot before this
         // request; `start_rehydrate` would drop the request, so remember
         // it for when that round lands.
-        if feeds.hydrating.contains(&context_id) {
+        if feeds.hydrating.contains_key(&context_id) {
             feeds.stale.insert(context_id);
         }
         start_rehydrate(bridge, context_id, feeds);
@@ -769,7 +835,7 @@ pub(super) mod tests {
 
         apply_feed(&bridge, &mut app, id, FeedEvent::Resubscribed, &mut feeds);
 
-        assert!(feeds.hydrating.contains(&id), "a rehydrate round was requested");
+        assert!(feeds.hydrating.contains_key(&id), "a rehydrate round was requested");
     }
 
     /// A `BlockSnapshot` for a mirror this test hydrates by hand — content
@@ -845,7 +911,7 @@ pub(super) mod tests {
         let bridge = KernelBridge::never_answers_for_test();
 
         apply_feed(&bridge, &mut app, id, FeedEvent::Resubscribed, &mut feeds);
-        assert!(feeds.hydrating.contains(&id));
+        assert!(feeds.hydrating.contains_key(&id));
 
         let change = |version| {
             FeedEvent::Changed(ContextDelivery {
@@ -867,7 +933,7 @@ pub(super) mod tests {
         assert!(land_rehydrate(&mut app, &mut feeds, id, vec![a.clone()], 7));
         rerun_if_stale(&bridge, &mut app, id, &mut feeds);
 
-        assert!(feeds.hydrating.contains(&id), "a second round must be in flight");
+        assert!(feeds.hydrating.contains_key(&id), "a second round must be in flight");
         assert!(!feeds.stale.contains(&id));
         assert!(!app.views[&id].mirror.is_hydrated(), "the mirror buffers again until the second snapshot");
     }
@@ -899,7 +965,7 @@ pub(super) mod tests {
                 "an incomplete repair must not announce success"
             );
             rerun_if_stale(&bridge, &mut app, id, &mut feeds);
-            if !feeds.hydrating.contains(&id) {
+            if !feeds.hydrating.contains_key(&id) {
                 break;
             }
             reruns += 1;
@@ -928,7 +994,7 @@ pub(super) mod tests {
         let (mut feeds, _hydrated) = feeds_for_test();
         let bridge = KernelBridge::never_answers_for_test();
         rerun_if_stale(&bridge, &mut app, id, &mut feeds);
-        assert!(!feeds.hydrating.contains(&id));
+        assert!(!feeds.hydrating.contains_key(&id));
     }
 
     /// Another hole the same buffering window opens: `apply_delivery`'s
@@ -1179,10 +1245,10 @@ pub(super) mod tests {
     fn a_dropped_hydrate_round_answers_every_id_it_did_not_reach() {
         let (a, b) = (ContextId::new(), ContextId::new());
         let (tx, mut rx) = mpsc::channel::<Hydrated>(8);
-        drop(HydrateGuard { remaining: vec![a, b], tx, wrap: fresh_failed });
+        drop(HydrateGuard { remaining: vec![(a, 1), (b, 2)], tx, wrap: fresh_failed });
 
         let mut answered = Vec::new();
-        while let Ok((context_id, hydrated)) = rx.try_recv() {
+        while let Ok((context_id, _, hydrated)) = rx.try_recv() {
             assert!(
                 matches!(hydrated, HydrateOutcome::Fresh(Err(_))),
                 "an id the round did not reach is an error, not a mirror"
@@ -1198,12 +1264,12 @@ pub(super) mod tests {
     fn a_hydrate_round_never_answers_an_id_twice() {
         let (a, b) = (ContextId::new(), ContextId::new());
         let (tx, mut rx) = mpsc::channel::<Hydrated>(8);
-        let mut guard = HydrateGuard { remaining: vec![a, b], tx, wrap: fresh_failed };
-        guard.remaining.retain(|id| *id != a);
+        let mut guard = HydrateGuard { remaining: vec![(a, 1), (b, 2)], tx, wrap: fresh_failed };
+        guard.remaining.retain(|(id, _)| *id != a);
         drop(guard);
 
         let mut answered = Vec::new();
-        while let Ok((context_id, _)) = rx.try_recv() {
+        while let Ok((context_id, ..)) = rx.try_recv() {
             answered.push(context_id);
         }
         assert_eq!(answered, vec![b]);
@@ -1221,16 +1287,18 @@ pub(super) mod tests {
             kaijutsu_client::RankedSeat { context_id: b, band: kaijutsu_viz::layout::Band::Active, digit: Some(7) },
         ];
 
-        let round = hydrate_round(&app, &std::collections::HashSet::new());
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let round = hydrate_round(&app, &feeds.hydrating);
         assert_eq!(round, vec![a, b], "both new seats ride the same round");
 
         // A context already in flight is never asked for twice: the actor
         // keeps one feed sender per context and the second subscribe would
         // orphan the receiver this client kept.
-        let in_flight = std::collections::HashSet::from([a]);
-        assert_eq!(hydrate_round(&app, &in_flight), vec![b]);
+        feeds.begin_round(a);
+        assert_eq!(hydrate_round(&app, &feeds.hydrating), vec![b]);
+        feeds.begin_round(b);
         assert!(
-            hydrate_round(&app, &std::collections::HashSet::from([a, b])).is_empty(),
+            hydrate_round(&app, &feeds.hydrating).is_empty(),
             "nothing is asked for while the whole round is in flight"
         );
     }
@@ -1287,6 +1355,102 @@ pub(super) mod tests {
         );
     }
 
+    /// Releasing a context mid-round ends the round, so the context can be
+    /// hydrated again at once.
+    #[test]
+    fn a_context_released_mid_round_can_be_hydrated_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
+        let _entered = runtime.enter();
+        let id = ContextId::new();
+        let mut app = App::new("ann");
+        watched(&mut app, id);
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let bridge = KernelBridge::never_answers_for_test();
+        apply_feed(&bridge, &mut app, id, FeedEvent::Resubscribed, &mut feeds);
+        assert!(feeds.hydrating.contains_key(&id));
+
+        release_cold(&mut app, &mut feeds);
+
+        assert!(app.views.is_empty(), "the context was cold");
+        assert!(!feeds.hydrating.contains_key(&id), "no round is owed for a released context");
+    }
+
+    /// A stopped round answers nothing, so the release takes down the line
+    /// that said the round was running.
+    #[test]
+    fn releasing_a_context_takes_down_its_hydrating_notice() {
+        let id = ContextId::new();
+        let mut app = App::new("ann");
+        watched(&mut app, id);
+        let (mut feeds, _hydrated) = feeds_for_test();
+        app.note(hydrating_notice(&app, id));
+        release_cold(&mut app, &mut feeds);
+        assert_eq!(app.notice(), None);
+    }
+
+    /// The answer of a round that a release ended is not the next round's:
+    /// it must neither end that round nor land on its mirror.
+    #[test]
+    fn a_late_answer_from_an_ended_round_is_dropped() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
+        let _entered = runtime.enter();
+        let id = ContextId::new();
+        let mut app = App::new("ann");
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let bridge = KernelBridge::never_answers_for_test();
+        let mut frame = test_frame();
+        watched(&mut app, id);
+        apply_feed(&bridge, &mut app, id, FeedEvent::Resubscribed, &mut feeds);
+        let ended = feeds.hydrating[&id].number;
+        release_cold(&mut app, &mut feeds);
+        watched(&mut app, id);
+        app.views.get_mut(&id).unwrap().mirror.begin_rehydrate();
+        apply_feed(&bridge, &mut app, id, FeedEvent::Resubscribed, &mut feeds);
+
+        let old = HydrateOutcome::Rebuilt(Ok((vec![text_block(id, 1, "old")], 3)));
+        super::super::arms::on_hydrated(&bridge, &mut app, &mut feeds, &mut frame, (id, ended, old));
+
+        assert!(feeds.hydrating.contains_key(&id), "the new round is still owed");
+        assert!(app.views[&id].mirror.blocks().is_empty(), "the old snapshot was not applied");
+    }
+
+    /// A round stopped before it reaches a context never subscribes to it: a
+    /// late subscribe would take the feed from the round that replaced it.
+    #[tokio::test]
+    async fn a_round_stopped_before_its_turn_never_subscribes() {
+        let id = ContextId::new();
+        let mut app = App::new("ann");
+        app.seats = vec![kaijutsu_client::RankedSeat {
+            context_id: id,
+            band: kaijutsu_viz::layout::Band::Active,
+            digit: Some(0),
+        }];
+        let (actor, mut commands) = ActorHandle::never_answers_for_test();
+        let (tx, _feed_rx) = mpsc::channel::<TaggedFeed>(4);
+        let (hydrated_tx, mut hydrated_rx) = mpsc::channel::<Hydrated>(8);
+        let mut feeds = Feeds::new(tx, hydrated_tx, actor.clone());
+        let bridge = KernelBridge::with_actor_for_test(actor);
+        start_hydrate(&bridge, &app, &mut feeds);
+
+        feeds.stop(id);
+
+        let wait = std::time::Duration::from_millis(100);
+        assert!(commands.recv().await.is_some(), "the unsubscribe");
+        assert!(tokio::time::timeout(wait, commands.recv()).await.is_err(), "no subscribe follows it");
+        assert!(hydrated_rx.try_recv().is_err(), "a stopped round answers nothing");
+    }
+
+    fn test_frame() -> super::super::Frame {
+        super::super::Frame {
+            tick: tokio::time::interval(std::time::Duration::from_secs(1)),
+            dirty: false,
+            answer: false,
+            last_strip_frame: std::time::Instant::now(),
+            presented: Default::default(),
+            panic_in_frame: false,
+        }
+    }
+
     /// A failed hydrate of the open stage's score context reaches the stage,
     /// where the pane would otherwise say "hydrating" forever.
     #[test]
@@ -1337,7 +1501,8 @@ pub(super) mod tests {
         };
         let (_tx, rx) = mpsc::channel::<FeedEvent>(1);
         let outcome = HydrateOutcome::Fresh(Ok((ContextMirror::new(score), rx)));
-        super::super::arms::on_hydrated(&bridge, &mut app, &mut feeds, &mut frame, score, outcome);
+        let (round, _cancelled) = feeds.begin_round(score);
+        super::super::arms::on_hydrated(&bridge, &mut app, &mut feeds, &mut frame, (score, round, outcome));
         assert_eq!(app.overlay.stage().unwrap().hydrate_error_for(score), None);
     }
 }

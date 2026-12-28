@@ -17,7 +17,7 @@ use kaijutsu_server::rpc::kernel_data_dir;
 use kaijutsu_server::auth_db::KeyRole;
 use kaijutsu_server::{AuthDb, SshServer, SshServerConfig};
 use russh::keys::ssh_key::{self, HashAlg};
-use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt};
 
 #[derive(Parser)]
 #[command(
@@ -579,14 +579,7 @@ async fn async_main(
         .with(filter)
         .with(fmt::layer().with_writer(std::io::stderr));
 
-    let _otel_guard = if kaijutsu_telemetry::otel_enabled() {
-        let (otel_layer, guard) = kaijutsu_telemetry::otel_layer("kaijutsu-server");
-        registry.with(otel_layer).init();
-        Some(guard)
-    } else {
-        registry.init();
-        None
-    };
+    let _otel_guard = kaijutsu_telemetry::init_subscriber(registry, "kaijutsu-server");
 
     // `ConfinementHandle::init` ran before the tracing subscriber existed, so
     // emit the selected backend or degradation reason once now.
