@@ -2,7 +2,7 @@
 
 Amy's development workspace: one rootless container per machine, with Arch, rustup, the ALSA and PipeWire client
 libraries, Claude Code, tmux, sshd, and the GPU userspace for that machine. Connect over SSH on port 2230, start
-tmux, and work in `~/src` at its host path. The host carries no build state. `docs/container.md`, "amy-dev", has the
+tmux, and work in `~/src` at its host path. The host carries no build state. `docs/operating.md`, "amy-dev", has the
 design.
 
 ## Files

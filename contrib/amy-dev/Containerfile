@@ -3,7 +3,7 @@
 # host carries no build state. Nothing in this image is a secret; credentials arrive as mounts (see the Quadlet).
 #
 # Built in the container, not on the host: `contrib/amy-dev/build.sh` runs `podman build` with the network on,
-# since this image is a workspace and not a hermetic release artifact (docs/container.md, "amy-dev").
+# since this image is a workspace and not a hermetic release artifact (docs/operating.md, "amy-dev").
 ARG BASE=docker.io/library/archlinux:base-20261011.0.609700
 FROM ${BASE}
 ARG USER_NAME

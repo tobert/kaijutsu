@@ -1,6 +1,6 @@
 # S17-predecessor.kai — when this context replaces another (a context
 # rotation), inject the predecessor's recent prose so the new context starts
-# where the old one stopped (docs/prompts.md, "Rotating a context").
+# where the old one stopped (docs/writing.md, "Rotating a context").
 #
 #   kj context rotate banto
 #

@@ -1,7 +1,7 @@
 # companion: a rotation copies the beat attachment to the successor (the same
 # way a fork does) but only the successor can announce itself to the clock.
 # When this context replaces another, rejoin the predecessor's track. A context
-# that was never rotated is attached once by hand (docs/companion.md, "The
+# that was never rotated is attached once by hand (docs/rc.md, "The
 # clock").
 #
 # A predecessor that was on no track leaves nothing to rejoin; that is reported.

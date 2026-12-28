@@ -1,4 +1,4 @@
-# rc on-create cache breakpoints (docs/help/kj-cache.md).
+# rc on-create cache breakpoints (docs/contexts.md).
 # Tools array is fixed per session → 1h cache.
 # System prompt may shift on rc edits / model swaps → 5m.
 # --flag=value because the kj tool schema does not declare these flag

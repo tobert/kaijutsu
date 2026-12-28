@@ -1,4 +1,4 @@
-# claude: dual-mode loadout (docs/claude-character.md). A native context is a
+# claude: dual-mode loadout (docs/character.md). A native context is a
 # model-named character's broad seat: every instance and facade is bound, a
 # few tools are loaded, and tool_search finds the rest. A client-driven
 # context is a Claude Code session over kaijutsu-mcp; it keeps the reach a

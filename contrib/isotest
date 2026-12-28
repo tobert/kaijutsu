@@ -6,7 +6,7 @@
 # real child process, kills it for real, and asserts on /proc. The empty PID
 # namespace is the point: after teardown, any surviving process is
 # attributable, so "no orphans" is a provable invariant instead of a grep
-# against host noise. See docs/isotest.md.
+# against host noise. See crates/kaijutsu-isotest/.
 #
 # Usage:
 #   contrib/isotest                       # run the kaijutsu-isotest suite

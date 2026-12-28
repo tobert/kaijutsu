@@ -1,6 +1,6 @@
 # Arturia MiniBrute (original) — device profile
 
-> Draft seed, authored 2026-07-15 (`docs/midi-next.md` slice 1); seeded to
+> Draft seed, authored 2026-07-15 (`docs/audio-io.md` slice 1); seeded to
 > `/config/midi/devices/minibrute` since 2026-08-02. Convention: MIDI channels
 > are **1–16** in every profile (the wire byte is channel−1). Match strings
 > are **backend-neutral** — port display-name substrings and USB
@@ -55,7 +55,7 @@ help, if the panel's mod routing is set up for it).
 
 No pull machinery exists for this device yet; these are authored drafts of
 the Brute Connection globals (SysEx-settable, sparsely documented — see
-`docs/midi-next.md` roster row).
+`docs/audio-io.md` roster row).
 
 ```json
 {

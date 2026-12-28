@@ -1,7 +1,7 @@
 # Rootless Podman Quadlet for an isolated Kaijutsu kernel.
 # Install: cp contrib/kaijutsu.container ~/.config/containers/systemd/
 #          systemctl --user daemon-reload && systemctl --user start kaijutsu
-# State lives in ~/.local/share/kaijutsu-container; see docs/container.md.
+# State lives in ~/.local/share/kaijutsu-container; see docs/operating.md.
 [Unit]
 Description=Kaijutsu kernel (container, isolated)
 

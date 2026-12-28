@@ -10,7 +10,7 @@ kj binding allow "builtin.tool_search"
 # `done` ends the task. In an autonomous turn, or on a headless kernel, a reply
 # with no tool call does not end the turn.
 # `*` does not cover builtin.turn; this grant is the opt-in. See
-# docs/conversation-session.md, "Ending a task with done".
+# docs/contexts.md, "Ending a task with done".
 kj binding allow "builtin.turn"
 # kj verb authorities an actor works with: fork a context, push and merge
 # drift, drive its supervisor, run host commands, and save through the editor.

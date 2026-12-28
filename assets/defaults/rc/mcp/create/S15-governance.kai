@@ -24,4 +24,4 @@ kj binding allow "system"        # kj system ps/status, and the stopping verbs
 # The producer seat holds it because it is the OUTSIDE hand: after a seppuku
 # the kernel returns quiesced, kaijutsu's own agents must not bring it back,
 # and a human or an external agent over MCP must be able to
-# (docs/system-verbs.md).
+# (docs/character-authority.md).

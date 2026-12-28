@@ -1,6 +1,6 @@
 # Arturia KeyStep Pro — device profile
 
-> Draft seed, authored 2026-08-02 (`docs/midi-next.md` slice 1.2); seeded to
+> Draft seed, authored 2026-08-02 (`docs/audio-io.md` slice 1.2); seeded to
 > `/config/midi/devices/keystep-pro`. Convention: MIDI channels
 > are **1–16** in every profile (the wire byte is channel−1). Match strings are
 > **backend-neutral** — port display-name substrings and USB `vendor:product`
@@ -12,7 +12,7 @@
 You are driving a **4-track hardware sequencer and keyboard controller that
 makes no sound of its own**. Everything you send it goes somewhere else — to a
 synth on one of its DIN/USB channels, or out its CV/gate jacks into the
-eurorack. It is also **the rig's usual MIDI clock master** (`docs/midi.md`
+eurorack. It is also **the rig's usual MIDI clock master** (`docs/audio-io.md`
 topology), which makes it the one device on the roster whose transport state
 other people's music depends on: think twice before sending it start/stop.
 
@@ -156,7 +156,7 @@ MIDI in to channels 11–14 at the bench and each was verified by ear through
     "slave_capable": true,
     "ppqn": 24,
     "usual_role": "master",
-    "_note": "the rig's usual clock master (docs/midi.md topology). Doctrine: we MODEL this clock, never chase it — observe, fit tempo/phase/drift, regenerate locally"
+    "_note": "the rig's usual clock master (docs/audio-io.md topology). Doctrine: we MODEL this clock, never chase it — observe, fit tempo/phase/drift, regenerate locally"
   },
   "sysex": {
     "own_protocol": "arturia",
@@ -194,7 +194,7 @@ MIDI in to channels 11–14 at the bench and each was verified by ear through
     "track4": { "port": "midi", "channel": "@settings.track_channels.track4", "direction": "source" },
     "drums":  { "port": "midi", "channel": "@settings.drum_track_channel", "note_map": "ksp_drum_default", "direction": "source" },
     "clock":  { "port": "midi", "realtime": true, "direction": "source" },
-    "_note_direction": "'direction' is a first stab at the open role-vocabulary question (docs/midi-next.md): a KSP track is a SOURCE the ear maps played_by through, not a destination a kaijutsu track renders into — unless the CV-bridge question above answers yes, in which case these become bidirectional"
+    "_note_direction": "'direction' is a first stab at the open role-vocabulary question (docs/audio-io.md): a KSP track is a SOURCE the ear maps played_by through, not a destination a kaijutsu track renders into — unless the CV-bridge question above answers yes, in which case these become bidirectional"
   },
   "note_maps": {
     "ksp_drum_default": {
@@ -226,7 +226,7 @@ MIDI in to channels 11–14 at the bench and each was verified by ear through
 - **Do not touch transport casually.** This is the clock master; a stray start
   or stop is felt by every device downstream and by the kernel's tempo model.
   If a human asks you to stop *your* part, stop your part — do not stop the
-  KSP. Clock is modelled, never chased (`docs/midi.md`, "The one timebase"):
+  KSP. Clock is modelled, never chased (`docs/audio-io.md`, "The one timebase"):
   we observe its pulses and regenerate a local grid, so a missed beat stays
   missed and is never replayed.
 - **Channels are a hypothesis until pulled.** Every track channel above is a

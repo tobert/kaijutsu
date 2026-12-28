@@ -1,5 +1,5 @@
 # Metronome click — the audible beat, played by `kaijutsu-audiod`.
-# (docs/midi.md "The relative-lead timebase"; docs/config-namespace.md
+# (docs/audio-io.md "The relative-lead timebase"; docs/rc.md
 # for the mount registry and namespace this cascade lives under.)
 #
 # This is the shared client default (/config/client/default/metronome.toml). A specific

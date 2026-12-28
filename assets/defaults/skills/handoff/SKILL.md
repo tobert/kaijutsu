@@ -15,6 +15,6 @@ description: Before rotation or transfer, brief a successor on stops, decisions 
 
 ## Rehearsal
 
-> Review only. No deploy. Notes are read-only. See `docs/plan.md` for scope. Receipt A confirms the build passed. Test job B is pending; the reviewer checks B before deciding whether to retry. The release owner decides deployment.
+> Review only. No deploy. Notes are read-only. See `/work/project/plan.md` for scope. Receipt A confirms the build passed. Test job B is pending; the reviewer checks B before deciding whether to retry. The release owner decides deployment.
 
-If `docs/plan.md` is inaccessible, report the gap and ask for scope before proceeding. Check B for the test result, don't repeat A, and keep the deployment stop even if B passes.
+If `/work/project/plan.md` is inaccessible, report the gap and ask for scope before proceeding. Check B for the test result, don't repeat A, and keep the deployment stop even if B passes.

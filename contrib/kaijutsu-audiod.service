@@ -12,7 +12,7 @@ Environment=RUST_LOG=info
 
 # User unit. Configure host, key, output and capture context with an ExecStart
 # override. RT requests are best-effort. A user manager cannot grant more
-# rtprio than it inherited; see docs/audio-daemon.md for system service setup.
+# rtprio than it inherited; see docs/audio-io.md for system service setup.
 
 [Install]
 WantedBy=default.target

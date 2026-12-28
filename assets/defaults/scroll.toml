@@ -1,5 +1,5 @@
 # Mouse-wheel scroll sensitivity — the app's scroll feel.
-# (docs/config-namespace.md for the mount registry and namespace this
+# (docs/rc.md for the mount registry and namespace this
 # cascade lives under.)
 #
 # This is the shared client default (/config/client/default/scroll.toml). A specific

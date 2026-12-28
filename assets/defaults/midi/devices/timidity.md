@@ -1,6 +1,6 @@
 # TiMidity++ (ember) — device profile
 
-> Draft seed, authored 2026-07-15 (`docs/midi-next.md` slice 1); seeded to
+> Draft seed, authored 2026-07-15 (`docs/audio-io.md` slice 1); seeded to
 > `/config/midi/devices/timidity` since 2026-08-02. Convention: MIDI channels
 > are **1–16** in every profile (the wire byte is channel−1). Match strings
 > are **backend-neutral** — port display-name substrings only for a software
@@ -38,7 +38,7 @@ the number, describe the sound with your ears, not the name.
 **The ALSA client number is DYNAMIC** — it changes across TiMidity restarts.
 Always resolve by client *name*, never by a remembered number. (This has
 bitten us; it is why profiles match on names — the sink's presence matching
-does exactly this, `docs/midi-next.md` "Presence is sink-fed".)
+does exactly this, `docs/audio-io.md` "Presence is sink-fed".)
 
 ## Settings (device is ground truth — a pull overwrites this section)
 

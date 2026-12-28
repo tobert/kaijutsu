@@ -91,7 +91,7 @@
 # Sources resolve when this file is read. `kj mcp reload` does not respawn a
 # server that is already running, so a rotated key reaches one only when it is
 # next spawned — the same rule that already governs a `command`/`args`/`env`
-# edit (docs/external-mcp.md, "The reload design fork").
+# edit (docs/tools.md, "The reload design fork").
 #
 # There is no `command` source yet. Host process execution has one owner in
 # kaijutsu, so running a program to fetch a secret is its own design decision
@@ -119,7 +119,7 @@
 # their configured servers stay exactly as they are.
 #
 # Add one by editing this file. It is an ordinary host file under
-# /config/kernel (docs/config-namespace.md), so the file tools, `kj vi`,
+# /config/kernel (docs/rc.md), so the file tools, `kj vi`,
 # vim and git all reach it. Then run `kj mcp reload`.
 #
 # Two examples:

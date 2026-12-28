@@ -4,7 +4,7 @@
 # a track. Attaching is an rc step, so the contexts of an rc directory are beat
 # participants exactly when its `create/` rc attaches them, so a new
 # beat-bearing role is a new rc directory, with no kernel edit.
-# See docs/chameleon.md.
+# See docs/musician.md.
 #
 # `kj transport attach` targets THIS new context. KJ_BAND names the track, so
 # players made with the same KJ_BAND share one track and one clock; an existing

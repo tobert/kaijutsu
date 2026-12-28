@@ -6,6 +6,6 @@
 # `create` lifecycle again: fresh stance, chair, primer and loadout, the same
 # label, and a copy of the beat attachment, which `create/S20-arm.kai`
 # announces to the track. The predecessor is archived. The track's clock does
-# not pause. See docs/chameleon.md, "Players".
+# not pause. See docs/musician.md, "Players".
 set -e
 kj context rotate

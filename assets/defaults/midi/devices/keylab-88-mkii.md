@@ -1,6 +1,6 @@
 # Arturia KeyLab mkII 88 — device profile
 
-> Draft seed, authored 2026-08-02 (`docs/midi-next.md` slice 1.2); seeded to
+> Draft seed, authored 2026-08-02 (`docs/audio-io.md` slice 1.2); seeded to
 > `/config/midi/devices/keylab-88-mkii`. Convention: MIDI channels
 > are **1–16** in every profile (the wire byte is channel−1). Match strings are
 > **backend-neutral** — port display-name substrings and USB `vendor:product`
@@ -169,7 +169,7 @@ pull overwrite this section.
     "master_capable": false,
     "slave_capable": true,
     "usual_role": "none",
-    "_note": "the KeyStep Pro is the rig's usual clock master (docs/midi.md topology); this device has no reason to be one"
+    "_note": "the KeyStep Pro is the rig's usual clock master (docs/audio-io.md topology); this device has no reason to be one"
   },
   "sysex": {
     "own_protocol": "arturia",
@@ -204,7 +204,7 @@ pull overwrite this section.
     "faders":    { "port": "midi", "channel": "@settings.user_channel", "direction": "source" },
     "encoders":  { "port": "midi", "channel": "@settings.user_channel", "direction": "source" },
     "daw":       { "port": "daw", "direction": "bidirectional", "protocol": "@settings.daw_protocol", "musical": false },
-    "_note_direction": "'direction' is a first stab at the open role-vocabulary question (docs/midi-next.md). Every musical role here is a SOURCE — the ear resolves played_by through them; none is a destination a kaijutsu track renders into. The 'daw' role is bidirectional and explicitly NOT musical: it exists so a binding can name the port in order to AVOID it"
+    "_note_direction": "'direction' is a first stab at the open role-vocabulary question (docs/audio-io.md). Every musical role here is a SOURCE — the ear resolves played_by through them; none is a destination a kaijutsu track renders into. The 'daw' role is bidirectional and explicitly NOT musical: it exists so a binding can name the port in order to AVOID it"
   },
   "note_maps": {
     "pads_default": {

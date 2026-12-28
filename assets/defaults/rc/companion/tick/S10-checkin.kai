@@ -1,5 +1,5 @@
 # companion: the hourly tick. The beat fires this for the main context every
-# `wakeup` beats (docs/companion.md, "The clock"). It runs on the kernel
+# `wakeup` beats (docs/rc.md, "The clock"). It runs on the kernel
 # runtime and returns as soon as the work it starts is admitted.
 #
 # First, on every tick, close out the previous check-in. A check-in has a

@@ -4,7 +4,7 @@
 Stdlib only: no audio media, device reads, network, or builds. It constructs
 JSON in the shapes written by `kj audio snapshot`, the MIDI history artifact,
 the PCM KJPC manifest (v2), and `kj audio beats --json`, then checks the time
-alignment described in docs/listening-lab.md.
+alignment described in docs/audio-io.md.
 """
 
 import argparse

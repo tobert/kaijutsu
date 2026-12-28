@@ -2,7 +2,7 @@
 # recent HEAD moves, the top level of the tree, build files, and the head of
 # the README. It saves the first few discovery calls of a task.
 #
-# Rules this script follows (docs/prompts.md, "Coder working-directory
+# Rules this script follows (docs/writing.md, "Coder working-directory
 # orientation"):
 #
 #  - NOTIFICATION, never (System, Text). The text is an observation that
