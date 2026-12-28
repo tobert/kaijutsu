@@ -147,18 +147,17 @@ All citations are `file:line` in the worktree. Class for every item here is Obse
 
 **kaijutsu CLI surface** (`crates/kaijutsu-kernel/src/kj/cc.rs`)
 
-- `FROM_NAME = "kaijutsu"` (`:36`).
-- Subcommands: `list` and `send` (`:50-68`). Send takes a target, a message, and `--dry-run` (`:59-67`).
-- Dispatch (`:72-136`):
-  - `--dry-run` skips the approval gate (`:106-108`).
-  - A real send passes through an approval ledger. A pending ask returns "waiting for approval" without sending (`:109-132`).
-- The ledger ask carries the target and full message text in its rendered statement (`gate_spec_for_send`, `:165-215`, the `rendered` field at `:206`). The message variable is marked `Free` (`:210`).
-- `cc_send_inner` (`:312-378`):
-  - Scans, resolves the target, and validates it (`:319-329`).
-  - Dry run builds frames with no key read (`:331-355`).
-  - A real send calls `send_message` with `reply_socket = None` (`:357`). kaijutsu therefore advertises no reply address.
-- `cc_list` prints descriptor rows and problems (`:232-306`).
-- The header says the design record is at `docs/cc-peer.md` (`:4-6`). That file is not in this worktree's `docs/` directory.
+- `FROM_NAME = "kaijutsu"`.
+- Subcommands: `list` and `send`. Send takes a target, a message, and `--dry-run`.
+- Dispatch:
+  - `--dry-run` skips the approval gate.
+  - A real send passes through an approval ledger. A pending ask returns "waiting for approval" without sending.
+- The ledger ask carries the target and full message text in its rendered statement (`gate_spec_for_send`, `rendered` field, message variable marked `Free`).
+- `cc_send_inner`:
+  - Scans, resolves the target, and validates it.
+  - Dry run builds frames with no key read.
+  - A real send calls `send_message` with `reply_socket = None`. kaijutsu therefore advertises no reply address.
+- `cc_list` prints descriptor rows and problems.
 
 ## 4. Comparison
 

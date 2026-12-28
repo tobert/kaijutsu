@@ -68,14 +68,14 @@ approval ledger.
 ### Google Antigravity (`--backend agy`, default)
 
 ```bash
-tmux new-session -d -s agy-work \
+tmux new-session -d -s 'agy-work' \
   kaijutsu-acp sidecar \
     --connect --host kernel.example.ts.net --port 2222 \
-    --character gemini \
+    --character 'gemini' \
     --backend agy \
-    --label agy-work \
-    --cwd /work/project \
-    --add-dir /work/wt
+    --label 'agy-work' \
+    --cwd '/work/project' \
+    --add-dir '/work/wt'
 ```
 
 Repeatable `--add-dir <path>` mounts extra directories (such as a worktree root
@@ -91,13 +91,13 @@ Default mode: `auto`.
 ### Claude Agent ACP (`--backend claude`)
 
 ```bash
-tmux new-session -d -s claude-work \
+tmux new-session -d -s 'claude-work' \
   kaijutsu-acp sidecar \
     --connect --host kernel.example.ts.net --port 2222 \
-    --character claude \
+    --character 'claude' \
     --backend claude \
-    --label claude-work \
-    --cwd /work/project
+    --label 'claude-work' \
+    --cwd '/work/project'
 ```
 
 Default child command: `claude-agent-acp` when present on `$PATH`, otherwise
@@ -138,7 +138,7 @@ By default, the sidecar protects signed-in subscriptions from silent API credit
 billing:
 
 - `agy`: strips `GEMINI_API_KEY` and `GOOGLE_API_KEY` from the child process.
-  `--backend agy` unconditionally requires `session/new` to return an object at
+  By default `--backend agy` requires `session/new` to return an object at
   `_meta.antigravity.tier` or the sidecar exits with an error.
 - `claude`: strips `ANTHROPIC_API_KEY` and passes
   `_meta.claudeCode.options.settingSources = []` so interactive hooks do not

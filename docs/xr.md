@@ -1,82 +1,89 @@
 # Kaijutsu XR
 
-A VR-first spatial client for Kaijutsu, replacing the Bevy desktop app
-(`kaijutsu-app`, preserved in git history before this branch). It follows
-the seated 3DoF model from `beyondsky` (`ash` + `openxr` + `gilrs` + `vt100`),
-paired with `kaijutsu-abc`, `kaijutsu-audio`, `kaijutsu-client`, and
-`kaijutsu-present`. See [`xr-design.md`](xr-design.md) for the indirect-user
-authority model, tracker/FFT overlays, and full build order.
+A VR-first spatial client replacing the removed Bevy desktop app (empty
+`crates/kaijutsu-app/` dir removed). Built on `beyondsky`'s seated 3DoF model
+(`ash` + `openxr` + `gilrs` + `vt100`) with `kaijutsu-abc`, `kaijutsu-audio`,
+`kaijutsu-client`, and `kaijutsu-present`.
 
-There is no desktop preview window: `kaijutsu-tui` already covers 2D preview
-(including kitty images). `kaijutsu-xr` focuses on headset ergonomics, 3DoF
-pointing, and music-room presence.
+- **TUI (`kaijutsu-tui`):** desk work, editing, diffs, ledger triage, `user`-key
+  confirmations, break-glass console, kitty previews.
+- **Android (`android/` + `kaijutsu-android-core`):** pocket/piano stand,
+  on-device speech, USB MIDI, ABC stand, Record Clip.
+- **XR (`kaijutsu-xr`):** spatial music stand and ensemble room (Bigscreen
+  Beyond 2 via Monado/OpenXR or SteamVR; keyboard + gamepad via `gilrs`).
 
-## Hardware and input modes
+## Built today vs. stubbed
 
-- **Headset:** Bigscreen Beyond 2 (BSB2) via Monado/OpenXR or SteamVR.
-- **Right now:** 3DoF head tracking + **keyboard** and **gamepad** (including
-  1st-gen Steam Controller in gamepad mode via `gilrs`).
-- **Voice:** nagaya `lfm3-omni` first (swappable to Gemini/OpenAI once
-  verified), routed through `kaijutsu_client::local_draft::LocalDraft`:
-  mic starts closed, silence never sends, late finals never overwrite manual
-  edits, `calm` closes the mic while keeping partial words, and the room
-  shows an unmistakable mic-open halo in view.
-- **Later:** Steam Frame controllers (6DoF pointing/ray gestures).
+- **Built:** Live kernel attach (`live.rs`: `watch_contexts([score_ctx])`,
+  `subscribe_context`, `list_tracks`, `clock.now_ns()`, `BeatRef::disposition`,
+  `Ensemble`, `abc_title_whisper`), off-thread `resvg` rasterization
+  (`spawn_raster_worker`), `LocalBeat` cursor synced to `lay_out`, `.y4m`
+  capture (`record.rs`), `avatar.rs`/`bubbles.rs`, 1–9 distance scale
+  (`distance.rs`, step 5 = 4.0 m, CLI `--dist` default 6 = 6.8 m), 2 s
+  `AgentGate` (`calm`/`resume`), yaw + gaze `recenter`, spherical `canopy.rs`,
+  and a minimal `xr.capnp` read-only loopback probe stub.
+- **Stubbed / unbuilt:** Dictation/ASR backend (`voice.rs` only flips
+  `LocalDraft` state — no mic capture or nagaya `lfm3-omni` wiring yet; rename
+  candidate → `dictation.rs`), mirrored `term_slot.rs` (exported but unused),
+  `kj xr` headset consumption (`xr_cmd.rs` unused; `XR_CMD_VERSION = 1`
+  duplicated outside `kaijutsu-types`), `xr-helper` rc dir, mipmaps/anisotropy/
+  `CompositionLayerQuad`, and FFT ribbon ([issues.md](issues.md)).
 
-## Client roles
+## Authority model (no `user` key in XR)
 
-- **TUI (`kaijutsu-tui`):** desk work, editing, diffs, ledger triage, kitty previews.
-- **Android (`android/` + `kaijutsu-android-core`):** pocket and piano stand,
-  on-device voice, USB MIDI capture, multi-voice ABC stand, reactions.
-- **XR (`kaijutsu-xr`):** spatial music stand and ensemble room, with a
-  mirrored `kaijutsu-tui` pane (`term_slot`) next to live `lay_out` score panels.
+Never load an unlocked `user` key into `kaijutsu-xr` (it links vendor OpenXR C
+runtimes, Vulkan drivers, and audio stacks):
 
-## What carries over from `beyondsky`
+- **Reads:** `list_contexts`, `list_tracks`, `watch_contexts([score_ctx])`,
+  `subscribe_context`, and `/v/cas` need only `Reader::may_read` / `reads_cas`.
+  (`getBlocks` replaced retired `get_context_history`.) Note `kj transport
+  list|work` is a `HOUSE_VERB`, not in `QUIET_READS`.
+- **Target intermediary (`xr-helper`, unbuilt):** Client-placed context
+  (`[sessions] placement = "client"`, minimal `[client]` `authority.toml` with
+  `facade:shell` + `drift` only, no `drive`/`supervise`/`operator`/`transport`).
+  Outward dictation pushes via `kj drift push 'banto'`, which guardians mark
+  `trusted: false` because `xr-helper` is not the actor's supervisor. Asks and
+  break-glass admin stay on the TUI or Android.
+- **Control safety:** Remote commands never open the microphone (only the
+  person opens it at the headset), local `B`/`Esc` always wins, and an `id`
+  executes at most once. Open choice: `xr-helper` drifts vs. `kaijutsu-xr` SSH
+  subsystem (`xr.capnp`; see [ssh-subsystems.md](ssh-subsystems.md)).
 
-- **Distance scale 1–9 (`distance.rs`):** log-interpolated from 0.6 m (step 1)
-  through 4.0 m (step 5, comfortable) to 42 m (step 9).
-- **Agent calm/pacing gate (`gate.rs`):** 2 s minimum gap between agent
-  batches; `calm` pauses all agent changes and overlays until expiry or resume.
-- **Recenter modes (`pose.rs`):** `recenter` resets yaw and keeps gravity
-  level; `recenter gaze` aligns to full head orientation for lying back.
-- **Canopy layout (`canopy.rs`):** equal-area golden-angle placement over a
-  spherical cap.
-- **Terminal mirror (`term_slot.rs`):** `vt100` cell grid ready for GPU text upload.
+## Music-view comfort rules
 
-## Controls (first pass)
+- **No strobing:** Nothing large flashes; reduced motion freezes the far field
+  while the road/beat keeps moving.
+- **Never color alone:** Trouble pulses or uses shape/wireframe alongside color.
+- **One visual clock:** Draw from `LocalBeat` / `actor.clock_handle().now_ns()`,
+  never local `SystemTime::now()` for beat math.
+- **One hue rule:** Golden-ratio spacing keyed on the character (survives
+  rotation/reconnect), skipping reserved trouble colors.
+
+## Controls
 
 | Action | Stdin / keyboard | Gamepad (`gilrs`) |
 |---|---|---|
-| Recenter (yaw) | `recenter` / `r` | `North` (Y) |
-| Recenter (gaze) | `recenter gaze` / `R` | — |
+| Recenter (yaw / gaze) | `recenter` / `r`, `recenter gaze` / `R` | `North` (Y) / — |
 | Toggle `calm` | `calm` / `resume` / `esc` | `East` (B) |
-| Toggle mic (voice) | `mic` / `v` | `West` (X) |
-| Gaze tap / react `:)` | `react good` / `1` | `South` (A) |
-| React `:|` / `:(` | `react neutral` / `2`, `react bad` / `3` | — |
+| Toggle mic (dictation stub) | `mic` / `v` | `West` (X) |
+| React `:)` / `:|` / `:(` | `react good` / `1`, `2`, `3` | `South` (A) / — |
+| Send / discard draft | `send`, `discard` | — |
 | Previous / next bar | `prev` / `h`, `next` / `l` | D-pad Left / Right |
-| Closer / farther (1–9) | `dist -` / `j`, `dist +` / `k` | D-pad Up / Down |
-| Previous / next part | `part prev`, `part next` | `LeftTrigger` / `RightTrigger` (LB/RB) |
+| Distance (1–9) | `dist -` / `j`, `dist +` / `k`, `dist <1..9>` | D-pad Up / Down |
+| Tempo | `bpm <30..300>` | — |
+| Previous / next part | `part prev` / `[`, `part next` / `]` | LB / RB |
+| Toggle `.y4m` record | `rec` / `record` | `Select` |
 | Quit | `quit` / `q` | `Start` |
-
-Agents will send cues with `kj xr`. The headset does not read them yet; see
-[`xr-design.md`](xr-design.md), section 2, item 6.
 
 ## Build and run
 
-Core tests (no GPU, headset, or `glslc` needed):
-
 ```sh
 cargo test -p kaijutsu-xr
-```
-
-Build and run on the BSB2 (needs `glslc` plus locally cached `ash`, `openxr`,
-and `gilrs`):
-
-```sh
 cargo build -p kaijutsu-xr --features openxr --release
 XR_RUNTIME_JSON=/path/to/openxr_monado-dev.json \
-  ./target/release/kaijutsu-xr run --bpm 112
+  ./target/release/kaijutsu-xr run --bpm 112 --dist 6
 ```
 
-(Pass `--abc path/to/tune.abc` and `--voice "1"` to inspect a specific part,
-and pipe control lines via stdin or a FIFO exactly like `beyondsky`.)
+Subcommands/flags include `probe`, `--connect`, `--user`, `--track`,
+`--context`, `--abc <path>`, `--voice "1"`, `--dist <1..9>`, and
+`--record-dir <dir>` (`crates/kaijutsu-xr/src/main.rs`).
