@@ -1,28 +1,4 @@
-# Broad loadout: every instance + every facade (explicit; deny-by-default).
+# Grants come from host-only rc/<character>/authority.toml.
+# Loaded tools: the definitions each request carries (docs/tools.md).
 set -e
-kj binding allow "*"
-kj binding allow "facade:*"
-# kj verb authorities are explicit — NOT implied by "*". Broad roles are fully
-# capable: drive/fork turns, merge drift, run the transport, and perform
-# context/workspace/preset/doc lifecycle.
-kj binding allow "drive"
-kj binding allow "fork"
-kj binding allow "drift"
-kj binding allow "transport"
-kj binding allow "operator"
-# house: the kj administration verbs (ledger, rc, binding, config, ...).
-# Not implied by "*"; the worker rc directories (coder, toolie, musician) leave it out.
-kj binding allow "house"
-# Host subprocess exec from the context shell (cargo, git, aconnect…). A
-# subprocess bypasses the VFS entirely, so it's a dedicated authority — the
-# narrow roles (musician, toolie) never carry it.
-kj binding allow "exec"
-# The kernel-owned interactive editor's WRITE path (kj vi save, and a
-# `keys` batch that submits :w/:w!/:wq/:x/ZZ) — open/keys(otherwise)/state/
-# quit/list stay ungated. Dedicated authority, not implied by "*"
-# (docs/input.md; Amy, 2026-08-20 — experiment ahead of a capability-names
-# sweep, docs/issues.md).
-kj binding allow "editor"
-# Loaded tools: the definitions each request carries (docs/tools.md). Every
-# other bound tool stays callable through `shell` and findable with `tool_search`.
 kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search'

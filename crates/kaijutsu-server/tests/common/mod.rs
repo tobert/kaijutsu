@@ -671,11 +671,21 @@ pub async fn seed_context_as(server: &kaijutsu_server::SharedKernel, creator: ka
     }
 }
 
-/// Grant `capability` on `context` as the host, from the root console.
+/// Grant `capability` on `context` as the kernel's only live root character,
+/// activating an `optional` entry in the ephemeral authority file when needed.
 #[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
 pub async fn seed_grant(server: &kaijutsu_server::SharedKernel, context: ContextId, capability: &str) {
     assert_ne!(capability, "exec", "use with_host_exec for subprocess tests");
-    let caller = seeding_caller(server, kaijutsu_types::PrincipalId::system());
+    let (principal, root) = {
+        let db = server.kernel_db.lock();
+        let mut roots = db.list_characters(false).unwrap().into_iter().filter(|c| c.root);
+        let only = roots.next().expect("the kernel has a root character");
+        assert!(roots.next().is_none(), "seeding needs exactly one root character");
+        (only.principal_id, only.root_ctx.expect("the kernel has a root console"))
+    };
+    let caller = kaijutsu_kernel::kj::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(
+        principal, Some(root), kaijutsu_types::SessionId::new(),
+    ));
     let argv = ["binding".to_string(), "allow".into(), capability.into(), context.to_string()];
     let result = server.kj_dispatcher.dispatch(&argv, &caller).await;
     assert!(result.is_ok(), "{}", result.message());

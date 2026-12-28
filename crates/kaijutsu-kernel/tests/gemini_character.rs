@@ -80,6 +80,8 @@ async fn harness(with_authority: bool) -> Harness {
     let rc_dir = tmp.path().join("rc");
     std::fs::create_dir_all(&rc_dir).expect("create rc dir");
     ensure_rc_seed_files(&rc_dir).expect("seed rc files");
+    kaijutsu_kernel::authority_seed::seed_shipped_authority_files(&rc_dir, None)
+        .expect("seed authority templates");
 
     if with_authority {
         db.lock().set_authority(Arc::new(AuthorityService::with_root(&rc_dir)));
@@ -552,8 +554,12 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
                 .await;
             assert!(!wrong_native.is_ok(), "native context must refuse session profile");
 
-            // Narrowing host authority.toml below what S10 asks for fails the
-            // create loudly, naming the entry and the file, for both placements.
+            // Narrowing host authority.toml below what an rc script asks for fails
+            // the create loudly, naming the entry and the file, for both placements.
+            std::fs::write(
+                h.rc_dir.join("gemini/create/S10-binding.kai"),
+                "set -e\nif test \"${KJ_PLACEMENT:-native}\" = \"session\"; then\n  kj binding allow \"editor\"\n  exit 0\nfi\nkj binding allow \"fork\"\n",
+            ).unwrap();
             let narrow_native = HOST_AUTHORITY_TOML.replacen("  \"fork\",\n", "", 1);
             std::fs::write(h.rc_dir.join("gemini/authority.toml"), narrow_native).unwrap();
             let narrow_res = h

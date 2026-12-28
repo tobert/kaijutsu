@@ -1555,3 +1555,39 @@ rewritten `docs/issues.md`:
   `crates/kaijutsu-app/` directory.
 - **Links:** Repointed stale `docs/*.md` references and broken anchors across
   `assets/defaults/`, `contrib/`, and `crates/`.
+
+## Wave 1C — universal `authority.toml` (December 28)
+
+Retired the unconverted (`authority_latched == false`) fallback where RC
+scripts granted capabilities:
+
+- **Embedded templates outside `assets/defaults/rc/`:** Added 21 templates
+  under `assets/defaults/authority/<name>.toml` (all 18
+  `seed_scripts::shipped_characters()` plus `collaborator`, `mcp`, and
+  `person`), embedded by `kaijutsu-kernel::authority_seed`. `rc reseed` never
+  embeds or overwrites host-only `authority.toml`. `init`, `bootstrap`, and
+  `kj character create --root` copy `person.toml` to
+  `rc/<root_name>/authority.toml` when absent using `openat` + `O_NOFOLLOW`.
+  Non-root `kj character create --from` and `name != rc_dir` creations never
+  copy a template's authority file and note that `rc/<name>/authority.toml`
+  must exist before creating the first context.
+- **Shrunk RC binding scripts:** Reduced unconditional
+  `assets/defaults/rc/*/create/S10-binding.kai` scripts to `kj tool load`
+  lines (keeping `kj binding profile` checks for `claude`/`gemini` and
+  narrowing scripts for `companion`, `chomosuke`, and `toolie`), preserving
+  `S11-person-input.kai`, `mcp/create/S15-governance.kai`, and
+  `toolie/tick/S10-engineer.kai` grants in the matching templates.
+- **Offline migration & deploy preflight:** Added `kaijutsu-server authority
+  check` (read-only effective placement deltas; non-zero exit when any live
+  character lacks a valid file) and `authority seed` (writes templates only
+  for never-latched characters; refuses missing already-latched characters;
+  preserves revocations and activations). Wired `authority check` into
+  `contrib/deploy_check.py` and `contrib/deploy-macos.py`.
+- **Dual-mode removal & papercuts:** Deleted `converted`, `would_convert`,
+  `character_authority_latched`, `context_is_converted`, and the unconverted
+  `Ok(None)` and open-resource branches (`resource_standing` now refuses
+  cross-context `context.<hex>.*` reads unconditionally). Fixed empty-binding
+  `require_cap` errors, `rebind_root_context_if_unbound` realizing from
+  `authority.toml`, effective views on `builtin.bindings:show` and
+  `kj://kernel/tools`, `:` rejection in context-scoped MCP server names, and
+  cache invalidation on deletion in `authority.rs::load_tracked`.

@@ -113,14 +113,11 @@ impl BuiltinBindingsServer {
         ctx: &CallContext,
     ) -> McpResult<serde_json::Value> {
         // A read made for no context has no binding: every instance is
-        // reported unbound.
-        let bound: std::collections::HashSet<InstanceId> = match ctx.inv.context_id {
-            Some(context) => broker
-                .binding(&context)
-                .await
-                .map(|b| b.allowed_instances.into_iter().collect())
-                .unwrap_or_default(),
-            None => Default::default(),
+        // reported unbound. Use the full effective check so ceiling-cut and
+        // revoked instances never read as bound, and surface DB read errors.
+        let binding = match ctx.inv.context_id {
+            Some(context) => Some(broker.binding_checked(&context).await?),
+            None => None,
         };
 
         let instance_ids = broker.list_instances().await;
@@ -146,9 +143,10 @@ impl BuiltinBindingsServer {
                     })
                 })
                 .collect();
+            let is_bound = binding.as_ref().is_some_and(|b| b.is_allowed(&id));
             instances_json.push(serde_json::json!({
                 "id": id.as_str(),
-                "bound": bound.contains(&id),
+                "bound": is_bound,
                 "tools": tools_json,
             }));
         }
@@ -269,7 +267,12 @@ impl McpServerLike for BuiltinBindingsServer {
             }
             "show" => {
                 let _: ShowParams = serde_json::from_value(params.arguments.clone()).map_err(McpError::InvalidParams)?;
-                let binding = broker.binding_checked(&context).await?;
+                let raw = broker.binding_checked(&context).await?;
+                let binding = if raw.ceiling.is_some() || !raw.revoked.is_empty() {
+                    raw.effective_stored()
+                } else {
+                    raw
+                };
                 let allowed: Vec<&str> = binding
                     .allowed_instances
                     .iter()
@@ -929,5 +932,107 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, McpError::Protocol(_)));
+    }
+
+    /// `builtin.bindings:show` and `kj://kernel/tools` must report effective
+    /// (ceiling-cut and non-revoked) grants rather than raw stored rows.
+    #[tokio::test]
+    async fn show_and_kernel_tools_report_effective_not_raw_stored_grants() {
+        use crate::mcp::ContextToolBinding;
+        let broker = Arc::new(Broker::new());
+        let server = Arc::new(BuiltinBindingsServer::new(Arc::downgrade(&broker)));
+        broker.register_silently(server.clone(), InstancePolicy::default()).await.unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(crate::kernel_db::KernelDb::temporary().unwrap()));
+        let ws = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
+        let root_dir = tempfile::tempdir().unwrap();
+        let performer = PrincipalId::new();
+        let ctx_id = ContextId::new();
+        {
+            let mut d = db.lock();
+            d.set_authority(Arc::new(crate::authority::AuthorityService::with_root(root_dir.path())));
+            d.insert_character(&crate::kernel_db::CharacterRow {
+                principal_id: performer,
+                name: "effective-char".into(),
+                created_at: 1,
+                retired_at: None,
+                handoff_ctx: None,
+                root_ctx: None,
+                console_ctx: None,
+                mcp_hub_ctx: None,
+                rc_dir: Some("actor".into()),
+                root: false,
+            })
+            .unwrap();
+            let row = crate::kernel_db::ContextRow {
+                context_id: ctx_id,
+                label: Some("eff".into()),
+                system_prompt: None,
+                context_state: kaijutsu_types::ContextState::Live,
+                created_at: 1,
+                created_by: performer,
+                forked_from: None,
+                fork_kind: None,
+                archived_at: None,
+                workspace_id: Some(ws),
+                preset_id: None,
+                concluded_at: None,
+                last_activity_at: None,
+                promoted_at: None,
+                pinned_slot: None,
+                demoted_at: None,
+                paused_at: None,
+                origin_host: None,
+                performer: Some(performer),
+                supervisor_ctx: None,
+                persona: None,
+                board_id: None,
+            };
+            d.insert_context_with_document(&row, ws).unwrap();
+            let char_dir = root_dir.path().join("effective-char");
+            std::fs::create_dir_all(&char_dir).unwrap();
+            std::fs::write(
+                char_dir.join("authority.toml"),
+                "version = 1\n[native]\ngrants = [\"builtin.bindings\", \"alpha\"]\n",
+            )
+            .unwrap();
+            let mut raw = ContextToolBinding::with_instances(vec![
+                InstanceId::new("builtin.bindings"),
+                InstanceId::new("alpha"),
+                InstanceId::new("beta"),
+            ]);
+            raw.name_map.insert("alpha_t".into(), (InstanceId::new("alpha"), "t".into()));
+            raw.name_map.insert("beta_t".into(), (InstanceId::new("beta"), "t".into()));
+            d.upsert_context_binding(ctx_id, &raw).unwrap();
+        }
+        broker.set_db(db.clone()).await;
+        broker.register_silently(Arc::new(ToolsMock::new("alpha", &["t"])), InstancePolicy::default()).await.unwrap();
+        broker.register_silently(Arc::new(ToolsMock::new("beta", &["t"])), InstancePolicy::default()).await.unwrap();
+
+        let call_ctx = call_ctx_for(ctx_id);
+        let res = broker
+            .call_tool(call_params("show", serde_json::json!({})), &call_ctx, CancellationToken::new())
+            .await
+            .unwrap();
+        let shown = res.structured.unwrap();
+        let allowed: Vec<&str> = shown["allowed_instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(allowed.contains(&"alpha"), "{allowed:?}");
+        assert!(!allowed.contains(&"beta"), "beta is cut by authority ceiling: {allowed:?}");
+        assert!(shown["name_map"].get("beta_t").is_none(), "beta_t must be cut: {shown}");
+
+        // Also verify revocation on `alpha` takes effect on `kj://kernel/tools`.
+        db.lock().add_binding_revocation(ctx_id, "alpha").unwrap();
+        let read = server.read_resource(KERNEL_TOOLS_URI, &call_ctx).await.unwrap();
+        let body: serde_json::Value = match &read.contents[0] {
+            KernelResourceContents::Text { text, .. } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        let entry = |id: &str| body["instances"].as_array().unwrap().iter().find(|e| e["id"] == id).unwrap().clone();
+        assert_eq!(entry("alpha")["bound"], false, "revoked alpha must read unbound: {body}");
+        assert_eq!(entry("beta")["bound"], false, "beta is cut by authority ceiling: {body}");
     }
 }

@@ -257,8 +257,8 @@ impl KjDispatcher {
         let binding = held.map(|b| if b.ceiling.is_some() { b.effective_stored() } else { b });
         let activated: Option<Vec<String>> = {
             let db = self.kernel_db().lock();
-            let read = db.context_is_converted(ctx_id).and_then(|converted| {
-                converted.then(|| db.binding_activations(ctx_id)).transpose()
+            let read = db.context_has_authority(ctx_id).and_then(|governed| {
+                governed.then(|| db.binding_activations(ctx_id)).transpose()
             });
             match read {
                 Ok(activations) => activations.map(|caps| caps.iter().map(cap_label).collect()),
@@ -457,7 +457,7 @@ impl KjDispatcher {
             // admits, would be stored for nothing.
             let (is_converted, activated) = {
                 let db = self.kernel_db().lock();
-                match db.context_is_converted(ctx_id).and_then(|c| {
+                match db.context_has_authority(ctx_id).and_then(|c| {
                     let activated = c && db.binding_activations(ctx_id)?.contains(&cap);
                     Ok((c, activated))
                 }) {
@@ -488,8 +488,8 @@ impl KjDispatcher {
             // back if the write is refused.
             let recorded = {
                 let db = self.kernel_db().lock();
-                db.context_is_converted(ctx_id).and_then(|converted| {
-                    if converted { db.record_binding_revocation(ctx_id, &cap_label(&cap)).map(Some) } else { Ok(None) }
+                db.context_has_authority(ctx_id).and_then(|governed| {
+                    if governed { db.record_binding_revocation(ctx_id, &cap_label(&cap)).map(Some) } else { Ok(None) }
                 })
             };
             match recorded {
@@ -577,7 +577,7 @@ impl KjDispatcher {
                 Ok(Some(table)) => table,
                 Ok(None) => {
                     return KjResult::Err(format!(
-                        "kj binding refresh: context {} has no authority file to refresh from; its performer is not converted",
+                        "kj binding refresh: context {} has no authority file to refresh from",
                         ctx_id.short()
                     ));
                 }
@@ -609,13 +609,13 @@ impl KjDispatcher {
         ))
     }
 
-    /// The gate for `allow` on a converted context, or `None` when its
-    /// performer is not converted. Grants come from the authority file: the
-    /// rc lifecycle may repeat one, a live root may switch on an entry under
-    /// the ceiling, and no one may add anything above it.
+    /// The gate for `allow` on a context governed by `authority.toml`. Grants
+    /// come from the authority file: the rc lifecycle may repeat one, a live
+    /// root may switch on an entry under the ceiling, and no one may add
+    /// anything above it.
     fn converted_widening(&self, caller: &KjCaller, target: ContextId, cap: &Capability) -> Result<Option<ConvertedGate>, String> {
         let db = self.kernel_db().lock();
-        if !db.context_is_converted(target).map_err(|e| format!("kj binding: {e}"))? {
+        if !db.context_has_authority(target).map_err(|e| format!("kj binding: {e}"))? {
             return Ok(None);
         }
         let mut table = db
@@ -818,7 +818,7 @@ fn is_live_root(db: &crate::kernel_db::KernelDb, caller: &KjCaller) -> bool {
     !caller.privileged && db.get_character(caller.inv.actor_id).ok().flatten().is_some_and(|c| c.is_live_root())
 }
 
-pub(crate) fn cap_label(cap: &Capability) -> String {
+pub fn cap_label(cap: &Capability) -> String {
     match cap {
         Capability::Instance(i) => i.as_str().to_string(),
         Capability::Tool { instance, tool } => format!("{}:{}", instance.as_str(), tool),

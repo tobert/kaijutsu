@@ -1,5 +1,1 @@
-# The storyteller's model has no tools: the person's input facades and the
-# editor, as the council seat has. A small model tells a story better with
-# nothing else on the request.
-set -e
-kj binding allow "editor"
+# Grants come from host-only rc/<character>/authority.toml.

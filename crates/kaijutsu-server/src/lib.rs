@@ -3,6 +3,7 @@
 //! SSH + Cap'n Proto server for kaijutsu.
 
 pub mod auth_db;
+pub mod authority_cli;
 pub mod beat;
 pub mod bootstrap;
 pub mod clock;

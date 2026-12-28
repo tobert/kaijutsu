@@ -102,6 +102,11 @@ impl Held {
         // only the model's own calls should reach a reviewer here.
         common::allow_in_shipped_gate(&config, &["kj context create", "kj drive", "kj binding allow", "cd", "pwd"]);
         config.auth_db_path = Some(auth_db_path);
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        let held_auth = "version = 1\n[native]\ngrants = [\n  \"builtin.block:block_read\", \"builtin.file:read\", \"builtin.resources\", \"builtin.tool_search\", \"builtin.kernel_info\", \"builtin.turn\",\n  \"facade:shell\", \"facade:edit_input\", \"facade:submit_input\", \"facade:commit_capture\",\n  \"supervise\", \"drive\", \"drift\"\n]\noptional = [\"builtin.file\", \"builtin.file:glob\"]\n";
+        for name in ["held-performer", "held-reviewer"] {
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, held_auth).unwrap();
+        }
         common::bootstrap_mock(&config, "mock-model").await;
         let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {

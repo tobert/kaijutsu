@@ -1,0 +1,14 @@
+version = 1
+
+[native]
+grants = [
+    "facade:shell_readonly",
+    "facade:edit_input",
+    "facade:submit_input",
+    "facade:commit_capture",
+    "drive",
+    "external.rehearsal_desk:rehearsal_status",
+    "external.rehearsal_desk:chair_set",
+    "external.rehearsal_desk:chair_restore",
+    "builtin.notes:notes",
+]

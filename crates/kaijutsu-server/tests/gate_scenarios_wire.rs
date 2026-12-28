@@ -125,6 +125,14 @@ impl Seat {
         std::fs::create_dir_all(gate_path.parent().unwrap()).unwrap();
         std::fs::write(&gate_path, gate_toml).unwrap();
         config.auth_db_path = Some(auth_db_path);
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        let exec_entry = if host_exec { ", \"exec\"" } else { "" };
+        let seat_auth = format!(
+            "version = 1\n[native]\ngrants = [\n  \"builtin.block\", \"builtin.file:read\", \"builtin.resources\", \"builtin.tool_search\", \"builtin.kernel_info\", \"builtin.tasks\", \"builtin.turn\",\n  \"facade:shell\", \"facade:edit_input\", \"facade:submit_input\", \"facade:commit_capture\",\n  \"supervise\", \"drive\", \"fork\", \"drift\", \"editor\", \"operator\"{exec_entry}\n]\noptional = [\"builtin.file:write\"]\n"
+        );
+        for name in ["seat-performer", "seat-reviewer"] {
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, &seat_auth).unwrap();
+        }
         common::bootstrap_mock(&config, "mock-model").await;
         let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {

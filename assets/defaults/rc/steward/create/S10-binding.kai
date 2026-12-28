@@ -1,7 +1,4 @@
-# The host grants catalog in the character's authority.toml. Do not
-# confer it through an rc script on characters without that file.
+# Grants come from host-only rc/<character>/authority.toml.
+# Loaded tools: the definitions each request carries (docs/tools.md).
 set -e
-kj binding allow "facade:shell"
-kj binding allow "builtin.tool_search"
-kj binding allow "builtin.turn"
 kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.turn:done'

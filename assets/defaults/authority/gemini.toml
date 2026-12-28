@@ -1,0 +1,26 @@
+version = 1
+
+[native]
+grants = [
+    "facade:shell",
+    "facade:edit_input",
+    "facade:submit_input",
+    "facade:commit_capture",
+    "builtin.file",
+    "builtin.tasks",
+    "builtin.tool_search",
+    "drift",
+    "drive",
+    "fork",
+    "editor",
+]
+
+[client]
+grants = [
+    "facade:shell",
+    "builtin.file",
+    "builtin.tool_search",
+    "drift",
+    "drive",
+    "editor",
+]

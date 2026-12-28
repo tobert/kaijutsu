@@ -61,6 +61,23 @@ impl Rig {
         let parent = register_context(&self.d, Some(&format!("{label}-parent")), None, PrincipalId::new());
         let c = caller_with_context(parent);
         give_character(&self.d, &c);
+        // Seed `authority.toml` for the synthetic caller character so
+        // `kj context create` passes universal authority checks.
+        if let Some(name) = self
+            .d
+            .kernel_db()
+            .lock()
+            .get_character(c.inv.principal_id)
+            .ok()
+            .flatten()
+            .map(|ch| ch.name)
+        {
+            let _ = crate::authority_seed::write_authority_file_if_absent(
+                self.root.path(),
+                &name,
+                "version = 1\n[native]\ngrants = [\"*\", \"facade:*\", \"operator\", \"house\", \"admin\", \"fork\", \"drift\", \"drive\", \"transport\"]\n",
+            );
+        }
         self.d.dispatch(&[s("context"), s("create"), s(TEST_PERFORMER), s("--name"), s(label)], &c).await
     }
 
@@ -211,6 +228,8 @@ async fn create_refuses_what_the_kernel_cannot_place_before_writing_body() {
 }
 
 /// Falsified by converting a character that has no file.
+/// Universal `authority.toml`: a character without a file fails closed on
+/// context create instead of falling back to RC scripts.
 #[test]
 fn an_unconverted_character_creates_as_before() {
     crate::on_rc_thread(an_unconverted_character_creates_as_before_body);
@@ -219,10 +238,8 @@ fn an_unconverted_character_creates_as_before() {
 async fn an_unconverted_character_creates_as_before_body() {
     let rig = Rig::new(None).await;
     let r = rig.try_create("plain").await;
-    assert!(r.is_ok(), "{}", r.message());
-    let ctx = rig.d.kernel_db().lock().resolve_context("plain").unwrap();
-    assert!(rig.stored(ctx).allows(&Capability::Fork), "the rc scripts granted it");
-    assert!(!rig.d.kernel_db().lock().character_authority_latched(rig.performer).unwrap());
+    assert!(!r.is_ok(), "missing authority.toml must refuse create: {}", r.message());
+    assert!(r.message().contains("authority.toml"), "{}", r.message());
 }
 
 // ── widening ────────────────────────────────────────────────────────────
@@ -289,11 +306,21 @@ async fn only_a_live_root_turns_on_an_optional_entry_body() {
     let rig = Rig::new(Some(FILE)).await;
     let ctx = rig.create("c1").await;
     let boss = register_context(&rig.d, Some("boss"), None, PrincipalId::new());
+    let admin_caller = performer_caller(&rig.d, boss);
+    let boss_name = {
+        let db = rig.d.kernel_db().lock();
+        let pid = db.get_context(boss).unwrap().unwrap().performer.unwrap();
+        db.get_character(pid).unwrap().unwrap().name
+    };
+    let _ = std::fs::create_dir_all(rig.root.path().join(&boss_name));
+    std::fs::write(
+        rig.root.path().join(&boss_name).join("authority.toml"),
+        "version = 1\n[native]\ngrants = [\"admin\", \"house\"]\n",
+    ).unwrap();
     let mut admin = ContextToolBinding::new();
     admin.grant(Capability::Admin);
     admin.grant(Capability::House);
     rig.d.kernel().broker().set_binding(boss, admin).await.unwrap();
-    let admin_caller = performer_caller(&rig.d, boss);
 
     for cap in ["exec", "house", "fork"] {
         let r = rig.run(&["binding", "allow", cap, &ctx.to_hex()], &admin_caller).await;
@@ -322,18 +349,29 @@ async fn a_revoke_on_a_converted_context_is_recorded_body() {
     let rig = Rig::new(Some(FILE)).await;
     let ctx = rig.create("c1").await;
     let boss = register_context(&rig.d, Some("boss"), None, PrincipalId::new());
+    let boss_caller = performer_caller(&rig.d, boss);
+    let boss_name = {
+        let db = rig.d.kernel_db().lock();
+        let pid = db.get_context(boss).unwrap().unwrap().performer.unwrap();
+        db.get_character(pid).unwrap().unwrap().name
+    };
+    let _ = std::fs::create_dir_all(rig.root.path().join(&boss_name));
+    std::fs::write(
+        rig.root.path().join(&boss_name).join("authority.toml"),
+        "version = 1\n[native]\ngrants = [\"admin\", \"house\"]\n",
+    ).unwrap();
     let mut admin = ContextToolBinding::new();
     admin.grant(Capability::Admin);
     admin.grant(Capability::House);
     rig.d.kernel().broker().set_binding(boss, admin).await.unwrap();
-    let r = rig.run(&["binding", "revoke", "drift", &ctx.to_hex()], &performer_caller(&rig.d, boss)).await;
+    let r = rig.run(&["binding", "revoke", "drift", &ctx.to_hex()], &boss_caller).await;
     assert!(r.is_ok(), "narrowing stays open: {}", r.message());
     assert_eq!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap(), vec![Capability::Drift]);
 
-    let other = Rig::new(None).await;
+    let other = Rig::new(Some(FILE)).await;
     let plain = other.create("plain").await;
     assert!(other.run(&["binding", "revoke", "drift"], &privileged(plain)).await.is_ok());
-    assert!(other.d.kernel_db().lock().binding_revocations(plain).unwrap().is_empty());
+    assert_eq!(other.d.kernel_db().lock().binding_revocations(plain).unwrap(), vec![Capability::Drift]);
 }
 
 // ── refresh and rebind ──────────────────────────────────────────────────
@@ -375,18 +413,19 @@ async fn refresh_rewrites_the_binding_from_the_file_body() {
     assert!(named.is_ok(), "{}", named.message());
 }
 
-/// Falsified by a refresh that treats an unconverted context as converted.
+/// Universal `authority.toml`: refresh refuses when a character has no file.
 #[test]
 fn refresh_refuses_an_unconverted_context() {
     crate::on_rc_thread(refresh_refuses_an_unconverted_context_body);
 }
 
 async fn refresh_refuses_an_unconverted_context_body() {
-    let rig = Rig::new(None).await;
+    let rig = Rig::new(Some(FILE)).await;
     let ctx = rig.create("plain").await;
+    std::fs::remove_file(rig.root.path().join(TEST_PERFORMER).join("authority.toml")).unwrap();
     let r = rig.run(&["binding", "refresh"], &live_root(&rig.d, ctx)).await;
     assert!(matches!(r, KjResult::Err(_)), "{r:?}");
-    assert!(r.message().contains("authority file"), "{}", r.message());
+    assert!(r.message().contains("authority file") || r.message().contains("authority.toml"), "{}", r.message());
 }
 
 /// Falsified by a rebind that replays the create lifecycle for a converted
@@ -465,7 +504,14 @@ async fn a_transaction_may_not_resolve_an_unsettled_authority_file_body() {
     assert!(err.contains("settle"), "{err}");
     assert!(db.get_context(row.context_id).unwrap().is_none());
     db.settle_authority(rig.performer).unwrap();
-    assert!(db.character_authority_latched(rig.performer).unwrap(), "settled outside a transaction, durably");
+    db.settle_authority(rig.performer).unwrap();
+    let latched = db
+        .list_character_authority_states()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.principal_id == rig.performer)
+        .is_some_and(|s| s.authority_latched);
+    assert!(latched, "settled outside a transaction, durably");
     db.in_transaction(|db| {
         insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, supervisor: Some(supervisor) })
     })
@@ -2332,6 +2378,8 @@ async fn a_revoked_scoped_server_cannot_be_read_or_subscribed_body() {
 
 /// A context with no binding is not gated: the broker entry points keep
 /// working for it as they did.
+/// Universal `authority.toml`: an unbound context with no authority ceiling
+/// is refused resource access (the open-resource fallback is removed).
 #[test]
 fn an_unbound_context_keeps_its_resource_access() {
     crate::on_rc_thread(an_unbound_context_keeps_its_resource_access_body);
@@ -2347,11 +2395,11 @@ async fn an_unbound_context_keeps_its_resource_access_body() {
     let feed = Feed::new(id.clone());
     broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
     assert!(broker.binding(&ctx).await.is_none(), "no binding");
-    subscribe(&rig, ctx, &id).await.expect("an unbound context subscribes");
+    assert!(subscribe(&rig, ctx, &id).await.is_err(), "unbound context without ceiling cannot subscribe");
     let mut call = crate::mcp::CallContext::test();
     call.inv.context_id = Some(ctx);
-    broker.read_resource(&id, FEED_URI, &call).await.expect("and reads");
-    broker.list_resources(&id, &call).await.expect("and lists");
+    assert!(broker.read_resource(&id, FEED_URI, &call).await.is_err(), "read refused");
+    assert!(broker.list_resources(&id, &call).await.is_err(), "list refused");
 }
 
 /// Falsified by a basis check that does not know a context's own scoped
@@ -2384,27 +2432,25 @@ async fn plain_feed(rig: &Rig, id: &str) -> (InstanceId, Arc<Feed>) {
     (id, feed)
 }
 
-/// Resource access is the authority layer's: an unconverted context whose
-/// binding does not list an instance (and that no file bounds) still reads,
-/// subscribes and receives updates.
+/// Universal `authority.toml`: removing a character's authority file fails
+/// closed on resource access instead of falling back to open access.
 #[test]
 fn an_unconverted_context_keeps_access_to_an_instance_it_does_not_list() {
     crate::on_rc_thread(an_unconverted_context_keeps_access_to_an_instance_it_does_not_list_body);
 }
 
 async fn an_unconverted_context_keeps_access_to_an_instance_it_does_not_list_body() {
-    let rig = Rig::new(None).await;
+    let rig = Rig::new(Some(FILE_RESOURCES)).await;
     let ctx = rig.create("plain").await;
-    let (id, feed) = plain_feed(&rig, "ext.plain").await;
-    assert!(!rig.effective(ctx).await.is_allowed(&id), "its stored grants do not list the instance");
-    subscribe(&rig, ctx, &id).await.expect("so it still subscribes");
+    let (id, _feed) = plain_feed(&rig, "ext.plain").await;
+    std::fs::remove_file(rig.root.path().join(TEST_PERFORMER).join("authority.toml")).unwrap();
+    assert!(!rig.effective(ctx).await.is_allowed(&id));
+    assert!(subscribe(&rig, ctx, &id).await.is_err(), "missing authority.toml denies subscribe");
     let mut call = crate::mcp::CallContext::test();
     call.inv.context_id = Some(ctx);
     let broker = rig.d.kernel().broker().clone();
-    broker.read_resource(&id, FEED_URI, &call).await.expect("and reads");
-    broker.list_resources(&id, &call).await.expect("and lists");
-    feed.updated();
-    wait_for(&rig, ctx, "the update", |r| r.updates == 1).await;
+    assert!(broker.read_resource(&id, FEED_URI, &call).await.is_err(), "read refused");
+    assert!(broker.list_resources(&id, &call).await.is_err(), "list refused");
 }
 
 /// A converted context whose ceiling permits an instance its stored grants
@@ -2750,10 +2796,15 @@ fn music_authorities_are_not_granted_by_default() {
 }
 
 async fn music_authorities_are_not_granted_by_default_body() {
-    let plain = Rig::new(None).await;
-    let plain_ctx = plain.create("plain").await;
-    let b = plain.effective(plain_ctx).await;
-    assert!(!b.allows(&Capability::Listen) && !b.allows(&Capability::Render), "no default music grants: {:?}", b.capabilities());
+    for (name, body) in crate::authority_seed::authority_templates() {
+        let parsed = crate::authority::parse(body).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
+        if let Some(native) = parsed.native {
+            assert!(!native.grants.allows(&Capability::Listen) && !native.grants.allows(&Capability::Render), "{name} native grants music by default");
+        }
+        if let Some(client) = parsed.client {
+            assert!(!client.grants.allows(&Capability::Listen) && !client.grants.allows(&Capability::Render), "{name} client grants music by default");
+        }
+    }
 
     let converted = Rig::new(Some(FILE)).await;
     let ctx = converted.create("converted").await;
@@ -2898,6 +2949,11 @@ async fn music_broker_shell_matrix_allow_deny_body() {
         })
         .unwrap();
     }
+    std::fs::create_dir_all(rig.root.path().join("music-plain")).unwrap();
+    std::fs::write(
+        rig.root.path().join("music-plain").join("authority.toml"),
+        "version = 1\n[native]\ngrants = [\"facade:shell\"]\n",
+    ).unwrap();
     let plain = register_context(&rig.d, Some("broker-none"), None, plain_principal);
     rig.d.kernel_db().lock().update_performer(plain, Some(plain_principal)).unwrap();
     rig.d.kernel_db().lock().set_context_supervisor(plain, Some(listener)).unwrap();
@@ -3059,6 +3115,19 @@ async fn mutating_verbs_refuse_a_context_without_their_capability() {
         .await
         .unwrap();
     let ctx = register_context(&d, Some("narrow"), None, PrincipalId::new());
+    // Confirmed, so a latch cannot answer before the capability check.
+    let narrow = KjCaller { confirmed: true, ..performer_caller(&d, ctx) };
+    let narrow_name = {
+        let db = d.kernel_db().lock();
+        let pid = db.get_context(ctx).unwrap().unwrap().performer.unwrap();
+        db.get_character(pid).unwrap().unwrap().name
+    };
+    let rc_root = d.kernel().vfs().resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT)).unwrap();
+    std::fs::create_dir_all(rc_root.join(&narrow_name)).unwrap();
+    std::fs::write(
+        rc_root.join(&narrow_name).join("authority.toml"),
+        "version = 1\n[native]\ngrants = [\"builtin.file\", \"house\"]\n",
+    ).unwrap();
     d.drift_router().write().set_state(ctx, kaijutsu_types::ContextState::Staging).unwrap();
     // `house` lists the administration verbs; it grants none of their writes.
     let mut binding = ContextToolBinding::with_instances(vec![crate::mcp::InstanceId::new("builtin.file")]);
@@ -3068,8 +3137,6 @@ async fn mutating_verbs_refuse_a_context_without_their_capability() {
         .set_binding(ctx, binding)
         .await
         .unwrap();
-    // Confirmed, so a latch cannot answer before the capability check.
-    let narrow = KjCaller { confirmed: true, ..performer_caller(&d, ctx) };
     let person = privileged(ctx);
     let argv = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
     for setup in ["preset save kept", "workspace create kept --path /work/kept"] {
@@ -3151,4 +3218,53 @@ async fn show_reports_unreadable_activations_body() {
         .unwrap();
     let r = rig.run(&["binding", "show"], &privileged(ctx)).await;
     assert!(matches!(&r, KjResult::Err(m) if m.contains("activat")), "{r:?}");
+}
+
+/// Papercut (a): `require_cap` on an empty binding names `authority.toml`,
+/// character, and placement instead of blaming RC create scripts.
+#[test]
+fn empty_binding_require_cap_names_authority_file_character_and_placement() {
+    crate::on_rc_thread(empty_binding_require_cap_names_authority_file_character_and_placement_body);
+}
+
+async fn empty_binding_require_cap_names_authority_file_character_and_placement_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let r = rig.run(&["binding", "reset"], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let performer_caller = KjCaller::new(crate::invocation::Invocation::new(
+        rig.performer,
+        Some(ctx),
+        kaijutsu_types::SessionId::new(),
+    ));
+    let err = rig.d.require_cap(&performer_caller, Capability::Fork, "fork").unwrap_err();
+    let msg = err.message();
+    assert!(msg.contains("authority.toml"), "expected authority.toml in error: {msg}");
+    assert!(msg.contains(TEST_PERFORMER), "expected character name in error: {msg}");
+    assert!(msg.contains("native"), "expected placement in error: {msg}");
+    assert!(!msg.contains("rc create lifecycle"), "must not blame rc create lifecycle: {msg}");
+}
+
+/// Cross-context `context.<hex>.*` MCP resource reads are refused even when a
+/// context has no stored binding and no authority ceiling.
+#[test]
+fn cross_context_scoped_mcp_resource_read_is_refused() {
+    crate::on_rc_thread(cross_context_scoped_mcp_resource_read_is_refused_body);
+}
+
+async fn cross_context_scoped_mcp_resource_read_is_refused_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let owner_ctx = rig.create("owner").await;
+    let other_ctx = rig.create("other").await;
+    let scoped = crate::mcp::context_servers::context_instance_id(owner_ctx, "secret");
+    let broker = rig.d.kernel().broker();
+    broker
+        .register_silently(Feed::new(scoped.clone()), crate::mcp::InstancePolicy::default())
+        .await
+        .unwrap();
+    // Clear `other_ctx` binding so it is empty/unbound.
+    let _ = broker.clear_binding(&other_ctx).await;
+    let call = crate::mcp::CallContext::new(PrincipalId::new(), other_ctx, kaijutsu_types::SessionId::new(), kaijutsu_types::KernelId::new());
+    let err = broker.read_resource(&scoped, FEED_URI, &call).await.unwrap_err();
+    assert!(err.to_string().contains("not available") || err.to_string().contains("not permitted") || err.to_string().contains("denied"), "{err}");
 }

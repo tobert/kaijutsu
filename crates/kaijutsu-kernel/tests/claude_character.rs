@@ -78,6 +78,8 @@ async fn harness(with_authority: bool) -> Harness {
     let rc_dir = tmp.path().join("rc");
     std::fs::create_dir_all(&rc_dir).expect("create rc dir");
     ensure_rc_seed_files(&rc_dir).expect("seed rc files");
+    kaijutsu_kernel::authority_seed::seed_shipped_authority_files(&rc_dir, None)
+        .expect("seed authority templates");
 
     if with_authority {
         db.lock().set_authority(Arc::new(AuthorityService::with_root(&rc_dir)));
@@ -426,7 +428,11 @@ fn claude_host_authority_file_admits_both_placements_and_optional_house() {
             let operator = h.dispatcher.dispatch(&argv(&["binding", "allow", "operator", &native_hex]), &root_caller).await;
             assert!(!operator.is_ok(), "operator is above the file");
 
-            // A file narrower than S10 fails the create loudly, naming the entry.
+            // A file narrower than an rc script fails the create loudly, naming the entry.
+            std::fs::write(
+                h.rc_dir.join("claude/create/S10-binding.kai"),
+                "set -e\nkj binding allow \"transport\"\n",
+            ).unwrap();
             std::fs::write(h.rc_dir.join("claude/authority.toml"), HOST_AUTHORITY_TOML.replacen("  \"transport\",\n", "", 1)).unwrap();
             let narrow = h
                 .dispatcher

@@ -1,6 +1,4 @@
-# assistant: the fleet-coordination context's loadout, matching companion.
-set -e
-kj binding allow "facade:shell"
-kj binding allow "editor"
+# Grants come from host-only rc/<character>/authority.toml.
 # Loaded tools: the definitions each request carries (docs/tools.md).
+set -e
 kj tool load 'builtin.shell:shell'

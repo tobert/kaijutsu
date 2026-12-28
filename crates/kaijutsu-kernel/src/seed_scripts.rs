@@ -889,8 +889,12 @@ mod tests {
     fn steward_ships_on_demand_without_a_catalog_grant_in_rc() {
         assert!(shipped_characters().contains(&"steward"));
         let binding = seed_body("/config/rc/steward/create/S10-binding.kai").unwrap();
-        assert_eq!(binding.lines().filter_map(|line| line.strip_prefix("kj binding allow ")).collect::<Vec<_>>(),
-            ["\"facade:shell\"", "\"builtin.tool_search\"", "\"builtin.turn\""]);
+        assert!(!binding.contains("kj binding allow"), "steward grants live in authority.toml: {binding}");
+        let auth = crate::authority_seed::authority_template("steward").unwrap();
+        for grant in ["facade:shell", "builtin.tool_search", "builtin.turn"] {
+            assert!(auth.contains(&format!("\"{grant}\"")), "steward.toml grants {grant}: {auth}");
+        }
+        assert!(!auth.contains("\"catalog\""), "steward.toml ships without catalog: {auth}");
         for script in ["S11-person-input", "S16-handoff", "S18-arrival", "S20-cache", "S25-datetime",
             "S35-orient", "S36-house-rules", "S45-shell-guard", "S46-commit-guard", "S50-council-seats"] {
             let link = seed_body(&format!("/config/rc/steward/create/{script}.kai")).unwrap();
@@ -934,6 +938,8 @@ mod tests {
             assert_eq!(seed_body(path).unwrap().trim(), target, "{path}");
         }
         let binding = seed_body("/config/rc/reviewer/create/S10-binding.kai").unwrap();
+        assert!(!binding.contains("kj binding allow"), "reviewer grants live in authority.toml: {binding}");
+        let auth = crate::authority_seed::authority_template("reviewer").unwrap();
         for granted in [
             "facade:shell",
             "builtin.file:read",
@@ -946,8 +952,8 @@ mod tests {
             "exec",
         ] {
             assert!(
-                binding.contains(&format!("kj binding allow \"{granted}\"\n")),
-                "reviewer grants {granted}"
+                auth.contains(&format!("\"{granted}\"")),
+                "reviewer.toml grants {granted}: {auth}"
             );
         }
         for denied in [
@@ -960,8 +966,8 @@ mod tests {
             "\"system\"",
         ] {
             assert!(
-                !binding.contains(&format!("kj binding allow \"{denied}\"")),
-                "reviewer must not grant {denied}"
+                !auth.contains(denied),
+                "reviewer.toml must not grant {denied}: {auth}"
             );
         }
         let loaded: String = binding
@@ -996,15 +1002,9 @@ mod tests {
         assert!(NON_CHARACTER_RC_DIRS.contains(&"collaborator"));
         let path = "/config/rc/collaborator/create/S10-binding.kai";
         let body = seed_body(path).expect("collaborator binding seed");
-        assert_eq!(
-            body.lines().collect::<Vec<_>>(),
-            [
-                "set -e",
-                "kj binding allow \"facade:edit_input\"",
-                "kj binding allow \"facade:submit_input\"",
-            ],
-            "the binding allows only the two person input facades"
-        );
+        assert!(!body.contains("kj binding allow"), "collaborator grants live in authority.toml: {body}");
+        let auth = crate::authority_seed::authority_template("collaborator").unwrap();
+        assert!(auth.contains("\"facade:edit_input\"") && auth.contains("\"facade:submit_input\""), "{auth}");
         assert!(seed_files().iter().any(|(p, _)| p == path));
 
         let dir = tempfile::tempdir().expect("tmpdir");
@@ -1596,19 +1596,15 @@ mod tests {
             let Some(&body) = by_path.get(binding_path.as_str()) else {
                 continue; // no binding at all: no grant, nothing to score
             };
-            // Follow one level of link — the init.d composition every
-            // per-type binding actually uses — to the body that carries the
-            // real grants.
-            let resolved = match seed_link_target(&binding_path, body, &known) {
-                Some(target) => {
-                    let canonical = canonical_link_target(&binding_path, &target);
-                    match by_path.get(canonical.as_str()) {
-                        Some(&b) => b,
-                        None => continue, // dangling link: covered elsewhere
+            let resolved = crate::authority_seed::authority_template(ty).unwrap_or_else(|| {
+                match seed_link_target(&binding_path, body, &known) {
+                    Some(target) => {
+                        let canonical = canonical_link_target(&binding_path, &target);
+                        by_path.get(canonical.as_str()).copied().unwrap_or(body)
                     }
+                    None => body,
                 }
-                None => body,
-            };
+            });
             let grants_exec = EXEC_GRANTS.iter().any(|g| resolved.contains(g));
             for script in ["S45-shell-guard.kai", "S46-commit-guard.kai"] {
                 let guard = format!("{RC_VFS_ROOT}/{ty}/create/{script}");
@@ -1715,15 +1711,15 @@ mod tests {
         }
     }
 
-    /// The person and banto directories carry their bindings.
+    /// The person and banto directories carry their bindings in `authority.toml`.
     #[test]
     fn the_person_and_banto_directories_bind() {
-        let person = seed_body("/config/rc/person/create/S10-binding.kai").expect("person binding");
-        let banto = seed_body("/config/rc/banto/create/S10-binding.kai").expect("banto binding");
+        let person = crate::authority_seed::authority_template("person").expect("person authority.toml");
+        let banto = crate::authority_seed::authority_template("banto").expect("banto authority.toml");
         for grant in ["admin", "house", "operator", "system", "exec", "facade:shell"] {
-            let line = format!("kj binding allow \"{grant}\"\n");
-            assert!(person.contains(&line), "person grants {grant}");
-            assert!(!banto.contains(&line) || grant == "facade:shell", "banto grants {grant}");
+            let token = format!("\"{grant}\"");
+            assert!(person.contains(&token), "person.toml grants {grant}");
+            assert!(!banto.contains(&token) || grant == "facade:shell", "banto.toml grants {grant}");
         }
         let shared_input = seed_body("/config/rc/lib/create/S11-person-input.kai").expect("shared person input");
         assert!(shared_input.contains("kj binding allow \"facade:submit_input\"\n"));
@@ -1736,8 +1732,8 @@ mod tests {
                 assert_eq!(link.trim(), "/config/rc/lib/create/S11-person-input.kai");
             }
         }
-        assert!(banto.contains("kj binding allow \"drive\"\n"), "banto drives the contexts it starts");
-        assert!(!person.contains("kj binding allow \"drive\"\n"), "a person refuses drives");
+        assert!(banto.contains("\"drive\""), "banto.toml drives the contexts it starts");
+        assert!(!person.contains("\"drive\""), "a person refuses drives");
         for script in ["S05-env.kai", "S16-handoff.kai", "S17-predecessor.kai", "S20-cache.kai", "S25-datetime.kai",
                        "S45-shell-guard.kai", "S50-council-seats.kai"] {
             assert!(seed_body(&format!("/config/rc/banto/create/{script}")).is_some(), "banto/create/{script}");

@@ -198,6 +198,59 @@ pub async fn bootstrap(config: &SshServerConfig, opts: &BootstrapOptions) -> Res
         crate::init::init_root(&kernel_db, &auth_db, &opts.root, &opts.root_key, opts.key_comment.as_deref())?;
     }
 
+    // On a fresh rc tree, seed the rc scripts first so writing host-only
+    // authority.toml does not make the tree look non-empty and skip rc seeding.
+    let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+    let rc_empty = !rc_root.exists()
+        || std::fs::read_dir(&rc_root)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+    if rc_empty {
+        kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(&rc_root)
+            .map_err(|e| format!("seed rc files under {}: {e}", rc_root.display()))?;
+    }
+    // Seed missing host-only authority.toml templates ONLY for never-latched
+    // characters (never overwriting existing files or seeding over a missing
+    // already-latched character).
+    let latched_missing_notes = {
+        let db = KernelDb::open(data_dir.join("kernel.db"))
+            .map_err(|e| format!("open {}: {e}", data_dir.join("kernel.db").display()))?;
+        let states = db
+            .list_character_authority_states()
+            .map_err(|e| format!("list character authority states: {e}"))?;
+        let latched: std::collections::HashSet<String> = states
+            .into_iter()
+            .filter(|s| s.authority_latched)
+            .map(|s| s.name)
+            .collect();
+        let service = kaijutsu_kernel::authority::AuthorityService::with_root(&rc_root);
+        let mut notes = Vec::new();
+        for (name, body) in kaijutsu_kernel::authority_seed::authority_templates() {
+            if latched.contains(name) {
+                if matches!(service.load(name), Ok(None)) {
+                    notes.push(format!(
+                        "rc/{name}/authority.toml is missing and '{name}' is already latched; bootstrap refused to reseed it — restore the file manually"
+                    ));
+                }
+                continue;
+            }
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, body)
+                .map_err(|e| format!("seed rc/{name}/authority.toml: {e}"))?;
+        }
+        if latched.contains(&opts.root) {
+            if matches!(service.load(&opts.root), Ok(None)) {
+                notes.push(format!(
+                    "rc/{}/authority.toml is missing and '{}' is already latched; bootstrap refused to reseed it — restore the file manually",
+                    opts.root, opts.root
+                ));
+            }
+        } else if let Some(person_body) = kaijutsu_kernel::authority_seed::authority_template("person") {
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &opts.root, person_body)
+                .map_err(|e| format!("seed rc/{}/authority.toml: {e}", opts.root))?;
+        }
+        notes
+    };
+
     let shared = crate::rpc::create_shared_kernel(
         config.config_dir.as_deref(),
         &config.config_mounts,
@@ -210,7 +263,10 @@ pub async fn bootstrap(config: &SshServerConfig, opts: &BootstrapOptions) -> Res
     shared.kernel.refuse_holds(OFFLINE_HOLD_REFUSAL);
 
     let result = match resolve_caller(&shared, Some(&opts.root), None) {
-        Ok(caller) => run_plan(&shared, &caller, opts).await,
+        Ok(caller) => run_plan(&shared, &caller, opts).await.map(|mut report| {
+            report.notes.extend(latched_missing_notes);
+            report
+        }),
         Err(e) => Err(e),
     };
     // Settle either way. A verb's refusal is the error to report; a settle

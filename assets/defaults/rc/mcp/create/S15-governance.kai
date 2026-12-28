@@ -1,27 +1,2 @@
-# mcp: producer / orchestrator governance grants.
-#
-# The `mcp` rc directory is where most orchestration / producer work happens —
-# Claude Code drives kaijutsu over MCP (cheap on the Anthropic subscription),
-# while kaijutsu itself runs local / cheaper models to keep API spend down. That
-# producer role iterates on the kernel's own config-as-code, so it
-# holds the config governance cap *on top of* the broad loadout composed in
-# by S10 (the shared `lib` binding: "*", facade:*, drive/fork/drift/transport/
-# operator). Every /config tree is read-only to the producer's file tools;
-# it changes rc scripts through `kj rc add`/`rm` (house), and a person grants
-# it other /config paths in the host-only rc/<character>/config-writes.toml.
-#
-# config-write is deny-by-default and NOT implied by "*": a broad role must not
-# be able to swap which model runs by accident. Granting it here is the
-# explicit, intentional opt-in for the producer voice.
-set -e
-kj binding allow "config-write"  # kj backend/character slot/alias (which model runs),
-                                 # kj hook add/remove, kj mcp reload
-kj binding allow "system"        # kj system ps/status, and the stopping verbs
-
-# `system` is here and NOT in the shared lib binding on purpose. It is the
-# authority to see and stop the instrument, which a seat doing ordinary work
-# (coder, musician) has no business holding -- it drifts the question instead.
-# The producer seat holds it because it is the OUTSIDE hand: after a seppuku
-# the kernel returns quiesced, kaijutsu's own agents must not bring it back,
-# and a human or an external agent over MCP must be able to
-# (docs/character-authority.md).
+# Grants live in host-only rc/mcp/authority.toml (`config-write`, `system`,
+# and the shared broad loadout). Do not grant capabilities from rc scripts.

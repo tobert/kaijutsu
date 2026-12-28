@@ -7,6 +7,17 @@ use super::contexts::CONTEXT_COLS;
 /// (`console_assist`); `insert_character` refuses them.
 pub(super) const INTERNAL_ACTOR_PREFIX: &str = "assist.";
 
+/// One live character's authority metadata for offline `authority check` and
+/// `authority seed` commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharacterAuthorityState {
+    pub principal_id: PrincipalId,
+    pub name: String,
+    pub rc_dir: Option<String>,
+    pub root: bool,
+    pub authority_latched: bool,
+}
+
 /// A character's sheet — the persistent someone `name` resolves to. The
 /// principal is the character's key (`docs/character.md`, "Character =
 /// principal + sheet"): no distinct id type, `principal_id` is immutable,
@@ -509,26 +520,42 @@ impl KernelDb {
         self.authority.as_ref().map_or(Ok(false), |service| service.file_present(name))
     }
 
-    /// Whether the kernel has loaded this character's authority file.
-    pub fn character_authority_latched(&self, principal_id: PrincipalId) -> KernelDbResult<bool> {
-        let flag: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT authority_latched FROM characters WHERE principal_id = ?1",
-                params![blob_param(principal_id.as_bytes())],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match flag {
-            Some(v) => Ok(v != 0),
-            None => Err(KernelDbError::NotFound(format!("character {}", principal_id.short()))),
-        }
+    /// Snapshot of every live non-internal character's authority metadata for
+    /// offline `authority check` and `authority seed` administration.
+    /// Internal actors (`assist.*`, bounded to `console_assist`) have no
+    /// host `authority.toml` and are excluded.
+    pub fn list_character_authority_states(&self) -> KernelDbResult<Vec<CharacterAuthorityState>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT principal_id, name, rc_dir, root, authority_latched \
+             FROM characters \
+             WHERE retired_at IS NULL \
+               AND principal_id NOT IN (SELECT principal_id FROM internal_actors) \
+             ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let pid_bytes: Vec<u8> = row.get(0)?;
+            let principal_id = PrincipalId::try_from_slice(&pid_bytes)
+                .ok_or_else(|| rusqlite::Error::InvalidColumnType(0, "principal_id".into(), rusqlite::types::Type::Blob))?;
+            Ok(CharacterAuthorityState {
+                principal_id,
+                name: row.get(1)?,
+                rc_dir: row.get(2)?,
+                root: row.get::<_, i64>(3)? != 0,
+                authority_latched: row.get::<_, i64>(4)? != 0,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Record that the character's authority file was loaded. One-way: no
     /// function clears it, so a deleted file cannot restore rc grants.
+    /// Guarded with `WHERE authority_latched = 0` so repeat reads do not write.
     pub fn latch_character_authority(&self, principal_id: PrincipalId) -> KernelDbResult<()> {
-        self.set_character_column("authority_latched", principal_id, Some(1i64))
+        self.conn.execute(
+            "UPDATE characters SET authority_latched = 1 WHERE principal_id = ?1 AND authority_latched = 0",
+            params![blob_param(principal_id.as_bytes())],
+        )?;
+        Ok(())
     }
 
     /// The character's default guardian character, if one is bound.

@@ -8,9 +8,31 @@ use crate::support;
 use kaijutsu_types::PrincipalId;
 
 async fn start(dir: &std::path::Path) -> Result<kaijutsu_server::SharedKernel, capnp::Error> {
+    let mounts = kaijutsu_server::config_mounts::ConfigMounts::new(dir.join("config"));
+    let rc_root = mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+    if kaijutsu_kernel::KernelDb::open(dir.join("kernel.db"))
+        .ok()
+        .and_then(|db| db.list_characters(false).ok())
+        .is_some_and(|chars| chars.iter().any(|c| c.root))
+    {
+        let _ = kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(&rc_root);
+        let root_names: Vec<String> = kaijutsu_kernel::KernelDb::open(dir.join("kernel.db"))
+            .unwrap()
+            .list_characters(false)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.root)
+            .map(|c| c.name)
+            .collect();
+        for name in root_names {
+            if let Some(person) = kaijutsu_kernel::authority_seed::authority_template("person") {
+                let _ = kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &name, person);
+            }
+        }
+    }
     kaijutsu_server::rpc::create_shared_kernel(
         None,
-        &kaijutsu_server::config_mounts::ConfigMounts::new(dir.join("config")),
+        &mounts,
         Some(dir),
         &[],
         &[],

@@ -1,0 +1,35 @@
+version = 1
+
+[native]
+grants = [
+    "*",
+    "facade:*",
+    "drive",
+    "fork",
+    "drift",
+    "transport",
+    "operator",
+    "house",
+    "exec",
+    "editor",
+    "config-write",
+    "system",
+    "context-servers",
+]
+
+[client]
+grants = [
+    "*",
+    "facade:*",
+    "drive",
+    "fork",
+    "drift",
+    "transport",
+    "operator",
+    "house",
+    "exec",
+    "editor",
+    "config-write",
+    "system",
+    "context-servers",
+]

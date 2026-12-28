@@ -502,18 +502,45 @@ impl KjDispatcher {
             if let Some((backend, model_id)) = &model {
                 message.push_str(&format!(" with model {backend}/{model_id}"));
             }
+            let rc_name = row.rc_dir.as_deref().unwrap_or("");
+            let differs_from_rc = !rc_name.is_empty() && rc_name != name;
             if let Some(template) = &template {
                 match self.kernel_db().lock().character_authority_file_present(&template.name) {
                     Ok(true) => message.push_str(&format!(
-                        "\nnote: host-only authority.toml on {:?} was not copied", template.name
+                        "\nnote: host-only authority.toml on {:?} was not copied; create rc/{name}/authority.toml before starting its first context",
+                        template.name
                     )),
-                    Ok(false) => {}
+                    Ok(false) => message.push_str(&format!(
+                        "\nnote: create rc/{name}/authority.toml before starting its first context"
+                    )),
                     Err(_) => message.push_str(&format!(
-                        "\nnote: could not check host-only authority.toml on {:?}; no authority file was copied", template.name
+                        "\nnote: could not check host-only authority.toml on {:?}; no authority file was copied — create rc/{name}/authority.toml before starting its first context",
+                        template.name
+                    )),
+                }
+            } else if differs_from_rc {
+                match self.kernel_db().lock().character_authority_file_present(name) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => message.push_str(&format!(
+                        "\nnote: authority follows the character name, not rc_dir '{rc_name}'; create rc/{name}/authority.toml before starting its first context"
                     )),
                 }
             }
             return KjResult::ok_with_data(message, character_to_json(&row));
+        }
+        // Copy shipped `person.toml` to `<rc_root>/<name>/authority.toml` if
+        // absent, matching `kaijutsu-server init`.
+        if let Some(rc_root) = self
+            .kernel()
+            .vfs()
+            .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+            && let Some(person_template) = crate::authority_seed::authority_template("person")
+        {
+            if let Err(e) = crate::authority_seed::write_authority_file_if_absent(&rc_root, name, person_template) {
+                return KjResult::Err(format!(
+                    "kj character create: created {name} as a root, but could not seed rc/{name}/authority.toml: {e}"
+                ));
+            }
         }
         let root_ctx = match self.ensure_root_context(row.principal_id, caller).await {
             Ok(ctx) => ctx,
@@ -675,12 +702,14 @@ impl KjDispatcher {
         Ok(())
     }
 
-    /// Verify a root context has a usable loadout, rebinding once if not (boot fails otherwise).
+    /// Verify a root context has a usable loadout, realizing from
+    /// `authority.toml` once if not (boot fails otherwise; never runs RC create
+    /// scripts).
     async fn rebind_root_context_if_unbound(
         &self,
         character: &CharacterRow,
         ctx: ContextId,
-        caller: &KjCaller,
+        _caller: &KjCaller,
     ) -> Result<(), String> {
         match self.has_usable_loadout(ctx) {
             Ok(true) => return Ok(()),
@@ -700,58 +729,70 @@ impl KjDispatcher {
             character = %character.name,
             character_id = %character.principal_id.short(),
             context = %ctx.short(),
-            rc_dir = character.rc_dir.as_deref().unwrap_or("(none)"),
-            "root context has no usable loadout at boot — rebinding via the rc create lifecycle",
+            "root context has no usable loadout at boot — realizing from rc/{}/authority.toml",
+            character.name,
         );
 
-        let (row, admission) = {
+        let realized = {
             let db = self.kernel_db().lock();
-            let row = db.get_context(ctx).map_err(|e| e.to_string())?.ok_or_else(|| {
-                format!(
-                    "root character '{}' root context {} not found",
-                    character.name,
-                    ctx.short()
-                )
-            })?;
-            let admission = crate::runtime::admission::ContextAdmission::acquire(&db, ctx)
-                .map_err(|e| e.to_string())?;
-            (row, admission)
+            db.settle_authority(character.principal_id)
+                .map_err(|e| format!("root character '{}' root context {}: {e}", character.name, ctx.short()))?;
+            let table = db
+                .context_authority_table(ctx)
+                .map_err(|e| format!("root character '{}' root context {}: {e}", character.name, ctx.short()))?
+                .ok_or_else(|| {
+                    format!(
+                        "root character '{}' root context {}: missing authority table in rc/{}/authority.toml",
+                        character.name,
+                        ctx.short(),
+                        character.name
+                    )
+                })?;
+            let binding = db
+                .realized_binding(ctx, &table)
+                .map_err(|e| format!("root character '{}' root context {}: {e}", character.name, ctx.short()))?;
+            (binding, table.grants)
         };
-        let rc_caller = root_lifecycle_caller(caller, character.principal_id, ctx);
-        let outcome = self.rebind_loadout(ctx, row.forked_from, &admission, &rc_caller).await;
-        if matches!(outcome, Ok(true)) {
-            // Boot continues: the context has a binding. Say loudly that its turns will refuse.
-            match self.bound_with_nothing_loaded(ctx, character.principal_id).await {
-                Ok(None) => {}
-                Ok(Some(n)) => tracing::warn!(
-                    character = %character.name,
-                    context = %ctx.short(),
-                    "root context is bound to {n} tools with none loaded after the boot rebind; \
-                     every turn will refuse until its rc create lifecycle's `kj tool load` lines work \
-                     or `kj tool load -c` is run",
-                ),
-                Err(e) => tracing::warn!(
-                    character = %character.name,
-                    context = %ctx.short(),
-                    "could not read which tools the root context has loaded after the boot rebind: {e}",
-                ),
+        self.kernel()
+            .broker()
+            .set_binding_with_basis(ctx, realized.0, &realized.1)
+            .await
+            .map_err(|e| format!("root character '{}' root context {}: {e}", character.name, ctx.short()))?;
+
+        match self.has_usable_loadout(ctx) {
+            Ok(true) => {
+                match self.bound_with_nothing_loaded(ctx, character.principal_id).await {
+                    Ok(None) => {}
+                    Ok(Some(n)) => tracing::warn!(
+                        character = %character.name,
+                        context = %ctx.short(),
+                        "root context is bound to {n} tools with none loaded after realizing from \
+                         rc/{}/authority.toml; every turn will refuse until `kj tool load -c` is run",
+                        character.name,
+                    ),
+                    Err(e) => tracing::warn!(
+                        character = %character.name,
+                        context = %ctx.short(),
+                        "could not read which tools the root context has loaded after boot rebind: {e}",
+                    ),
+                }
+                Ok(())
             }
-            return Ok(());
+            Ok(false) => Err(format!(
+                "root character '{}' root context {} still has no usable loadout after realizing from \
+                 rc/{}/authority.toml (placement native). Check that file's [native] grants and restart.",
+                character.name,
+                ctx.short(),
+                character.name,
+            )),
+            Err(e) => Err(format!(
+                "root character '{}' root context {}: could not confirm loadout after realizing from \
+                 rc/{}/authority.toml: {e}",
+                character.name,
+                ctx.short(),
+                character.name,
+            )),
         }
-        let detail = match &outcome {
-            Err(e) => format!(": {e}"),
-            _ => String::new(),
-        };
-        let expected = match character.rc_dir.as_deref() {
-            Some(dir) => format!("Expected rc bucket /config/rc/{dir}/create — restore it (e.g. `kaijutsu-server rc reseed`)"),
-            None => format!("{} names no rc directory — set one with `kj character set '{}' --rc '<dir>'`", character.name, character.name),
-        };
-        Err(format!(
-            "root character '{}' root context {} still has no usable loadout after rebinding \
-             at boot{detail}. {expected} and restart.",
-            character.name,
-            ctx.short()
-        ))
     }
 
     /// Get, adopt (`mcp/<name>`), or create a live root character's MCP hub context.
@@ -1941,21 +1982,35 @@ mod tests {
     async fn create_from_notes_only_the_templates_current_host_file() {
         use crate::kj::authority_tests::{FILE, Rig};
         let rig = Rig::new(None).await;
-        let note = format!("note: host-only authority.toml on \"{TEST_PERFORMER}\" was not copied");
+        let is_latched = |pid: PrincipalId| {
+            rig.d
+                .kernel_db()
+                .lock()
+                .list_character_authority_states()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.principal_id == pid)
+                .is_some_and(|s| s.authority_latched)
+        };
         for (name, contents) in [("copy", FILE), ("other", "not valid toml")] {
             rig.write(contents);
             let result = rig.run(&["character", "create", "--from", &rig.performer.short(), name], &test_caller()).await;
             assert!(result.is_ok(), "{result:?}");
-            assert_eq!(result.message().lines().nth(1), Some(note.as_str()));
+            let note = result.message().lines().nth(1).unwrap_or("").to_string();
+            assert!(
+                note.contains(&format!("host-only authority.toml on \"{TEST_PERFORMER}\" was not copied"))
+                    && note.contains(&format!("rc/{name}/authority.toml")),
+                "{note}"
+            );
             assert!(!rig.root.path().join(name).join("authority.toml").exists());
             let copy = sheet(&rig.d, name);
-            assert!(!rig.d.kernel_db().lock().character_authority_latched(copy.principal_id).unwrap());
+            assert!(!is_latched(copy.principal_id));
         }
-        assert!(!rig.d.kernel_db().lock().character_authority_latched(rig.performer).unwrap());
+        assert!(!is_latched(rig.performer));
         rig.d.kernel_db().lock().latch_character_authority(rig.performer).unwrap();
         std::fs::remove_file(rig.root.path().join(TEST_PERFORMER).join("authority.toml")).unwrap();
         let result = rig.run(&["character", "create", "--from", TEST_PERFORMER, "another"], &test_caller()).await;
-        assert!(result.is_ok() && !result.message().contains("authority.toml"), "{result:?}");
+        assert!(result.is_ok() && result.message().contains("rc/another/authority.toml"), "{result:?}");
     }
 
     #[tokio::test]
@@ -2641,6 +2696,11 @@ mod tests {
     #[tokio::test]
     async fn boot_rebinds_a_root_context_with_no_binding() {
         let d = rc_capable_dispatcher().await;
+        d.kernel_db()
+            .lock()
+            .set_authority(std::sync::Arc::new(crate::authority::AuthorityService::from_mounts(
+                d.kernel().vfs().clone(),
+            )));
         let character = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
@@ -2651,6 +2711,11 @@ mod tests {
             }).unwrap();
         }
         let ctx = super::super::test_helpers::register_context(&d, Some("keeper"), None, character);
+        if let Some(rc_root) = d.kernel().vfs().resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+            && let Some(person) = crate::authority_seed::authority_template("person")
+        {
+            crate::authority_seed::write_authority_file_if_absent(&rc_root, "keeper", person).unwrap();
+        }
         {
             let db = d.kernel_db().lock();
             db.update_performer(ctx, Some(character)).expect("update_performer");
@@ -2698,9 +2763,10 @@ mod tests {
         let err = d
             .ensure_root_contexts(PrincipalId::system())
             .await
-            .expect_err("no root bucket to rebind from — boot must refuse rather than serve");
-        assert!(err.contains("/config/rc/person/create"), "{err}");
-        assert!(err.contains("rc reseed"), "{err}");
+            .expect_err("no authority file to realize from — boot must refuse rather than serve");
+        assert!(err.contains("rc/ann/authority.toml"), "{err}");
+        assert!(err.contains("authority.toml"), "{err}");
+        assert!(!err.contains("rc reseed"), "{err}");
         assert!(!err.contains("context rebind"), "{err}");
     }
 

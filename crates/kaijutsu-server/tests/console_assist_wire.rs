@@ -78,6 +78,12 @@ impl Rig {
         // ephemeral rc tree strips the exec grant from `kohai/create/S10-binding.kai`,
         // so without this the pin check refuses it. Nothing here runs a subprocess.
         let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann").with_host_exec();
+        // `scout` uses the `actor` rc directory with a different character name,
+        // so seed its host-only authority.toml directly.
+        if let Some(actor_tmpl) = kaijutsu_kernel::authority_seed::authority_template("actor") {
+            let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, "scout", actor_tmpl).unwrap();
+        }
         // An agent's own shell asks at PreCall for a command the shipped gate does not cover.
         common::allow_in_shipped_gate(&config, &["echo", "kj context archive"]);
         let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");

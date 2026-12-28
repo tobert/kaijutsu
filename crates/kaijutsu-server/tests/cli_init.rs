@@ -185,3 +185,49 @@ fn init_requires_as_and_key() {
         assert!(stderr(&out).contains("Usage: kaijutsu-server init --as <name> --key <pubkey-file>"), "{}", stderr(&out));
     }
 }
+
+/// Repeating `init` never reseeds a deleted `authority.toml` once the root
+/// character has been latched, and fails loudly on invalid mount arguments.
+#[test]
+fn init_refuses_to_reseed_missing_latched_authority_and_rejects_bad_mount() {
+    let home = Home::new();
+    let (key, _) = home.write_pubkey("laptop");
+    let config_root = home.path().join("config");
+    let args = [
+        "--config-root",
+        config_root.to_str().unwrap(),
+        "init",
+        "--as",
+        "ann",
+        "--key",
+        key.to_str().unwrap(),
+    ];
+    let first = home.run(&args);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let auth_file = config_root.join("rc/ann/authority.toml");
+    assert!(auth_file.exists(), "fresh init seeds rc/ann/authority.toml");
+
+    let ann = home.character("ann").unwrap();
+    KernelDb::open(home.kernel_db_path()).unwrap().latch_character_authority(ann.principal_id).unwrap();
+    std::fs::remove_file(&auth_file).unwrap();
+
+    let repeat = home.run(&args);
+    assert!(!repeat.status.success(), "repeat init must refuse missing latched authority.toml");
+    let message = stderr(&repeat);
+    assert!(message.contains("already latched"), "{message}");
+    assert!(!auth_file.exists(), "missing latched authority.toml must not be recreated");
+
+    let bad_mount = home.run(&[
+        "--config-root",
+        config_root.to_str().unwrap(),
+        "--mount",
+        "not-a-mount",
+        "init",
+        "--as",
+        "ann",
+        "--key",
+        key.to_str().unwrap(),
+    ]);
+    assert!(!bad_mount.status.success(), "invalid --mount must fail");
+    assert!(stderr(&bad_mount).contains("config mounts"), "{}", stderr(&bad_mount));
+}

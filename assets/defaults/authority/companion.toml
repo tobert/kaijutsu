@@ -1,0 +1,11 @@
+version = 1
+
+[native]
+grants = [
+    "facade:shell",
+    "facade:shell_readonly",
+    "facade:edit_input",
+    "facade:submit_input",
+    "facade:commit_capture",
+    "editor",
+]

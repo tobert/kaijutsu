@@ -1,4 +1,7 @@
+# Grants come from host-only rc/<character>/authority.toml.
+# Narrow to the engineer or read-only explorer subset.
 set -e
+kj binding reset
 if test -n "${KJ_ENGINEER_TOPIC:-}"; then
   kj binding allow "drive"
   kj binding allow "external.rehearsal_desk:rehearsal_status"
@@ -9,5 +12,8 @@ if test -n "${KJ_ENGINEER_TOPIC:-}"; then
   fi
 else
   kj binding allow "facade:shell_readonly"
+  kj binding allow "facade:edit_input"
+  kj binding allow "facade:submit_input"
+  kj binding allow "facade:commit_capture"
   kj tool load "builtin.shell_readonly:shell_readonly"
 fi

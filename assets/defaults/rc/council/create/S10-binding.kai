@@ -1,2 +1,1 @@
-set -e
-kj binding allow "editor"
+# Grants come from host-only rc/<character>/authority.toml.

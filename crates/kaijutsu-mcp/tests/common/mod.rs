@@ -96,6 +96,11 @@ pub fn seed_mcp_character(config: &SshServerConfig) {
             root: false,
         })
         .expect("seed the mcp session character");
+    if let Some(mcp_tmpl) = kaijutsu_kernel::authority_seed::authority_template("mcp") {
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, MCP_CHARACTER, mcp_tmpl)
+            .expect("seed mcp-session authority.toml");
+    }
 }
 
 /// A running ephemeral server and the root key that opens it.

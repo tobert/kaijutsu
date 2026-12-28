@@ -66,6 +66,12 @@ impl Home {
         assert!(out.status.success(), "init failed: {}", stderr(&out));
     }
 
+    fn seed_authority(&self, name: &str, template: &str) {
+        let rc_root = self.path().join(".config/kaijutsu/config/rc");
+        let body = kaijutsu_kernel::authority_seed::authority_template(template).unwrap();
+        kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, body).unwrap();
+    }
+
     fn character_names(&self) -> Vec<String> {
         let db = kaijutsu_kernel::KernelDb::open_read_only(self.kernel_db_path()).unwrap();
         db.list_characters(true).unwrap().into_iter().map(|row| row.name).collect()
@@ -130,6 +136,7 @@ fn context_create_and_info_name_the_performer() {
 
     let bob = home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]);
     assert!(bob.status.success(), "{}", stderr(&bob));
+    home.seed_authority("bob", "actor");
 
     let create = home.run(&["kj", "--", "context", "create", "bob", "--name", "lane"]);
     assert!(create.status.success(), "kj context create failed: {}", stderr(&create));
@@ -192,6 +199,7 @@ fn drive_offline_holds_the_command_until_the_turn_completes() {
 
     let bob = home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]);
     assert!(bob.status.success(), "{}", stderr(&bob));
+    home.seed_authority("bob", "actor");
     let slot = home.run(&[
         "kj", "--", "character", "model", "set", "bob", "mock/mock-model", "--max-tokens", "4096",
     ]);
@@ -201,6 +209,7 @@ fn drive_offline_holds_the_command_until_the_turn_completes() {
     // from a director context, as a person would.
     let banto = home.run(&["kj", "--", "character", "create", "banto", "--rc", "banto"]);
     assert!(banto.status.success(), "{}", stderr(&banto));
+    home.seed_authority("banto", "banto");
     let boss = home.run(&["kj", "--", "context", "create", "banto", "--name", "boss"]);
     assert!(boss.status.success(), "kj context create boss failed: {}", stderr(&boss));
     let create = home.run(&["kj", "--context", "boss", "--", "context", "create", "bob", "--name", "lane"]);
@@ -239,6 +248,7 @@ fn drive_offline_fails_a_gated_call_instead_of_holding() {
     ]).to_string()).unwrap();
 
     assert!(home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]).status.success());
+    home.seed_authority("bob", "actor");
     let slot = home.run(&[
         "kj", "--", "character", "model", "set", "bob", "mock/mock-model", "--max-tokens", "4096",
     ]);
@@ -246,6 +256,7 @@ fn drive_offline_fails_a_gated_call_instead_of_holding() {
     // The human root refuses `drive`; see the test above.
     let banto = home.run(&["kj", "--", "character", "create", "banto", "--rc", "banto"]);
     assert!(banto.status.success(), "{}", stderr(&banto));
+    home.seed_authority("banto", "banto");
     let boss = home.run(&["kj", "--", "context", "create", "banto", "--name", "boss"]);
     assert!(boss.status.success(), "kj context create boss failed: {}", stderr(&boss));
     let create = home.run(&["kj", "--context", "boss", "--", "context", "create", "bob", "--name", "lane"]);
@@ -366,6 +377,7 @@ fn a_destroy_verb_without_confirm_exits_2() {
     home.bootstrap("ann");
 
     assert!(home.run(&["kj", "--", "character", "create", "bob", "--rc", "actor"]).status.success());
+    home.seed_authority("bob", "actor");
     let create = home.run(&["kj", "--", "context", "create", "bob", "--name", "lane"]);
     assert!(create.status.success(), "kj context create failed: {}", stderr(&create));
 
@@ -387,6 +399,7 @@ fn a_destroy_verb_without_confirm_exits_2() {
 fn consolidate_console_uses_the_server_lock_and_preserves_the_login() {
     let home = Home::new();
     home.bootstrap("ann");
+    home.seed_authority("banto", "banto");
     for command in [
         vec!["character", "create", "banto", "--rc", "banto"],
         vec!["context", "create", "banto", "--name", "console"],
@@ -412,6 +425,9 @@ fn consolidate_console_uses_the_server_lock_and_preserves_the_login() {
     assert_eq!(before.root_ctx, after.root_ctx);
     assert_eq!(before.mcp_hub_ctx, after.mcp_hub_ctx);
     assert_eq!(after.console_ctx, None);
+    let rc_root = home.path().join(".config/kaijutsu/config/rc");
+    std::fs::create_dir_all(rc_root.join("console")).unwrap();
+    std::fs::rename(rc_root.join("ann/authority.toml"), rc_root.join("console/authority.toml")).unwrap();
     let again = home.run(&["init", "--as", "console", "--key", home.path().join("laptop.pub").to_str().unwrap()]);
     assert!(again.status.success(), "{}", stderr(&again));
     let info = home.run(&["kj", "--", "context", "info", "console"]);
