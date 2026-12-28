@@ -90,6 +90,12 @@ pub const SSH_SFTP_SUBSYSTEM: &str = "sftp";
 /// opens the channel, then serves local directories while the kernel acts as client).
 pub const SSH_SHARE_SUBSYSTEM: &str = "kaijutsu-share";
 
+/// Read-only headset probe over its own `xr.capnp` channel.
+pub const SSH_XR_SUBSYSTEM: &str = "kaijutsu-xr";
+
+/// Both the XR probe and its inspection callback require this exact version.
+pub const XR_WIRE_VERSION: u32 = 1;
+
 /// Wire protocol version exchanged in `bindKernel` (`kaijutsu.capnp`).
 ///
 /// Bump on any breaking change (retiring a method, changing method/field
