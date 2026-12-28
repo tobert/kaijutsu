@@ -576,7 +576,7 @@ impl EditorCore {
         let inserted_len = inserted.len();
         chars.splice(at..at, inserted);
         let after: String = chars.into_iter().collect();
-        self.buffer.set_text(after.as_str());
+        self.set_text(&after);
         let (line, col) = line_col(&after, at + inserted_len);
         self.buffer.set_leader(self.group, Cursor::new(line, col));
         diff_op(&before, &after).into_iter().collect()
@@ -608,6 +608,15 @@ impl EditorCore {
     /// terminator and re-applies it on save.
     pub fn text(&self) -> String {
         strip_one_trailing_newline(&self.buffer.get_text())
+    }
+
+    /// Replace the whole buffer, so that [`text`](Self::text) returns exactly
+    /// `text`. modalkit adds its line terminator only to text that does not
+    /// end in a newline, so text that does must bring the terminator too:
+    /// without it, `text()` would strip a newline that is content. Resets
+    /// undo.
+    fn set_text(&mut self, text: &str) {
+        self.buffer.set_text(format!("{text}\n"));
     }
 
     /// The leader cursor's char offset into the buffer.
@@ -682,7 +691,7 @@ impl EditorCore {
             (transform_cursor(offset, &op).min(new_len), shape)
         });
         let new_cursor = transform_cursor(self.cursor(), &op).min(new_len);
-        self.buffer.set_text(new_text);
+        self.set_text(new_text);
         let (line, col) = line_col(new_text, new_cursor);
         let cursor = Cursor::new(line, col);
         match anchor {
@@ -1075,7 +1084,7 @@ impl EditorCore {
             return; // no match — nothing changed
         }
         let new_cursor = cursor.min(new.chars().count());
-        self.buffer.set_text(new.as_str());
+        self.set_text(&new);
         let (line, col) = line_col(&new, new_cursor);
         self.buffer.set_leader(self.group, Cursor::new(line, col));
     }
@@ -2129,6 +2138,63 @@ mod tests {
             let ops = ed.insert_at("!", 99);
             assert_eq!(ed.text(), "hi!", "clamped to the end");
             assert_eq!(ops, vec![EditOp { offset: 2, insert: "!".into(), delete: 0 }]);
+        }
+    }
+
+    /// Text put into the buffer keeps every trailing newline, whichever way it
+    /// got there. The op reported for an edit, applied to the text before it,
+    /// always gives the text after it: a client mirrors only the op.
+    mod trailing_newlines {
+        use super::*;
+
+        fn apply(text: &str, ops: &[EditOp]) -> String {
+            let mut chars: Vec<char> = text.chars().collect();
+            for op in ops {
+                chars.splice(op.offset..op.offset + op.delete, op.insert.chars());
+            }
+            chars.into_iter().collect()
+        }
+
+        #[test]
+        fn a_paste_at_the_end_keeps_its_newlines() {
+            for start in ["", "a", "a\nb"] {
+                for paste in ["X", "X\n", "X\n\n", "\n", "\n\n\n"] {
+                    let mut ed = EditorCore::new(start);
+                    let end = start.chars().count();
+                    let ops = ed.insert_at(paste, end);
+                    assert_eq!(ed.text(), format!("{start}{paste}"), "{paste:?} onto {start:?}");
+                    assert_eq!(apply(start, &ops), ed.text(), "{paste:?} onto {start:?}: {ops:?}");
+                    assert_eq!(ed.cursor(), end + paste.chars().count(), "{paste:?} onto {start:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn an_edit_elsewhere_keeps_the_newlines_at_the_end() {
+            // The first of the final newlines is the terminator `new` sets aside.
+            let mut ed = EditorCore::new("x\n\n\n");
+            assert_eq!(ed.text(), "x\n\n");
+            let ops = ed.insert_at_cursor("P");
+            assert_eq!(ed.text(), "Px\n\n");
+            assert_eq!(apply("x\n\n", &ops), "Px\n\n");
+        }
+
+        #[test]
+        fn a_substitution_keeps_the_newlines_at_the_end() {
+            let mut ed = EditorCore::new("x\n\n\n");
+            let ops = ed.apply_keys(":%s/x/Y/<CR>");
+            assert_eq!(ed.text(), "Y\n\n");
+            assert_eq!(ops, vec![EditOp { offset: 0, insert: "Y".into(), delete: 1 }]);
+        }
+
+        #[test]
+        fn remote_text_is_taken_exactly_and_its_echo_is_a_noop() {
+            for text in ["a", "a\n", "a\n\n", "\n"] {
+                let mut ed = EditorCore::new("start");
+                assert!(ed.apply_remote_text(text));
+                assert_eq!(ed.text(), text);
+                assert!(!ed.apply_remote_text(text), "{text:?} came back as a change");
+            }
         }
     }
 

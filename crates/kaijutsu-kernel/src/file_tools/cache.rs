@@ -88,7 +88,9 @@ struct CachedFileDoc {
     context_id: ContextId,
     /// Single block holding the file content.
     block_id: BlockId,
-    /// Edited since last flush.
+    /// Edited since last flush. An edit changes the block first and reports
+    /// it with `mark_dirty` after, so a clean entry can already hold unsaved
+    /// text: see [`Self::holds_unsaved_text`].
     dirty: bool,
     last_access: Instant,
     /// VFS `generation` at load/flush; clean entries reload if disk's differs.
@@ -113,11 +115,21 @@ struct CachedFileDoc {
     row_hash: Option<String>,
 }
 
+impl CachedFileDoc {
+    /// Whether `text`, the block's text now, is not what disk held at the last
+    /// load or flush. True for an edit from the moment it lands on the block.
+    fn holds_unsaved_text(&self, text: &str) -> bool {
+        self.dirty || self.base_hash.as_deref() != Some(text_hash(text).as_str())
+    }
+}
+
 /// Snapshot of a cached buffer before a write, for [`FileDocumentCache::roll_back_failed_write`].
 pub(crate) struct BufferMark {
     text: String,
     marks: u64,
-    dirty: bool,
+    /// Whether `text` was unsaved, including an edit its editor had not
+    /// marked yet.
+    unsaved: bool,
 }
 
 /// Cache mapping VFS files to `DocKind::File` kernel documents.
@@ -126,6 +138,9 @@ pub(crate) struct BufferMark {
 // editor pins, and explicit swap acknowledgment through the transition.
 // See docs/issues.md, "Lazy file documents".
 pub struct FileDocumentCache {
+    /// Taken before the block store's, `kernel.db`'s and `buffers.db`'s locks
+    /// where one is held with another: a load holds it across all three.
+    /// Never take it while holding one of those.
     cache: RwLock<HashMap<ContextId, CachedFileDoc>>,
     block_store: SharedBlockStore,
     vfs: Arc<MountTable>,
@@ -376,84 +391,80 @@ impl FileDocumentCache {
         &self.buffers
     }
 
-    /// Reload a clean cached block from disk if still clean and at `expected_marks`.
+    /// Reload a clean cached block from disk. Returns `false`, with the buffer
+    /// as it was, when the buffer holds unsaved text or changed while disk was
+    /// read (its entry is no longer at `expected_marks`).
+    ///
+    /// The entry's flags alone cannot say the buffer is clean: an editor edits
+    /// the block and calls [`mark_dirty`](Self::mark_dirty) afterwards. So the
+    /// block's text decides. It must be the text this entry last read from or
+    /// wrote to disk, and the replacement is refused if it is no longer that
+    /// text when the store applies it.
     async fn reload_block_from_disk(
         &self,
         ctx_id: ContextId,
         block_id: &BlockId,
         path: &str,
-        expected_marks: Option<u64>,
-    ) -> Result<(), CacheReadError> {
-        let vfs_path = std::path::Path::new(path);
+        expected_marks: u64,
+    ) -> Result<bool, CacheReadError> {
+        let (text, generation) = self.read_disk_stamped(path).await?;
 
-        // VFS read failures: distinguish "not there / not text" (benign) from
-        // real I/O errors (Backend).
-        let bytes = match self.vfs.read_all(vfs_path).await {
-            Ok(b) => b,
-            Err(e) if e.is_not_found() => {
-                return Err(CacheReadError::NotCached);
-            }
-            Err(e) => {
-                return Err(CacheReadError::Backend(format!(
-                    "failed to reread {}: {}",
-                    path, e
-                )));
-            }
-        };
-
-        let text = match String::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(_) => {
-                // File became binary — benign; caller drops the cache entry.
-                return Err(CacheReadError::NotCached);
-            }
-        };
-
-        // Sampled before the lock: the lock is never held across an await.
-        // Taken after the read, so a disk change after it reads as newer than
-        // this stamp and the next read reloads again.
-        let generation = self.vfs.getattr(vfs_path).await.ok().map(|a| a.generation);
-
-        // The clean check and the replacement are one step under the cache
-        // lock, so an editor edit cannot land between them. The lock is held
-        // across synchronous block-store calls only.
+        // The cache lock orders this against `mark_dirty`, flushes and loads.
+        // Block edits do not take it; the conditional replacement below is
+        // what orders this against them. It is held across synchronous
+        // block-store calls only.
         let mut cache = self.cache.write();
-        let still_ours = match (cache.get(&ctx_id), expected_marks) {
-            (Some(e), Some(marks)) => !e.dirty && e.marks == marks && e.block_id == *block_id,
-            (Some(e), None) => !e.dirty,
-            (None, Some(_)) => false,
-            (None, None) => true,
+        let Some(entry) = cache
+            .get_mut(&ctx_id)
+            .filter(|e| !e.dirty && e.marks == expected_marks && e.block_id == *block_id)
+        else {
+            tracing::debug!(path, "reload from disk abandoned: the buffer changed while the disk was read");
+            return Ok(false);
         };
-        if !still_ours {
-            tracing::debug!(
-                path,
-                "reload from disk abandoned: the buffer changed while the disk was read"
-            );
-            return Ok(());
-        }
 
-        // The existing text, to replace it in place. A store error is a real
-        // backend failure: defaulting to "" would wipe the whole block.
+        // A store error is a real backend failure: defaulting to "" would
+        // wipe the whole block.
         let old = self.buffer_text(path, ctx_id, block_id).map_err(CacheReadError::Backend)?;
-
-        if old != text {
-            // Char-indexed delete (block text positions are chars, not bytes).
-            self.block_store
-                .edit_text(ctx_id, block_id, 0, &text, old.chars().count())
-                .map_err(|e| {
-                    CacheReadError::Backend(format!("edit_text failed for {}: {}", path, e))
-                })?;
+        if entry.holds_unsaved_text(&old) {
+            tracing::debug!(path, "reload from disk abandoned: the buffer holds an edit not yet marked dirty");
+            return Ok(false);
+        }
+        if old != text
+            && let Err(e) = self.block_store.replace_text_if_unchanged_as(ctx_id, block_id, &old, &text, None)
+        {
+            let now = self.buffer_text(path, ctx_id, block_id).map_err(CacheReadError::Backend)?;
+            if now != old {
+                tracing::debug!(path, "reload from disk abandoned: an edit landed first");
+                return Ok(false);
+            }
+            return Err(CacheReadError::Backend(format!("reload of {path} failed: {e}")));
         }
 
-        if let Some(entry) = cache.get_mut(&ctx_id) {
-            entry.loaded_generation = generation;
-            entry.dirty = false;
-            entry.disk_changed_since_load = false;
-            entry.needs_reload = false;
-            entry.swap_recovered = false;
-            entry.base_hash = Some(text_hash(&text));
-        }
-        Ok(())
+        entry.loaded_generation = generation;
+        entry.disk_changed_since_load = false;
+        entry.needs_reload = false;
+        entry.swap_recovered = false;
+        entry.base_hash = Some(text_hash(&text));
+        Ok(true)
+    }
+
+    /// Read `path`'s text from disk with the generation it is at least as new
+    /// as. The stamp is taken before the read: a write between the two then
+    /// makes the stamp too old, and the next read looks again. Taken after, it
+    /// would vouch for older text, and `:w` would overwrite the newer file.
+    ///
+    /// `NotCached` for a file that is absent or not UTF-8 text; `Backend` for
+    /// a real failure.
+    async fn read_disk_stamped(&self, path: &str) -> Result<(String, Option<u64>), CacheReadError> {
+        let vfs_path = std::path::Path::new(path);
+        let generation = self.vfs.getattr(vfs_path).await.ok().map(|a| a.generation);
+        let bytes = match self.vfs.read_all(vfs_path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.is_not_found() => return Err(CacheReadError::NotCached),
+            Err(e) => return Err(CacheReadError::Backend(format!("failed to read {path}: {e}"))),
+        };
+        let text = String::from_utf8(bytes).map_err(|_| CacheReadError::NotCached)?;
+        Ok((text, generation))
     }
 
     /// Whether disk moved under a dirty entry since load/reconcile (W12).
@@ -632,8 +643,9 @@ impl FileDocumentCache {
             if getattr_failed || (!stale && !symlink && !missing && !needs_reload) {
                 return Ok((cid, bid));
             }
-            match self.reload_block_from_disk(ctx_id, &bid, path, Some(marks)).await {
-                Ok(()) => return Ok((cid, bid)),
+            match self.reload_block_from_disk(ctx_id, &bid, path, marks).await {
+                // An abandoned reload serves the buffer: its text is newer.
+                Ok(_) => return Ok((cid, bid)),
                 Err(CacheReadError::NotCached) => {
                     self.evict_if_unchanged(ctx_id, &bid);
                     return Err(CacheReadError::NotCached);
@@ -646,30 +658,18 @@ impl FileDocumentCache {
         }
 
         // Cache miss: load from VFS.
-        let content = match self.vfs.read_all(vfs_path).await {
-            Ok(bytes) => bytes,
-            Err(e) if e.is_not_found() => {
-                return Err(CacheReadError::NotCached);
-            }
-            Err(e) => {
-                return Err(CacheReadError::Backend(format!(
-                    "failed to read {}: {}",
-                    path, e
-                )));
-            }
-        };
-
-        let text = match String::from_utf8(content) {
-            Ok(s) => s,
-            Err(_) => {
-                // Binary file — not an error, just not decodable as UTF-8 text.
-                return Err(CacheReadError::NotCached);
-            }
-        };
-
-        let loaded_generation = self.vfs.getattr(vfs_path).await.ok().map(|a| a.generation);
+        let (text, loaded_generation) = self.read_disk_stamped(path).await?;
         let language = detect_language(path);
-        let base_hash = text_hash(&text);
+
+        // Under one cache lock from here, so that the document and its entry
+        // appear together. Another load or write of this path that got here
+        // first has an entry, perhaps edited, marked or pinned already; it is
+        // joined and never replaced by one built from this older read.
+        let mut cache = self.cache.write();
+        if let Some(entry) = cache.get_mut(&ctx_id) {
+            entry.last_access = Instant::now();
+            return Ok((entry.context_id, entry.block_id));
+        }
 
         // Document row and first block commit together: a row without its op
         // is the contentless document every later read reports as "exists but
@@ -681,22 +681,15 @@ impl FileDocumentCache {
             language,
             Role::System,
             BlockKind::Text,
-            text,
+            text.as_str(),
             Status::Done,
             ContentType::Plain,
         ) {
             Ok(block_id) => block_id,
             Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {
                 // Store persists docs across restarts while the cache starts cold:
-                // reuse if another task beat us, recover as a swap if `dirty_file_buffers`
-                // has a row, otherwise reconcile against disk.
-                {
-                    let mut cache = self.cache.write();
-                    if let Some(entry) = cache.get_mut(&ctx_id) {
-                        entry.last_access = Instant::now();
-                        return Ok((entry.context_id, entry.block_id));
-                    }
-                }
+                // recover as a swap if `dirty_file_buffers` has a row,
+                // otherwise reconcile against disk.
                 let snapshots = self
                     .block_store
                     .block_snapshots(ctx_id)
@@ -713,8 +706,8 @@ impl FileDocumentCache {
                     ))
                 })?;
 
-                let existing_block_id = match snapshots.first() {
-                    Some(snapshot) => snapshot.id,
+                let existing = match snapshots.first() {
+                    Some(snapshot) => snapshot,
                     None if dirty_row.is_some() => {
                         return Err(CacheReadError::Backend(format!(
                             "{path}: the unflushed edit recorded for this file never reached durable storage, so its content is gone. `kj swap discard '{path}'` clears the marker, after which the file reads from disk again."
@@ -727,13 +720,12 @@ impl FileDocumentCache {
                     }
                 };
                 if let Some(row) = dirty_row {
-                    let document_text = snapshots.first().map(|s| s.content.as_str()).unwrap_or_default();
                     // The row is a second copy: when it cannot be compared or
                     // repaired the document still recovers the edit.
                     let (base_hash, row_hash) = match self.compare_recovered_buffer(
                         path,
                         ctx_id,
-                        document_text,
+                        &existing.content,
                         row.loaded_generation,
                     ) {
                         Ok((base_hash, row_hash)) => (base_hash, Some(row_hash)),
@@ -742,13 +734,12 @@ impl FileDocumentCache {
                             (None, None)
                         }
                     };
-                    let mut cache = self.cache.write();
                     self.evict_if_needed(&mut cache);
                     cache.insert(
                         ctx_id,
                         CachedFileDoc {
                             context_id: ctx_id,
-                            block_id: existing_block_id,
+                            block_id: existing.id,
                             dirty: true,
                             last_access: Instant::now(),
                             loaded_generation: row.loaded_generation,
@@ -761,12 +752,16 @@ impl FileDocumentCache {
                             row_hash,
                         },
                     );
-                    return Ok((ctx_id, existing_block_id));
+                    return Ok((ctx_id, existing.id));
                 }
 
-                self.reload_block_from_disk(ctx_id, &existing_block_id, path, None)
-                    .await?;
-                existing_block_id
+                // No marker, so the document is only a copy of older disk text.
+                if existing.content != text {
+                    self.block_store
+                        .edit_text(ctx_id, &existing.id, 0, &text, existing.content.chars().count())
+                        .map_err(|e| CacheReadError::Backend(format!("edit_text failed for {path}: {e}")))?;
+                }
+                existing.id
             }
             Err(e) => {
                 return Err(CacheReadError::Backend(format!(
@@ -776,28 +771,24 @@ impl FileDocumentCache {
             }
         };
 
-        {
-            let mut cache = self.cache.write();
-            self.evict_if_needed(&mut cache);
-            cache.insert(
-                ctx_id,
-                CachedFileDoc {
-                    context_id: ctx_id,
-                    block_id,
-                    dirty: false,
-                    last_access: Instant::now(),
-                    loaded_generation,
-                    disk_changed_since_load: false,
-                    needs_reload: false,
-                    swap_recovered: false,
-                    pinned_by: Vec::new(),
-                    marks: 0,
-                    base_hash: Some(base_hash),
-                    row_hash: None,
-                },
-            );
-        }
-
+        self.evict_if_needed(&mut cache);
+        cache.insert(
+            ctx_id,
+            CachedFileDoc {
+                context_id: ctx_id,
+                block_id,
+                dirty: false,
+                last_access: Instant::now(),
+                loaded_generation,
+                disk_changed_since_load: false,
+                needs_reload: false,
+                swap_recovered: false,
+                pinned_by: Vec::new(),
+                marks: 0,
+                base_hash: Some(text_hash(&text)),
+                row_hash: None,
+            },
+        );
         Ok((ctx_id, block_id))
     }
 
@@ -827,6 +818,9 @@ impl FileDocumentCache {
     }
 
     /// Create or replace a file's content (refuses on an unacknowledged swap).
+    /// The caller records it with [`mark_dirty`](Self::mark_dirty); until then
+    /// the entry already counts as unsaved, so a reload cannot undo a write
+    /// that happens to equal the text last read from disk.
     pub async fn create_or_replace(
         &self,
         path: &str,
@@ -836,23 +830,26 @@ impl FileDocumentCache {
         let ctx_id = file_context_id(path);
         self.refuse_if_swap_recovered(path)?;
 
-        {
-            let cache = self.cache.read();
-            if let Some(entry) = cache.get(&ctx_id) {
-                self.block_store
-                    .replace_text_as(
-                        ctx_id,
-                        &entry.block_id,
-                        content,
-                        Some(actor),
-                    )
-                    .map_err(|e| e.to_string())?;
-
-                return Ok((entry.context_id, entry.block_id));
+        // One lock for the lookup and the write: a load of this path that
+        // finishes in between would put disk text over `content`.
+        let mut cache = self.cache.write();
+        if let Some(entry) = cache.get_mut(&ctx_id) {
+            if entry.swap_recovered {
+                return Err(FlushError::UnacknowledgedSwap { path: path.to_string() }.to_string());
             }
+            self.block_store
+                .replace_text_as(
+                    ctx_id,
+                    &entry.block_id,
+                    content,
+                    Some(actor),
+                )
+                .map_err(|e| e.to_string())?;
+            entry.dirty = true;
+            return Ok((entry.context_id, entry.block_id));
         }
 
-        self.get_or_load_with_content(path, content, actor).await
+        self.insert_with_content(&mut cache, path, content, actor)
     }
 
     /// Drop a path's cached entry (refuses if pinned by an open editor session).
@@ -871,10 +868,69 @@ impl FileDocumentCache {
     /// Drop both the cached entry and its backing block-store document (refuses if pinned).
     pub fn invalidate_document(&self, path: &str) -> Result<(), String> {
         self.invalidate(path)?;
-        let ctx_id = file_context_id(path);
+        self.delete_file_document(path)
+    }
+
+    fn delete_file_document(&self, path: &str) -> Result<(), String> {
         self.block_store
-            .delete_document(ctx_id)
+            .delete_document(file_context_id(path))
             .map_err(|e| format!("invalidate_document({path}): {e}"))
+    }
+
+    /// Bring `path`'s buffer up to date after a write that went to the file
+    /// without passing through this cache.
+    ///
+    /// An unheld buffer is dropped with its document, and a buffer an editor
+    /// session holds is reread in place, so the session gets the new text as
+    /// it gets any other writer's. A buffer with unsaved text is kept as it
+    /// is, `:w` on it is made to refuse, and the error says so. The error also
+    /// covers a held file that is gone or no longer text: the session keeps
+    /// showing the old text.
+    pub async fn refresh_after_direct_write(&self, path: &str) -> Result<(), String> {
+        let ctx_id = file_context_id(path);
+        loop {
+            let (block_id, marks) = {
+                let mut cache = self.cache.write();
+                let Some(entry) = cache.get_mut(&ctx_id) else {
+                    // A cold cache can still have unsaved text, in the document
+                    // a swap marker points at.
+                    let marker = self
+                        .db
+                        .lock()
+                        .get_dirty_file_buffer(path)
+                        .map_err(|e| format!("cannot check the swap marker of {path}: {e}"))?;
+                    if marker.is_some() {
+                        return Err(unsaved_refusal(path, &[]));
+                    }
+                    return self.delete_file_document(path);
+                };
+                // An unreadable buffer that nothing marked dirty has no text
+                // to keep.
+                let unsaved = match self.buffer_text(path, ctx_id, &entry.block_id) {
+                    Ok(text) => entry.holds_unsaved_text(&text),
+                    Err(_) => entry.dirty,
+                };
+                if unsaved {
+                    entry.disk_changed_since_load = true;
+                    return Err(unsaved_refusal(path, &entry.pinned_by));
+                }
+                if entry.pinned_by.is_empty() {
+                    cache.remove(&ctx_id);
+                    return self.delete_file_document(path);
+                }
+                (entry.block_id, entry.marks)
+            };
+            match self.reload_block_from_disk(ctx_id, &block_id, path, marks).await {
+                Ok(true) => return Ok(()),
+                // The buffer changed during the read; look at it again.
+                Ok(false) => {}
+                Err(CacheReadError::NotCached) => {
+                    let sessions = self.cache.read().get(&ctx_id).map(|e| e.pinned_by.clone()).unwrap_or_default();
+                    return Err(format!("the file is gone or is no longer text; {}", pinned_refusal(path, &sessions)));
+                }
+                Err(CacheReadError::Backend(e)) => return Err(e),
+            }
+        }
     }
 
     /// Hold the entry table's write lock so a `mark_dirty` parks until the
@@ -886,11 +942,28 @@ impl FileDocumentCache {
         self.cache.write()
     }
 
+    /// Whether an editor that may have edited `path`'s buffer has to
+    /// [`mark_dirty`](Self::mark_dirty) it: the buffer holds unsaved text, or
+    /// is not cached, which `mark_dirty` reports. Asked of the text rather
+    /// than of the editor, whose checkpoint need not be what disk holds.
+    pub(crate) fn needs_mark(&self, path: &str) -> Result<bool, String> {
+        let ctx_id = file_context_id(path);
+        let cache = self.cache.read();
+        let Some(entry) = cache.get(&ctx_id) else {
+            return Ok(true);
+        };
+        if entry.dirty {
+            return Ok(true);
+        }
+        Ok(entry.holds_unsaved_text(&self.buffer_text(path, ctx_id, &entry.block_id)?))
+    }
+
     /// Mark `path` dirty and record a durable `dirty_file_buffers` swap row.
     /// Errors if `path` is not in the cache.
     pub fn mark_dirty(&self, path: &str) -> Result<(), String> {
         let ctx_id = file_context_id(path);
-        // Release cache lock before taking db lock (sequential lock order).
+        // Released before the database write, which other readers of the
+        // table need not wait for.
         let entry_info = {
             let mut cache = self.cache.write();
             cache.get_mut(&ctx_id).map(|entry| {
@@ -1035,8 +1108,8 @@ impl FileDocumentCache {
         let text = self
             .buffer_text(path, ctx_id, &block_id)
             .map_err(|e| format!("settle({path}): {e}"))?;
-        let disk = match self.read_disk_text(path).await {
-            Ok(disk) => disk,
+        let (disk, generation) = match self.read_disk_stamped(path).await {
+            Ok(read) => read,
             Err(e) => {
                 tracing::warn!("settle({path}): buffer stays dirty: {e}");
                 return Ok(false);
@@ -1045,7 +1118,6 @@ impl FileDocumentCache {
         if disk != text {
             return Ok(false);
         }
-        let generation = self.vfs.getattr(std::path::Path::new(path)).await.ok().map(|a| a.generation);
         if let Some(entry) = self.cache.write().get_mut(&ctx_id) {
             entry.base_hash = Some(text_hash(&disk));
         }
@@ -1070,13 +1142,13 @@ impl FileDocumentCache {
     /// the path is not cached.
     pub(crate) fn mark_buffer(&self, path: &str) -> Result<Option<BufferMark>, String> {
         let ctx_id = file_context_id(path);
-        let Some((block_id, marks, dirty)) =
-            self.cache.read().get(&ctx_id).map(|e| (e.block_id, e.marks, e.dirty))
-        else {
+        let cache = self.cache.read();
+        let Some(entry) = cache.get(&ctx_id) else {
             return Ok(None);
         };
-        let text = self.buffer_text(path, ctx_id, &block_id)?;
-        Ok(Some(BufferMark { text, marks, dirty }))
+        let text = self.buffer_text(path, ctx_id, &entry.block_id)?;
+        let unsaved = entry.holds_unsaved_text(&text);
+        Ok(Some(BufferMark { text, marks: entry.marks, unsaved }))
     }
 
     /// Take a write whose flush failed back out of `path`'s buffer, so no
@@ -1085,8 +1157,9 @@ impl FileDocumentCache {
     /// `before` is the buffer as [`mark_buffer`](Self::mark_buffer) read it
     /// ahead of the write, and `written` is the text the write left. The
     /// buffer goes back to `before` only if it still holds `written`, and it
-    /// is marked clean only if it was clean before and no other edit marked
-    /// it since. This works under an editor pin and keeps the document. A
+    /// is marked clean only if `before` held nothing unsaved, disk was not
+    /// written since, and no other edit marked it. Otherwise it stays dirty
+    /// with its marker. This works under an editor pin and keeps the document. A
     /// path that was not cached before the write loses its entry and
     /// document, and the next read loads it from disk.
     ///
@@ -1128,9 +1201,16 @@ impl FileDocumentCache {
             .map_err(|e| {
                 format!("the buffer of {path} changed after the write, so it keeps this write's text as unsaved work: {e}")
             })?;
-        if before.dirty {
+        // A flush can fail after its write reached disk; `base_hash` is then
+        // the written text, and the restored text is what disk lacks.
+        let differs_from_base = self
+            .cache
+            .read()
+            .get(&ctx_id)
+            .is_some_and(|e| e.base_hash.as_deref() != Some(text_hash(&before.text).as_str()));
+        if before.unsaved || differs_from_base {
             return self
-                .record_buffer_row(path)
+                .mark_dirty(path)
                 .map_err(|e| format!("{path}: rolled the buffer back but {e}"));
         }
         // This write's own mark_dirty is the one expected since `before`.
@@ -1239,13 +1319,15 @@ impl FileDocumentCache {
         &self.vfs
     }
 
-    /// Load a file with given content for a write-new-file case.
+    /// Enter `path`, which has no entry, with given content, for a
+    /// write-new-file case.
     ///
     /// `actor` is the input writer for an authored write. Hydration calls use
     /// the cache store's loader principal so a read does not borrow a later
     /// caller's mutation identity.
-    async fn get_or_load_with_content(
+    fn insert_with_content(
         &self,
+        cache: &mut HashMap<ContextId, CachedFileDoc>,
         path: &str,
         content: &str,
         actor: PrincipalId,
@@ -1322,28 +1404,26 @@ impl FileDocumentCache {
             }
         };
 
-        {
-            let mut cache = self.cache.write();
-            self.evict_if_needed(&mut cache);
-            cache.insert(
-                ctx_id,
-                CachedFileDoc {
-                    context_id: ctx_id,
-                    block_id,
-                    dirty: false,
-                    last_access: Instant::now(),
-                    // Not yet on disk; the next flush stamps the real generation.
-                    loaded_generation: None,
-                    disk_changed_since_load: false,
-                    needs_reload: false,
-                    swap_recovered: false,
-                    pinned_by: Vec::new(),
-                    marks: 0,
-                    base_hash: None,
-                    row_hash: None,
-                },
-            );
-        }
+        self.evict_if_needed(cache);
+        cache.insert(
+            ctx_id,
+            CachedFileDoc {
+                context_id: ctx_id,
+                block_id,
+                dirty: false,
+                last_access: Instant::now(),
+                // Not yet on disk; the next flush stamps the real generation.
+                loaded_generation: None,
+                disk_changed_since_load: false,
+                needs_reload: false,
+                swap_recovered: false,
+                pinned_by: Vec::new(),
+                marks: 0,
+                // No base: until a flush, the text counts as unsaved.
+                base_hash: None,
+                row_hash: None,
+            },
+        );
 
         Ok((ctx_id, block_id))
     }
@@ -1402,16 +1482,39 @@ impl FileDocumentCache {
 /// holding it, and says the file may be a hidden file of an argument list,
 /// which the session's screen does not show.
 fn pinned_refusal(path: &str, sessions: &[u64]) -> String {
+    format!(
+        "{path}: held open by {}, perhaps as a hidden file of an \
+         argument list (`:args` lists it) — close the session (`:q`, `ZZ`, or \
+         `kj vi quit '<session>'`)",
+        name_sessions(sessions)
+    )
+}
+
+/// The refusal for refreshing a buffer that holds unsaved text, and what ends
+/// that state in either direction.
+fn unsaved_refusal(path: &str, sessions: &[u64]) -> String {
+    let (holder, keep) = if sessions.is_empty() {
+        (String::new(), format!("`kj swap discard '{path}'` drops them"))
+    } else {
+        (
+            format!(" in {}", name_sessions(sessions)),
+            format!(
+                "`:w` there refuses because the file changed; `:w!` writes them over it, and \
+                 `:q!` then `kj swap discard '{path}'` drops them"
+            ),
+        )
+    };
+    format!("{path}: has unsaved changes{holder}, which were kept. {keep}")
+}
+
+/// `editor session 7`, or `editor sessions 7, 9`.
+fn name_sessions(sessions: &[u64]) -> String {
     let mut ids: Vec<u64> = sessions.to_vec();
     ids.sort_unstable();
     ids.dedup();
     let noun = if ids.len() == 1 { "session" } else { "sessions" };
     let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-    format!(
-        "{path}: held open by editor {noun} {ids}, perhaps as a hidden file of an \
-         argument list (`:args` lists it) — close the session (`:q`, `ZZ`, or \
-         `kj vi quit '<session>'`)"
-    )
+    format!("editor {noun} {ids}")
 }
 
 /// Derive a deterministic ContextId from a file path.
@@ -1518,6 +1621,8 @@ mod tests {
         ReadFails,
         /// Hold the next `read`, then let it succeed with the file's bytes.
         ReadHeld,
+        /// Do the next `read`, then hold its result.
+        ReadDone,
     }
 
     impl PausedRead {
@@ -1586,7 +1691,12 @@ mod tests {
                 self.release.notified().await;
                 return Err(VfsError::other("injected read failure"));
             }
-            self.inner.read(path, offset, size).await
+            let bytes = self.inner.read(path, offset, size).await;
+            if self.take_pause(Pause::ReadDone) {
+                self.holding.notify_one();
+                self.release.notified().await;
+            }
+            bytes
         }
 
         async fn readlink(&self, path: &Path) -> VfsResult<PathBuf> {
@@ -1971,7 +2081,7 @@ mod tests {
 
         // A document row already persisted at this path's ContextId, but
         // with a DIFFERENT doc_kind than the File document
-        // `get_or_load_with_content` is about to create — never inserted
+        // `insert_with_content` is about to create — never inserted
         // into the in-memory BlockStore, only in the DB, the way a document
         // created by a different subsystem sharing the same hash namespace
         // would be found on a cold start.
@@ -2274,6 +2384,244 @@ mod tests {
         );
         cache.flush_one(path).await.expect("an unsaved edit must still reach disk");
         assert_eq!(vfs.read_all(p(path)).await.unwrap(), b"unsaved edit");
+    }
+
+    /// An editor edits the block and marks the entry dirty as two steps. A
+    /// reload that starts or finishes between them sees a clean entry, and
+    /// must keep the edit all the same. The marked buffer is then still behind
+    /// the disk, so `:w` refuses.
+    #[tokio::test]
+    async fn an_edit_not_yet_marked_dirty_survives_a_reload() {
+        for edit_during_the_read in [false, true] {
+            let (vfs, backend, cache) = paused_cache().await;
+            let path = "/tmp/unmarked.txt";
+            vfs.write_all(p(path), b"disk-v1").await.unwrap();
+            let (ctx, block) = cache.try_get_or_load(path).await.unwrap();
+            vfs.write_all(p(path), b"disk-v2").await.unwrap();
+            let edit = || cache.block_store().edit_text(ctx, &block, 0, "edit ", 0).unwrap();
+
+            if !edit_during_the_read {
+                edit();
+            }
+            backend.pause_next(Pause::ReadHeld);
+            let reading = {
+                let cache = cache.clone();
+                tokio::spawn(async move { cache.try_read_content(path).await })
+            };
+            backend.holding().await;
+            if edit_during_the_read {
+                edit();
+            }
+            backend.release();
+            assert_eq!(reading.await.unwrap().unwrap(), "edit disk-v1");
+
+            assert!(cache.needs_mark(path).unwrap());
+            cache.mark_dirty(path).unwrap();
+            let outcome = cache.flush_one_guarded(path, false).await;
+            assert!(matches!(outcome, Err(FlushError::DiskChanged { .. })), "{outcome:?}");
+            assert_eq!(vfs.read_all(p(path)).await.unwrap(), b"disk-v2");
+            assert_eq!(cache.try_read_content(path).await.unwrap(), "edit disk-v1");
+        }
+    }
+
+    /// The last moment for that edit: after the reload compared the block's
+    /// text and before its replacement applies.
+    #[tokio::test]
+    async fn an_edit_between_a_reloads_check_and_its_replacement_survives() {
+        let (vfs, cache) = tmp_cache().await;
+        let path = "/tmp/last_moment.txt";
+        vfs.write_all(p(path), b"disk-v1").await.unwrap();
+        let (ctx, block) = cache.try_get_or_load(path).await.unwrap();
+        vfs.write_all(p(path), b"disk-v2").await.unwrap();
+
+        let editor = cache.block_store().clone();
+        cache.block_store().before_next_text_edit(move || {
+            editor.edit_text(ctx, &block, 0, "edit ", 0).unwrap();
+        });
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "edit disk-v1");
+    }
+
+    /// A write of the very text last read from disk, over a file that changed
+    /// since, is still a write: a reload before its `mark_dirty` must not take
+    /// it for an untouched buffer.
+    #[tokio::test]
+    async fn a_write_equal_to_the_last_read_text_survives_a_reload() {
+        let (vfs, cache) = tmp_cache().await;
+        let path = "/tmp/same_again.txt";
+        vfs.write_all(p(path), b"wanted").await.unwrap();
+        cache.try_read_content(path).await.unwrap();
+        vfs.write_all(p(path), b"someone else's").await.unwrap();
+
+        cache.create_or_replace(path, "wanted", PrincipalId::system()).await.unwrap();
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "wanted");
+        cache.mark_dirty(path).unwrap();
+        cache.flush_one(path).await.unwrap();
+        assert_eq!(vfs.read_all(p(path)).await.unwrap(), b"wanted");
+    }
+
+    /// Two first loads of one path: the one that finishes last joins the
+    /// other's entry, with the edit, mark and pin it gained meanwhile.
+    #[tokio::test]
+    async fn a_cold_load_that_finishes_late_joins_the_entry_already_there() {
+        let (vfs, backend, cache) = paused_cache().await;
+        let path = "/tmp/two_loads.txt";
+        vfs.write_all(p(path), b"disk-v1").await.unwrap();
+
+        backend.pause_next(Pause::ReadHeld);
+        let late = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.try_get_or_load(path).await })
+        };
+        backend.holding().await;
+        let first = cache.try_get_or_load(path).await.unwrap();
+        cache.pin(path, 7).unwrap();
+        cache.block_store().edit_text(first.0, &first.1, 0, "edit ", 0).unwrap();
+        cache.mark_dirty(path).unwrap();
+        backend.release();
+
+        assert_eq!(late.await.unwrap().unwrap(), first);
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "edit disk-v1");
+        cache.invalidate(path).expect_err("the pin is still held");
+        cache.flush_one(path).await.unwrap();
+        assert_eq!(vfs.read_all(p(path)).await.unwrap(), b"edit disk-v1", "the entry was still dirty");
+    }
+
+    /// The file changes just after a load read it. The load must not stamp the
+    /// older text with the newer file's generation: a later read has to see
+    /// the change.
+    #[tokio::test]
+    async fn a_file_that_changes_during_a_load_is_not_stamped_as_current() {
+        let (vfs, backend, cache) = paused_cache().await;
+        let path = "/tmp/moving.txt";
+        vfs.write_all(p(path), b"disk-v1").await.unwrap();
+        backend.pause_next(Pause::ReadDone);
+        let loading = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.try_read_content(path).await })
+        };
+        backend.holding().await;
+        vfs.write_all(p(path), b"disk-v2").await.unwrap();
+        backend.release();
+        assert_eq!(loading.await.unwrap().unwrap(), "disk-v1");
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "disk-v2");
+    }
+
+    /// A file written while a rollback compares its buffer with disk is read
+    /// again: the settled buffer matched the older text.
+    #[tokio::test]
+    async fn a_file_that_changes_during_a_settle_is_not_stamped_as_current() {
+        let (vfs, backend, cache) = paused_cache().await;
+        let path = "/tmp/settling.txt";
+        vfs.write_all(p(path), b"disk-v1").await.unwrap();
+        cache.try_read_content(path).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+        backend.pause_next(Pause::ReadDone);
+        let settling = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.settle_if_disk_matches(path).await })
+        };
+        backend.holding().await;
+        vfs.write_all(p(path), b"disk-v2").await.unwrap();
+        backend.release();
+        assert!(settling.await.unwrap().unwrap(), "the buffer matched what was read");
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "disk-v2");
+    }
+
+    /// A write straight to the file reaches a buffer an editor holds when
+    /// nothing in it is unsaved, and drops one nobody holds.
+    #[tokio::test]
+    async fn a_direct_write_refreshes_a_buffer_with_nothing_unsaved() {
+        for pinned in [false, true] {
+            let (vfs, cache) = tmp_cache().await;
+            let path = "/tmp/direct.txt";
+            vfs.write_all(p(path), b"old").await.unwrap();
+            let (ctx, block) = cache.try_get_or_load(path).await.unwrap();
+            if pinned {
+                cache.pin(path, 7).unwrap();
+            }
+            vfs.write_all(p(path), b"new").await.unwrap();
+            cache.refresh_after_direct_write(path).await.unwrap();
+            assert_eq!(cache.cache.read().contains_key(&ctx), pinned);
+            if pinned {
+                assert_eq!(cache.buffer_text(path, ctx, &block).unwrap(), "new", "the held block itself changed");
+            }
+            assert_eq!(cache.try_read_content(path).await.unwrap(), "new");
+        }
+    }
+
+    /// Unsaved text survives a write straight to the file, held or not, marked
+    /// dirty or not yet, and cannot then be saved over that write by accident.
+    #[tokio::test]
+    async fn a_direct_write_keeps_unsaved_text_and_reports_it() {
+        for (pinned, marked) in [(true, true), (true, false), (false, true)] {
+            let (vfs, cache) = tmp_cache().await;
+            let path = "/tmp/direct_unsaved.txt";
+            vfs.write_all(p(path), b"old").await.unwrap();
+            let (ctx, block) = cache.try_get_or_load(path).await.unwrap();
+            if pinned {
+                cache.pin(path, 7).unwrap();
+            }
+            cache.block_store().edit_text(ctx, &block, 0, "mine ", 0).unwrap();
+            if marked {
+                cache.mark_dirty(path).unwrap();
+            }
+            vfs.write_all(p(path), b"new").await.unwrap();
+
+            let refusal = cache.refresh_after_direct_write(path).await.expect_err("unsaved text is reported");
+            assert!(refusal.contains(path) && refusal.contains("unsaved changes"), "{refusal}");
+            assert_eq!(refusal.contains("editor session 7"), pinned, "{refusal}");
+            if !marked {
+                cache.mark_dirty(path).unwrap();
+            }
+            assert_eq!(cache.try_read_content(path).await.unwrap(), "mine old");
+            let outcome = cache.flush_one_guarded(path, false).await;
+            assert!(matches!(outcome, Err(FlushError::DiskChanged { .. })), "{outcome:?}");
+            assert_eq!(vfs.read_all(p(path)).await.unwrap(), b"new");
+        }
+    }
+
+    /// The unsaved text of a cold cache is in the document its swap marker
+    /// points at, which a direct write must not delete.
+    #[tokio::test]
+    async fn a_direct_write_keeps_the_document_of_an_unrecovered_swap() {
+        let (vfs, cache) = tmp_cache().await;
+        let path = "/tmp/direct_swap.txt";
+        vfs.write_all(p(path), b"old").await.unwrap();
+        let (ctx, block) = cache.try_get_or_load(path).await.unwrap();
+        cache.block_store().edit_text(ctx, &block, 0, "mine ", 0).unwrap();
+        cache.mark_dirty(path).unwrap();
+        cache.invalidate(path).unwrap();
+        vfs.write_all(p(path), b"new").await.unwrap();
+
+        let refusal = cache.refresh_after_direct_write(path).await.expect_err("the swap is reported");
+        assert!(refusal.contains("kj swap discard"), "{refusal}");
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "mine old");
+        assert!(cache.swap_recovered(path));
+    }
+
+    /// An edit that lands while the refresh reads the file is unsaved text
+    /// like any other.
+    #[tokio::test]
+    async fn an_edit_during_a_direct_writes_refresh_is_kept_and_reported() {
+        let (vfs, backend, cache) = paused_cache().await;
+        let path = "/tmp/direct_race.txt";
+        vfs.write_all(p(path), b"old").await.unwrap();
+        let (ctx, block) = cache.try_get_or_load(path).await.unwrap();
+        cache.pin(path, 7).unwrap();
+        vfs.write_all(p(path), b"new").await.unwrap();
+
+        backend.pause_next(Pause::ReadHeld);
+        let refreshing = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.refresh_after_direct_write(path).await })
+        };
+        backend.holding().await;
+        cache.block_store().edit_text(ctx, &block, 0, "mine ", 0).unwrap();
+        backend.release();
+
+        let refusal = refreshing.await.unwrap().expect_err("the edit is reported");
+        assert!(refusal.contains("unsaved changes"), "{refusal}");
+        assert_eq!(cache.buffer_text(path, ctx, &block).unwrap(), "mine old");
     }
 
     /// A `getattr` failure that is not "no such file" says nothing about the

@@ -441,14 +441,14 @@ fn line_col_of(text: &str, at: usize) -> (usize, usize) {
 struct Buffer {
     core: EditorCore,
     target: EditorTarget,
-    /// Normalized (terminator-stripped) content as of the last open/save — the
-    /// dirty/`ZQ` checkpoint. Matches `EditorCore`'s normalized view so dirty
-    /// compares like-to-like (a newline-terminated block opens clean).
+    /// The block's whole text, terminator included, as of the last open/save:
+    /// the dirty/`ZQ` checkpoint.
     saved_content: String,
-    /// The block's trailing terminator (`"\n"` or `""`) captured at load.
-    /// `EditorCore` strips modalkit's line terminator, so the terminator lives
-    /// here; edits mirror as diffs (never touching it) and `ZQ` re-applies it.
-    terminator: String,
+    /// The final newline of the block (`"\n"` or `""`), which the core's text
+    /// does not show. The block's text is the core's text followed by it
+    /// ([`Buffer::block_text`]). Edits mirror as diffs of the core's text and
+    /// never touch it; only another writer's change replaces it.
+    terminator: &'static str,
     /// Whether a **peer's** write merged into this buffer since the last
     /// load/save checkpoint — set by [`EditorSessions::reconcile_block`] (a
     /// non-self merge), reset when the checkpoint advances ([`EditorSessions::save`]).
@@ -475,19 +475,43 @@ impl Buffer {
     ) -> Result<Self, String> {
         let raw = block_text(blocks, &target)?;
         let mut core = EditorCore::new(&raw);
-        let terminator = if raw.ends_with('\n') { "\n" } else { "" }.to_string();
-        let saved_content = match disk_text {
-            Some(disk) => EditorCore::new(disk).text(),
-            None => core.text(),
-        };
+        let (_, terminator) = split_terminator(&raw);
         if let Some((line, col)) = cursor {
             core.set_cursor(line, col);
         }
+        let saved_content = disk_text.map(str::to_string).unwrap_or(raw);
         Ok(Buffer { core, target, saved_content, terminator, peer_wrote: false })
     }
 
+    /// The text the block holds when it and this buffer agree.
+    fn block_text(&self) -> String {
+        self.core.text() + self.terminator
+    }
+
     fn dirty(&self) -> bool {
-        self.core.text() != self.saved_content
+        self.block_text() != self.saved_content
+    }
+
+    /// Take the block's text `raw` when another writer changed it. Returns
+    /// whether it differed from this buffer; this session's own write coming
+    /// back does not.
+    fn take_block_text(&mut self, raw: &str) -> bool {
+        if self.block_text() == raw {
+            return false;
+        }
+        let (text, terminator) = split_terminator(raw);
+        self.core.apply_remote_text(text);
+        self.terminator = terminator;
+        true
+    }
+}
+
+/// Split a block's text into what the editor shows and its final newline, if
+/// it has one.
+fn split_terminator(raw: &str) -> (&str, &'static str) {
+    match raw.strip_suffix('\n') {
+        Some(text) => (text, "\n"),
+        None => (raw, ""),
     }
 }
 
@@ -566,8 +590,8 @@ impl EditorSession {
         let (path, arg_index, arg_count) =
             (self.path().to_string(), self.current, self.files.len());
         let buffer = self.buffer()?;
-        let checkpoint = buffer.saved_content.clone();
-        Ok(state_of(&mut buffer.core, &checkpoint, path, arg_index, arg_count))
+        let dirty = buffer.dirty();
+        Ok(state_of(&mut buffer.core, dirty, path, arg_index, arg_count))
     }
 
     /// The first file of the list, other than the current one, whose buffer
@@ -937,8 +961,8 @@ impl EditorSessions {
     /// The terminator the current buffer set aside at load: the block's raw
     /// text is the buffer text followed by it.
     #[cfg(test)]
-    fn terminator_for_test(&mut self, id: EditorSessionId) -> String {
-        self.sessions.get_mut(&id).unwrap().buffer().unwrap().terminator.clone()
+    fn terminator_for_test(&mut self, id: EditorSessionId) -> &'static str {
+        self.sessions.get_mut(&id).unwrap().buffer().unwrap().terminator
     }
 
     /// Feed keys to a session, mirror the produced edits onto the kernel block,
@@ -1026,7 +1050,6 @@ impl EditorSessions {
             let session = self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?;
             let player = self.registers.get_mut(&actor).expect("loaded above");
             let buffer = session.buffer()?;
-            let len_before = buffer.core.text().chars().count();
             let before = player.registers.text_cells();
             buffer.core.give_registers(std::mem::take(&mut player.registers));
             let ops = match input {
@@ -1041,17 +1064,7 @@ impl EditorSessions {
             if !registers.writes.is_empty() {
                 registers.before = before;
             }
-            let buffer_after = buffer.core.text();
-            let mirrored = mirror_ops(
-                &ops,
-                &buffer.target,
-                &buffer.terminator,
-                len_before,
-                &buffer_after,
-                blocks,
-                actor,
-                "editor keys",
-            );
+            let mirrored = mirror_ops(&ops, &buffer.target, blocks, actor, "editor keys");
             // A failed batch never reaches the kernel layer's table write,
             // so its register writes leave the store too.
             if let Err(e) = mirrored {
@@ -1453,13 +1466,11 @@ impl EditorSessions {
         else {
             return Vec::new();
         };
-        // The block's text is the merged truth; reconcile against its normalized
-        // (terminator-stripped) view, matching EditorCore's normalized buffer.
+        // The block's text is the merged truth.
         let raw = match block_text(blocks, &target) {
             Ok(t) => t,
             Err(_) => return Vec::new(), // block gone (deleted) — nothing to do
         };
-        let merged = raw.strip_suffix('\n').unwrap_or(&raw);
 
         let mut changed = Vec::new();
         for (id, session) in self.sessions.iter_mut() {
@@ -1468,7 +1479,7 @@ impl EditorSessions {
                 let Some(buffer) = file.buffer.as_mut().filter(|b| bound(b)) else {
                     continue;
                 };
-                if buffer.core.apply_remote_text(merged) {
+                if buffer.take_block_text(&raw) {
                     // A non-self write merged in: this buffer's checkpoint no
                     // longer owns the block's delta, so a ZQ rollback would
                     // clobber peer work. Sticky until the checkpoint advances.
@@ -1481,12 +1492,6 @@ impl EditorSessions {
             }
         }
         changed
-    }
-
-    /// Whether buffer `index` of a session differs from its checkpoint.
-    pub fn buffer_dirty(&mut self, id: EditorSessionId, index: usize) -> Result<bool, String> {
-        let session = self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?;
-        Ok(session.buffer_at(index)?.dirty())
     }
 
     /// Insert `text` at the session's *live* cursor — a paste, not
@@ -1521,19 +1526,12 @@ impl EditorSessions {
         }
         let session = self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?;
         let buffer = session.buffer()?;
-        let len_before = buffer.core.text().chars().count();
+        // The buffer does not show the block's final newline. A paste at the
+        // end that brings its own supplies that one, not a second.
+        let at_end = buffer.core.cursor() == buffer.core.text().chars().count();
+        let text = if at_end { text.strip_suffix(buffer.terminator).unwrap_or(text) } else { text };
         let ops = buffer.core.insert_at_cursor(text);
-        let buffer_after = buffer.core.text();
-        mirror_ops(
-            &ops,
-            &buffer.target,
-            &buffer.terminator,
-            len_before,
-            &buffer_after,
-            blocks,
-            actor,
-            "editor insert",
-        )?;
+        mirror_ops(&ops, &buffer.target, blocks, actor, "editor insert")?;
         session.state()
     }
 
@@ -1563,7 +1561,7 @@ impl EditorSessions {
     pub fn save_at(&mut self, id: EditorSessionId, index: usize) -> Result<EditorState, String> {
         let session = self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?;
         let buffer = session.buffer_at(index)?;
-        buffer.saved_content = buffer.core.text();
+        buffer.saved_content = buffer.block_text();
         // The checkpoint now contains every merged peer edit, so a rollback to
         // it can no longer clobber them — the entanglement resets.
         buffer.peer_wrote = false;
@@ -1612,17 +1610,15 @@ impl EditorSessions {
             if sibling_bound || buffer.peer_wrote {
                 continue;
             }
-            // Restore the normalized checkpoint *plus* the block's terminator,
-            // so a rollback never strips a trailing newline the block opened with.
-            let restore = format!("{}{}", buffer.saved_content, buffer.terminator);
+            let restore = &buffer.saved_content;
             let current = block_text(blocks, &buffer.target)?;
-            if current != restore {
+            if current != *restore {
                 blocks
                     .edit_text_as(
                         buffer.target.context_id,
                         &buffer.target.block_id,
                         0,
-                        &restore,
+                        restore,
                         current.chars().count(),
                         Some(actor),
                     )
@@ -1698,16 +1694,15 @@ pub struct SendSessions(pub EditorSessions);
 // SAFETY: see the type doc above — no thread-affine state; access is serialized.
 unsafe impl Send for SendSessions {}
 
-/// Build a renderer-facing state, marking dirty against `checkpoint`.
+/// Build a renderer-facing state.
 fn state_of(
     core: &mut EditorCore,
-    checkpoint: &str,
+    dirty: bool,
     path: String,
     arg_index: usize,
     arg_count: usize,
 ) -> EditorState {
     let text = core.text();
-    let dirty = text != checkpoint;
     let cursor = core.cursor();
     let mode = core.mode();
     let command_line = core.command_line();
@@ -1728,52 +1723,22 @@ fn state_of(
     }
 }
 
-/// Mirror a batch of buffer edits onto the kernel block, then reconcile the
-/// terminator boundary.
+/// Mirror a batch of buffer edits onto the kernel block.
 ///
-/// The block's raw text is the buffer's text followed by the `terminator`
-/// (`"\n"` or `""`) the session set aside at open. `EditOp` offsets count the
-/// buffer, which does not include that character, so an edit reaching the end
-/// of the buffer cannot say whether it means to land before or after it. The
-/// case that matters: inserting text that ends in the terminator at the very
-/// end splices in front of the raw one and stacks a second (`"end\n"` plus
-/// `"X\n"` giving `"endX\n\n"`).
-///
-/// So the ops go on verbatim and the boundary is settled once afterwards, and
-/// only for an edit that could have doubled it: one that reached the end of
-/// the buffer and supplied a terminator of its own. Such a batch loses the
-/// extra terminator if the block now carries two. Every other disagreement is
-/// left alone. That matters twice over. Two players on one block is a
-/// supported state (`docs/vi.md`), so rewriting the block to match this buffer
-/// would discard the other player's work. And `buffer_after` is not always the
-/// block's content minus the terminator: `EditorCore::insert_at` rebuilds the
-/// buffer from its own normalized text, which drops one trailing newline, so a
-/// block ending in a blank line comes back one newline short. Reconciling on
-/// that alone would delete a newline the edit never touched.
-///
-/// One rule, one place: `keys_checked` (typed keys, including Enter) and
-/// `insert_at_cursor` (paste) both call this instead of splicing ops onto the
-/// raw block themselves.
-#[allow(clippy::too_many_arguments)]
+/// Offsets count the buffer's text, which is the block's text without its
+/// final newline ([`Buffer::block_text`]), so an op's offset is the same in
+/// both and an op at the end of the buffer lands before that newline. The ops
+/// go on as they are and nothing reads the block to correct it afterwards:
+/// two players on one block is a supported state, and a second edit computed
+/// from such a read could land on the other player's text.
 fn mirror_ops(
     ops: &[kaijutsu_editor::EditOp],
     target: &EditorTarget,
-    terminator: &str,
-    len_before: usize,
-    buffer_after: &str,
     blocks: &SharedBlockStore,
     actor: PrincipalId,
     caller: &str,
 ) -> Result<(), String> {
-    let mut len = len_before;
-    let mut supplied_terminator_at_tail = false;
     for op in ops {
-        if !terminator.is_empty()
-            && op.offset + op.delete == len
-            && op.insert.ends_with(terminator)
-        {
-            supplied_terminator_at_tail = true;
-        }
         blocks
             .edit_text_as(
                 target.context_id,
@@ -1784,29 +1749,6 @@ fn mirror_ops(
                 Some(actor),
             )
             .map_err(|e| format!("{caller}: block mirror failed: {e}"))?;
-        len = len
-            .checked_sub(op.delete)
-            .ok_or_else(|| {
-                format!("{caller}: edit op deletes {} of {len} characters", op.delete)
-            })?
-            + op.insert.chars().count();
-    }
-    if !supplied_terminator_at_tail {
-        return Ok(());
-    }
-    let expected = format!("{buffer_after}{terminator}");
-    let actual = block_text(blocks, target)?;
-    if actual == format!("{expected}{terminator}") {
-        blocks
-            .edit_text_as(
-                target.context_id,
-                &target.block_id,
-                expected.chars().count(),
-                "",
-                terminator.chars().count(),
-                Some(actor),
-            )
-            .map_err(|e| format!("{caller}: terminator reconcile failed: {e}"))?;
     }
     Ok(())
 }
@@ -2155,22 +2097,120 @@ mod session_tests {
 
     #[tokio::test]
     async fn a_paste_away_from_the_tail_keeps_a_trailing_blank_line() {
-        // The terminator reconcile must only fire for an edit that reached the
-        // end of the buffer and supplied a terminator of its own. A block
-        // already ending in a blank line keeps it when the paste lands
-        // elsewhere, even though `insert_at` round-trips through the buffer's
-        // lossy normalized text and drops one newline from its own view.
+        // Only a paste at the end of the buffer can supply the block's final
+        // newline. A block ending in a blank line keeps it, in the buffer as
+        // in the block, when the paste lands elsewhere.
         let (blocks, target) = seeded(b"hello\n\n").await;
         let mut sessions = EditorSessions::new();
         let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
-        sessions
+        let st = sessions
             .insert_at_cursor(id, "X", &blocks, PrincipalId::system())
             .unwrap();
+        assert_eq!(st.text, "Xhello\n");
         assert_eq!(
             block_text(&blocks, &target).unwrap(),
             "Xhello\n\n",
             "a paste at the head must not cost the block a trailing newline"
         );
+    }
+
+    /// A paste at the end that brings its own newline is one edit of the
+    /// block. A second one, placed from a read of the block, would delete a
+    /// character of whatever a peer wrote between the read and the delete.
+    #[tokio::test]
+    async fn a_paste_at_the_tail_is_one_edit_and_takes_nothing_from_a_peer() {
+        let (blocks, target) = seeded(b"end\n").await;
+        let mut sessions = EditorSessions::new();
+        let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
+        sessions.keys(id, "A", &blocks, PrincipalId::system()).unwrap();
+
+        // The peer writes just before a second edit of the paste, if there is
+        // one, and after the paste otherwise.
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peer_writes = {
+            let (blocks, wrote) = (blocks.clone(), wrote.clone());
+            move || {
+                if !wrote.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    blocks.edit_text(target.context_id, &target.block_id, 0, "abc", 0).unwrap();
+                }
+            }
+        };
+        let (store, second) = (blocks.clone(), peer_writes.clone());
+        blocks.before_next_text_edit(move || store.before_next_text_edit(second));
+        sessions.insert_at_cursor(id, "X\n", &blocks, PrincipalId::system()).unwrap();
+        assert!(!wrote.load(std::sync::atomic::Ordering::SeqCst), "the paste edited the block twice");
+        peer_writes();
+
+        assert_eq!(block_text(&blocks, &target).unwrap(), "abcendX\n");
+    }
+
+    /// Every count of final newlines survives an edit, a substitution, a
+    /// paste at the end, a peer's edit and `ZQ`, and the block always holds
+    /// what the buffer says it does.
+    #[tokio::test]
+    async fn every_count_of_final_newlines_survives_a_session() {
+        let me = PrincipalId::system();
+        for tail in ["", "\n", "\n\n", "\n\n\n"] {
+            let opened = format!("one\ntwo{tail}");
+            let (blocks, target) = seeded(opened.as_bytes()).await;
+            let mut sessions = EditorSessions::new();
+            let (id, st) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
+            assert!(!st.dirty, "{opened:?} opens clean");
+            let check = |sessions: &mut EditorSessions, expected: &str, step: &str| {
+                assert_eq!(block_text(&blocks, &target).unwrap(), expected, "{step} on {opened:?}");
+                let held = sessions.state(id).unwrap().text + sessions.terminator_for_test(id);
+                assert_eq!(held, expected, "{step} on {opened:?}: the buffer");
+                let echo = sessions.reconcile_block(target.context_id, target.block_id, &blocks);
+                assert!(echo.is_empty(), "{step} on {opened:?}: its own write came back as a peer's");
+            };
+
+            sessions.keys(id, "iX<Esc>", &blocks, me).unwrap();
+            check(&mut sessions, &format!("Xone\ntwo{tail}"), "typing");
+            sessions.insert_at_cursor(id, "P", &blocks, me).unwrap();
+            check(&mut sessions, &format!("PXone\ntwo{tail}"), "a paste at the start");
+            sessions.keys(id, ":%s/one/1/<CR>", &blocks, me).unwrap();
+            check(&mut sessions, &format!("PX1\ntwo{tail}"), "a substitution");
+            sessions.quit(id, &blocks, me).unwrap();
+            assert_eq!(block_text(&blocks, &target).unwrap(), opened, "ZQ on {opened:?}");
+        }
+    }
+
+    /// A peer that adds or removes the block's final newline changes the
+    /// block: the buffer takes it, and a `ZQ` leaves the peer's text.
+    #[tokio::test]
+    async fn a_peers_change_to_the_final_newline_alone_is_a_peers_change() {
+        for (opened, pos, insert, delete, merged) in
+            [("end", 3, "\n", 0, "end\n"), ("end\n", 3, "", 1, "end"), ("end\n", 4, "\n", 0, "end\n\n")]
+        {
+            let (blocks, target) = seeded(opened.as_bytes()).await;
+            let mut sessions = EditorSessions::new();
+            let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
+            blocks.edit_text(target.context_id, &target.block_id, pos, insert, delete).unwrap();
+            let changed = sessions.reconcile_block(target.context_id, target.block_id, &blocks);
+            assert_eq!(changed.len(), 1, "{opened:?} -> {merged:?}");
+            assert!(changed[0].1.dirty, "{merged:?} is not the checkpoint {opened:?}");
+
+            sessions.keys(id, "iX<Esc>", &blocks, PrincipalId::system()).unwrap();
+            assert_eq!(block_text(&blocks, &target).unwrap(), format!("X{merged}"));
+            sessions.quit(id, &blocks, PrincipalId::system()).unwrap();
+            assert_eq!(block_text(&blocks, &target).unwrap(), format!("X{merged}"), "a ZQ detaches from {merged:?}");
+        }
+    }
+
+    /// A paste that ends in a newline, at the end of a block with none, gives
+    /// the block that newline, and the buffer agrees with it.
+    #[tokio::test]
+    async fn a_paste_at_the_end_of_an_unterminated_block_lands_whole() {
+        for paste in ["X", "X\n", "X\n\n"] {
+            let (blocks, target) = seeded(b"end").await;
+            let mut sessions = EditorSessions::new();
+            let (id, _) = sessions.open(&[RC_PATH], target, &blocks, None).unwrap();
+            sessions.keys(id, "A", &blocks, PrincipalId::system()).unwrap();
+            sessions.insert_at_cursor(id, paste, &blocks, PrincipalId::system()).unwrap();
+            assert_eq!(block_text(&blocks, &target).unwrap(), format!("end{paste}"));
+            sessions.keys(id, "Z", &blocks, PrincipalId::system()).unwrap();
+            assert_eq!(block_text(&blocks, &target).unwrap(), format!("end{paste}Z"), "typed after {paste:?}");
+        }
     }
 
     #[tokio::test]

@@ -2412,10 +2412,8 @@ impl Kernel {
                 let mut message = join_notes(update.state.message.clone(), register_error);
                 let mut go = update.go;
                 let is_board = self.is_board_editor(id);
-                if !is_board && self.editor_sessions.lock().0.buffer_dirty(id, update.buffer)? {
-                    self.file_cache
-                        .mark_dirty(fp)
-                        .map_err(|e| format!("editor keys: failed to mark {fp} dirty: {e}"))?;
+                if !is_board {
+                    self.editor_mark_edited(fp).map_err(|e| format!("editor keys: {e}"))?;
                 }
                 if update.saved {
                     if is_board {
@@ -2467,23 +2465,13 @@ impl Kernel {
                         }
                     };
                 }
-                // Session is already closed; mark dirty before flush (and for any rolled-back blocks
-                // that now diverge from disk) so swap recovery tracks them if flush fails or is skipped.
+                // Session is already closed; mark before the flush so swap recovery tracks the
+                // text if the flush fails or is skipped.
                 let fp = update.path.as_str();
-                let mark = update
-                    .saved
-                    .then_some(fp)
-                    .into_iter()
-                    .chain(update.quit.rolled_back.iter().map(String::as_str));
-                let mut mark_err = None;
-                for path in mark {
-                    if let Err(e) = self.file_cache.mark_dirty(path) {
-                        mark_err = Some(format!(
-                            "editor keys: failed to mark {path} dirty before close: {e}"
-                        ));
-                        break;
-                    }
-                }
+                let mark_err = self
+                    .mark_closed_files(update.saved.then_some(fp), &update.quit)
+                    .err()
+                    .map(|e| format!("editor keys: before close: {e}"));
                 let refused = if mark_err.is_none() && update.saved {
                     self.config_refusal_for(recorded.clone(), &typists, fp).await
                 } else {
@@ -2568,14 +2556,45 @@ impl Kernel {
         drop(sessions);
         if !self.is_board_editor(id)
             && let Some(fp) = file_path.as_deref()
-            && state.dirty
         {
-            self.file_cache
-                .mark_dirty(fp)
-                .map_err(|e| format!("editor insert: failed to mark {fp} dirty: {e}"))?;
+            self.editor_mark_edited(fp).map_err(|e| format!("editor insert: {e}"))?;
         }
         let state = self.publish_current_editor_state(id, state.message)?;
         Ok(state)
+    }
+
+    /// Mark `path` dirty if its buffer holds text disk does not. A save asks
+    /// too: it can land between another caller's edit and that edit's mark,
+    /// and a flush of an unmarked buffer writes nothing.
+    fn editor_mark_edited(&self, path: &str) -> Result<(), String> {
+        if self.file_cache.needs_mark(path)? {
+            self.file_cache
+                .mark_dirty(path)
+                .map_err(|e| format!("failed to mark {path} dirty: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Mark what a closed session leaves unsaved, before its pins are
+    /// released: the file it `saved`, the ones it rolled back, and any other
+    /// loaded file whose buffer holds text disk does not. The last are files
+    /// `quit` detached from without a rollback, where the closing batch's own
+    /// edit stays on the block. A failure does not stop the remaining marks;
+    /// the first one is returned.
+    fn mark_closed_files(&self, saved: Option<&str>, quit: &crate::editor::QuitReport) -> Result<(), String> {
+        let mut result = Ok(());
+        for path in &quit.loaded {
+            let changed = saved == Some(path.as_str()) || quit.rolled_back.contains(path);
+            let marked = if changed {
+                self.file_cache
+                    .mark_dirty(path)
+                    .map_err(|e| format!("failed to mark {path} dirty: {e}"))
+            } else {
+                self.editor_mark_edited(path)
+            };
+            result = result.and(marked);
+        }
+        result
     }
 
     /// Current state of an open session, whoever asks. Test inspection only:
@@ -2642,6 +2661,8 @@ impl Kernel {
             }
         } else if let Some(refused) = self.editor_config_refusal(id, &fp).await {
             Some(refused)
+        } else if let Err(e) = self.editor_mark_edited(&fp) {
+            Some(e)
         } else if let Err(e) = self.file_cache.flush_one_guarded(&fp, false).await {
             Some(flush_error_message(&fp, &e, self.id()))
         } else {
@@ -2711,15 +2732,7 @@ impl Kernel {
         }
         // Any close deletes the session's recovery record.
         report.recovery_error = report.recovery.and_then(|rid| self.delete_editor_recovery(rid));
-        let mut mark_err = None;
-        for fp in &report.rolled_back {
-            if let Err(e) = self.file_cache.mark_dirty(fp) {
-                mark_err = Some(format!(
-                    "editor quit: rollback landed but failed to mark {fp} dirty: {e}"
-                ));
-                break;
-            }
-        }
+        let mark_err = self.mark_closed_files(None, &report).err().map(|e| format!("editor quit: {e}"));
         // Release pins taken when each file loaded.
         for fp in &report.loaded {
             self.file_cache.unpin(fp, id.as_u64());
@@ -2757,15 +2770,15 @@ impl Kernel {
         Ok(())
     }
 
-    /// Invalidate the [`FileDocumentCache`] entry for a config path after an
-    /// out-of-band VFS write (e.g. `kj rc add/rm`, `kj config reset`).
-    pub fn invalidate_config_file_cache(&self, path: &str) -> Result<(), String> {
+    /// Bring the [`FileDocumentCache`] buffer of a config path up to date
+    /// after an out-of-band VFS write (e.g. `kj rc add/rm`, `kj config
+    /// reset`). A buffer with unsaved text is kept and reported as the error
+    /// ([`FileDocumentCache::refresh_after_direct_write`]).
+    pub async fn invalidate_config_file_cache(&self, path: &str) -> Result<(), String> {
         if kaijutsu_types::paths::is_config_doc_root(path)
-            && let Err(e) = self.file_cache.invalidate_document(path)
+            && let Err(e) = self.file_cache.refresh_after_direct_write(path).await
         {
-            // The cache shadow is now inconsistent with the written config block;
-            // a later kaish `cat` could serve stale text. Loud, not swallowed.
-            tracing::warn!("failed to invalidate file cache for {path}: {e}");
+            tracing::warn!("the file cache does not follow the write to {path}: {e}");
             return Err(e);
         }
         Ok(())
@@ -3547,6 +3560,135 @@ mod tests {
             last.text,
             published.iter().map(|s| s.text.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    /// An edit that brings the buffer back to the session's checkpoint still
+    /// has to be saved when disk has moved on through another writer: `:w`
+    /// writes it, not nothing.
+    #[tokio::test]
+    async fn an_edit_back_to_the_checkpoint_is_still_written() {
+        use crate::vfs::VfsOps as _;
+        use std::path::Path;
+
+        let kernel = kernel_with_mem_fs().await;
+        let me = kaijutsu_types::PrincipalId::system();
+        let path = "/mem/note.txt";
+        kernel.vfs().write_all(Path::new(path), b"hello\n").await.unwrap();
+        let (id, _) = kernel.editor_open(path).await.unwrap();
+
+        let cache = kernel.file_cache();
+        cache.create_or_replace(path, "Xhello\n", me).await.unwrap();
+        cache.mark_dirty(path).unwrap();
+        cache.flush_one(path).await.unwrap();
+        let target = crate::editor::resolve_editor_target(path, cache).await.unwrap();
+        kernel.editor_reconcile_block(target.context_id, target.block_id);
+
+        let st = kernel.editor_keys(id, "0x", me).await.unwrap();
+        assert_eq!((st.text.as_str(), st.dirty), ("hello", false), "back at the checkpoint");
+        kernel.editor_keys(id, ":w<CR>", me).await.unwrap();
+        assert_eq!(kernel.vfs().read_all(Path::new(path)).await.unwrap(), b"hello\n");
+    }
+
+    /// A save that lands between an edit and its `mark_dirty` writes the edit.
+    #[tokio::test]
+    async fn a_save_before_the_edit_is_marked_writes_it() {
+        use crate::vfs::VfsOps as _;
+        use std::path::Path;
+
+        let kernel = kernel_with_mem_fs().await;
+        let path = "/mem/note.txt";
+        kernel.vfs().write_all(Path::new(path), b"hello\n").await.unwrap();
+        let (id, _) = kernel.editor_open(path).await.unwrap();
+        // The first half of a key batch: the session and its block, no mark.
+        kernel
+            .editor_sessions
+            .lock()
+            .0
+            .keys(id, "iX<Esc>", kernel.blocks(), kaijutsu_types::PrincipalId::system())
+            .unwrap();
+        let st = kernel.editor_save(id).await.unwrap();
+        assert!(!st.dirty, "{:?}", st.message);
+        assert_eq!(kernel.vfs().read_all(Path::new(path)).await.unwrap(), b"Xhello\n");
+    }
+
+    /// A close that may not roll back, because another session holds the file
+    /// or a peer wrote it, leaves the closing batch's own edit on the block.
+    /// That text is unsaved and needs its swap marker.
+    #[tokio::test]
+    async fn a_close_that_keeps_its_edit_marks_it() {
+        use crate::vfs::VfsOps as _;
+
+        let me = kaijutsu_types::PrincipalId::system();
+        let path = "/mem/note.txt";
+        for peer in ["session", "write"] {
+            for close in ["ZQ", "quit"] {
+                let kernel = kernel_with_mem_fs().await;
+                kernel.vfs().write_all(std::path::Path::new(path), b"hello\n").await.unwrap();
+                let (id, _) = kernel.editor_open(path).await.unwrap();
+                let kept = if peer == "session" {
+                    kernel.editor_open(path).await.unwrap();
+                    "Xhello\n"
+                } else {
+                    let cache = kernel.file_cache();
+                    cache.create_or_replace(path, "hello\npeer\n", me).await.unwrap();
+                    cache.mark_dirty(path).unwrap();
+                    cache.flush_one(path).await.unwrap();
+                    let target = crate::editor::resolve_editor_target(path, cache).await.unwrap();
+                    kernel.editor_reconcile_block(target.context_id, target.block_id);
+                    "Xhello\npeer\n"
+                };
+                let marked = || {
+                    let rows = kernel.kernel_db().lock().list_dirty_file_buffers().unwrap();
+                    rows.iter().any(|r| r.path == path)
+                };
+                assert!(!marked(), "{peer}/{close}: precondition: nothing unsaved");
+                if close == "ZQ" {
+                    kernel.editor_keys(id, "iX<Esc>ZQ", me).await.unwrap();
+                } else {
+                    // The first half of a key batch: the block, no mark.
+                    kernel.editor_sessions.lock().0.keys(id, "iX<Esc>", kernel.blocks(), me).unwrap();
+                    kernel.editor_quit(id, me).unwrap();
+                }
+                assert_eq!(kernel.file_cache().try_read_content(path).await.unwrap(), kept, "{peer}/{close}");
+                assert!(marked(), "{peer}/{close}: the kept edit has no swap marker");
+            }
+        }
+    }
+
+    /// Moving the cursor in an unchanged buffer leaves no swap marker.
+    #[tokio::test]
+    async fn a_motion_in_an_unchanged_buffer_marks_nothing() {
+        use crate::vfs::VfsOps as _;
+
+        let kernel = kernel_with_mem_fs().await;
+        kernel.vfs().write_all(std::path::Path::new("/mem/note.txt"), b"hello\n").await.unwrap();
+        let (id, _) = kernel.editor_open("/mem/note.txt").await.unwrap();
+        kernel.editor_keys(id, "l", kaijutsu_types::PrincipalId::system()).await.unwrap();
+        assert!(!kernel.file_cache().needs_mark("/mem/note.txt").unwrap());
+    }
+
+    /// A file keeps its count of final newlines through open, edit, paste at
+    /// the end and `:w`.
+    #[tokio::test]
+    async fn a_saved_file_keeps_its_final_newlines() {
+        use crate::vfs::VfsOps as _;
+        use std::path::Path;
+
+        let me = kaijutsu_types::PrincipalId::system();
+        for tail in ["", "\n", "\n\n", "\n\n\n"] {
+            let kernel = kernel_with_mem_fs().await;
+            let path = Path::new("/mem/note.txt");
+            kernel.vfs().write_all(path, format!("one{tail}").as_bytes()).await.unwrap();
+            let (id, _) = kernel.editor_open("/mem/note.txt").await.unwrap();
+            kernel.editor_keys(id, "A!", me).await.unwrap();
+            kernel.editor_insert_unchecked(id, "?", me).unwrap();
+            let st = kernel.editor_keys(id, "<Esc>:w<CR>", me).await.unwrap();
+            assert!(!st.dirty, "{tail:?}: {:?}", st.message);
+            assert_eq!(
+                String::from_utf8(kernel.vfs().read_all(path).await.unwrap()).unwrap(),
+                format!("one!?{tail}")
+            );
+        }
     }
 
     #[tokio::test]

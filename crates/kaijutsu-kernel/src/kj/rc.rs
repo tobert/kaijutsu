@@ -239,7 +239,7 @@ impl KjDispatcher {
         // (`parse_rc_path`), never another tree or a host-only grant file.
         // An rc write goes to the host file, not the FileDocumentCache shadow
         // that backs kaish `cat` and the file tools — capture the path so we
-        // can drop that stale shadow after a successful write.
+        // can refresh that shadow after a successful write.
         let write_path = match &parsed.command {
             RcCommand::Add { path, .. } | RcCommand::Rm { path } => Some(path.clone()),
             _ => None,
@@ -264,17 +264,16 @@ impl KjDispatcher {
         };
         if let Some(path) = write_path
             && let KjResult::Ok { message, .. } = &result
-            && let Err(refusal) = self.kernel().invalidate_config_file_cache(&path)
+            && let Err(refusal) = self.kernel().invalidate_config_file_cache(&path).await
         {
-            // The host file changed and the cached copy did not, so this is
-            // not a clean success. Closing the session releases the hold but
-            // does not refresh the copy, and neither verb can run again on the
-            // same path (`add` finds it present, `rm` finds it gone).
+            // The host file changed and the buffer over it did not, so this is
+            // not a clean success. Neither verb can run again on the same path
+            // (`add` finds it present, `rm` finds it gone), so the refusal
+            // itself names what settles the buffer.
             return KjResult::Err(format!(
                 "{message}\n\
-                 kj rc: the host file changed, but its cached copy was not refreshed, so reads \
-                 still serve the old text: {refusal}. The copy refreshes when it is next \
-                 invalidated or the kernel restarts."
+                 kj rc: the host file changed, but the buffer open over it was not refreshed: \
+                 {refusal}."
             ));
         }
         result

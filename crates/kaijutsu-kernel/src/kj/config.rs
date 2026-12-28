@@ -134,7 +134,7 @@ impl KjDispatcher {
         //
         // A `reset` writes straight to the host file, bypassing the
         // FileDocumentCache shadow that backs kaish `cat`/file tools —
-        // capture the canonical path so we can drop the stale shadow after a
+        // capture the canonical path so we can refresh the shadow after a
         // success.
         let write_path = match &parsed.command {
             ConfigCommand::Reset { path } => config_canonical(path).ok(),
@@ -147,15 +147,14 @@ impl KjDispatcher {
         };
         if let Some(canonical) = write_path
             && let KjResult::Ok { message, .. } = &result
-            && let Err(refusal) = self.kernel().invalidate_config_file_cache(&canonical)
+            && let Err(refusal) = self.kernel().invalidate_config_file_cache(&canonical).await
         {
-            // The host file was reset and the cached copy was not, so this is
-            // not a clean success.
+            // The host file was reset and the buffer over it was not, so this
+            // is not a clean success.
             return KjResult::Err(format!(
                 "{message}\n\
-                 kj config reset: the host file was written, but its cached copy was not \
-                 refreshed, so reads still serve the old text: {refusal}; then run \
-                 `kj config reset '{canonical}'` again."
+                 kj config reset: the host file was written, but the buffer open over it was \
+                 not refreshed: {refusal}."
             ));
         }
         result
@@ -613,35 +612,71 @@ mod tests {
         assert_ne!(d.read_config_content("/config/kernel/gate.toml").await.unwrap().as_deref(), Some("# clobbered"));
     }
 
-    /// `kj config reset` on a path an editor session holds writes the default
-    /// and fails, naming the session; once the session is closed, running it
-    /// again succeeds and the cache serves the default.
+    /// `kj config reset` on a path an editor session holds with nothing
+    /// unsaved gives the session the default, as any other writer's edit.
     ///
-    /// Falsified by discarding the `Err` of `invalidate_config_file_cache` in
-    /// the dispatcher: the verb then reports plain success.
+    /// Falsified by refusing every pinned path in
+    /// `FileDocumentCache::refresh_after_direct_write`.
     #[tokio::test]
-    async fn reset_on_a_path_an_editor_session_holds_reports_the_stale_cache() {
+    async fn reset_on_a_path_an_editor_session_holds_unedited_refreshes_it() {
         let d = test_dispatcher_rc().await;
         let c = test_caller();
         let path = "/config/kernel/theme.toml";
         d.write_config_content(path, "# clobbered").await.unwrap();
         let (id, _) = d.kernel().editor_open(path).await.unwrap();
 
+        let reset = d.dispatch(&[s("config"), s("reset"), s("theme.toml")], &c).await;
+        assert!(matches!(reset, KjResult::Ok { .. }), "nothing unsaved to refuse for: {reset:?}");
+        let target = crate::editor::resolve_editor_target(path, d.kernel().file_cache()).await.unwrap();
+        // The server runs this from the block feed.
+        d.kernel().editor_reconcile_block(target.context_id, target.block_id);
+        let shown = d.kernel().editor_state(id).unwrap().text;
+        assert_eq!(shown, crate::config_seed::DEFAULT_THEME.strip_suffix('\n').unwrap_or(crate::config_seed::DEFAULT_THEME));
+    }
+
+    /// `kj config reset` on a path whose editor session has unsaved text
+    /// writes the default and fails, naming the session. The unsaved text
+    /// stays in the session, and `:w` refuses to put it over the default.
+    ///
+    /// Falsified by discarding the `Err` of `invalidate_config_file_cache` in
+    /// the dispatcher: the verb then reports plain success.
+    #[tokio::test]
+    async fn reset_under_unsaved_editor_text_keeps_it_and_says_so() {
+        let d = test_dispatcher_rc().await;
+        let c = test_caller();
+        let path = "/config/kernel/theme.toml";
+        d.write_config_content(path, "# clobbered").await.unwrap();
+        let (id, _) = d.kernel().editor_open(path).await.unwrap();
+        d.kernel().editor_keys(id, "iMINE<Esc>", c.inv.actor_id).await.unwrap();
+
         let refused = d.dispatch(&[s("config"), s("reset"), s("theme.toml")], &c).await;
-        let KjResult::Err(message) = refused else { panic!("a stale cache is not a clean success: {refused:?}") };
+        let KjResult::Err(message) = refused else { panic!("a kept buffer is not a clean success: {refused:?}") };
         assert!(message.contains("the host file was written"), "{message}");
         assert!(message.contains(&format!("editor session {}", id.as_u64())), "names the session: {message}");
-        assert!(message.contains("kj config reset '/config/kernel/theme.toml'"), "says what to run: {message}");
+        assert!(message.contains("unsaved changes") && message.contains(":w!"), "says what to do: {message}");
         assert_eq!(
             d.read_config_content(path).await.unwrap().as_deref(),
             Some(crate::config_seed::DEFAULT_THEME),
             "the host file holds the default"
         );
-        assert!(d.kernel().editor_state(id).is_ok(), "the session survives");
+        assert_eq!(d.kernel().editor_state(id).unwrap().text, "MINE# clobbered", "the unsaved text is kept");
 
-        d.kernel().editor_close(id, c.inv.actor_id).await.unwrap();
-        let again = d.dispatch(&[s("config"), s("reset"), s("theme.toml")], &c).await;
-        assert!(matches!(again, KjResult::Ok { .. }), "after the session closes: {again:?}");
+        let saved = d.kernel().editor_keys(id, ":w<CR>", c.inv.actor_id).await.unwrap();
+        assert!(saved.dirty && saved.message.is_some(), "`:w` refuses: {saved:?}");
+        assert_eq!(
+            d.read_config_content(path).await.unwrap().as_deref(),
+            Some(crate::config_seed::DEFAULT_THEME),
+            "the refused `:w` wrote nothing"
+        );
+
+        // Both steps the refusal names for dropping the text.
+        d.kernel().editor_keys(id, ":q!<CR>", c.inv.actor_id).await.unwrap();
+        let discarded = d.dispatch(&[s("swap"), s("discard"), s(path)], &c).await;
+        assert!(discarded.is_ok(), "{discarded:?}");
+        assert_eq!(
+            d.kernel().file_cache().try_read_content(path).await.unwrap(),
+            crate::config_seed::DEFAULT_THEME
+        );
     }
 
     /// `kj config reset council/guardian.md` restores the guardian policy,

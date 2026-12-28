@@ -78,7 +78,7 @@ that led to it. The timeline is not available in the TUI yet.
 `vi` opens a real vi-like editor on a file or configuration block. The editor is a kernel-owned session driven through a tool-shaped surface; a client, a model, and headless tests all act as drivers of the same `EditorCore` engine (`kaijutsu-editor` crate).
 
 - **Editor sessions and rollback:** Kernel sessions hold argument lists and manage `EditorCore` instances. Rollback and checkpoints use `Buffer.saved_content`. The entanglement guard (`peer_wrote`) ensures cleanup drops sessions without overwriting concurrent sibling writes.
-- **Shared register store (`editor_registers`):** Text registers (unnamed, numbered, named `"a`–`"z`, macros, last `:` line, search pattern) are shared across sessions and client compose buffers via a kernel-owned register store.
+- **Shared register store (`editor_registers`):** Text registers (unnamed, numbered, named `"a`–`"z`) are shared across sessions and client compose buffers via a kernel-owned register store.
 - **Command dialect (`:`):** Core verbs (`:w`, `:q`, `:wq`, `:q!`, `:x`, `:w!`), argument lists (`:n`, `:N`, `:first`, `:last`, `:args`, `:wn`), substitute (`:s/old/new/`, `:%s/…/…/`), and search/dot-repeat (`/pat`, `.`) are fully supported. There is no `:r` or `:e`: the editor reads no files and runs no commands. Pull text in from the Ctrl-Z shell (the active context's kaish) and paste it.
 - **Argument list recovery:** `:n`, `:N`, `:args`, `:first` and `:last` navigate multi-file sessions; `vi <file>` with a file already in the session's list joins it. Swap recovery (`vi -r` / `kj vi recover`) loads recovered edits into dirty buffers pending explicit acknowledgment (`kj swap ack` / `kj swap discard`).
 
@@ -87,4 +87,5 @@ that led to it. The timeline is not available in the TUI yet.
 **Disk is the source of truth.** File buffers are caches, never replacements for disk.
 - **`dirty_file_buffers` swap table:** Unsaved work is persisted in durable file documents as swap files. On reopen, the kernel announces recovered swaps rather than serving them silently.
 - **W12 changed-on-disk guard:** `:w` refuses to overwrite a file that was deleted, or whose text differs from what the buffer was loaded from or last wrote, unless overridden with `:w!`. A new timestamp on the same text is not a change.
+- **Writes past the buffer:** `kj config reset` and `kj rc add`/`rm` write the file directly. An open buffer with nothing unsaved then takes the new text. A buffer with unsaved text keeps it, the command fails and says so, and `:w` refuses.
 - **`kj swap` management:** Use `kj swap list`, `kj swap ack '<path>'`, and `kj swap discard '<path>'` to inspect and resolve recovered swaps explicitly.
