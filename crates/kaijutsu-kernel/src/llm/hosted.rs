@@ -246,9 +246,7 @@ mod tests {
     #[test]
     fn each_kind_runs_its_own_search_with_the_options_it_takes() {
         assert!(check_offer(BackendKind::Anthropic, "a", &spec("web_search", "web_search_20250305")).is_ok());
-        assert!(check_offer(BackendKind::ChatGpt, "c", &spec("web_search", "web_search")).is_ok());
         assert!(check_offer(BackendKind::Gemini, "g", &spec("web_search", "google_search")).is_ok());
-        assert!(check_offer(BackendKind::ChatGpt, "c", &spec("web_search", "web_search_20250305")).is_err());
         assert!(check_offer(BackendKind::DeepSeek, "d", &spec("web_search", "web_search")).is_err());
 
         let mut anthropic = spec("web_search", "web_search_20250305");
@@ -256,15 +254,19 @@ mod tests {
         anthropic.blocked_domains = vec!["example.com".into()];
         assert!(check_offer(BackendKind::Anthropic, "a", &anthropic).is_ok());
 
-        let mut responses = spec("web_search", "web_search");
-        responses.allowed_domains = vec!["rust-lang.org".into()];
-        assert!(check_offer(BackendKind::ChatGpt, "c", &responses).is_ok());
-        responses.max_uses = Some(2);
-        let refused = check_offer(BackendKind::ChatGpt, "c", &responses).unwrap_err();
-        assert!(refused.contains("max_uses"), "{refused}");
-        let mut blocked = spec("web_search", "web_search");
-        blocked.blocked_domains = vec!["example.com".into()];
-        assert!(check_offer(BackendKind::ChatGpt, "c", &blocked).unwrap_err().contains("blocked"));
+        for kind in [BackendKind::ChatGpt, BackendKind::OpenAiResponses] {
+            assert!(check_offer(kind, "responses", &spec("web_search", "web_search_20250305")).is_err());
+            let mut responses = spec("web_search", "web_search");
+            assert!(check_offer(kind, "responses", &responses).is_ok());
+            responses.allowed_domains = vec!["docs.example".into()];
+            assert!(check_offer(kind, "responses", &responses).is_ok());
+            responses.max_uses = Some(2);
+            let refused = check_offer(kind, "responses", &responses).unwrap_err();
+            assert!(refused.contains("max_uses"), "{refused}");
+            let mut blocked = spec("web_search", "web_search");
+            blocked.blocked_domains = vec!["blocked.example".into()];
+            assert!(check_offer(kind, "responses", &blocked).unwrap_err().contains("blocked"));
+        }
         let mut gemini = spec("web_search", "google_search");
         gemini.allowed_domains = vec!["rust-lang.org".into()];
         assert!(check_offer(BackendKind::Gemini, "g", &gemini).unwrap_err().contains("allowed"));

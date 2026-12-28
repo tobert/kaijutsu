@@ -522,8 +522,14 @@ mod tests {
             config.validate().unwrap();
             let provider = Provider::from_backend(&config, &Endpoints::default(), &test_credentials()).unwrap();
             assert_eq!(provider.kind().as_str(), kind);
-            let opts = BuildOpts::new("gpt-6.3-astra", 1024).with_effort("medium")
+            let mut opts = BuildOpts::new("gpt-6.3-astra", 1024).with_effort("medium")
                 .with_reasoning_summary("none").with_verbosity("medium");
+            if kind == "openai-responses" {
+                opts.hosted.push(crate::llm::stream::HostedToolSpec {
+                    name: "web_search".into(), wire_type: "web_search".into(), max_uses: None,
+                    allowed_domains: vec!["docs.example".into()], blocked_domains: Vec::new(),
+                });
+            }
             let mut stream = provider.stream(opts, vec![Message::user("hello")]).await.unwrap();
             loop {
                 match stream.next_event().await {
@@ -545,7 +551,10 @@ mod tests {
                 assert_eq!(body["reasoning"], serde_json::json!({"effort": "medium", "context": "all_turns"}));
                 assert_eq!(body["text"]["verbosity"], "medium");
                 assert_eq!(body["max_output_tokens"], 1024);
+                assert_eq!(body["tools"], serde_json::json!([{ "type": "web_search", "filters": { "allowed_domains": ["docs.example"] } }]));
+                assert_eq!(body["include"], serde_json::json!(["reasoning.encrypted_content", "web_search_call.action.sources"]));
             } else {
+                assert!(body.get("tools").is_none());
                 assert_eq!(body["max_completion_tokens"], 1024);
                 assert_eq!(body["reasoning_effort"], "medium");
             }

@@ -1,12 +1,11 @@
 # Hosted tools
 
 A **hosted tool** is a tool the model provider runs inside its own sampling
-loop: Anthropic `web_search`, `web_fetch`, and `code_execution`; OpenAI
-Responses `web_search`; Gemini `google_search` and `url_context`; Alibaba
-search. The kernel declares it on the request and records what the provider
-reports. It never dispatches the call, and the gate never sees it per call.
-Its call and result arrive inside the assistant's own message, not as a
-`tool_result` in a user message.
+loop. The kernel offers it on the request and records what the provider
+reports. It never dispatches or approves individual calls, and
+`context_egress` does not constrain those calls. The call and result arrive
+inside the assistant's own message, not as a `tool_result` in a user message.
+See “Providers” below for the tools Kaijutsu offers.
 
 This is a design note for work in progress. Each part below names what
 ships and when.
@@ -16,13 +15,13 @@ ships and when.
 - **The character's model owns the grant.** A hosted tool is part of a
   character's model config (`character_models`), like effort or max_tokens.
   A context copies it into its `model` slot (`context_slots`) when the
-  context is created, and the slot never changes after that. Distill and gate
+  context is created, and the slot never changes after that. Hosted tools
+  are opt-in: a backend offering a tool does not grant it. Distill and gate
   slots and one-shot prompts get no hosted tools.
-- **A mismatch is refused when the slot is copied.** If the slot's backend
-  does not offer a tool the character's model lists, the copy (context
-  create, fork with a model override, character model change) fails and
-  names the tool. At turn time a mismatch means the DB was edited behind the
-  kernel's back, and the turn fails.
+- **The backend must offer the tool and its options.** The kernel checks
+  when setting the grant, changing the character's model, and copying the
+  character's model into a context. It checks again before sending a turn
+  so an invalid option is not silently dropped.
 - **The same provider gets its raw blocks back unchanged.** Claude 5 thinking
   blocks are tied to the exact earlier content. `server_tool_use`, the
   `*_tool_result` blocks (with `encrypted_content`), and text `citations` go
@@ -45,10 +44,10 @@ ships and when.
   client tool loop does not change. The Claude builder adds each spec to
   `tools[]` after the client tools; the Responses builder adds `{"type":
   "web_search"}` (with `filters.allowed_domains`) and asks for
-  `web_search_call.action.sources`. `Provider::stream` refuses a request
-  offering hosted tools to any provider but the Anthropic dialect,
-  `chatgpt`, and `gemini`, and one-shot prompts clear them. The Gemini
-  builder adds `{"googleSearch": {}}` and `toolConfig.
+  `web_search_call.action.sources` on both the ChatGPT plan and platform
+  paths. `Provider::stream` checks each spec against its backend kind;
+  one-shot prompts clear the specs. The Gemini builder adds
+  `{"googleSearch": {}}` and `toolConfig.
   includeServerSideToolInvocations`, which the API requires beside
   function calling and which streams the search as parts. Each offer in
   `llm::hosted::offers` names the options its provider honors; Responses
@@ -135,11 +134,18 @@ ships and when.
 
 | Provider | Tools | Wire shape |
 |---|---|---|
-| Anthropic | `web_search`, `web_fetch`, `code_execution` | typed `tools[]` entries; `server_tool_use` and `*_tool_result` blocks; `citations` on text; `pause_turn` |
-| OpenAI Responses (`chatgpt`) | `web_search` | `web_search_call` output items |
-| Gemini | `google_search`, `url_context`, `code_execution` | grounding metadata; `executableCode` and `codeExecutionResult` parts |
-| Alibaba | search | `enable_search` request flag; no call blocks, billing only |
-| DeepSeek, `openai` | none | |
+| Anthropic | `web_search`, `web_fetch` | typed `tools[]` entries; `server_tool_use` and `*_tool_result` blocks; `citations` on text; `pause_turn` |
+| ChatGPT plan (`chatgpt`) | `web_search` | `web_search_call` output items over WebSocket or HTTP |
+| OpenAI platform Responses (`openai-responses`) | `web_search` | `web_search_call` output items over HTTP |
+| Gemini | `web_search` | `googleSearch` request entry, hosted tool parts, and grounding metadata |
+| All other backend kinds (including Alibaba, DeepSeek, and OpenAI Chat Completions) | none | |
+
+`chatgpt` takes its bearer from the plan sign-in. `openai-responses` uses
+its configured endpoint and, where required, an API key. Both accept the
+same search grant. A grant makes search available to the model; it does
+not force a search (`tool_choice: auto`) or guarantee that the model,
+account, or endpoint supports it. Kaijutsu does not keep a per-model
+search allowlist.
 
 ## Slices
 
@@ -155,11 +161,12 @@ ships and when.
   `kj` verbs.
 - **S3.** Anthropic `web_fetch` (`web_fetch_20250910`, done, verified live
   on Haiku 5.5; a fetched page's summary carries its text up to 32 KiB);
-  Responses `web_search` (done, verified live on GPT-6 luna through the
-  platform API with the same body and decoder, replay with `store: false`
-  accepted; a ChatGPT plan sign-in is not tested); Gemini `google_search`
-  (done, verified live on Gemini 3.5 Flash beside a function tool; replay
-  accepted); Alibaba search.
+  Responses `web_search` (a prior GPT-6 luna test sent the plan-style body
+  to the platform API and verified replay with `store: false`; loopback
+  tests exercise the platform request and the plan WebSocket request,
+  response, usage, and replay. Live plan acceptance and billing are
+  unverified); Gemini `web_search` (verified live on Gemini 3.5 Flash
+  beside a function tool; replay accepted).
 
 ## Open
 

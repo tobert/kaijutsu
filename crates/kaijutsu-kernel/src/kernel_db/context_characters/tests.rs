@@ -1324,6 +1324,46 @@ fn a_character_models_hosted_tools_reach_the_model_slot_and_the_turn() {
     assert_eq!(opts.hosted, vec![web_search()]);
 }
 
+#[test]
+fn responses_search_follows_the_copied_grant_not_the_model_name() {
+    for kind in ["chatgpt", "openai-responses"] {
+        let w = world();
+        w.house();
+        let backend = w.db.upsert_backend(&BackendRow {
+            backend_id: BackendId::new(), name: kind.into(), kind: kind.into(),
+            ..w.db.get_backend(w.anthropic).unwrap().unwrap()
+        }).unwrap().backend_id;
+        let searcher = w.character("searcher");
+        let reader = w.character("reader");
+        for who in [searcher, reader] {
+            w.give_model(who, backend, "gpt-example", Some(1024));
+        }
+        let before = w.ctx("before", None);
+        w.db.write_context_character(before.context_id, searcher, None, None).unwrap();
+        let grant = crate::llm::stream::HostedToolSpec {
+            name: "web_search".into(), wire_type: "web_search".into(), max_uses: None,
+            allowed_domains: vec!["docs.example".into()], blocked_domains: Vec::new(),
+        };
+        w.db.set_character_hosted_tool(searcher, &grant).unwrap();
+        let after = w.ctx("after", None);
+        w.db.write_context_character(after.context_id, searcher, None, None).unwrap();
+        let other = w.ctx("other", None);
+        w.db.write_context_character(other.context_id, reader, None, None).unwrap();
+        w.db.remove_character_hosted_tool(searcher, "web_search").unwrap();
+
+        for (ctx, expected) in [(&before, &[][..]), (&after, std::slice::from_ref(&grant)), (&other, &[][..])] {
+            let crate::model_resolution::ContextModelLookup::Model(bound) =
+                crate::model_resolution::context_model(&w.db, ctx.context_id).unwrap()
+            else {
+                panic!("the context has a model");
+            };
+            let opts = crate::llm::apply_tunables(crate::llm::BuildOpts::with_output_limit(&bound.model, bound.max_tokens), &bound.tunables);
+            assert_eq!(opts.hosted, expected, "{kind}: {:?}", ctx.label);
+            assert!(w.db.context_slot_hosted_tools(ctx.context_id, "distill").unwrap().is_empty());
+        }
+    }
+}
+
 /// A hosted tool the character's backend does not run, or a wire type it
 /// does not offer, is refused when it is set, naming the tool.
 #[test]

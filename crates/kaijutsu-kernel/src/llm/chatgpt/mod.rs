@@ -459,6 +459,90 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
             assert!(!message.contains("1008"), "a drop is not reported as a close frame: {message}");
         }
 
+        #[tokio::test]
+        async fn hosted_web_search_streams_and_replays_on_the_plan_route() {
+            use crate::llm::live_support::fold_event;
+            use crate::llm::stream::HostedToolSpec;
+            use crate::llm::{Provider, RESPONSES_DIALECT};
+
+            let tmp = tempfile::tempdir().unwrap();
+            let search = json!({ "id": "ws_1", "type": "web_search_call", "status": "completed",
+                "action": { "type": "search", "query": "release notes", "sources": [{ "type": "url", "url": "https://docs.example/release" }] } });
+            let citation = json!({ "type": "url_citation", "url": "https://docs.example/release", "title": "Release notes",
+                "start_index": 0, "end_index": 7 });
+            let mut cited = text("Release 3 is stable.");
+            cited["content"][0]["annotations"] = json!([citation]);
+            cited["phase"] = json!("final_answer");
+            let items = vec![search.clone(), cited];
+            let mut searched = response("resp_1", items.clone());
+            let completed = &mut searched.last_mut().unwrap()["response"];
+            completed["output"] = json!(items);
+            completed["tool_usage"] = json!({ "web_search": { "num_requests": 1 } });
+            let (base, seen) = serve(move |conn, ask| match (conn, ask) {
+                (_, Ask::Upgrade(_)) => Answer::Accept,
+                (0, Ask::Frame(0)) => Answer::Events(searched.clone()),
+                (0, Ask::Frame(_)) => Answer::Events(vec![json!({
+                    "type": "error", "status": 400, "code": "previous_response_not_found", "message": "not found",
+                })]),
+                (_, Ask::Frame(_)) => Answer::Events(response("resp_2", vec![text("follow-up")])),
+            }).await;
+            let provider = Provider::ChatGpt(ws_client(&base, signed_in(tmp.path(), format!("{base}/token"), "synthetic-bearer")));
+            let mut opts = opts(ContextId::new());
+            opts.model = "gpt-6.2-example".into();
+            opts.hosted = vec![HostedToolSpec {
+                name: "web_search".into(), wire_type: "web_search".into(), max_uses: None,
+                allowed_domains: vec!["docs.example".into()], blocked_domains: Vec::new(),
+            }];
+            let ask = Message::user("Find the release notes");
+            let mut stream = provider.stream(opts.clone(), vec![ask.clone()]).await.unwrap();
+            let mut content = Vec::new();
+            let usage = loop {
+                let event = stream.next_event().await.expect("missing Done");
+                if let Some((stop, usage)) = fold_event(&mut content, event) {
+                    assert_eq!(stop.as_deref(), Some("completed"));
+                    break usage.expect("missing usage");
+                }
+            };
+            assert_eq!(usage.hosted_tool_uses(), [("web_search", 1)]);
+            assert!(matches!(content.as_slice(), [
+                ContentBlock::HostedCall { id, name, input, raw },
+                ContentBlock::HostedResult { call_id, content: summary, is_error: false, raw: result, .. },
+                ContentBlock::CitedText { text, citations },
+            ] if id == "ws_1" && call_id == id && name == "web_search" && input == &search["action"]
+                && raw.block == search && raw.dialect == RESPONSES_DIALECT && result.block == search
+                && summary.contains("https://docs.example/release") && text == "Release 3 is stable."
+                && citations.block["annotations"][0] == citation), "{content:?}");
+
+            let history = vec![ask, Message::assistant_reply(content).unwrap(), Message::user("Which release?")];
+            let mut stream = provider.stream(opts, history).await.unwrap();
+            let mut follow_up = Vec::new();
+            while let Some(event) = stream.next_event().await {
+                if let Some((stop, _)) = fold_event(&mut follow_up, event) {
+                    assert_eq!(stop.as_deref(), Some("completed"));
+                    break;
+                }
+            }
+            assert!(matches!(follow_up.as_slice(), [ContentBlock::Text { text }] if text == "follow-up"));
+
+            let seen = seen.lock().unwrap();
+            let [initial, retry] = seen.as_slice() else { panic!("{seen:?}") };
+            assert_eq!(initial.path, "/v1/responses");
+            assert_eq!(initial.headers["authorization"], "Bearer synthetic-bearer");
+            let [full, delta] = initial.frames.as_slice() else { panic!("{:?}", initial.frames) };
+            assert_eq!(full["model"], "gpt-6.2-example");
+            assert_eq!(full["store"], false);
+            assert!(full.get("max_output_tokens").is_none(), "{full}");
+            assert_eq!(full["tools"], json!([{ "type": "web_search", "filters": { "allowed_domains": ["docs.example"] } }]));
+            assert_eq!(full["include"], json!(["reasoning.encrypted_content", "web_search_call.action.sources"]));
+            assert_eq!(delta["previous_response_id"], "resp_1");
+            assert_eq!(delta["input"], json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Which release?" }] }]));
+            let [resent] = retry.frames.as_slice() else { panic!("{:?}", retry.frames) };
+            assert!(resent.get("previous_response_id").is_none(), "{resent}");
+            let input = resent["input"].as_array().unwrap();
+            assert_eq!(input.iter().filter(|i| i["type"] == "web_search_call").collect::<Vec<_>>(), [&search]);
+            assert!(!input.iter().any(|i| i["type"] == "function_call_output"), "{input:?}");
+        }
+
         /// A close frame that echoes the bearer before the first event never
         /// leaks it: this path bypasses the stream's own redaction, so the
         /// token must be redacted from the raw reason before it is capped or
