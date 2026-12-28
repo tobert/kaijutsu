@@ -1181,7 +1181,7 @@ impl Kernel {
                         self.vfs.clone(),
                         workspace_guard,
                         kernel_db.clone(),
-                        crate::mcp::servers::ImageStore { documents, cas: self.cas.clone(), turns: self.turn_state.clone() },
+                        crate::mcp::servers::ImageStore { documents: documents.clone(), cas: self.cas.clone(), turns: self.turn_state.clone() },
                     )
                     .with_execution(Arc::clone(&self.execution)),
                 ),
@@ -1242,7 +1242,7 @@ impl Kernel {
             .await?;
 
         let tool_search_server = Arc::new(
-            crate::mcp::servers::BuiltinToolSearchServer::new(Arc::downgrade(&self.broker)),
+            crate::mcp::servers::BuiltinToolSearchServer::new(Arc::downgrade(&self.broker), documents),
         );
         self.broker
             .register_silently(tool_search_server, InstancePolicy::for_kernel(self))

@@ -23,9 +23,14 @@ each request (`kj tool list --loaded`). Binding never implies loading.
 - **`shell_check`:** Bound with `facade:shell` (not `facade:shell_readonly`);
   validates kaish source (`command` or UTF-8 `file` up to 256 KiB under cwd).
   No rc loads it by default; discover via `tool_search`.
-- **Discovery (`builtin.tool_search:tool_search`):** Searches bound visible
-  tools by **substring scoring** (name +3, description +1), default limit 20
-  (no cap), returning JSON `{ "query", "matches": [...] }`.
+- **Discovery (`builtin.tool_search:tool_search`, `kj tool search`):** Both run
+  `mcp::tool_rank::search`: BM25 over each bound tool's instance id, name,
+  description, and parameter names and descriptions. The default limit is 10
+  and the cap is 50. Each hit is one line (visible name, instance, loaded or
+  not, first sentence, parameter names), and the result ends with the
+  `kj tool load` command for the hits not yet loaded. It matches whole words,
+  not meanings: a hand-written fixture of 300 tools pins which task phrasings
+  miss the top five.
 - **Measurement (S0):** `llm/request_dump.rs` logs tool count and serialized
   `tool_bytes` on every `llm request` line and dump header.
 
@@ -33,16 +38,20 @@ each request (`kj tool list --loaded`). Binding never implies loading.
 
 ```sh
 kj tool list [-c '<ctx>'] [--loaded]
+kj tool search '<query>' [--limit N]
+kj tool show '<name>'
 kj tool load [-c '<ctx>'] '<name>'...
 ```
 
 `<name>` accepts a visible name, `instance:tool`, or bare `instance` (for all
-bound tools on it). Loading an already-loaded tool is a no-op.
+bound tools on it). Loading an already-loaded tool is a no-op. `show` prints
+one tool's full description and input schema without loading it, and refuses an
+instance that has several.
 
 ## Unbuilt slices (S3–S6)
 
-Tracked in [issues.md](issues.md): BM25 `tool_search` + `kj tool search|show` +
-bound-instance system-prompt summary (S3), Anthropic `defer_loading` /
+Tracked in [issues.md](issues.md): bound-instance system-prompt summary (the
+rest of S3), Anthropic `defer_loading` /
 `tool_addition` (S4), OpenAI Responses `additional_tools` (S5), and embedding
 rerank (S6). Unloading is not planned (`kj stage exclude` + `kj fork` covers it).
 

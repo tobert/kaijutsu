@@ -73,7 +73,10 @@ ships (move lasting narrative to [devlog.md](devlog.md)).
 
 ## Tools, shell, and remote execution
 
-- **`docs/tools.md` S3–S6:** BM25 `tool_search`, `kj tool search|show`, bound-instance system-prompt summary (S3); Anthropic `defer_loading`/`tool_addition` (S4); OpenAI Responses `additional_tools` (S5); embedding rerank (S6); `ToolChanged` live update.
+- **`docs/tools.md` S3–S6:** bound-instance system-prompt summary (rest of S3); Anthropic `defer_loading`/`tool_addition` (S4); OpenAI Responses `additional_tools` (S5); embedding rerank (S6); `ToolChanged` live update.
+- **Tool search recall.** Four of 25 fixture phrasings miss the top five (`KNOWN_MISSES` in `mcp/tool_rank.rs`), mostly because the task's words are not in the tool's text. Measure on a real server's tools before S6.
+- **`tool_search` lists tools as the performer; turns and `kj tool` list them as the requester.** A `ListTools` hook with `match_principal` can make them disagree, so a printed `kj tool load` can name a tool that `kj tool load` refuses.
+- **A bound tool whose visible name collides is dropped.** `apply_resolutions` (`mcp/binding.rs`) skips the second of two names that clean alike, and `kj tool show|load '<instance>:<tool>'` then says it is not bound.
 - **Hosted tools:** Verify ChatGPT plan `web_search` acceptance/billing; `web_fetch` domain lists from `context_egress`; code-execution per-context container state; `web_search_20260209` decoder blocks; strict OpenAI-compatible servers rejecting foreign history calls; transient resend guard on hosted search.
 - **`kaishd` Wave 3+:** CAS artifact transfer from ephemeral providers; local parity defaults (disabling direct host exec); character/context priority tiers; per-job sub-cgroups; pluggable sandboxes (Landlock/seccomp/`bwrap`).
 - **Stopping a running shell command:** No stop path for read-only shell (`kill` denied) or during `PreCall` hooks (no job exists yet).
