@@ -6,7 +6,12 @@
 use crate::common;
 use common::{create_context};
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
+
+use capnp::capability::Promise;
+use kaijutsu_client::kaijutsu_capnp::editor_events;
 
 use tokio::sync::broadcast::Receiver;
 
@@ -864,6 +869,97 @@ fn wire_quit_settles_the_rolled_back_file_and_deletes_the_record() {
             owner.kernel_db.lock().get_dirty_file_buffer(RC_PATH).unwrap().is_none(),
             "the rollback equals disk, so the wire close left no swap row"
         );
+        owner.kernel.shutdown_runtime_worker().await.unwrap();
+    });
+}
+
+/// Every push comes back as an error.
+struct FailingEditorEvents;
+
+#[allow(refining_impl_trait)]
+impl editor_events::Server for FailingEditorEvents {
+    fn on_editor_state(self: Rc<Self>, _: editor_events::OnEditorStateParams, _: editor_events::OnEditorStateResults) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("this renderer is broken".into()))
+    }
+    fn on_editor_closed(self: Rc<Self>, _: editor_events::OnEditorClosedParams, _: editor_events::OnEditorClosedResults) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("this renderer is broken".into()))
+    }
+    fn on_editor_open(self: Rc<Self>, _: editor_events::OnEditorOpenParams, _: editor_events::OnEditorOpenResults) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("this renderer is broken".into()))
+    }
+    fn on_register_write(self: Rc<Self>, _: editor_events::OnRegisterWriteParams, _: editor_events::OnRegisterWriteResults) -> Promise<(), capnp::Error> {
+        Promise::err(capnp::Error::failed("this renderer is broken".into()))
+    }
+}
+
+/// A client from before `onEditorOpen` and `onRegisterWrite`: both are left to
+/// the generated default, which answers `Unimplemented`. Counts state pushes.
+struct OlderEditorEvents {
+    states: Rc<Cell<usize>>,
+}
+
+#[allow(refining_impl_trait)]
+impl editor_events::Server for OlderEditorEvents {
+    fn on_editor_state(self: Rc<Self>, _: editor_events::OnEditorStateParams, _: editor_events::OnEditorStateResults) -> Promise<(), capnp::Error> {
+        self.states.set(self.states.get() + 1);
+        Promise::ok(())
+    }
+    fn on_editor_closed(self: Rc<Self>, _: editor_events::OnEditorClosedParams, _: editor_events::OnEditorClosedResults) -> Promise<(), capnp::Error> {
+        Promise::ok(())
+    }
+}
+
+/// A subscriber whose callbacks keep failing is disconnected, so it reconnects
+/// and subscribes again. One that only lacks the newer methods stays.
+///
+/// Waits in real time for the server's 15 s failure streak.
+#[test]
+fn a_subscriber_whose_editor_callbacks_keep_failing_is_disconnected() {
+    run_local(|| async {
+        let (addr, owner) = common::start_server_with_kernel_handle().await;
+        let driver_client = connect_client(addr).await;
+        let (driver, _) = driver_client.bind_kernel().await.unwrap();
+        let context = create_context(&driver, "editor-failing-subscriber").await.unwrap();
+        let player = driver_client.whoami().await.unwrap().principal_id;
+
+        let failing_client = connect_client(addr).await;
+        let (failing, _) = failing_client.bind_kernel().await.unwrap();
+        failing.subscribe_editor(capnp_rpc::new_client(FailingEditorEvents)).await.unwrap();
+
+        let older_client = connect_client(addr).await;
+        let (older, _) = older_client.bind_kernel().await.unwrap();
+        let states = Rc::new(Cell::new(0));
+        older.subscribe_editor(capnp_rpc::new_client(OlderEditorEvents { states: states.clone() })).await.unwrap();
+
+        // One `onEditorOpen`, one `onRegisterWrite`, then state pushes.
+        let (session, _) = owner.kernel.editor_open_signaled(&[RC_PATH.to_string()], Some(kaijutsu_kernel::editor::EditorOpener {
+            principal: player, performer: player, reviewer: None, context_id: context,
+            session_id: kaijutsu_types::SessionId::new(),
+        })).await.unwrap();
+        let session = session.as_u64();
+        driver.registers_put(&[reg_write(kaijutsu_types::editor::RegisterWriteKind::Yank, "line\n")]).await.unwrap();
+        for _ in 0..2 {
+            driver.editor_keys(session, "iA<Esc>").await.unwrap();
+        }
+        assert!(failing.list_contexts().await.is_ok(), "a short run of failures is tolerated");
+
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        driver.editor_keys(session, "iB<Esc>").await.unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while failing.list_contexts().await.is_ok() {
+            assert!(std::time::Instant::now() < deadline, "a subscriber whose callbacks fail was never disconnected");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let seen = states.get();
+        driver.editor_keys(session, "iC<Esc>").await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while states.get() == seen {
+            assert!(std::time::Instant::now() < deadline, "the older client stopped getting pushes");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(older.list_contexts().await.is_ok(), "lacking a newer method is not a failure");
         owner.kernel.shutdown_runtime_worker().await.unwrap();
     });
 }

@@ -2385,10 +2385,12 @@ impl kernel::Server for KernelImpl {
                     if !health.record(success) {
                         log::warn!(
                             "editor bridge for kernel {} stopping: callback \
-                             failures continuous for over {:?} — reaping subscriber",
+                             failures continuous for over {:?} — dropping the \
+                             connection so it resubscribes",
                             kernel_id,
                             SUBSCRIBER_FAILURE_STREAK_TIMEOUT,
                         );
+                        disconnect.cancel("an editor subscriber's callbacks kept failing");
                         break;
                     }
                 }
