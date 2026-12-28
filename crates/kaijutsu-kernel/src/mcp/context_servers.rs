@@ -388,6 +388,12 @@ async fn validate(kernel: &Arc<Kernel>, specs: &[ContextMcpServerSpec]) -> Resul
                  without surrounding whitespace or control characters"
             )));
         }
+        if name.contains(':') {
+            return Err(ContextMcpError::Invalid(format!(
+                "MCP server name {name:?} must not contain ':' so capability revocation \
+                 round-trips through `kj binding revoke`"
+            )));
+        }
         if !seen.insert(name) {
             return Err(ContextMcpError::Invalid(format!(
                 "MCP server name '{name}' is declared twice; each server needs its own name"
@@ -488,5 +494,22 @@ mod tests {
         assert!(
             kernel.broker().list_instances().await.iter().all(|i| !super::super::binding::is_context_scoped(i))
         );
+    }
+
+    #[tokio::test]
+    async fn colon_in_server_name_is_rejected_as_invalid() {
+        let kernel = Arc::new(Kernel::new_ephemeral("test").await);
+        let servers = ContextMcpServers::new();
+        let err = servers
+            .declare(
+                &kernel,
+                ContextId::new(),
+                SessionId::new(),
+                vec![spec("bad:name", "/definitely/not/here")],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_invalid(), "expected Invalid, got {err:?}");
+        assert!(err.to_string().contains(':'), "{err}");
     }
 }

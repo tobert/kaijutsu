@@ -77,6 +77,21 @@ def buffers_schema(path):
     return schema(path, 'file_buffers') if os.path.lexists(path) else None
 
 
+def authority_check(server, data, rc):
+    require(rc.is_dir(), f'rc directory missing at {rc}')
+    proc = subprocess.run(
+        [str(server), 'authority', 'check', '--data', str(data), '--rc', str(rc)],
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    require(
+        proc.returncode == 0,
+        f'authority check failed (every non-internal character needs a valid authority.toml): '
+        f'{(proc.stderr or proc.stdout).strip()}',
+    )
+
+
 def rc_changes(server, rc):
     require(rc.is_dir(), f'rc directory missing at {rc}')
     result = {'add': [], 'differ': []}
@@ -135,6 +150,7 @@ def prepare(stage, data, rc, context, console, clients, migrate_as=None, previou
         files[name] = digest(path)
     image = running_image()
     require(image, 'service is not running')
+    authority_check(stage / 'kaijutsu-server', data / 'kernel', rc)
     record = dict(revision=revision, files=files, previous=digest(image), data=str(data.resolve()), rc_root=str(rc.resolve()),
                   schemas=schemas(data, warn_missing_roles=True), buffers=buffers_schema(data / 'kernel/buffers.db'),
                   rc=rc_changes(stage / 'kaijutsu-server', rc),
@@ -258,6 +274,7 @@ def verify(stage, pin, phase, backup=None, backup_pin=None, installed=None):
     expected_rc = record['rc']
     if candidate:
         expected_rc = {**expected_rc, 'add': []}
+        authority_check(stage / 'kaijutsu-server', data / 'kernel', Path(record['rc_root']))
     require(rc_changes(stage / 'kaijutsu-server', Path(record['rc_root'])) == expected_rc,
             'unexpected rc differences, check the reseed report')
     hold = record['hold']

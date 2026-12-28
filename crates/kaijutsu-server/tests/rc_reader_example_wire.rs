@@ -85,7 +85,7 @@ async fn minimal_binding(
     for key in ["all_instances", "all_facades", "admin"] {
         assert_eq!(binding[key], false, "{binding}");
     }
-    assert!(binding["cut_by_authority_file"].is_null(), "{binding}");
+    assert_eq!(binding["cut_by_authority_file"], json!([]), "{binding}");
     let bound = data(kernel, root, &["tool", "list", "-c", &target]).await;
     let loaded = data(kernel, root, &["tool", "list", "-c", &target, "--loaded"]).await;
     assert_eq!(bound, json!(["done"]));
@@ -173,6 +173,13 @@ fn opt_in_reader_and_overlay_match_create_and_reject_a_duplicate_alias() {
         vfs.mkdir(Path::new("/config/rc/reader"), 0o755).await.unwrap();
         vfs.mkdir(Path::new(CREATE), 0o755).await.unwrap();
         install_fixture(vfs.as_ref(), "reader", BASE).await;
+        if let Some(rc_root) = vfs.resolve_real_path_sync(Path::new(kaijutsu_types::paths::RC_ROOT)) {
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(
+                &rc_root,
+                "reader",
+                "version = 1\n[native]\ngrants = [\"builtin.turn:done\"]\n",
+            ).unwrap();
+        }
         succeeded(&kj(&kernel, root, &["character", "create", "reader", "--rc", "reader"]).await);
         let local = example("reader-local", "08-local.md");
         let (existing, existing_blocks, existing_binding) = verify_phase(
@@ -264,8 +271,11 @@ fn opt_in_reader_and_overlay_match_create_and_reject_a_duplicate_alias() {
             block.kind == BlockKind::Error && block.content.contains("duplicate script aliases")
         }), "expected an Error block naming duplicate script aliases");
         let binding = data(&kernel, root, &["binding", "show", &context.to_hex()]).await;
-        assert_eq!(binding["bound"], false, "{binding}");
-        assert_eq!(data(&kernel, root, &["tool", "list", "-c", &context.to_hex()]).await, json!([]));
+        // Under universal authority.toml, the binding is realized from
+        // rc/reader/authority.toml before rc scripts run; duplicate aliases
+        // fail the lifecycle so nothing is loaded.
+        assert_eq!(binding["bound"], true, "{binding}");
+        assert_eq!(binding["tools"], json!(["builtin.turn:done"]), "{binding}");
         assert_eq!(data(&kernel, root, &["tool", "list", "-c", &context.to_hex(), "--loaded"]).await, json!([]));
         server.kernel.shutdown_runtime_worker().await.unwrap();
     });
@@ -355,6 +365,11 @@ fn rehearsal_succeeds_without_a_writable_home() {
         r.run_ok(&["kj", "--", "rc", "add", &path, "--content", &body]);
     }
     r.run_ok(&["kj", "--", "character", "create", "reader", "--rc", "reader"]);
+    kaijutsu_kernel::authority_seed::write_authority_file_if_absent(
+        &r.xdg_config.join("kaijutsu/config/rc"),
+        "reader",
+        "version = 1\n[native]\ngrants = [\"builtin.turn:done\"]\n",
+    ).unwrap();
     r.run_ok(&["kj", "--", "context", "create", "reader", "--name", "reader-base"]);
 
     for name in OVERLAY {

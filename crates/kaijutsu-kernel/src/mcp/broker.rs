@@ -1192,8 +1192,8 @@ impl Broker {
             if record_revocation && held && !binding.allows(&cap) {
                 if let Some(db) = self.db.read().await.clone() {
                     let guard = db.lock();
-                    let recorded = guard.context_is_converted(context_id).and_then(|converted| {
-                        if converted { guard.record_binding_revocation(context_id, instance.as_str()).map(Some) } else { Ok(None) }
+                    let recorded = guard.context_has_authority(context_id).and_then(|governed| {
+                        if governed { guard.record_binding_revocation(context_id, instance.as_str()).map(Some) } else { Ok(None) }
                     });
                     undo = recorded.map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
                 }
@@ -3295,6 +3295,17 @@ impl Broker {
     /// is not unbound, since its ceiling still applies. A failed read is an error, not
     /// any of these.
     async fn resource_standing(&self, context: &ContextId, instance: &InstanceId) -> McpResult<ResourceStanding> {
+        // Cross-context `context.<hex>.*` MCP resource reads are always refused,
+        // even if a context has no stored binding or no authority ceiling.
+        if super::binding::is_context_scoped(instance)
+            && !Capability::ContextServers.covers_in(&Capability::Instance(instance.clone()), Some(*context))
+        {
+            return Ok(ResourceStanding {
+                bound: true,
+                listed: false,
+                denial: Some(format!("cross-context scoped instance '{instance}' is not permitted for context {}", context.short())),
+            });
+        }
         // The binding with its checks attached, or (no stored row) the checks alone: one
         // read of the database either way.
         let (checked, listed) = match self.cached_binding(context).await? {
@@ -3321,7 +3332,13 @@ impl Broker {
             }
         };
         let Some(checked) = checked else {
-            return Ok(ResourceStanding { bound: false, listed: false, denial: None });
+            // No stored binding and no authority ceiling: fail closed instead of
+            // falling through to the retired unconverted open-resource path.
+            return Ok(ResourceStanding {
+                bound: false,
+                listed: false,
+                denial: Some(format!("context {} has no loadout or authority ceiling", context.short())),
+            });
         };
         let mut denial = Self::authority_denial(&checked, instance);
         if let Some(why) = denial.as_mut() {

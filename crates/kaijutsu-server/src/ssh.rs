@@ -228,46 +228,53 @@ pub fn default_rc_dir() -> PathBuf {
 
 /// Pre-seed `rc_root` from embedded defaults and deny host execution.
 /// Panics if seeding fails so tests do not run against half-seeded trees.
-fn seed_ephemeral_rc(rc_root: &Path) {
+fn seed_ephemeral_rc(rc_root: &Path, root_name: &str) {
     kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(rc_root)
         .expect("seed the ephemeral rc tree");
-    set_ephemeral_host_exec(rc_root, false);
+    set_ephemeral_host_exec(rc_root, root_name, false);
 }
 
-/// Set the exec grant in the ephemeral rc bodies without changing their
-/// ordering or composition links.
-fn set_ephemeral_host_exec(rc_root: &Path, enabled: bool) {
-    let prefix = format!("{}/", kaijutsu_types::paths::RC_ROOT);
-    for (canonical, body) in kaijutsu_kernel::seed_scripts::seed_files() {
-        if !matches!(
-            canonical.as_str(),
-            "/config/rc/person/create/S10-binding.kai"
-                | "/config/rc/banto/create/S10-binding.kai"
-                | "/config/rc/supervisor/create/S10-binding.kai"
-                | "/config/rc/actor/create/S10-binding.kai"
-                | "/config/rc/lib/create/S10-binding.kai"
-        ) {
-            continue;
-        }
-        let rel = canonical
-            .strip_prefix(&prefix)
-            .expect("every seed path lives under the rc root");
-        let path = rc_root.join(rel);
-        let body = if rel == "banto/create/S10-binding.kai" {
-            // Only explicit host-execution tests give the ephemeral performer exec.
-            assert!(!body.contains("kj binding allow \"exec\""), "banto must start without exec");
-            if !enabled { continue; }
-            format!("{body}\nkj binding allow \"exec\"\n")
-        } else if enabled {
-            (*body).to_owned()
+/// Set the exec grant in the ephemeral host-only `authority.toml` templates.
+fn set_ephemeral_host_exec(rc_root: &Path, root_name: &str, enabled: bool) {
+    let strip_exec = |body: &str| {
+        if enabled {
+            body.to_string()
         } else {
-            assert!(
-                body.contains("kj binding allow \"exec\"\n"),
-                "ephemeral host-exec seed {canonical} lacks its exec grant"
-            );
-            body.replace("kj binding allow \"exec\"\n", "")
+            body.replace("    \"exec\",\n", "")
+                .replace("\"exec\", ", "")
+                .replace(", \"exec\"", "")
+                .replace("\"exec\"", "")
+        }
+    };
+    let write_template = |name: &str, body: &str| {
+        let path = rc_root.join(name).join(kaijutsu_kernel::authority::AUTHORITY_FILE);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create ephemeral authority dir");
+        }
+        fs::write(path, body).expect("write ephemeral authority.toml");
+    };
+    for (name, body) in kaijutsu_kernel::authority_seed::authority_templates() {
+        write_template(name, &strip_exec(body));
+    }
+    if let Some(person) = kaijutsu_kernel::authority_seed::authority_template("person") {
+        write_template(root_name, &strip_exec(person));
+    }
+    if let Some(banto) = kaijutsu_kernel::authority_seed::authority_template("banto") {
+        let body = if enabled && !banto.contains("\"exec\"") {
+            banto.replace(
+                "\"facade:shell\",",
+                "\"facade:shell\",\n    \"exec\",",
+            )
+        } else {
+            strip_exec(banto)
         };
-        fs::write(path, body).expect("set the ephemeral host-exec grant");
+        write_template(SshServerConfig::EPHEMERAL_PERFORMER, &body);
+    }
+    // `common::rc_performer` creates `rc-<dir>` characters for role wire tests.
+    for dir in ["toolie", "chomosuke"] {
+        if let Some(tmpl) = kaijutsu_kernel::authority_seed::authority_template(dir) {
+            write_template(&format!("rc-{dir}"), &strip_exec(tmpl));
+        }
     }
 }
 
@@ -332,7 +339,7 @@ impl SshServerConfig {
         ));
         std::fs::create_dir_all(&path).ok();
         let config_mounts = crate::config_mounts::ConfigMounts::new(path.join("config"));
-        seed_ephemeral_rc(&config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT));
+        seed_ephemeral_rc(&config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT), root_name);
 
         let root_key = russh::keys::PrivateKey::random(
             &mut rand::rng(),
@@ -396,7 +403,15 @@ impl SshServerConfig {
             "with_host_exec is only valid on an ephemeral server config"
         );
         let rc_root = self.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
-        set_ephemeral_host_exec(&rc_root, true);
+        let mut root_name = Self::EPHEMERAL_ROOT.to_string();
+        if let Some(data_dir) = self.data_dir.as_deref()
+            && let Ok(db) = kaijutsu_kernel::kernel_db::KernelDb::open(data_dir.join("kernel.db"))
+            && let Ok(chars) = db.list_characters(false)
+            && let Some(root) = chars.into_iter().find(|c| c.root)
+        {
+            root_name = root.name;
+        }
+        set_ephemeral_host_exec(&rc_root, &root_name, true);
         self
     }
 

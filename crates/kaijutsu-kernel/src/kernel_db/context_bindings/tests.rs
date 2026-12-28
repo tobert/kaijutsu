@@ -283,18 +283,24 @@ pub(super) mod authority {
         }
 
         fn latched(&self) -> bool {
-            self.db.character_authority_latched(self.performer).unwrap()
+            self.db
+                .list_character_authority_states()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.principal_id == self.performer)
+                .is_some_and(|s| s.authority_latched)
         }
     }
 
-    /// Falsified by a ceiling attached when no file exists.
+    /// Universal `authority.toml`: a missing file fails closed with an empty
+    /// ceiling and does not latch.
     #[test]
     fn no_file_leaves_the_binding_and_the_latch_alone() {
         let mut rig = Rig::new();
         let ctx = rig.context(false);
         let b = rig.effective(ctx);
-        assert!(b.ceiling.is_none());
-        assert!(b.allows(&Capability::Drive));
+        assert!(b.ceiling.is_some(), "missing authority.toml must fail closed");
+        assert!(!b.allows(&Capability::Drive));
         assert!(!rig.latched());
     }
 
@@ -559,14 +565,14 @@ pub(super) mod authority {
         assert!(!rig.latched());
     }
 
-    /// Falsified by a `/` in the name making the file unreadable, which
-    /// latched and denied a character that never opted in.
+    /// A `/` in the character name maps to a nested directory under the rc
+    /// root; before the file exists, universal `authority.toml` fails closed.
     #[test]
     fn a_slash_named_character_maps_to_a_nested_directory() {
         let mut rig = Rig::named("audio/moltar".into());
         let ctx = rig.context(false);
         let before = rig.effective(ctx);
-        assert!(before.ceiling.is_none() && before.allows(&Capability::Drive), "no file: legacy");
+        assert!(before.ceiling.is_some() && !before.allows(&Capability::Drive), "missing file fails closed");
         assert!(!rig.latched(), "no file never latches");
 
         rig.write_file(FILE);
@@ -591,16 +597,16 @@ pub(super) mod authority {
         assert!(b.allows(&Capability::Drift), "what was not revoked stays");
     }
 
-    /// Falsified by treating revocation rows as meaningful for a context no
-    /// file bounds: a legacy context keeps today's behavior.
+    /// Under universal `authority.toml`, a missing file fails closed and
+    /// revocation rows remain stored.
     #[test]
     fn a_context_no_file_bounds_ignores_revocation_rows() {
         let mut rig = Rig::new();
         let ctx = rig.context(false);
         rig.db.add_binding_revocation(ctx, "drive").unwrap();
         let b = rig.effective(ctx);
-        assert!(b.ceiling.is_none() && b.revoked.is_empty());
-        assert!(b.allows(&Capability::Drive));
+        assert!(b.ceiling.is_some());
+        assert!(!b.allows(&Capability::Drive));
     }
 
     /// Falsified by a revoked broader entry still letting a narrower one pass.
@@ -858,6 +864,7 @@ pub(super) mod authority {
     #[tokio::test]
     async fn a_listing_cannot_revive_a_binding_reset_mid_write() {
         let mut rig = Rig::new();
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"gated\"]\n");
         let ctx = rig.context(false);
         rig.db.upsert_context_binding(ctx, &caps(&["drift", "gated"])).unwrap();
         let db = Arc::new(parking_lot::Mutex::new(rig.db));
@@ -942,7 +949,7 @@ pub(super) mod authority {
         assert!(e.contains("could not be cleared"), "{e}");
     }
 
-    /// Falsified by an unmappable name latching.
+    /// An unmappable name (`..`) fails closed and never latches.
     #[test]
     fn an_unmappable_name_never_latches() {
         let mut rig = Rig::named("..".into());
@@ -954,7 +961,7 @@ pub(super) mod authority {
         rig.db.set_authority(Arc::new(AuthorityService::with_root(&rc)));
         let ctx = rig.context(false);
         let b = rig.effective(ctx);
-        assert!(b.ceiling.is_none() && b.allows(&Capability::Drive));
+        assert!(b.ceiling.is_some() && !b.allows(&Capability::Drive), "unmappable name fails closed");
         assert!(!rig.latched());
     }
 }

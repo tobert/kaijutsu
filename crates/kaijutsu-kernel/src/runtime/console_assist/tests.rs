@@ -1262,7 +1262,7 @@ async fn context_create_with_a_stale_performer_writes_nothing() {
 
 // ---- the reviewed collaborator template ----
 
-const COLLABORATOR_BINDING_SHA256: &str = "4b4d1961cb5a47dc8ab92809309185e181f7bf07e020127bfdc190f51f4245b7";
+const COLLABORATOR_BINDING_SHA256: &str = "20a5bc7f1442183fce27e9aa7bfef35fed7f06d576b4bd134b42dc17a64d13ec";
 const COLLABORATOR_BINDING: &str = "/config/rc/collaborator/create/S10-binding.kai";
 
 impl Rig {

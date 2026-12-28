@@ -215,13 +215,7 @@ impl KernelDb {
     /// latch written inside a refused transaction rolls back with it.
     pub fn settle_authority(&self, performer: PrincipalId) -> KernelDbResult<()> {
         let Some(service) = self.authority.as_ref() else { return Ok(()) };
-        service.converted(self, performer).map_err(KernelDbError::Validation)?;
-        // A latched character's file is read here too, so a change is pruned
-        // outside the transaction rather than skipped inside it.
-        if self.character_authority_latched(performer)? {
-            service.observe(self, performer).map_err(KernelDbError::Validation)?;
-        }
-        Ok(())
+        service.observe(self, performer).map_err(KernelDbError::Validation)
     }
 
     /// Whether a transaction is open on this connection.
@@ -230,9 +224,10 @@ impl KernelDb {
     }
 
     /// The authority table for a new context of `performer` in `placement`:
-    /// `None` when no service is installed or the character is not converted.
-    /// A converted character the kernel cannot place is a `Validation` error
-    /// naming the character, the placement and the file.
+    /// `None` only when no authority service is installed (bare unit-test DBs).
+    /// Otherwise every non-internal character is governed by
+    /// `rc/<character>/authority.toml`; a missing or unusable file or missing
+    /// placement table fails closed with a `Validation` error.
     pub fn placement_authority_for(
         &self,
         performer: PrincipalId,
@@ -248,26 +243,17 @@ impl KernelDb {
         outcome: &str,
     ) -> KernelDbResult<Option<crate::authority::PlacementAuthority>> {
         let Some(service) = self.authority.as_ref() else { return Ok(None) };
-        // Resolving an unsettled file would write the latch, and a latch
-        // written in a transaction rolls back with a refused create.
-        if !self.conn.is_autocommit()
-            && !self.character_authority_latched(performer)?
-            && service.would_convert(self, performer).map_err(KernelDbError::Validation)?
-        {
-            return Err(KernelDbError::Validation(format!(
-                "the authority file of character {} was not settled before this transaction; \
-                 call `settle_authority` before opening it",
-                performer.short()
-            )));
-        }
-        service.placement_authority_with(self, performer, placement, outcome).map_err(KernelDbError::Validation)
+        service
+            .placement_authority_with(self, performer, placement, outcome)
+            .map(Some)
+            .map_err(KernelDbError::Validation)
     }
 
-    /// Where a converted context's grants come from, for a denial:
-    /// `rc/<character>/authority.toml (placement native)`. `None` when its
-    /// performer is not converted.
+    /// Where a context's grants come from, for a denial:
+    /// `rc/<character>/authority.toml (placement native)`. `None` when no
+    /// authority service is installed or the context has no performer.
     pub fn authority_origin(&self, context_id: ContextId) -> KernelDbResult<Option<String>> {
-        if !self.context_is_converted(context_id)? {
+        if self.authority.is_none() {
             return Ok(None);
         }
         let Some(performer) = self.get_context(context_id)?.and_then(|row| row.performer) else { return Ok(None) };
@@ -287,11 +273,13 @@ impl KernelDb {
         self.placement_authority_outcome(performer, self.context_placement(context_id)?, "nothing was changed")
     }
 
-    /// Whether `context_id`'s performer has an authority file or is latched.
-    pub fn context_is_converted(&self, context_id: ContextId) -> KernelDbResult<bool> {
-        let Some(service) = self.authority.as_ref() else { return Ok(false) };
-        let Some(performer) = self.get_context(context_id)?.and_then(|row| row.performer) else { return Ok(false) };
-        service.converted(self, performer).map_err(KernelDbError::Validation)
+    /// Whether `context_id` is governed by an authority ceiling (always true
+    /// when an authority service is installed and the context has a performer).
+    pub fn context_has_authority(&self, context_id: ContextId) -> KernelDbResult<bool> {
+        if self.authority.is_none() {
+            return Ok(false);
+        }
+        Ok(self.get_context(context_id)?.and_then(|row| row.performer).is_some())
     }
 
     /// Lift a recorded revocation (a person turning the entry back on).

@@ -1,0 +1,17 @@
+version = 1
+
+[native]
+grants = [
+    "builtin.block:block_read",
+    "builtin.file:read",
+    "builtin.resources",
+    "builtin.tool_search",
+    "builtin.kernel_info",
+    "supervise",
+    "drive",
+    "drift",
+    "facade:shell",
+    "facade:edit_input",
+    "facade:submit_input",
+    "facade:commit_capture",
+]

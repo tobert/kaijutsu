@@ -1,22 +1,5 @@
-# supervisor: orchestration and execution loadout, narrowed from house admin.
-# Carries worker tools plus the `supervise` capability for direct-actor
-# lifecycle, asks, and driving; leaves kernel administration to the human console.
+# Grants come from host-only rc/<character>/authority.toml.
+# Loaded tools: the definitions each request carries (docs/tools.md).
 set -e
-kj binding allow "facade:shell"
-kj binding allow "builtin.file"
-kj binding allow "builtin.tasks"
-kj binding allow "builtin.tool_search"
-# Direct-actor orchestration (`kj context create/rotate/archive`, `kj drive`,
-# `kj interrupt`, `kj ledger`, `kj character list/show`) without `house` or
-# `operator`.
-kj binding allow "supervise"
-kj binding allow "drive"
-kj binding allow "fork"
-kj binding allow "drift"
-kj binding allow "exec"
-kj binding allow "editor"
-# Loaded tools: the definitions each request carries (docs/tools.md). Every
-# other bound tool stays callable through `shell` and findable with `tool_search`.
 kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search'
-# Structured file reads and edits. Drop this line to edit through the shell.
 kj tool load 'builtin.file:read' 'builtin.file:edit'

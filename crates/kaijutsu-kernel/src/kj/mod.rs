@@ -839,11 +839,12 @@ impl KjDispatcher {
                 ctx.short()
             ))),
             // No row and a row that grants nothing are the same *outcome* —
-            // no usable loadout — so they get the same answer. Gate on the
-            // outcome, never on which rc script failed to produce it.
-            Ok(None) => Err(unbound_denial(verb, ctx, "has no loadout", &label)),
+            // no usable loadout — so they get the same answer. Name the
+            // character, placement, and `authority.toml` rather than blaming
+            // RC create scripts.
+            Ok(None) => Err(self.unbound_denial(verb, ctx, "has no loadout", &label)),
             Ok(Some(b)) if b.is_empty() => {
-                Err(unbound_denial(verb, ctx, "holds an empty loadout", &label))
+                Err(self.unbound_denial(verb, ctx, "holds an empty loadout", &label))
             }
             Ok(Some(b)) if b.allows(&cap) => Ok(()),
             Ok(Some(_)) => {
@@ -1010,20 +1011,30 @@ impl KjDispatcher {
         }
     }
 
-}
-
-/// Denial message for an unbound context (cannot widen itself; points at ungated exits).
-fn unbound_denial(verb: &str, ctx: ContextId, state: &str, label: &str) -> KjResult {
-    KjResult::Err(format!(
-        "kj {verb}: denied — context {ctx_short} {state}: its rc create lifecycle \
-         did not bind it, so it grants nothing (including the '{label}' capability \
-         this verb needs) and cannot widen itself. \
-         Read this context's Error blocks for why it failed. \
-         Repair: `kj context rebind`. Or leave it: `kj context scratch` \
-         then `kj context switch scratch` (both ungated), and \
-         `kj context archive '{ctx_short}'` from there.",
-        ctx_short = ctx.short()
-    ))
+    /// Denial message for an unbound or empty-loadout context, naming the
+    /// character, placement, and `authority.toml` rather than blaming RC
+    /// create scripts.
+    fn unbound_denial(&self, verb: &str, ctx: ContextId, state: &str, label: &str) -> KjResult {
+        let origin = self.kernel_db().lock().authority_origin(ctx).ok().flatten();
+        let source = match origin {
+            Some(origin) => format!(
+                "its grants come from {origin}; check that file and run `kj binding refresh '{ctx_short}'`",
+                ctx_short = ctx.short()
+            ),
+            None => format!(
+                "no authority file (rc/<character>/authority.toml) governs context {ctx_short}",
+                ctx_short = ctx.short()
+            ),
+        };
+        KjResult::Err(format!(
+            "kj {verb}: denied — context {ctx_short} {state}, so it grants nothing \
+             (including the '{label}' capability this verb needs) and cannot widen itself: {source}. \
+             Repair: `kj context rebind`. Or leave it: `kj context scratch` \
+             then `kj context switch scratch` (both ungated), and \
+             `kj context archive '{ctx_short}'` from there.",
+            ctx_short = ctx.short()
+        ))
+    }
 }
 
 /// Render `T`'s help, the answer to a bare verb or subcommand.
@@ -1563,37 +1574,31 @@ pub(crate) mod test_helpers {
         KjDispatcher::new_with_roster(drift, blocks, kernel_db, kernel, roster)
     }
 
-    /// Seed a temporary rc tree and choose whether its role bindings may grant
-    /// host subprocess execution.
+    /// Seed a temporary rc tree and its host-only `authority.toml` templates,
+    /// choosing whether `exec` is included.
     fn seed_test_rc(rc_root: &std::path::Path, host_exec: bool) {
         crate::seed_scripts::ensure_rc_seed_files(rc_root).expect("seed rc test files");
-        if host_exec {
-            return;
-        }
-
-        let prefix = format!("{RC_ROOT}/");
-        for (canonical, body) in crate::seed_scripts::seed_files() {
-            if !matches!(
-                canonical.as_str(),
-                "/config/rc/person/create/S10-binding.kai"
-                    | "/config/rc/supervisor/create/S10-binding.kai"
-                    | "/config/rc/actor/create/S10-binding.kai"
-                    | "/config/rc/lib/create/S10-binding.kai"
-            ) {
-                continue;
+        let strip_exec = |body: &str| {
+            if host_exec {
+                body.to_string()
+            } else {
+                body.replace("    \"exec\",\n", "").replace("\"exec\", ", "").replace(", \"exec\"", "").replace("\"exec\"", "")
             }
-            let rel = canonical
-                .strip_prefix(&prefix)
-                .expect("every seed path lives under the rc root");
-            assert!(
-                body.contains("kj binding allow \"exec\"\n"),
-                "test rc seed {canonical} lacks its exec grant"
-            );
-            std::fs::write(
-                rc_root.join(rel),
-                body.replace("kj binding allow \"exec\"\n", ""),
-            )
-            .expect("remove host-exec grant from test rc seed");
+        };
+        for (name, body) in crate::authority_seed::authority_templates() {
+            let text = strip_exec(body);
+            crate::authority_seed::write_authority_file_if_absent(rc_root, name, &text)
+                .expect("seed test authority.toml");
+        }
+        if let Some(person) = crate::authority_seed::authority_template("person") {
+            let text = strip_exec(person);
+            crate::authority_seed::write_authority_file_if_absent(rc_root, "ann", &text)
+                .expect("seed test root authority.toml");
+        }
+        if let Some(actor) = crate::authority_seed::authority_template("actor") {
+            let text = strip_exec(actor);
+            crate::authority_seed::write_authority_file_if_absent(rc_root, TEST_PERFORMER, &text)
+                .expect("seed test performer authority.toml");
         }
     }
 

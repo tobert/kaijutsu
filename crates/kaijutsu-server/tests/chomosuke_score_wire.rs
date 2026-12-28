@@ -29,6 +29,13 @@ fn score_observer_publishes_once_for_new_music_on_two_tracks() {
         let principal = server.kernel_db.lock().get_context(observer).unwrap().unwrap().performer.unwrap();
         kj.join_context(observer, "observer").await.unwrap();
         let mut scores = Vec::new();
+        // `common::create_context` uses `performer` (`banto`), whose shipped
+        // template omits `transport`; grant it in this test's host file.
+        if let Some(rc_root) = server.kernel.vfs().resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT)) {
+            let banto = kaijutsu_kernel::authority_seed::authority_template("banto").unwrap();
+            let with_transport = banto.replace("\"facade:shell\",", "\"facade:shell\",\n    \"transport\",");
+            std::fs::write(rc_root.join(common::PERFORMER).join("authority.toml"), with_transport).unwrap();
+        }
         for name in ["vibe-one", "vibe-two"] {
             let player = common::create_context(&kj, name).await.unwrap();
             common::grant(&kj, player, "transport").await;

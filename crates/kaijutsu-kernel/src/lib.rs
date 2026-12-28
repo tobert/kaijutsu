@@ -37,6 +37,7 @@ pub mod hyoushigi;
 pub mod invocation;
 pub mod approval_identity;
 pub mod authority;
+pub mod authority_seed;
 pub mod kernel;
 pub mod kernel_db;
 pub mod kj;

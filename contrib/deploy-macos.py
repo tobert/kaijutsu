@@ -124,6 +124,7 @@ def cutover(stage, home, context, console, migrate_as, deploy):
 
     files, previous = pins(), digest(binary)
     before = check.schemas(data, warn_missing_roles=True)
+    check.authority_check(server, data / 'kernel', rc)
     live = identity(None)
     changes = check.rc_changes(server, rc)
     expected = check.migrated_schemas(stage, data, migrate_as, before, isolate=SANDBOX) if migrate_as else before
@@ -163,6 +164,7 @@ def cutover(stage, home, context, console, migrate_as, deploy):
         require(pins() == files and check.rc_changes(server, rc) == changes, 'plan changed while stopping')
         reseed(server, rc, backup)
         require(check.rc_changes(server, rc) == dict(changes, add=[]), 'unexpected rc changes; inspect reseed.log')
+        check.authority_check(server, data / 'kernel', rc)
         require(digest(candidate) == files[server.name] and pins() == files, 'candidate or configuration changed')
         candidate.replace(binary)
     new_pid = start(plist)

@@ -408,6 +408,12 @@ enum Command {
         #[arg(long)]
         uri_only: bool,
     },
+    /// Host-only character authority files (`rc/<character>/authority.toml`).
+    /// No running kernel needed.
+    Authority {
+        #[command(subcommand)]
+        command: AuthorityCommand,
+    },
     /// rc scripts. No running kernel needed.
     Rc {
         #[command(subcommand)]
@@ -424,6 +430,36 @@ enum Command {
     /// that admits a model turn (`kj drive`) holds the command until the
     /// turn ends.
     Kj(KjCliArgs),
+}
+
+#[derive(Subcommand)]
+enum AuthorityCommand {
+    /// Read-only report comparing every live character and its contexts'
+    /// `context_bindings` against `rc/<character>/authority.toml`. Exits
+    /// non-zero if any non-internal character lacks a valid authority file.
+    /// Never writes files or auto-copies runtime grants.
+    Check {
+        /// Directory containing `kernel.db`. Defaults to the kernel data dir.
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// Host directory mounted at `/config/rc`.
+        #[arg(long, value_name = "DIR")]
+        rc: Option<PathBuf>,
+        /// Print the full report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write shipped `authority.toml` templates ONLY for never-latched live
+    /// characters that do not already have a file. Never seeds over a missing
+    /// already-latched character; preserves revocations and activations.
+    Seed {
+        /// Directory containing `kernel.db`. Defaults to the kernel data dir.
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// Host directory mounted at `/config/rc`.
+        #[arg(long, value_name = "DIR")]
+        rc: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -617,7 +653,7 @@ async fn async_main(
                 Err(e) => { eprintln!("consolidate-console: {e}"); ExitCode::FAILURE }
             }
         }
-        Some(Command::Init { as_name, key }) => cmd_init(as_name, key),
+        Some(Command::Init { as_name, key }) => cmd_init(as_name, key, config_root, &mount),
         Some(Command::AddKey { pubkey_file, as_name, rebind, role, fingerprint }) => {
             cmd_add_key(pubkey_file, as_name, rebind, role.map(Into::into), fingerprint)
         }
@@ -637,6 +673,12 @@ async fn async_main(
             invert,
             uri_only,
         }) => cmd_pair_qr(host, port, as_name, name, host_key, invert, uri_only),
+        Some(Command::Authority { command: AuthorityCommand::Check { data, rc, json } }) => {
+            cmd_authority_check(data, rc, json, config_root, &mount)
+        }
+        Some(Command::Authority { command: AuthorityCommand::Seed { data, rc } }) => {
+            cmd_authority_seed(data, rc, config_root, &mount)
+        }
         Some(Command::Rc { command: RcCommand::Reseed { force, diff, dir } }) => {
             if diff {
                 return cmd_rc_diff(dir, config_root, &mount);
@@ -800,6 +842,100 @@ fn render_rc_diff(root: &std::path::Path, r: &kaijutsu_kernel::seed_scripts::RcD
 }
 
 /// Write embedded rc scripts into the rc tree (no kernel boot required).
+fn cmd_authority_check(
+    data: Option<PathBuf>,
+    rc: Option<PathBuf>,
+    json: bool,
+    config_root: Option<PathBuf>,
+    mount: &[String],
+) -> ExitCode {
+    let data_dir = data.unwrap_or_else(kernel_data_dir);
+    let rc_root = match rc {
+        Some(dir) => dir,
+        None => match into_mounts(config_root, mount) {
+            Ok(mounts) => mounts.host_dir(kaijutsu_types::paths::RC_ROOT),
+            Err(e) => {
+                eprintln!("config mounts: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let report = match kaijutsu_server::authority_cli::check_authority(&data_dir, &rc_root) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("authority check: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).expect("serialize authority report"));
+    } else {
+        for ch in &report.characters {
+            let suffix = ch.error.as_deref().map(|e| format!(" — {e}")).unwrap_or_default();
+            println!("{} ({}){suffix}", ch.name, ch.status);
+            for ctx in &ch.contexts {
+                let label = ctx.label.as_deref().unwrap_or(&ctx.context_id[..8.min(ctx.context_id.len())]);
+                if !ctx.cut_by_ceiling.is_empty() || !ctx.missing_from_stored.is_empty() {
+                    println!(
+                        "  context {label} [{}]: cut=[{}] missing=[{}]",
+                        ctx.placement,
+                        ctx.cut_by_ceiling.join(", "),
+                        ctx.missing_from_stored.join(", ")
+                    );
+                }
+            }
+        }
+    }
+    if report.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn cmd_authority_seed(
+    data: Option<PathBuf>,
+    rc: Option<PathBuf>,
+    config_root: Option<PathBuf>,
+    mount: &[String],
+) -> ExitCode {
+    let data_dir = data.unwrap_or_else(kernel_data_dir);
+    let rc_root = match rc {
+        Some(dir) => dir,
+        None => match into_mounts(config_root, mount) {
+            Ok(mounts) => mounts.host_dir(kaijutsu_types::paths::RC_ROOT),
+            Err(e) => {
+                eprintln!("config mounts: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let report = match kaijutsu_server::authority_cli::seed_authority(&data_dir, &rc_root) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("authority seed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "written: {}  skipped: {}  refused(latched): {}  missing-template: {}",
+        report.written.len(),
+        report.skipped_existing.len(),
+        report.refused_latched_missing.len(),
+        report.missing_template.len(),
+    );
+    for name in &report.written {
+        println!("  wrote rc/{name}/authority.toml");
+    }
+    for name in &report.refused_latched_missing {
+        eprintln!("  REFUSED rc/{name}/authority.toml: character is already latched; restore the file manually");
+    }
+    for name in &report.missing_template {
+        eprintln!("  MISSING TEMPLATE rc/{name}/authority.toml: author this host file before starting a context");
+    }
+    if report.refused_latched_missing.is_empty() && report.missing_template.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn cmd_rc_reseed(
     force: bool,
     dir: Option<PathBuf>,
@@ -1021,7 +1157,12 @@ const INIT_USAGE: &str = "Usage: kaijutsu-server init --as <name> --key <pubkey-
 
 /// Create the kernel's root character and bind its key
 /// (`kaijutsu_server::init`). Run with the service stopped.
-fn cmd_init(as_name: Option<String>, key: Option<String>) -> ExitCode {
+fn cmd_init(
+    as_name: Option<String>,
+    key: Option<String>,
+    config_root: Option<PathBuf>,
+    mount: &[String],
+) -> ExitCode {
     let (name, key_file) = match (as_name, key) {
         (Some(name), Some(key_file)) => (name, key_file),
         _ => {
@@ -1064,6 +1205,15 @@ fn cmd_init(as_name: Option<String>, key: Option<String>) -> ExitCode {
 
     match kaijutsu_server::init::init_root(&kernel_db, &auth_db, &name, &key, comment.as_deref()) {
         Ok(report) => {
+            if let Ok(mounts) = into_mounts(config_root, mount)
+                && let Some(person_body) = kaijutsu_kernel::authority_seed::authority_template("person")
+            {
+                let rc_root = mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+                if let Err(e) = kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &name, person_body) {
+                    eprintln!("init: failed to seed rc/{name}/authority.toml: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
             let character = if report.changed_character { "is now" } else { "was already" };
             let key = if report.bound_key { "bound" } else { "was already bound" };
             let role = kaijutsu_server::auth_db::KeyRole::Unknown;

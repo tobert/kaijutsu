@@ -6,8 +6,14 @@ topic="$(kj block read "$KJ_INPUT_BLOCK" --range '2:2' --no-line-numbers | head 
 if test "$topic" != "$KJ_ENGINEER_TOPIC"; then exit 0; fi
 id="$(kj block read "$KJ_INPUT_BLOCK" --range '3:3' --no-line-numbers | head -n 1)"
 number="$(kj block read "$KJ_INPUT_BLOCK" --range '4:4' --no-line-numbers | head -n 1)"
-kj binding revoke "external.rehearsal_desk:chair_set"
-kj binding revoke "external.rehearsal_desk:chair_restore"
+# Drop temporary chair_set/chair_restore grants without recording a permanent
+# revocation so future change turns on this context (and rotations) can re-allow them.
+kj binding reset
+kj binding allow "drive"
+kj binding allow "external.rehearsal_desk:rehearsal_status"
+if test -n "${KJ_OBSERVER_NOTES:-}"; then
+  kj binding allow "builtin.notes:notes"
+fi
 # Only report desk receipts in this turn's block interval. The final model
 # text is not evidence of a reading or action.
 result="Desk receipts could not be verified because the turn has no final output block."

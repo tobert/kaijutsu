@@ -1,6 +1,9 @@
+# Grants come from host-only rc/<character>/authority.toml.
+# Narrow away `builtin.notes:add_note` unless KJ_POST_NOTES is set without KJ_SUMMARY_CONTEXT.
 set -e
-kj binding allow "drive"
 if test -z "${KJ_SUMMARY_CONTEXT:-}" && test -n "${KJ_POST_NOTES:-}"; then
-  kj binding allow "builtin.notes:add_note"
   kj tool load "builtin.notes:add_note"
+else
+  kj binding reset
+  kj binding allow "drive"
 fi

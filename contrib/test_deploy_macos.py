@@ -84,6 +84,8 @@ class CutoverTests(unittest.TestCase):
         self.enterContext(patch.object(self.module.check, 'kj', self.kj))
         self.enterContext(patch.object(self.module.check, 'rc_changes',
                                        lambda *args, **kwargs: dict(add=[], differ=[])))
+        self.enterContext(patch.object(self.module.check, 'authority_check',
+                                       lambda *args, **kwargs: None))
         self.enterContext(patch.object(builtins, 'input', record('input', 'deploy')))
         for name in ('run', 'check_output', 'Popen'):
             self.enterContext(patch.object(subprocess, name, side_effect=AssertionError(name)))
@@ -171,6 +173,12 @@ class CutoverTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     self.cutover()
                 self.assertEqual(({'stop', 'start'} & {kind for kind, _ in self.events}, self.calls(('system', 'resume'))), (set(), []))
+
+    def test_refuses_when_authority_check_fails(self):
+        with patch.object(self.module.check, 'authority_check', create=True, side_effect=RuntimeError('authority check failed')):
+            with self.assertRaisesRegex(RuntimeError, 'authority'):
+                self.cutover()
+        self.assertEqual(({'stop', 'start'} & {kind for kind, _ in self.events}, self.calls(('system', 'resume'))), (set(), []))
 
 
 if __name__ == '__main__':

@@ -110,7 +110,7 @@ pub use documents::{DocumentRow, DocSnapshotRow};
 pub(crate) use documents::BlockChange;
 pub use lineage::ContextEdgeRow;
 pub use llm_backends::{BackendRow, BackendModelRow, ModelTunablesRow, ModelAliasRow, EmbeddingConfigRow, embedding_refusal};
-pub use llm_characters::{CharacterRow, CharacterSlotRow, CharacterModelRow, REASONING_SUMMARIES, REPLAY_PHASES, VERBOSITIES};
+pub use llm_characters::{CharacterAuthorityState, CharacterRow, CharacterSlotRow, CharacterModelRow, REASONING_SUMMARIES, REPLAY_PHASES, VERBOSITIES};
 pub use approvals::{ApprovalBoardPost, ContinuationOrigin};
 pub use console_assist::{ConsoleAssistRow, ConsoleDecided, ConsoleDecideError, ConsoleProposal, ConsoleRefusal, ProposalOutcome, payload_digest, ProposalRunState, StoppedAssist};
 pub(crate) use approvals::{HeldAskEnd, record_approval_person_ask, record_approval_tool_call, record_approval_drift_block, record_approval_board_post, record_approval_refusal_turn};

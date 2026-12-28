@@ -1,0 +1,27 @@
+version = 1
+
+[native]
+grants = [
+    "builtin.block",
+    "builtin.file:read",
+    "builtin.file:write",
+    "builtin.file:edit",
+    "builtin.resources",
+    "builtin.tool_search",
+    "builtin.kernel_info",
+    "builtin.bindings",
+    "admin",
+    "config-write",
+    "operator",
+    "fork",
+    "drift",
+    "transport",
+    "system",
+    "house",
+    "exec",
+    "editor",
+    "facade:shell",
+    "facade:edit_input",
+    "facade:submit_input",
+    "facade:commit_capture",
+]

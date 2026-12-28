@@ -57,6 +57,9 @@ if [ "$1" = list-keys ]; then
   migrate auth.db credentials probed
   exit 0
 fi
+if [ "$1 $2" = "authority check" ]; then
+  exit 0
+fi
 test "$1 $2 $3" = "rc reseed --dir"
 echo v2 > "$4/stance"
 echo new > "$4/new"
@@ -459,6 +462,22 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         db.close()
         with self.assertRaisesRegex(RuntimeError, 'schema'):
             check.verify(self.stage, self.pin, 'recover', self.backup, self.backup_pin)
+
+    def test_prepare_refuses_when_authority_check_fails(self):
+        self.server.write_text("""#!/bin/sh
+set -eu
+if [ "$1 $2" = "authority check" ]; then
+  echo "character 'coder': missing rc/coder/authority.toml" >&2
+  exit 1
+fi
+test "$1 $2 $3" = "rc reseed --dir"
+echo v2 > "$4/stance"
+echo new > "$4/new"
+""")
+        self.server.chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, 'authority'):
+            check.prepare(self.stage, self.data, self.rc, 'probe', 'console', [])
+        self.assertFalse((self.stage / 'deployment.json').exists())
 
 
 if __name__ == '__main__':

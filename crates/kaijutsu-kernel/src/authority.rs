@@ -308,7 +308,10 @@ impl AuthorityService {
         let shown = format!("rc/{character}/{AUTHORITY_FILE}");
         let bytes = match read_beneath(root, character, AUTHORITY_FILE) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                self.forget(&path);
+                return Ok(None);
+            }
             Err(e) => {
                 tracing::error!(path = %path.display(), error = %e, "authority file path refused");
                 return Err(format!("{shown}: {e}"));
@@ -373,17 +376,26 @@ impl AuthorityService {
         Ok(Some(file))
     }
 
-    /// Observe a latched character's file outside any transaction, so a
-    /// change is pruned where the prunes can run. An unusable file is not an
-    /// error here: the placement check refuses it, naming the file.
+    /// Observe a character's file outside any transaction, so a change is
+    /// pruned where the prunes can run, and record the one-way latch if the
+    /// file exists (or is unusable). An unusable file is not an error here:
+    /// the placement check refuses it, naming the file.
     pub fn observe(&self, db: &KernelDb, character: PrincipalId) -> Result<(), String> {
         if self.rc_root().is_none() {
             return Ok(());
         }
         let Some(sheet) = db.get_character(character).map_err(|e| e.to_string())? else { return Ok(()) };
         match self.load_observed(db, character, &sheet.name) {
+            Ok(Some(_)) => {
+                let _ = db.latch_character_authority(character);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
             Err(ObservedError::PruneFailed(e)) => Err(e),
-            Ok(_) | Err(ObservedError::Unusable(_)) => Ok(()),
+            Err(ObservedError::Unusable(_)) => {
+                let _ = db.latch_character_authority(character);
+                Ok(())
+            }
         }
     }
 
@@ -391,49 +403,18 @@ impl AuthorityService {
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
     }
 
-    /// Whether `character` is converted: it has an authority file, a
-    /// malformed one included, or the kernel latched it. Loading a file
-    /// latches. A character that does not exist is not converted.
-    pub fn converted(&self, db: &KernelDb, character: PrincipalId) -> Result<bool, String> {
-        let would = self.would_convert(db, character)?;
-        if would && !db.character_authority_latched(character).map_err(|e| e.to_string())? {
-            db.latch_character_authority(character).map_err(|e| e.to_string())?;
-        }
-        Ok(would)
-    }
-
-    /// [`Self::converted`] without writing the latch.
-    pub fn would_convert(&self, db: &KernelDb, character: PrincipalId) -> Result<bool, String> {
-        let Some(sheet) = db.get_character(character).map_err(|e| e.to_string())? else {
-            return Ok(false);
-        };
-        if db.character_authority_latched(character).map_err(|e| e.to_string())? {
-            return Ok(true);
-        }
-        if self.rc_root().is_none() {
-            return Ok(false);
-        }
-        match self.load_observed(db, character, &sheet.name) {
-            Ok(None) => Ok(false),
-            Ok(Some(_)) | Err(_) => Ok(true),
-        }
-    }
-
-    /// What a context of `character` in `placement` is given and may hold:
-    /// `Ok(None)` for a character that is not converted, `Err(reason)` for a
-    /// converted one the kernel cannot place (no table, missing or malformed
-    /// file). The reason names the character, the placement, the file and what
-    /// the refused act left undone (`outcome`).
+    /// What a context of `character` in `placement` is given and may hold.
+    /// Every non-internal character is governed by its host-only
+    /// `rc/<character>/authority.toml`; a missing table, missing file, or
+    /// unusable file fails closed naming the character, placement, file, and
+    /// `outcome`.
     pub fn placement_authority_with(
         &self,
         db: &KernelDb,
         character: PrincipalId,
         placement: ContextPlacement,
         outcome: &str,
-    ) -> Result<Option<PlacementAuthority>, String> {
-        if !self.converted(db, character)? {
-            return Ok(None);
-        }
+    ) -> Result<PlacementAuthority, String> {
         let sheet = db
             .get_character(character)
             .map_err(|e| e.to_string())?
@@ -452,18 +433,27 @@ impl AuthorityService {
             self.load_observed(db, character, &sheet.name).map_err(|e| e.to_string())
         };
         match loaded {
-            Ok(Some(file)) => file
-                .for_placement(placement)
-                .cloned()
-                .map(Some)
-                .ok_or_else(|| refusal(&format!("the file has no [{table}] table"))),
+            Ok(Some(file)) => {
+                if !db.in_transaction_open() {
+                    let _ = db.latch_character_authority(character);
+                }
+                file.for_placement(placement)
+                    .cloned()
+                    .ok_or_else(|| refusal(&format!("the file has no [{table}] table")))
+            }
             Ok(None) => Err(refusal("the authority file is missing")),
-            Err(e) => Err(refusal(&format!("the authority file is unusable: {e}"))),
+            Err(e) => {
+                if !db.in_transaction_open() {
+                    let _ = db.latch_character_authority(character);
+                }
+                Err(refusal(&format!("the authority file is unusable: {e}")))
+            }
         }
     }
 
-    /// The most `ctx` may hold, or `None` for a character with no authority
-    /// file that was never latched. Any failure denies everything.
+    /// The most `ctx` may hold. Returns `None` only when the context row is
+    /// absent or has no performer. Any missing sheet, missing file, missing
+    /// table, or read error fails closed with an empty ceiling.
     pub fn ceiling_for(&self, db: &KernelDb, ctx: ContextId) -> Option<ContextToolBinding> {
         let deny = || Some(ContextToolBinding::new());
         let row = match db.get_context(ctx) {
@@ -477,20 +467,15 @@ impl AuthorityService {
         let Some(performer) = row.performer else { return None };
         let character = match db.get_character(performer) {
             Ok(Some(character)) => character,
-            Ok(None) => return None,
+            Ok(None) => {
+                tracing::error!(context = %ctx, performer = %performer.short(), "authority: character sheet missing; denying");
+                return deny();
+            }
             Err(e) => {
                 tracing::error!(context = %ctx, error = %e, "authority: character read failed; denying");
                 return deny();
             }
         };
-        let latched = match db.character_authority_latched(performer) {
-            Ok(latched) => latched,
-            Err(e) => {
-                tracing::error!(character = %character.name, error = %e, "authority: latch read failed; denying");
-                return deny();
-            }
-        };
-        // The opt-in counts only once it is durable.
         let latch = || match db.latch_character_authority(performer) {
             Ok(()) => true,
             Err(e) => {
@@ -499,12 +484,12 @@ impl AuthorityService {
             }
         };
         if self.rc_root().is_none() {
-            tracing::warn!(character = %character.name, "authority: the rc root cannot be resolved");
-            return if latched { deny() } else { None };
+            tracing::warn!(character = %character.name, "authority: the rc root cannot be resolved; denying");
+            return deny();
         }
         match self.load_observed(db, performer, &character.name) {
             Ok(Some(file)) => {
-                if !latched && !latch() {
+                if !db.in_transaction_open() && !latch() {
                     return deny();
                 }
                 match db.context_placement(ctx) {
@@ -524,9 +509,14 @@ impl AuthorityService {
                     }
                 }
             }
-            Ok(None) => if latched { deny() } else { None },
+            Ok(None) => {
+                tracing::warn!(character = %character.name, "authority: missing rc/{}/{AUTHORITY_FILE}; denying", character.name);
+                deny()
+            }
             Err(e) => {
-                latch();
+                if !db.in_transaction_open() {
+                    latch();
+                }
                 tracing::error!(character = %character.name, error = %e, "authority file unusable; denying everything");
                 deny()
             }
@@ -704,5 +694,26 @@ grants = ["*", "cc"]
         let err = parse("version = 1\n[native]\ngrants = [\"ok\", \"SENTINEL-c0ffee:\"]\n").unwrap_err();
         assert!(err.to_string().contains("[native]") && err.to_string().contains("entry 2"), "{err}");
         assert!(err.detail.contains("SENTINEL-c0ffee"));
+    }
+
+    /// Deleting `authority.toml` clears its cache entry so restoring the
+    /// exact same bytes triggers a refresh check (`changed == true`).
+    #[test]
+    fn deleting_then_restoring_identical_bytes_triggers_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("kohai");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(AUTHORITY_FILE);
+        std::fs::write(&path, OK_FILE).unwrap();
+        let svc = AuthorityService::with_root(root.path());
+        assert!(svc.load_tracked("kohai").unwrap().unwrap().1, "first load is changed");
+        assert!(!svc.load_tracked("kohai").unwrap().unwrap().1, "identical cached bytes are unchanged");
+        std::fs::remove_file(&path).unwrap();
+        assert!(svc.load_tracked("kohai").unwrap().is_none(), "deleted file reads as None");
+        std::fs::write(&path, OK_FILE).unwrap();
+        assert!(
+            svc.load_tracked("kohai").unwrap().unwrap().1,
+            "restoring identical bytes after deletion must trigger a refresh check"
+        );
     }
 }

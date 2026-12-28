@@ -1,12 +1,4 @@
-# Observe and coordinate. Changes to the kernel belong to the human console.
+# Grants come from host-only rc/<character>/authority.toml.
+# Loaded tools: the definitions each request carries (docs/tools.md).
 set -e
-kj binding allow "builtin.block:block_read"
-kj binding allow "builtin.file:read"
-kj binding allow "builtin.resources"
-kj binding allow "builtin.tool_search"
-kj binding allow "builtin.kernel_info"
-kj binding allow "supervise"
-kj binding allow "drive"
-kj binding allow "drift"
-kj binding allow "facade:shell"
 kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.file:read'

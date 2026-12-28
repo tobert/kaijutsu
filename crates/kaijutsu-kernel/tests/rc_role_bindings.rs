@@ -49,6 +49,8 @@ async fn harness() -> Harness {
     let rc_dir = tmp.path().join("rc");
     std::fs::create_dir_all(&rc_dir).expect("create rc dir");
     kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(&rc_dir).expect("seed rc files");
+    kaijutsu_kernel::authority_seed::seed_shipped_authority_files(&rc_dir, None)
+        .expect("seed authority templates");
     kernel
         .mount("/config/rc", kaijutsu_kernel::vfs::LocalBackend::new(&rc_dir))
         .await;
@@ -112,6 +114,12 @@ async fn create_typed(h: &Harness, label: &str, dir: &str) -> kaijutsu_types::Co
     // The context is an instance of a live, non-root character whose rc
     // directory is the one under test; a root cannot be assigned as a performer.
     let performer = format!("rc-{dir}");
+    if let Some(rc_root) = h.kernel.vfs().resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+        && let Some(template) = kaijutsu_kernel::authority_seed::authority_template(dir)
+    {
+        kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &performer, template)
+            .expect("seed rc-<dir> authority.toml");
+    }
     {
         let db = h.db.lock();
         if db.get_character_by_name(&performer).unwrap().is_none() {

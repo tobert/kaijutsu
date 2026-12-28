@@ -1,14 +1,10 @@
-# companion: the main seat's loadout. Every tool schema rides on every
-# request, so the roster is the seat's largest cost. Add a line here, then
-# `kj context rotate`, to give the seat a tool.
+# Grants come from host-only rc/<character>/authority.toml.
+# Narrow away `facade:shell_readonly` (kept in authority.toml for fork check-in children).
 set -e
-# The writable shell. `gate.toml` allows `kj handoff note` for every context
-# and covers anything else this seat runs under `[rc.companion]`; a
-# statement no key covers asks the person.
+kj binding reset
 kj binding allow "facade:shell"
+kj binding allow "facade:edit_input"
+kj binding allow "facade:submit_input"
+kj binding allow "facade:commit_capture"
 kj binding allow "editor"
-# Deliberately NOT granted: fork, exec, transport, house, operator, system.
-# The check-in clock belongs to the person. This seat does not set its own
-# schedule.
-# Loaded tools: the definitions each request carries (docs/tools.md).
 kj tool load 'builtin.shell:shell'

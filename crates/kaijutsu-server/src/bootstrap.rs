@@ -198,6 +198,23 @@ pub async fn bootstrap(config: &SshServerConfig, opts: &BootstrapOptions) -> Res
         crate::init::init_root(&kernel_db, &auth_db, &opts.root, &opts.root_key, opts.key_comment.as_deref())?;
     }
 
+    // On a fresh rc tree, seed the rc scripts first so writing host-only
+    // authority.toml does not make the tree look non-empty and skip rc seeding.
+    let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+    let rc_empty = !rc_root.exists()
+        || std::fs::read_dir(&rc_root)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+    if rc_empty {
+        kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(&rc_root)
+            .map_err(|e| format!("seed rc files under {}: {e}", rc_root.display()))?;
+    }
+    // Seed missing host-only authority.toml templates for shipped characters
+    // and the root character before booting the kernel (never overwriting
+    // existing host files).
+    kaijutsu_kernel::authority_seed::seed_shipped_authority_files(&rc_root, Some(&opts.root))
+        .map_err(|e| format!("seed authority.toml templates under {}: {e}", rc_root.display()))?;
+
     let shared = crate::rpc::create_shared_kernel(
         config.config_dir.as_deref(),
         &config.config_mounts,
