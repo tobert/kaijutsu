@@ -1220,6 +1220,29 @@ pub async fn create_shared_kernel(
     create_shared_kernel_in(KernelMode::Interactive, config_dir, config_mounts, data_dir, rw_mounts, unlisted).await
 }
 
+/// Create an interactive shared kernel guarding `auth_db_path` in the VFS
+/// kernel-state list even when it lives outside `data_dir`.
+pub async fn create_shared_kernel_with_auth_db(
+    config_dir: Option<&Path>,
+    config_mounts: &crate::config_mounts::ConfigMounts,
+    data_dir: Option<&Path>,
+    auth_db_path: Option<&Path>,
+    rw_mounts: &[std::path::PathBuf],
+    unlisted: &[std::path::PathBuf],
+) -> Result<SharedKernel, capnp::Error> {
+    create_shared_kernel_with_confinement(
+        KernelMode::Interactive,
+        kaijutsu_confinement::ConfinementHandle::noop_for_tests(),
+        config_dir,
+        config_mounts,
+        data_dir,
+        auth_db_path,
+        rw_mounts,
+        unlisted,
+    )
+    .await
+}
+
 /// Create the shared kernel at server startup.
 ///
 /// This performs all kernel initialization: VFS mounts, block store with DB
@@ -6930,8 +6953,6 @@ mod background_wire_tests {
 
 // --- VFS Implementation ---
 
-/// The `Vfs` capability one connection holds. A read of a `/v/cas` object is
-/// admitted and recorded against the connection's principal
 /// Live `Capability::Editor` check for `editorKeys` / `editorInsert`: a
 /// verified `user` key is allowed directly; any other caller must hold
 /// `Capability::Editor` in its active context loadout.
@@ -6959,6 +6980,8 @@ async fn editor_capability_refusal(
     }
 }
 
+/// The `Vfs` capability one connection holds. A read of a `/v/cas` object is
+/// admitted and recorded against the connection's principal
 /// (`docs/operating.md`, "Stored objects").
 struct VfsImpl {
     kernel: Arc<Kernel>,
@@ -7314,7 +7337,12 @@ mod vfs_getattr_generation_tests {
                     "a write must stamp a non-zero generation"
                 );
 
-                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), PrincipalId::new(), None, kaijutsu_kernel::vfs::ConfigWrites::Open));
+                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(
+                    kernel.clone(),
+                    PrincipalId::new(),
+                    None,
+                    std::sync::Arc::new(|| kaijutsu_kernel::vfs::ConfigWrites::Open),
+                ));
 
                 let wire_gen_1 = wire_generation(&client, "/scratch/a.txt").await;
                 assert_eq!(
@@ -7374,7 +7402,12 @@ mod vfs_getattr_generation_tests {
                 let hash = kernel.cas().store(b"0123456789", "application/octet-stream").unwrap();
                 let path = format!("{}/{}/{hash}", paths::CAS_ROOT, hash.prefix());
                 let reader = PrincipalId::new();
-                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), reader, None, kaijutsu_kernel::vfs::ConfigWrites::Open));
+                let client: vfs::Client = capnp_rpc::new_client(VfsImpl::new(
+                    kernel.clone(),
+                    reader,
+                    None,
+                    std::sync::Arc::new(|| kaijutsu_kernel::vfs::ConfigWrites::Open),
+                ));
                 let rows = || kernel.kernel_db().lock().cas_reads(Some(reader), None, 100).unwrap();
 
                 assert_eq!(wire_read(&client, &path, 4, 4).await, b"4567");
@@ -7388,7 +7421,12 @@ mod vfs_getattr_generation_tests {
 
                 // `..` that the mount table clamps at `/v/cas` still names the object.
                 let dotted = format!("{}/../{}/{hash}", paths::CAS_ROOT, hash.prefix());
-                let fresh: vfs::Client = capnp_rpc::new_client(VfsImpl::new(kernel.clone(), reader, None, kaijutsu_kernel::vfs::ConfigWrites::Open));
+                let fresh: vfs::Client = capnp_rpc::new_client(VfsImpl::new(
+                    kernel.clone(),
+                    reader,
+                    None,
+                    std::sync::Arc::new(|| kaijutsu_kernel::vfs::ConfigWrites::Open),
+                ));
                 assert_eq!(wire_read(&fresh, &dotted, 2, 4).await, b"2345");
                 assert_eq!(rows().len(), 3, "a dotted spelling is recorded");
                 let recorded = rows();

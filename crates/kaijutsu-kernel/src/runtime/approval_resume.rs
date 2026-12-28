@@ -103,6 +103,7 @@ pub(crate) fn answer_without_command(
 }
 
 /// What acting on one answered ask leaves for the driver to do.
+#[derive(Debug)]
 enum ExecAction {
     /// Handled to the end. The ask is redeemed and the blocks waiting on it
     /// carry the outcome, so the blocks settling IS the delivery and there
@@ -435,94 +436,153 @@ mod executed_turn_seed_tests {
     }
 }
 
+#[cfg(test)]
+fn record_test_model_admission(db: &crate::KernelDb, request: &str, context_id: ContextId, actor: PrincipalId) {
+    db.record_approval_admission(request, &crate::kernel_db::ApprovalAdmission {
+        kind: crate::kernel_db::AdmissionKind::KernelModel,
+        principal_id: actor,
+        performer_id: Some(actor),
+        key_fingerprint: None,
+        owner_id: None,
+        context_id,
+        action_kind: "shell".into(),
+        provider_id: String::new(),
+    }).unwrap();
+}
+
+/// Outcome of re-verifying the exact original admission recorded with an ask.
+enum AdmissionCheck {
+    Ok(crate::kernel_db::ApprovalAdmission),
+    /// Transient DB or keyring fault: defer without claiming the single-use ask.
+    Defer(String),
+    /// Permanent mismatch, missing record, or revoked key: refuse without running.
+    Refuse(String),
+}
+
 /// Re-verify the exact original admission recorded atomically with `request_id`.
-/// Fails closed if absent, if the target context/performer changed, or if the
-/// recorded key fingerprint is revoked, rebound, or demoted (even when another
-/// valid key exists for the same character). Never consults the reviewer's key.
-pub(crate) fn verify_exact_admission(
+/// Fails closed if absent, if the target context/performer/action/provider
+/// changed, or if the recorded key fingerprint is revoked, rebound, or demoted
+/// (even when another valid key exists for the same character). Never consults
+/// the reviewer's key, and separates transient read/keyring errors (`Defer`)
+/// from permanent mismatches (`Refuse`).
+fn verify_exact_admission_check(
     kernel: &Arc<Kernel>,
     request_id: &str,
     context_id: ContextId,
-    expected_actor: PrincipalId,
-) -> Result<crate::kernel_db::ApprovalAdmission, String> {
+    expected_action_kind: &str,
+) -> AdmissionCheck {
     use crate::kernel_db::AdmissionKind;
-    let (admission, current_performer, current_root) = {
+    let (admission, current_performer, current_root, current_provider) = {
         let db = kernel.kernel_db().lock();
-        let admission = db
-            .approval_admission(request_id)
-            .map_err(|e| format!("could not read original admission for ask {request_id}: {e}; nothing was run"))?
-            .ok_or_else(|| format!("ask {request_id} recorded no original admission; nothing was run"))?;
-        let current_performer = db
-            .get_context(context_id)
-            .map_err(|e| format!("could not read context {context_id}: {e}; nothing was run"))?
-            .and_then(|row| row.performer);
-        let current_root = db
-            .live_lineage_root(context_id)
-            .map_err(|e| format!("could not read lineage root of {context_id}: {e}; nothing was run"))?;
-        (admission, current_performer, current_root)
+        let admission = match db.approval_admission(request_id) {
+            Ok(Some(adm)) => adm,
+            Ok(None) => return AdmissionCheck::Refuse(format!("ask {request_id} recorded no original admission; nothing was run")),
+            Err(e) => return AdmissionCheck::Defer(format!("could not read original admission for ask {request_id}: {e}; nothing was run")),
+        };
+        let current_performer = match db.get_context(context_id) {
+            Ok(row) => row.and_then(|r| r.performer),
+            Err(e) => return AdmissionCheck::Defer(format!("could not read context {context_id}: {e}; nothing was run")),
+        };
+        let current_root = match db.live_lineage_root(context_id) {
+            Ok(root) => root,
+            Err(e) => return AdmissionCheck::Defer(format!("could not read lineage root of {context_id}: {e}; nothing was run")),
+        };
+        let current_provider = match super::remote_run::RemoteSubmission::capture(&db, context_id) {
+            Ok(remote) => remote.and_then(|r| serde_json::to_string(&r.binding).ok()).unwrap_or_default(),
+            Err(e) => return AdmissionCheck::Defer(format!("could not read remote provider binding for {context_id}: {e}; nothing was run")),
+        };
+        (admission, current_performer, current_root, current_provider)
     };
     if admission.context_id != context_id {
-        return Err(format!("ask {request_id} target context changed since admission; nothing was run"));
+        return AdmissionCheck::Refuse(format!("ask {request_id} target context changed since admission; nothing was run"));
     }
-    if admission.performer_id != current_performer || current_performer != Some(expected_actor) {
-        return Err(format!("ask {request_id} performer changed since admission; nothing was run"));
+    if admission.action_kind != expected_action_kind {
+        return AdmissionCheck::Refuse(format!(
+            "ask {request_id} action kind changed since admission (recorded '{}', expected '{expected_action_kind}'); nothing was run",
+            admission.action_kind
+        ));
+    }
+    if admission.performer_id != current_performer {
+        return AdmissionCheck::Refuse(format!("ask {request_id} performer changed since admission; nothing was run"));
+    }
+    if admission.provider_id != current_provider {
+        return AdmissionCheck::Refuse(format!("ask {request_id} remote provider binding changed since admission; nothing was run"));
     }
     let key_check = kernel.key_admission();
     match admission.kind {
         AdmissionKind::OwnerUserKey => {
-            let fp = admission.key_fingerprint.as_deref()
-                .ok_or_else(|| format!("ask {request_id} owner_user_key admission carries no key fingerprint; nothing was run"))?;
+            let Some(fp) = admission.key_fingerprint.as_deref() else {
+                return AdmissionCheck::Refuse(format!("ask {request_id} owner_user_key admission carries no key fingerprint; nothing was run"));
+            };
             if admission.owner_id != current_root || current_root != Some(admission.principal_id) {
-                return Err(format!("ask {request_id} lineage owner changed since admission; nothing was run"));
+                return AdmissionCheck::Refuse(format!("ask {request_id} lineage owner changed since admission; nothing was run"));
             }
-            let checker = key_check
-                .ok_or_else(|| format!("ask {request_id} cannot verify owner_user_key without a keyring; nothing was run"))?;
+            let Some(checker) = key_check else {
+                return AdmissionCheck::Refuse(format!("ask {request_id} cannot verify owner_user_key without a keyring; nothing was run"));
+            };
             match checker.is_user_key(admission.principal_id, fp) {
                 Ok(true) => {}
-                Ok(false) => return Err(format!("ask {request_id} original user key is no longer valid; nothing was run")),
-                Err(e) => return Err(format!("ask {request_id} could not verify original user key ({e}); nothing was run")),
+                Ok(false) => return AdmissionCheck::Refuse(format!("ask {request_id} original user key is no longer valid; nothing was run")),
+                Err(e) => return AdmissionCheck::Defer(format!("ask {request_id} could not verify original user key ({e}); nothing was run")),
             }
         }
         AdmissionKind::EnrolledKey => {
-            let fp = admission.key_fingerprint.as_deref()
-                .ok_or_else(|| format!("ask {request_id} enrolled_key admission carries no key fingerprint; nothing was run"))?;
-            let owner = admission.owner_id
-                .ok_or_else(|| format!("ask {request_id} enrolled_key admission carries no owner; nothing was run"))?;
+            let Some(fp) = admission.key_fingerprint.as_deref() else {
+                return AdmissionCheck::Refuse(format!("ask {request_id} enrolled_key admission carries no key fingerprint; nothing was run"));
+            };
+            let Some(owner) = admission.owner_id else {
+                return AdmissionCheck::Refuse(format!("ask {request_id} enrolled_key admission carries no owner; nothing was run"));
+            };
             if current_root != Some(owner) {
-                return Err(format!("ask {request_id} lineage owner changed since admission; nothing was run"));
+                return AdmissionCheck::Refuse(format!("ask {request_id} lineage owner changed since admission; nothing was run"));
             }
-            let checker = key_check
-                .ok_or_else(|| format!("ask {request_id} cannot verify enrolled_key without a keyring; nothing was run"))?;
+            let Some(checker) = key_check else {
+                return AdmissionCheck::Refuse(format!("ask {request_id} cannot verify enrolled_key without a keyring; nothing was run"));
+            };
             match checker.is_enrolled_key(admission.principal_id, owner, fp) {
                 Ok(true) => {}
-                Ok(false) => return Err(format!("ask {request_id} original enrolled key is revoked or changed; nothing was run")),
-                Err(e) => return Err(format!("ask {request_id} could not verify original enrolled key ({e}); nothing was run")),
+                Ok(false) => return AdmissionCheck::Refuse(format!("ask {request_id} original enrolled key is revoked or changed; nothing was run")),
+                Err(e) => return AdmissionCheck::Defer(format!("ask {request_id} could not verify original enrolled key ({e}); nothing was run")),
             }
         }
         AdmissionKind::OwnContext => {
             if admission.performer_id != Some(admission.principal_id) {
-                return Err(format!("ask {request_id} own_context admission does not match performer; nothing was run"));
+                return AdmissionCheck::Refuse(format!("ask {request_id} own_context admission does not match performer; nothing was run"));
             }
             if let Some(fp) = admission.key_fingerprint.as_deref() {
-                let checker = key_check
-                    .ok_or_else(|| format!("ask {request_id} cannot verify SSH key binding without a keyring; nothing was run"))?;
+                let Some(checker) = key_check else {
+                    return AdmissionCheck::Refuse(format!("ask {request_id} cannot verify SSH key binding without a keyring; nothing was run"));
+                };
                 match checker.is_bound_key(admission.principal_id, fp) {
                     Ok(true) => {}
-                    Ok(false) => return Err(format!("ask {request_id} original key is no longer bound; nothing was run")),
-                    Err(e) => return Err(format!("ask {request_id} could not verify original key ({e}); nothing was run")),
+                    Ok(false) => return AdmissionCheck::Refuse(format!("ask {request_id} original key is no longer bound; nothing was run")),
+                    Err(e) => return AdmissionCheck::Defer(format!("ask {request_id} could not verify original key ({e}); nothing was run")),
                 }
             }
         }
         AdmissionKind::KernelModel => {
             if admission.key_fingerprint.is_some() {
-                return Err(format!("ask {request_id} kernel_model admission unexpectedly carries a key fingerprint; nothing was run"));
+                return AdmissionCheck::Refuse(format!("ask {request_id} kernel_model admission unexpectedly carries a key fingerprint; nothing was run"));
             }
             if current_performer.is_none() {
-                return Err(format!("ask {request_id} kernel_model admission has no performer; nothing was run"));
+                return AdmissionCheck::Refuse(format!("ask {request_id} kernel_model admission has no performer; nothing was run"));
             }
         }
     }
-    Ok(admission)
+    AdmissionCheck::Ok(admission)
+}
+
+#[cfg(test)]
+pub(crate) fn verify_exact_admission(
+    kernel: &Arc<Kernel>,
+    request_id: &str,
+    context_id: ContextId,
+    _expected_actor: PrincipalId,
+) -> Result<crate::kernel_db::ApprovalAdmission, String> {
+    match verify_exact_admission_check(kernel, request_id, context_id, "shell") {
+        AdmissionCheck::Ok(adm) => Ok(adm),
+        AdmissionCheck::Defer(reason) | AdmissionCheck::Refuse(reason) => Err(reason),
+    }
 }
 
 /// A newly authored pair belongs to a model turn, so a shell failure before
@@ -600,6 +660,18 @@ async fn act_on_executable_answer(
 ) -> ExecAction {
     if stop.is_cancelled() { return ExecAction::Deferred; }
     let source = ask.source.as_str();
+    // Verify exact original admission BEFORE claiming the single-use ask so
+    // transient DB or keyring errors defer cleanly without burning approval.
+    let pre_verified_admission = if matches!(answer.status, crate::ApprovalStatus::Allowed) {
+        Some(verify_exact_admission_check(kernel, &answer.request_id, context_id, "shell"))
+    } else {
+        None
+    };
+    if let Some(AdmissionCheck::Defer(reason)) = &pre_verified_admission {
+        tracing::warn!(ask = %answer.request_id, %reason, "deferring approved execution until exact admission can be verified");
+        return ExecAction::Deferred;
+    }
+
     // Linkage may have completed since the delivery scan. Read it with context
     // state and claim under one guard; never spend an answer using a stale pair.
     let (linked, receipt, claim, held, read_only) = {
@@ -774,14 +846,13 @@ async fn act_on_executable_answer(
         receipt: receipt.clone(), armed: true,
     };
 
-    // Re-verify the exact original admission recorded atomically with the ask
+    // Re-verify the exact original admission result checked before claim
     // (never delegating the reviewer's `user` bit and never running as the
     // reviewer). Absent, changed, or revoked admission refuses execution even
     // if another valid key exists for the same character.
-    let verified_admission = verify_exact_admission(kernel, &answer.request_id, context_id, ask.actor);
-    let verified_admission = match verified_admission {
-        Ok(adm) => adm,
-        Err(reason) => {
+    let verified_admission = match pre_verified_admission.expect("allowed answers verify admission before claim") {
+        AdmissionCheck::Ok(adm) => adm,
+        AdmissionCheck::Refuse(reason) | AdmissionCheck::Defer(reason) => {
             if let Some((_, output, _)) = linked
                 && let Err(error) = settle_operation_error(
                     kernel,
@@ -1852,6 +1923,7 @@ mod lifetime_tests {
             rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
             exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
         }).unwrap();
+        record_test_model_admission(&db.lock(), &request, context, actor);
         decide(db.lock().conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
         let answer = db.lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
         let row = db.lock().get_approval(&request).unwrap().unwrap();
@@ -1901,6 +1973,7 @@ mod lifetime_tests {
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(named(row)), exec_stdin: None, continuation_epoch: None, env: vec![],
             }).unwrap();
+            record_test_model_admission(db, &request, context, actor);
             decide(db.conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
             request
         };
@@ -1997,6 +2070,7 @@ mod lifetime_tests {
             rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
             exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
         }).unwrap();
+        record_test_model_admission(&db.lock(), &request, context, ann);
         decide(db.lock().conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
         let answer = db.lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
         let ask = ExecutableAsk {
@@ -2074,6 +2148,7 @@ mod lifetime_tests {
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
             }).unwrap();
+            record_test_model_admission(&db.lock(), &request, context, actor);
             decide(db.lock().conn_for_ledger(), &request, DecideInput { allow: true, ..Default::default() }).unwrap();
             let answer = db.lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == request).unwrap();
             let ask = ExecutableAsk { source: source.into(), stdin: None, cwd: None, actor, reviewer, denial: "not denied".into() };
@@ -2255,6 +2330,7 @@ mod lifetime_tests {
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
             }, true).unwrap();
+            record_test_model_admission(&kernel.kernel_db().lock(), &request, context, actor);
             {
                 let db = kernel.kernel_db().lock();
                 decide(db.conn_for_ledger(), &request, DecideInput {
@@ -2368,6 +2444,7 @@ mod lifetime_tests {
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
             }).unwrap();
+            record_test_model_admission(&kernel.kernel_db().lock(), &request, context, actor);
             decide(kernel.kernel_db().lock().conn_for_ledger(), &request, DecideInput {
                 allow: true, decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }),
                 ..Default::default()
@@ -2421,6 +2498,7 @@ mod lifetime_tests {
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
                 exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
             }).unwrap();
+            record_test_model_admission(&kernel.kernel_db().lock(), &request, context, actor);
             decide(kernel.kernel_db().lock().conn_for_ledger(), &request, DecideInput {
                 allow: true, decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }),
                 ..Default::default()
@@ -2719,6 +2797,7 @@ mod lifetime_tests {
                     exec_source: Some("echo approved-once".into()), exec_stdin: None,
                     continuation_epoch: None, env: vec![],
                 }).unwrap();
+                record_test_model_admission(&db, &request_id, context, actor);
                 decide(db.conn_for_ledger(), &request_id, DecideInput {
                     allow: true, decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }),
                     ..Default::default()
@@ -3127,6 +3206,7 @@ mod resumed_outcome_log_tests {
             continuation_epoch: None,
             env: vec![],
         }).unwrap();
+        record_test_model_admission(&kernel.kernel_db().lock(), &request, context, actor);
         decide(kernel.kernel_db().lock().conn_for_ledger(), &request, DecideInput {
             allow: true,
             decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }),
@@ -3311,6 +3391,7 @@ mod resumed_outcome_log_tests {
             rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
             exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
         }).unwrap();
+        record_test_model_admission(&kernel.kernel_db().lock(), &request, context, actor);
         let call = crate::mcp::CallContext::new(actor, context, SessionId::new(), kernel.id());
         let receipt = super::super::tool_command::create_operation_with_wake(
             kernel, &call, source, Some(&request), super::super::completion_notice::WakeOnCompletion::True).unwrap();
@@ -3504,6 +3585,7 @@ mod resumed_outcome_log_tests {
             rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
             exec_source: Some(source.into()), exec_stdin: None, continuation_epoch: None, env: vec![],
         }).unwrap();
+        record_test_model_admission(&kernel.kernel_db().lock(), &request, context, actor);
         let call = crate::mcp::CallContext::new(actor, context, SessionId::new(), kernel.id());
         let receipt = crate::runtime::tool_command::create_operation_with_wake(
             kernel, &call, source, Some(request.as_str()), wake).unwrap();
@@ -3747,5 +3829,132 @@ mod resumed_outcome_log_tests {
             provider_id: String::new(),
         }).unwrap();
         assert!(verify_exact_admission(&kernel, &req_model_fp, seat, agent).is_err());
+
+        // 6. OwnerUserKey acting in an agent-performed context (actor != performer) passes.
+        check.user_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        let req_owner_cross = {
+            let db = d.kernel_db().lock();
+            approval_ledger::ask::create_ask(db.conn_for_ledger(), &approval_ledger::types::NewAsk {
+                context_id: seat.as_bytes().to_vec(),
+                actor_id: owner.as_bytes().to_vec(),
+                reviewer_id: owner.as_bytes().to_vec(),
+                principal_id: owner.as_bytes().to_vec(),
+                origin: approval_ledger::types::Origin::ShellGate,
+                instance: Some("builtin.shell".into()),
+                tool: Some("shell".into()),
+                hook_id: None,
+                description: "owner in agent seat".into(),
+                statements: vec![],
+                authorized_label: None,
+                rc_run_id: None,
+                expires_at: None,
+                options: vec![],
+                signals: vec![],
+                cwd: None,
+                exec_source: Some("true".into()),
+                exec_stdin: None,
+                continuation_epoch: None,
+                env: vec![],
+            }).unwrap()
+        };
+        d.kernel_db().lock().record_approval_admission(&req_owner_cross, &ApprovalAdmission {
+            kind: AdmissionKind::OwnerUserKey,
+            principal_id: owner,
+            performer_id: Some(agent),
+            key_fingerprint: Some("fp-user".into()),
+            owner_id: Some(owner),
+            context_id: seat,
+            action_kind: "shell".into(),
+            provider_id: String::new(),
+        }).unwrap();
+        assert!(
+            verify_exact_admission(&kernel, &req_owner_cross, seat, owner).is_ok(),
+            "OwnerUserKey ask where actor ({owner:?}) != performer ({agent:?}) must verify"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_keyring_error_defers_without_burning_ask() {
+        use crate::kj::test_helpers::test_dispatcher_persistent;
+        use crate::kernel_db::{AdmissionKind, ApprovalAdmission};
+        use approval_ledger::{ask::create_ask, decide::{Answerer, DecideInput, decide}, types::{NewAsk, Origin}};
+
+        let d = Arc::new(test_dispatcher_persistent().await);
+        d.set_self_arc();
+        let kernel = d.kernel();
+        kernel.broker().set_kj_dispatcher(&d).await;
+        let owner = crate::kj::test_helpers::test_reviewer_principal();
+        let reviewer = owner;
+        let ctx = crate::kj::test_helpers::register_rooted_context(&d, Some("defer-ctx"), owner);
+        d.kernel_db().lock().assign_test_review(ctx, Some(owner), Some(reviewer)).unwrap();
+        kernel.blocks().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+
+        struct BusyKeyring;
+        impl crate::KeyAdmissionCheck for BusyKeyring {
+            fn is_user_key(&self, _: PrincipalId, _: &str) -> Result<bool, String> {
+                Err("auth.db is locked".into())
+            }
+            fn is_bound_key(&self, _: PrincipalId, _: &str) -> Result<bool, String> {
+                Err("auth.db is locked".into())
+            }
+            fn is_enrolled_key(&self, _: PrincipalId, _: PrincipalId, _: &str) -> Result<bool, String> {
+                Err("auth.db is locked".into())
+            }
+            fn is_agent_enrolled(&self, _: PrincipalId, _: PrincipalId) -> Result<bool, String> {
+                Err("auth.db is locked".into())
+            }
+        }
+        kernel.register_key_admission(Arc::new(BusyKeyring));
+
+        let req = {
+            let db = d.kernel_db().lock();
+            let req = create_ask(db.conn_for_ledger(), &NewAsk {
+                context_id: ctx.as_bytes().to_vec(),
+                actor_id: owner.as_bytes().to_vec(),
+                reviewer_id: reviewer.as_bytes().to_vec(),
+                principal_id: owner.as_bytes().to_vec(),
+                origin: Origin::ShellGate,
+                instance: Some("builtin.shell".into()),
+                tool: Some("shell".into()),
+                hook_id: None,
+                description: "transient keyring".into(),
+                statements: vec![],
+                authorized_label: None,
+                rc_run_id: None,
+                expires_at: None,
+                options: vec![],
+                signals: vec![],
+                cwd: None,
+                exec_source: Some("true".into()),
+                exec_stdin: None,
+                continuation_epoch: None,
+                env: vec![],
+            }).unwrap();
+            db.record_approval_admission(&req, &ApprovalAdmission {
+                kind: AdmissionKind::OwnerUserKey,
+                principal_id: owner,
+                performer_id: Some(owner),
+                key_fingerprint: Some("fp-user".into()),
+                owner_id: Some(owner),
+                context_id: ctx,
+                action_kind: "shell".into(),
+                provider_id: String::new(),
+            }).unwrap();
+            decide(db.conn_for_ledger(), &req, DecideInput {
+                allow: true,
+                decided_by: Some(Answerer { principal: reviewer.as_bytes(), context: None }),
+                ..Default::default()
+            }).unwrap();
+            req
+        };
+        let answer = d.kernel_db().lock().undelivered_answers().unwrap().into_iter().find(|a| a.request_id == req).unwrap();
+        let ask = ExecutableAsk { source: "true".into(), stdin: None, cwd: None, actor: owner, reviewer, denial: "no".into() };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let action = act_on_executable_answer(kernel, ctx, owner, &answer, &ask, "rev", &stop).await;
+        assert!(matches!(action, ExecAction::Deferred), "transient keyring error must defer, got {action:?}");
+        assert!(
+            approval_ledger::ask::redeemed_at(d.kernel_db().lock().conn_for_ledger(), &req).unwrap().is_none(),
+            "transient keyring error must not burn the single-use ask"
+        );
     }
 }

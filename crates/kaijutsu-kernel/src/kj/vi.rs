@@ -227,10 +227,13 @@ impl KjDispatcher {
             }
             EditorCommand::Insert { session, text } => {
                 let id = EditorSessionId::from_u64(session);
-                // Ungated: a paste carries no write intent.
-                match kernel.editor_insert(id, &text, caller.inv.actor_id) {
-                    // A refusal (the `:` line is open) rides the status
-                    // line, not the error path — same as `Keys`.
+                let cap_refusal = self
+                    .require_cap(caller, write_cap(), "editor insert")
+                    .err()
+                    .map(|_| crate::editor::WRITE_CAPABILITY_REFUSED);
+                match kernel.editor_insert_guarded(id, &text, caller.inv.actor_id, cap_refusal).await {
+                    // A refusal (capability, `/config`, or open `:` line) surfaces
+                    // clearly before mutating shared buffers.
                     Ok(st) => KjResult::ok_with_data(status_line(id, &st), st.to_json(id)),
                     Err(e) => KjResult::Err(format!("kj vi insert: {e}")),
                 }
@@ -427,6 +430,25 @@ mod tests {
     /// Unique rc path (parse_rc_path needs SXX-name form), avoiding the seeded tree.
     const P: &str = "/config/rc/editortest/create/S00-foo.kai";
 
+    /// A caller backed by a live root character row so `/config` edits meet
+    /// the real `config_writes_for` rule instead of a non-root anonymous UUID.
+    fn root_editor_caller(d: &KjDispatcher) -> KjCaller {
+        let c = test_caller();
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+            principal_id: c.inv.actor_id,
+            name: format!("vi-root-{}", c.inv.actor_id.short()),
+            created_at: 0,
+            retired_at: None,
+            handoff_ctx: None,
+            root: true,
+            root_ctx: None,
+            rc_dir: Some("person".into()),
+            console_ctx: None,
+            mcp_hub_ctx: None,
+        }).unwrap();
+        c
+    }
+
     fn session_of(r: &KjResult) -> u64 {
         match r {
             KjResult::Ok { data: Some(d), .. } => d
@@ -480,7 +502,7 @@ mod tests {
     #[tokio::test]
     async fn kj_vi_prints_the_status_and_only_state_prints_the_buffer() {
         let d = test_dispatcher_rc().await;
-        let c = test_caller();
+        let c = root_editor_caller(&d);
         d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("één\ntwo")], &c).await;
         let opened = d.dispatch(&[s("vi"), s("open"), s(P)], &c).await;
         let id = session_of(&opened);
@@ -567,7 +589,7 @@ mod tests {
     #[tokio::test]
     async fn kj_vi_registers_shows_the_callers_kernel_copy() {
         let d = test_dispatcher_rc().await;
-        let c = test_caller();
+        let c = root_editor_caller(&d);
         let s = |v: &str| v.to_string();
         let empty = d.dispatch(&[s("vi"), s("registers")], &c).await;
         match &empty {
@@ -668,7 +690,7 @@ mod tests {
     #[tokio::test]
     async fn kj_vi_drives_an_argument_list_and_reports_what_quit_did() {
         let d = test_dispatcher_rc().await;
-        let c = test_caller();
+        let c = root_editor_caller(&d);
         let s = |v: &str| v.to_string();
         const P2: &str = "/config/rc/editortest/create/S01-bar.kai";
         d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("hello")], &c).await;
@@ -806,7 +828,7 @@ mod tests {
     #[tokio::test]
     async fn kj_editor_insert_lands_text_at_cursor_and_keeps_normal_mode() {
         let d = test_dispatcher_rc().await;
-        let c = test_caller();
+        let c = root_editor_caller(&d);
         let s = |v: &str| v.to_string();
 
         d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("ab")], &c)
@@ -842,7 +864,7 @@ mod tests {
         use kaijutsu_types::PrincipalId;
 
         let d = test_dispatcher_rc().await;
-        let opener = test_caller();
+        let opener = root_editor_caller(&d);
         let intruder = opener.clone().with_actor(PrincipalId::new(), opener.inv.reviewer_id);
         let s = |v: &str| v.to_string();
 
@@ -908,7 +930,7 @@ mod tests {
     async fn kj_vi_save_and_quit_refuse_a_stranger() {
         use kaijutsu_types::PrincipalId;
         let d = test_dispatcher_rc().await;
-        let opener = test_caller();
+        let opener = root_editor_caller(&d);
         let stranger = opener.clone().with_actor(PrincipalId::new(), None);
         let s = |v: &str| v.to_string();
         d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("hello")], &opener).await;
@@ -965,7 +987,7 @@ mod tests {
     async fn kj_vi_open_without_a_context_belongs_to_its_caller() {
         use kaijutsu_types::PrincipalId;
         let d = test_dispatcher_rc().await;
-        let mut caller = test_caller();
+        let mut caller = root_editor_caller(&d);
         let s = |v: &str| v.to_string();
         d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("hello")], &caller).await;
         caller.inv.context_id = None;
@@ -1005,7 +1027,7 @@ mod tests {
     #[tokio::test]
     async fn kj_editor_insert_refuses_while_command_line_is_open() {
         let d = test_dispatcher_rc().await;
-        let c = test_caller();
+        let c = root_editor_caller(&d);
         let s = |v: &str| v.to_string();
 
         d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("ab")], &c)
@@ -1100,13 +1122,14 @@ mod tests {
         let opened = d.dispatch(&[s("vi"), s("open"), s(P2)], &caller).await;
         let id = session_of(&opened);
 
-        // A plain edit (no write verb) is ungated too.
+        // Editing a shared buffer without `Capability::Editor` is refused
+        // before mutating the buffer.
         let edited = d
             .dispatch(&[s("vi"), s("keys"), id.to_string(), s("iX<Esc>")], &caller)
             .await;
         assert!(
-            !matches!(edited, KjResult::Err(_)),
-            "a plain edit must not require the editor capability: {edited:?}"
+            matches!(&edited, KjResult::Err(m) if m.contains("capability")),
+            "edit without editor capability must refuse before mutating buffer: {edited:?}"
         );
 
         // `kj vi save` is denied the same way.
@@ -1263,23 +1286,18 @@ mod tests {
                 &caller,
             )
             .await;
-        // A refused write is a dialect-level status-line outcome, like an
-        // unknown `:` command — never a hard `KjResult::Err`.
-        let dd = match result {
-            KjResult::Ok { data: Some(dd), .. } => dd,
-            other => panic!("expected ok-with-data, got {other:?}"),
-        };
-        assert_eq!(
-            dd["dirty"], true,
-            "the buffer must stay dirty — the checkpoint must not advance"
-        );
-        assert_eq!(dd["text"], "Xhello", "the edit itself is not gated, only the write");
+        // Missing `Capability::Editor` refuses BEFORE mutating the shared
+        // `FileDocumentCache` buffer, so buffer and disk both stay unchanged.
         assert!(
-            dd["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("capability")),
-            "the status message must name the missing capability, got: {dd:?}"
+            matches!(&result, KjResult::Err(m) if m.contains("capability")),
+            "expected capability refusal before buffer mutation, got {result:?}"
         );
+        let state = d
+            .kernel()
+            .editor_state_for(crate::editor::EditorSessionId::from_u64(id), caller.inv.actor_id)
+            .unwrap();
+        assert_eq!(state.dirty, false, "the buffer must stay clean");
+        assert_eq!(state.text, "hello", "shared buffer mutations require Capability::Editor");
 
         assert_eq!(
             d.kernel()
@@ -1326,5 +1344,76 @@ mod tests {
             b"Yhello",
             "with the capability, `:w` must actually flush to disk"
         );
+    }
+
+    #[tokio::test]
+    async fn insert_without_editor_capability_refuses_before_buffer_mutation() {
+        use crate::vfs::VfsOps as _;
+        use std::path::Path;
+
+        let d = test_dispatcher_with_mem().await;
+        let s = |v: &str| v.to_string();
+        d.kernel()
+            .vfs()
+            .write_all(Path::new("/mem/paste.txt"), b"hello")
+            .await
+            .unwrap();
+        let (_ctx, caller) = uncapable_caller(&d).await;
+        let opened = d.dispatch(&[s("vi"), s("open"), s("/mem/paste.txt")], &caller).await;
+        let id = session_of(&opened);
+
+        let res = d.dispatch(&[s("vi"), s("insert"), id.to_string(), s("PASTED")], &caller).await;
+        assert!(matches!(res, KjResult::Err(_)), "insert without editor cap must refuse: {res:?}");
+        let state = d.kernel().editor_state_for(crate::editor::EditorSessionId::from_u64(id), caller.inv.actor_id).unwrap();
+        assert_eq!(state.text, "hello", "buffer must stay untouched");
+        assert!(!state.dirty);
+    }
+
+    #[tokio::test]
+    async fn in_batch_move_to_config_refuses_buffer_mutation() {
+        use crate::vfs::{ConfigWrites, LocalBackend, VfsOps as _};
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("cfg")).unwrap();
+        std::fs::write(dir.path().join("cfg/gate.toml"), "orig\n").unwrap();
+        let d = test_dispatcher_with_mem().await;
+        d.kernel().mount("/config/kernel", LocalBackend::new(dir.path().join("cfg")).config_safe()).await;
+        d.kernel().vfs().write_all(Path::new("/mem/first.txt"), b"one\n").await.unwrap();
+        let (ctx, caller) = uncapable_caller(&d).await;
+        grant_editor(&d, ctx);
+
+        let (id, _) = d
+            .kernel()
+            .editor_open_list(
+                &["/mem/first.txt".to_string(), "/config/kernel/gate.toml".to_string()],
+                Some(crate::editor::EditorOpener {
+                    principal: caller.inv.principal_id,
+                    performer: caller.inv.actor_id,
+                    context_id: ctx,
+                    reviewer: None,
+                    session_id: caller.inv.session_id,
+                }),
+            )
+            .await
+            .unwrap();
+        d.kernel()
+            .editor_set_config_writes(
+                id,
+                std::sync::Arc::new(|| ConfigWrites::Character { name: "agent".into(), paths: vec![] }),
+            )
+            .unwrap();
+        let reply = d
+            .kernel()
+            .editor_keys_guarded(id, ":n<CR>iINJECTED<Esc>", caller.inv.actor_id, true, None)
+            .await;
+        assert!(
+            matches!(&reply, Err(msg) if msg.contains("read-only")),
+            "moving to /config mid-batch must refuse mutation: {reply:?}"
+        );
+        let state = d.kernel().editor_state_for(id, caller.inv.actor_id).unwrap();
+        assert_eq!(state.text, "orig", "moving to /config mid-batch must leave buffer untouched: {state:?}");
+        assert!(!state.dirty, "buffer must stay clean");
+        assert_eq!(std::fs::read_to_string(dir.path().join("cfg/gate.toml")).unwrap(), "orig\n");
     }
 }

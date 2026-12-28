@@ -841,10 +841,19 @@ impl KjDispatcher {
             targets.push(Err((raw.clone(), error.clone())));
         }
         if let Some(supervisor_id) = plan.supervisor_id {
+            let owner_user_key = self
+                .kernel()
+                .session_holds_user_key(caller.inv.session_id)
+                .then_some(caller.inv.principal_id);
             match db.list_actors(supervisor_id) {
                 Ok(actors) => {
                     for a in actors {
-                        if seen.insert(a.context_id) {
+                        let visible = match db.isolated_context_owner(a.context_id) {
+                            Ok(None) => true,
+                            Ok(Some(owner)) => owner_user_key == Some(owner),
+                            Err(_) => false,
+                        };
+                        if visible && seen.insert(a.context_id) {
                             targets.push(Ok(a.context_id));
                         }
                     }

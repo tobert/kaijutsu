@@ -373,7 +373,7 @@ fn in_kernel_state(state: &[PathBuf], served: &[PathBuf], host: &Path, resolved:
 /// names a character's host-only grant file, `authority.toml` or
 /// `config-writes.toml`, in any letter case. No caller's reach or grants
 /// admit one through a verb.
-fn is_host_only_grant(host: &Path, resolved: &Path) -> bool {
+pub fn is_host_only_grant(host: &Path, resolved: &Path) -> bool {
     [host, resolved].iter().any(|p| {
         p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
             n.eq_ignore_ascii_case("authority.toml") || n.eq_ignore_ascii_case(CONFIG_WRITES_FILE)

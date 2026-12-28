@@ -496,7 +496,7 @@ impl LocalBackend {
                     let fd = openat(
                         &dir,
                         leaf.as_c_str(),
-                        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                         Mode::empty(),
                     )
                     .map_err(|e| VfsError::from(std::io::Error::from(e)))?;

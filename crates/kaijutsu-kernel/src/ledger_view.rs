@@ -14,36 +14,47 @@ use kaijutsu_types::{
 
 use crate::kernel_db::KernelDb;
 
-/// Whether a refusal ask on `context_id` must be withheld from `as_`.
-fn refusal_ask_withheld(db: &KernelDb, context_id: Option<ContextId>, as_: &crate::runtime::console_assist::ReadAs) -> bool {
-    let private = match context_id {
-        Some(context) => db.console_private_owner(context),
-        None => Ok(None),
-    };
-    let private_withheld = match (private, as_) {
-        (Ok(None), _) => false,
-        (Ok(Some(owner)), crate::runtime::console_assist::ReadAs::OwnerUserKey(key)) => key.owner() != owner,
-        _ => true,
-    };
-    if private_withheld {
-        return true;
-    }
+/// Whether an ask on `context_id` must be withheld from `as_`.
+/// Private console-assist contexts conceal `Refusal` asks; isolated contexts
+/// conceal all asks for non-owners.
+fn ask_withheld(
+    db: &KernelDb,
+    origin: AskOrigin,
+    context_id: Option<ContextId>,
+    as_: &crate::runtime::console_assist::ReadAs,
+) -> bool {
     let isolated = match context_id {
         Some(context) => db.isolated_context_owner(context),
         None => Ok(None),
     };
-    match (isolated, as_) {
+    let isolated_withheld = match (isolated, as_) {
+        (Ok(None), _) => false,
+        (Ok(Some(owner)), crate::runtime::console_assist::ReadAs::OwnerUserKey(key)) => key.owner() != owner,
+        _ => true,
+    };
+    if isolated_withheld {
+        return true;
+    }
+    if origin != AskOrigin::Refusal {
+        return false;
+    }
+    let private = match context_id {
+        Some(context) => db.console_private_owner(context),
+        None => Ok(None),
+    };
+    match (private, as_) {
         (Ok(None), _) => false,
         (Ok(Some(owner)), crate::runtime::console_assist::ReadAs::OwnerUserKey(key)) => key.owner() != owner,
         _ => true,
     }
 }
 
-/// Redact summary fields for a concealed private or isolated refusal ask.
+/// Redact summary fields for a concealed private refusal ask or isolated ask.
 pub fn conceal_asks(db: &KernelDb, asks: &mut [AskSummary], as_: &crate::runtime::console_assist::ReadAs) {
     for ask in asks.iter_mut() {
-        if ask.origin == AskOrigin::Refusal && refusal_ask_withheld(db, ask.context_id, as_) {
+        if ask_withheld(db, ask.origin, ask.context_id, as_) {
             ask.context_id = None;
+            ask.tool_call_block_id = None;
             ask.description = crate::runtime::console_assist::HELD_PLACEHOLDER.to_string();
             ask.statements.clear();
             ask.requester = None;
@@ -56,9 +67,9 @@ pub fn conceal_asks(db: &KernelDb, asks: &mut [AskSummary], as_: &crate::runtime
 
 /// Redact both summary and detail fields (`decided_by`, `reassignments`,
 /// `label`, `exec_source`, `cwd`, `env`, and tool/hook targets) for a
-/// concealed private or isolated refusal ask.
+/// concealed private refusal ask or isolated ask.
 pub fn conceal_ask_detail(db: &KernelDb, detail: &mut AskDetail, as_: &crate::runtime::console_assist::ReadAs) {
-    if detail.summary.origin == AskOrigin::Refusal && refusal_ask_withheld(db, detail.summary.context_id, as_) {
+    if ask_withheld(db, detail.summary.origin, detail.summary.context_id, as_) {
         conceal_asks(db, std::slice::from_mut(&mut detail.summary), as_);
         detail.instance = None;
         detail.tool = None;

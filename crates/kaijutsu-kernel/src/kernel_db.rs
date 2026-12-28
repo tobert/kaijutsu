@@ -498,6 +498,10 @@ pub struct KernelDb {
     /// Whether block rows can be kept on this connection, answered on first
     /// use ([`KernelDb::block_rows_available`]).
     block_rows_ok: std::sync::OnceLock<bool>,
+    /// Case-sensitive label prefixes that mark a context as isolated
+    /// (default `["isolated-"]`). Kept in sync with
+    /// [`Kernel::set_isolated_label_prefixes`](crate::Kernel::set_isolated_label_prefixes).
+    isolated_label_prefixes: Vec<String>,
     /// Owns the throwaway directory a `temporary()` database was opened
     /// under; `None` for every `open()`. Held only for its `Drop` — removing
     /// the directory (and the `.db` file inside it) once nothing can reach
@@ -561,6 +565,7 @@ impl KernelDb {
             authority: None,
             binding_generations: std::sync::Mutex::new(std::collections::HashMap::new()),
             block_rows_ok: std::sync::OnceLock::new(),
+            isolated_label_prefixes: vec!["isolated-".to_string()],
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })
@@ -652,6 +657,7 @@ impl KernelDb {
             authority: None,
             binding_generations: std::sync::Mutex::new(std::collections::HashMap::new()),
             block_rows_ok: std::sync::OnceLock::new(),
+            isolated_label_prefixes: vec!["isolated-".to_string()],
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })

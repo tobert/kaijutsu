@@ -124,7 +124,7 @@ pub(crate) fn record_approval_admission(
     admission: &ApprovalAdmission,
 ) -> KernelDbResult<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO approval_admissions
+        "INSERT INTO approval_admissions
             (request_id, admission_kind, principal_id, performer_id, key_fingerprint, owner_id, context_id, action_kind, provider_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
@@ -519,8 +519,9 @@ impl KernelDb {
         }).transpose()
     }
 
-    /// Record an exact original admission for `request` (outside or inside a transaction).
-    pub fn record_approval_admission(&self, request: &str, admission: &ApprovalAdmission) -> KernelDbResult<()> {
+    /// Record an exact original admission for `request` (tests only).
+    #[cfg(test)]
+    pub(crate) fn record_approval_admission(&self, request: &str, admission: &ApprovalAdmission) -> KernelDbResult<()> {
         record_approval_admission(&self.conn, request, admission)
     }
 

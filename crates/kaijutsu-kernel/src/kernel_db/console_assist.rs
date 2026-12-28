@@ -316,6 +316,17 @@ impl KernelDb {
         Ok(rows.collect::<SqliteResult<_>>()?)
     }
 
+    /// Replace the case-sensitive label prefixes that mark a context as isolated.
+    pub fn set_isolated_label_prefixes(&mut self, prefixes: Vec<String>) {
+        self.isolated_label_prefixes = prefixes;
+    }
+
+    /// Whether `label` matches any configured isolated context prefix
+    /// (case-sensitive, default `isolated-`).
+    pub fn is_isolated_label(&self, label: &str) -> bool {
+        self.isolated_label_prefixes.iter().any(|prefix| !prefix.is_empty() && label.starts_with(prefix))
+    }
+
     /// Mark `ctx` as an isolated context owned by `owner` (`isolated-*` prefix
     /// or `kj context create --isolated`).
     pub fn set_context_isolated(&self, ctx: ContextId, owner: PrincipalId) -> KernelDbResult<()> {
@@ -327,7 +338,7 @@ impl KernelDb {
     }
 
     /// Owner of `ctx` if it is isolated (explicit row in `isolated_contexts`
-    /// or label beginning with `isolated-`).
+    /// or label beginning with a configured isolated prefix, case-sensitive).
     pub fn isolated_context_owner(&self, ctx: ContextId) -> KernelDbResult<Option<PrincipalId>> {
         if let Some(owner) = self.conn.query_row(
             "SELECT owner_id FROM isolated_contexts WHERE context_id = ?1",
@@ -342,7 +353,7 @@ impl KernelDb {
             |row| Ok((row.get(0)?, read_principal_id(row, 1)?)),
         ).optional()?;
         if let Some((Some(label), created_by)) = meta
-            && label.starts_with("isolated-")
+            && self.is_isolated_label(&label)
         {
             let owner = self.live_lineage_root(ctx)?.unwrap_or(created_by);
             return Ok(Some(owner));
@@ -350,7 +361,8 @@ impl KernelDb {
         Ok(None)
     }
 
-    /// Every isolated context with its owner (explicit row or `isolated-*` label).
+    /// Every isolated context with its owner (explicit row or case-sensitive
+    /// isolated label prefix).
     pub fn isolated_contexts(&self) -> KernelDbResult<Vec<(ContextId, PrincipalId)>> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -363,15 +375,18 @@ impl KernelDb {
                 out.push((ctx, owner));
             }
         }
-        let prefixed: Vec<(ContextId, PrincipalId)> = {
+        if !self.isolated_label_prefixes.iter().any(|p| !p.is_empty()) {
+            return Ok(out);
+        }
+        let prefixed: Vec<(ContextId, PrincipalId, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT context_id, created_by FROM contexts WHERE label LIKE 'isolated-%' ESCAPE '\\'",
+                "SELECT context_id, created_by, label FROM contexts WHERE label IS NOT NULL",
             )?;
-            let rows = stmt.query_map([], |row| Ok((read_context_id(row, 0)?, read_principal_id(row, 1)?)))?;
+            let rows = stmt.query_map([], |row| Ok((read_context_id(row, 0)?, read_principal_id(row, 1)?, row.get(2)?)))?;
             rows.collect::<SqliteResult<_>>()?
         };
-        for (ctx, created_by) in prefixed {
-            if seen.insert(ctx) {
+        for (ctx, created_by, label) in prefixed {
+            if self.is_isolated_label(&label) && seen.insert(ctx) {
                 let owner = self.live_lineage_root(ctx)?.unwrap_or(created_by);
                 out.push((ctx, owner));
             }

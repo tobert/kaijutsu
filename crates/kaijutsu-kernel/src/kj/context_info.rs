@@ -395,8 +395,27 @@ fn state(view: &InfoView<'_>) -> Result<Option<Section>, String> {
 fn work(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     let (db, row) = (view.db, view.row);
     let id = row.context_id;
-    let actor = db.list_actors(id).map_err(|e| format!("contexts that answer to this one: {e}"))?;
-    let forked = db.fork_children(id).map_err(|e| format!("fork children: {e}"))?.len();
+    let owner_user_key = view
+        .kernel
+        .session_holds_user_key(view.caller.inv.session_id)
+        .then_some(view.caller.inv.principal_id);
+    let visible_child = |child_id: ContextId| match db.isolated_context_owner(child_id) {
+        Ok(None) => true,
+        Ok(Some(owner)) => owner_user_key == Some(owner),
+        Err(_) => false,
+    };
+    let actor: Vec<_> = db
+        .list_actors(id)
+        .map_err(|e| format!("contexts that answer to this one: {e}"))?
+        .into_iter()
+        .filter(|k| visible_child(k.context_id))
+        .collect();
+    let forked = db
+        .fork_children(id)
+        .map_err(|e| format!("fork children: {e}"))?
+        .into_iter()
+        .filter(|child| visible_child(child.context_id))
+        .count();
     let drift = db.edges_from(id).map_err(|e| format!("drift edges: {e}"))?.len()
         + db.edges_to(id).map_err(|e| format!("drift edges: {e}"))?.len();
     let handoff_at = handoff_note_at(view)?;

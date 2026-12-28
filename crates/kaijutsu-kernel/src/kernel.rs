@@ -1866,8 +1866,10 @@ impl Kernel {
         self.isolated_label_prefixes.read().iter().any(|prefix| !prefix.is_empty() && label.starts_with(prefix))
     }
 
-    /// Replace the configured isolated context prefixes.
+    /// Replace the configured isolated context prefixes (kept in sync with
+    /// [`KernelDb::set_isolated_label_prefixes`](crate::kernel_db::KernelDb::set_isolated_label_prefixes)).
     pub fn set_isolated_label_prefixes(&self, prefixes: Vec<String>) {
+        self.db.lock().set_isolated_label_prefixes(prefixes.clone());
         *self.isolated_label_prefixes.write() = prefixes;
     }
 
@@ -2400,15 +2402,12 @@ impl Kernel {
         cap_refusal: Option<&str>,
     ) -> Result<EditorKeysReply, String> {
         self.require_editor_opener(id, actor)?;
-        let config_refusal = self.editor_current_config_refusal(id).await;
-        let buffer_edit_refusal = cap_refusal.map(str::to_owned).or(config_refusal);
-        let effective_write = can_write && buffer_edit_refusal.is_none();
-        self.editor_keys_run_guarded(id, keys, actor, effective_write, buffer_edit_refusal.as_deref()).await
+        self.editor_keys_run_guarded(id, keys, actor, can_write, cap_refusal).await
     }
 
     /// Key ingress for `kj vi keys`: the opener check, then the batch gated by
-    /// `can_write` (`Capability::Editor`). Refuses `/config` buffer mutations
-    /// when `ConfigReach` denies the target path.
+    /// `can_write` (`Capability::Editor`) and live `ConfigReach`. Refuses
+    /// mutating shared `FileDocumentCache` buffers before any edit lands.
     pub(crate) async fn editor_keys_checked(
         &self,
         id: crate::editor::EditorSessionId,
@@ -2417,9 +2416,8 @@ impl Kernel {
         can_write: bool,
     ) -> Result<EditorKeysReply, String> {
         self.require_editor_opener(id, actor)?;
-        let config_refusal = self.editor_current_config_refusal(id).await;
-        let effective_write = can_write && config_refusal.is_none();
-        self.editor_keys_run_guarded(id, keys, actor, effective_write, config_refusal.as_deref()).await
+        let cap_refusal = (!can_write).then_some(crate::editor::WRITE_CAPABILITY_REFUSED);
+        self.editor_keys_run_guarded(id, keys, actor, can_write, cap_refusal).await
     }
 
     /// Refuse `actor` unless it opened session `id`: the opener's requester or
@@ -2468,7 +2466,7 @@ impl Kernel {
         keys: &str,
         actor: PrincipalId,
         can_write: bool,
-        buffer_edit_refusal: Option<&str>,
+        cap_refusal: Option<&str>,
     ) -> Result<EditorKeysReply, String> {
         // Split at kernel-handled intents (`:` lines, `ZZ`, `ZQ`), acting on
         // each before running trailing keys in the resulting buffer.
@@ -2476,7 +2474,12 @@ impl Kernel {
         let mut message = None;
         let mut yank = None;
         loop {
-            match self.editor_batch_guarded(id, input, actor, can_write, buffer_edit_refusal).await? {
+            // Recompute `/config` reach per iteration so in-batch `:n`/`:N`/
+            // `:first`/`:last` moves cannot inherit the previous file's allowance.
+            let config_refusal = self.editor_current_config_refusal(id).await;
+            let buffer_edit_refusal = cap_refusal.map(str::to_owned).or(config_refusal);
+            let effective_write = can_write && buffer_edit_refusal.is_none();
+            match self.editor_batch_guarded(id, input, actor, effective_write, buffer_edit_refusal.as_deref()).await? {
                 EditorBatchEnd::Closed(state, closing_yank) => {
                     return Ok(EditorKeysReply { state, yank: closing_yank.or(yank) });
                 }

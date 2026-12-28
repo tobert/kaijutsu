@@ -840,6 +840,29 @@ impl KjDispatcher {
                         row.context_id.short()
                     ));
                 }
+                if subagent.is_empty()
+                    && let Some(owner) = bootstrap.as_ref().map(|b| b.owner).or_else(|| db.live_lineage_root(row.context_id).ok().flatten())
+                {
+                    if let Ok(Some(lru_ctx)) = db.get_agent_session_lru(caller.inv.principal_id, owner, agent, session)
+                        && lru_ctx == row.context_id
+                    {
+                        match db.upsert_agent_session_lru(
+                            caller.inv.principal_id,
+                            owner,
+                            agent,
+                            session,
+                            row.context_id,
+                            now_millis() as i64,
+                            KernelDb::AGENT_SESSION_LRU_CAP,
+                        ) {
+                            Ok(evicted) if !evicted.is_empty() => {
+                                tracing::info!(agent, session, count = evicted.len(), "pruned least-recently-used agent session bindings");
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(agent, session, error = %e, "could not refresh agent_session_lru"),
+                        }
+                    }
+                }
                 return Ok(Attached {
                     context: row.context_id,
                     label: current_label,
@@ -924,7 +947,7 @@ impl KjDispatcher {
         if subagent.is_empty()
             && let Some(owner) = bootstrap.as_ref().map(|b| b.owner).or_else(|| db.live_lineage_root(context).ok().flatten())
         {
-            let _ = db.upsert_agent_session_lru(
+            match db.upsert_agent_session_lru(
                 caller.inv.principal_id,
                 owner,
                 agent,
@@ -932,7 +955,20 @@ impl KjDispatcher {
                 context,
                 now_millis() as i64,
                 KernelDb::AGENT_SESSION_LRU_CAP,
-            );
+            ) {
+                Ok(evicted) if !evicted.is_empty() => {
+                    tracing::info!(
+                        agent,
+                        session,
+                        evicted = ?evicted,
+                        "pruned least-recently-used agent session bindings"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(agent, session, error = %e, "could not record agent_session_lru entry");
+                }
+            }
         }
         if let Some(host) = host.filter(|h| !h.is_empty()) {
             db.set_origin_host(context, Some(host)).map_err(|e| {

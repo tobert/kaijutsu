@@ -1422,13 +1422,6 @@ mod tests {
         );
     }
 
-    /// `kj backend set --kind decisions` takes the full Decisions endpoint and
-    /// a key file, registers a Decisions client, and `show` names the API it
-    /// speaks and the key variable it falls back to. A chat-completions URL
-    /// is refused with both endpoints named, and nothing is written.
-    ///
-    /// Falsified by a decisions backend that registers on a URL that is not
-    /// a Decisions endpoint, or a `show` that does not say which API.
     /// `kj backend set --api-key-file` refuses host-only grant files and
     /// kernel state paths through `refuse_host_read`.
     #[tokio::test]
@@ -1456,6 +1449,13 @@ mod tests {
         }
     }
 
+    /// `kj backend set --kind decisions` takes the full Decisions endpoint and
+    /// a key file, registers a Decisions client, and `show` names the API it
+    /// speaks and the key variable it falls back to. A chat-completions URL
+    /// is refused with both endpoints named, and nothing is written.
+    ///
+    /// Falsified by a decisions backend that registers on a URL that is not
+    /// a Decisions endpoint, or a `show` that does not say which API.
     #[tokio::test]
     async fn set_registers_a_decisions_backend_and_show_names_its_api() {
         let d = seeded().await;

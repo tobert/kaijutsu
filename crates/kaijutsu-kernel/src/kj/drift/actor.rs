@@ -239,6 +239,9 @@ impl KjDispatcher {
             Target::Active(actor) => actor.current_context,
             Target::Dormant { previous, .. } => previous,
         };
+        if let Some(why) = self.drift_isolated_refusal(plan.sender.current_context, recipient, caller) {
+            return KjResult::Err(format!("kj drift: {why}; nothing was sent"));
+        }
         if let Err(why) = self.check_context_input(recipient, caller.inv.actor_id, caller).await {
             return KjResult::Err(format!("kj drift: {why}; nothing was sent"));
         }

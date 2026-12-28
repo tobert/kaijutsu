@@ -144,10 +144,12 @@ pub async fn run_kj(args: KjRunArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let shared = match crate::rpc::create_shared_kernel(
+    let auth_path = crate::auth_db::AuthDb::default_path();
+    let shared = match crate::rpc::create_shared_kernel_with_auth_db(
         args.config_dir.as_deref(),
         &args.config_mounts,
         args.data_dir.as_deref(),
+        Some(&auth_path),
         &args.rw_mounts,
         &[],
     )
