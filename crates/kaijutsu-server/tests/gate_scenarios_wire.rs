@@ -2,7 +2,7 @@
 //! scripted mock model makes shell calls inside `kj drive`; the gate reads
 //! `gate.toml` at each submission, pre_call hooks run, and the assigned
 //! reviewer answers asks with `kj ledger` from its own connection.
-//! `docs/approval-identity.md` and `docs/gate-resume.md`, "The turn holds".
+//! `docs/approval-identity.md` and `docs/approval-identity.md`, "The turn holds".
 
 use crate::common;
 

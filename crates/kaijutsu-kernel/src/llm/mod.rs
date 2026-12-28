@@ -290,7 +290,7 @@ pub enum ContentBlock {
 }
 
 /// A provider's own record of a block, replayed byte for byte only to the
-/// dialect that wrote it (see docs/hosted-tools.md). Other dialects read the
+/// dialect that wrote it (see docs/tools.md). Other dialects read the
 /// block's plain fields instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderRaw {

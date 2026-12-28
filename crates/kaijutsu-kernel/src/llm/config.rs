@@ -355,7 +355,7 @@ pub struct SlotTunables {
     /// Maximum RESPONSE tokens. Not the context window — a different number.
     pub max_tokens: Option<u64>,
     /// Hosted tools the provider runs inside the reply; a context's `model`
-    /// slot alone carries any (docs/hosted-tools.md).
+    /// slot alone carries any (docs/tools.md).
     #[serde(default)]
     pub hosted: Vec<super::stream::HostedToolSpec>,
     pub temperature: Option<f64>,

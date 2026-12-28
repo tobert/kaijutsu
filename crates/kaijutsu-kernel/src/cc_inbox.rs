@@ -1,11 +1,11 @@
 //! Kernel wiring for the Claude Code peer inbox — receive only
-//! (`docs/cc-peer.md` "Order from here": kernel wiring of the inbox).
+//! (`crates/claude-code-peer/PROTOCOL.md` "Order from here": kernel wiring of the inbox).
 //!
 //! **What this does:** bind [`claude_code_peer::server::Inbox`] once at
 //! kernel startup, drain it on a background task for the kernel's lifetime,
 //! and log every message that arrives. **What this deliberately does not
 //! do:** deliver a received message anywhere — no context, no mailbox, no
-//! block, no drift. That routing question is open (`docs/cc-peer.md` "Open
+//! block, no drift. That routing question is open (`crates/claude-code-peer/PROTOCOL.md` "Open
 //! decisions") and this module's job stops at the log line.
 //!
 //! 1. **One inbox per kernel process, named by kernel id** — a fixed,
@@ -59,7 +59,7 @@ impl CcInboxHandle {
     }
 
     /// The `uds:` address a Claude Code session must be told to reply to.
-    /// Nothing publishes this over the wire yet (`docs/cc-peer.md`'s
+    /// Nothing publishes this over the wire yet (`crates/claude-code-peer/PROTOCOL.md`'s
     /// `PeerRegistry` step, still open) — today's only reader is a caller
     /// with direct access to the `Kernel`.
     pub fn address(&self) -> &str {

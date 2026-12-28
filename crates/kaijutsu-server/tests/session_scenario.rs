@@ -354,7 +354,7 @@ fn kaijutsu_session_scenario() {
         // Turn 1a: ann submits a prompt in banto's seat. banto's mock script
         // creates lane-a and lane-b, each a context of its coder
         // character under banto's own context (`kj context create coder-x
-        // --name lane-x`; `docs/supervisor-actor.md`, "Creating, forking,
+        // --name lane-x`; `docs/contexts.md`, "Creating, forking,
         // rotating").
         //
         // banto directs the lanes it created, so banto's own turn names
@@ -442,7 +442,7 @@ fn kaijutsu_session_scenario() {
             let lane_blocks = s.blocks(ctx);
             // A full fork (`kj fork`'s default — no `--include`/`--exclude`
             // narrowing) shares the parent's history up to the fork point,
-            // block ids and all (`docs/fork-filters.md`) — lane-a's log
+            // block ids and all (`docs/contexts.md`) — lane-a's log
             // therefore legitimately starts with banto's own pre-fork
             // blocks, the fork tool call among them. Only the blocks after
             // the lane's own seed (its `kj drive --prompt` text) are this
@@ -526,7 +526,7 @@ fn kaijutsu_session_scenario() {
         // No hook install needed: this is the kernel's real default gate
         // policy, the same one `gate_executes_wire.rs` and
         // `user_input_identity.rs` exercise. The turn holds on the ask
-        // (`docs/gate-resume.md`, "The turn holds"), so it is still running
+        // (`docs/approval-identity.md`, "The turn holds"), so it is still running
         // while ann reads and answers it.
         // ------------------------------------------------------------
         s.prompt(banto_ctx).await;
@@ -587,7 +587,7 @@ fn kaijutsu_session_scenario() {
         .await;
 
         // The approval EXECUTES — the statement really ran as banto, not
-        // just a recorded decision (`docs/gate-resume.md`, "Slice 5:
+        // just a recorded decision (`docs/approval-identity.md`, "Slice 5:
         // approval executes"): the ask's own linked output block fills in
         // with the command's real stdout.
         // The pair is linked after the ask row exists (`link_ask_blocks`),
@@ -639,7 +639,7 @@ fn kaijutsu_session_scenario() {
         );
 
         // ------------------------------------------------------------
-        // Rotation (`docs/prompts.md`, "Rotating a context").
+        // Rotation (`docs/writing.md`, "Rotating a context").
         // ------------------------------------------------------------
         let rotated = s.kj("kj context rotate banto").await;
         assert!(
@@ -658,7 +658,7 @@ fn kaijutsu_session_scenario() {
         // `S16-handoff.kai` injects the handoff tail as a `Notification`
         // block, not into the hydrated instruction text `kj context prompt`
         // renders (that surface covers the `(System, Text)` create-lifecycle
-        // blocks — `docs/prompts.md` — plus runtime facts, not every
+        // blocks — `docs/writing.md` — plus runtime facts, not every
         // notification a create-time rc script leaves). The block log is
         // the durable record either way, so this checks it directly rather
         // than the narrower rendered surface.

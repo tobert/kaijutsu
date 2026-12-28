@@ -122,7 +122,7 @@ impl Kernel {
     /// The task carries admission through preparation; shutdown owns cancellation.
     ///
     /// Reserves a worker-pool slot before minting the `ContextAdmission`
-    /// (`docs/resource-admission.md`, rule 1: a reservation precedes even the
+    /// (`docs/time.md`, rule 1: a reservation precedes even the
     /// admission mint, not only a block write) — shell and structured `kj`
     /// submission both route through here, so fixing the order once covers
     /// both.

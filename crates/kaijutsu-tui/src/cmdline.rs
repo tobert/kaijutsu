@@ -1,5 +1,5 @@
 //! The `:` line's own dialect — parsed by the tui itself, never by
-//! `kaijutsu-editor`'s `:w`/`:q` ex-command dialect (`docs/tui.md`, "The `:`
+//! `kaijutsu-editor`'s `:w`/`:q` ex-command dialect (`docs/input.md`, "The `:`
 //! line"). That core dialect answers the alternate-screen editor's own `:`
 //! bar; this one answers compose's.
 //!

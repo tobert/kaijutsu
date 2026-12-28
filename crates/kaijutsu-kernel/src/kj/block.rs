@@ -1209,7 +1209,7 @@ impl KjDispatcher {
                     "kj block original: block '{id_str}' has no stored originals \
                      (nothing in this context was projected through an ingest transform, \
                      or the row was lost to a crash between the block write and the \
-                     provenance write — see docs/ansi-and-beyond.md)"
+                     provenance write — see crates/kaijutsu-ansi/)"
                 ));
             }
             None => {

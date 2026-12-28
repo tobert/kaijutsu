@@ -1,4 +1,4 @@
-//! The kernel's one host file watcher for `kj watch` (`docs/watch.md`).
+//! The kernel's one host file watcher for `kj watch` (`crates/kaijutsu-kernel/src/path_watch.rs`).
 //!
 //! It watches the parent directory of each watched file, so an editor that
 //! saves by writing a new file and renaming it over the old one is still

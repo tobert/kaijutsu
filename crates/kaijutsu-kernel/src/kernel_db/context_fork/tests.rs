@@ -23,7 +23,7 @@ fn insert_forked_context_creates_rows_and_copies_config() {
     )
     .unwrap();
     // Attachment carries the track binding into the child — the child joins
-    // the same clock domain the parent is on (docs/tracks.md §3).
+    // the same clock domain the parent is on (docs/time.md §3).
     db.upsert_track(&make_track("bass", 500)).unwrap();
     db.upsert_attachment(&PersistedAttachment {
         wakeup_every: 8,

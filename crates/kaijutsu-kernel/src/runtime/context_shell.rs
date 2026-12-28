@@ -3,7 +3,7 @@
 //! Each invocation gets isolated scope and session tracking, seeded from durable
 //! cwd and environment. Callers own write-back policy; `kj context set` writes
 //! durable state explicitly. Kaish jobs share the context's job manager and can
-//! outlive the invocation. See `docs/kaish-integration.md`.
+//! outlive the invocation. See `docs/shell-envelope.md`.
 
 use std::sync::Arc;
 
@@ -65,7 +65,7 @@ pub(crate) struct ContextShellInputs {
     pub cwd: Option<std::path::PathBuf>,
     pub exports: Vec<crate::kernel_db::ContextEnvRow>,
     pub external_exec: super::embedded_kaish::ExternalExec,
-    /// The context's `context_egress` rows (`docs/egress.md`), handed to
+    /// The context's `context_egress` rows (`docs/character-authority.md`), handed to
     /// `curl_tool` so the shell's `curl` reaches only what this context's
     /// list names.
     pub egress_hosts: Vec<String>,
@@ -1181,7 +1181,7 @@ mod tests {
         );
     }
 
-    /// `docs/egress.md`, "The rule": a context with an empty egress list
+    /// `docs/character-authority.md`, "The rule": a context with an empty egress list
     /// reaches nothing, loopback included; after `--egress-allow 127.0.0.1`
     /// the same context's shell reaches a local mock server. Driven through
     /// a real context shell (`EmbeddedKaish::for_context`), not by calling
@@ -1535,7 +1535,7 @@ mod tests {
         // banto review idiom this change exists for. This build has no
         // `--stat` flag (`kaish-tools-git` 0.9.0's `git diff` reports the
         // typed per-file model, not a patch-style stat summary — see
-        // `docs/design/architecture.md` §B.4 in `~/src/kaish-extras`); bare
+        // `docs/instrument-design.md` §B.4 in `~/src/kaish-extras`); bare
         // `git diff` is the closest available equivalent and still names the
         // changed file.
         let diff = kaish

@@ -1056,7 +1056,7 @@ fn coalesce(chars: Vec<(char, Style)>) -> Line<'static> {
 /// Wrapped lines per block, keyed by everything the render reads.
 ///
 /// A streaming block is re-wrapped on every append; a settled one is wrapped
-/// once and then handed back. `docs/tui.md`, "What is reused, what is new".
+/// once and then handed back. `docs/input.md`, "What is reused, what is new".
 #[derive(Debug, Default)]
 pub struct WrapCache {
     entries: HashMap<BlockId, Entry>,

@@ -1,4 +1,4 @@
-//! CLI coverage for `kaijutsu-server kj` (`docs/server-cli.md`): running a
+//! CLI coverage for `kaijutsu-server kj` (`docs/operating.md`): running a
 //! `kj` verb against a stopped kernel — the real compiled binary against a
 //! temporary `$HOME`, with no server running.
 
@@ -219,7 +219,7 @@ fn drive_offline_holds_the_command_until_the_turn_completes() {
 }
 
 /// Nobody can answer an ask on an offline kernel, so a model turn there
-/// does not hold on one (`docs/gate-resume.md`, "The turn holds"). The
+/// does not hold on one (`docs/approval-identity.md`, "The turn holds"). The
 /// call fails at once with the reason, the turn finishes, and `kj drive`
 /// returns instead of waiting forever.
 #[test]

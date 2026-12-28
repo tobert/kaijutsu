@@ -14,7 +14,7 @@
 //!
 //! Each call resolves the name again on the call's `PATH`, as an unwrapped
 //! external does, so `export PATH="$VIRTUAL_ENV/bin:$PATH"` selects the
-//! virtual environment's interpreter. See `docs/kaish-integration.md`,
+//! virtual environment's interpreter. See `docs/shell-envelope.md`,
 //! "Wrapped python".
 
 use std::path::PathBuf;
@@ -151,7 +151,7 @@ impl Tool for PythonTool {
 }
 
 /// Where a planned python command's program comes from, for `KJ_TOOL_PLAN`'s
-/// `interpreter` field (`docs/kaish-integration.md`, "Wrapped python"). `None` when the
+/// `interpreter` field (`docs/shell-envelope.md`, "Wrapped python"). `None` when the
 /// command does not name a python interpreter.
 ///
 /// The command is named by its last path component, so `.venv/bin/python`

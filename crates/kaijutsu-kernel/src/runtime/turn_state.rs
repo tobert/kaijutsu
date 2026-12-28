@@ -697,7 +697,7 @@ impl ConversationSession {
 /// Lookup and eviction share one registry lock. An entry can leave the
 /// registry only when no caller holds it, so every active or waiting turn
 /// for a context uses the same mutex. Idle LRU eviction still causes cold
-/// hydration on next use; see `docs/conversation-session.md`.
+/// hydration on next use; see `docs/contexts.md`.
 ///
 /// Also owns the content-hash image cache used by the LLM stream.
 pub struct ConversationCache {

@@ -2,7 +2,7 @@
 //!
 //! `runtime::context_shell` registers this configuration for contextual
 //! shells, built from the calling context's `context_egress` rows
-//! (`docs/egress.md`). Read-only construction replaces the tool with a
+//! (`docs/character-authority.md`). Read-only construction replaces the tool with a
 //! refusal; network calls use the writable shell.
 
 use kaish_tools_curl::{AllowAll, AllowByList, CurlConfig, CurlTool, Limits};
@@ -15,13 +15,13 @@ use kaish_tools_curl::{AllowAll, AllowByList, CurlConfig, CurlTool, Limits};
 const MAX_TIME_SECS: f64 = 10.0;
 
 /// Build the `curl` tool a context's shell registers, gated by `hosts` — the
-/// context's `context_egress` rows (`docs/egress.md`, "The rule").
+/// context's `context_egress` rows (`docs/character-authority.md`, "The rule").
 ///
 /// `*` present grants every host, loopback included. Otherwise the
 /// allowlist is `hosts`, and loopback addresses open only when `hosts`
 /// holds a loopback literal (`localhost`, `127.0.0.1`, `::1`) — a DNS name
 /// that happens to resolve to loopback stays refused, matching
-/// `docs/egress.md`'s "A DNS name that resolves to a loopback ... address is
+/// `docs/character-authority.md`'s "A DNS name that resolves to a loopback ... address is
 /// refused unless the list also holds a loopback literal" paragraph.
 /// `-k`/`--insecure` stays refused (`CurlConfig::default().insecure_permitted()`
 /// is `false` and this function does not turn it on).

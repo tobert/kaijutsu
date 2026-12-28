@@ -173,7 +173,7 @@ impl KernelDb {
         // `score_context_id` is set-once: written on INSERT, omitted from the
         // ON CONFLICT UPDATE, so the frequent tempo/playhead upserts can't null it.
         // `clock_kind` is the opposite — MUTABLE, in the UPDATE SET, so a driver
-        // swap (system → modeled) persists (`docs/tracks.md`, "Clock sources").
+        // swap (system → modeled) persists (`docs/time.md`, "Clock sources").
         conn.execute(
             "INSERT INTO tracks
                  (track_id, period_ms, beats_per_phrase, playhead_tick, playing, score_context_id, clock_kind, period_ns)
@@ -602,7 +602,7 @@ impl KernelDb {
     /// so the attachment inheritance is atomic with the context-row write.
     ///
     /// This is the attachment equivalent of the old `write_beat_state` fork copy
-    /// (docs/tracks.md §3 — "the child inherits the bind at fork"). A non-musician
+    /// (docs/time.md §3 — "the child inherits the bind at fork"). A non-musician
     /// source has no attachments, so the copy is a clean no-op in that case.
     /// Does NOT commit.
     pub(super) fn copy_attachments_for_fork(

@@ -1,7 +1,7 @@
 //! Stable per-installation id for this terminal client.
 //!
 //! The kernel keys per-client view state (`setLastContext`/`getClientView`,
-//! the `client_views` row; `docs/shared-state.md`, "Retiring KV") by this id,
+//! the `client_views` row; `docs/storage.md`, "Retiring KV") by this id,
 //! so the TUI and another client on one machine never overwrite each other's "which
 //! context am I looking at." The id survives restarts, which the SSH identity
 //! does not: two terminals of one user share a principal.

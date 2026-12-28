@@ -1,5 +1,5 @@
 //! A council context as a nagaya queue seat: an agent loop whose queue
-//! tool brings each case (nagaya's `docs/spec.md`, "Decisions").
+//! tool brings each case (nagaya's `docs/approval-identity.md`, "Decisions").
 //!
 //! The seat is the projected context (its system message, then its turns),
 //! a task message, and a first call to the queue tool. Each worked example

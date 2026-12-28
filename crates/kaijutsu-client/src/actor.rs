@@ -674,7 +674,7 @@ impl ActorHandle {
     }
 
     /// Author one block over RPC. See `crate::rpc::AuthorBlock` for the
-    /// field meanings and `docs/change-feed.md`, "The feed is read-only, and
+    /// field meanings and `docs/storage.md`, "The feed is read-only, and
     /// that is the whole client contract", for why this exists.
     pub async fn author_block(
         &self,

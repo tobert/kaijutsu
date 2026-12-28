@@ -10,7 +10,7 @@
 //! (`llm::endpoint::council_call`), waiting no later than the caller's deadline,
 //! and a 429 is sent again after its cooldown.
 //!
-//! The server speaks the nagaya API (nagaya's `docs/spec.md`). The kernel
+//! The server speaks the nagaya API (nagaya's `docs/approval-identity.md`). The kernel
 //! uses no context records and names no `parent`: a
 //! seat is its context value, the projected context as a queue seat for the
 //! decision's spec (`super::seat`). A seat is built with
@@ -79,7 +79,7 @@ pub(crate) struct PreparedContext {
     pub(crate) seat: Box<Context>,
     /// The head the server reported for the body this kernel sent.
     pub(crate) head: SnapshotId,
-    /// The house-rules context (`docs/council.md`, "House rules"), not a
+    /// The house-rules context (`docs/approval-identity.md`, "House rules"), not a
     /// labeled council context. Its id comes from its body.
     pub(crate) house_rules: bool,
 }

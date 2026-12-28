@@ -164,7 +164,7 @@
         }
     }
 
-    /// `bassist` merged into `musician` (`docs/chameleon.md`): the seed ships no `bassist` path at
+    /// `bassist` merged into `musician` (`docs/musician.md`): the seed ships no `bassist` path at
     /// all, and `musician` carries the folded chair voice in `chairs/bass.md`.
     #[test]
     fn bassist_retired_musician_carries_the_folded_chair() {
@@ -925,7 +925,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         assert_eq!(run.outcome, Some(RcOutcome::Failed));
     }
 
-    /// The RC boot aesthetic (docs/ansi-and-beyond.md): an rc script that
+    /// The RC boot aesthetic (crates/kaijutsu-ansi/): an rc script that
     /// prints SGR-colored output lands a *clean* Trace block plus the span map
     /// and the original bytes. The standing invariant is asserted directly —
     /// `strip(original) == (content, style_spans)` — because it is what
@@ -4928,7 +4928,7 @@ esac
         }
     }
 
-    // ── submit verb (docs/prompts.md, "The submit verb") ─────────────────
+    // ── submit verb (docs/writing.md, "The submit verb") ─────────────────
 
     #[test]
     fn submit_info_vars_sets_all_names_with_optional_facts() {

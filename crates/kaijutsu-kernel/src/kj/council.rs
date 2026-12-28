@@ -7,7 +7,7 @@
 //! `build` plans the seats that depend on the active context (its reviewer
 //! chain, its house rules, its judge's server) and builds them in the
 //! background with the prepare a decision runs, so the first decision finds
-//! them held (`docs/council.md`, "Council seats"). The create and fork rc
+//! them held (`docs/approval-identity.md`, "Council seats"). The create and fork rc
 //! lifecycles of the gated rc directories call it.
 
 use clap::{Parser, Subcommand};

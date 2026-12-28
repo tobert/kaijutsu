@@ -7,7 +7,7 @@
 //! from the actor's ledger watch ([`kaijutsu_client::ledger`]); the calls
 //! that read and answer an ask, and wiring them to this module, are
 //! [`crate::run`]'s.
-//! Spec: `docs/tui.md`, "Asks" and "The ledger (`Ctrl+A l`, proposed chord)".
+//! Spec: `docs/input.md`, "Asks" and "The ledger (`Ctrl+A l`, proposed chord)".
 
 mod fold;
 mod keys;

@@ -324,7 +324,7 @@ impl KernelDb {
     }
 
     /// Store the byte-exact original an ingest transform consumed for this
-    /// block (docs/ansi-and-beyond.md). `OR REPLACE`: originals are
+    /// block (crates/kaijutsu-ansi/). `OR REPLACE`: originals are
     /// write-once in practice, but re-running an ingest hook on the same
     /// block must not fail — last write wins, and both writes carry the same
     /// bytes by construction (the hook writes what it just stripped).

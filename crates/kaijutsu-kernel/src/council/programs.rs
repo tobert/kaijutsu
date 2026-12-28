@@ -1,5 +1,5 @@
 //! The programs a shell submission runs, found from its plan before it runs
-//! (`docs/council.md`, "Programs are cases of their own").
+//! (`docs/approval-identity.md`, "Programs are cases of their own").
 //!
 //! [`programs_in`] is pure: it reads the planned statements and the seat's
 //! working directory, and names each program by where its text comes from.

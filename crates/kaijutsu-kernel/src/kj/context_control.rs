@@ -3,7 +3,7 @@
 //!
 //! The list lives in `context_controls`. A change applies at the next turn,
 //! and a fork copies the list. Kaijutsu stores the vector's content id only;
-//! the council server holds the vector. See `docs/council-backend.md`,
+//! the council server holds the vector. See `docs/approval-identity.md`,
 //! "Control lists".
 
 use clap::Subcommand;

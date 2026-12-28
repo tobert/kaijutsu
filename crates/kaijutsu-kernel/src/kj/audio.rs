@@ -1,5 +1,5 @@
 //! `kj audio` — offline audio analysis, a new top-level noun seeding future
-//! PCM/clip analysis work (docs/pcm.md). `beats` is its first verb: beat and
+//! PCM/clip analysis work (docs/audio-io.md). `beats` is its first verb: beat and
 //! downbeat tracking via the Beat This! model (ISMIR 2024) through the
 //! pure-Rust `beat-this` crate.
 //!

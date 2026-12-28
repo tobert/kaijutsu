@@ -43,7 +43,7 @@ impl Kernel {
     /// as well as inference, so an immediate `kj wait` sees accepted work.
     ///
     /// Reserves a worker-pool slot, then mints the `ContextAdmission`
-    /// (`docs/resource-admission.md`, rule 1). A caller that writes something
+    /// (`docs/time.md`, rule 1). A caller that writes something
     /// durable of its own first — `kj drive`'s seed block — reserves and
     /// admits before that write and calls [`Self::request_turn_admitted`].
     pub fn request_turn(self: &Arc<Self>, request: TurnRequest) -> Result<TurnAdmission, String> {

@@ -79,7 +79,7 @@ fn resolve_context_label_reports_concluded_state() {
 /// builds every in-memory structure (the DriftRouter chief among them) from
 /// scratch on every call, while KernelDb/BlockStore reopen the same durable
 /// files. The first server must be gone first: one kernel per data directory
-/// (`docs/server-cli.md`).
+/// (`docs/operating.md`).
 async fn simulate_kernel_restart(first: StateDirServer, state_dir: std::path::PathBuf) -> std::net::SocketAddr {
     first.stop().await;
     start_server_with_state_dir(state_dir).await

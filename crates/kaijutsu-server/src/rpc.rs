@@ -369,7 +369,7 @@ pub struct ConnectionState {
     /// callbacks. Releasing a feed ends only that feed.
     disconnect: DisconnectToken,
     /// The kernel's MIDI presence store, attached the first time this
-    /// connection reports presence (`docs/midi-next.md` "Presence is
+    /// connection reports presence (`docs/audio-io.md` "Presence is
     /// sink-fed"). Held so `Drop` can reap what this connection claimed —
     /// a sink that crashes never sends its unplug, so presence must die with
     /// the connection rather than outlive it as a lie. `None` on a connection

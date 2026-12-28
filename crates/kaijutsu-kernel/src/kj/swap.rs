@@ -1,4 +1,4 @@
-//! `kj swap` — resolve a recovered file buffer (docs/file-buffers.md rule 4).
+//! `kj swap` — resolve a recovered file buffer (docs/storage.md rule 4).
 //!
 //! A dirty file buffer survives a kernel restart as a durable
 //! `dirty_file_buffers` row. The next thing that reads the path recovers it
@@ -359,7 +359,7 @@ mod tests {
         assert!(matches!(result, KjResult::Err(_)), "discard on a clean path must refuse");
     }
 
-    /// C regression (`docs/audits/2026-08-20-editor-fileio.md`, `docs/issues.md`
+    /// C regression (`docs/storage.md`, `docs/issues.md`
     /// "Tech-debt audits, 2026-08-20"): the pin `d45e0484` added only stopped
     /// eviction — `invalidate`/`invalidate_document` still dropped a pinned
     /// entry outright, so `kj swap discard` on a path with an open editor
@@ -571,7 +571,7 @@ mod tests {
 
         // And it must be recoverable as a swap: the row and the document it
         // points at have to agree. A row whose document was deleted is the
-        // data-loss shape (`docs/file-buffers.md` rule 2).
+        // data-loss shape (`docs/storage.md` rule 2).
         assert!(
             d.kernel()
                 .kernel_db()

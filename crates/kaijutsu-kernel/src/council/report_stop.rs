@@ -1,4 +1,4 @@
-//! A council report stops an autonomous seat (`docs/council.md`, "The
+//! A council report stops an autonomous seat (`docs/approval-identity.md`, "The
 //! flow": "Report stops an autonomous seat").
 //!
 //! [`stop_if_autonomous`] runs after a report opens its ask. The seat is

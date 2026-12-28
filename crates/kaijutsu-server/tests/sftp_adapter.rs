@@ -3,7 +3,7 @@
 //! exercises `SftpSession` (the `VfsOps` bridge) at the wire level: the client
 //! speaks `SSH_FXP_*`, the adapter answers from a live `MountTable`.
 //!
-//! See `docs/sftp.md` → Implementation slices for how the read and write
+//! See `docs/operating.md` → Implementation slices for how the read and write
 //! paths landed.
 
 use std::sync::Arc;
@@ -214,7 +214,7 @@ async fn statvfs_extension_reports_filesystem_stats() {
 #[tokio::test]
 async fn an_sftp_write_to_etc_rc_is_an_ordinary_file_write() {
     // `/config/rc` melted from a kernel document into a host directory
-    // (`docs/rc-on-disk.md`); an SFTP write there is governed by the mount's
+    // (`docs/rc.md`); an SFTP write there is governed by the mount's
     // own `read_only()` flag, same as any other path — no lexical deny.
     let vfs = Arc::new(MountTable::new());
     vfs.mount("/", MemoryBackend::new()).await;

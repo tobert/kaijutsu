@@ -2,7 +2,7 @@
 //!
 //! Fork strategy is KV-cache strategy (copy cost is a non-issue — storage is
 //! cheap). Every shape is an **interval selection** over the parent's ordered
-//! block log (`docs/fork-filters.md`): a preset supplies the `base`, `--include`
+//! block log (`docs/contexts.md`): a preset supplies the `base`, `--include`
 //! / `--exclude` ranges refine it, and the result drives the copy.
 //! - **Full fork** (default, no narrowing) — the whole context into a fresh
 //!   lineage = a NEW KV cache (resume-as-another-model, orchestrator repair,
@@ -68,7 +68,7 @@ pub(super) const MIGRATE_DROP: &[&str] = &["media", "tool_results", "thinking"];
 /// The fork-time interval selection, resolved at the fork instant from the
 /// recalled preset patch (`base` + stored include/exclude rows) composed with
 /// the on-this-command `--include` / `--exclude` ranges, plus the dedicated
-/// `--exclude <block-key>` exact drops. See `docs/fork-filters.md`.
+/// `--exclude <block-key>` exact drops. See `docs/contexts.md`.
 struct ForkSelection {
     /// Positional keep-set over the parent's fork-instant ordered snapshot.
     /// `None` only on the plain full-copy fast path (base `full`, nothing
@@ -244,7 +244,7 @@ impl KjDispatcher {
             "window" => {
                 // The `window` shape reads the PARENT's hydration policy. No row
                 // = a configuration mistake ("no notch is defined here"), loud per
-                // docs/fork-filters.md — not a degenerate full.
+                // docs/contexts.md — not a degenerate full.
                 let policy = {
                     let db = self.kernel_db().lock();
                     db.get_hydration_policy(source_id).map_err(|e| e.to_string())?
@@ -662,7 +662,7 @@ impl KjDispatcher {
         // block survived the selection. The marker remap is mechanical: fork
         // preserves `(principal, seq)` and rewrites only the context part, so
         // `P_child = BlockId::new(child_ctx, P.principal_id, P.seq)` (see
-        // `docs/fork-filters.md`). This ONE rule yields all the documented
+        // `docs/contexts.md`). This ONE rule yields all the documented
         // cases — full: marker always copied → travels; window: marker is the
         // prefix end, in the kept set by construction → travels; spawn: nothing
         // copied → marker absent → dropped (child rc re-marks); ad-hoc: iff the
@@ -887,7 +887,7 @@ impl KjDispatcher {
                     .map_err(|e| format!("failed to carry hydration policy: {e}"))?;
             }
             // A context attached to a beat track must carry a hydration window
-            // (docs/chameleon.md), or a driver at tempo hydrates its whole
+            // (docs/musician.md), or a driver at tempo hydrates its whole
             // growing history until the model's context window overflows. A
             // policy already there wins, and the fork lifecycle may still
             // replace this one.
@@ -1999,7 +1999,7 @@ mod tests {
     }
 
     /// `--preset window` reads the parent's hydration policy row; absent = a
-    /// configuration mistake, loud per docs/fork-filters.md (not a degenerate
+    /// configuration mistake, loud per docs/contexts.md (not a degenerate
     /// full copy).
     #[tokio::test]
     async fn fork_preset_window_without_policy_errors() {
@@ -2088,7 +2088,7 @@ mod tests {
         );
     }
 
-    /// The backstop half of the hydration invariant (docs/chameleon.md): a full
+    /// The backstop half of the hydration invariant (docs/musician.md): a full
     /// fork of a beat-attached parent that had NO policy must not hand the child
     /// an unbounded-hydration musician. The child inherits the attachment (copied
     /// by `insert_forked_context`) but has nothing to carry (parent had no
@@ -2561,7 +2561,7 @@ mod tests {
         assert_eq!(shell.cwd, Some("/home/user/project".into()));
         let env = db.get_context_env(child.context_id).unwrap();
         assert_eq!(env.len(), 2);
-        // The fork copies the parent's egress rows too (docs/egress.md,
+        // The fork copies the parent's egress rows too (docs/character-authority.md,
         // "Who changes the list") — a child starts with what its parent
         // had and no more.
         let egress = db.list_context_egress(child.context_id).unwrap();

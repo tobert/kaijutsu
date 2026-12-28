@@ -45,7 +45,7 @@ pub(super) fn decode_cache_target(kind: &str, index: Option<i64>, ttl: &str) -> 
 /// becomes beat-driven without an explicit policy — keeps a musician's per-turn
 /// hydration bounded so an at-tempo driver can't grow the wire history without
 /// limit (the crash-loop this guards). Matches the rc default (`kj context
-/// hydrate --window 16` in assets/defaults/rc/musician/…). See docs/chameleon.md.
+/// hydrate --window 16` in assets/defaults/rc/musician/…). See docs/musician.md.
 ///
 /// Free-standing (not an associated const) so both `kj/fork.rs` (same crate,
 /// `crate::kernel_db::DEFAULT_HYDRATION_WINDOW`) and `kaijutsu-server`
@@ -144,7 +144,7 @@ impl KernelDb {
     /// conversation hydrates only `[0, marker] ∪ last-window_size`, not its whole
     /// history. `marker` is the pinned-prefix end P (a durable block — `[0,P]`
     /// always hydrates and stays cache-stable); `window_size` is the sliding tail
-    /// W. The cost guard for endless musician logs (design: `docs/chameleon.md`,
+    /// W. The cost guard for endless musician logs (design: `docs/musician.md`,
     /// the hydration marker). Upserted at musician-create and on a durable
     /// revision (marker advance) — NOT per turn; the tail slides in memory.
     pub fn set_hydration_policy(

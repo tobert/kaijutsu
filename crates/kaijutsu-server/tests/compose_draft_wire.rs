@@ -194,7 +194,7 @@ fn chat_submit_promotes_the_draft_rather_than_copying_it() {
 
 /// **The player's edge.** `submitInput` can carry the newest block a client
 /// had shown and how much of it, and the kernel stores both on the promoted
-/// user block (docs/prompts.md, "The submit verb").
+/// user block (docs/writing.md, "The submit verb").
 #[test]
 fn chat_submit_stores_the_players_edge_on_the_promoted_block() {
     run_local(|| async {
@@ -1057,7 +1057,7 @@ fn the_draft_rides_the_change_feed() {
 /// notification, at the turn's next tool round; it does not queue a turn of
 /// its own. The draft is typed before the turn hydrates, so the turn's
 /// mailbox folds it while it is still a draft, and submitting promotes that
-/// same block id (`docs/conversation-session.md`, "Input during a turn").
+/// same block id (`docs/contexts.md`, "Input during a turn").
 #[test]
 fn a_draft_submitted_during_a_turn_reaches_its_next_request_with_its_edge() {
     run_local(|| async {

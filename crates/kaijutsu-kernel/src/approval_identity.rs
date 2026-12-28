@@ -1,4 +1,4 @@
-//! Resolve approval reviewers from the supervisor edge (`docs/senpai-kohai.md`).
+//! Resolve approval reviewers from the supervisor edge (`docs/approval-identity.md`).
 
 use kaijutsu_types::{ContextId, PrincipalId};
 
@@ -9,7 +9,7 @@ use crate::llm::CharacterIdentity;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewSource {
     /// The holder of the nearest supervisor context that is not the actor
-    /// (`docs/contexts.md`, "Routing").
+    /// (`docs/approval-identity.md`, "The supervisor edge and routing").
     Supervisor,
     /// The climb reached a context with no supervisor and the actor is a live
     /// root character: it confirms its own statement.

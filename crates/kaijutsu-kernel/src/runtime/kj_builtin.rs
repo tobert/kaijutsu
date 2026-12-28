@@ -393,7 +393,7 @@ impl Tool for KjBuiltin {
     fn schema(&self) -> ToolSchema {
         // Reflected from the composed clap `Command` tree — the single source of
         // truth for both routing (`dispatch`) and schema. See
-        // docs/monday-clap-upgrades.md §2.1/§2.4. Each leaf carries its own
+        // crates/kaijutsu-kernel/src/kj/mod.rs §2.1/§2.4. Each leaf carries its own
         // params, so the `-t` collision (cache `--target` vs context `--tree`)
         // resolves per leaf.
         let mut schema = kaish_kernel::tools::schema_tree_from_clap(

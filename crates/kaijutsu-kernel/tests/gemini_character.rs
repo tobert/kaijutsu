@@ -1,5 +1,5 @@
 //! Isolated verification of the `gemini` character (`assets/defaults/rc/gemini/`
-//! and `docs/gemini-character.md`).
+//! and `docs/character.md`).
 //!
 //! Exercises:
 //! 1. Seed invariants: client placement ships in `rc.toml`; `authority.toml` does not ship.

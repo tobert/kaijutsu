@@ -1,10 +1,10 @@
 //! The universal MIDI Identity Request/Reply — pure bytes in, facts out
-//! (`docs/midi-next.md` "SysEx: the exchange pattern", slice 1 step 5).
+//! (`docs/audio-io.md` "SysEx: the exchange pattern", slice 1 step 5).
 //!
 //! This is the one MIDI dialogue every device is *supposed* to answer, and
 //! the first exchange kaijutsu speaks: `F0 7E 7F 06 01 F7` out, an Identity
 //! Reply back. Everything here is a pure function over bytes — the kernel
-//! never touches hardware (`docs/midi.md` "the sink owns the hardware"), it
+//! never touches hardware (`docs/audio-io.md` "the sink owns the hardware"), it
 //! composes the request, hands it to a sink, and parses whatever comes back.
 //!
 //! **Refuse rather than guess.** A malformed reply is an error naming what
@@ -49,7 +49,7 @@ pub struct MidiIdentity {
 }
 
 /// The handful of manufacturer ids on Amy's bench and their obvious
-/// neighbours (`docs/midi-next.md` "The roster"). Deliberately tiny: this is
+/// neighbours (`docs/audio-io.md` "The roster"). Deliberately tiny: this is
 /// a display convenience, and a wrong name is worse than no name. Grow it
 /// when a real device shows up unnamed.
 const MANUFACTURERS: &[(&[u8], &str)] = &[

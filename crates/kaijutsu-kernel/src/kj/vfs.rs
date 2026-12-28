@@ -1,5 +1,5 @@
 //! `kj vfs` — VFS landscape queries (the FSN world's stage-0/1 kernel
-//! plumbing, `docs/scenes/vfs.md`).
+//! plumbing, `crates/kaijutsu-kernel/src/vfs/`).
 //!
 //! Pure read discovery, no capability gate (same rationale as `kj cas`
 //! get/ls/info: reading structure isn't escalation) and no active-context

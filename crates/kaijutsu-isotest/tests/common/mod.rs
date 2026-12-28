@@ -1,6 +1,6 @@
 //! Shared harness for the isotest suite: boot a real `kaijutsu-server` child
 //! process, connect over loopback SSH with `kaijutsu-client`, join the root
-//! character's root context. See `docs/isotest.md` for the rationale.
+//! character's root context. See `crates/kaijutsu-isotest/` for the rationale.
 //!
 //! `tests/common/mod.rs` (a subdirectory, not a bare `tests/common.rs`) is
 //! the standard Rust convention for code shared between integration test

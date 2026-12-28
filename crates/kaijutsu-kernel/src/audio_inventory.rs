@@ -1,5 +1,5 @@
 //! Sink-fed audio inventory — the ephemeral projection of what an audio
-//! daemon observes (`docs/audio-daemon.md` "One inventory owner").
+//! daemon observes (`docs/audio-io.md` "One inventory owner").
 //!
 //! Division of labour, mirroring `midi_presence.rs`: **the daemon observes,
 //! the kernel records.** `kaijutsu-audiod` owns the local ALSA graph, builds

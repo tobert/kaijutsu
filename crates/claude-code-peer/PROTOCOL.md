@@ -193,7 +193,7 @@ X-7, X-8, and X-9 compare the crate's own listening inbox (`server.rs`) with Cla
 - X-12. Reply target. Docs D-13 say a reply address travels with messages. `cc.rs` sends with no reply address (`cc.rs:357`) and the crate's inbox is not wired into `kj cc`. A Claude Code session that receives a kaijutsu message therefore has no documented way to reply. Class: Observed; the consequence is Unknown.
 - X-13. Platform scope. Docs D-5 cover native Windows named pipes with required auth (D-11). The crate uses `UnixStream` and `UnixListener` only (`client.rs:66`, `server.rs:6`, `:10`). This is a scope limit, not a bug. Class: Documented and Observed.
 - X-14. Version scope. Docs give v2.1.224 as the minimum (D-1). The crate probed against v2.1.233 (`lib.rs:51`). That is above the minimum, but the crate has no version check. Class: Documented and Observed.
-- X-15. Dangling design reference. `cc.rs:4-6` points to `docs/cc-peer.md`, which commit `c1e59d00a` ("Consolidate docs into 10 core domain references") removed. Class: Observed.
+- X-15. Dangling design reference. `cc.rs:4-6` points to `crates/claude-code-peer/PROTOCOL.md`, which commit `c1e59d00a` ("Consolidate docs into 10 core domain references") removed. Class: Observed.
 - X-16. Descriptor without a socket. Docs D-22 say a session appears in listings only when it binds an inbox. The crate's liveness check looks only at the pid (`liveness.rs:99-121`) and does not check that the socket exists. A bare-mode session might leave a descriptor with a live pid and no socket. Class: Documented and Observed; whether such descriptors exist is Unknown.
 
 ### 4.3 Unknowns

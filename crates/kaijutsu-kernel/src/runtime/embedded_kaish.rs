@@ -538,7 +538,7 @@ impl EmbeddedKaish {
 
         let docs_fs = Arc::new(KaijutsuFilesystem::new(docs_backend));
 
-        // `/v/swap` (docs/file-buffers.md): a read-only view over unflushed
+        // `/v/swap` (docs/storage.md): a read-only view over unflushed
         // file buffers, mirrored by real path under this kernel's identity
         // segment. Read-only by construction (`SwapFilesystem` refuses every
         // mutation itself), so — unlike `docs_fs` — it needs no
@@ -888,7 +888,7 @@ impl EmbeddedKaish {
     /// `context_env` is seeded, and `unset` each name the ask recorded as
     /// absent. After this, a variable set since the human read the statement
     /// cannot change what runs. Rejects a name that is not a legal kaish
-    /// identifier before anything is executed. `docs/gate-resume.md`.
+    /// identifier before anything is executed. `docs/approval-identity.md`.
     pub async fn apply_ask_env(&self, recorded: &[(String, Option<String>)]) -> Result<()> {
         let values = recorded.iter().map(|(name, value)| (name.clone(),
             value.clone().map(kaish_kernel::ast::Value::String))).collect();
@@ -2254,7 +2254,7 @@ mod tests {
     }
 
     /// A recursive walk from `/` walks through host workspace mounts and
-    /// stops at the kernel's own trees (`docs/mounts.md`, "Where a walk
+    /// stops at the kernel's own trees (`docs/operating.md`, "Where a walk
     /// stops"), saying once which mounts it skipped. Naming a kernel tree
     /// walks it; `--cross-mounts` crosses.
     #[tokio::test]
@@ -2373,7 +2373,7 @@ mod tests {
 
     /// A builtin's write under the read-only host root says which mount
     /// refused it and lists the writable mounts, so one refusal maps the
-    /// boundary. `docs/mounts.md`, "When a write is refused".
+    /// boundary. `docs/operating.md`, "When a write is refused".
     #[tokio::test]
     async fn a_builtin_write_under_the_read_only_root_lists_the_writable_mounts() {
         let principal = kaijutsu_types::PrincipalId::system();

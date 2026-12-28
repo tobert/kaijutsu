@@ -130,7 +130,7 @@ impl KjDispatcher {
     /// swap of `cas_put`'s internals — NOT routed through `VfsOps`/`vfs::pump`,
     /// since making `kj cas put` accept a VFS path (so it could one day reach
     /// a share under `/r/<id>/...`) is a slice-1 concern once `ShareFs`
-    /// exists (`docs/slash-r.md`), not a slice-0 restructuring.
+    /// exists (`crates/kaijutsu-client/src/share_server.rs`), not a slice-0 restructuring.
     fn cas_put(&self, path_str: &str) -> KjResult {
         use std::io::Read;
 

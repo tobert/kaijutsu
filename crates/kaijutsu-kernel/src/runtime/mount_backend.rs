@@ -70,7 +70,7 @@ pub struct MountBackend {
     mount_table: Arc<MountTable>,
     /// Shared file-document cache — one cached view of text file content
     /// across both the kaish and MCP surfaces. Disk is the source of truth;
-    /// the cache reconciles against it. See `docs/file-buffers.md`.
+    /// the cache reconciles against it. See `docs/storage.md`.
     file_cache: Arc<FileDocumentCache>,
     /// Adapter for context-visible broker tools.
     docs_tools: Arc<KaijutsuBackend>,
@@ -1187,7 +1187,7 @@ mod tests {
 
     /// A fresh temporary `KernelDb` for tests that don't otherwise need one —
     /// `FileDocumentCache` requires a handle to back its durable swap-file
-    /// marker (docs/file-buffers.md), even when the test never exercises it.
+    /// marker (docs/storage.md), even when the test never exercises it.
     fn test_kernel_db() -> Arc<parking_lot::Mutex<KernelDb>> {
         Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()))
     }

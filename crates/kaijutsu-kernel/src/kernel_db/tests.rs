@@ -391,7 +391,7 @@ fn open_read_only_fails_loudly_on_a_missing_file() {
 // + `_names` (sticky map). The get path reconstructs `ContextToolBinding`
 // by joining; the upsert path writes all three tables transactionally.
 
-// ── Context egress (docs/egress.md) ─────────────────────────────
+// ── Context egress (docs/character-authority.md) ─────────────────────────────
 
 #[test]
 fn validate_egress_host_accepts_dns_names_loopback_literals_and_star() {
@@ -421,7 +421,7 @@ fn validate_egress_host_rejects_scheme_path_port_wildcard_empty_and_space() {
 
 // ── 29. Time-well ring placement (promote/demote/pause) ────────────
 
-// ── 31. Well-known context registry (docs/drifting-dead-letters.md, slice 1) ──
+// ── 31. Well-known context registry (docs/contexts.md, slice 1) ──
 
 /// `temporary()` must open a real file on disk, not `:memory:` — and that
 /// file (and the directory holding it) must be gone once nothing holds

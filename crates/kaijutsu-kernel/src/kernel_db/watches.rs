@@ -1,5 +1,5 @@
 //! Context watches: what a context watches and the coalesced status of each
-//! since its last delivery (`docs/watch.md`).
+//! since its last delivery (`crates/kaijutsu-kernel/src/path_watch.rs`).
 
 use super::*;
 

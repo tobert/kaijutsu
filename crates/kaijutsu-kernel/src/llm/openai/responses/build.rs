@@ -58,7 +58,7 @@ fn reads_every_turn(model: &str) -> bool {
 
 fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     // Hosted content another dialect wrote arrives as ordinary tool calls
-    // (docs/hosted-tools.md); nothing below sees a hosted block.
+    // (docs/tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::RESPONSES_DIALECT);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     let every_turn = reads_every_turn(&opts.model);

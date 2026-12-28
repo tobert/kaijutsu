@@ -6,7 +6,7 @@
 //! `context_slots` are a copy of the character's own slots as they were when
 //! the context was made, with every parameter the slot leaves unset filled
 //! from the model's `backend_models` row. Nothing but `senpai_ctx` changes
-//! after the context is made. `docs/senpai-kohai.md`, "The model" and "Where a
+//! after the context is made. `docs/approval-identity.md`, "The model" and "Where a
 //! model comes from".
 
 use std::collections::HashSet;

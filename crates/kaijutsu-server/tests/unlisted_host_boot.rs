@@ -1,6 +1,6 @@
 //! Booting a kernel leaves the host's `/proc` and `/sys` out of the root
 //! listing, and any path the operator names out of its parent's
-//! (`docs/mounts.md`, "Unlisted paths").
+//! (`docs/operating.md`, "Unlisted paths").
 //!
 //! The kernel test (`a_recursive_walk_from_above_skips_an_unlisted_path`)
 //! covers what an unlisted path does to a walk; this covers the half only a

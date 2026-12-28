@@ -362,7 +362,7 @@ impl StateMachine {
                 });
             }
             // An item nothing records would vanish from the block log and the
-            // next request; see docs/hosted-tools.md.
+            // next request; see docs/tools.md.
             other => out.push(StreamEvent::Error(StreamError::new(
                 StreamErrorKind::Protocol,
                 format!("the response carried a `{other}` output item, which this client cannot record"),

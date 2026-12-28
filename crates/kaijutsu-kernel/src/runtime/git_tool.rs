@@ -5,7 +5,7 @@
 //! profile, every implemented verb, tool name `git` (deliberately shadowing
 //! external `git`, since kaish resolves builtins before `PATH`), default
 //! `Limits`. Read-only-ness is a property of this crate's construction, not
-//! a flag this module toggles: see `docs/embedding-git.md` in
+//! a flag this module toggles: see `crates/kaijutsu-kernel/src/runtime/git_tool.rs` in
 //! `~/src/kaish-extras`, "The read-only story: five layers, stated
 //! precisely". The writable shell never registers this tool; it keeps host
 //! `git` reachable through `ExternalExec::Allow` instead.

@@ -4,7 +4,7 @@
 //! A pool of threads runs the work. Each thread is a current-thread runtime
 //! with a `LocalSet`, so task futures stay on the thread that started them; a
 //! supervisor thread receives submitted work and hands each piece to a thread.
-//! See `docs/resource-admission.md`.
+//! See `docs/time.md`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -25,7 +25,7 @@ pub(crate) fn default_pool_threads() -> usize {
 /// accepted work, not parallelism, so it does not follow the thread count: a
 /// streaming turn holds its reservation for its whole run, and the approval
 /// delivery task holds one for the process lifetime. Slice 4 of
-/// `docs/resource-admission.md` makes it a configured value.
+/// `docs/time.md` makes it a configured value.
 pub(crate) const ADMISSION_CAPACITY: usize = 64;
 
 /// One pool thread's work channel and the count of work assigned to it.
@@ -190,7 +190,7 @@ fn dispatch(threads: &[PoolThread], work: Work) {
 }
 
 /// One reservation, taken before a caller writes anything durable
-/// (`docs/resource-admission.md`, rule 1). Local re-entry (rule 3) needs no
+/// (`docs/time.md`, rule 1). Local re-entry (rule 3) needs no
 /// reservation and carries the parent thread's handle instead; a top-level
 /// caller carries an [`tokio::sync::mpsc::OwnedPermit`] that stays alive for
 /// the admitted task's whole run, so capacity is released on completion, not
@@ -333,7 +333,7 @@ impl RuntimePool {
     pub(crate) fn worker_threads(&self) -> usize { self.worker_threads }
 
     /// Take one reservation, before the caller writes anything durable
-    /// (`docs/resource-admission.md`, rule 1). Local re-entry (rule 3) needs
+    /// (`docs/time.md`, rule 1). Local re-entry (rule 3) needs
     /// none: work submitted from a pool thread runs on that same thread, so a
     /// task waiting for its child never waits on a slot the pool gave to
     /// someone else. A refusal here is immediate — never a wait (rule 2).
@@ -345,7 +345,7 @@ impl RuntimePool {
                 let permit = self.admission.clone().try_reserve_owned().map_err(|_| format!(
                     "kernel runtime worker is at capacity ({} admitted reservations already running or \
                      queued); refused — the limit is generous today and not yet configurable, see \
-                     docs/resource-admission.md",
+                     docs/time.md",
                     self.admission_capacity,
                 ))?;
                 Ok(RuntimeSlot(RuntimeSlotInner::Reserved { permit, queue: self.queue.clone() }))

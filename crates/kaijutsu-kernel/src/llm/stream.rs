@@ -375,7 +375,7 @@ pub struct BuildOpts {
     pub ride_vibe: bool,
     pub live_council: Option<std::sync::Arc<LiveCouncilStats>>,
     pub tools: Vec<ToolDefinition>,
-    /// Hosted tools the provider runs inside its reply (docs/hosted-tools.md).
+    /// Hosted tools the provider runs inside its reply (docs/tools.md).
     /// Only a provider that runs them accepts a request offering any.
     pub hosted: Vec<HostedToolSpec>,
     pub cache_breakpoints: Vec<CacheTarget>,
@@ -541,7 +541,7 @@ pub fn apply_tunables(mut opts: BuildOpts, tunables: &SlotTunables) -> BuildOpts
 }
 
 /// A hosted tool a request offers its provider, which runs it inside the
-/// reply (docs/hosted-tools.md).
+/// reply (docs/tools.md).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedToolSpec {
     /// The tool's name on the wire, which its calls carry (`web_search`).

@@ -165,7 +165,7 @@ async fn register(
     {
         return Err(format!(
             "session did not advertise {GENERATION_EXTENSION}={GENERATION_EXTENSION_VERSION} \
-             — version skew, refused (docs/slash-r.md \"Coherence stamp\")"
+             — version skew, refused (crates/kaijutsu-client/src/share_server.rs \"Coherence stamp\")"
         ));
     }
 

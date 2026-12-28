@@ -5,7 +5,7 @@ use super::*;
 /// A kernel role that exactly one context fills at a time. Identity for these
 /// contexts is this role, NOT their label — which is what makes rotation an
 /// UPDATE instead of a rename. See `well_known_contexts` in `SCHEMA` and
-/// `docs/drifting-dead-letters.md` (slices 1 and 3).
+/// `docs/contexts.md` (slices 1 and 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WellKnownRole {
     /// The lost+found dead-letter sink.

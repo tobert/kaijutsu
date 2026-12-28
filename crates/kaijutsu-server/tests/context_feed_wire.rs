@@ -1,5 +1,5 @@
 //! e2e: the context change feed over a real SSH + Cap'n Proto round trip
-//! (docs/change-feed.md).
+//! (docs/storage.md).
 //!
 //! This is the test that says the migration works. Everything else in the lane
 //! is a means to one end: a client can follow a context **without linking the

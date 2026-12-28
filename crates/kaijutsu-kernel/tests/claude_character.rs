@@ -1,5 +1,5 @@
 //! Isolated verification of the `claude` character (`assets/defaults/rc/claude/`
-//! and `docs/claude-character.md`).
+//! and `docs/character.md`).
 //!
 //! Exercises:
 //! 1. Seed invariants: the stance and the client-placement `rc.toml` ship;
@@ -29,7 +29,7 @@ use kaijutsu_kernel::vfs::{AuthorityGuard, LocalBackend};
 use kaijutsu_kernel::{Kernel, KjCaller, KjDispatcher, KjResult};
 use kaijutsu_types::{BlockKind, ContentType, ContextId, PrincipalId, Role, SessionId};
 
-/// The host file ember runs (docs/claude-character.md).
+/// The host file ember runs (docs/character.md).
 const HOST_AUTHORITY_TOML: &str = r#"version = 1
 
 [native]

@@ -1,9 +1,9 @@
 //! Embedded default MIDI device profile seeds, seeded onto the
-//! `/config/midi/devices/<name>` tree (`docs/midi-next.md` "Storage and
+//! `/config/midi/devices/<name>` tree (`docs/audio-io.md` "Storage and
 //! identity", slice 1 step 2).
 //!
 //! Same seed contract as rc/config: `/config/midi` is an ordinary host
-//! directory reached through `LocalBackend` (`docs/config-namespace.md`),
+//! directory reached through `LocalBackend` (`docs/rc.md`),
 //! seeded from these embedded defaults only while the tree is empty. The
 //! bodies live as real files under
 //! `assets/defaults/midi/devices/` and are embedded here via [`include_dir!`],
@@ -20,7 +20,7 @@
 //! a single prose+JSON document per device; the mount is the same host
 //! directory `/config/rc` is, so a device can
 //! grow into an rc-style bucket of `SXX-*.{md,kai}` files later
-//! (`docs/midi-next.md` "The core split") without a storage migration — only
+//! (`docs/audio-io.md` "The core split") without a storage migration — only
 //! this collector (and `kj midi list/show`'s traversal) would need to widen
 //! to walk a device subdirectory instead of reading a single leaf file.
 //!
@@ -58,7 +58,7 @@ fn device_name(canonical: &str) -> Option<&str> {
 /// Recursively collect every embedded `<name>.md` seed file as
 /// `(canonical /config/midi/devices/<name> path, body)`. Only `.md` files are
 /// seeds today (the static prose+JSON profile half of the future rc-style
-/// bucket split, `docs/midi-next.md`) — a stray non-`.md` asset under the
+/// bucket split, `docs/audio-io.md`) — a stray non-`.md` asset under the
 /// seed tree is skipped rather than silently seeded under the wrong shape.
 fn collect_seeds(dir: &'static Dir<'static>, out: &mut Vec<(String, &'static str)>) {
     for entry in dir.entries() {

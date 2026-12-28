@@ -74,7 +74,7 @@ fn register_operation(
 
 pub(crate) struct ToolCommand {
     /// Reserved by the caller before `admission` was minted and before any
-    /// gate ask (`docs/resource-admission.md`, rule 1).
+    /// gate ask (`docs/time.md`, rule 1).
     pub slot: crate::runtime::RuntimeSlot,
     pub admission: super::admission::ContextAdmission,
     pub kernel: Arc<crate::Kernel>,

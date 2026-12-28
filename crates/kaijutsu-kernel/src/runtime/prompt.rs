@@ -18,7 +18,7 @@ pub enum PromptSource {
 pub enum SubmitError {
     /// The context's performer and reviewer assignment allows no model
     /// turn here. A verdict about the caller's standing, carried as a
-    /// result (`docs/error-chain.md`).
+    /// result (`docs/shell-envelope.md`).
     Refused(kaijutsu_types::Refusal),
     /// Anything else: no runtime slot, an archived context, an empty
     /// draft, a storage error.
@@ -60,7 +60,7 @@ impl From<super::turn_identity::IdentityError> for SubmitError {
 ///
 /// Reserves a worker-pool slot before minting the `ContextAdmission`, before
 /// the user block is inserted, and before a draft is consumed
-/// (`docs/resource-admission.md`, rule 1) — a refused prompt or draft
+/// (`docs/time.md`, rule 1) — a refused prompt or draft
 /// submission leaves no block and no consumed draft.
 pub async fn submit(
     kernel: &Arc<Kernel>, context: ContextId, principal: PrincipalId,
@@ -168,7 +168,7 @@ pub async fn submit(
 }
 
 /// Put the context's waiting watch changes in one notice at the end of the
-/// log, so the prompt that follows carries them (`docs/watch.md`).
+/// log, so the prompt that follows carries them (`crates/kaijutsu-kernel/src/path_watch.rs`).
 pub(crate) fn deliver_watches(kernel: &Kernel, context: ContextId) -> Result<Option<BlockId>, String> {
     let documents = kernel.blocks();
     documents.insert_watch_notice(context, documents.last_block_id(context).as_ref())

@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Where a review route starts (`docs/senpai-kohai.md`, "Routing").
+/// Where a review route starts (`docs/approval-identity.md`, "Routing").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewFrom {
     /// An ask raised in this existing context: routing starts at its supervisor.
@@ -12,7 +12,7 @@ pub enum ReviewFrom {
     Supervisor(ContextId),
 }
 
-/// An act the one authority rule governs (`docs/senpai-kohai.md`, "Authority").
+/// An act the one authority rule governs (`docs/approval-identity.md`, "Authority").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GovernedAct {
     /// `kj context set <ctx> --egress-allow|--egress-deny`.
@@ -125,7 +125,7 @@ impl EffectiveReviewer {
 
 impl KernelDb {
     /// The character that answers for `context`: its performer
-    /// (`docs/senpai-kohai.md`, "The model"). `None` when the context has none.
+    /// (`docs/approval-identity.md`, "The model"). `None` when the context has none.
     pub fn context_holder(&self, context: ContextId) -> KernelDbResult<Option<PrincipalId>> {
         Ok(self.context_character(context)?.map(|cc| cc.principal_id))
     }
@@ -190,7 +190,7 @@ impl KernelDb {
     }
 
     /// Route a review: the one resolver behind every reviewer decision
-    /// (`docs/senpai-kohai.md`, "Routing").
+    /// (`docs/approval-identity.md`, "Routing").
     ///
     /// Let K be the ask's context. The reviewer is the performer of K's
     /// supervisor context when it is live and is neither the actor nor the
@@ -379,7 +379,7 @@ impl KernelDb {
     }
 
     /// The root console a new performer-less context answers to when no
-    /// supervisor was named (`docs/senpai-kohai.md`, "Authority"): the console at the top of `origin`'s supervisor chain, when
+    /// supervisor was named (`docs/approval-identity.md`, "Authority"): the console at the top of `origin`'s supervisor chain, when
     /// `origin` is the context the creating act ran in and that console is a
     /// live root's; else the console of the only live root. A kernel with no
     /// live root console, or several and no usable `origin`, refuses.
@@ -457,7 +457,7 @@ impl KernelDb {
         Ok(self.shadow_kind(&row)?.is_none() && !self.is_console(target)?)
     }
 
-    /// The one authority rule (`docs/senpai-kohai.md`, "Authority"): the
+    /// The one authority rule (`docs/approval-identity.md`, "Authority"): the
     /// performer of `target`'s supervisor (climbing past supervisors with no
     /// performer), or the lineage root, may perform `act` on it. The context's
     /// own performer may also archive it. The inner `Err` is the refusal,
@@ -502,7 +502,7 @@ impl KernelDb {
 
     /// Whether `actor` may place a context under `senpai`: it performs
     /// `senpai` (or the nearest performer above it), or is `senpai`'s lineage
-    /// root (`docs/senpai-kohai.md`, "Creating, forking, rotating"). The inner
+    /// root (`docs/approval-identity.md`, "Creating, forking, rotating"). The inner
     /// `Err` is the refusal.
     pub fn may_place_under(&self, supervisor: ContextId, actor: PrincipalId) -> KernelDbResult<Result<Authority, String>> {
         let row = self.get_context(supervisor)?.ok_or_else(|| KernelDbError::NotFound(format!(

@@ -320,7 +320,7 @@ pub async fn start_server_with_state_dir(state_dir: std::path::PathBuf) -> Socke
 }
 
 /// A server running on a caller-supplied state directory, with the task that
-/// runs it. One kernel per data directory (`docs/server-cli.md`): a test
+/// runs it. One kernel per data directory (`docs/operating.md`): a test
 /// that boots again over the same directory stops this one first, which
 /// releases its lock.
 #[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.

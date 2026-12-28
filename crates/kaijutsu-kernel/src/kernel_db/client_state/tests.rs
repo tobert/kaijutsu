@@ -1,6 +1,6 @@
 use super::*;
 
-// ── Client Views (docs/shared-state.md "Retiring KV") ──────────────
+// ── Client Views (docs/storage.md "Retiring KV") ──────────────
 
 #[test]
 fn client_view_unset_is_none() {
@@ -47,7 +47,7 @@ fn client_view_is_namespaced_per_client() {
 }
 
 
-// ── Dirty File Buffers (docs/file-buffers.md) ───────────────────────
+// ── Dirty File Buffers (docs/storage.md) ───────────────────────
 
 #[test]
 fn dirty_file_buffer_unset_is_none() {

@@ -283,7 +283,7 @@ pub(crate) async fn deliver(kernel: &Arc<Kernel>, source: &Source, stop: &tokio_
     kernel.turns().conversations().evict(notice.context);
     if stop.is_cancelled() { return Ok(()); }
     // A running turn delivers the notice at its next tool round, or after its
-    // final inference (`docs/conversation-session.md`, "Input during a turn").
+    // final inference (`docs/contexts.md`, "Input during a turn").
     let live = super::turn_state::LiveInput { block, wake: super::turn_state::Wake::Completion {
         source: source.clone(), resume_allowed: notice.resume_allowed,
     } };
@@ -372,7 +372,7 @@ mod tests {
     use crate::kj::test_helpers::{test_dispatcher_persistent, register_context};
 
     /// A completion for a context whose turn is running joins that turn and
-    /// requests no turn of its own (`docs/conversation-session.md`, "Input
+    /// requests no turn of its own (`docs/contexts.md`, "Input
     /// during a turn").
     #[tokio::test]
     async fn a_completion_is_offered_to_the_running_turn() {

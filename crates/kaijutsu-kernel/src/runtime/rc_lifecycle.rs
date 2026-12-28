@@ -13,7 +13,7 @@ use super::admission::ContextAdmission;
 /// `slot` is reserved by the caller before `admit_context` — the beat
 /// scheduler's `fire_lifecycle` — so admission for a clock-thread lifecycle
 /// trigger is ordered ahead of its `ContextAdmission` mint like every other
-/// caller's (`docs/resource-admission.md`, rule 1). The reservation was
+/// caller's (`docs/time.md`, rule 1). The reservation was
 /// already taken and never waits, so `submit` itself still returns
 /// immediately for the clock thread (rule 2/6).
 pub fn submit(

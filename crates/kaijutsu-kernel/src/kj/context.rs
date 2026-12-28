@@ -4559,7 +4559,7 @@ pub(crate) mod tests {
         assert!(refused.message().contains("operator"), "{}", refused.message());
         assert!(d.kernel_db().lock().resolve_context("assign-lane").is_err(), "a refusal creates nothing");
         let plain = d.dispatch(&[s("context"), s("create"), s("kohai-tester"), s("--name"), s("plain-lane"), s("--parent"), s("assign-parent")], &caller).await;
-        assert!(!plain.is_ok(), "creating needs operator with no performer too (`docs/senpai-kohai.md`)");
+        assert!(!plain.is_ok(), "creating needs operator with no performer too (`docs/approval-identity.md`)");
         assert!(plain.message().contains("operator"), "{}", plain.message());
         assert!(d.kernel_db().lock().resolve_context("plain-lane").is_err());
     }

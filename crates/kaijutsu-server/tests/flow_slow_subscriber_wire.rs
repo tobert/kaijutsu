@@ -40,7 +40,7 @@ const TEST_QUEUE_DEPTH: &str = "24";
 /// Comfortably more than `TEST_QUEUE_DEPTH`, so the queue must overflow.
 ///
 /// One `authorBlock` per burst unit — `onBlockInserted` events, not text
-/// edits: the 2026-08-15 wire flag day (docs/change-feed.md) stopped
+/// edits: the 2026-08-15 wire flag day (docs/storage.md) stopped
 /// classified text changes from riding the `BlockEvents` bridge at all (they
 /// go out on `ContextObserver` instead, which this test's victim never
 /// subscribes to), so a burst of per-character edits no longer reaches this

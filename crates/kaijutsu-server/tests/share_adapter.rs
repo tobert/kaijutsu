@@ -1,4 +1,4 @@
-//! End-to-end test for `/r` client shares (`docs/slash-r.md`, slice 1),
+//! End-to-end test for `/r` client shares (`crates/kaijutsu-client/src/share_server.rs`, slice 1),
 //! driven by the REAL `kaijutsu-client::ShareHandler` over an in-process
 //! duplex pipe — no SSH needed. Mirrors `tests/sftp_adapter.rs`'s harness
 //! shape, reversed: here the CLIENT crate plays the SFTP *server* role and
@@ -408,7 +408,7 @@ async fn disconnect_unregisters_promptly_and_pending_ops_surface_the_dedicated_e
     // WITHOUT any `/r` op being attempted first.
     switch.kill();
 
-    // "Disconnect = unmount, loud" (docs/slash-r.md): the registry must
+    // "Disconnect = unmount, loud" (crates/kaijutsu-client/src/share_server.rs): the registry must
     // notice on its own — nobody has to touch `/r` first.
     {
         let registry = registry.clone();
@@ -515,7 +515,7 @@ async fn a_silently_dead_idle_session_is_evicted_by_the_keepalive() {
 }
 
 /// THE money assertion for the held-handle streaming override
-/// (`docs/slash-r.md` "The pump rides a streaming read primitive"): a pump
+/// (`crates/kaijutsu-client/src/share_server.rs` "The pump rides a streaming read primitive"): a pump
 /// from `/r/<id>/<share>/file` through a real `MountTable` must cost exactly
 /// ONE remote `OPEN` for the whole multi-chunk transfer. The trait default
 /// (looping `ShareFs::read`) would show one OPEN per 256 KiB chunk — four

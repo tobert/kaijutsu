@@ -1018,7 +1018,7 @@ pub(super) mod tests {
     }
 
     // ────────────────────────────────────────────────────────────────────
-    // The draft after a submit (docs/tui.md, "Compose")
+    // The draft after a submit (docs/input.md, "Compose")
     // ────────────────────────────────────────────────────────────────────
 
     /// One change delivered to `id`'s feed at `version`.

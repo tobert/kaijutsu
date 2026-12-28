@@ -45,7 +45,7 @@ pub fn build_request(
     backend_label: &str,
 ) -> LlmResult<ChatRequest> {
     // Hosted content another dialect wrote arrives as ordinary tool calls
-    // (docs/hosted-tools.md); nothing below sees a hosted block.
+    // (docs/tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, "openai");
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     crate::llm::hosted::refuse_unlowered(messages, "openai")?;

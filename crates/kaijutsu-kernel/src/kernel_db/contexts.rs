@@ -60,10 +60,10 @@ pub struct ContextRow {
     /// The character whose performance this context is, or `None` for a
     /// context that runs no turns (a score context, a file document, the
     /// handoff log, the MCP hub). Fixed once set. See
-    /// `docs/senpai-kohai.md`, "The model".
+    /// `docs/approval-identity.md`, "The model".
     pub performer: Option<PrincipalId>,
     /// The context this one answers to. `None` only for a character's root
-    /// console (`docs/senpai-kohai.md`, "The model").
+    /// console (`docs/approval-identity.md`, "The model").
     pub supervisor_ctx: Option<ContextId>,
     /// The performer's persona for this context; `None` until characters have one.
     pub persona: Option<String>,

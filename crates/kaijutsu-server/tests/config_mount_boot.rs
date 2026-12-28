@@ -1,5 +1,5 @@
 //! Booting a kernel against a `/config` mount registry
-//! (`docs/config-namespace.md`).
+//! (`docs/rc.md`).
 //!
 //! The registry's unit tests cover path resolution; these cover the half only
 //! a real boot can show — that every declared tree is actually mounted, that a

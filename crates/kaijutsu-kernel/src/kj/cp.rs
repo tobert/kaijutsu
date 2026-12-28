@@ -1,5 +1,5 @@
 //! `kj cp` — copy a file between VFS paths via the streaming pump
-//! (`docs/slash-r.md` slice 0). The first consumer of `vfs::pump`: a plain
+//! (`crates/kaijutsu-client/src/share_server.rs` slice 0). The first consumer of `vfs::pump`: a plain
 //! `cp` between any two mounts (including a future cross-share `cp`), never
 //! buffering the whole file in kernel memory.
 //!

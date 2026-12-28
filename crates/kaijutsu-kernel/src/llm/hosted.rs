@@ -4,7 +4,7 @@
 //! them, in the provider's own form. Only the dialect that wrote them can
 //! replay that form; every other dialect reads the call and result as an
 //! ordinary tool call answered by a tool result, and cited text as plain
-//! text. See docs/hosted-tools.md.
+//! text. See docs/tools.md.
 
 use std::collections::HashSet;
 
@@ -31,7 +31,7 @@ impl HostedOffer {
 /// The hosted tools a backend kind runs, in the wire types whose reply
 /// blocks the decoder records. `web_search_20260209` filters results with
 /// code execution, whose blocks the decoder refuses, so it waits for a live
-/// capture (docs/hosted-tools.md, "Open"). Responses filters by allowed
+/// capture (docs/tools.md, "Open"). Responses filters by allowed
 /// domain only and caps calls per response, not per tool; Gemini grounding
 /// takes no options.
 pub fn offers(kind: BackendKind) -> &'static [HostedOffer] {

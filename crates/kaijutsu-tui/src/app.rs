@@ -309,7 +309,7 @@ pub struct App {
     /// way as [`Self::ask_work`].
     pub overlay_work: Vec<crate::overlay_work::OverlayWork>,
     /// The ask card showing in the live region, when one is — never more
-    /// than one at a time (`docs/tui.md`, "Asks": it draws as an overlay, it
+    /// than one at a time (`docs/input.md`, "Asks": it draws as an overlay, it
     /// is not a queue of modals).
     pub ask_card: Option<crate::asks::AskCardState>,
     ask_arming: Option<crate::asks::CardArming>,
@@ -328,7 +328,7 @@ pub struct App {
     /// Frozen fluid order reused by opens within the original dwell window.
     picker_dwell: Option<(u64, Vec<ContextId>)>,
     picker_generation: u64,
-    /// Active transcript overlay. See the overlay chords in `docs/tui.md`.
+    /// Active transcript overlay. See the overlay chords in `docs/input.md`.
     pub overlay: Overlay,
     /// A kj verb this client ran may have changed the roster: a placement
     /// from the picker or any `:kj` line. The loop takes it and starts a
@@ -1844,7 +1844,7 @@ mod tests {
     }
 
     /// The player's edge on submit: the newest block the transcript showed,
-    /// and how much of it was rendered (`docs/prompts.md`, "The submit
+    /// and how much of it was rendered (`docs/writing.md`, "The submit
     /// verb"). A block whose tail was cut carries the block alone.
     #[test]
     fn the_shown_tail_is_the_edge() {

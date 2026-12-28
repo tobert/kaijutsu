@@ -356,7 +356,7 @@ async fn serve() -> Mock {
                     _ => Reply { status: 404, body: "{}".into(), delay: Duration::ZERO },
                 };
                 tokio::time::sleep(reply.delay).await;
-                // The council server answers a 429 with `Retry-After: 1` (`docs/retries-and-ratelimits.md`).
+                // The council server answers a 429 with `Retry-After: 1` (`docs/issues.md`).
                 let retry_after = if reply.status == 429 { "retry-after: 1\r\n" } else { "" };
                 let out = format!(
                     "HTTP/1.1 {} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{retry_after}connection: close\r\n\r\n{}",
@@ -1311,7 +1311,7 @@ async fn a_decision_that_cannot_get_a_slot_is_a_miss_naming_the_wait() {
 }
 
 /// The council server refuses a request past its limit with 429 before any
-/// work starts (`docs/retries-and-ratelimits.md`), so the gate sends the same
+/// work starts (`docs/issues.md`), so the gate sends the same
 /// decision again after `Retry-After`, within its deadline, and records the
 /// wait as `queue_ms`.
 ///

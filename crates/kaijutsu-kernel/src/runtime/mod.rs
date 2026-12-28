@@ -10,7 +10,7 @@
 //! and durable write-back.
 //! `embedded_kaish` owns the interpreter and its execution adapters. Backend,
 //! filesystem, and builtin modules implement kaish interfaces. Rc orchestration
-//! remains a distinct owner; see `docs/kaish-integration.md`.
+//! remains a distinct owner; see `docs/shell-envelope.md`.
 
 pub mod admission;
 pub mod rc_lifecycle;
@@ -40,7 +40,7 @@ pub(crate) mod worker;
 pub(crate) mod workbench;
 /// The worker pool's reservation, public so `beat::fire_lifecycle`
 /// (`kaijutsu-server`) can hold one across its own admission read; see
-/// `docs/resource-admission.md`.
+/// `docs/time.md`.
 pub use worker::RuntimeSlot;
 pub mod command_result;
 pub mod command_outcome;

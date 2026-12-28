@@ -5,7 +5,7 @@
 //! approval worker stays the only executor: it settles the pair, then
 //! releases the holder, and the turn reads the settled result as its tool
 //! result. Only the in-kernel model turn holds; the MCP and RPC shell paths
-//! stay non-blocking. See `docs/gate-resume.md`, "The turn holds".
+//! stay non-blocking. See `docs/approval-identity.md`, "The turn holds".
 //!
 //! Nothing here is durable. A restart drops every holder; boot abandons the
 //! pending asks and closes the `Waiting` pairs, so a held call fails.

@@ -3,7 +3,7 @@
 //!
 //! **The protocol lives in `crates/claude-code-peer`** (descriptor registry,
 //! PID-reuse guard, attribution envelope, frames, delivery) with its design
-//! record and provenance in `docs/cc-peer.md`. This module is the thin `kj`
+//! record and provenance in `crates/claude-code-peer/PROTOCOL.md`. This module is the thin `kj`
 //! surface on top: argv parsing, rendering, and the dry-run/real-send split.
 //! One property it owns outright, because it is about *this verb* and not
 //! the protocol: **`--dry-run` never opens a key file** — it builds the

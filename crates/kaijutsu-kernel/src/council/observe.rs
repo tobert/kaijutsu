@@ -1,4 +1,4 @@
-//! A model character's council context observes a gate decision (`docs/council.md`,
+//! A model character's council context observes a gate decision (`docs/approval-identity.md`,
 //! "Council contexts are kaijutsu contexts").
 //!
 //! After the gate decides, each observing reviewer context the reviewer chain found

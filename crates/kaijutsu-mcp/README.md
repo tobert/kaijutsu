@@ -123,7 +123,7 @@ and prints the response. It fails open — a missing socket or unreachable
 listener exits 0 rather than blocking the host tool. The listener turns each
 event into kernel blocks. See `contrib/claude-hooks.json` and
 `contrib/codex-hooks.json` for the configurations that invoke it, and
-`docs/cc-peer.md` for the event shapes and the adapters' contract.
+`crates/claude-code-peer/PROTOCOL.md` for the event shapes and the adapters' contract.
 
 ## Tmux pane helper
 
@@ -139,7 +139,7 @@ allow this command and no other shell command: the skill's limits are wording.
 
 ## Deployment
 
-`~/bin/kaijutsu-mcp` is a symlink into `target/debug`; `cargo build -p
-kaijutsu-mcp` is the deploy, and every Claude Code session picks up the new
-binary on its next `/mcp` reconnect. See `docs/operating.md`, "The MCP
-binary".
+`~/bin/kaijutsu-mcp` is a copy from the staged release set alongside
+`~/bin/kaijutsu-server`, and every Claude Code session picks up the new
+binary on its next `/mcp` reconnect. See `docs/operating.md`, "The systemd
+service".

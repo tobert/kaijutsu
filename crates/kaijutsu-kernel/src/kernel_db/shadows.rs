@@ -1,6 +1,6 @@
 //! Context shadows: the marker that tells a shadow from an ordinary actor,
 //! the rendition links from a shadow's blocks to their source blocks, and the
-//! index that finds a rendition again by what it was made from (`docs/shadows.md`).
+//! index that finds a rendition again by what it was made from (`docs/contexts.md`).
 //!
 //! A shadow is a child of its source that answers to it. `context_shadows`
 //! holds one row per shadow with its kind. `shadow_renditions` links each

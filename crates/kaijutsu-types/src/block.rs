@@ -1731,7 +1731,7 @@ pub struct BlockSnapshot {
     /// The provider's own JSON record of this block, as a serialized
     /// `ProviderRaw` (`{"dialect", "block"}`): a hosted tool's call or
     /// result, or the citations of reply text. Hydration replays it verbatim
-    /// to the dialect that wrote it (docs/hosted-tools.md). `None` on every
+    /// to the dialect that wrote it (docs/tools.md). `None` on every
     /// other block. Kernel-side only; not on the wire.
     #[serde(default)]
     pub provider_payload: Option<String>,

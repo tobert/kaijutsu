@@ -1,7 +1,7 @@
 //! Kaijutsu server binary
 //!
 //! SSH + Cap'n Proto RPC server for kaijutsu. `kaijutsu-server --help` and
-//! `kaijutsu-server kj --help` are the published reference; `docs/server-cli.md`
+//! `kaijutsu-server kj --help` are the published reference; `docs/operating.md`
 //! explains the offline `kj` runner in full.
 
 use std::path::PathBuf;

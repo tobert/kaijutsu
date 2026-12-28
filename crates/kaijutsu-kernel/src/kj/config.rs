@@ -1,7 +1,7 @@
 //! `kj config` — read config files, and restore one to its shipped default.
 //!
 //! Config files (`theme.toml`, `mcp.toml`, `gate.toml`) live at `/config/kernel`
-//! (`docs/config-namespace.md`), with per-client overrides at
+//! (`docs/rc.md`), with per-client overrides at
 //! `/config/client`.
 //!
 //! **There is no write verb here, deliberately.** Config is a file: a person
@@ -716,7 +716,7 @@ mod tests {
     ///
     /// A path guard used to refuse every write under `/etc`, so this write was
     /// impossible and the verb was the only door. Config left `/etc` entirely
-    /// (`docs/config-namespace.md`) and the guard went with it; the assertion
+    /// (`docs/rc.md`) and the guard went with it; the assertion
     /// is that the door is now the same one every other file uses.
     #[tokio::test]
     async fn a_file_tool_write_reaches_config_and_show_sees_it() {

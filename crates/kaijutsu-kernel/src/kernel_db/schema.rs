@@ -120,7 +120,7 @@ CREATE INDEX IF NOT EXISTS execution_notifications_pending
 -- database runs and `resume` is a DELETE.
 --
 -- The flag is durable because the stop has to outlive the process: a kernel
--- that came back running is not an emergency stop. See docs/system-verbs.md.
+-- that came back running is not an emergency stop. See docs/character-authority.md.
 CREATE TABLE IF NOT EXISTS system_quiesce (
     singleton   INTEGER NOT NULL PRIMARY KEY DEFAULT 1
         CHECK (singleton = 1),
@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS presets (
 -- --exclude ranges) are multiple rows; the composite PK dedups identical ones
 -- (the selection algebra is order-free, so a repeat is meaningless). Verb-
 -- scoped from day one so the concept generalizes without a migration. See
--- docs/fork-filters.md ("Presets = patch recall").
+-- docs/contexts.md ("Presets = patch recall").
 CREATE TABLE IF NOT EXISTS preset_args (
     preset_id  BLOB NOT NULL REFERENCES presets(preset_id) ON DELETE CASCADE,
     verb       TEXT NOT NULL,
@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS contexts (
     -- Advisory hostname the registering client self-reported at creation
     -- (NULL = unknown). See `ContextRow::origin_host`'s doc comment.
     origin_host  TEXT,
-    -- The character performing this context (docs/senpai-kohai.md, "The
+    -- The character performing this context (docs/approval-identity.md, "The
     -- model"); NULL for a context that runs no turns (the handoff log, the MCP
     -- hub, a score). A bare id like `created_by`: the kernel never reads
     -- `auth.db`. Triggers refuse a change once set.
@@ -262,7 +262,7 @@ CREATE TABLE IF NOT EXISTS senpai_migration_report (
     recorded_at  INTEGER NOT NULL
 );
 
--- ── Context slots (docs/senpai-kohai.md, "The model") ────────────
+-- ── Context slots (docs/approval-identity.md, "The model") ────────────
 -- A copy of the character's model (role `model`) or of one character slot
 -- (`distill`, `gate`), with every unset parameter filled from the model's
 -- `backend_models` row. `max_tokens` may be NULL for a backend that sends
@@ -354,7 +354,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_target ON context_edges(target_id);
 -- one context at a time. This is identity, not a label: lost+found is the
 -- context that holds the `lost_found` role, never the context named
 -- "lost+found" — which is what makes rotation an UPDATE (`set_well_known_
--- context`) instead of a rename. See docs/drifting-dead-letters.md (slice 1).
+-- context`) instead of a rename. See docs/contexts.md (slice 1).
 --
 -- ON DELETE CASCADE is deliberate: if the holding context is destroyed the
 -- role simply becomes vacant, and the next dead letter mints a fresh holder.
@@ -395,7 +395,7 @@ CREATE TABLE IF NOT EXISTS drift_deliveries (
     PRIMARY KEY (context_id, sender, delivery_seq)
 ) WITHOUT ROWID;
 
--- ── Ingest Provenance (docs/ansi-and-beyond.md) ─────────────────
+-- ── Ingest Provenance (crates/kaijutsu-ansi/) ─────────────────
 -- The byte-for-byte original an ingest transform consumed to produce a
 -- block's content (today: 'ansi-strip'). Kernel-side only — never rides the
 -- oplog, snapshots, or the change feed; fetched on demand (`kj block
@@ -848,7 +848,7 @@ CREATE TABLE IF NOT EXISTS context_rotations (
     started_at     INTEGER NOT NULL
 );
 
--- Which hosts a context's shell may reach over the network. `docs/egress.md`
+-- Which hosts a context's shell may reach over the network. `docs/character-authority.md`
 -- owns the rule; an empty list reaches nothing.
 CREATE TABLE IF NOT EXISTS context_egress (
     context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
@@ -1001,14 +1001,14 @@ CREATE TABLE IF NOT EXISTS context_hydration (
     window_size INTEGER NOT NULL
 );
 
--- Stage 1 track redesign (docs/tracks.md): `beat_state` is replaced by the
+-- Stage 1 track redesign (docs/time.md): `beat_state` is replaced by the
 -- per-track `tracks` table + per-(track,context) `attachments` table. The old
 -- table is dropped here so dev DBs shed it on the next open; it held only
 -- restart-recovery state that is safe to lose on a schema change (cold-start
 -- always re-arms stopped, per the original beat_state comment above).
 DROP TABLE IF EXISTS beat_state;
 
--- ── Tracks (clock domains — docs/tracks.md) ─────────────────────
+-- ── Tracks (clock domains — docs/time.md) ─────────────────────
 -- One row per named clock domain. The track is PURELY the clock domain: the
 -- period (wall-clock driver; a ClockSource trait is Stage 3), the phrase length,
 -- the playhead, and the transport switch. The per-context wakeup cadence lives on
@@ -1028,11 +1028,11 @@ CREATE TABLE IF NOT EXISTS tracks (
     -- score. Set once at creation; never rewritten. NULL on a pre-score row.
     score_context_id  BLOB,
     -- The clock-source discriminator (ClockSourceKind::kind_str). MUTABLE over a
-    -- track's life (`docs/tracks.md`, "Clock sources"): a track sketched on the system clock
+    -- track's life (`docs/time.md`, "Clock sources"): a track sketched on the system clock
     -- can later be slaved to a MIDI master — unlike set-once `score_context_id`,
     -- the clock *source* is circumstantial. `'system'` is the only kind M1 builds.
     clock_kind        TEXT    NOT NULL DEFAULT 'system',
-    -- Rename-aside tombstone (`kj transport delete`, docs/tracks.md Transport).
+    -- Rename-aside tombstone (`kj transport delete`, docs/time.md Transport).
     -- NULL = live. Set together with the `track_id` rename to `{id}~tombstone-
     -- {deleted_at}` in `tombstone_track`'s transaction, so the two always agree.
     -- `~` is outside the track-id charset (`[a-z0-9_-]`, `kaijutsu_types::track`),
@@ -1051,7 +1051,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     period_ns         INTEGER
 );
 
--- ── Attachments (context → track binding — docs/tracks.md §2+3) ─
+-- ── Attachments (context → track binding — docs/time.md §2+3) ─
 -- One row per (track, context) pair. The track stays ignorant of context
 -- lifecycles; contexts bind themselves. CASCADE on both sides cleans up
 -- automatically when a track is deleted or a context is archived/deleted.
@@ -1064,7 +1064,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     PRIMARY KEY (track_id, context_id)
 );
 
--- ── Client Views (docs/shared-state.md "Retiring KV") ───────────
+-- ── Client Views (docs/storage.md "Retiring KV") ───────────
 -- One row per app installation: "the context this client last had open,"
 -- restored on reconnect. `client_id` is the app's stable per-installation
 -- UUID (text, minted client-side — not a kernel-issued id type), so it is
@@ -1147,7 +1147,7 @@ CREATE TABLE IF NOT EXISTS backend_models (
 -- (the model that summarizes for forks and pulls) and `gate` (the council
 -- server, a backend of kind `council`, that judges the gate). A NULL tunable takes
 -- the model's `backend_models` value when a context is made and copies the
--- slot (docs/senpai-kohai.md, "The model").
+-- slot (docs/approval-identity.md, "The model").
 CREATE TABLE IF NOT EXISTS character_slots (
     principal_id    BLOB NOT NULL REFERENCES characters(principal_id),
     role            TEXT NOT NULL,
@@ -1196,7 +1196,7 @@ CREATE INDEX IF NOT EXISTS idx_character_models_backend ON character_models(back
 
 -- ── Hosted tools ───────────────────────────────────────────────
 -- Tools the model provider runs inside its reply (web search), offered by
--- a character's model (docs/hosted-tools.md). A context copies them into
+-- a character's model (docs/tools.md). A context copies them into
 -- its `model` slot when it is made; the copy refuses a tool the slot's
 -- backend does not run. `wire_type` is the provider's versioned tool type.
 CREATE TABLE IF NOT EXISTS character_model_hosted_tools (
@@ -1269,7 +1269,7 @@ CREATE TABLE IF NOT EXISTS characters (
     -- a column here — see docs/character.md, "Roots and rotation".
     root             INTEGER NOT NULL DEFAULT 0,
     -- A root character's root console: the one context of it with no senpai
-    -- (docs/senpai-kohai.md, "The model"). A rotation of the root console
+    -- (docs/approval-identity.md, "The model"). A rotation of the root console
     -- moves the pointer in the commit, as it moves `handoff_ctx`.
     root_ctx         BLOB REFERENCES contexts(context_id) ON DELETE SET NULL,
     -- The directory under /config/rc/ whose lifecycle scripts this
@@ -1342,7 +1342,7 @@ CREATE TABLE IF NOT EXISTS embedding_config (
 -- agent"), so `recent` presence rows are pruned only when the entity itself
 -- is gone (archived), never merely for falling outside the liveness window.
 --
--- Two clocks on the churny tables, never conflated (`docs/midi.md` "the one
+-- Two clocks on the churny tables, never conflated (`docs/audio-io.md` "the one
 -- timebase"): `observed_at` is the reporting source's own clock — display and
 -- provenance only — and `recorded_at` is this kernel's wall clock at write
 -- time. ALL recency/staleness comparisons use `recorded_at`, because clients
@@ -1380,7 +1380,7 @@ CREATE TABLE IF NOT EXISTS roster_entity (
 -- context this kernel actually minted (a row in `contexts`), never a
 -- source-asserted id a peer merely claimed. `PeerConfig::principal` is
 -- already stamped server-side from the connection (`peers.rs`) — this is
--- the schema-level half of the same rule (`docs/cc-peer.md`: peer
+-- the schema-level half of the same rule (`crates/claude-code-peer/PROTOCOL.md`: peer
 -- attribution is sender-asserted and forgeable). There is no equivalent
 -- check for `entity_kind = 'principal'`: this kernel has no `principals`
 -- table to check against (a `PrincipalId` is a bare, un-rowed identity
@@ -1559,7 +1559,7 @@ CREATE TABLE IF NOT EXISTS editor_registers (
     PRIMARY KEY (principal, name)
 );
 
--- ── Context watches (docs/watch.md) ─────────────────────────────
+-- ── Context watches (crates/kaijutsu-kernel/src/path_watch.rs) ─────────────────────────────
 -- One row per thing a context watches. The status columns are the
 -- coalesced record since the last delivery: a prompt submit renders every
 -- row with `changes > 0` into one notice block and resets them in the same
@@ -1592,7 +1592,7 @@ CREATE TABLE IF NOT EXISTS context_watches (
 );
 CREATE INDEX IF NOT EXISTS idx_context_watches_host_path ON context_watches(host_path);
 
--- Context shadows (`docs/shadows.md`): a child context that follows its
+-- Context shadows (`docs/contexts.md`): a child context that follows its
 -- source, which is its parent and its senpai, and holds renditions of the
 -- source's blocks. `kind` names what it renders: `judge` for the council's
 -- judge shadow of a seat, `describe` for descriptions of media. A shadow is

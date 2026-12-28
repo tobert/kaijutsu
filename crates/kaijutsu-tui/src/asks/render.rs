@@ -1057,7 +1057,7 @@ pub struct AskDetailView<'a> {
 
 /// Greedy word wrap over plain text, one style throughout — the asks/ledger
 /// surfaces render flush-left text, never a model's markdown
-/// (`docs/tui.md`, "Surfaces"), so this needs none of `present.rs`'s
+/// (`docs/input.md`, "Surfaces"), so this needs none of `present.rs`'s
 /// per-span wrap machinery.
 fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);

@@ -48,7 +48,7 @@ pub(super) fn tools(tools: &[ToolDefinition]) -> LlmResult<Vec<CouncilTool>> {
 /// marks the system message, the last tool result of each run, and the end of each user turn).
 pub(super) fn messages(system: Option<&str>, history: &[Message], objects: &Objects) -> LlmResult<Vec<CouncilMessage>> {
     // Hosted content another dialect wrote arrives as ordinary tool calls
-    // (docs/hosted-tools.md); nothing below sees a hosted block.
+    // (docs/tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted_messages(history, "council");
     let history = lowered.as_deref().unwrap_or(history);
     crate::llm::hosted::refuse_unlowered(history, "council")?;

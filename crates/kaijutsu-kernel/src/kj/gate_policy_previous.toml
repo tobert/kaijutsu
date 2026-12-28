@@ -1,5 +1,5 @@
 # Gate policy — the tuned allow/ask/deny tiers beneath the ledger's
-# per-decision rules (docs/gate-policy-tuning.md). Read from disk at every
+# per-decision rules (docs/luna.md). Read from disk at every
 # shell submission; an edit lands with no rebuild and no reseed.
 #
 # Keys: "kj <verb> [<subcommand>]" (canonical names; an unknown verb fails
@@ -266,7 +266,7 @@ allow = [
 ]
 
 # The main seat of a companion has a writable shell while the person is
-# present (docs/companion.md). The statement is quiet; the tool's own gate
+# present (docs/rc.md). The statement is quiet; the tool's own gate
 # still judges the command it carries, and anything no key covers asks. A
 # check-in has the read-only shell and needs no key.
 [rc.companion]

@@ -1,4 +1,4 @@
-//! `kj shadow` — the context shadows of a context (`docs/shadows.md`).
+//! `kj shadow` — the context shadows of a context (`docs/contexts.md`).
 //!
 //! ```text
 //! kj shadow list [--context <ctx>]

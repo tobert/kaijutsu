@@ -1,5 +1,5 @@
 //! `/config/rc/lib/recipes/pair.kai` composes a supervisor and a actor
-//! (`docs/senpai-kohai.md`, "Composing supervisor and actor"): run from a
+//! (`docs/approval-identity.md`, "Composing supervisor and actor"): run from a
 //! person's root console, it creates a context of the first character
 //! answering to the caller, then a context of the second answering to the
 //! first.

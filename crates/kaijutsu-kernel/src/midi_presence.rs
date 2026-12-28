@@ -1,5 +1,5 @@
 //! Sink-fed MIDI presence — the ephemeral half of a device
-//! (`docs/midi-next.md` "Presence is sink-fed", slice 1 step 3).
+//! (`docs/audio-io.md` "Presence is sink-fed", slice 1 step 3).
 //!
 //! Division of labour, decided and not re-litigated here: **the app matches,
 //! the kernel records.** A sink (today `kaijutsu-app`, tomorrow a CoreMIDI
@@ -43,7 +43,7 @@
 //!
 //! ## The `/run` decision
 //!
-//! `docs/midi-next.md` names `/run/midi/<device>`, and that is what
+//! `docs/audio-io.md` names `/run/midi/<device>`, and that is what
 //! [`MidiPresenceFs`] mounts (`kaijutsu_types::paths::MIDI_RUN_ROOT`). It is
 //! deliberately NOT under `/r` (that namespace names live *clients*, one
 //! `ShareFs` routing to somebody's laptop) and not under `/v` (kaish-shared
@@ -62,12 +62,12 @@ use kaijutsu_types::SessionId;
 
 use crate::vfs::{DirEntry, FileAttr, SetAttr, StatFs, VfsError, VfsOps, VfsResult};
 
-/// Provenance tag for facts a sink reported (`docs/midi-next.md`: the third,
+/// Provenance tag for facts a sink reported (`docs/audio-io.md`: the third,
 /// `observed`, arrives with the ear mapping).
 pub const SOURCE_SINK: &str = "sink";
 
 /// Provenance tag for facts the **device itself answered** — the doc's third
-/// provenance, and it starts here with `kj midi identify` (`docs/midi-next.md`
+/// provenance, and it starts here with `kj midi identify` (`docs/audio-io.md`
 /// "SysEx: the exchange pattern"). A pulled fact is the strongest thing in
 /// this store: the sink didn't infer it from a port name, the device said so.
 pub const SOURCE_PULLED: &str = "pulled";
@@ -271,7 +271,7 @@ pub enum Recorded {
     /// Stored — this is now the device's latest known presence.
     Stored,
     /// Dropped: we already hold a *newer* report for this device. Latest
-    /// timestamp wins mechanically (`docs/midi-next.md`); a late-arriving
+    /// timestamp wins mechanically (`docs/audio-io.md`); a late-arriving
     /// older observation must never overwrite a newer one.
     StaleDropped,
 }
@@ -338,7 +338,7 @@ impl MidiPresenceStore {
 
     /// Attach what a device answered for itself to its presence record —
     /// `kj midi identify`'s write, and the first **pulled** fact in the store
-    /// (`docs/midi-next.md`).
+    /// (`docs/audio-io.md`).
     ///
     /// Refuses when there is no record to attach to. That is not a
     /// convenience check: an exchange only happens against a device some sink
@@ -870,7 +870,7 @@ mod tests {
         assert_eq!(json["ports"]["value"][0]["address"], "24:0");
     }
 
-    // ── pulled identity (docs/midi-next.md slice 1 step 5) ────────────────
+    // ── pulled identity (docs/audio-io.md slice 1 step 5) ────────────────
 
     fn identity() -> crate::midi_identity::MidiIdentity {
         crate::midi_identity::parse_identity_reply(&[

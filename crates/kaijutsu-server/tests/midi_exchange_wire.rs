@@ -1,6 +1,6 @@
 //! e2e: the MIDI **exchange** wire surface — `kj midi identify` travelling
 //! kernel → registry → server bridge → `BlockEvents.exchange` → a sink and
-//! back, over a real SSH + Cap'n Proto round-trip (`docs/midi-next.md`
+//! back, over a real SSH + Cap'n Proto round-trip (`docs/audio-io.md`
 //! "SysEx: the exchange pattern", slice 1 step 5).
 //!
 //! Each half is already covered headless — the registry and the identity

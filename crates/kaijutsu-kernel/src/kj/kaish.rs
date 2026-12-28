@@ -3,7 +3,7 @@
 //!
 //! `kaish-help` exists so a kaish release updates every embedder's
 //! agent-facing prose at once instead of each frontend (kaijutsu, kaibo)
-//! drifting its own copy (`docs/composable-help.md` step 4, kaish-help's own
+//! drifting its own copy (`crates/kaijutsu-kernel/docs/help/kj.md` step 4, kaish-help's own
 //! crate docs). `kj kaish primer` prints the composed onboarding text on
 //! request. No rc seeds it: the shell tools' descriptions carry the one
 //! statement of kaish a model reads (`mcp/servers/shell.rs`).

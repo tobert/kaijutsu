@@ -2,7 +2,7 @@
 //! durable ask, and the turn that made the call waits for the answer instead
 //! of ending at the gate. The approval worker still runs the approved
 //! command; the model reads its real output, or the denial, as the tool
-//! result in the same turn. `docs/gate-resume.md`, "The turn holds".
+//! result in the same turn. `docs/approval-identity.md`, "The turn holds".
 //!
 //! Driven through real surfaces on a live server: a scripted mock model makes
 //! the call inside `kj drive`, and the assigned reviewer answers with

@@ -126,7 +126,7 @@ This crate is developed inside [kaijutsu](https://github.com/tobert/kaijutsu),
 a larger monorepo (see `repository` above), but has no dependency on any
 `kaijutsu-*` crate and is built to stand alone. The fuller protocol writeup —
 the same `[probed]`/`[source]`/`[inferred]` claims as the doc comments here,
-gathered in one place — lives at `docs/cc-peer.md` in that repository. If
+gathered in one place — lives at `crates/claude-code-peer/PROTOCOL.md` in that repository. If
 you're extending this crate, keep tagging new claims the same way, and
 re-probe before promoting an inferred one to probed — that discipline is
 most of what makes this crate trustworthy to depend on.

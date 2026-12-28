@@ -38,7 +38,7 @@ kaijutsu-types.workspace = true
 kaijutsu-telemetry.workspace = true
 
 # ACP v1. The `2.0.0` is CRATE SemVer, not protocol v2 — protocol v2 lives
-# behind `unstable_protocol_v2`, which we deliberately leave OFF (docs/acp.md,
+# behind `unstable_protocol_v2`, which we deliberately leave OFF (docs/acp-sidecar.md,
 # "Version stance"). Default features only: every `unstable_*` schema type is
 # off-limits here.
 agent-client-protocol = { version = "5.5", features = ["stdio", "process"] }

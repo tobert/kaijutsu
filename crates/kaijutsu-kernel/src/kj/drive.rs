@@ -221,7 +221,7 @@ impl KjDispatcher {
         }
 
         // Reserve, then admit, before the seed block write below
-        // (`docs/resource-admission.md`, rule 1): a refused drive leaves no
+        // (`docs/time.md`, rule 1): a refused drive leaves no
         // seed, and archive cannot refuse the turn after the seed lands.
         let slot = match self.kernel().reserve_runtime_slot() {
             Ok(slot) => slot,

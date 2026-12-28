@@ -39,7 +39,7 @@ kaijutsu-ansi.workspace = true
 kaijutsu-editor.workspace = true
 kaijutsu-cas.workspace = true
 
-# Audio render seam (docs/pcm.md) — AudioRef/AudioFormatHint for `kj play`.
+# Audio render seam (docs/audio-io.md) — AudioRef/AudioFormatHint for `kj play`.
 kaijutsu-audio.workspace = true
 
 # Hyoushigi — per-context timeline engine (the beat substrate)
@@ -64,12 +64,12 @@ rusqlite.workspace = true
 approval-ledger.workspace = true
 
 # The nagaya client: chat turns and the council gate's decision calls
-# (docs/council-backend.md).
+# (docs/approval-identity.md).
 kaijutsu-council.workspace = true
 nagaya-api.workspace = true
 
 # Claude Code's per-session peer messaging socket: registry scan, liveness
-# guard, attribution envelope, frames, delivery (docs/cc-peer.md). Protocol
+# guard, attribution envelope, frames, delivery (crates/claude-code-peer/PROTOCOL.md). Protocol
 # only — session↔context mapping and gating stay here in the kernel.
 claude-code-peer.workspace = true
 
@@ -84,7 +84,7 @@ toml = { workspace = true }
 kaijutsu-abc.workspace = true
 
 # Diff model/dialect — `kj diff`, the `diff_block` tool, and the hydration
-# projection all speak this crate's unified-diff dialect (docs/diff.md).
+# projection all speak this crate's unified-diff dialect (crates/kaijutsu-diff/).
 kaijutsu-diff.workspace = true
 
 # SVG validation (kernel-side)
@@ -102,7 +102,7 @@ kaish-types.workspace = true
 # kaish-language prose.
 kaish-help.workspace = true
 
-# HTTP tool for kaish (`curl`, docs/kj-help/ + runtime/curl_tool.rs), from the
+# HTTP tool for kaish (`curl`, runtime/curl_tool.rs), from the
 # out-of-tree kaish-extras bundle (github.com/tobert/kaish-extras). Not yet on
 # crates.io, so this is a git dep — pinned by rev, never a path dep: a rev
 # resolves for anyone who clones, a path dep resolves only on a machine
@@ -112,14 +112,14 @@ kaish-help.workspace = true
 # unify: `cargo tree -i kaish-types` must show exactly one version.
 kaish-tools-curl = { git = "https://github.com/tobert/kaish-extras", rev = "fb5d6cfb146b7f8cbae09cc8694d2d99439bda10" }
 
-# Read-only `git` tool for the read-only context shell (docs/kaish-integration.md,
+# Read-only `git` tool for the read-only context shell (docs/shell-envelope.md,
 # runtime/git_tool.rs) — same rev as kaish-tools-curl above, same reasoning.
 # Default features: `textdiff` (`git diff --patch`) and no `commit`, so this
 # build links no write verbs and no `GitHooks`. See kaish-extras'
-# docs/embedding-git.md for the read-only guarantees and containment story.
+# crates/kaijutsu-kernel/src/runtime/git_tool.rs for the read-only guarantees and containment story.
 kaish-tools-git = { git = "https://github.com/tobert/kaish-extras", rev = "fb5d6cfb146b7f8cbae09cc8694d2d99439bda10" }
 
-# gitignore classification for Vfs.snapshot's `ignored` flag (docs/scenes/vfs.md)
+# gitignore classification for Vfs.snapshot's `ignored` flag (crates/kaijutsu-kernel/src/vfs/)
 ignore.workspace = true
 
 # Semantic vector index (used by runtime/synthesis + kj_builtin)
@@ -133,7 +133,7 @@ futures = { workspace = true }
 # vfs::pump / MountTable::open_read_stream delegation: lets the delegating
 # override hold an owned Arc<dyn VfsOps> + relative PathBuf across an .await
 # and yield through them, without hand-rolled unsafe self-referential Stream
-# state (docs/slash-r.md slice 0).
+# state (crates/kaijutsu-client/src/share_server.rs slice 0).
 async-stream = "0.3"
 
 # MCP.
@@ -172,7 +172,7 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 rustls-platform-verifier = "0.6"
 
-# /r client shares (docs/slash-r.md): ShareFs plays the SFTP *client* role
+# /r client shares (crates/kaijutsu-client/src/share_server.rs): ShareFs plays the SFTP *client* role
 # against a client's share server (russh-sftp's role swap).
 russh-sftp.workspace = true
 

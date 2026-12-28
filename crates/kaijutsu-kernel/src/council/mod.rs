@@ -1,5 +1,5 @@
 //! The council: a System 1 model check on shell submissions the gate's
-//! static rules leave uncovered. See `docs/council.md`.
+//! static rules leave uncovered. See `docs/approval-identity.md`.
 //!
 //! The wire types, spec ids, and pooling math are `nagaya_api`'s, the
 //! council contract's crate.

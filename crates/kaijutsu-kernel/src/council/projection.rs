@@ -154,7 +154,7 @@ pub(crate) struct HouseRules {
     pub(crate) text: String,
 }
 
-/// The house-rules context (`docs/council.md`, "House rules"), or `None`
+/// The house-rules context (`docs/approval-identity.md`, "House rules"), or `None`
 /// when no `AGENTS.md` was found.
 ///
 /// The context is one user message that keeps a snapshot boundary: the

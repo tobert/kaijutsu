@@ -1,7 +1,7 @@
 //! Read-only VFS mount exposing unflushed file buffers ("swaps") at
 //! `/v/swap/<kernel_id>/<mirrored real path>`.
 //!
-//! `docs/file-buffers.md` rule 2 makes a dirty buffer a swap: it survives a
+//! `docs/storage.md` rule 2 makes a dirty buffer a swap: it survives a
 //! cold cache, but it is only reachable through `KernelDb::list_dirty_file_buffers`
 //! and `FileDocumentCache::try_read_content`, both kernel-internal. This mount is
 //! the discoverable read side — `ls`/`cat`/`grep` over `/v/swap` reach the
@@ -340,7 +340,7 @@ impl SwapFilesystem {
     /// `PermissionDenied` kind `ReadOnlyFs` refuses with, so a caller
     /// scripting against either mount sees the same error shape. Swaps are
     /// evidence: a player clears one by acknowledging and flushing, or by
-    /// discarding the buffer (docs/file-buffers.md rule 4), never by
+    /// discarding the buffer (docs/storage.md rule 4), never by
     /// unlinking the virtual file.
     fn refuse(op: &str, path: &Path) -> io::Error {
         io::Error::new(

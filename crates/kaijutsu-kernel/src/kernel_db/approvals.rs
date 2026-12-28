@@ -99,7 +99,7 @@ impl KernelDb {
     ///
     /// `reason` is displayed by `kj ledger show`, so it should name the
     /// condition without claiming execution never occurred: result reviews
-    /// follow execution. See `docs/gate-resume.md`.
+    /// follow execution. See `docs/approval-identity.md`.
     pub fn abandon_unresolved_asks_on_restart(&self, reason: &str) -> KernelDbResult<usize> {
         self.in_immediate_transaction(|db| {
             let swept = approval_ledger::decide::abandon_unresolved_on_restart(db.conn_for_ledger(), reason)?;
@@ -133,7 +133,7 @@ impl KernelDb {
     /// (`kj::env_snapshot::free_variable_values`, captured at
     /// `kj::gate::build_ask` time), in the order it was captured. Empty for
     /// an ask with no free variables, an unknown ask, or an origin that
-    /// records no snapshot. `docs/gate-resume.md`.
+    /// records no snapshot. `docs/approval-identity.md`.
     pub fn ask_env(&self, request_id: &str) -> KernelDbResult<Vec<approval_ledger::types::AskEnvRow>> {
         Ok(approval_ledger::ask::load_ask_env(self.conn_for_ledger(), request_id)?)
     }
@@ -344,7 +344,7 @@ impl KernelDb {
     /// Result reviews are consumed by their retained outcome owner.
     ///
     /// Runtime delivery reads through this API; the ledger owns its schema.
-    /// See `docs/gate-resume.md`.
+    /// See `docs/approval-identity.md`.
     pub fn undelivered_answers(
         &self,
     ) -> KernelDbResult<Vec<approval_ledger::ask::UndeliveredAnswer>> {

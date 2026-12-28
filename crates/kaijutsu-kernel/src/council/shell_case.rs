@@ -1,6 +1,6 @@
 //! The statements of a shell case: each planned command as kaish planned
 //! it, with what the kernel can resolve before anything runs
-//! (`docs/council.md`, "The shell case").
+//! (`docs/approval-identity.md`, "The shell case").
 //!
 //! [`gather`] reads the facts that need the kernel: the mount table, how
 //! each command name resolves, and which named paths exist. [`statements`]

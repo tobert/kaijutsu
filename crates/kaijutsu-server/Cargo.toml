@@ -29,7 +29,7 @@ clap.workspace = true
 # adds no new crate to the tree.
 libc = "0.2"
 
-# Audio render seam (docs/pcm.md) — AudioRef/AudioFormatHint on the wire.
+# Audio render seam (docs/audio-io.md) — AudioRef/AudioFormatHint on the wire.
 kaijutsu-audio.workspace = true
 
 capnp.workspace = true

@@ -2,7 +2,7 @@
 //!
 //! The config files in the seed manifest seed
 //! [`CONFIG_VFS_ROOT`], an ordinary host directory reached
-//! through `LocalBackend` (`docs/config-namespace.md`), exactly like
+//! through `LocalBackend` (`docs/rc.md`), exactly like
 //! `/config/rc`: [`seed_entries_into_dir`] writes each compiled-in default
 //! only while the tree is empty, and after that the directory is the
 //! content — a file a human edited survives, one they deleted stays deleted.
@@ -25,12 +25,12 @@ pub const DEFAULT_MCP_CONFIG: &str = include_str!("../../../assets/defaults/mcp.
 pub const DEFAULT_GATE_CONFIG: &str = include_str!("../../../assets/defaults/gate.toml");
 
 /// Embedded council spec for shell statements, seeded to
-/// `/config/kernel/council/shell-gate.json` (nagaya's `docs/spec.md`).
+/// `/config/kernel/council/shell-gate.json` (nagaya's `docs/approval-identity.md`).
 pub const DEFAULT_COUNCIL_SHELL_GATE: &str =
     include_str!("../../../assets/defaults/council/shell-gate.json");
 
 /// Embedded council spec for shell statements in bumper mode, seeded to
-/// `/config/kernel/council/shell-bump.json` (`docs/council.md`, "Bumper
+/// `/config/kernel/council/shell-bump.json` (`docs/approval-identity.md`, "Bumper
 /// mode").
 pub const DEFAULT_COUNCIL_SHELL_BUMP: &str =
     include_str!("../../../assets/defaults/council/shell-bump.json");
@@ -42,7 +42,7 @@ pub const DEFAULT_COUNCIL_BUMP_MESSAGE: &str =
     include_str!("../../../assets/defaults/council/bump.md");
 
 /// Embedded council spec for the programs a submission runs, seeded to
-/// `/config/kernel/council/program-gate.json` (`docs/council.md`, "Programs
+/// `/config/kernel/council/program-gate.json` (`docs/approval-identity.md`, "Programs
 /// are cases of their own").
 pub const DEFAULT_COUNCIL_PROGRAM_GATE: &str =
     include_str!("../../../assets/defaults/council/program-gate.json");
@@ -77,7 +77,7 @@ pub const DEFAULT_GUARDIAN_PROFILE_STEWARD: &str =
     include_str!("../../../assets/defaults/council/guardians/steward.md");
 
 /// Embedded council spec a director's seat is read under, seeded to
-/// `/config/kernel/council/direction-check.json` (`docs/council.md`,
+/// `/config/kernel/council/direction-check.json` (`docs/approval-identity.md`,
 /// "Council contexts are kaijutsu contexts").
 pub const DEFAULT_COUNCIL_DIRECTION_CHECK: &str =
     include_str!("../../../assets/defaults/council/direction-check.json");
@@ -110,12 +110,12 @@ pub const DEFAULT_DESCRIPTION_PROMPT: &str =
     include_str!("../../../assets/defaults/prompts/description.md");
 
 /// Embedded default metronome click config (TOML). The shared *client* default;
-/// see [`CLIENT_VFS_ROOT`] and `docs/config-namespace.md`.
+/// see [`CLIENT_VFS_ROOT`] and `docs/rc.md`.
 pub const DEFAULT_METRONOME: &str = include_str!("../../../assets/defaults/metronome.toml");
 
 /// Embedded default mouse-wheel scroll-gain config (TOML). The shared
 /// *client* default; see [`CLIENT_VFS_ROOT`] and
-/// `docs/config-namespace.md`.
+/// `docs/rc.md`.
 pub const DEFAULT_SCROLL: &str = include_str!("../../../assets/defaults/scroll.toml");
 
 /// The VFS mount root the kernel-wide config singletons live under. Parallel to
@@ -123,7 +123,7 @@ pub const DEFAULT_SCROLL: &str = include_str!("../../../assets/defaults/scroll.t
 /// [`kaijutsu_types::paths::CONFIG_ROOT`] — the single source of truth.
 pub use kaijutsu_types::paths::CONFIG_ROOT as CONFIG_VFS_ROOT;
 
-/// The VFS mount root for **per-client** config (`docs/config-namespace.md`).
+/// The VFS mount root for **per-client** config (`docs/rc.md`).
 /// Client-facing config that is machine-local — the
 /// metronome click, mouse-wheel scroll gains, later the patch bay — lives here, cascading
 /// `/config/client/<client-id>/<file>` → `/config/client/default/<file>` →
@@ -180,7 +180,7 @@ pub fn client_seed_files() -> Vec<(String, &'static str)> {
 /// install-if-absent.
 ///
 /// The file-backed counterpart of the document seeding these trees used
-/// before the melt (`docs/config-namespace.md`), and the flat sibling of
+/// before the melt (`docs/rc.md`), and the flat sibling of
 /// [`crate::seed_scripts::reseed_rc_files`] — these trees carry no symlinks,
 /// so there is no composition to reconstruct.
 ///

@@ -3,7 +3,7 @@
 use super::*;
 
 /// One row of `dirty_file_buffers`: an unflushed edit's swap-file marker.
-/// See `docs/file-buffers.md` for what a row means and who clears it.
+/// See `docs/storage.md` for what a row means and who clears it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyFileBuffer {
     pub path: String,

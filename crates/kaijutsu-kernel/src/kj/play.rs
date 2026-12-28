@@ -1,6 +1,6 @@
 //! `kj play <path>` — resolve an audio sample and push a render cue over the
-//! FlowBus (docs/pcm.md "The wire"); `kj play --track <t>` — commit a clip
-//! record onto a track's score instead (docs/pcm.md R2, "the producer verb").
+//! FlowBus (docs/audio-io.md "The wire"); `kj play --track <t>` — commit a clip
+//! record onto a track's score instead (docs/audio-io.md R2, "the producer verb").
 //!
 //! Two modes, one verb, switched on `--track`:
 //!
@@ -19,7 +19,7 @@
 //!   score (defaults to the file stem for `<path>`, REQUIRED for `--cas`,
 //!   which has no derivable name). This mode does **not** publish a play-now
 //!   `RenderCue` — the *fire* cue still rides the crossing at the write
-//!   barrier (docs/pcm.md R3) — but `schedule_clip_cell` itself now publishes
+//!   barrier (docs/audio-io.md R3) — but `schedule_clip_cell` itself now publishes
 //!   the R4 *prepare* directive (`PREPARE_MIME`) at commit, so every sink
 //!   starts warming its cache immediately, long before the crossing.
 
@@ -199,7 +199,7 @@ impl KjDispatcher {
     }
 
     /// `kj play --track <t> <path|--cas>` — the commit-a-clip-cell mode
-    /// (docs/pcm.md R2). Resolves the media (cas-put a file, or an existing
+    /// (docs/audio-io.md R2). Resolves the media (cas-put a file, or an existing
     /// `--cas` hash), builds a Shape A [`Clip`] record, and hands it to
     /// [`schedule_clip_cell`] to land on track `t`'s timeline.
     ///
@@ -332,7 +332,7 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj play --track: building clip record: {e}")),
         };
         // The record's own CAS hash — distinct from `media` (the two-level
-        // reference, docs/pcm.md). Pure/deterministic (content-addressed by
+        // reference, docs/audio-io.md). Pure/deterministic (content-addressed by
         // bytes alone), so computing it here for the report doesn't duplicate
         // the store `schedule_clip_cell` performs internally under the same hash.
         let record = ContentHash::from_data(clip_json.as_bytes());
@@ -441,7 +441,7 @@ mod tests {
     }
 
     /// `kj play <tune.abc>` emits a `text/vnd.abc` cue carrying the ABC text
-    /// inline (rendered to MIDI at the sink, docs/midi.md), not an audio cue.
+    /// inline (rendered to MIDI at the sink, docs/audio-io.md), not an audio cue.
     #[tokio::test]
     async fn play_abc_emits_a_text_vnd_abc_cue() {
         let dispatcher = Arc::new(test_dispatcher().await);
@@ -578,7 +578,7 @@ mod tests {
         assert!(sub.try_recv().is_none(), "no directive published on error");
     }
 
-    // ── kj play --track: commit a clip cell (docs/pcm.md R2) ────────────────
+    // ── kj play --track: commit a clip cell (docs/audio-io.md R2) ────────────────
 
     use kaijutsu_cas::ContentHash;
     use kaijutsu_hyoushigi::TickClock;
@@ -602,7 +602,7 @@ mod tests {
     /// publish the R4 prepare directive at commit (`PREPARE_MIME`, naming the
     /// clip's `media` hash). The label defaults to the file stem, and `.data`
     /// carries full ids for track/tick/media/record/label/mime — the
-    /// two-level reference (docs/pcm.md): `media` is the sample bytes' hash,
+    /// two-level reference (docs/audio-io.md): `media` is the sample bytes' hash,
     /// `record` is the clip JSON's own (different) hash.
     #[tokio::test]
     async fn play_track_commits_a_clip_cell_from_path() {

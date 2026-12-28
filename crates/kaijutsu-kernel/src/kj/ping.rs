@@ -199,7 +199,7 @@ impl KjDispatcher {
         }
 
         // Idle path: reserve runtime slot and context admission before writing
-        // the block (`docs/resource-admission.md`, rule 1).
+        // the block (`docs/time.md`, rule 1).
         let slot = match self.kernel().reserve_runtime_slot() {
             Ok(slot) => slot,
             Err(e) => return KjResult::Err(format!("kj ping: turn was not admitted: {e}")),

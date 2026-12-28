@@ -6254,7 +6254,7 @@ mod tests {
 
             // An append publishes the classified `TextAppended` event (the
             // `TextOps` wire event this test used to check alongside it was
-            // deleted in the 2026-08-15 flag day, docs/change-feed.md).
+            // deleted in the 2026-08-15 flag day, docs/storage.md).
             let msg = sub.try_recv().expect("should receive the classified event");
             match msg.payload {
                 BlockFlow::TextAppended { ref suffix, .. } => assert_eq!(&**suffix, chunk),

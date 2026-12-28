@@ -1,5 +1,5 @@
 //! CLI coverage for `kaijutsu-server rc reseed`'s target-directory
-//! resolution (`docs/config-namespace.md`): the real compiled binary against
+//! resolution (`docs/rc.md`): the real compiled binary against
 //! a temporary XDG environment, with no server running.
 //!
 //! `rc reseed` must resolve the rc tree the same way the server itself
@@ -121,7 +121,7 @@ fn mount_flag_targets_its_own_rc_tree() {
 }
 
 /// An explicit `--dir` still wins over `--config-root` — the most specific
-/// flag beats the more general one, exactly as `docs/config-namespace.md`
+/// flag beats the more general one, exactly as `docs/rc.md`
 /// orders precedence.
 #[test]
 fn explicit_dir_wins_over_config_root() {

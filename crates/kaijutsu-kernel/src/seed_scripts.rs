@@ -3,7 +3,7 @@
 //!
 //! A seed whose whole body is a path naming another seed is written as a real
 //! symlink, not as a file holding that text — this is the init.d composition
-//! format, and `include_dir!` cannot carry a link. See `docs/rc-on-disk.md`.
+//! format, and `include_dir!` cannot carry a link. See `docs/rc.md`.
 //!
 //! These are the defaults a fresh kernel bootstraps with:
 //!

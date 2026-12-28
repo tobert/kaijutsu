@@ -9,7 +9,7 @@
 //! A character also holds **slots**: `distill`, a cheaper model
 //! that summarizes for `kj fork --compact` and `kj drift pull|merge`,
 //! `gate`, the model that judges the gate: a council server (a backend of kind
-//! `council`, `docs/council.md`, "Configuration"), a decisions backend (kind
+//! `council`, `docs/approval-identity.md`, "Configuration"), a decisions backend (kind
 //! `decisions`), or a chat model, the guardian (`docs/approval-identity.md`,
 //! "The guardian"), and `image`, `audio`, and `video`, the models that read
 //! media for the character (`docs/contexts.md`). No other role exists: the

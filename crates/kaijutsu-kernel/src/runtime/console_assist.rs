@@ -682,7 +682,7 @@ pub async fn submit(
         return Err("console assist needs the broker's database; its tool binding cannot be clamped without it".to_string().into());
     }
     // The slot, the admission and the lease come before the input, so a
-    // refusal leaves no block (`docs/resource-admission.md`, rule 1).
+    // refusal leaves no block (`docs/time.md`, rule 1).
     let slot = kernel.reserve_runtime_slot()?;
     let admission = kernel.admit_context(child)?;
     let lease = {

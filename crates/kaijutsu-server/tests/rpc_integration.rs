@@ -299,7 +299,7 @@ fn test_get_config_reads_kernel_owned_theme() {
 /// rpc.rs `VfsImpl::snapshot` → kernel `MountTable::snapshot` → recursive
 /// capnp `SnapshotNode` reply → client's owned tree. `/config/rc` is seeded with
 /// lifecycle scripts at kernel boot, so it is guaranteed non-empty — and it
-/// is a `LocalBackend` mount over a host directory (`docs/rc-on-disk.md`), so
+/// is a `LocalBackend` mount over a host directory (`docs/rc.md`), so
 /// this is also the wire coverage for snapshotting a real filesystem.
 ///
 /// The virtual-backend half moved to
@@ -1025,7 +1025,7 @@ fn an_exported_var_is_shared_across_connections() {
 }
 
 // ============================================================================
-// Per-client durable view state (docs/shared-state.md "Retiring KV")
+// Per-client durable view state (docs/storage.md "Retiring KV")
 // ============================================================================
 
 /// `setLastContext` / `getClientView` round-trip over the real wire — the
@@ -1102,7 +1102,7 @@ fn test_client_view_is_namespaced_per_client() {
 }
 
 // ============================================================================
-// Time-well ring placement (docs/timewell.md)
+// Time-well ring placement (docs/contexts.md)
 // ============================================================================
 
 /// `kj context promote|demote|pause|resume` over `executeKj` — the path the
@@ -1373,7 +1373,7 @@ fn test_active_ring_cap_enforced_over_rpc() {
 /// would actually fail if a future change split them onto different sources
 /// of truth. (Originally cross-checked against the now-deleted
 /// `getContextSync`'s version field — 2026-08-15 wire flag day,
-/// docs/change-feed.md — `get_blocks_versioned` is the surviving surface with
+/// docs/storage.md — `get_blocks_versioned` is the surviving surface with
 /// the same property.)
 #[test]
 fn test_get_context_version_matches_get_blocks_versioned() {
@@ -1429,7 +1429,7 @@ fn test_get_context_version_matches_get_blocks_versioned() {
 }
 
 /// `getBlocks` answers with the version its blocks were read at
-/// (docs/change-feed.md rules 23-25). A client joins a snapshot to the live
+/// (docs/storage.md rules 23-25). A client joins a snapshot to the live
 /// feed by discarding every buffered delivery at or below this number, so it
 /// has to be the same counter the feed's events carry — `getContextVersion`
 /// reads that counter, and this asserts the two agree before and after a
@@ -1491,7 +1491,7 @@ fn test_get_blocks_returns_the_version_it_read_at() {
     });
 }
 
-/// ANSI ingest over the wire (docs/ansi-and-beyond.md).
+/// ANSI ingest over the wire (crates/kaijutsu-ansi/).
 ///
 /// A shell command that emits SGR must reach every client as a *clean* block
 /// plus a span map plus a provenance tag — never as escape bytes in content.

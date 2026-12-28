@@ -83,7 +83,7 @@ pub struct DriftInfo {
     pub source_model: Option<String>,
 }
 
-/// The facts a chat submit hands its rc scripts. See docs/prompts.md,
+/// The facts a chat submit hands its rc scripts. See docs/writing.md,
 /// "The submit verb".
 #[derive(Clone, Debug)]
 pub struct SubmitInfo {
@@ -141,7 +141,7 @@ pub const VERB_TICK: &str = "tick";
 /// horizon (`phrase % rotate_every == 0`). The scheduler has ALREADY detached the
 /// context synchronously, so the rotate scripts (`kj context rotate`) run
 /// race-free: the successor's `create` rc attaches it to the same track
-/// (`docs/chameleon.md`).
+/// (`docs/musician.md`).
 pub const VERB_ROTATE: &str = "rotate";
 /// The submit verb: fired by the server after a chat submit has promoted the
 /// player's draft to a durable user block. Scripts see the submit facts as

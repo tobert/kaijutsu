@@ -44,7 +44,7 @@ fn interactive_submission_uses_its_addressed_context() {
 /// Arrival order between two concurrent submissions to one context is not a
 /// promise: there is no context affinity, so the two preparations can run on
 /// different worker threads and land in either order
-/// (`docs/resource-admission.md`, "No context affinity"). What IS promised is
+/// (`docs/time.md`, "No context affinity"). What IS promised is
 /// pairing — each output block names its own command block as parent, never
 /// the other submission's — and that each pair is written atomically: the
 /// command and its output share one insert version, the context's mutation
@@ -496,7 +496,7 @@ fn structured_kj_replacements_preserve_data_and_clear_execution_metadata() {
     });
 }
 
-/// Slice 2 (`docs/resource-admission.md`): with the worker pool fully
+/// Slice 2 (`docs/time.md`): with the worker pool fully
 /// admitted, shell, structured `kj`, streaming, prompt, and draft submission
 /// are each refused — and none of them leaves a block, a shell-operation
 /// receipt, or a block-flow event behind, and a pending draft is untouched.

@@ -17,7 +17,7 @@
 //! this schema can use. Shared test fixtures live in `test_support`.
 //!
 //! The live handle is a single `Arc<Mutex<KernelDb>>`, so every write
-//! serializes on one lock. See `docs/architecture/kernel.md` for the
+//! serializes on one lock. See `docs/instrument-design.md` for the
 //! connection-pool angle; revisit it when write contention is measured.
 
 use std::collections::{HashMap, HashSet};
@@ -175,7 +175,7 @@ pub enum KernelDbError {
     InvalidEnvKey(String),
 
     /// A `context_egress` host is not a bare DNS name, a loopback literal,
-    /// or `*` — refused at the durable write, `docs/egress.md`, "The rule".
+    /// or `*` — refused at the durable write, `docs/character-authority.md`, "The rule".
     #[error("invalid egress host: {0}")]
     InvalidEgressHost(String),
 
@@ -422,7 +422,7 @@ fn validate_env_key(key: &str) -> KernelDbResult<()> {
     Ok(())
 }
 
-/// Validate and normalize a `context_egress` host (`docs/egress.md`, "The
+/// Validate and normalize a `context_egress` host (`docs/character-authority.md`, "The
 /// rule"): a bare DNS name, a loopback literal (`localhost`, `127.0.0.1`,
 /// `::1`, or any IP address that parses as loopback), or exactly `*` for
 /// every host. No scheme, path, port, whitespace, or wildcard other than

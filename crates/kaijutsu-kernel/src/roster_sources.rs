@@ -26,7 +26,7 @@
 //! check that before trusting `snapshot()`.
 //!
 //! [`spawn_periodic_refresh`] is the scheduled-periodic (never chase-the-
-//! clock, `docs/midi.md` "The one timebase") wrapper around `refresh_once`,
+//! clock, `docs/audio-io.md` "The one timebase") wrapper around `refresh_once`,
 //! at a fixed ~10s cadence with `MissedTickBehavior::Delay` (the same pattern
 //! `kaijutsu-server`'s other interval loops use, e.g. `rpc.rs`'s VFS activity
 //! subscription). **Wired into `kaijutsu-server`'s boot** as of 2026-08-15

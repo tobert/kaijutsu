@@ -71,7 +71,7 @@ impl KernelDb {
         }
         Self::copy_binding_revocations_on(&tx, source, row.context_id)?;
         // Attachments travel with the fork: the child joins the SAME tracks as the
-        // parent (docs/tracks.md §3 — "The context binds; the child inherits the
+        // parent (docs/time.md §3 — "The context binds; the child inherits the
         // bind at fork"). The child re-binds via create/fork rc on the way up so
         // the track never has to watch for forks. A non-musician parent has no
         // attachments — the copy is a clean no-op.

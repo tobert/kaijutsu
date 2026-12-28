@@ -1,5 +1,5 @@
 //! The kernel half of the MIDI **exchange** — a bounded call at ONE sink
-//! (`docs/midi-next.md` "SysEx: the exchange pattern", slice 1 step 5).
+//! (`docs/audio-io.md` "SysEx: the exchange pattern", slice 1 step 5).
 //!
 //! Every MIDI path before this one was fire-and-forget fan-out: a `RenderCue`
 //! goes to every attached client and the one holding the gear plays it. An
@@ -19,7 +19,7 @@
 //! `kj midi identify` go from "who reported this device" straight to "who can
 //! I ask"), and owns a task that turns each request into the capnp call. The
 //! kernel stays free of capnp types and of hardware, exactly as
-//! `docs/midi.md`'s sink-owns-hardware law requires.
+//! `docs/audio-io.md`'s sink-owns-hardware law requires.
 //!
 //! ## Loud, always
 //!

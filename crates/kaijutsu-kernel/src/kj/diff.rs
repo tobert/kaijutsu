@@ -3,7 +3,7 @@
 //! Not a git front-end. The first-class sources are kaijutsu's own: the kernel
 //! document that owns a file's text, the bytes actually on the backing store,
 //! and any point in a document's journalled history. Git arrives later as
-//! *another source* feeding the same pipeline (`docs/diff.md`).
+//! *another source* feeding the same pipeline (`crates/kaijutsu-diff/`).
 //!
 //! ## Three sources, one descriptor
 //!

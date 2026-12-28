@@ -156,7 +156,7 @@ pub fn build_request(
 ) -> Result<MessagesRequest, LlmError> {
     crate::llm::openai::build::warn_response_shape_dropped(opts, "claude");
     // Hosted content another dialect wrote arrives as ordinary tool calls
-    // (docs/hosted-tools.md); Anthropic's own replays as it came.
+    // (docs/tools.md); Anthropic's own replays as it came.
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::ANTHROPIC_DIALECT);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     let messages = crate::llm::media_fit::fit_newest(messages, MAX_IMAGES, MAX_IMAGE_BASE64, crate::llm::is_common_image);

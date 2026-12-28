@@ -1,4 +1,4 @@
-//! `kj watch` — what this context watches (`docs/watch.md`).
+//! `kj watch` — what this context watches (`crates/kaijutsu-kernel/src/path_watch.rs`).
 //!
 //! ```text
 //! kj watch add <path>

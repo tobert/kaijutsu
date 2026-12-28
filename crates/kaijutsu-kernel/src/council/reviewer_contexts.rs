@@ -1,5 +1,5 @@
 //! The reviewer contexts a decision composes along the reviewer chain
-//! (`docs/council.md`, "Council contexts are kaijutsu contexts").
+//! (`docs/approval-identity.md`, "Council contexts are kaijutsu contexts").
 //!
 //! [`reviewer_context_chain`] starts at the submitting seat's reviewer, resolved the way
 //! the gate resolves an ask's reviewer (`KernelDb::route_review`),

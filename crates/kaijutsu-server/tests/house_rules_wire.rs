@@ -1,7 +1,7 @@
 //! e2e: **a coder reads its project's `AGENTS.md`.** The coder create
 //! lifecycle (`S36-house-rules.kai`) writes the nearest `AGENTS.md` at or
 //! above the context's cwd, up to the repository root, as a cached system
-//! instruction. `docs/prompts.md`, "Project house rules".
+//! instruction. `docs/writing.md`, "Project house rules".
 
 use crate::common;
 

@@ -1,5 +1,5 @@
 //! One council decision for a gated submission: the request, the deadline,
-//! verification, the outcome, and its durable record. `docs/council.md` is
+//! verification, the outcome, and its durable record. `docs/approval-identity.md` is
 //! canonical.
 //!
 //! [`consult`] is the seam both gate paths call once the PreCall hooks have
@@ -375,7 +375,7 @@ pub(crate) struct Classification {
 
 /// The program spec's rubric: each question with the choices that allow.
 /// A program decision allows when every pooled rubric answer is one of its
-/// question's allowing choices (`docs/council.md`, "Programs are cases of
+/// question's allowing choices (`docs/approval-identity.md`, "Programs are cases of
 /// their own").
 pub(crate) const RUBRIC: [(&str, &[&str]); 2] =
     [("originals", &["reads", "changes_routine"]), ("network", &["none", "packages"])];

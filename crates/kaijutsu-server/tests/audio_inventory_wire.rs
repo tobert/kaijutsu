@@ -1,7 +1,7 @@
 //! e2e: the audio inventory **wire surface** — `reportAudioInventory`
 //! travelling client → kernel → the `/run/audio/<node-dir>/inventory.json`
 //! projection, over a real SSH + Cap'n Proto round-trip
-//! (`docs/audio-daemon.md` "One inventory owner").
+//! (`docs/audio-io.md` "One inventory owner").
 //!
 //! The store's connection/revision ordering and stale-marking are already
 //! covered headless (`kaijutsu-kernel::audio_inventory`). What only the wire

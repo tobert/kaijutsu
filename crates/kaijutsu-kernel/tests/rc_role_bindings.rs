@@ -79,7 +79,7 @@ async fn harness() -> Harness {
 
 /// Mint a root character via `kj character create --root` and return its
 /// root context id: the same `ensure_root_context` path boot runs
-/// (`docs/fork-and-create.md`, "Where a created context sits"). A root
+/// (`docs/contexts.md`, "Where a created context sits"). A root
 /// console is parentless, which `kj context create` never mints.
 async fn ensure_root(h: &Harness, name: &str) -> kaijutsu_types::ContextId {
     let caller = KjCaller {

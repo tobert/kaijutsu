@@ -239,7 +239,7 @@ fn track_score_context_round_trips_and_is_set_once() {
 fn track_clock_kind_round_trips_and_is_mutable() {
     // Unlike `score_context_id` (set-once), `clock_kind` is MUTABLE: a track
     // sketched on the system clock can be slaved to a MIDI master later
-    // (`docs/tracks.md`, "Clock sources"). The driver swap must survive an upsert.
+    // (`docs/time.md`, "Clock sources"). The driver swap must survive an upsert.
     let db = KernelDb::temporary().unwrap();
     db.upsert_track(&make_track("bass", 250)).unwrap();
     assert_eq!(
@@ -471,7 +471,7 @@ fn delete_attachment() {
 fn attachments_travel_with_a_fork() {
     // A forked musician must join the SAME tracks as the parent — the track
     // is the durable clock domain identity across the fork-lineage (the
-    // rotation page-turn: docs/tracks.md §3). A thin spawn-fork has no label,
+    // rotation page-turn: docs/time.md §3). A thin spawn-fork has no label,
     // so without this copy the child would have no track to re-bind on.
     let mut db = KernelDb::temporary().unwrap();
     let ws_id = setup_test_db(&db);

@@ -1,5 +1,5 @@
 //! Shadow reviewer_contexts: a seat's outward calls as a dialogue in a fork child
-//! (`docs/council.md`, "Shadow context").
+//! (`docs/approval-identity.md`, "Shadow context").
 //!
 //! The gate is the shadow's only writer. [`record_call`] runs before the
 //! gate decides and appends the call as a user turn; [`record_outcome`] runs

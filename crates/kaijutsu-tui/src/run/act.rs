@@ -238,7 +238,7 @@ pub(super) async fn act(
     }
     // The ledger view captures its own keys while open — j/k/Esc are never
     // compose text. The `Ctrl+A` prefix pops over it, as it does over the
-    // picker and the ask card (`docs/tui.md`, "Keys").
+    // picker and the ask card (`docs/input.md`, "Keys").
     if app.overlay.ledger().is_some() && !keys.claims(&key) {
         asks::ledger_key(app, key);
         return Ok(Acted::Continue);
@@ -397,7 +397,7 @@ pub(super) async fn act(
         Intent::ToggleStage => open_stage(bridge, app, feeds),
         Intent::ToggleDiagnostics => open_diagnostics(app),
         // A local view change: no RPC, and a scrolled view stays where the
-        // reader is (`docs/tui.md`, "Folds").
+        // reader is (`docs/input.md`, "Folds").
         Intent::ToggleFold => match render::toggle_fold(app, width) {
             Ok(_) => app.clear_notice(),
             Err(why) => app.note(why),

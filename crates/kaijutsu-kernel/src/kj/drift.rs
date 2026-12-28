@@ -1528,7 +1528,7 @@ mod tests {
     }
 
     /// `push` delivers immediately — no `flush` in between. This is the
-    /// slice-1 contract from `docs/drift-ux.md`: the verb named `push` must
+    /// slice-1 contract from `docs/contexts.md`: the verb named `push` must
     /// push. Staging as the default meant a send could report success and
     /// deliver nothing, which in the music case is a dropped note.
     #[tokio::test]
@@ -1572,7 +1572,7 @@ mod tests {
 
     /// A drift into a context whose turn is running is offered to that turn,
     /// which delivers it at its next tool round; it does not wait for the
-    /// next turn (`docs/conversation-session.md`, "Input during a turn").
+    /// next turn (`docs/contexts.md`, "Input during a turn").
     #[tokio::test]
     async fn drift_push_is_offered_to_the_targets_running_turn() {
         let d = test_dispatcher().await;
@@ -2640,7 +2640,7 @@ mod tests {
     /// resolved through the in-memory router while everything else went
     /// through `refs::resolve_context_arg`. Structural refs also dodge label
     /// collisions entirely, which matters while the `cc-*` namespace is
-    /// crowded (see `docs/drift-ux.md` gap #5).
+    /// crowded (see `docs/contexts.md` gap #5).
     #[tokio::test]
     async fn drift_push_accepts_parent_ref() {
         let d = test_dispatcher().await;

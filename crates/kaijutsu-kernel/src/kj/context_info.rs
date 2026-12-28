@@ -855,7 +855,7 @@ fn environment(view: &InfoView<'_>) -> Result<Option<Section>, String> {
                 "env",
                 env_vars.iter().map(|v| (v.key.clone(), serde_json::Value::String(v.value.clone()))).collect::<serde_json::Map<_, _>>().into(),
             )
-            // `docs/egress.md`: always present; an empty array is the honest "none".
+            // `docs/character-authority.md`: always present; an empty array is the honest "none".
             .field("egress", serde_json::json!(egress))
             .field("control", super::context_control::items_json(&controls)),
     ))

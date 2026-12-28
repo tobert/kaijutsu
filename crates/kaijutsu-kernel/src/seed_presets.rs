@@ -2,7 +2,7 @@
 //!
 //! The preset analogue of the rc `seed_scripts` floor pattern, but for
 //! `presets` rows rather than files (presets are DB-native). See
-//! `docs/fork-filters.md` ("Presets = patch recall"). The three factory
+//! `docs/contexts.md` ("Presets = patch recall"). The three factory
 //! presets move **no model knobs**; they differ only in their fork `base`
 //! selector — the selection base the recall builds at fork time:
 //!

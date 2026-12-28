@@ -1,5 +1,5 @@
 //! Hosted tools on a character's model and on a context's slot
-//! (docs/hosted-tools.md). A character's tools are checked against its
+//! (docs/tools.md). A character's tools are checked against its
 //! backend when they are set and when its model moves; a context copies
 //! them into its `model` slot when it is made, checking again, and a fork
 //! copies its source's verbatim.

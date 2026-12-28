@@ -1631,7 +1631,7 @@ fn the_client_never_asks_where_the_cursor_is() {
         session.keyboard_queries(),
         0,
         "the client probed for the kitty keyboard protocol; it is requested with \
-         --kitty-keyboard or not at all, never queried for (docs/tui.md, \"Open\")"
+         --kitty-keyboard or not at all, never queried for (docs/input.md, \"Open\")"
     );
 }
 
