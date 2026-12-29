@@ -3,8 +3,7 @@
 Design and experiment guide for wiring two containerized Kaijutsu kernels
 (`kernel-a.example` and `kernel-b.example`) together over `kaijutsu-mcp` and
 `kaijutsu-acp sidecar` — both as a high-leverage test harness and as a
-controlled cybernetic/musical feedback lab. Part of
-[`systemic-plan.md`](systemic-plan.md) (Wave 5).
+controlled cybernetic/musical feedback lab.
 
 ## Baseline: what already works one-way
 

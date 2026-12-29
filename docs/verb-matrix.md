@@ -1,8 +1,7 @@
 # Unified `kj` Verb Matrix and Character Specialization
 
-Target design replacing four overlapping `kj` authorization tables with one
-declarative matrix verified against the `clap::Command` tree. Part of
-[`systemic-plan.md`](systemic-plan.md) (Wave 3) and Ring 0–2 enforcement in
+Declarative `kj` authorization matrix (`crates/kaijutsu-kernel/src/kj/matrix.rs`)
+verified against the `clap::Command` tree and Ring 0–2 enforcement in
 [`rings.md`](rings.md).
 
 ## Problem: the current 4-way split
@@ -140,7 +139,8 @@ before entering any domain handler:
 | `audio render` | `Write` | `OwnContext` | `Any([House, Render])` | `Open` |
 | `audio keep`, `midi send *` | `Write` | `OwnContext` | `Cap(House)` | `Open` |
 | `price list`, `backend list`, `gate status`, `config show`, `rc plan` | `Read` | `OwnContext` | `Any([House, Catalog])` | `Open` |
-| `price set`, `price set-tool`, `price import` | `FlagRead("dry_run")` | `OwnContext` | `Any([All([House, ConfigWrite]), Catalog])` | `Open` |
+| `price set`, `price set-tool` | `Write` | `OwnContext` | `Any([All([House, ConfigWrite]), Catalog])` | `Open` |
+| `price import` | `FlagRead("dry_run")` | `OwnContext` | `Any([House, Catalog])` *(live import checks `config-write` or `catalog` inside `dispatch_price`)* | `Open` |
 | `backend model set` | `Write` | `OwnContext` | `Any([All([House, ConfigWrite]), CatalogInertOnly])` | `UnlessCatalogInert` |
 | `backend set`, `alias set`, `mcp reload`, `hook add` | `Write` | `OwnContext` | `All([House, ConfigWrite])` | `Always` |
 | `rc add`, `rc rm`, `config reset` | `Write` | `OwnContext` | `Cap(House)` | `UnlessConfigWriteGrant { path_arg: "path" }` |

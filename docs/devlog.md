@@ -1835,3 +1835,70 @@ for live standing on open channels:
 Merged 5-wave `main` (`ff35d2507`) verified green: `kaijutsu-wire` 17/17,
 `kaijutsu-kernel` targeted 119/119, `kaijutsu-server --lib` 154/154,
 `cli_keyring` 16/16, `rpc_admission_wire` 26/26 (332/332 total).
+
+## Wave 4D, 5, & 6: Artifacts/CAS, opposed mirrors, and `SystemWeather` (December 28)
+
+- **Wave 4D (`368172eef`):** Shipped `docs/artifacts.md` slice 1 with `KernelDb`
+  tables (`artifacts`, `artifact_revisions`, `artifact_origins`,
+  `artifact_grants`, `artifact_pins`, `artifact_collection_grants`,
+  `cas_reads_hourly`), uniform `(revision_or_hash, reader, operation)` byte
+  authorization across `kj artifact` (11 verbs), `kj cas` (including `gc --dry-run`),
+  `/v/cas`, `kj diff`/`cp`/`vi`/`play`/`vfs`/`block`, `FileToolsServer`,
+  `mcp::servers::block`, `summarizer`, `resolve_turn_media`, SFTP (per-hop
+  symlink + per-read/fstat/readdir re-check), UI `Vfs` (normalized paths +
+  pre-budget snapshot filtering), `Audio.readAudioConfig`, and `kaishd`
+  `stage_remote_artifact`. Closed the unregistered-session `OwnerUserKey`
+  bypass, prevented failed private publications from leaving legacy-readable
+  blobs, enforced dedup mtime refresh and transitive GC roots (`future` recipes,
+  `CLIP_MIME`, `SNAPSHOT_MIME`, cross-chunk `/v/cas` refs), added opaque
+  `NotFound` on `ArtifactDenied`, and compacted `cas_reads` older than 7 days.
+- **Wave 5 (`7d953ed40`):** Separated passive W3C trace forwarding from
+  locally enforced durable `Invocation` loop budgets (`hop_budget` default 4,
+  `token_budget`, `deadline_epoch_ms`, `visited_waiting_turns`,
+  `pending_ask_chain`) propagated end-to-end across `ExternalMcpServer`,
+  `kaijutsu-mcp` (checked before `bind_own_session`), and `UiKernel.shellExecute`
+  `causalJson`. Added 0-hop self-peering refusal, fail-closed chain limits
+  (64), canonical cross-kernel `gate-tool` approval cycle refusal (including
+  active sidecar turns and full ACP permission ancestry), `--pin-host-key` /
+  `--known-hosts` (preserving `SshError::HostKeyMismatch` as permanent),
+  `--peer` labeling, dynamic `KernelBridge::kernel_id()` + genuine-origin
+  `_meta.server = "kaijutsu"` callback dedup, anonymized
+  `contrib/agent-dev/opposed-mirrors/` configs, and deterministic two-kernel
+  tests in `opposed_mirrors_wire.rs`. Also fixed the Wave 1E metadata-only boot
+  reconnect bug (`ensure_loaded` in `ensure_context_joinable` and
+  `skill_call_context`, `exists` in `ssh::xr`).
+- **Wave 6 (`845d7a69c`):** Added dedicated off-clock `SystemWeather` sampling
+  (1500 ms, `spawn_blocking`, zero beat-thread locks) exposing normalized
+  stale-aware channels at read-only `/run/pulse/weather.json` and `FlowBus`
+  `WeatherFlow::Updated` (`TopicClass::Timing`), plus opt-in
+  `KJ_LISTEN_SYSTEM=1` in `assets/defaults/rc/musician/tick/S10-drive.kai` with
+  strict numeric validation and explicit `rig_health` polarity. Failed closed
+  via single-pass `weather_visibility_snapshot`, removed the unfiltered
+  `sensors.pool` oracle, restricted `commits_by_context` to
+  `DocKind::Conversation` with cleanup and baseline seeding, copied
+  `isolated_contexts` on rotation, kept `local_cgroup` and `remote_nodes`
+  distinct, and used monotonic `Instant` deltas with paired CPU timestamps.
+- **Cross-wave integration & sunset (`2ef104afc`):** Reconciled the merged
+  wave seams and closed all Gate 2 (`Gemini Neon`) and Gate 3 (`gpt-6.2-sol`)
+  review findings: moved `RenderCue`/`BeatRef` into `common.capnp` with passive
+  read-only `BlockEvents.{onRenderCue,onBeatSync}` output (`may_read` gated,
+  `Unimplemented` latch for older clients); added typed
+  `RpcError::SubsystemRefused` console fallback; separated read-only root
+  `KeyRole::Device` standing on `kaijutsu-control` from strict write/bind
+  standing and restricted `admit_execute_kj`'s console facade exemption to
+  `quiet` calls; made `StreamTracker` flushing hold document read guards in
+  strict `documents -> db -> dirty/stream_tracker.blocks` order with
+  post-commit terminal `TextReplaced` publication and unconditional `bump_gen`
+  on real replacements; made `commit-guard.kai` fail closed under Wave 1B
+  `ExternalExec::Deny` (rejecting `--no-verify`/`-n`/`-anm` directly from
+  `KJ_TOOL_PLAN`, with in-kernel `git` inspection tracked in `docs/issues.md`);
+  added Wave 1E `ensure_loaded` calls to `BlockStore::{last_block_id, log_tail,
+  max_tick, insert_authorized_actor_drift, insert_drift_block_inner,
+  settle_held_drift}`; and fixed two lifecycle leaks found under full
+  `kaijutsu-server --test it` load (`SharedKernelState::drop` calling
+  `stop_beat_scheduler()` + `editor-reconciler` shutdown, and
+  `AuthorityService::from_mounts` holding `Weak<MountTable>` to break the
+  4-hop `Arc<Mutex<KernelDb>>` cycle). Verified `cargo test --workspace` green
+  (11,682 passed, 0 failed, 46 ignored, including 630/630 in
+  `kaijutsu-server --test it` and 6/6 in `rpc_connection_fd_leak`), folded all
+  enduring contracts into owning docs, and retired the completed multi-wave plan.

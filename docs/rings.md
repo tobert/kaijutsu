@@ -1,9 +1,12 @@
 # Ring Model, Authority, and Wire Admission
 
 Target architecture and code-level audit for Kaijutsu's trust, isolation, and
-focus boundaries. For the ordered implementation plan linking this work to
-dispatch, runtime, storage, and cross-kernel testing, see
-[`systemic-plan.md`](systemic-plan.md).
+focus boundaries across six composable agent parts (identity/model slots,
+history vs. hydrated conversation, lifecycle scripts, permission vs. loaded
+tools, inference/execution placement, and track clock plus supervisor edge).
+Outer rings (Rings 0–2) enforce uniform conservation laws with explicit,
+auditable crossings so the cooperative interior (Ring 3) stays light,
+scriptable, and cache-warm.
 
 ## Why four rings (0–3)
 

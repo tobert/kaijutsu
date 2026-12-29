@@ -1,9 +1,8 @@
 # Runtime Isolation, Beat Offload, Storage Metabolism, and Ambient Presence
 
-Target architecture for keeping Kaijutsu responsive and bounded as models run
+Architecture for keeping Kaijutsu responsive and bounded as models run
 longer recursive loops, specialized characters multiply, and real-time tracks
-play alongside active coding work. Part of [`systemic-plan.md`](systemic-plan.md)
-(Waves 4 and 6).
+play alongside active coding work (Waves 4 and 6).
 
 ## Why recursive loops and real-time clocks collide today
 
