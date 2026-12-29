@@ -530,7 +530,8 @@ impl RunCheck {
         let inputs = ContextShellInputs::load(kernel, context, false, ShellCwd::Context)
             .await
             .map_err(|e| format!("the context's settings could not be read to check what was judged, so nothing ran: {e}"))?;
-        let env = inputs.environment();
+        let exec = super::shell_case::holds_exec(kernel, &context).await;
+        let env = super::shell_case::judged_environment(kernel, &inputs, &exec);
         for (name, value) in self.values.iter().filter(|_| !self.approved) {
             if env.get(name) != value.as_ref() {
                 return Err(self.changed(name));

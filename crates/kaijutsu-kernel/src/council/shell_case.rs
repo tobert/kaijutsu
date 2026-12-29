@@ -234,6 +234,33 @@ fn path_words(command: &PlannedCommand) -> impl Iterator<Item = &str> {
     args.chain(targets).filter(|w| !w.is_empty() && w.len() <= 4096 && !w.contains('\n'))
 }
 
+/// Whether `context` holds `exec`, or why its binding could not be read.
+pub(crate) async fn holds_exec(kernel: &crate::Kernel, context: &kaijutsu_types::ContextId) -> Result<bool, String> {
+    match kernel.broker().binding_checked(context).await {
+        Ok(binding) => Ok(binding.allows(&crate::mcp::Capability::Exec)),
+        Err(e) => Err(format!("the context shell's settings could not be read: {e}")),
+    }
+}
+
+/// The variables a submission is judged with, and compared with again before
+/// it runs ([`super::programs::RunCheck::still_holds`]). The shell of a
+/// context with `exec` starts no host program itself and so sets no `PATH`;
+/// evidence still finds scripts on the kernel's own, unless the context set one.
+pub(crate) fn judged_environment(
+    kernel: &crate::Kernel,
+    inputs: &crate::runtime::context_shell::ContextShellInputs,
+    exec: &Result<bool, String>,
+) -> HashMap<String, String> {
+    let mut env = inputs.environment();
+    if matches!(exec, Ok(true))
+        && !env.contains_key("PATH")
+        && let Some(host_path) = kernel.host_path()
+    {
+        env.insert("PATH".into(), host_path.to_string());
+    }
+    env
+}
+
 /// Read what the kernel knows about `planned` before it runs, for the
 /// context `caller` submits from, with relative paths resolved against
 /// `cwd`.
@@ -253,22 +280,8 @@ pub(crate) async fn gather(
     mounts.extend(SHELL_MOUNTS.iter().map(|(point, read_only)| (point.to_string(), *read_only)));
 
     let shell = ContextShellInputs::load(kernel, context, false, ShellCwd::Context).await;
-    let mut env = shell.as_ref().map(|inputs| inputs.environment()).unwrap_or_default();
-    // Static evidence still resolves and pins PATH scripts whenever a context
-    // holds `Capability::Exec` (remote `Profile::Exec` execution), even though
-    // in-kernel `EmbeddedKaish` keeps `ExternalExec::Deny`. Populate `PATH`
-    // from `kernel.host_path()` when the shell itself returned `Deny` and the
-    // context did not override `PATH`.
-    let exec = match kernel.broker().binding_checked(&context).await {
-        Ok(binding) => Ok(binding.allows(&crate::mcp::Capability::Exec)),
-        Err(e) => Err(format!("the context shell's settings could not be read: {e}")),
-    };
-    if matches!(exec, Ok(true))
-        && !env.contains_key("PATH")
-        && let Some(host_path) = kernel.host_path()
-    {
-        env.insert("PATH".into(), host_path.to_string());
-    }
+    let exec = holds_exec(kernel, &context).await;
+    let env = shell.as_ref().map(|inputs| judged_environment(kernel, inputs, &exec)).unwrap_or_default();
     let path = env.get("PATH").cloned().unwrap_or_default();
     let defined = defined_tools(command);
     let mut tools: Option<Result<HashMap<String, String>, String>> = None;

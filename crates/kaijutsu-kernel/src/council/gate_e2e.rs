@@ -6201,6 +6201,21 @@ async fn a_judged_command_runs_only_as_it_was_judged() {
     }
 }
 
+/// A seat that holds `exec` and sets no `PATH` is judged with the host's. The
+/// check before the run must read the same one, or it refuses every command.
+#[tokio::test]
+async fn an_exec_seat_without_its_own_path_runs_what_was_judged() {
+    let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let context = rig.ctx.inv.context_id.unwrap();
+    let mut binding = rig.broker.binding(&context).await.unwrap();
+    binding.grant(Capability::Exec);
+    rig.broker.set_binding(context, binding).await;
+    assert!(rig.d.kernel().host_path().is_some(), "the test process has a PATH");
+    let text = rig.run_text("echo judged > /work/ran").await;
+    assert!(rig.read("/work/ran").await.is_some(), "{text}");
+    rig.finish().await;
+}
+
 /// The check at the moment kaish reads: the run itself rewrites the script
 /// after the check made before it starts.
 #[tokio::test]
