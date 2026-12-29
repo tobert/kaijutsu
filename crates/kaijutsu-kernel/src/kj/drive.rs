@@ -223,7 +223,7 @@ impl KjDispatcher {
         // Reserve, then admit, before the seed block write below
         // (`docs/time.md`, rule 1): a refused drive leaves no
         // seed, and archive cannot refuse the turn after the seed lands.
-        let slot = match self.kernel().reserve_runtime_slot() {
+        let slot = match self.kernel().reserve_turn_slot() {
             Ok(slot) => slot,
             Err(error) => return KjResult::Err(format!("kj drive: turn was not admitted: {error}")),
         };

@@ -1437,15 +1437,28 @@ pub(crate) mod test_helpers {
     /// enough, because the pool has more than one thread. Send or drop the
     /// returned releases to free the pool.
     pub async fn park_runtime_pool(kernel: &Kernel) -> Vec<std::sync::mpsc::Sender<()>> {
-        let mut releases = Vec::with_capacity(kernel.runtime_threads());
-        for _ in 0..kernel.runtime_threads() {
+        let threads = kernel.runtime_threads();
+        let burst_reserved = usize::from(threads >= 2);
+        let burst_parks = if threads == 0 { 0 } else { burst_reserved.max(1) };
+        let mut releases = Vec::with_capacity(threads);
+        for _ in 0..burst_parks {
             let (entered, ready) = tokio::sync::oneshot::channel();
             let (release, held) = std::sync::mpsc::channel::<()>();
             kernel.spawn_runtime_task(move |_| async move {
                 entered.send(()).unwrap();
                 let _ = held.recv();
-            }).expect("the worker pool must accept a parking task");
-            ready.await.expect("a parking task must reach its thread");
+            }).expect("the worker pool must accept a burst parking task");
+            ready.await.expect("a burst parking task must reach its thread");
+            releases.push(release);
+        }
+        for _ in burst_parks..threads {
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            kernel.spawn_turn_task(move |_| async move {
+                entered.send(()).unwrap();
+                let _ = held.recv();
+            }).expect("the worker pool must accept a turn parking task");
+            ready.await.expect("a turn parking task must reach its thread");
             releases.push(release);
         }
         releases

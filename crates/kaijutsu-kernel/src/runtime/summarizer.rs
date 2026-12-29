@@ -154,7 +154,7 @@ impl SummarizerState {
                 return None;
             }
         }
-        let Ok(slot) = kernel.reserve_admitted_runtime_slot() else {
+        let Ok(slot) = kernel.reserve_background_admitted_slot() else {
             self.inner.lock().refund_rate_token(context_id);
             return None;
         };

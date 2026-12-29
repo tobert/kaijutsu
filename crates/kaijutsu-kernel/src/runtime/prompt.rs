@@ -66,7 +66,7 @@ pub async fn submit(
     kernel: &Arc<Kernel>, context: ContextId, principal: PrincipalId,
     session: SessionId, source: PromptSource,
 ) -> Result<BlockId, SubmitError> {
-    let slot = kernel.reserve_runtime_slot()?;
+    let slot = kernel.reserve_turn_slot()?;
     let (admission, lease, turn_live) = {
         let db = kernel.kernel_db().lock();
         let admission = ContextAdmission::acquire(&db, context)?;
@@ -180,7 +180,7 @@ pub(crate) fn deliver_watches(kernel: &Kernel, context: ContextId) -> Result<Opt
 pub(crate) fn follow_up(
     kernel: &Arc<Kernel>, context: ContextId, block: BlockId, principal: PrincipalId, session: SessionId,
 ) -> Result<(), String> {
-    let slot = kernel.reserve_runtime_slot()?;
+    let slot = kernel.reserve_turn_slot()?;
     let (admission, lease) = {
         let db = kernel.kernel_db().lock();
         (ContextAdmission::acquire(&db, context)?, kernel.turns().begin(context))

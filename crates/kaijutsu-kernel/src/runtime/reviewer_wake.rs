@@ -218,7 +218,7 @@ pub(crate) fn scan(kernel: &Arc<Kernel>, tracker: &mut Tracker) {
             tracker.faults.check(Fault::Seat(ctx, "refusal"), "the last turn was not read", read);
             continue;
         }
-        let Ok(slot) = kernel.reserve_runtime_slot() else { break };
+        let Ok(slot) = kernel.reserve_background_admitted_slot() else { break };
         let Ok(admission) = kernel.admit_context(ctx) else { continue };
         if !kernel.blocks().contains(ctx)
             && tracker.faults.check(Fault::Seat(ctx, "load"), "the context did not load", kernel.blocks().load_one_from_db(ctx)).is_none()

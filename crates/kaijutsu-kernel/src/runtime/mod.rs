@@ -41,7 +41,7 @@ pub(crate) mod workbench;
 /// The worker pool's reservation, public so `beat::fire_lifecycle`
 /// (`kaijutsu-server`) can hold one across its own admission read; see
 /// `docs/time.md`.
-pub use worker::RuntimeSlot;
+pub use worker::{PoolClass, PoolClassStats, PoolQueueDepths, RuntimeSlot};
 pub mod command_result;
 pub mod command_outcome;
 mod result_review;

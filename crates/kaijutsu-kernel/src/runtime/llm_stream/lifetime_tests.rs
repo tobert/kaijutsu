@@ -14,7 +14,7 @@ async fn start_fixture_turn(
             .ok_or("automatic continuation found another accepted turn")?,
         None => kernel.turns().begin(context_id),
     };
-    let slot = kernel.reserve_runtime_slot()?;
+    let slot = kernel.reserve_turn_slot()?;
     crate::runtime::turn_request::queue_startup(kernel, crate::runtime::turn_request::StartupRequest {
         admission: context_admission, lease,
         request: crate::runtime::turn_request::TurnRequest {
@@ -164,6 +164,28 @@ fn claude_extra(read: u64, write: u64) -> Option<crate::llm::UsageExtra> {
         cache_read_input_tokens: read, cache_creation_input_tokens: write, cache_creation_1h_input_tokens: 0,
         ..Default::default()
     }))
+}
+
+/// Test helper: prepare an admitted turn and stream it on a reserved `Turn` slot.
+async fn spawn_admitted_turn(kernel: &Arc<Kernel>, turn: AdmittedTurn<'_>) -> Result<(), String> {
+    let slot = kernel.reserve_turn_slot()?;
+    let prepared = prepare_admitted_turn(kernel, turn).await?;
+    let turn_id = prepared.turn_lease.id();
+    let record_db = kernel.kernel_db().clone();
+    let accepted = slot.spawn_with_permit(move |stop, permit| async move {
+        let cancel = prepared.params.interrupt.clone();
+        let mut run = Box::pin(process_llm_stream_with_permit(prepared.params, prepared.turn_lease, permit));
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => { cancel.hard(); run.await; }
+            _ = &mut run => {}
+        }
+    });
+    if let Err(error) = accepted {
+        let _ = record_db.lock().finish_turn(turn_id, kaijutsu_types::now_millis() as i64, "not_started");
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Run one turn through the production startup and wait for it to end.

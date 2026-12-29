@@ -1,10 +1,141 @@
-//! Runtime ownership for lifecycle triggers emitted by the beat scheduler.
+//! Runtime ownership for lifecycle triggers emitted by the beat scheduler
+//! and for trampolining nested RC lifecycles off the parent `LocalSet` stack.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use kaijutsu_types::{PrincipalId, SessionId};
+use kaijutsu_types::{ContextId, ForkKind, PrincipalId, SessionId};
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use crate::{KjCaller, KjDispatcher};
 use super::admission::ContextAdmission;
+
+/// Owned payload for a nested RC lifecycle hop queued onto the `Burst` class.
+pub(crate) struct OwnedRcInvocation {
+    pub verb: String,
+    pub admission: ContextAdmission,
+    pub parent: Option<ContextId>,
+    pub fork_kind: Option<ForkKind>,
+    pub drift: Option<crate::rc::DriftInfo>,
+    pub vars: HashMap<String, String>,
+    pub expect: Option<crate::rc::ExpectedCreate>,
+    pub cancel: CancellationToken,
+}
+
+/// Cancels the child `Burst` RC task if the parent waiter future is dropped
+/// before receiving the settlement receipt, so no orphan script keeps running.
+struct CancelOnDrop {
+    token: CancellationToken,
+    completed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.token.cancel();
+        }
+    }
+}
+
+/// Enqueue a nested RC lifecycle (`rc_depth >= 1`) as a top-level `Burst` task
+/// and await its settlement receipt over a `oneshot`, keeping the `LocalSet`
+/// call stack and future size flat across recursion hops.
+///
+/// Preserves the invoking `KjCaller` verbatim (principal, actor, reviewer,
+/// context, session, `privileged`, `confirmed`, `rc_depth`, `trace`,
+/// `tool_call`, `turn`, `continuation`, `shell_origin`, `shell_deadline`).
+/// Cancellation derives from `caller.cancel.child_token()` and also propagates
+/// `owned.cancel` and pool shutdown; dropping this waiter cancels the child
+/// immediately so it cleans up and settles `rc_runs` with no orphan execution.
+pub(crate) async fn run_trampolined(
+    dispatcher: Arc<KjDispatcher>,
+    owned: OwnedRcInvocation,
+    caller: KjCaller,
+) -> Result<(), String> {
+    let slot = dispatcher.kernel().reserve_burst_slot()?;
+    let verb_for_err = owned.verb.clone();
+    let parent_inv_cancel = owned.cancel.clone();
+    let child_cancel = caller.cancel.child_token();
+    if parent_inv_cancel.is_cancelled() {
+        child_cancel.cancel();
+    }
+
+    let mut child_caller = caller;
+    child_caller.cancel = child_cancel.clone();
+    let mut child_inv = owned;
+    child_inv.cancel = child_cancel.clone();
+
+    let span = tracing::Span::current();
+    let hook_depth = crate::mcp::broker::current_hook_depth();
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let task_cancel = child_cancel.clone();
+    let task_parent_inv_cancel = parent_inv_cancel.clone();
+    slot.spawn(move |stop| {
+        crate::mcp::broker::inherit_hook_depth(
+            hook_depth,
+            async move {
+                // Synchronously propagate pool shutdown or parent invocation
+                // cancellation before entering script discovery, so a drained
+                // trampoline never starts work after cancellation.
+                if stop.is_cancelled() || task_parent_inv_cancel.is_cancelled() {
+                    task_cancel.cancel();
+                }
+                // Forward pool shutdown into the child run without selecting against
+                // kaish cleanup itself (`rc/mod.rs` waits for TERM/grace/KILL).
+                let done = CancellationToken::new();
+                let stop_forward = task_cancel.clone();
+                let done_watch = done.clone();
+                let watcher = tokio::task::spawn_local(async move {
+                    tokio::select! {
+                        _ = stop.cancelled() => stop_forward.cancel(),
+                        _ = done_watch.cancelled() => {}
+                    }
+                });
+                let inv = crate::rc::RcInvocation {
+                    verb: &child_inv.verb,
+                    admission: &child_inv.admission,
+                    parent: child_inv.parent,
+                    fork_kind: child_inv.fork_kind,
+                    drift: child_inv.drift,
+                    vars: child_inv.vars,
+                    cancel: child_inv.cancel,
+                };
+                let result = crate::rc::run_expecting_local(
+                    &dispatcher,
+                    inv,
+                    &child_caller,
+                    child_inv.expect.as_ref(),
+                )
+                .await;
+                done.cancel();
+                let _ = watcher.await;
+                let _ = tx.send(result);
+            }
+            .instrument(span),
+        )
+    })?;
+
+    let mut drop_guard = CancelOnDrop {
+        token: child_cancel.clone(),
+        completed: false,
+    };
+    let result = tokio::select! {
+        biased;
+        res = &mut rx => res,
+        _ = parent_inv_cancel.cancelled(), if !child_cancel.is_cancelled() => {
+            // Wait for the child to finish kaish cleanup and rc_runs settlement
+            // before returning to the parent.
+            child_cancel.cancel();
+            rx.await
+        }
+    };
+    drop_guard.completed = true;
+    match result {
+        Ok(outcome) => outcome,
+        Err(_) => Err(format!(
+            "rc lifecycle {verb_for_err}: nested trampoline task stopped before sending settlement receipt"
+        )),
+    }
+}
 
 /// Queue an already accepted lifecycle with its captured transport variables.
 /// Archive cannot revoke its admission. The runtime signals cancellation and
@@ -55,7 +186,7 @@ pub(crate) async fn fire_done(kernel: &Arc<crate::Kernel>, context: kaijutsu_typ
         tracing::debug!(%context, "no kj dispatcher is wired; the done verb is skipped");
         return;
     };
-    let slot = match kernel.reserve_runtime_slot() {
+    let slot = match kernel.reserve_burst_admitted_slot() {
         Ok(slot) => slot,
         Err(error) => {
             tracing::warn!(%context, "the done verb was not admitted: {error}");
@@ -98,7 +229,7 @@ mod tests {
         }).unwrap();
         ready.await.unwrap();
         let admission = kernel.admit_context(context).unwrap();
-        let slot = kernel.reserve_runtime_slot().unwrap();
+        let slot = kernel.reserve_burst_slot().unwrap();
         submit(dispatcher.clone(), admission, slot, "tick", HashMap::from([("KJ_TICK".into(), "42".into())])).unwrap();
         kernel.kernel_db().lock().archive_context(context).unwrap();
         release.send(()).unwrap();

@@ -1327,9 +1327,30 @@ pub async fn await_delivery_pass(kernel: &Kernel) {
     .expect("the approval worker finishes a delivery pass");
 }
 
-/// Subscribe and snapshot old answers before accepting new delivery. Startup
-/// failure reaches the host; the worker owns cancellation and joined settlement.
-pub(crate) fn start(kernel: &Arc<Kernel>) -> Result<(), String> {
+/// Owned handle for the dedicated supervised approval-delivery task.
+/// Unlike normal work, `run_delivery` is a process-lifetime daemon loop and
+/// holds zero `RuntimePool` permits; shutdown cancels its token and joins this
+/// handle directly.
+pub(crate) struct ApprovalDeliveryHandle {
+    thread_id: std::thread::ThreadId,
+    joined: futures::future::Shared<futures::future::BoxFuture<'static, Result<(), String>>>,
+}
+
+impl ApprovalDeliveryHandle {
+    pub(crate) async fn join(&self) -> Result<(), String> {
+        if self.thread_id == std::thread::current().id() {
+            return Err("approval delivery thread cannot wait for its own shutdown".into());
+        }
+        self.joined.clone().await
+    }
+}
+
+/// Subscribe and snapshot old answers before accepting new delivery. Runs on
+/// its own dedicated supervised thread (`LocalSet` + 16 MiB kaish stack) so it
+/// permanently holds zero `RuntimePool` permits while preserving bounded fair
+/// delivery (`DELIVERY_CAP_PER_SCAN` / `APPROVED_RUN_CAP` / round-robin
+/// `scan_after`).
+pub(crate) fn start(kernel: &Arc<Kernel>) -> Result<ApprovalDeliveryHandle, String> {
     let sub = kernel.ledger_flows().subscribe("ledger.changed");
     // Answers already outstanding belong to callers from the previous lifetime.
     // Never wake that backlog because an unrelated new answer arrives.
@@ -1345,7 +1366,64 @@ pub(crate) fn start(kernel: &Arc<Kernel>) -> Result<(), String> {
         ))
         .map(|answer| answer.request_id).collect();
     let owner = Arc::downgrade(kernel);
-    kernel.spawn_runtime_task(move |stop| run_delivery(owner, sub, woken, stop))
+    let parent_stop = kernel.runtime_worker_shutdown_token().clone();
+    if parent_stop.is_cancelled() {
+        return Err("kernel runtime is shut down".into());
+    }
+    let child_stop = parent_stop.child_token();
+    let (started, ready) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let thread = crate::spawn_kaish_thread("kernel-approval-delivery", move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let message = format!("approval delivery runtime failed to start: {error}");
+                let _ = started.send(Err(message.clone()));
+                parent_stop.cancel();
+                return Err(message);
+            }
+        };
+        let _entered = runtime.enter();
+        let local = tokio::task::LocalSet::new();
+        if started.send(Ok(())).is_err() {
+            return Err("approval delivery startup receiver disappeared".into());
+        }
+        let outcome = local.block_on(&runtime, async move {
+            AssertUnwindSafe(run_delivery(owner, sub, woken, child_stop))
+                .catch_unwind()
+                .await
+        });
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(panic) => {
+                let detail = panic_message(panic.as_ref());
+                tracing::error!("approval delivery task panicked: {detail}");
+                parent_stop.cancel();
+                Err(format!("approval delivery task panicked: {detail}"))
+            }
+        }
+    }).map_err(|error| format!("could not spawn approval delivery thread: {error}"))?;
+    ready.recv().map_err(|_| "approval delivery thread stopped during startup".to_string())??;
+    let thread_id = thread.thread().id();
+    let joined = async move {
+        tokio::task::spawn_blocking(move || {
+            thread.join().map_err(|_| "approval delivery thread panicked".to_string())?
+        })
+        .await
+        .map_err(|error| format!("approval delivery join failed: {error}"))?
+    }
+    .boxed()
+    .shared();
+    Ok(ApprovalDeliveryHandle { thread_id, joined })
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
 }
 
 enum ApprovedDelivery {
@@ -1486,8 +1564,14 @@ async fn run_delivery(
         let mut delivered_this_scan = ready.len();
         for source in ready {
             if stop.is_cancelled() { break; }
-            if let Err(error) = super::completion_notice::deliver(kernel, &source, &stop).await {
-                tracing::error!(?source, %error, "completion delivery failed; retaining its owner");
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                result = super::completion_notice::deliver(kernel, &source, &stop) => {
+                    if let Err(error) = result {
+                        tracing::error!(?source, %error, "completion delivery failed; retaining its owner");
+                    }
+                }
             }
         }
         // The event carries only a generation; the ledger is the
@@ -4060,5 +4144,29 @@ mod resumed_outcome_log_tests {
             matches!(action, ExecAction::Tell(ref seed) if seed.contains("approved and ran")),
             "Origin::Hook ask recorded with action_kind='mcp_call' must execute, got {action:?}"
         );
+    }
+
+    /// Wave 4A: `approval_resume::run_delivery` is a process-lifetime daemon
+    /// loop and runs on its own dedicated supervised task, holding zero
+    /// `RuntimePool` permits across all three classes.
+    #[tokio::test]
+    async fn approval_delivery_holds_zero_runtime_pool_permits() {
+        let kernel = Arc::new(Kernel::new_ephemeral_with_threads("delivery-zero-permits", 1).await);
+        kernel.start_approval_delivery().unwrap();
+        let depths = kernel.runtime_queue_depths();
+        assert_eq!(depths.turn.reserved, 0, "approval delivery must hold zero Turn permits");
+        assert_eq!(depths.burst.reserved, 0, "approval delivery must hold zero Burst permits");
+        assert_eq!(depths.background.reserved, 0, "approval delivery must hold zero Background permits");
+        let held: Result<Vec<_>, _> = (0..crate::runtime::worker::BURST_ADMISSION_CAPACITY)
+            .map(|_| kernel.reserve_runtime_slot())
+            .collect();
+        assert!(
+            held.is_ok(),
+            "approval delivery must hold zero RuntimePool permits, so all {} Burst slots stay free: {:?}",
+            crate::runtime::worker::BURST_ADMISSION_CAPACITY,
+            held.err()
+        );
+        drop(held);
+        kernel.shutdown_runtime_worker().await.unwrap();
     }
 }

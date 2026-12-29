@@ -688,7 +688,7 @@ pub async fn submit(
     }
     // The slot, the admission and the lease come before the input, so a
     // refusal leaves no block (`docs/time.md`, rule 1).
-    let slot = kernel.reserve_runtime_slot()?;
+    let slot = kernel.reserve_turn_slot()?;
     let admission = kernel.admit_context(child)?;
     let lease = {
         let _db = kernel.kernel_db().lock();

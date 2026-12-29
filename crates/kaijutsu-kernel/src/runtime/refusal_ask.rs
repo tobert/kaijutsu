@@ -128,7 +128,7 @@ impl Kernel {
             return Ok(());
         }
         let reserved = if allowed {
-            self.reserve_runtime_slot().and_then(|slot| self.admit_context(context).map(|admission| (slot, admission)))
+            self.reserve_turn_slot().and_then(|slot| self.admit_context(context).map(|admission| (slot, admission)))
         } else {
             Err("a deny resumes nothing".into())
         };

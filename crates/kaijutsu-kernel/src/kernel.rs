@@ -299,9 +299,11 @@ pub struct Kernel {
     turn_state: Arc<crate::runtime::turn_state::TurnState>,
     /// Model turns waiting on their own asks.
     held_asks: crate::runtime::held_asks::HeldAsks,
-    /// Worker pool for commands, model turns, rc lifecycles, and approval delivery.
+    /// Class-split worker pool for model turns, latency-critical bursts, and
+    /// sheddable background work.
     runtime_pool: Result<crate::runtime::worker::RuntimePool, String>,
-    approval_delivery: OnceLock<Result<(), String>>,
+    /// Dedicated supervised approval-delivery task (holds zero pool permits).
+    approval_delivery: OnceLock<Result<crate::runtime::approval_resume::ApprovalDeliveryHandle, String>>,
     /// Pool-wide cancellation token; every runtime task holds a child.
     runtime_worker_shutdown: tokio_util::sync::CancellationToken,
     /// Bound Claude Code peer inbox installed by the server at startup.
@@ -810,49 +812,128 @@ impl Kernel {
         &self.rc_settlements
     }
 
-    /// Admit a task to the worker pool. Work submitted from a pool thread runs
-    /// on that same thread. Shutdown cancels its token and joins the task; each
-    /// owner must finish its settlement before returning.
+    pub(crate) fn runtime_worker_shutdown_token(&self) -> &tokio_util::sync::CancellationToken {
+        &self.runtime_worker_shutdown
+    }
+
+    /// Admit a `Burst` task to the worker pool. Work submitted from a pool
+    /// thread runs as a fresh top-level task on that same thread. Shutdown
+    /// cancels its token and joins the task; each owner must finish its
+    /// settlement before returning.
     pub(crate) fn spawn_runtime_task<F, W>(&self, work: W) -> Result<(), String>
     where F: std::future::Future<Output = ()> + 'static, W: FnOnce(tokio_util::sync::CancellationToken) -> F + Send + 'static {
         self.runtime_pool.as_ref().map_err(Clone::clone)?.submit(work)
     }
 
-    /// Reserve a slot in the worker pool before writing durable state ahead of
-    /// spawning work. Fails immediately when full.
+    /// Admit a long-lived `Turn` task to the worker pool.
+    #[allow(dead_code)]
+    pub(crate) fn spawn_turn_task<F, W>(&self, work: W) -> Result<(), String>
+    where F: std::future::Future<Output = ()> + 'static, W: FnOnce(tokio_util::sync::CancellationToken) -> F + Send + 'static {
+        self.reserve_turn_slot()?.spawn(work)
+    }
+
+    /// Admit a sheddable `Background` task to the worker pool.
+    #[allow(dead_code)]
+    pub(crate) fn spawn_background_task<F, W>(&self, work: W) -> Result<(), String>
+    where F: std::future::Future<Output = ()> + 'static, W: FnOnce(tokio_util::sync::CancellationToken) -> F + Send + 'static {
+        self.runtime_pool.as_ref().map_err(Clone::clone)?.spawn_background(work)
+    }
+
+    /// Reserve a default (`Burst`) slot in the worker pool before writing
+    /// durable state ahead of spawning work. Fails immediately when full.
     pub fn reserve_runtime_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
-        self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve()
+        self.reserve_burst_slot()
     }
 
-    /// Reserve a top-level counted slot in the worker pool even when called
-    /// from inside a pool thread, for detached background tasks that no parent
-    /// turn awaits.
-    pub(crate) fn reserve_admitted_runtime_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
-        self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve_admitted()
+    /// Reserve a `Turn` slot for long-lived model inference.
+    pub fn reserve_turn_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
+        self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve_turn()
     }
 
-    /// Occupy all worker pool threads and reservations for tests so subsequent
-    /// admissions fail immediately. Drop or send on the returned senders to release.
+    /// Reserve a `Burst` slot for latency-critical short work (`tick`,
+    /// `rotate`, `done`, hooks, nested RC trampolines, foreground `kj`).
+    pub fn reserve_burst_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
+        self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve_burst()
+    }
+
+    /// Reserve a top-level counted `Burst` slot even when called from inside a
+    /// pool thread, for detached burst work (such as `fire_done`) that no parent
+    /// task awaits.
+    pub(crate) fn reserve_burst_admitted_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
+        self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve_admitted(crate::runtime::PoolClass::Burst)
+    }
+
+    /// Reserve a `Background` slot for sheddable work (`reviewer_wake`,
+    /// glossing, indexing/GC passes).
+    pub fn reserve_background_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
+        self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve_background()
+    }
+
+    /// Reserve a top-level counted `Background` slot even when called from
+    /// inside a pool thread, for detached background tasks that no parent turn
+    /// awaits.
+    pub(crate) fn reserve_background_admitted_slot(&self) -> Result<crate::runtime::RuntimeSlot, String> {
+        self.runtime_pool.as_ref().map_err(Clone::clone)?.reserve_admitted(crate::runtime::PoolClass::Background)
+    }
+
+    /// Zero-lock snapshot of per-class pool queue depths, active counts,
+    /// total dispatches, and capacity refusals (for `SystemWeather`).
+    pub fn runtime_queue_depths(&self) -> crate::runtime::PoolQueueDepths {
+        self.runtime_pool
+            .as_ref()
+            .map(crate::runtime::worker::RuntimePool::queue_depths)
+            .unwrap_or_default()
+    }
+
+    /// Occupy all worker pool threads and class reservations for tests so
+    /// subsequent admissions fail immediately. Drop or send on the returned
+    /// senders to release.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn fill_runtime_pool_for_test(&self) -> Vec<std::sync::mpsc::Sender<()>> {
         let mut releases = Vec::new();
-        for _ in 0..self.runtime_threads() {
+        let threads = self.runtime_threads();
+        let burst_reserved = usize::from(threads >= 2);
+        // Park the reserved Burst thread(s) with Burst tasks and the general
+        // threads with Turn tasks (matching `dispatch_class` confinement).
+        let burst_parks = if threads == 0 { 0 } else { burst_reserved.max(1) };
+        for _ in 0..burst_parks {
             let (entered, ready) = tokio::sync::oneshot::channel();
             let (release, held) = std::sync::mpsc::channel::<()>();
             self.spawn_runtime_task(move |_| async move {
                 entered.send(()).unwrap();
                 let _ = held.recv();
-            }).expect("the worker pool must accept a parking task");
-            ready.await.expect("a parking task must reach its thread");
+            }).expect("the worker pool must accept a burst parking task");
+            ready.await.expect("a burst parking task must reach its thread");
             releases.push(release);
         }
-        // Drain remaining queue capacity (depends on long-lived occupants like approval delivery).
-        loop {
+        for _ in burst_parks..threads {
+            let (entered, ready) = tokio::sync::oneshot::channel();
             let (release, held) = std::sync::mpsc::channel::<()>();
-            if self.spawn_runtime_task(move |_| async move { let _ = held.recv(); }).is_err() {
-                break;
-            }
+            self.spawn_turn_task(move |_| async move {
+                entered.send(()).unwrap();
+                let _ = held.recv();
+            }).expect("the worker pool must accept a turn parking task");
+            ready.await.expect("a turn parking task must reach its thread");
             releases.push(release);
+        }
+        // Drain remaining Burst, Turn, and Background admission capacities.
+        for class in [
+            crate::runtime::PoolClass::Burst,
+            crate::runtime::PoolClass::Turn,
+            crate::runtime::PoolClass::Background,
+        ] {
+            loop {
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let res = self.runtime_pool
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|pool| pool.reserve_admitted(class))
+                    .and_then(|slot| slot.spawn(move |_| async move { let _ = held.recv(); }));
+                if res.is_err() {
+                    break;
+                }
+                releases.push(release);
+            }
         }
         releases
     }
@@ -862,13 +943,18 @@ impl Kernel {
         self.runtime_pool.as_ref().map(|pool| pool.worker_threads()).unwrap_or(0)
     }
 
-    /// Start the singleton approval-delivery subscription on the worker pool.
+    /// Start the singleton approval-delivery task on its own dedicated
+    /// supervised thread (holding zero `RuntimePool` permits).
     /// `run_delivery`'s unlocked state relies on only one delivery task existing.
     pub fn start_approval_delivery(self: &Arc<Self>) -> Result<(), String> {
         if self.runtime_worker_shutdown.is_cancelled() {
             return Err("kernel runtime is shut down".into());
         }
-        self.approval_delivery.get_or_init(|| crate::runtime::approval_resume::start(self)).clone()
+        self.approval_delivery
+            .get_or_init(|| crate::runtime::approval_resume::start(self))
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
     }
 
     /// Signal commands, model turns, and approval delivery to stop before the
@@ -882,6 +968,13 @@ impl Kernel {
     /// every pool thread.
     pub async fn shutdown_runtime_worker(&self) -> Result<(), String> {
         self.stop_runtime_worker();
+        let _ = self.approval_delivery.set(Err("kernel runtime is shut down".into()));
+        let delivery_joined = match self.approval_delivery.get() {
+            Some(Ok(handle)) => handle.join().await,
+            // Startup refusal was already returned from `start_approval_delivery`,
+            // and no delivery thread exists to join.
+            Some(Err(_)) | None => Ok(()),
+        };
         let joined = match &self.runtime_pool {
             Ok(pool) => pool.join().await,
             Err(error) => Err(error.clone()),
@@ -890,6 +983,7 @@ impl Kernel {
         let rc_retried = self.rc_settlements.retry_pending();
         let mut failures = self.shell_operations().retention_failures();
         failures.extend(self.rc_settlements.unresolved_failures());
+        if let Err(error) = delivery_joined { failures.push(error); }
         if let Err(error) = joined { failures.push(error); }
         if let Err(error) = retried { failures.push(error); }
         if let Err(error) = rc_retried { failures.push(error); }
