@@ -2574,10 +2574,8 @@ mod input_authority {
                 for words in bootstrap_verbs(&rig, None) {
                     said(agent.execute_kj_quiet(rig.console, &words).await);
                 }
-                // Past the caller's gate: the kernel then finds carol's fixture console has no
-                // block document, which is not the gate's "context not found".
-                let past = said(agent.execute_kj_quiet(carol_console, &argv(&["character", "show", common::PERFORMER])).await);
-                assert!(past.contains("not materialized"), "the gate let the call through: {past}");
+                let show = argv(&["character", "show", common::PERFORMER]);
+                assert_eq!(agent.execute_kj_quiet(carol_console, &show).await.expect("carol's console").exit_code, 0);
             });
         }
 
