@@ -1920,3 +1920,12 @@ Merged 5-wave `main` (`ff35d2507`) verified green: `kaijutsu-wire` 17/17,
 - **Only an `audio` key opens `kaijutsu-audio`.** The handshake had an exception
   that let a `user` key bound to an audio character in beside the role table.
 - **The retired `xr-cmd/1` JSON parser and the ordinal compactor are gone.**
+- **The journal replay code is gone.** The kernel loads documents from rows
+  only. It refuses a document that still has journal data and no rows, and one
+  whose legacy tables cannot be queried.
+- **Deploying it found three bugs the suites had missed.** After a restart, a
+  `kj` verb failed in any context nothing had loaded yet, because accessors
+  looked only in memory; they now load the document. A context with `exec` was
+  judged with the host's `PATH` and checked before the run without it, so every
+  command a judge allowed was refused. A resource change that arrived while the
+  previous one was being read was never read.
