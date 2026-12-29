@@ -1744,3 +1744,94 @@ Completed `docs/storage.md` Steps 5–10 on `wave1-1e`:
   `kaijutsu-server cleanup-storage` (`KernelLock` + verified sealed backup check
   via `VACUUM INTO` or `--backup`, orphan unreferenced `File` document deletion,
   and `VACUUM`).
+
+## Wave 2: Protocol v2 and SSH subsystem split (December 28)
+
+Replaced monolithic `kaijutsu.capnp` with dedicated Protocol v2 Cap'n Proto
+schemas (`common.capnp`, `ui.capnp`, `console.capnp`, `control.capnp`,
+`audio.capnp`, `video.capnp`, `xr.capnp`) gated at SSH handshake and re-checked
+for live standing on open channels:
+
+- **Console, control, and UI isolation:** `kaijutsu-console` admits only live
+  `KeyRole::User` root keys; `Console.replExec` returns typed
+  `ReplExecOutcome::Refused`; `UiKernel.executeKj` and `UiKernel.shellExecute`
+  refuse console-only verbs (`planned_console_only_kj` and
+  `Invocation.deny_console_only_verbs`). `kaijutsu-control` carries ledger
+  review and `Control.bindSession` (validating live `User | Agent | Device`
+  roles and returning real `created` status). `AuthDb::migrate_wave2_if_needed`
+  rebuilds `KeyRole` transactionally and runs `pragma_foreign_key_check` before
+  `COMMIT`.
+- **Audio, video, and XR namespaces:** `KeyRole::Audio` stays barred from
+  `kaijutsu-ui` and connects via audio-rig mode using symlink-rejecting
+  `readAudioConfig`/`listMidiProfiles` and `admit_audio_capture`; `CaptureBatch::parse`
+  enforces `i64::MAX` timestamp bounds; UI and Audio subscriptions use disjoint
+  `SubscriptionKind` abort namespaces with paired MIDI teardown;
+  `RPC_INVENTORY` is verified bidirectionally against parsed `.capnp` files.
+  `kaijutsu-xr` runs live through `XrRegistry` with authorized recipient
+  routing, single active attachment per channel, queue+reply timeouts, issued
+  choice-cue validation/consumption, and a single authoritative
+  `HeadsetCommandGate` owned by the render loop.
+
+## Wave 3A & 3B: Unified `VERB_MATRIX`, tool-call guardians, `scout`, and `steward` (December 28)
+
+- **Wave 3A (`11d4c39ff`):** Replaced scattered authorization tables
+  (`kj/house.rs` and the unregistered `steward_config.rs` prototype) with one
+  bijective `VERB_MATRIX` (`kj/matrix.rs`, 294 leaves after retiring `xr mic`)
+  and a 5-step pipeline in `kj/mod.rs`. Enforced `CallerScope` (including
+  `GovernedTarget(Configure)` on `context set --env/--cwd/--guardian`,
+  `ContextFree` on `context info/switch`, `PersonDirect` requiring
+  `is_direct_request()`, DB-fault-preserving `EnrolledOrOwn`, lineage-scoped
+  live roots, atomic `context create --isolated`, exact-ID session recovery,
+  and `kj synth` routing through `check_matrix_gate`). Enabled human-only
+  `steward` inert model tuning (`optional = ["catalog"]` + post-write
+  `gate.toml` re-check with rollback) alongside `scout`, `steward-audit`, and
+  `musician` templates.
+- **Wave 3B (`a5514a5c3`):** Routed every tool call — external, cross-context,
+  ACP sidecar, and `builtin.file:{edit,write}` — through a uniform pre-dispatch
+  `JudgedAction::ToolCall` seam before touching disk or external targets. Added
+  `council_decisions.advisory` (0/1 `CHECK` on fresh DBs, triggers on migrated
+  DBs) filtered out of bump streaks (`d.advisory = 0`). Ordinary in-workspace
+  file edits check learned denials, execute immediately, and run bounded
+  advisory review on `RuntimePool`'s `Background` class (8 global, 2 active per
+  context with drop-evicted map counts), forcing `JudgeMode::Gatekeeper` and
+  concealing private/isolated alarm details (failing closed on lookup errors).
+  Sensitive paths, symlink escapes/loops, remote `kaishd` escapes, and explicit
+  `gate.toml` `ask` run synchronously (`force_human = true`). Bound
+  `reviewed_rel_cwd` and `reviewed_local_path` onto `CallContext`, enforced
+  `nlink == 1` before truncation in `kaishd::write_bytes_confined`, ran
+  `PreCall` hooks before sync guardian calls, and redeemed one-time `Allow`
+  decisions in `kaijutsu-acp`.
+
+## Wave 4A–4C: Class-split `RuntimePool`, RC trampoline, and `beat-materializer` offload (December 28)
+
+- **Wave 4A+4B (`abcf08a1b`):** Split `RuntimePool` into bounded `Turn`,
+  `Burst`, and `Background` lanes with a reserved `Burst` thread when
+  `threads >= 2` (confining `PoolClass::Burst` to `0..burst_reserved`). Held
+  `Turn` (and `Background` for `reviewer_wake`) admission permits across the
+  full streaming turn via `prepare_admitted_turn` and `process_llm_stream_with_permit`,
+  releasing the finishing turn's `SlotPermit` before `wake_undelivered_input`
+  for 32/32 handoff. Moved detached turn starters onto `reserve_turn_slot()`
+  and `fire_done` onto `reserve_burst_admitted_slot()`. Stored
+  `WeakThreadHandle` in local slots, incremented `dispatched_total` at actual
+  worker dispatch, added `run_supervisor` startup handshake, trampolined nested
+  RC runs with `ContextAdmission::share()` + span/`HOOK_DEPTH`/cancellation
+  propagation, and moved approval delivery off-pool with `OnceLock` shutdown
+  closure and cancel-aware `completion_notice::deliver`.
+- **Wave 4C (`3c57efa9c`):** Bounded and `ContentHash`-refcounted
+  `hyoushigi::Timeline` (`committed_base`/`failure_base`, ordered
+  `MaterializeAck::{Partial, Complete, Skipped}`, `2 * retention` hard ceiling
+  with recovery and `AlreadyAcked`-skipping suffix application,
+  `cell_skipped` exclusion from `UseLastGood`, and `last_good_by_performer`
+  surviving >256 repeat copies). Offloaded materialization, derivation, CAS, and
+  DB writes to a dedicated `"beat-materializer"` thread with `blocking_send`
+  completions, `Kernel::stop_beat_scheduler()` shutdown join, monotonic
+  `track_gen`/`persist_gen`/`attach_gen`/`play_gen` guards, bounded
+  `BeatIngress` (`BeatSendError::{NotWired, Full, Closed}`), honest
+  `list_tracks_snapshot` error propagation, `get_block_snapshot_if_loaded` on
+  `ModelOutput::compute_basis`, deferred admission with `rotate` refusal
+  recovery, eager RAM-CAS `$HEARD` updates, and `kaijutsu.beat.*` telemetry
+  counters.
+
+Merged 5-wave `main` (`ff35d2507`) verified green: `kaijutsu-wire` 17/17,
+`kaijutsu-kernel` targeted 119/119, `kaijutsu-server --lib` 154/154,
+`cli_keyring` 16/16, `rpc_admission_wire` 26/26 (332/332 total).

@@ -9,8 +9,11 @@ rules into their owning documents (`AGENTS.md`, [`rings.md`](rings.md),
 
 This plan sequences the remaining architecture waves after Wave 1 (admission
 fixes, staged `RpcGate`, universal `authority.toml`, out-of-kernel
-`kaijutsu-kaishd`, and [`storage.md`](storage.md) Steps 5–10) shipped to
-`main`.
+`kaijutsu-kaishd`, and [`storage.md`](storage.md) Steps 5–10), Wave 2
+(Protocol v2 SSH subsystem split), Wave 3 (unified `VERB_MATRIX`, pre-dispatch
+tool-call guardians, `scout`, and audited `steward`), and Wave 4A–4C
+(class-split `RuntimePool`, caller-preserving RC trampoline, bounded refcounted
+`hyoushigi::Timeline`, and `beat-materializer` offload) shipped to `main`.
 
 ## Architectural thesis: conservation laws plus a composable interior
 
@@ -57,102 +60,35 @@ role sharpens: enforce hard, uniform conservation laws at the outer rings
 
 ## Ordered execution waves
 
-Wave 1 has shipped to `main`. Waves 2–6 unlock the protocol v2 subsystem split,
-unified `kj` matrix, runtime/artifact hardening, and cross-kernel labs.
+Waves 1–3 and 4A–4C have shipped to `main`. Remaining work is Wave 4D
+(revision-scoped artifacts and CAS GC), Wave 5 (opposed-mirrors cross-kernel
+labs), and Wave 6 (operational weather and ambient presence).
 
-### Wave 2 — Protocol v2 reset and SSH subsystem split
+### Wave 4D — Revision-scoped artifacts, uniform CAS byte authorization, and pin-safe GC
 
-Drop historical `kaijutsu.capnp` baggage and split privilege domains onto
-dedicated SSH subsystems ([`ssh-subsystems.md`](ssh-subsystems.md)).
-
-- Extract `kaijutsu-console` (`console.capnp`, handshake-gated strictly to
-  `KeyRole::User` root keys so agent keys cannot even open the channel) and
-  `kaijutsu-control` (`control.capnp`, carrying `T4` ledger queue/`decideAsk`,
-  automatic `mcp-<owner>` session binding, and control-surface devices such as
-  a Stream Deck).
-- Keep media and spatial namespaces separate: `kaijutsu-audio` (`audio.capnp`,
-  verified live `audio/<host>` identity), reserved `kaijutsu-video`
-  (`video.capnp`), and `kaijutsu-xr` (`xr.capnp`, enrolled headset
-  `KeyRole::Device` keys once live headset consumption replaces
-  durable-block-only `kj xr`).
-- Rename the lean interactive surface to `kaijutsu-ui` (`ui.capnp`); ensure
-  mismatched `WIRE_VERSION` refuses explicitly and transition aliases never
-  restore removed privileges.
-
-**Done when:** `kaijutsu-console` rejects non-`user` keys at SSH handshake;
-`kaijutsu-control` handles ledger review and `mcp-<owner>` binding cleanly;
-`audio`, `video`, and `xr` live in separate namespaces; `kaijutsu-ui` carries
-interactive UI views only.
-
-### Wave 3 — Unified declarative `kj` matrix, pre-dispatch tool-call guardians, `scout`, and audited `steward`
-
-Consolidate `kj` dispatch authorization into one table, classify every broker
-and sidecar tool call once before dispatch (focused on accidental leakage and
-composable Markdown policy without auto-releasing held content), ship the
-defensive `scout` archetype, and enable guarded human-only `steward` tuning.
-Details live in [`verb-matrix.md`](verb-matrix.md) and
-[`rings.md`](rings.md#universal-tool-call-guardians-accidental-leakage-and-flexible-policy).
-
-- Replace `kj/house.rs`, `kj/person.rs` (`refusal_before_the_ask`),
-  `kj/effect.rs` (`QUIET_READS`), and `kj/mod.rs` (`destroy_refusal`) with
-  `crates/kaijutsu-kernel/src/kj/matrix.rs` (`VERB_MATRIX`) and the 5-step
-  dispatch pipeline, keeping `House` entry-only and retaining typed `Classify`
-  and resolved-object checks.
-- Enforce the 5 verification invariants (4 `clap` reflection checks plus
-  `behavioral_outcome_equivalence` across callers, flags, aliases, and
-  denials).
-- Fix `kj transport list` reachability, `claude` subagent
-  `kj session attach --subagent`, and uniform `CallerScope` enforcement on
-  worker verbs.
-- Classify every broker (`builtin.*`, `external.*`, `context.<hex>.*`) and ACP
-  sidecar (`kj session gate-tool`) call once before dispatch, keeping hard
-  denials and person holds (`Origin::Drift`, `Origin::Board`, durable
-  console-assist dismissals) final. Bind CAS `council_evidence` to the actual
-  destination and canonical arguments.
-- Ship the defensive read-only `scout` character archetype (reporting findings
-  via `done` rather than `kj drift push`, inspecting untrusted repos ahead of
-  `coder` under `kaishd` `Profile::ReadOnly` with outbound `leaks` and inbound
-  `hijacked` guardian rules), enable human-only `steward` inert config tuning
-  paired with periodic `reviewer`/`scout` portal audits, and ship reusable
-  `musician` chair/skill templates as pure data files.
-
-**Done when:** Adding a `kj` verb or flag without classifying it fails
-`cargo test`; behavioral equivalence holds across representative callers;
-unhooked broker and sidecar tool calls pass the shared pre-dispatch policy
-without auto-releasing held content; `scout` runs read-only forward
-reconnaissance with zero Rust changes; `steward` tunes inert non-guardian model
-defaults under human-only input and portal audits.
-
-### Wave 4 — Re-entrant runtime split, caller-preserving RC trampoline, beat offload, and revision-scoped CAS
-
-Keep long recursive loops from starving short coordination bursts, real-time
-clocks, or storage. Details live in
+Implement [`artifacts.md`](artifacts.md) slice 1 so private artifact revisions
+cannot be read by raw CAS digest across scopes and GC respects all live pins.
+Details live in [`artifacts.md`](artifacts.md) and
 [`runtime-and-metabolism.md`](runtime-and-metabolism.md).
 
-- Move `approval_resume::run_delivery` out of pool admission while preserving
-  bounded fair delivery and `worker.rs:335-374` re-entry, and split
-  `RuntimePool` into `Turn`, `Burst`, and `Background` classes.
-- Trampoline nested RC lifecycles (`rotate` invoking `fork` and `attach`)
-  through `rc_lifecycle::submit` and `rc_runs` settlement, preserving the
-  invoking `KjCaller`, cancellation token, and `Invocation.rc_depth`.
-- Move `materialize_committed`, CAS I/O, `AbcToMidiDeriver`, `$HEARD`
-  snapshots, and `beat.rs` → `admission.rs` `KernelDb` locks off
-  `beat-scheduler`'s `current_thread` loop; keep a bounded 8-phrase `$HEARD`
-  ring and cached performer id per track.
-- Add `committed_base` and `failure_base` offsets to `hyoushigi::Timeline`,
-  pinning RAM-only `Timeline.cas` bytes until ordered materialization
-  acknowledgments (including partial siblings) confirm.
-- Implement [`artifacts.md`](artifacts.md) revision-scoped access (`revision ×
-  reader × operation`, private by default, explicit this-revision and forward
-  shares, scopes as grant presets, independent ask/`Keep` pins) uniformly across
-  `kj`, `/v/cas`, SFTP, RPC `Vfs`, caches, and exports, plus pin-safe
-  `kj cas gc --dry-run` and `cas_reads` compaction.
+- Add `KernelDb` tables/migration for `artifacts`, `artifact_revisions`
+  (`artifact:<id>`, `artifact:<id>@<n>`), `artifact_origins`,
+  `artifact_grants` (private by default; `this_revision` vs. `follow`
+  forward-only shares; presets `context`, `supervisor_tree`, `track`,
+  `collection`, `house`), and `artifact_pins` (`keep`/`release`).
+- Route byte authorization through one `(revision_or_hash, reader, operation)`
+  helper across `kj artifact`, `kj cas`, `/v/cas/<hash>`, SFTP, `ui.capnp`
+  `Vfs`, `audio.capnp` `readAudioConfig` `/v/cas/**`, `kaishd` `readArtifact`,
+  block media hydration, listings/logs, and exports. Private artifact hashes
+  are never readable by raw digest outside granted scopes (`OwnerUserKey` may
+  audit; legacy non-artifact CAS blobs keep `house`/`reads_cas` behavior).
+- Ship `kj artifact put|get|info|list|update|history|restore|share|revoke|keep|release`
+  plus pin-safe `kj cas gc [--dry-run]` and 7-day `cas_reads` hourly rollup
+  compaction, all registered in `VERB_MATRIX` (`kj/matrix.rs`).
 
-**Done when:** Saturating all `Turn` slots never drops a `tick` or `done`
-lifecycle and parents awaiting children never deadlock; nested RC verbs execute
-flat with preserved caller/cancellation; a slow disk write or SQLite checkpoint
-never stalls `beat-scheduler`; private artifact revisions cannot be read by raw
-hash across scopes; CAS GC respects all aliases, pins, and concurrent writes.
+**Done when:** Private artifact revisions cannot be read by raw hash across
+scopes; every artifact verb is registered bijectively in `VERB_MATRIX`; CAS GC
+respects all aliases, pins, and concurrent writes.
 
 ### Wave 5 — Opposed-mirrors cross-linked kernels
 
@@ -195,11 +131,12 @@ context metadata or adding load to the beat thread.
 
 ## Current status
 
-Wave 1 (tracks 1A–1E) is merged to `main`; Waves 2–6 are next. Historical note:
-`docs/instrument-design.md` was retired into `AGENTS.md` and
+Waves 1–3 and 4A–4C are merged to `main`; Waves 4D, 5, and 6 are next.
+Historical note: `docs/instrument-design.md` was retired into `AGENTS.md` and
 [`rings.md`](rings.md); confirmed decisions include automatic `mcp-<owner>`
 session binding with `private-*` / `isolated-*` filtering, `kaijutsu-control`
 alongside separate `audio`/`video`/`xr` namespaces, pre-dispatch tool-call
-guardians aimed at accidental leakage and composable policy, defensive `scout`,
-human-only tuned `steward` with periodic portal audits, and splitting Wave 5
-(opposed mirrors) from Wave 6 (operational weather).
+guardians aimed at accidental leakage and composable policy (including advisory
+post-dispatch checks for ordinary in-workspace `builtin.file:{edit,write}`),
+defensive `scout`, human-only tuned `steward` with periodic portal audits, and
+splitting Wave 5 (opposed mirrors) from Wave 6 (operational weather).
