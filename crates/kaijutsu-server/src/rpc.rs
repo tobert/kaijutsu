@@ -4679,7 +4679,7 @@ impl audio_capnp::audio::Server for AudioImpl {
         let span = extract_rpc_trace(pry!(params.get()).get_trace(), "list_tracks");
         Promise::from_future(
             async move {
-                gate.admit_rig_or_owner("listTracks")?;
+                gate.admit_rig("listTracks")?;
                 let (hidden, tracks) = {
                     let guard = gate.admit_global_read();
                     let hidden = guard.hidden_contexts()?;
@@ -4741,7 +4741,7 @@ impl audio_capnp::audio::Server for AudioImpl {
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "report_clock_estimate").entered();
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-        let guard = pry!(self.gate.admit_clock_estimate(context_id, "reportClockEstimate"));
+        let guard = pry!(self.gate.admit_rig("reportClockEstimate"));
         let beat = p.get_beat();
         let tempo_bps = p.get_tempo_bps();
         let epoch_ns = p.get_epoch_ns();
@@ -4759,7 +4759,7 @@ impl audio_capnp::audio::Server for AudioImpl {
 
         let p = pry!(params.get());
         let _trace_guard = extract_rpc_trace(p.get_trace(), "report_midi_presence").entered();
-        let guard = pry!(self.gate.admit_rig_or_owner("reportMidiPresence"));
+        let guard = pry!(self.gate.admit_rig("reportMidiPresence"));
         let device = pry!(pry!(p.get_device()).to_str()).to_string();
         let present = p.get_present();
         let backend = pry!(pry!(p.get_backend()).to_str()).to_string();
@@ -4866,8 +4866,7 @@ impl audio_capnp::audio::Server for AudioImpl {
                                 None => break,
                             },
                         };
-                        let standing_ok = (reader.is_audio_key() || reader.is_user_key())
-                            && crate::rpc_admission::is_live_audio_node_principal(&kernel_db, principal);
+                        let standing_ok = crate::rpc_admission::is_live_rig(&reader, &kernel_db, principal);
                         if !standing_ok {
                             let _ = request
                                 .reply
@@ -4917,7 +4916,7 @@ impl audio_capnp::audio::Server for AudioImpl {
         let p = pry!(params.get());
         let callback = pry!(p.get_callback());
         let instance = pry!(pry!(p.get_instance()).to_str()).to_owned();
-        let guard = pry!(self.gate.admit_rig_or_owner("subscribeAudioEvents"));
+        let guard = pry!(self.gate.admit_rig("subscribeAudioEvents"));
         let (mut cue_sub, mut beat_sub) = guard.subscribe_audio_timing_streams();
         let kernel_id = guard.kernel_id();
         let kernel = guard.kernel_arc();
@@ -4963,8 +4962,7 @@ impl audio_capnp::audio::Server for AudioImpl {
                     }
                     Some(FlowRecv::Message(msg)) => msg,
                 };
-                let standing_ok = (reader.is_audio_key() || reader.is_user_key())
-                    && crate::rpc_admission::is_live_audio_node_principal(&kernel_db, principal);
+                let standing_ok = crate::rpc_admission::is_live_rig(&reader, &kernel_db, principal);
                 if !standing_ok {
                     disconnect.cancel("audio rig standing revoked");
                     break;
@@ -5034,7 +5032,7 @@ impl audio_capnp::audio::Server for AudioImpl {
         let p = pry!(params.get());
         let span = extract_rpc_trace(p.get_trace(), "read_audio_config");
         let path = pry!(pry!(p.get_path()).to_str()).to_owned();
-        let guard = pry!(self.gate.admit_rig_or_owner("readAudioConfig"));
+        let guard = pry!(self.gate.admit_rig("readAudioConfig"));
         Promise::from_future(
             async move {
                 match guard.read_audio_config(&path).await {
@@ -5060,7 +5058,7 @@ impl audio_capnp::audio::Server for AudioImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let span = extract_rpc_trace(p.get_trace(), "list_midi_profiles");
-        let guard = pry!(self.gate.admit_rig_or_owner("listMidiProfiles"));
+        let guard = pry!(self.gate.admit_rig("listMidiProfiles"));
         Promise::from_future(
             async move {
                 let profiles = guard.list_midi_profiles().await?;

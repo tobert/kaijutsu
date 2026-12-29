@@ -428,8 +428,8 @@ fn a_client_without_on_editor_open_keeps_its_subscription() {
 #[test]
 fn an_audio_node_name_must_have_the_audio_host_shape() {
     run_local(|| async {
-        // Each character is named exactly what it attaches as, so only the
-        // shape can refuse it.
+        // Each character is named exactly what it attaches as. The `audio/...`
+        // names hold an audio key, so only the shape can refuse them.
         let w = world(&[
             Extra { name: "bare", character: Some("ember"), retired: false },
             Extra { name: "deep", character: Some("audio/a/b"), retired: false },

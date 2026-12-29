@@ -32,7 +32,6 @@ use kaijutsu_types::{
     ContextId, SSH_KAISHD_SUBSYSTEM, SSH_UI_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM,
     SSH_XR_SUBSYSTEM, SessionId,
 };
-use russh::ChannelMsg;
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -450,16 +449,10 @@ fn ok_outcome(stdout: &str, cwd: &str) -> RunOutcome {
 
 async fn refused(config: SshConfig, subsystem: &str) {
     let mut ssh = SshClient::new(config);
-    let mut channel = ssh
-        .connect_subsystem(subsystem)
-        .await
-        .expect("authenticate and request subsystem");
-    let message = timeout(WAIT, channel.wait())
-        .await
-        .expect("subsystem decision");
+    let decision = timeout(WAIT, ssh.connect_subsystem(subsystem)).await.expect("subsystem decision");
     assert!(
-        matches!(message, Some(ChannelMsg::Failure)),
-        "{subsystem}: {message:?}"
+        matches!(decision, Err(kaijutsu_client::SshError::SubsystemRefused { .. })),
+        "{subsystem}: {:?}", decision.err()
     );
 }
 

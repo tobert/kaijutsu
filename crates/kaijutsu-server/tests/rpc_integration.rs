@@ -85,28 +85,9 @@ fn test_unknown_subsystem_is_not_bound_to_rpc() {
         };
         let mut ssh = kaijutsu_client::SshClient::new(config);
 
-        // Auth succeeds and the channel opens, but the server must refuse to
-        // bind an unknown subsystem — no Cap'n Proto handler is attached.
-        let channel = ssh
-            .connect_subsystem("definitely-not-a-real-subsystem")
-            .await
-            .expect("channel open + subsystem request should still send");
-        let client = kaijutsu_client::RpcClient::new(channel.into_stream())
-            .await
-            .expect("rpc client init over the raw stream");
-
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), client.whoami()).await;
-
-        match result {
-            Ok(Ok(_)) => {
-                panic!("whoami succeeded — server wrongly bound an unknown subsystem to RPC")
-            }
-            // Channel refused/closed → RPC fails fast. Correct.
-            Ok(Err(_)) => {}
-            // No handler ever answered → also correct: nothing was bound.
-            Err(_elapsed) => {}
-        }
+        // Auth succeeds; the server refuses the name rather than binding a handler.
+        let refused = ssh.connect_subsystem("definitely-not-a-real-subsystem").await;
+        assert!(matches!(refused, Err(kaijutsu_client::SshError::SubsystemRefused { .. })), "{:?}", refused.err());
     });
 }
 

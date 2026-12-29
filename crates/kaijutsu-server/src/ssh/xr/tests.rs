@@ -65,9 +65,7 @@ impl Fixture {
 
     async fn open(&self) -> (SshClient, russh::Channel<russh::client::Msg>) {
         let mut ssh = SshClient::new(self.headset.clone());
-        let mut channel = ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.unwrap();
-        let decision = timeout(WAIT, channel.wait()).await.unwrap();
-        assert!(matches!(decision, Some(ChannelMsg::Success)), "XR admission: {decision:?}");
+        let channel = ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.expect("XR admission");
         (ssh, channel)
     }
 
@@ -132,8 +130,8 @@ impl headset::Server for Display {
 
 async fn refused(config: SshConfig) {
     let mut ssh = SshClient::new(config);
-    let mut channel = ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.unwrap();
-    assert_refusal(&mut channel).await;
+    let refused = ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await;
+    assert!(matches!(refused, Err(kaijutsu_client::SshError::SubsystemRefused { .. })), "XR admission: {:?}", refused.err());
 }
 
 async fn assert_refusal(channel: &mut russh::Channel<russh::client::Msg>) {
@@ -449,8 +447,7 @@ fn production_xr_admits_enrolled_device_and_user_delivers_kj_xr_and_refuses_othe
 
         // Enrolled Device connects to production kaijutsu-xr and calls attachHeadset.
         let mut device_ssh = SshClient::new(make_cfg("bsb2", Arc::new(enrolled_device_key)));
-        let mut chan = device_ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.unwrap();
-        assert!(matches!(timeout(WAIT, chan.wait()).await.unwrap(), Some(ChannelMsg::Success)));
+        let chan = device_ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.unwrap();
         let (reader, writer) = chan.into_stream().compat().split();
         let network = twoparty::VatNetwork::new(reader, writer, Side::Client, xr_reader_options());
         let mut rpc = RpcSystem::new(Box::new(network), None);
@@ -545,11 +542,7 @@ fn production_xr_admits_enrolled_device_and_user_delivers_kj_xr_and_refuses_othe
 
         // KeyRole::User also connects to production kaijutsu-xr and records choice selection.
         let mut user_ssh = SshClient::new(make_cfg("root", root_key));
-        let mut user_chan = user_ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.unwrap();
-        assert!(matches!(
-            timeout(WAIT, user_chan.wait()).await.unwrap(),
-            Some(ChannelMsg::Success)
-        ));
+        let user_chan = user_ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.unwrap();
         let (r, w) = user_chan.into_stream().compat().split();
         let net = twoparty::VatNetwork::new(r, w, Side::Client, xr_reader_options());
         let mut user_rpc = RpcSystem::new(Box::new(net), None);

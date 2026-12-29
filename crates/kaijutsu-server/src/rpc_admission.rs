@@ -159,14 +159,14 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     // Audio (10 active: @0..@9)
     RpcInventoryEntry { interface: "Audio", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
     RpcInventoryEntry { interface: "Audio", ordinal: 1, method: "listTracks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "live beat tracks" },
-    RpcInventoryEntry { interface: "Audio", ordinal: 2, method: "commitCapture", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_audio_capture: live rig/owner + may_read + FacadeReq::CommitCapture" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 2, method: "commitCapture", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_audio_capture: live rig + may_read + FacadeReq::CommitCapture" },
     RpcInventoryEntry { interface: "Audio", ordinal: 3, method: "reportClockEstimate", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "live audio/<host> or OwnerUserKey" },
-    RpcInventoryEntry { interface: "Audio", ordinal: 4, method: "reportMidiPresence", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig_or_owner" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 4, method: "reportMidiPresence", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig" },
     RpcInventoryEntry { interface: "Audio", ordinal: 5, method: "reportAudioInventory", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "verified live audio/<host> identity" },
     RpcInventoryEntry { interface: "Audio", ordinal: 6, method: "attachAudioNode", tier: RpcTier::T5, returns_capability: None, callback: Some("AudioNodeCommands"), notes: "verified live audio/<host> identity" },
-    RpcInventoryEntry { interface: "Audio", ordinal: 7, method: "subscribeAudioEvents", tier: RpcTier::T5, returns_capability: None, callback: Some("AudioEvents"), notes: "admit_rig_or_owner + timing-only topics + per-event standing/may_read" },
-    RpcInventoryEntry { interface: "Audio", ordinal: 8, method: "readAudioConfig", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig_or_owner + strict allowlist (/config/midi/**, audio/metronome.toml, /v/cas/**)" },
-    RpcInventoryEntry { interface: "Audio", ordinal: 9, method: "listMidiProfiles", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig_or_owner + /config/midi/devices snapshot" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 7, method: "subscribeAudioEvents", tier: RpcTier::T5, returns_capability: None, callback: Some("AudioEvents"), notes: "admit_rig + timing-only topics + per-event standing/may_read" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 8, method: "readAudioConfig", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig + strict allowlist (/config/midi/**, audio/metronome.toml, /v/cas/**)" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 9, method: "listMidiProfiles", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig + /config/midi/devices snapshot" },
     // VideoWorld & Video (3 active, kaijutsu-video reserved)
     RpcInventoryEntry { interface: "VideoWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
     RpcInventoryEntry { interface: "VideoWorld", ordinal: 1, method: "bindVideo", tier: RpcTier::T0, returns_capability: Some("Video"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
@@ -524,34 +524,28 @@ impl RpcGate {
         })
     }
 
-    /// T5 guard for `Audio.commitCapture`: requires a verified live audio rig
-    /// (`admit_rig_or_owner` via `spawn_blocking`) OR the context's `OwnerUserKey`,
-    /// plus `may_read_context(ctx)` and `FacadeReq::CommitCapture`, without
-    /// requiring the audio rig to be the context's model performer.
+    /// T5 guard for `Audio.commitCapture`: a live rig, plus
+    /// `may_read_context(ctx)` and `FacadeReq::CommitCapture`. The rig need not
+    /// perform the context.
     pub(crate) async fn admit_audio_capture(
         &self,
         ctx: ContextId,
     ) -> Result<ContextActGuard, WireAdmissionError> {
         let reader = self.reader();
-        let (principal, session_id, owner_for_ctx) = {
+        let (principal, session_id) = {
             let conn = self.connection.borrow();
-            (
-                conn.principal,
-                conn.session_id,
-                console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_ok(),
-            )
+            (conn.principal, conn.session_id)
         };
         let live_rig = {
             let reader = reader.clone();
             let db = self.kernel.kernel_db.clone();
             tokio::task::spawn_blocking(move || {
-                (reader.is_audio_key() || reader.is_user_key())
-                    && is_live_audio_node_principal(&db, principal)
+                is_live_rig(&reader, &db, principal)
             })
             .await
             .unwrap_or(false)
         };
-        if !live_rig && !owner_for_ctx {
+        if !live_rig {
             return Err(WireAdmissionError::input_refused());
         }
         self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
@@ -850,9 +844,9 @@ impl RpcGate {
 
     pub(crate) fn admit_audio_node(&self, node: &str, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
         let reader = self.reader();
-        if !(reader.is_audio_key() || reader.is_user_key()) {
+        if !reader.is_audio_key() {
             return Err(capnp::Error::failed(format!(
-                "{rpc}: requires a live audio or user key bound to this audio node"
+                "{rpc}: requires a live audio key bound to this audio node"
             )));
         }
         let principal = self.connection.borrow().principal;
@@ -865,40 +859,14 @@ impl RpcGate {
         })
     }
 
-    /// T5 guard for `reportClockEstimate`: requires either the verified live
-    /// `OwnerUserKey` for `ctx` or a live `audio/<host>` character whose SSH
-    /// key currently holds `KeyRole::Audio` or `KeyRole::User`.
-    pub(crate) fn admit_clock_estimate(&self, ctx: ContextId, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
+    /// T5: a live `KeyRole::Audio` key of a live `audio/<host>` character.
+    pub(crate) fn admit_rig(&self, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
         let reader = self.reader();
         let principal = self.connection.borrow().principal;
-        let owner_for_ctx = {
-            let conn = self.connection.borrow();
-            console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_ok()
-        };
-        let live_rig = (reader.is_audio_key() || reader.is_user_key())
-            && is_live_audio_node_principal(&self.kernel.kernel_db, principal);
-        if !owner_for_ctx && !live_rig {
-            return Err(capnp::Error::failed(format!(
-                "{rpc}: requires the context owner's user key or a live audio/<host> rig identity"
-            )));
-        }
-        Ok(AudioNodeGuard {
-            kernel: self.kernel.clone(),
-            connection: self.connection.clone(),
-            principal,
-        })
-    }
-
-    /// T5 guard for `admit_rig_or_owner`: accepts a live `KeyRole::Audio` key
-    /// or a live `KeyRole::User` key matching a live `audio/<host>` character.
-    pub(crate) fn admit_rig_or_owner(&self, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
-        let reader = self.reader();
-        let principal = self.connection.borrow().principal;
-        let authorized = (reader.is_audio_key() || reader.is_user_key())
-            && is_live_audio_node_principal(&self.kernel.kernel_db, principal);
+        let authorized = is_live_rig(&reader, &self.kernel.kernel_db, principal);
         if !authorized {
             return Err(capnp::Error::failed(format!(
-                "{rpc}: requires a verified audio key or a user key for a live audio/<host> rig identity"
+                "{rpc}: requires the audio key of a live audio/<host> character"
             )));
         }
         Ok(AudioNodeGuard {
@@ -2454,8 +2422,7 @@ impl AudioNodeGuard {
         let kernel_db = self.kernel.kernel_db.clone();
         let principal = self.principal;
         let check_standing: crate::rpc::StandingCheck = Box::new(move || {
-            (reader.is_audio_key() || reader.is_user_key())
-                && is_live_audio_node_principal(&kernel_db, principal)
+            is_live_rig(&reader, &kernel_db, principal)
         });
         crate::rpc::spawn_midi_exchange_bridge(
             registry,
@@ -2664,6 +2631,12 @@ pub(crate) fn require_audio_node_identity(
         )),
         Err(e) => Err(format!("{rpc}: cannot read the character table: {e}")),
     }
+}
+
+/// Whether the connection still holds the audio key of a live `audio/<host>`
+/// character. Read per call and per event, so a revocation takes effect.
+pub(crate) fn is_live_rig(reader: &Reader, kernel_db: &Arc<parking_lot::Mutex<KernelDb>>, principal: PrincipalId) -> bool {
+    reader.is_audio_key() && is_live_audio_node_principal(kernel_db, principal)
 }
 
 /// True when `principal` is a live character matching `audio/<host>`.

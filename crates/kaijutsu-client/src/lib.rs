@@ -113,7 +113,7 @@ pub async fn connect_ssh(config: SshConfig) -> Result<RpcClient, ConnectError> {
 /// Must be called within a `tokio::task::LocalSet` context.
 pub async fn connect_ssh_audio(config: SshConfig) -> Result<AudioClient, ConnectError> {
     let mut ssh = SshClient::new(config);
-    let channel = ssh.connect_audio().await?;
+    let channel = ssh.connect_subsystem(kaijutsu_types::SSH_AUDIO_SUBSYSTEM).await?;
     Ok(AudioClient::new(channel.into_stream(), ssh))
 }
 

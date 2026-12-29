@@ -4,8 +4,7 @@ using Common = import "/common.capnp";
 
 # Kaijutsu Audio Rig RPC Schema
 # Carried exclusively on the `kaijutsu-audio` SSH subsystem. Handshake
-# requires `KeyRole::Audio` or `KeyRole::User` matching a verified live
-# `audio/<host>` rig daemon identity — never passive `listen` or context join.
+# requires the `KeyRole::Audio` key of a live `audio/<host>` character.
 
 struct CommitCaptureOutcome {
   union {

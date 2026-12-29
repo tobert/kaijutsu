@@ -441,28 +441,14 @@ impl SshClient {
         }
     }
 
-    /// Connect to the server and bind a channel to the Cap'n Proto UI RPC
-    /// subsystem. Convenience wrapper over [`connect_subsystem`] with
-    /// `SSH_UI_SUBSYSTEM`.
-    ///
-    /// [`connect_subsystem`]: Self::connect_subsystem
+    /// Connect and open the UI subsystem (`SSH_UI_SUBSYSTEM`).
     pub async fn connect(&mut self) -> Result<Channel<client::Msg>, SshError> {
         self.connect_subsystem(SSH_UI_SUBSYSTEM).await
     }
 
-    /// Connect, authenticate, then open one session channel and bind it to the
-    /// named SSH subsystem, returning the bound channel ready for
-    /// `into_stream()`.
-    ///
-    /// The server stashes each channel at open and only attaches a handler once
-    /// it sees the named subsystem request, so the request must precede any
-    /// streaming. `want_reply=true` doesn't surface as an error on this call
-    /// (russh returns `Ok` once the request is sent) — it obliges the *server*
-    /// to explicitly accept (`channel_success`) or refuse (`channel_failure` +
-    /// close). On refusal the server closes the channel, so the first message
-    /// over the returned channel fails fast instead of hanging on a handler that
-    /// will never exist. This is the seam every kaijutsu-native subsystem tenant
-    /// requests through.
+    /// Connect, authenticate, then open the named SSH subsystem and return its
+    /// channel, ready for `into_stream()`. A refusal is
+    /// [`SshError::SubsystemRefused`], which redialing cannot fix.
     pub async fn connect_subsystem(
         &mut self,
         subsystem: &str,
@@ -504,46 +490,13 @@ impl SshClient {
             }
         }
 
-        let channel = session
-            .channel_open_session()
-            .await
-            .map_err(|e| SshError::ChannelFailed(format!("channel open: {}", e)))?;
-
-        channel
-            .request_subsystem(true, subsystem)
-            .await
-            .map_err(|e| SshError::ChannelFailed(format!("subsystem {}: {}", subsystem, e)))?;
-
-        log::info!("Opened channel and requested {} subsystem", subsystem);
         self.session = Some(session);
-
-        Ok(channel)
-    }
-
-    /// Connect to the server and bind a channel to the Cap'n Proto audio rig
-    /// subsystem (`kaijutsu-audio`), awaiting the server's explicit subsystem
-    /// admission reply so a refusal surfaces immediately as
-    /// [`SshError::SubsystemRefused`] (permanent) rather than a transient EOF.
-    pub async fn connect_audio(&mut self) -> Result<Channel<client::Msg>, SshError> {
-        let mut channel = self
-            .connect_subsystem(kaijutsu_types::SSH_AUDIO_SUBSYSTEM)
-            .await?;
-        match channel.wait().await {
-            Some(russh::ChannelMsg::Success) => Ok(channel),
-            Some(russh::ChannelMsg::Failure) => Err(SshError::SubsystemRefused {
-                subsystem: kaijutsu_types::SSH_AUDIO_SUBSYSTEM.to_string(),
-            }),
-            other => Err(SshError::ChannelFailed(format!(
-                "subsystem {}: unexpected handshake reply {other:?}",
-                kaijutsu_types::SSH_AUDIO_SUBSYSTEM
-            ))),
-        }
+        self.open_subsystem(subsystem).await
     }
 
     /// Open an additional SSH subsystem channel over the existing authenticated
-    /// SSH connection (e.g. `kaijutsu-console`, `kaijutsu-control`,
-    /// `kaijutsu-audio`). Fails loudly if not connected or if the server
-    /// rejects the subsystem request at handshake.
+    /// SSH connection (such as `kaijutsu-console` or
+    /// `kaijutsu-control`) and wait for the server to accept or refuse it.
     pub async fn open_subsystem(
         &self,
         subsystem: &str,
@@ -559,7 +512,7 @@ impl SshClient {
         channel
             .request_subsystem(true, subsystem)
             .await
-            .map_err(|e| SshError::ChannelFailed(format!("subsystem {subsystem} refused: {e}")))?;
+            .map_err(|e| SshError::ChannelFailed(format!("subsystem {subsystem}: {e}")))?;
         match channel.wait().await {
             Some(russh::ChannelMsg::Success) => Ok(channel),
             Some(russh::ChannelMsg::Failure) => Err(SshError::SubsystemRefused {

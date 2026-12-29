@@ -974,17 +974,10 @@ fn w2_audio_rig_reads_config_without_ui_and_commits_capture() {
 
         // KeyRole::Audio must stay strictly barred from kaijutsu-ui.
         let mut ui_ssh = SshClient::new(cfg.clone());
-        let mut ui_chan = ui_ssh
-            .connect_subsystem(kaijutsu_types::SSH_UI_SUBSYSTEM)
-            .await
-            .unwrap();
-        let decision = tokio::time::timeout(Duration::from_secs(5), ui_chan.wait())
-            .await
-            .unwrap();
-        assert!(
-            matches!(decision, Some(russh::ChannelMsg::Failure)),
-            "KeyRole::Audio must be refused on kaijutsu-ui: {decision:?}"
-        );
+        let refused = ui_ssh.connect_subsystem(kaijutsu_types::SSH_UI_SUBSYSTEM).await;
+        let refused = refused.err().expect("KeyRole::Audio must be refused on kaijutsu-ui");
+        assert!(refused.is_permanent(), "redialing cannot fix a role refusal: {refused}");
+        assert!(matches!(refused, kaijutsu_client::SshError::SubsystemRefused { .. }), "{refused}");
 
         // Connect directly over kaijutsu-audio.
         let audio_client = kaijutsu_client::connect_ssh_audio(cfg).await.unwrap();
