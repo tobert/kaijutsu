@@ -688,12 +688,19 @@ pub(super) struct AdmittedTurn<'a> {
     pub human: Option<&'a super::console_assist::HumanAdmission>,
 }
 
-/// Prepare an admitted turn and transfer its existing lease to inference.
+/// A prepared turn ready to stream on the caller's already-admitted runtime slot.
+pub(super) struct PreparedTurn {
+    pub(super) params: TurnParams,
+    pub(super) turn_lease: TurnLease,
+}
+
+/// Prepare an admitted turn and transfer its existing lease to a [`PreparedTurn`]
+/// that the caller streams on the same admitted runtime slot.
 /// Startup ownership and cancellation belong to `turn_request::queue_startup`.
-pub(super) async fn spawn_admitted_turn(
+pub(super) async fn prepare_admitted_turn(
     kernel: &Arc<Kernel>,
     turn: AdmittedTurn<'_>,
-) -> Result<(), String> {
+) -> Result<PreparedTurn, String> {
     let AdmittedTurn {
         context_id, after_block_id, tool_ctx, user_principal_id, origin, continuation_epoch,
         turn_lease, context_admission, human,
@@ -937,41 +944,19 @@ pub(super) async fn spawn_admitted_turn(
         tracing::error!(%context_id, %error, "could not withdraw the refused context's ask");
     }
 
-    // Queue admission and this function's return must stay in the same poll.
-    // Startup owns refusal; the queued stream owns its terminal event.
-    let record_db = kernel_db.clone();
     // A console assist turn runs on one inference per step and nothing more
     // (`process_llm_stream`); the admission proves which turn that is.
     let assist = human.is_some();
-    let accepted = kernel.spawn_runtime_task(move |stop| async move {
-        let cancel = interrupt.clone();
-        let run = process_llm_stream(
-            TurnParams {
-                provider, documents, context_id, model_name, kernel: kernel_arc, kernel_db,
-                tools, after_block_id, system_prompt, max_output_tokens, context_window,
-                stream_timeouts, tunables, conversation_cache, user_principal_id,
-                provenance: Some(TurnProvenance { performer, reviewer, review_source: review.source }),
-                tool_ctx, interrupt, origin, continuation_epoch, assist, selection_start,
-            },
-            turn_lease,
-        );
-        tokio::pin!(run);
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => { cancel.hard(); run.await; }
-            _ = &mut run => {}
-        }
-    });
-    if let Err(error) = accepted {
-        if let Err(record) = record_db.lock().finish_turn(
-            turn_id, kaijutsu_types::now_millis() as i64, "not_started",
-        ) {
-            tracing::error!("turn record for {turn_id} could not be closed: {record}");
-        }
-        return Err(error);
-    }
-
-    Ok(())
+    Ok(PreparedTurn {
+        params: TurnParams {
+            provider, documents, context_id, model_name, kernel: kernel_arc, kernel_db,
+            tools, after_block_id, system_prompt, max_output_tokens, context_window,
+            stream_timeouts, tunables, conversation_cache, user_principal_id,
+            provenance: Some(TurnProvenance { performer, reviewer, review_source: review.source }),
+            tool_ctx, interrupt, origin, continuation_epoch, assist, selection_start,
+        },
+        turn_lease,
+    })
 }
 
 /// The two guards on one streaming completion, resolved per backend: the
@@ -2091,7 +2076,7 @@ fn settle_continuation(
 
 /// Everything one model turn is given. The turn's lease is passed beside it,
 /// since `process_llm_stream` keeps it past the stream.
-struct TurnParams {
+pub(super) struct TurnParams {
     provider: Arc<Provider>,
     documents: SharedBlockStore,
     context_id: ContextId,
@@ -2119,7 +2104,7 @@ struct TurnParams {
     /// per-tool character database reads.
     provenance: Option<TurnProvenance>,
     tool_ctx: crate::mcp::CallContext,
-    interrupt: Arc<ContextInterruptState>,
+    pub(super) interrupt: Arc<ContextInterruptState>,
     /// Who asked for the turn (see `spawn_llm_for_prompt`). Rides onto every
     /// terminal `TurnFlow` this stream publishes; the publish itself is
     /// unconditional. It fires at actual stream end with the real output block
@@ -2132,6 +2117,14 @@ struct TurnParams {
     assist: bool,
     /// Recheck the claimed reply wake before the first provider request.
     selection_start: bool,
+}
+
+#[cfg(test)]
+pub(super) fn process_llm_stream(
+    params: TurnParams,
+    turn_lease: TurnLease,
+) -> impl std::future::Future<Output = ()> {
+    process_llm_stream_with_permit(params, turn_lease, super::worker::SlotPermit::none())
 }
 
 #[tracing::instrument(
@@ -2159,7 +2152,11 @@ struct TurnParams {
         turn.origin = tracing::field::Empty,
     )
 )]
-async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
+pub(super) async fn process_llm_stream_with_permit(
+    params: TurnParams,
+    turn_lease: TurnLease,
+    mut permit: super::worker::SlotPermit,
+) {
     let documents = params.documents.clone();
     let kernel = params.kernel.clone();
     let kernel_db = params.kernel_db.clone();
@@ -2310,6 +2307,11 @@ async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
             };
             let interrupt = turn_lease.interrupt();
             let late = turn_lease.finish(&event).await;
+            // Release this turn's pool admission permit once the turn lease has
+            // finished, before settling a deferred `--continue` rotation or
+            // waking undelivered input / selection wakes, so a 32/32 saturated
+            // `Turn` pool hands this turn's own slot to its successor.
+            permit.release();
             let can_follow_up = !assist
                 && !interrupt.cancel.is_cancelled() && !interrupt.stop_after_turn.load(std::sync::atomic::Ordering::Relaxed)
                 && !matches!(event, TurnFlow::Completed { reason: TurnStopReason::Cancelled { .. }, .. });
@@ -2370,6 +2372,7 @@ async fn process_llm_stream(params: TurnParams, turn_lease: TurnLease) {
             // is written into the predecessor's log.
             let rotation = turn_lease.take_rotation();
             drop(turn_lease.finish(&event).await);
+            permit.release();
             kernel.turn_flows().publish(event);
             if let Some((rotation, _settled)) = rotation {
                 settle_rotation(&kernel, rotation).await;
@@ -2392,7 +2395,7 @@ async fn run_llm_stream(
     } = params;
     let turn_id = turn_lease.id();
     tool_ctx.inv.bind_turn(turn_id, continuation_epoch);
-    // A turn started by `spawn_admitted_turn` has a `turns` row; the
+    // A turn started by `prepare_admitted_turn` has a `turns` row; the
     // calls it makes are added to it.
     let records_turn = provenance.is_some();
     if let Some(identity) = provenance {

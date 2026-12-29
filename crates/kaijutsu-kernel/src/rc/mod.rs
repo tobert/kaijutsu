@@ -356,14 +356,136 @@ pub async fn run(
     run_expecting(dispatcher, invocation, caller, None).await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Marks the currently executing `rc::run_expecting` task so tests can
+    /// prove nested RC runs trampoline onto a fresh top-level task instead of
+    /// recursing inline inside the parent future.
+    static RC_TASK_DEPTH: u8;
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct RcProbe {
+    pub context_id: ContextId,
+    pub caller_rc_depth: u8,
+    pub saw_parent_task_local: Option<u8>,
+    pub caller_principal: PrincipalId,
+    pub caller_actor: PrincipalId,
+    pub caller_reviewer: Option<PrincipalId>,
+    pub caller_context: Option<ContextId>,
+    pub caller_session: kaijutsu_types::SessionId,
+    pub caller_privileged: bool,
+    pub caller_confirmed: bool,
+    pub caller_trace: crate::invocation::TraceContext,
+    pub caller_tool_call: Option<BlockId>,
+}
+
+#[cfg(test)]
+fn rc_probes() -> &'static parking_lot::Mutex<Vec<RcProbe>> {
+    static PROBES: std::sync::OnceLock<parking_lot::Mutex<Vec<RcProbe>>> = std::sync::OnceLock::new();
+    PROBES.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn take_rc_probes_for_session(session: kaijutsu_types::SessionId) -> Vec<RcProbe> {
+    let mut all = rc_probes().lock();
+    let mut matched = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].caller_session == session {
+            matched.push(all.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    matched.sort_by_key(|probe| probe.caller_rc_depth);
+    matched
+}
+
 /// [`run`] for a lifecycle someone reviewed: with `expect`, no script runs
 /// unless the performer, the rc directory and the scripts loaded are exactly
 /// the reviewed ones ([`ExpectedCreate`]).
+///
+/// Nested RC invocations (`caller.inv.rc_depth >= 1`) trampoline onto a fresh
+/// top-level `Burst` task via [`crate::runtime::rc_lifecycle::run_trampolined`]
+/// instead of recursing inline on the parent `LocalSet` stack, preserving the
+/// invoking `KjCaller`, linked `child_token()` cancellation, drop cleanup, and
+/// `MAX_RC_DEPTH`.
 #[tracing::instrument(
     skip(dispatcher, invocation, caller, expect),
     fields(verb = %invocation.verb, ctx = %invocation.admission.context().short(), rc_depth = caller.inv.rc_depth),
 )]
 pub(crate) async fn run_expecting(
+    dispatcher: &KjDispatcher,
+    invocation: RcInvocation<'_>,
+    caller: &KjCaller,
+    expect: Option<&ExpectedCreate>,
+) -> Result<(), String> {
+    if caller.inv.rc_depth >= 1 {
+        let dispatcher_arc = dispatcher.self_arc().ok_or_else(|| {
+            format!(
+                "rc lifecycle {}: cannot trampoline nested run at rc_depth={} (dispatcher self_arc is not set)",
+                invocation.verb, caller.inv.rc_depth
+            )
+        })?;
+        let owned = crate::runtime::rc_lifecycle::OwnedRcInvocation {
+            verb: invocation.verb.to_string(),
+            admission: invocation.admission.share(),
+            parent: invocation.parent,
+            fork_kind: invocation.fork_kind,
+            drift: invocation.drift,
+            vars: invocation.vars,
+            expect: expect.cloned(),
+            cancel: invocation.cancel,
+        };
+        return crate::runtime::rc_lifecycle::run_trampolined(
+            dispatcher_arc,
+            owned,
+            caller.clone(),
+        )
+        .await;
+    }
+    run_expecting_local(dispatcher, invocation, caller, expect).await
+}
+
+/// Run an RC lifecycle on the current task (called directly at `rc_depth == 0`,
+/// and as the fresh top-level `Burst` task entry point for trampolined nested
+/// runs).
+pub(crate) async fn run_expecting_local(
+    dispatcher: &KjDispatcher,
+    invocation: RcInvocation<'_>,
+    caller: &KjCaller,
+    expect: Option<&ExpectedCreate>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let saw_parent_task_local = RC_TASK_DEPTH.try_with(|d| *d).ok();
+        rc_probes().lock().push(RcProbe {
+            context_id: invocation.admission.context(),
+            caller_rc_depth: caller.inv.rc_depth,
+            saw_parent_task_local,
+            caller_principal: caller.inv.principal_id,
+            caller_actor: caller.inv.actor_id,
+            caller_reviewer: caller.inv.reviewer_id,
+            caller_context: caller.inv.context_id,
+            caller_session: caller.inv.session_id,
+            caller_privileged: caller.privileged,
+            caller_confirmed: caller.confirmed,
+            caller_trace: caller.inv.trace.clone(),
+            caller_tool_call: caller.inv.tool_call,
+        });
+        return RC_TASK_DEPTH
+            .scope(caller.inv.rc_depth, run_expecting_inner(dispatcher, invocation, caller, expect))
+            .await;
+    }
+    #[cfg(not(test))]
+    {
+        run_expecting_inner(dispatcher, invocation, caller, expect).await
+    }
+}
+
+async fn run_expecting_inner(
     dispatcher: &KjDispatcher,
     invocation: RcInvocation<'_>,
     caller: &KjCaller,

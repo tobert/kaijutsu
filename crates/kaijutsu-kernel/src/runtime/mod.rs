@@ -42,7 +42,7 @@ pub(crate) mod workbench;
 /// (`kaijutsu-server`) can reserve capacity on the clock thread and pass it to
 /// [`crate::Kernel::submit_reserved_rc_lifecycle`] for off-clock admission; see
 /// `docs/time.md`.
-pub use worker::RuntimeSlot;
+pub use worker::{PoolClass, PoolClassStats, PoolQueueDepths, RuntimeSlot};
 pub mod command_result;
 pub mod command_outcome;
 mod result_review;

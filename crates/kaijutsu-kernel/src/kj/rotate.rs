@@ -978,7 +978,7 @@ impl KjDispatcher {
         }
         let slot = self
             .kernel()
-            .reserve_runtime_slot()
+            .reserve_turn_slot()
             .map_err(|e| format!("turn was not admitted: {e}"))?;
         let admission = {
             let db = self.kernel_db().lock();

@@ -84,6 +84,15 @@ pub struct ContextAdmission {
 impl ContextAdmission {
     pub fn context(&self) -> ContextId { self.context }
 
+    /// Mint an independent admission proof for the same context while `self` is
+    /// still held (used by the RC trampoline so a child `Burst` task owns its
+    /// own proof through cleanup/settlement even if the parent waiter drops).
+    pub(crate) fn share(&self) -> Self {
+        enroll_admission(self.context)
+            .expect("cannot fence a context that already holds an active admission");
+        Self { context: self.context }
+    }
+
     /// Mint admission for a row that was successfully inserted while the caller
     /// retains the database guard. The known row avoids a second fallible read;
     /// retaining the guard keeps archive ordered after this acceptance point.

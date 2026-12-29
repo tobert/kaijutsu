@@ -8,7 +8,7 @@ use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, TurnId};
 use crate::Kernel;
 use crate::mcp::CallContext;
 use crate::flows::{TurnFlow, TurnOrigin};
-use super::llm_stream::{AdmittedTurn, spawn_admitted_turn};
+use super::llm_stream::{AdmittedTurn, PreparedTurn, prepare_admitted_turn, process_llm_stream_with_permit};
 use super::shell_state::context_cwd;
 
 #[derive(Clone)]
@@ -47,7 +47,7 @@ impl Kernel {
     /// durable of its own first — `kj drive`'s seed block — reserves and
     /// admits before that write and calls [`Self::request_turn_admitted`].
     pub fn request_turn(self: &Arc<Self>, request: TurnRequest) -> Result<TurnAdmission, String> {
-        let slot = self.reserve_runtime_slot()?;
+        let slot = self.reserve_turn_slot()?;
         let admission = self.admit_context(request.context_id)?;
         self.request_turn_admitted(request, slot, admission)
     }
@@ -66,7 +66,7 @@ impl Kernel {
     /// [`Self::request_turn`] for a wake: starts a turn only when the context
     /// has none running, returning [`TurnAdmission::AlreadyActive`] otherwise.
     pub(crate) fn request_turn_if_idle(self: &Arc<Self>, request: TurnRequest) -> Result<TurnAdmission, String> {
-        let slot = self.reserve_runtime_slot()?;
+        let slot = self.reserve_turn_slot()?;
         let admission = self.admit_context(request.context_id)?;
         self.request_turn_if_idle_admitted(request, slot, admission)
     }
@@ -84,7 +84,7 @@ impl Kernel {
     pub(super) fn request_selection_wake(self: &Arc<Self>, request: TurnRequest,
         matched: &super::selection_wake::Match,
     ) -> Result<TurnAdmission, String> {
-        let slot = self.reserve_runtime_slot()?;
+        let slot = self.reserve_turn_slot()?;
         let admission = self.admit_context(request.context_id)?;
         self.admit_turn(request, slot, admission, true, Some(matched))
     }
@@ -223,7 +223,7 @@ pub(crate) fn queue_startup(
     let (reply, result) = tokio::sync::oneshot::channel();
     let host = kernel.clone();
     let span = tracing::Span::current();
-    slot.spawn(move |stop| async move {
+    slot.spawn_with_permit(move |stop, permit| async move {
         let StartupRequest { admission, lease, request, origin, tool_ctx, session, submit, joins_live_turn, human } = accepted;
         let turn_id = lease.id();
         let interrupt = lease.interrupt();
@@ -259,7 +259,7 @@ pub(crate) fn queue_startup(
                 }) {
                     tracing::info!(context.id = %request.context_id, block.id = %request.after_block_id,
                         "Input joined the running turn");
-                    return Ok(());
+                    return Ok(None);
                 }
                 let is_client = host.kernel_db().lock().context_placement(request.context_id)
                     .map_err(|e| format!("could not read the placement of context {}: {e}", request.context_id.short()))?
@@ -275,7 +275,7 @@ pub(crate) fn queue_startup(
                     if origin == TurnOrigin::Interactive {
                         request.publish_start(&host, turn_id);
                     }
-                    return Ok(());
+                    return Ok(None);
                 }
                 // An interactive submit can join another turn without starting one.
                 if origin == TurnOrigin::Interactive {
@@ -291,12 +291,12 @@ pub(crate) fn queue_startup(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err("turn cancelled before model startup".into()),
-                    result = spawn_admitted_turn(&host, AdmittedTurn {
+                    result = prepare_admitted_turn(&host, AdmittedTurn {
                         context_id: request.context_id, after_block_id: request.after_block_id, tool_ctx,
                         user_principal_id: request.principal_id, origin,
                         continuation_epoch: request.continuation_epoch, turn_lease: lease,
                         context_admission: admission, human: human.as_ref(),
-                    }) => result,
+                    }) => result.map(Some),
                 }
             }).catch_unwind();
             tokio::pin!(startup);
@@ -307,22 +307,39 @@ pub(crate) fn queue_startup(
             }
         };
         match outcome {
-            Ok(result) => {
-                if let Err(error) = &result {
-                    if request.continuation_epoch.is_some() { stop_selection_startup(&host, turn_id, error); }
-                    if cancel.is_cancelled() {
-                        host.turn_flows().publish(TurnFlow::Completed {
-                            turn_id, context_id: request.context_id, principal_id: request.principal_id,
-                            output_block_id: None, origin,
-                            reason: crate::flows::TurnStopReason::Cancelled { immediate: true },
-                        });
-                    } else {
-                        report_failure(&host, turn_id, &request, origin, error.clone());
+            Ok(Ok(maybe_prepared)) => {
+                let _ = reply.send(Ok(()));
+                if let Some(PreparedTurn { params, turn_lease }) = maybe_prepared {
+                    // Stream inside the same `slot.spawn_with_permit` future so
+                    // the class admission permit stays held for the entire turn
+                    // and is released right after `turn_lease.finish` before
+                    // any follow-up turn admission. Box the stream future to
+                    // keep the outer frame small.
+                    let cancel = params.interrupt.clone();
+                    let mut run = Box::pin(process_llm_stream_with_permit(params, turn_lease, permit));
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => { cancel.hard(); run.await; }
+                        _ = &mut run => {}
                     }
                 }
-                let result = if result.is_err() && stop.is_cancelled() {
+            }
+            Ok(Err(error)) => {
+                if request.continuation_epoch.is_some() { stop_selection_startup(&host, turn_id, &error); }
+                if cancel.is_cancelled() {
+                    host.turn_flows().publish(TurnFlow::Completed {
+                        turn_id, context_id: request.context_id, principal_id: request.principal_id,
+                        output_block_id: None, origin,
+                        reason: crate::flows::TurnStopReason::Cancelled { immediate: true },
+                    });
+                } else {
+                    report_failure(&host, turn_id, &request, origin, error.clone());
+                }
+                let result = if stop.is_cancelled() {
                     Err("kernel runtime shut down before turn startup".to_string())
-                } else { result };
+                } else {
+                    Err(error)
+                };
                 let _ = reply.send(result);
             }
             Err(panic) => {
@@ -509,7 +526,7 @@ mod tests {
             AuthAction::Insert { table_name: "rc_runs" } => Authorization::Deny,
             _ => Authorization::Allow,
         })).unwrap();
-        let slot = kernel.reserve_runtime_slot().unwrap();
+        let slot = kernel.reserve_turn_slot().unwrap();
         let result = queue_startup(&kernel, StartupRequest {
             admission, lease,
             request: TurnRequest { context_id: context, after_block_id: input, content: String::new(),
@@ -524,6 +541,164 @@ mod tests {
         let error = result.expect_err("submit rc admission fault must stop startup");
         assert!(error.contains("rc submit lifecycle"), "{error}");
         assert!(!kernel.turn_in_flight(context), "failed submit lifecycle must release its turn lease");
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_admission_permit_is_held_for_entire_streaming_turn() {
+        use crate::kj::test_helpers::{register_context_with_model, register_root_context};
+        use crate::llm::{MockClient, Provider};
+
+        let dispatcher = test_dispatcher().await;
+        let kernel = dispatcher.kernel().clone();
+        let (mock, hold) = MockClient::new("streamed response").holding_call(0);
+        kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
+        let principal = PrincipalId::new();
+        let root = register_root_context(&dispatcher);
+        let context = register_context_with_model(
+            &dispatcher, Some("held-turn-permit"), Some(root), principal, &["model"],
+        );
+        let blocks = dispatcher.block_store();
+        blocks.create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        let input = blocks.insert_block_as(context, None, None, kaijutsu_types::Role::User,
+            kaijutsu_types::BlockKind::Text, "hello", kaijutsu_types::Status::Done,
+            kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
+
+        let mut completed = kernel.turn_flows().subscribe("turn.completed");
+        let slot = kernel.reserve_turn_slot().unwrap();
+        let admission = kernel.admit_context(context).unwrap();
+        let lease = kernel.turns().begin(context);
+        let startup = queue_startup(&kernel, StartupRequest {
+            admission, lease,
+            request: TurnRequest {
+                context_id: context, after_block_id: input, content: String::new(),
+                principal_id: principal, continuation_epoch: None, score: None,
+            },
+            origin: TurnOrigin::Interactive, tool_ctx: None, session: SessionId::new(),
+            submit: None, joins_live_turn: false, human: None,
+        }, None, slot).unwrap();
+
+        // Startup replies Ok(()) once prepared, while the stream continues on the same slot.
+        tokio::time::timeout(std::time::Duration::from_secs(5), startup)
+            .await.expect("startup must reply").unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered.notified())
+            .await.expect("turn must reach the streaming provider call");
+
+        let during = kernel.runtime_queue_depths();
+        assert!(
+            during.turn.reserved >= 1,
+            "Turn admission permit must stay held while streaming after startup replies: {during:?}"
+        );
+        assert!(
+            during.turn.active >= 1,
+            "Turn must stay active on the pool while streaming: {during:?}"
+        );
+
+        hold.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), completed.recv())
+            .await.expect("turn must complete after release").unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let depths = kernel.runtime_queue_depths();
+                if depths.turn.reserved == 0 && depths.turn.active == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("Turn admission permit and active count must drop to 0 once the turn finishes");
+        assert_eq!(kernel.runtime_queue_depths().turn.reserved, 0);
+        assert_eq!(kernel.runtime_queue_depths().turn.active, 0);
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// At 32/32 `Turn` capacity, a finishing turn must release its own
+    /// admission permit before `wake_undelivered_input` queues its
+    /// already-accepted follow-up input, so the follow-up turn succeeds instead
+    /// of failing with a capacity error.
+    #[tokio::test]
+    async fn finishing_turn_releases_its_permit_before_waking_undelivered_input_at_capacity() {
+        use crate::kj::test_helpers::{register_context_with_model, register_root_context};
+        use crate::llm::{MockClient, Provider};
+
+        let dispatcher = test_dispatcher().await;
+        let kernel = dispatcher.kernel().clone();
+        let (mock, hold) = MockClient::new("reply").holding_call(0);
+        kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
+        let principal = PrincipalId::new();
+        let root = register_root_context(&dispatcher);
+        let context = register_context_with_model(
+            &dispatcher, Some("followup-at-cap"), Some(root), principal, &["model"],
+        );
+        let blocks = dispatcher.block_store();
+        blocks.create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        let preamble = blocks.insert_block_as(context, None, None, kaijutsu_types::Role::User,
+            kaijutsu_types::BlockKind::Text, "preamble", kaijutsu_types::Status::Done,
+            kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
+        let first_input = blocks.insert_block_as(context, None, Some(&preamble), kaijutsu_types::Role::User,
+            kaijutsu_types::BlockKind::Text, "first", kaijutsu_types::Status::Done,
+            kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
+
+        let mut completed = kernel.turn_flows().subscribe("turn.completed");
+        let mut failed = kernel.turn_flows().subscribe("turn.failed");
+        let slot = kernel.reserve_turn_slot().unwrap();
+        let admission = kernel.admit_context(context).unwrap();
+        let lease = kernel.turns().begin(context);
+        let session = SessionId::new();
+        let startup = queue_startup(&kernel, StartupRequest {
+            admission, lease,
+            request: TurnRequest {
+                context_id: context, after_block_id: first_input, content: String::new(),
+                principal_id: principal, continuation_epoch: None, score: None,
+            },
+            origin: TurnOrigin::Interactive, tool_ctx: None, session,
+            submit: None, joins_live_turn: false, human: None,
+        }, None, slot).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), startup)
+            .await.expect("startup must reply").unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered.notified())
+            .await.expect("turn 1 must enter streaming call");
+
+        // Offer a live follow-up input inserted after `preamble` (ahead of
+        // `first_input` / `write_point`), so Turn 1's `live_tail` cannot reach
+        // it, leaves it in `undelivered`, and wakes it via
+        // `wake_undelivered_input` -> `prompt::follow_up`.
+        let follow_up_block = blocks.insert_block_as(context, None, Some(&preamble),
+            kaijutsu_types::Role::User, kaijutsu_types::BlockKind::Text, "follow-up",
+            kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
+        assert!(
+            kernel.turns().offer_input(context, crate::runtime::turn_state::LiveInput {
+                block: follow_up_block,
+                wake: crate::runtime::turn_state::Wake::Submit { principal, session },
+            }),
+            "running turn must accept live follow-up input"
+        );
+
+        // Saturate the remaining 31/32 `Turn` slots so the pool is at 32/32 capacity.
+        let held: Vec<_> = (0..crate::runtime::worker::TURN_ADMISSION_CAPACITY - 1)
+            .map(|i| kernel.reserve_turn_slot().unwrap_or_else(|e| panic!("turn slot {i}: {e}")))
+            .collect();
+        assert!(kernel.reserve_turn_slot().is_err(), "Turn pool must be at 32/32 capacity");
+
+        // Release turn 1; it must free its own permit and start the follow-up turn.
+        hold.release.notify_one();
+        let first_done = tokio::time::timeout(std::time::Duration::from_secs(5), completed.recv())
+            .await.expect("turn 1 must complete").unwrap();
+        let second_done = tokio::time::timeout(std::time::Duration::from_secs(5), completed.recv())
+            .await.expect("follow-up turn must start and complete using turn 1's released permit").unwrap();
+        assert_ne!(first_done.payload.turn_id(), second_done.payload.turn_id());
+        assert!(failed.try_recv().is_none(), "no turn failure expected at 32/32 capacity handoff");
+
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if kernel.runtime_queue_depths().turn.reserved == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.expect("all turn permits must release");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 }

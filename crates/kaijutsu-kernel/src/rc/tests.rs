@@ -6786,3 +6786,350 @@ esac
             assert!(!text.contains("no price configured"), "missing tokens are not a missing price: {text}");
         });
     }
+
+    /// Gate 1 red test (Wave 4B): nested RC invocations (`rc_depth >= 1`) must
+    /// trampoline onto a fresh top-level `Burst` task instead of recursing
+    /// inline inside the parent's `LocalSet` future, preserving the invoking
+    /// `KjCaller` identity, `rc_depth`, cancellation propagation, and the
+    /// `MAX_RC_DEPTH` recursion guard.
+    #[test]
+    fn nested_rc_chain_executes_flat_preserving_caller_depth_cancel_and_guard() {
+        crate::spawn_kaish_thread("rc-trampoline-red", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current-thread runtime")
+                .block_on(async {
+                    let d = std::sync::Arc::new(test_dispatcher_persistent().await);
+                    d.set_self_arc();
+                    let principal = PrincipalId::new();
+                    let reviewer = PrincipalId::new();
+                    let session = kaijutsu_types::SessionId::new();
+                    let tool_call = kaijutsu_types::BlockId::new(
+                        ContextId::new(),
+                        principal,
+                        1,
+                    );
+                    let trace = crate::invocation::TraceContext {
+                        traceparent: "00-11111111111111111111111111111111-2222222222222222-01".into(),
+                        tracestate: "vendor=kj".into(),
+                    };
+                    let home = register_context(&d, Some("trampoline-home"), None, principal);
+                    give_character(&d, &caller_with_context(home).with_actor(principal, Some(reviewer)));
+                    let perf_name = rc_performer(&d, "trampoline");
+                    install_rc_script_file(
+                        &d,
+                        "/config/rc/trampoline/create/S00-chain.kai",
+                        &format!("kj context create {perf_name} --supervisor trampoline-home --name \"tramp-d$KJ_RC_DEPTH\"\n"),
+                    )
+                    .await;
+
+                    let mut root_caller = KjCaller {
+                        inv: crate::invocation::Invocation {
+                            tool_call: Some(tool_call),
+                            trace: trace.clone(),
+                            ..crate::invocation::Invocation::new(principal, Some(home), session)
+                                .with_actor(principal, Some(reviewer))
+                        },
+                        confirmed: true,
+                        privileged: true,
+                        cancel: tokio_util::sync::CancellationToken::new(),
+                    };
+                    // Root create runs at depth 0, chaining tramp-d1 -> d2 -> d3 -> d4 (guarded).
+                    let d0 = register_context(&d, Some("tramp-d0"), Some(home), principal);
+                    let perf_id = d.kernel_db().lock().get_character_by_name(&perf_name).unwrap().unwrap().principal_id;
+                    d.kernel_db().lock().update_performer(d0, Some(perf_id)).unwrap();
+                    let admission = admit(&d, d0);
+                    let result = crate::rc::run(
+                        &d,
+                        RcInvocation::new("create", &admission, &root_caller.cancel),
+                        &root_caller,
+                    )
+                    .await;
+                    assert!(result.is_ok(), "root rc chain must succeed: {result:?}");
+
+                    // Guard refusal at MAX_RC_DEPTH must hold.
+                    let found_d4 = d.kernel_db().lock().find_context_by_label("tramp-d4").unwrap();
+                    let deepest = match found_d4 {
+                        Some(row) => row.context_id,
+                        None => {
+                            let d0_blocks = d.block_store().block_snapshots(d0).unwrap_or_default();
+                            let d1_row = d.kernel_db().lock().find_context_by_label("tramp-d1").unwrap();
+                            let d1_blocks = d1_row.map(|r| d.block_store().block_snapshots(r.context_id).unwrap_or_default());
+                            let d2_row = d.kernel_db().lock().find_context_by_label("tramp-d2").unwrap();
+                            let d2_blocks = d2_row.map(|r| d.block_store().block_snapshots(r.context_id).unwrap_or_default());
+                            let d3_row = d.kernel_db().lock().find_context_by_label("tramp-d3").unwrap();
+                            let d3_blocks = d3_row.map(|r| d.block_store().block_snapshots(r.context_id).unwrap_or_default());
+                            panic!(
+                                "tramp-d4 missing!\nd0={:?}\nd1={:?}\nd2={:?}\nd3={:?}",
+                                d0_blocks.iter().map(|b| &b.content).collect::<Vec<_>>(),
+                                d1_blocks.map(|bs| bs.iter().map(|b| b.content.clone()).collect::<Vec<_>>()),
+                                d2_blocks.map(|bs| bs.iter().map(|b| b.content.clone()).collect::<Vec<_>>()),
+                                d3_blocks.map(|bs| bs.iter().map(|b| b.content.clone()).collect::<Vec<_>>()),
+                            );
+                        }
+                    };
+                    let blocks = d.block_store().block_snapshots(deepest).unwrap();
+                    assert!(
+                        blocks.iter().any(|b| b.content.contains("rc depth limit exceeded")),
+                        "tramp-d4 must carry the recursion-guard error block"
+                    );
+                    assert!(
+                        d.kernel_db().lock().find_context_by_label("tramp-d5").unwrap().is_none(),
+                        "tramp-d5 must never be created"
+                    );
+
+                    // Inspect every hop in the chain.
+                    let probes = take_rc_probes_for_session(session);
+                    assert_eq!(probes.len(), 5, "expected depths 0..=4, got {probes:#?}");
+                    for probe in &probes {
+                        assert_eq!(probe.caller_principal, principal);
+                        assert_eq!(probe.caller_actor, principal);
+                    }
+                    // Direct depth=1 probe preserves full KjCaller (confirmed/privileged/trace/tool_call)
+                    // AND runs on a fresh top-level task rather than inline on the parent task.
+                    root_caller.inv.rc_depth = 1;
+                    let direct = register_context(&d, Some("tramp-direct"), None, principal);
+                    d.kernel_db().lock().update_performer(direct, Some(perf_id)).unwrap();
+                    let direct_admission = admit(&d, direct);
+                    let _ = RC_TASK_DEPTH
+                        .scope(
+                            0,
+                            crate::rc::run(
+                                &d,
+                                RcInvocation::new("create", &direct_admission, &root_caller.cancel),
+                                &root_caller,
+                            ),
+                        )
+                        .await;
+                    let direct_probes = take_rc_probes_for_session(session);
+                    let hop1 = direct_probes
+                        .iter()
+                        .find(|p| p.context_id == direct)
+                        .expect("direct depth=1 probe must be recorded");
+                    assert_eq!(hop1.caller_principal, principal);
+                    assert_eq!(hop1.caller_reviewer, Some(reviewer));
+                    assert_eq!(hop1.caller_context, Some(home));
+                    assert_eq!(hop1.caller_session, session);
+                    assert!(hop1.caller_privileged);
+                    assert!(hop1.caller_confirmed);
+                    assert_eq!(hop1.caller_trace.traceparent, trace.traceparent);
+                    assert_eq!(hop1.caller_trace.tracestate, trace.tracestate);
+                    assert_eq!(hop1.caller_tool_call, Some(tool_call));
+
+                    // Core Wave 4B assertion: every nested hop (rc_depth >= 1) must NOT inherit
+                    // the parent's `RC_TASK_DEPTH` task-local (i.e. it trampolined onto a fresh
+                    // top-level task instead of recursing inline on the parent future stack).
+                    for nested in probes.iter().filter(|p| p.caller_rc_depth >= 1) {
+                        assert_eq!(
+                            nested.saw_parent_task_local, None,
+                            "nested rc hop at depth {} must execute flat on a fresh top-level task, \
+                             not inline inside parent task local {:?}",
+                            nested.caller_rc_depth, nested.saw_parent_task_local
+                        );
+                    }
+                    assert_eq!(
+                        hop1.saw_parent_task_local, None,
+                        "direct nested rc hop must execute flat on a fresh top-level task"
+                    );
+
+                    // Verify `Burst` dispatch counter observed the trampoline hops.
+                    assert!(
+                        d.kernel().runtime_queue_depths().burst.dispatched_total >= 5,
+                        "expected at least 5 Burst dispatches (4 chain hops + 1 direct hop), got {:?}",
+                        d.kernel().runtime_queue_depths().burst
+                    );
+
+                    d.kernel().shutdown_runtime_worker().await.unwrap();
+                });
+        })
+        .expect("spawn rc-trampoline-red thread")
+        .join()
+        .expect("rc-trampoline-red thread panicked");
+    }
+
+    /// Wave 4B: canceling the parent token mid-run cancels the trampolined
+    /// child `Burst` RC task and settles its `rc_runs` row; dropping the parent
+    /// waiter future mid-await cancels the child via the drop guard with no
+    /// orphan execution or unfinished `rc_runs` row.
+    #[tokio::test]
+    async fn nested_rc_trampoline_propagates_cancel_and_settles_on_waiter_drop() {
+        let d = std::sync::Arc::new(test_dispatcher_persistent().await);
+        d.set_self_arc();
+        let principal = PrincipalId::new();
+        let home = register_context(&d, Some("cancel-home"), None, principal);
+        give_character(&d, &caller_with_context(home).with_actor(principal, None));
+        let perf_name = rc_performer(&d, "slowcancel");
+        let perf_id = d.kernel_db().lock().get_character_by_name(&perf_name).unwrap().unwrap().principal_id;
+        install_rc_script_file(
+            &d,
+            "/config/rc/slowcancel/create/S00-sleep.kai",
+            "kj block create --role system --kind text --content started\nsleep 30\nkj block create --role system --kind text --content should-not-finish\n",
+        )
+        .await;
+
+        // Case 1: cancel parent caller token mid-run.
+        let ctx_cancel = register_context(&d, Some("tramp-cancel"), None, principal);
+        d.kernel_db().lock().update_performer(ctx_cancel, Some(perf_id)).unwrap();
+        let mut caller = KjCaller::new(
+            crate::invocation::Invocation::new(principal, Some(home), kaijutsu_types::SessionId::new())
+                .with_actor(principal, None),
+        );
+        caller.inv.rc_depth = 1;
+        let admission = admit(&d, ctx_cancel);
+        let cancel_token = caller.cancel.clone();
+        let d_clone = d.clone();
+        let run_handle = tokio::spawn(async move {
+            crate::rc::run(
+                &d_clone,
+                RcInvocation::new("create", &admission, &caller.cancel),
+                &caller,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if d.block_store()
+                    .block_snapshots(ctx_cancel)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|b| b.content == "started")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child rc script must start before cancellation");
+        cancel_token.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), run_handle)
+            .await
+            .expect("cancelled nested rc run must settle promptly")
+            .unwrap();
+        assert!(res.is_err(), "cancelled nested rc run must return Err: {res:?}");
+        let blocks = d.block_store().block_snapshots(ctx_cancel).unwrap();
+        assert!(
+            !blocks.iter().any(|b| b.content == "should-not-finish"),
+            "cancelled child script must not continue past sleep"
+        );
+        let run_row = find_run_for_context(&d, ctx_cancel, "create").expect("rc_runs row");
+        assert!(run_row.finished_at.is_some(), "cancelled rc_runs row must finish cleanly");
+        assert_eq!(run_row.outcome, Some(approval_ledger::types::RcOutcome::Failed));
+
+        // Case 2: cancel `invocation.cancel` independently of `caller.cancel`.
+        let ctx_inv_cancel = register_context(&d, Some("tramp-inv-cancel"), None, principal);
+        d.kernel_db().lock().update_performer(ctx_inv_cancel, Some(perf_id)).unwrap();
+        let mut inv_caller = KjCaller::new(
+            crate::invocation::Invocation::new(principal, Some(home), kaijutsu_types::SessionId::new())
+                .with_actor(principal, None),
+        );
+        inv_caller.inv.rc_depth = 1;
+        let inv_cancel = tokio_util::sync::CancellationToken::new();
+        let inv_cancel_trigger = inv_cancel.clone();
+        let caller_cancel_check = inv_caller.cancel.clone();
+        let inv_admission = admit(&d, ctx_inv_cancel);
+        let d_inv = d.clone();
+        let inv_handle = tokio::spawn(async move {
+            crate::rc::run(
+                &d_inv,
+                RcInvocation::new("create", &inv_admission, &inv_cancel),
+                &inv_caller,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if d.block_store()
+                    .block_snapshots(ctx_inv_cancel)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|b| b.content == "started")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child rc script must start before invocation cancellation");
+        inv_cancel_trigger.cancel();
+        let inv_res = tokio::time::timeout(std::time::Duration::from_secs(5), inv_handle)
+            .await
+            .expect("invocation-cancelled nested rc run must settle promptly")
+            .unwrap();
+        assert!(inv_res.is_err(), "invocation-cancelled nested rc run must return Err: {inv_res:?}");
+        assert!(!caller_cancel_check.is_cancelled(), "cancelling invocation.cancel must not cancel caller.cancel");
+        let inv_blocks = d.block_store().block_snapshots(ctx_inv_cancel).unwrap();
+        assert!(
+            !inv_blocks.iter().any(|b| b.content == "should-not-finish"),
+            "invocation-cancelled child script must not continue past sleep"
+        );
+        let inv_row = find_run_for_context(&d, ctx_inv_cancel, "create").expect("rc_runs row");
+        assert!(inv_row.finished_at.is_some(), "invocation-cancelled rc_runs row must finish cleanly");
+        assert_eq!(inv_row.outcome, Some(approval_ledger::types::RcOutcome::Failed));
+        assert!(
+            crate::runtime::admission::fence_actor(ctx_inv_cancel).is_ok(),
+            "settled invocation-cancelled child must release its context admission fence"
+        );
+
+        // Case 3: drop the parent waiter future mid-await.
+        let ctx_drop = register_context(&d, Some("tramp-drop"), None, principal);
+        d.kernel_db().lock().update_performer(ctx_drop, Some(perf_id)).unwrap();
+        let mut drop_caller = KjCaller::new(
+            crate::invocation::Invocation::new(principal, Some(home), kaijutsu_types::SessionId::new())
+                .with_actor(principal, None),
+        );
+        drop_caller.inv.rc_depth = 1;
+        {
+            let drop_admission = admit(&d, ctx_drop);
+            let mut fut = Box::pin(crate::rc::run(
+                &d,
+                RcInvocation::new("create", &drop_admission, &drop_caller.cancel),
+                &drop_caller,
+            ));
+            tokio::select! {
+                res = &mut fut => panic!("slow rc script should not finish before drop: {res:?}"),
+                _ = async {
+                    loop {
+                        if d.block_store()
+                            .block_snapshots(ctx_drop)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|b| b.content == "started")
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            // Dropping `fut` here triggers `CancelOnDrop`, and dropping
+            // `drop_admission` leaves only the child's shared admission.
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(row) = find_run_for_context(&d, ctx_drop, "create")
+                    && row.finished_at.is_some()
+                    && d.kernel().runtime_queue_depths().burst.reserved == 0
+                {
+                    assert_eq!(row.outcome, Some(approval_ledger::types::RcOutcome::Failed));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped parent waiter must cancel child, settle rc_runs, and release burst slot");
+        assert!(
+            crate::runtime::admission::fence_actor(ctx_drop).is_ok(),
+            "dropped waiter child must release its context admission fence after settling"
+        );
+        assert_eq!(d.kernel().runtime_queue_depths().burst.reserved, 0);
+        let drop_blocks = d.block_store().block_snapshots(ctx_drop).unwrap();
+        assert!(
+            !drop_blocks.iter().any(|b| b.content == "should-not-finish"),
+            "dropped waiter must cancel child before script finishes"
+        );
+        d.kernel().shutdown_runtime_worker().await.unwrap();
+    }
