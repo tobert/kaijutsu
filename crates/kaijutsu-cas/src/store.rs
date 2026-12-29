@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use thiserror::Error;
 
@@ -78,6 +79,14 @@ pub trait ContentStore: Send + Sync {
     fn remove(&self, hash: &ContentHash) -> Result<bool, StoreError>;
 }
 
+/// One stored object discovered on disk during a CAS pool scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredObjectInfo {
+    pub hash: ContentHash,
+    pub size_bytes: u64,
+    pub modified: Option<SystemTime>,
+}
+
 /// Filesystem-based content store with directory sharding.
 #[derive(Debug, Clone)]
 pub struct FileStore {
@@ -141,6 +150,14 @@ impl FileStore {
     /// re-hashes. Idempotent under dedup and racing writers: if the object
     /// already exists, the staging file is discarded and the existing object
     /// kept. Falls back to copy+remove across filesystems (`EXDEV`).
+    /// Bump an existing object's modification time so a concurrent mark-and-sweep
+    /// GC grace check treats a fresh dedup publication as newly written.
+    fn touch_mtime(path: &Path) {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+    }
+
     fn place_object(&self, staging_path: &Path, obj_path: &Path) -> Result<(), StoreError> {
         self.ensure_parent(obj_path)?;
 
@@ -170,6 +187,7 @@ impl FileStore {
                 Err(e) => return Err(StoreError::Rename(e)),
             }
         } else {
+            Self::touch_mtime(obj_path);
             let _ = fs::remove_file(staging_path);
         }
         Ok(())
@@ -275,6 +293,97 @@ impl FileStore {
             mime_type: mime_type.into(),
         })
     }
+
+    /// Store `data` with `mime_type` and report whether this call created a new
+    /// object (`true`) versus hitting an existing deduped object (`false`).
+    /// On a dedup hit, refreshes the object's `mtime` so concurrent GC respects
+    /// the grace window.
+    pub fn store_tracking_new(
+        &self,
+        data: &[u8],
+        mime_type: &str,
+    ) -> Result<(ContentHash, bool), StoreError> {
+        if self.config.read_only {
+            return Err(StoreError::ReadOnly);
+        }
+
+        let hash = ContentHash::from_data(data);
+        let obj_path = self.object_path(&hash);
+
+        let created_new = if !obj_path.exists() {
+            let mut chunk = self.create_staging()?;
+            chunk.write(data)?;
+            chunk.sync()?;
+            chunk.close();
+            self.place_object(&chunk.path, &obj_path)?;
+            true
+        } else {
+            Self::touch_mtime(&obj_path);
+            false
+        };
+
+        self.write_metadata(&hash, mime_type, data.len() as u64)?;
+
+        Ok((hash, created_new))
+    }
+
+    /// Enumerate every finalized object stored under `objects/<ab>/<rem>`.
+    ///
+    /// Skips non-shard directories, temporary rename files (`*.tmp.*`), and any
+    /// entry that does not form a valid [`ContentHash`]. Returns an empty list
+    /// if the `objects/` directory has not been created yet.
+    pub fn list_objects(&self) -> Result<Vec<StoredObjectInfo>, StoreError> {
+        let objects_dir = self.config.objects_dir();
+        let shard_entries = match fs::read_dir(&objects_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(StoreError::ReadObject {
+                    path: objects_dir,
+                    source: e,
+                });
+            }
+        };
+
+        let mut out = Vec::new();
+        for shard_entry in shard_entries.flatten() {
+            let shard_path = shard_entry.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            let prefix = shard_entry.file_name().to_string_lossy().into_owned();
+            if prefix.len() != 2 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let files = match fs::read_dir(&shard_path) {
+                Ok(rd) => rd,
+                Err(_) => continue,
+            };
+            for file_entry in files.flatten() {
+                let Ok(meta) = file_entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let remainder = file_entry.file_name().to_string_lossy().into_owned();
+                if remainder.contains(".tmp.") {
+                    continue;
+                }
+                let full = format!("{prefix}{remainder}");
+                let Ok(hash) = ContentHash::from_str_checked(&full) else {
+                    continue;
+                };
+                out.push(StoredObjectInfo {
+                    hash,
+                    size_bytes: meta.len(),
+                    modified: meta.modified().ok(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.hash.as_str().cmp(b.hash.as_str()));
+        Ok(out)
+    }
 }
 
 /// Incremental writer into CAS `staging/`, hashing as bytes arrive.
@@ -362,27 +471,7 @@ impl Drop for StreamingWriter {
 
 impl ContentStore for FileStore {
     fn store(&self, data: &[u8], mime_type: &str) -> Result<ContentHash, StoreError> {
-        if self.config.read_only {
-            return Err(StoreError::ReadOnly);
-        }
-
-        let hash = ContentHash::from_data(data);
-        let obj_path = self.object_path(&hash);
-
-        // Skip the write entirely when the object already exists (dedup).
-        // Otherwise write into a unique staging file and atomically rename it
-        // into place, so a concurrent reader never sees a torn object.
-        if !obj_path.exists() {
-            let mut chunk = self.create_staging()?;
-            chunk.write(data)?;
-            chunk.sync()?;
-            chunk.close();
-            self.place_object(&chunk.path, &obj_path)?;
-        }
-
-        self.write_metadata(&hash, mime_type, data.len() as u64)?;
-
-        Ok(hash)
+        self.store_tracking_new(data, mime_type).map(|(h, _)| h)
     }
 
     fn retrieve(&self, hash: &ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
@@ -871,5 +960,56 @@ mod tests {
             staging_residue(&store).is_empty(),
             "an unwritten, unfinalized writer must still clean up its empty staging file"
         );
+    }
+
+    #[test]
+    fn list_objects_enumerates_finalized_objects_and_skips_temp_files() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = FileStore::at_path(temp_dir.path());
+        assert!(store.list_objects().unwrap().is_empty());
+
+        let h1 = store.store(b"alpha", "text/plain").unwrap();
+        let h2 = store.store(b"beta-longer", "application/octet-stream").unwrap();
+
+        // Plant a stray cross-FS temp file in a shard dir; list_objects must ignore it.
+        let tmp_file = store
+            .config()
+            .objects_dir()
+            .join(h1.prefix())
+            .join(format!("{}.tmp.deadbeef", h1.remainder()));
+        fs::write(&tmp_file, b"partial").unwrap();
+
+        let listed = store.list_objects().unwrap();
+        assert_eq!(listed.len(), 2);
+        let by_hash: std::collections::HashMap<_, _> =
+            listed.into_iter().map(|i| (i.hash.clone(), i)).collect();
+        assert_eq!(by_hash[&h1].size_bytes, 5);
+        assert!(by_hash[&h1].modified.is_some());
+        assert_eq!(by_hash[&h2].size_bytes, 11);
+        assert!(by_hash[&h2].modified.is_some());
+    }
+
+    #[test]
+    fn dedup_store_bumps_mtime_and_reports_created_new() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = FileStore::at_path(temp_dir.path());
+
+        let (h1, created1) = store.store_tracking_new(b"dedup-mtime", "text/plain").unwrap();
+        assert!(created1);
+        let obj_path = store.path(&h1).unwrap();
+        let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&obj_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert_eq!(fs::metadata(&obj_path).unwrap().modified().unwrap(), old_time);
+
+        let (h2, created2) = store.store_tracking_new(b"dedup-mtime", "text/plain").unwrap();
+        assert_eq!(h1, h2);
+        assert!(!created2);
+        let bumped = fs::metadata(&obj_path).unwrap().modified().unwrap();
+        assert!(bumped > old_time, "dedup hit must refresh object mtime");
     }
 }

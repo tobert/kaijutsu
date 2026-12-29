@@ -112,6 +112,13 @@ impl KjDispatcher {
                         Ok(h) => h,
                         Err(e) => return KjResult::Err(format!("kj play --cas: invalid hash: {e}")),
                     };
+                    if let Err(stop) = self.admit_cas_read(
+                        caller,
+                        Some(hash.as_str()),
+                        crate::kernel_db::CasReadRoute::KjAudioRender,
+                    ) {
+                        return KjResult::Err(format!("kj play --cas: {stop}"));
+                    }
                     // The MIME comes from the object's own CAS metadata — no
                     // extension to sniff. An object not in the pool is a loud error.
                     let mime = match self.kernel().cas().inspect(&hash) {
@@ -240,6 +247,13 @@ impl KjDispatcher {
                         Ok(h) => h,
                         Err(e) => return KjResult::Err(format!("kj play --cas: invalid hash: {e}")),
                     };
+                    if let Err(stop) = self.admit_cas_read(
+                        caller,
+                        Some(hash.as_str()),
+                        crate::kernel_db::CasReadRoute::KjAudioRender,
+                    ) {
+                        return KjResult::Err(format!("kj play --cas: {stop}"));
+                    }
                     let mime = match self.kernel().cas().inspect(&hash) {
                         Ok(Some(r)) => r.mime_type,
                         Ok(None) => {

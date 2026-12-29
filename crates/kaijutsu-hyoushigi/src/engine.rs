@@ -805,6 +805,48 @@ impl Timeline {
         self.cas_pins.get(hash).copied().unwrap_or(0)
     }
 
+    /// Every `ContentHash` currently referenced by this timeline (active pins,
+    /// RAM CAS entries, retained committed cells, scheduled future recipes/fallbacks,
+    /// and `UseLastGood` cache). Used by CAS mark-and-sweep GC to keep live track
+    /// media intact.
+    pub fn live_cas_hashes(&self) -> Vec<ContentHash> {
+        let mut seen = std::collections::HashSet::new();
+        for (hash, &count) in &self.cas_pins {
+            if count > 0 {
+                seen.insert(hash.clone());
+            }
+        }
+        for hash in self.cas.keys() {
+            seen.insert(hash.clone());
+        }
+        for cell in &self.committed {
+            if let Body::Concrete(ref cref) = cell.body {
+                seen.insert(cref.hash.clone());
+            }
+        }
+        for sched in &self.future {
+            match &sched.cell.body {
+                Body::Concrete(cref) => {
+                    seen.insert(cref.hash.clone());
+                }
+                Body::Deferred(recipe) => {
+                    if let Some(h) = recipe.params.get("hash").and_then(|v| v.as_str())
+                        && let Ok(parsed) = ContentHash::from_str_checked(h)
+                    {
+                        seen.insert(parsed);
+                    }
+                    if let Fallback::Literal(ref cref) = recipe.fallback {
+                        seen.insert(cref.hash.clone());
+                    }
+                }
+            }
+        }
+        for (_, cref) in self.last_good_by_performer.values() {
+            seen.insert(cref.hash.clone());
+        }
+        seen.into_iter().collect()
+    }
+
     /// Deliver an ordered materialization ack (`Partial`, `Complete`, or `Skipped`).
     /// Returns the number of committed cells trimmed.
     pub fn ack_materialized(&mut self, ack: MaterializeAck) -> Result<usize, TimelineGapError> {

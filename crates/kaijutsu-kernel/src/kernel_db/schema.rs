@@ -1767,6 +1767,128 @@ CREATE TABLE IF NOT EXISTS cas_reads (
 );
 CREATE INDEX IF NOT EXISTS idx_cas_reads_performer ON cas_reads(performer, id);
 CREATE INDEX IF NOT EXISTS idx_cas_reads_hash ON cas_reads(hash, id) WHERE hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cas_reads_read_at ON cas_reads(read_at);
+
+-- Hourly rollup buckets compacted from `cas_reads` rows older than the raw
+-- audit retention window (7 days). Preserves exact per-(performer, route,
+-- allowed) read counts while bounding `cas_reads` growth.
+CREATE TABLE IF NOT EXISTS cas_reads_hourly (
+    hour_start_ms INTEGER NOT NULL,
+    performer     BLOB NOT NULL,
+    route         TEXT NOT NULL CHECK (route != ''),
+    allowed       INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    read_count    INTEGER NOT NULL CHECK (read_count >= 1),
+    PRIMARY KEY (hour_start_ms, performer, route, allowed)
+) WITHOUT ROWID;
+
+-- Revision-scoped artifact catalog (`docs/artifacts.md`).
+-- Private by default: only the owning context/creator and verified
+-- `OwnerUserKey` can read unless an active row in `artifact_grants` covers
+-- the requested revision and reader.
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_id     TEXT PRIMARY KEY CHECK (artifact_id != ''),
+    subject         TEXT NOT NULL CHECK (subject != ''),
+    filename        TEXT,
+    retention_class TEXT NOT NULL DEFAULT 'session_work'
+                    CHECK (retention_class IN ('ephemeral_spill', 'session_work', 'pinned_evidence', 'library')),
+    owner_principal BLOB NOT NULL,
+    owner_context   BLOB,
+    current_rev     INTEGER NOT NULL DEFAULT 0 CHECK (current_rev >= 0),
+    created_at      INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    updated_at      INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_owner_context
+    ON artifacts(owner_context) WHERE owner_context IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_artifacts_owner_principal
+    ON artifacts(owner_principal);
+
+-- Immutable numbered revisions (`artifact:<id>@<n>`) pointing to CAS digests.
+-- Restoring `@1` appends a new revision reusing the original `content_hash`.
+CREATE TABLE IF NOT EXISTS artifact_revisions (
+    artifact_id       TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    rev               INTEGER NOT NULL CHECK (rev >= 1),
+    content_hash      TEXT NOT NULL CHECK (content_hash != ''),
+    mime_type         TEXT NOT NULL CHECK (mime_type != ''),
+    size_bytes        INTEGER NOT NULL CHECK (size_bytes >= 0),
+    note              TEXT,
+    base_rev          INTEGER CHECK (base_rev IS NULL OR base_rev >= 1),
+    restored_from_rev INTEGER CHECK (restored_from_rev IS NULL OR restored_from_rev >= 1),
+    request_key       TEXT,
+    created_by        BLOB NOT NULL,
+    created_context   BLOB,
+    created_at        INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (artifact_id, rev)
+);
+CREATE INDEX IF NOT EXISTS idx_artifact_revisions_hash
+    ON artifact_revisions(content_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_artifact_revisions_idempotency
+    ON artifact_revisions(artifact_id, created_by, request_key)
+    WHERE request_key IS NOT NULL;
+
+-- Immutable provenance for each artifact revision (who, where, turn/tool call,
+-- block key, and source kind).
+CREATE TABLE IF NOT EXISTS artifact_origins (
+    artifact_id   TEXT NOT NULL,
+    rev           INTEGER NOT NULL,
+    actor_id      BLOB NOT NULL,
+    requester_id  BLOB NOT NULL,
+    context_id    BLOB,
+    block_key     TEXT,
+    turn_id       TEXT,
+    tool_call_key TEXT,
+    source_kind   TEXT NOT NULL CHECK (source_kind IN ('put', 'update', 'restore', 'import', 'kaishd')),
+    source_path   TEXT,
+    created_at    INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (artifact_id, rev),
+    FOREIGN KEY (artifact_id, rev) REFERENCES artifact_revisions(artifact_id, rev) ON DELETE CASCADE
+);
+
+-- Explicit share grants. `this_revision` covers only `rev == granted_at_rev`;
+-- `follow` is forward-only (`rev >= granted_at_rev`), never exposing older
+-- revisions retroactively.
+CREATE TABLE IF NOT EXISTS artifact_grants (
+    grant_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_id    TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    mode           TEXT NOT NULL CHECK (mode IN ('this_revision', 'follow')),
+    granted_at_rev INTEGER NOT NULL CHECK (granted_at_rev >= 1),
+    scope_preset   TEXT NOT NULL CHECK (scope_preset IN ('context', 'supervisor_tree', 'track', 'collection', 'house')),
+    scope_target   TEXT NOT NULL DEFAULT '',
+    granted_by     BLOB NOT NULL,
+    granted_at     INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    revoked_at     INTEGER,
+    revoked_by     BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_artifact_grants_artifact
+    ON artifact_grants(artifact_id) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_artifact_grants_scope
+    ON artifact_grants(scope_preset, scope_target) WHERE revoked_at IS NULL;
+
+-- Independent retention pins (`keep`, `ask`, `evidence`). An object stays
+-- protected from `kj cas rm` and `kj cas gc` until every active pin clears.
+CREATE TABLE IF NOT EXISTS artifact_pins (
+    pin_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    rev         INTEGER CHECK (rev IS NULL OR rev >= 1),
+    pin_kind    TEXT NOT NULL CHECK (pin_kind IN ('keep', 'ask', 'evidence')),
+    reason      TEXT,
+    ask_id      TEXT,
+    pinned_by   BLOB NOT NULL,
+    pinned_at   INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    expires_at  INTEGER,
+    released_at INTEGER,
+    released_by BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_artifact_pins_active
+    ON artifact_pins(artifact_id) WHERE released_at IS NULL;
+
+-- Read grants for named artifact collections (`scope_preset = 'collection'`).
+CREATE TABLE IF NOT EXISTS artifact_collection_grants (
+    collection_name TEXT NOT NULL CHECK (collection_name != ''),
+    principal_id    BLOB NOT NULL,
+    granted_by      BLOB NOT NULL,
+    granted_at      INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (collection_name, principal_id)
+);
 
 -- A retired table is dropped, not left behind. Child before parent: this
 -- foreign-keys onto `gate_actions`, so it must go first.

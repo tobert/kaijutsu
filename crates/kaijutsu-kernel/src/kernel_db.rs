@@ -78,6 +78,7 @@ mod context_ring;
 pub mod actor_instance;
 mod boards;
 mod agent_sessions;
+mod artifacts;
 mod authority_denials;
 mod cas_reads;
 mod context_placement;
@@ -121,7 +122,19 @@ pub use contexts::ContextRow;
 pub use boards::{BoardRow, BoardTopicRow};
 pub use agent_sessions::AgentSessionRow;
 pub use authority_denials::AuthorityDenial;
-pub use cas_reads::{CasRead, CasReadRoute, CasReadRow, CasReadStop};
+pub use artifacts::{
+    ArtifactGrantRow, ArtifactOperation, ArtifactOriginRow, ArtifactPinKind, ArtifactPinRow,
+    ArtifactReader, ArtifactRef, ArtifactRevisionRow, ArtifactRow, ArtifactSourceKind,
+    CasHashAuth, GrantMode, GrantScope, MAX_ARTIFACT_SUBJECT_COLS, NewArtifactOrigin,
+    PutArtifactParams, RestoreArtifactParams, RetentionClass, UpdateArtifactParams,
+    validate_artifact_subject,
+};
+#[cfg(test)]
+pub(crate) use artifacts::{extract_manifest_hashes, extract_v_cas_hashes};
+pub use cas_reads::{
+    CAS_READS_RAW_WINDOW_MS, CasRead, CasReadHourlyRow, CasReadRoute, CasReadRow, CasReadStop,
+    CasReadsCompactionReport,
+};
 pub use context_placement::ContextPlacement;
 pub use shadows::{IndexKey, Rendition, DESCRIBE as DESCRIBE_SHADOW, JUDGE as JUDGE_SHADOW};
 pub use editor_recovery::{CorruptRecovery, RecoveryEntry, RecoveryFile, RecoveryId, RecoverySession};

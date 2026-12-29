@@ -34,6 +34,16 @@ pub enum CasReadRoute {
     /// The media type of a block's stored object, read to filter
     /// `kj block list --content-type` or pick `kj block cat --latest`.
     KjBlockMime,
+    /// `kj artifact get`.
+    KjArtifactGet,
+    /// `kj artifact info`.
+    KjArtifactInfo,
+    /// `kj artifact list`.
+    KjArtifactList,
+    /// Remote artifact staging from `kaijutsu-kaishd`.
+    KaishdStage,
+    /// Model turn media hydration (`resolve_turn_media`).
+    TurnMedia,
 }
 
 impl CasReadRoute {
@@ -48,9 +58,17 @@ impl CasReadRoute {
             Self::Sftp => "sftp",
             Self::RpcVfs => "rpc vfs",
             Self::KjBlockMime => "kj block mime",
+            Self::KjArtifactGet => "kj artifact get",
+            Self::KjArtifactInfo => "kj artifact info",
+            Self::KjArtifactList => "kj artifact list",
+            Self::KaishdStage => "kaishd stage",
+            Self::TurnMedia => "turn media",
         }
     }
 }
+
+/// Raw `cas_reads` audit retention window before hourly rollup compaction: 7 days.
+pub const CAS_READS_RAW_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// One read to decide and record.
 #[derive(Debug, Clone, Copy)]
@@ -65,13 +83,49 @@ pub struct CasRead<'a> {
     /// The object read; `None` for a listing.
     pub hash: Option<&'a str>,
     pub route: CasReadRoute,
+    /// True only when the transport verified a live `OwnerUserKey` (or
+    /// trusted host admin / rc lifecycle) for this request.
+    pub owner_user_key: bool,
+}
+
+impl<'a> CasRead<'a> {
+    pub fn reader(&self) -> ArtifactReader {
+        ArtifactReader {
+            requester: self.requester,
+            performer: self.performer,
+            context: self.context,
+            owner_user_key: self.owner_user_key,
+        }
+    }
+}
+
+/// One rolled-up hourly bucket from `cas_reads_hourly`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CasReadHourlyRow {
+    pub hour_start_ms: i64,
+    pub performer: PrincipalId,
+    pub route: String,
+    pub allowed: bool,
+    pub read_count: i64,
+}
+
+/// Summary returned by [`KernelDb::compact_cas_reads`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CasReadsCompactionReport {
+    pub compacted_raw_rows: usize,
+    pub buckets_touched: usize,
+    pub cutoff_ms: i64,
 }
 
 /// Why a read did not happen. `Display` is the message for the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CasReadStop {
-    /// The performer's reads are off; the refusal was recorded.
+    /// The performer's `reads_cas` switch is off; the refusal was recorded.
     Refused(String),
+    /// The hash backs a private artifact outside the caller's scope; recorded
+    /// as `allowed = 0` but surfaced opaquely as not-found to avoid an existence
+    /// oracle.
+    NotFound(String),
     /// The record could not be written, so the read was not made.
     Unrecorded(String),
 }
@@ -79,7 +133,7 @@ pub enum CasReadStop {
 impl std::fmt::Display for CasReadStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(why) | Self::Unrecorded(why) => f.write_str(why),
+            Self::Refused(why) | Self::NotFound(why) | Self::Unrecorded(why) => f.write_str(why),
         }
     }
 }
@@ -118,10 +172,33 @@ impl KernelDb {
     }
 
     /// Decide one read and record it, allowed or refused, in one call under
-    /// the database lock. A principal with no character sheet is allowed. An
-    /// `Err` means nothing was recorded and the read must not happen.
+    /// the database lock. A principal with no character sheet is allowed for
+    /// legacy non-artifact blobs; any digest backing an artifact revision
+    /// enforces the uniform artifact grant check. An `Err` means nothing was
+    /// recorded and the read must not happen.
     pub fn admit_cas_read(&self, read: &CasRead<'_>) -> KernelDbResult<bool> {
-        let allowed = self.character_reads_cas(read.performer)?.unwrap_or(true);
+        let auth = self.decide_cas_read_auth(read)?;
+        let allowed = auth == CasHashAuth::Allowed;
+        self.record_cas_read(read, allowed)?;
+        Ok(allowed)
+    }
+
+    fn decide_cas_read_auth(&self, read: &CasRead<'_>) -> KernelDbResult<CasHashAuth> {
+        match read.hash {
+            Some(hash) => self.authorize_cas_hash(hash, &read.reader()),
+            None => {
+                if self.character_reads_cas(read.performer)?.unwrap_or(true) {
+                    Ok(CasHashAuth::Allowed)
+                } else {
+                    Ok(CasHashAuth::ReadsCasOff)
+                }
+            }
+        }
+    }
+
+    /// Record a `cas_reads` row directly (used when an artifact-addressed read
+    /// has already been decided on a specific revision).
+    pub fn record_cas_read(&self, read: &CasRead<'_>, allowed: bool) -> KernelDbResult<()> {
         self.conn.execute(
             "INSERT INTO cas_reads (performer, requester, context_id, hash, route, allowed)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -134,22 +211,132 @@ impl KernelDb {
                 allowed,
             ],
         )?;
-        Ok(allowed)
+        Ok(())
     }
 
     /// [`Self::admit_cas_read`] in the words a caller reports.
     pub fn cas_read_allowed(&self, read: &CasRead<'_>) -> Result<(), CasReadStop> {
-        match self.admit_cas_read(read) {
-            Ok(true) => Ok(()),
-            Ok(false) => {
+        let auth = match self.decide_cas_read_auth(read) {
+            Ok(a) => a,
+            Err(e) => {
+                return Err(CasReadStop::Unrecorded(format!(
+                    "the read was not recorded, so nothing was read: {e}"
+                )));
+            }
+        };
+        let allowed = auth == CasHashAuth::Allowed;
+        if let Err(e) = self.record_cas_read(read, allowed) {
+            return Err(CasReadStop::Unrecorded(format!(
+                "the read was not recorded, so nothing was read: {e}"
+            )));
+        }
+        match auth {
+            CasHashAuth::Allowed => Ok(()),
+            CasHashAuth::ReadsCasOff => {
                 let name = self.name_for(read.performer);
                 Err(CasReadStop::Refused(format!(
                     "character '{name}' does not read stored objects; a person turns reads back on with \
                      `kj character set '{name}' --cas`. The refusal is recorded (`kj cas log`)"
                 )))
             }
-            Err(e) => Err(CasReadStop::Unrecorded(format!("the read was not recorded, so nothing was read: {e}"))),
+            CasHashAuth::ArtifactDenied => {
+                let hash_label = read.hash.unwrap_or("<unknown>");
+                Err(CasReadStop::NotFound(format!("not found: {hash_label}")))
+            }
         }
+    }
+
+    /// Roll raw `cas_reads` rows older than `cutoff_ms` into hourly buckets in
+    /// `cas_reads_hourly` and delete the compacted raw rows inside a single
+    /// transaction, preserving exact total read counts per
+    /// `(hour_start_ms, performer, route, allowed)`.
+    pub fn compact_cas_reads(&self, cutoff_ms: i64) -> KernelDbResult<CasReadsCompactionReport> {
+        self.in_transaction(|db| {
+            let buckets_touched = db.conn.execute(
+                "INSERT INTO cas_reads_hourly (hour_start_ms, performer, route, allowed, read_count)
+                 SELECT
+                     CASE
+                         WHEN read_at >= 0 THEN (read_at / 3600000) * 3600000
+                         ELSE ((read_at - 3599999) / 3600000) * 3600000
+                     END AS hour_start_ms,
+                     performer,
+                     route,
+                     allowed,
+                     COUNT(*) AS read_count
+                 FROM cas_reads
+                 WHERE read_at < ?1
+                 GROUP BY
+                     CASE
+                         WHEN read_at >= 0 THEN (read_at / 3600000) * 3600000
+                         ELSE ((read_at - 3599999) / 3600000) * 3600000
+                     END,
+                     performer,
+                     route,
+                     allowed
+                 ON CONFLICT(hour_start_ms, performer, route, allowed)
+                 DO UPDATE SET read_count = read_count + excluded.read_count",
+                params![cutoff_ms],
+            )?;
+            let compacted_raw_rows = db.conn.execute(
+                "DELETE FROM cas_reads WHERE read_at < ?1",
+                params![cutoff_ms],
+            )?;
+            Ok(CasReadsCompactionReport {
+                compacted_raw_rows,
+                buckets_touched,
+                cutoff_ms,
+            })
+        })
+    }
+
+    /// Read rolled-up hourly buckets from `cas_reads_hourly`, newest hour first.
+    pub fn cas_reads_hourly(
+        &self,
+        performer: Option<PrincipalId>,
+        limit: usize,
+    ) -> KernelDbResult<Vec<CasReadHourlyRow>> {
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = if let Some(p) = performer {
+            let mut stmt = self.conn.prepare(
+                "SELECT hour_start_ms, performer, route, allowed, read_count
+                 FROM cas_reads_hourly
+                 WHERE performer = ?1
+                 ORDER BY hour_start_ms DESC, route ASC, allowed DESC
+                 LIMIT ?2",
+            )?;
+            let out = stmt
+                .query_map(params![blob_param(p.as_bytes()), lim], |r| {
+                    Ok(CasReadHourlyRow {
+                        hour_start_ms: r.get(0)?,
+                        performer: read_principal_id(r, 1)?,
+                        route: r.get(2)?,
+                        allowed: r.get(3)?,
+                        read_count: r.get(4)?,
+                    })
+                })?
+                .collect::<SqliteResult<_>>()?;
+            out
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT hour_start_ms, performer, route, allowed, read_count
+                 FROM cas_reads_hourly
+                 ORDER BY hour_start_ms DESC, performer ASC, route ASC, allowed DESC
+                 LIMIT ?1",
+            )?;
+            let out = stmt
+                .query_map(params![lim], |r| {
+                    Ok(CasReadHourlyRow {
+                        hour_start_ms: r.get(0)?,
+                        performer: read_principal_id(r, 1)?,
+                        route: r.get(2)?,
+                        allowed: r.get(3)?,
+                        read_count: r.get(4)?,
+                    })
+                })?
+                .collect::<SqliteResult<_>>()?;
+            out
+        };
+        Ok(rows)
     }
 
     /// Recorded reads, newest first, at most `limit`, narrowed to one
@@ -216,7 +403,7 @@ mod tests {
         let db = KernelDb::temporary().unwrap();
         let (a, b) = (PrincipalId::new(), PrincipalId::new());
         for (who, hash) in [(a, Some("h1")), (b, Some("h1")), (a, Some("h2")), (a, None)] {
-            let read = CasRead { requester: who, performer: who, context: None, hash, route: CasReadRoute::KjGet };
+            let read = CasRead { requester: who, performer: who, context: None, hash, route: CasReadRoute::KjGet, owner_user_key: false };
             assert!(db.admit_cas_read(&read).unwrap(), "a principal with no sheet reads");
         }
         let of_a = db.cas_reads(Some(a), None, 10).unwrap();

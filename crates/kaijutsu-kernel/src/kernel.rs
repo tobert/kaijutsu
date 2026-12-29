@@ -1673,6 +1673,20 @@ impl Kernel {
         self.track_timelines.remove(track_id);
     }
 
+    /// Collect every `ContentHash` currently referenced by any live context or
+    /// track `hyoushigi::Timeline` (pins, RAM CAS, retained committed cells,
+    /// and `UseLastGood` cache). Used by pin-safe CAS mark-and-sweep GC.
+    pub fn all_live_timeline_cas_hashes(&self) -> Vec<kaijutsu_cas::ContentHash> {
+        let mut out = Vec::new();
+        for entry in self.timelines.iter() {
+            out.extend(entry.value().lock().live_cas_hashes());
+        }
+        for entry in self.track_timelines.iter() {
+            out.extend(entry.value().lock().live_cas_hashes());
+        }
+        out
+    }
+
     /// Install the bounded beat-scheduler ingress once at startup. Returns false if already set.
     pub fn set_beat_ingress(&self, tx: crate::hyoushigi::BeatIngress) -> bool {
         self.beat_ingress.set(tx).is_ok()
@@ -2060,6 +2074,15 @@ impl Kernel {
     /// host's own offline `kj`. Context authority and the answers to held
     /// asks ask this; reading private content does not.
     pub fn session_acts_as_owner(&self, session: kaijutsu_types::SessionId) -> bool {
+        self.session_holds_user_key(session) || self.session_is_host_admin(session)
+    }
+
+    /// True only when `session` holds a positively verified live `OwnerUserKey`
+    /// or is the host's offline admin CLI session. Never inferred from the
+    /// absence of a non-user key or from `privileged` (rc lifecycle) flags.
+    /// `KernelDb::is_verified_owner_audit` additionally verifies live-person
+    /// identity and `performer == requester`.
+    pub fn session_may_audit_as_owner(&self, session: kaijutsu_types::SessionId) -> bool {
         self.session_holds_user_key(session) || self.session_is_host_admin(session)
     }
 

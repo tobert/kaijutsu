@@ -376,6 +376,7 @@ async fn deliver_live_input(
         kernel_db,
         documents,
         media_slots,
+        context_id,
     )
     .await;
     tracing::info!(%context_id, blocks = tail.delivered.len(), messages = delivered.len(),
@@ -2497,6 +2498,7 @@ async fn run_llm_stream(
             &kernel_db,
             &documents,
             &media_slots,
+            context_id,
         )
         .await;
     }

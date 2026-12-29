@@ -54,12 +54,28 @@ impl KjDispatcher {
         // The rc lifecycle writes every `/config` tree; anyone else copies
         // into one only within the performer's reach (`vfs::config_writes`).
         let config_writes = self.config_writes(caller);
-        self.cp(&parsed.src, &parsed.dst, &config_writes).await
+        self.cp(caller, &parsed.src, &parsed.dst, &config_writes).await
     }
 
-    async fn cp(&self, src: &str, dst: &str, config_writes: &crate::vfs::ConfigWrites) -> KjResult {
+    async fn cp(
+        &self,
+        caller: &KjCaller,
+        src: &str,
+        dst: &str,
+        config_writes: &crate::vfs::ConfigWrites,
+    ) -> KjResult {
         let vfs = self.kernel().vfs();
         let src_path = Path::new(src);
+
+        if let Some(hash) = crate::vfs::cas_object_at(src_path)
+            && let Err(stop) = self.admit_cas_read(
+                caller,
+                Some(hash.as_str()),
+                crate::kernel_db::CasReadRoute::Shell,
+            )
+        {
+            return KjResult::Err(format!("kj cp: {src}: {stop}"));
+        }
 
         let src_attr = match vfs.getattr(src_path).await {
             Ok(a) => a,

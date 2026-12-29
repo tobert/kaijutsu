@@ -891,6 +891,28 @@ impl McpServerLike for BlockToolsServer {
                     }
                 };
 
+                // Gate raw CAS digest lookup through the uniform artifact/CAS
+                // authorization seam before inspecting metadata.
+                if let Some(db) = self.documents.db() {
+                    let read = crate::kernel_db::CasRead {
+                        requester: tool_ctx.inv.principal_id,
+                        performer: tool_ctx.inv.actor_id,
+                        context: tool_ctx.inv.context_id,
+                        hash: Some(hash.as_str()),
+                        route: crate::kernel_db::CasReadRoute::KjBlockMime,
+                        owner_user_key: false,
+                    };
+                    if let Err(stop) = db.lock().cas_read_allowed(&read) {
+                        let msg = match stop {
+                            crate::kernel_db::CasReadStop::NotFound(_) => {
+                                format!("not found in CAS: {}", p.hash)
+                            }
+                            other => other.to_string(),
+                        };
+                        return Ok(from_exec_result(ExecResult::failure(1, msg)));
+                    }
+                }
+
                 // A well-formed hash says nothing about what the CAS actually
                 // holds under it. Read back the type recorded at store time
                 // (`ContentStore::inspect`, the same lookup `kj cas info`
@@ -936,6 +958,27 @@ impl McpServerLike for BlockToolsServer {
                     && let Err(denied) = guard.check_read(&tool_ctx, &path)
                 {
                     return Ok(from_exec_result(denied));
+                }
+                if let Some(cas_hash) = crate::vfs::cas_object_at(std::path::Path::new(&path))
+                    && let Some(db) = self.documents.db()
+                {
+                    let read = crate::kernel_db::CasRead {
+                        requester: tool_ctx.inv.principal_id,
+                        performer: tool_ctx.inv.actor_id,
+                        context: tool_ctx.inv.context_id,
+                        hash: Some(cas_hash.as_str()),
+                        route: crate::kernel_db::CasReadRoute::Shell,
+                        owner_user_key: false,
+                    };
+                    if let Err(stop) = db.lock().cas_read_allowed(&read) {
+                        let msg = match stop {
+                            crate::kernel_db::CasReadStop::NotFound(_) => {
+                                format!("{path}: not found")
+                            }
+                            other => format!("{path}: {other}"),
+                        };
+                        return Ok(from_exec_result(ExecResult::failure(1, msg)));
+                    }
                 }
 
                 let data = match self.vfs.read_all(std::path::Path::new(&path)).await {

@@ -1106,12 +1106,20 @@ fn stage_remote_artifact_over_ssh_stores_multichunk_bytes_in_kernel_cas() {
             fingerprint: f.fingerprint.clone(),
         };
 
-        let (hash, size, rel) = f
+        let owner_reader = kaijutsu_kernel::kernel_db::ArtifactReader {
+            requester: kaijutsu_types::PrincipalId::system(),
+            performer: kaijutsu_types::PrincipalId::system(),
+            context: None,
+            owner_user_key: true,
+        };
+        let (art_id, hash, size, rel) = f
             .server
             .kernel
             .execution()
             .stage_remote_artifact(
                 &binding,
+                &owner_reader,
+                f.server.kernel.kernel_db(),
                 "",
                 "out/render.bin",
                 "application/octet-stream",
@@ -1119,6 +1127,7 @@ fn stage_remote_artifact_over_ssh_stores_multichunk_bytes_in_kernel_cas() {
             )
             .await
             .expect("stage multi-chunk artifact into kernel CAS");
+        assert!(!art_id.is_empty());
         assert_eq!(rel, "out/render.bin");
         assert_eq!(size, payload.len() as u64);
         let stored = f
@@ -1137,6 +1146,8 @@ fn stage_remote_artifact_over_ssh_stores_multichunk_bytes_in_kernel_cas() {
             .execution()
             .stage_remote_artifact(
                 &binding,
+                &owner_reader,
+                f.server.kernel.kernel_db(),
                 "",
                 "out/missing.bin",
                 "application/octet-stream",

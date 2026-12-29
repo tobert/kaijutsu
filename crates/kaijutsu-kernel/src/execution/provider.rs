@@ -842,22 +842,92 @@ impl Registry {
     }
 
     /// Stage a workspace artifact from a bound `kaijutsu-kaishd` provider into
-    /// the kernel's CAS without giving the provider direct access to the kernel
-    /// data directory. Uses shareable fixtures until Wave 4 private artifact
-    /// revision shares (`docs/artifacts.md`).
+    /// the kernel's CAS as a private revision-scoped artifact (`docs/artifacts.md`)
+    /// without giving the provider direct access to the kernel data directory.
+    ///
+    /// Checks caller standing against `db` BEFORE requesting any bytes from
+    /// `kaishd`:
+    /// - Performer must have `reads_cas` enabled.
+    /// - Unless the caller presents a verified `OwnerUserKey`, `reader.context`
+    ///   must exist, be performed by `reader.performer`, and be bound in
+    ///   `context_execution` to this exact `binding`.
+    /// - Fails closed on any DB error.
+    ///
+    /// On success, commits the staged digest as a private `@1` artifact
+    /// (`ArtifactSourceKind::Kaishd`) owned by `reader.context` / `reader.performer`
+    /// and returns `(artifact_id, content_hash, total_bytes, normalized_path)`.
+    fn verify_stage_standing(
+        binding: &Binding,
+        reader: &crate::kernel_db::ArtifactReader,
+        db: &parking_lot::Mutex<crate::kernel_db::KernelDb>,
+    ) -> Result<(), String> {
+        let guard = db.lock();
+        let reads_cas = guard
+            .character_reads_cas(reader.performer)
+            .map_err(|e| format!("standing check failed: {e}"))?
+            .unwrap_or(true);
+        if !reads_cas {
+            return Err(format!(
+                "standing denied: performer '{}' does not read stored objects",
+                guard.name_for(reader.performer)
+            ));
+        }
+        let is_owner_audit = guard
+            .is_verified_owner_audit(reader)
+            .map_err(|e| format!("standing check failed: {e}"))?;
+        if !is_owner_audit {
+            let ctx_id = reader.context.ok_or_else(|| {
+                "standing denied: staging a remote artifact requires a bound context or verified OwnerUserKey".to_string()
+            })?;
+            let ctx = guard
+                .get_context(ctx_id)
+                .map_err(|e| format!("standing check failed: {e}"))?
+                .ok_or_else(|| format!("standing denied: context {ctx_id} not found"))?;
+            if ctx.performer != Some(reader.performer) {
+                return Err(format!(
+                    "standing denied: caller does not perform context {ctx_id}"
+                ));
+            }
+            let bound = guard
+                .execution_binding(ctx_id)
+                .map_err(|e| format!("standing check failed: {e}"))?
+                .ok_or_else(|| {
+                    format!("standing denied: context {ctx_id} has no remote execution binding")
+                })?;
+            if bound != *binding {
+                return Err(format!(
+                    "standing denied: context {ctx_id} is not bound to provider '{}'",
+                    binding.provider
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn stage_remote_artifact(
         &self,
         binding: &Binding,
+        reader: &crate::kernel_db::ArtifactReader,
+        db: &parking_lot::Mutex<crate::kernel_db::KernelDb>,
         cwd: &str,
         path: &str,
         mime_type: &str,
         store: &dyn kaijutsu_cas::ContentStore,
-    ) -> Result<(kaijutsu_cas::ContentHash, u64, String), String> {
+    ) -> Result<(String, kaijutsu_cas::ContentHash, u64, String), String> {
+        // Pre-flight standing check (fail closed on DB errors).
+        Self::verify_stage_standing(binding, reader, db)?;
+
         let mut offset: u64 = 0;
         let mut expected_total: Option<u64> = None;
         let mut normalized_path = String::new();
         let mut buf: Vec<u8> = Vec::new();
         loop {
+            if offset > 0 {
+                // Re-verify standing across chunks so mid-transfer revocation
+                // stops staging immediately.
+                Self::verify_stage_standing(binding, reader, db)?;
+            }
             let reply = self
                 .read_artifact(
                     binding,
@@ -922,10 +992,82 @@ impl Registry {
                 "remote artifact '{normalized_path}' size mismatch (expected {expected} bytes, got {total})"
             ));
         }
+
+        // Re-verify standing immediately before writing CAS and DB rows.
+        Self::verify_stage_standing(binding, reader, db)?;
+
+        let expected_hash = kaijutsu_cas::ContentHash::from_data(&buf);
+        let existed_before = store.exists(&expected_hash);
         let hash = store
             .store(&buf, mime_type)
             .map_err(|e| format!("store staged artifact '{normalized_path}' in CAS: {e}"))?;
-        Ok((hash, total, normalized_path))
+
+        // Commit as a private revision-scoped artifact and record the audit row
+        // atomically; if either fails and this call created the blob, unlink it
+        // so failed staging never leaves legacy-readable bytes in CAS.
+        let filename = std::path::Path::new(&normalized_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let subject_raw = filename
+            .as_deref()
+            .unwrap_or("kaishd artifact")
+            .chars()
+            .take(crate::kernel_db::MAX_ARTIFACT_SUBJECT_COLS)
+            .collect::<String>();
+        let subject = if subject_raw.trim().is_empty() {
+            "kaishd artifact".to_string()
+        } else {
+            subject_raw
+        };
+        let commit_res = {
+            let guard = db.lock();
+            guard
+                .create_artifact(crate::kernel_db::PutArtifactParams {
+                    artifact_id: None,
+                    subject,
+                    filename,
+                    retention_class: crate::kernel_db::RetentionClass::SessionWork,
+                    content_hash: hash.to_string(),
+                    mime_type: mime_type.to_string(),
+                    size_bytes: total as i64,
+                    note: Some(format!("staged from kaishd provider '{}'", binding.provider)),
+                    request_key: None,
+                    origin: crate::kernel_db::NewArtifactOrigin {
+                        actor_id: reader.performer,
+                        requester_id: reader.requester,
+                        context_id: reader.context,
+                        block_key: None,
+                        turn_id: None,
+                        tool_call_key: None,
+                        source_kind: crate::kernel_db::ArtifactSourceKind::Kaishd,
+                        source_path: Some(normalized_path.clone()),
+                    },
+                })
+                .and_then(|(art, _)| {
+                    guard.record_cas_read(
+                        &crate::kernel_db::CasRead {
+                            requester: reader.requester,
+                            performer: reader.performer,
+                            context: reader.context,
+                            hash: Some(hash.as_str()),
+                            route: crate::kernel_db::CasReadRoute::KaishdStage,
+                            owner_user_key: reader.owner_user_key,
+                        },
+                        true,
+                    )?;
+                    Ok(art)
+                })
+        };
+        let art = match commit_res {
+            Ok(art) => art,
+            Err(e) => {
+                if !existed_before {
+                    let _ = store.remove(&hash);
+                }
+                return Err(format!("catalog staged artifact '{normalized_path}': {e}"));
+            }
+        };
+        Ok((art.artifact_id, hash, total, normalized_path))
     }
 
     /// Non-blocking fire-and-forget cancel used by `CancelOnDrop`.
@@ -1246,7 +1388,9 @@ mod tests {
     async fn stage_remote_artifact_rejects_inconsistent_or_oversized_transfers() {
         use kaijutsu_types::kaishd::ReadArtifactOutcome;
 
-        async fn run_case(replies: Vec<ReadArtifactReply>) -> Result<(kaijutsu_cas::ContentHash, u64, String), String> {
+        async fn run_case(
+            replies: Vec<ReadArtifactReply>,
+        ) -> Result<(String, kaijutsu_cas::ContentHash, u64, String), String> {
             let r = Arc::new(Registry::new());
             let (info, mut cmds) = r
                 .register("key".into(), test_hello("key", "g1", [4u8; 16], 1))
@@ -1259,8 +1403,25 @@ mod tests {
                     }
                 }
             });
+            let db = parking_lot::Mutex::new(crate::kernel_db::KernelDb::temporary().unwrap());
+            let owner = crate::kernel_db::ArtifactReader {
+                requester: kaijutsu_types::PrincipalId::system(),
+                performer: kaijutsu_types::PrincipalId::system(),
+                context: None,
+                owner_user_key: true,
+            };
             let store = kaijutsu_cas::FileStore::at_path(tempfile::tempdir().unwrap().keep());
-            let out = r.stage_remote_artifact(&info.binding, "", "out.bin", "application/octet-stream", &store).await;
+            let out = r
+                .stage_remote_artifact(
+                    &info.binding,
+                    &owner,
+                    &db,
+                    "",
+                    "out.bin",
+                    "application/octet-stream",
+                    &store,
+                )
+                .await;
             let _ = responder.await;
             out
         }
@@ -1296,5 +1457,108 @@ mod tests {
             ReadArtifactReply::Ok(ReadArtifactOutcome { data: vec![], total_bytes: 8, eof: false, path: "out.bin".into() }),
         ]).await.unwrap_err();
         assert!(err.contains("empty non-EOF"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stage_remote_artifact_checks_standing_and_creates_private_artifact() {
+        use kaijutsu_types::kaishd::ReadArtifactOutcome;
+
+        let r = Arc::new(Registry::new());
+        let (info, mut cmds) = r
+            .register("key".into(), test_hello("key", "g1", [5u8; 16], 1))
+            .await
+            .unwrap();
+        let db = parking_lot::Mutex::new(crate::kernel_db::KernelDb::temporary().unwrap());
+        let worker = kaijutsu_types::PrincipalId::new();
+        let outsider = kaijutsu_types::PrincipalId::new();
+        let bound_ctx = kaijutsu_types::ContextId::new();
+        let other_ctx = kaijutsu_types::ContextId::new();
+        {
+            let guard = db.lock();
+            for (ctx, perf, label) in [(bound_ctx, worker, "bound"), (other_ctx, outsider, "other")] {
+                let ws_id = guard.get_or_create_default_workspace(perf).unwrap();
+                guard
+                    .insert_document(&crate::kernel_db::DocumentRow {
+                        document_id: ctx,
+                        workspace_id: ws_id,
+                        doc_kind: kaijutsu_types::DocKind::Conversation,
+                        language: None,
+                        path: None,
+                        created_at: 1,
+                        created_by: perf,
+                    })
+                    .unwrap();
+                guard
+                    .insert_context(&crate::kernel_db::ContextRow {
+                        context_id: ctx,
+                        label: Some(label.into()),
+                        system_prompt: None,
+                        context_state: kaijutsu_types::ContextState::Live,
+                        created_at: 1,
+                        created_by: perf,
+                        forked_from: None,
+                        fork_kind: None,
+                        archived_at: None,
+                        workspace_id: None,
+                        preset_id: None,
+                        concluded_at: None,
+                        last_activity_at: Some(1),
+                        promoted_at: None,
+                        pinned_slot: None,
+                        demoted_at: None,
+                        paused_at: None,
+                        origin_host: None,
+                        performer: Some(perf),
+                        supervisor_ctx: None,
+                        persona: None,
+                        board_id: None,
+                    })
+                    .unwrap();
+            }
+            guard.insert_execution_binding(bound_ctx, &info.binding).unwrap();
+        }
+
+        let store = kaijutsu_cas::FileStore::at_path(tempfile::tempdir().unwrap().keep());
+        // Outsider context (not bound to this provider) MUST be denied before any RPC hits kaishd!
+        let r_out = crate::kernel_db::ArtifactReader {
+            requester: outsider,
+            performer: outsider,
+            context: Some(other_ctx),
+            owner_user_key: false,
+        };
+        let denied = r
+            .stage_remote_artifact(&info.binding, &r_out, &db, "", "out.bin", "text/plain", &store)
+            .await
+            .unwrap_err();
+        assert!(denied.contains("standing denied"), "{denied}");
+        assert!(cmds.try_recv().is_err(), "denied caller must not send ReadArtifact to kaishd");
+
+        // Bound context succeeds and creates a private artifact unreadable by outsider via raw hash!
+        let responder = tokio::spawn(async move {
+            if let Some(ProviderCommand::ReadArtifact { reply, .. }) = cmds.recv().await {
+                let _ = reply.send(Ok(ReadArtifactReply::Ok(ReadArtifactOutcome {
+                    data: b"build-secret".to_vec(),
+                    total_bytes: 12,
+                    eof: true,
+                    path: "out.bin".into(),
+                })));
+            }
+        });
+        let r_bound = crate::kernel_db::ArtifactReader {
+            requester: worker,
+            performer: worker,
+            context: Some(bound_ctx),
+            owner_user_key: false,
+        };
+        let (art_id, hash, size, _) = r
+            .stage_remote_artifact(&info.binding, &r_bound, &db, "", "out.bin", "text/plain", &store)
+            .await
+            .unwrap();
+        let _ = responder.await;
+        assert_eq!(size, 12);
+        assert!(!art_id.is_empty());
+
+        assert!(db.lock().can_read_cas_hash(hash.as_str(), &r_bound).unwrap());
+        assert!(!db.lock().can_read_cas_hash(hash.as_str(), &r_out).unwrap(), "staged artifact must be private to bound context");
     }
 }

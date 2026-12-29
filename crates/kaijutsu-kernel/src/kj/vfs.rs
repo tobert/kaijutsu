@@ -46,7 +46,7 @@ enum VfsCommand {
 }
 
 impl KjDispatcher {
-    pub(crate) async fn dispatch_vfs(&self, argv: &[String], _caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_vfs(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         let parsed = match super::parse_or_help::<VfsArgs>("vfs", argv) {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
@@ -57,16 +57,21 @@ impl KjDispatcher {
                 path,
                 depth,
                 max_entries,
-            } => self.vfs_snapshot(&path, depth, max_entries).await,
+            } => self.vfs_snapshot(caller, &path, depth, max_entries).await,
             VfsCommand::Activity { path } => self.vfs_activity(path.as_deref()).await,
         }
     }
 
-    async fn vfs_snapshot(&self, path: &str, depth: u32, max_entries: u32) -> KjResult {
-        match self
-            .kernel()
-            .snapshot(std::path::Path::new(path), depth, max_entries)
-            .await
+    async fn vfs_snapshot(&self, caller: &KjCaller, path: &str, depth: u32, max_entries: u32) -> KjResult {
+        let reader = self.artifact_reader(caller);
+        match crate::artifacts::filtered_vfs_snapshot(
+            self.kernel(),
+            std::path::Path::new(path),
+            depth,
+            max_entries,
+            &reader,
+        )
+        .await
         {
             Ok(result) => {
                 let mut lines = Vec::new();

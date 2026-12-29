@@ -365,6 +365,19 @@ pub(crate) const VERB_MATRIX: &[VerbSpec] = &[
     v!("alias remove", Write, OwnContext, HOUSE_AND_CONFIG_WRITE, Always, GF::None),
     v!("alias set",    Write, OwnContext, HOUSE_AND_CONFIG_WRITE, Always, GF::None),
 
+    // artifact (worker; revision-scoped private drafts and explicit shares)
+    v!("artifact get",     FlagWrite { flag: "out" }, FlagOwnContext { flag: "out" }, OPEN, Open, GF::Read),
+    v!("artifact history", Read,  ContextFree, OPEN, Open, GF::Read),
+    v!("artifact info",    Read,  ContextFree, OPEN, Open, GF::Read),
+    v!("artifact keep",    Write, OwnContext,  OPEN, Open, GF::None),
+    v!("artifact list",    Read,  ContextFree, OPEN, Open, GF::Read),
+    v!("artifact put",     Write, OwnContext,  OPEN, Open, GF::None),
+    v!("artifact release", Write, OwnContext,  OPEN, Open, GF::None),
+    v!("artifact restore", Write, OwnContext,  OPEN, Open, GF::None),
+    v!("artifact revoke",  Write, OwnContext,  OPEN, Open, GF::None),
+    v!("artifact share",   Write, OwnContext,  OPEN, Open, GF::None),
+    v!("artifact update",  Write, OwnContext,  OPEN, Open, GF::None),
+
     // attach (house)
     v!("attach", Write, OwnContext, HOUSE, Open, GF::None),
 
@@ -449,7 +462,8 @@ pub(crate) const VERB_MATRIX: &[VerbSpec] = &[
     v!("cache clear", Write, OwnContext,  OPEN, Open, GF::None),
     v!("cache list",  Read,  ContextFree, OPEN, Open, GF::Read),
 
-    // cas (worker; put and rm require operator)
+    // cas (worker; put and rm require operator; gc requires house + operator)
+    v!("cas gc",   FlagRead { flag: "dry_run" }, OwnContext, HOUSE_AND_OPERATOR, Open, GF::None),
     v!("cas get",  FlagWrite { flag: "out" }, FlagOwnContext { flag: "out" }, OPEN, Open, GF::Read),
     v!("cas info", Read,  ContextFree, OPEN, Open, GF::Read),
     v!("cas list", Read,  ContextFree, OPEN, Open, GF::Read),

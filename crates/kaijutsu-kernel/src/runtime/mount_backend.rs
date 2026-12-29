@@ -271,6 +271,7 @@ impl MountBackend {
         if let Some(hash) = crate::vfs::cas_object_at(path) {
             self.docs_tools.admit_cas_read(&hash.to_string()).map_err(|stop| match stop {
                 crate::kernel_db::CasReadStop::Refused(why) => BackendError::PermissionDenied(format!("{}: {why}", path.display())),
+                crate::kernel_db::CasReadStop::NotFound(_) => BackendError::NotFound(path.display().to_string()),
                 crate::kernel_db::CasReadStop::Unrecorded(why) => BackendError::Io(format!("{}: {why}", path.display())),
             })?;
         }
@@ -735,7 +736,15 @@ impl KernelBackend for MountBackend {
             .map_err(vfs_to_backend)?;
         let mut listed = Vec::with_capacity(entries.len());
         for entry in &entries {
-            match self.lstat_entry(&path.join(&entry.name), &entry.name).await {
+            let child = path.join(&entry.name);
+            if let Some(hash) = crate::vfs::cas_object_at(&child) {
+                match self.docs_tools.can_read_cas_hash(&hash.to_string()) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => return Err(BackendError::Io(e)),
+                }
+            }
+            match self.lstat_entry(&child, &entry.name).await {
                 Ok(listed_entry) => listed.push(listed_entry),
                 Err(e) if e.is_not_found() => continue,
                 Err(e) if e.is_permission_denied() => listed.push(kj_dir_entry_to_kaish(entry)),
@@ -749,9 +758,25 @@ impl KernelBackend for MountBackend {
     /// the kernel namespace: an absolute target names a kernel path, and a
     /// relative one resolves against the link's directory. A dangling link
     /// is not found; more than `MAX_SYMLINK_HOPS` links refuse.
+    /// Checks `/v/cas` artifact authorization on EVERY symlink hop.
     async fn stat(&self, path: &Path) -> BackendResult<DirEntry> {
         let mut current = path.to_path_buf();
         for _ in 0..=MAX_SYMLINK_HOPS {
+            if let Some(hash) = crate::vfs::cas_object_at(&current) {
+                match self.docs_tools.authorize_cas_hash(&hash.to_string()) {
+                    Ok(crate::kernel_db::CasHashAuth::Allowed) => {}
+                    Ok(crate::kernel_db::CasHashAuth::ReadsCasOff) => {
+                        return Err(BackendError::PermissionDenied(format!(
+                            "{}: stored object reads are disabled",
+                            current.display()
+                        )));
+                    }
+                    Ok(crate::kernel_db::CasHashAuth::ArtifactDenied) => {
+                        return Err(BackendError::NotFound(path.display().to_string()));
+                    }
+                    Err(e) => return Err(BackendError::Io(e)),
+                }
+            }
             let attr = self
                 .mount_table
                 .getattr(&current)
@@ -777,6 +802,21 @@ impl KernelBackend for MountBackend {
     /// Report a final symlink as a link, as `lstat(2)` does, with its
     /// target.
     async fn lstat(&self, path: &Path) -> BackendResult<DirEntry> {
+        if let Some(hash) = crate::vfs::cas_object_at(path) {
+            match self.docs_tools.authorize_cas_hash(&hash.to_string()) {
+                Ok(crate::kernel_db::CasHashAuth::Allowed) => {}
+                Ok(crate::kernel_db::CasHashAuth::ReadsCasOff) => {
+                    return Err(BackendError::PermissionDenied(format!(
+                        "{}: stored object reads are disabled",
+                        path.display()
+                    )));
+                }
+                Ok(crate::kernel_db::CasHashAuth::ArtifactDenied) => {
+                    return Err(BackendError::NotFound(path.display().to_string()));
+                }
+                Err(e) => return Err(BackendError::Io(e)),
+            }
+        }
         self.lstat_entry(path, &path_name(path)).await.map_err(vfs_to_backend)
     }
 
@@ -829,6 +869,12 @@ impl KernelBackend for MountBackend {
     }
 
     async fn exists(&self, path: &Path) -> bool {
+        if let Some(hash) = crate::vfs::cas_object_at(path) {
+            match self.docs_tools.can_read_cas_hash(&hash.to_string()) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => return false,
+            }
+        }
         self.mount_table.exists(path).await
     }
 
@@ -1256,6 +1302,84 @@ mod tests {
         assert_eq!(seen, [("shell", hash.clone(), Some(context), false), ("shell", hash, Some(context), true)]);
         backend.list(Path::new(kaijutsu_types::paths::CAS_ROOT)).await.unwrap();
         assert_eq!(kernel.kernel_db().lock().cas_reads(None, None, 10).unwrap().len(), 2, "a listing of shards is not an object read");
+    }
+
+    /// A shell read, stat, exists, or shard listing under `/v/cas` MUST deny
+    /// or hide a private artifact digest outside its granted scope.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shell_v_cas_denies_private_artifact_across_scopes() {
+        use kaijutsu_cas::ContentStore;
+        let blocks = shared_block_store(PrincipalId::system());
+        let kernel = Arc::new(KaijutsuKernel::new_ephemeral("test-cas-priv").await);
+        let hash = kernel.cas().store(b"top secret", "text/plain").unwrap();
+        let owner = PrincipalId::new();
+        let outsider = PrincipalId::new();
+        let ctx_owner = kaijutsu_types::ContextId::new();
+        let ctx_other = kaijutsu_types::ContextId::new();
+        {
+            let db = kernel.kernel_db().lock();
+            for (p, name) in [(owner, "owner"), (outsider, "outsider")] {
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    principal_id: p, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None,
+                    root: false, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
+                }).unwrap();
+            }
+            db.create_artifact(crate::kernel_db::PutArtifactParams {
+                artifact_id: None,
+                subject: "Private shell artifact".into(),
+                filename: None,
+                retention_class: crate::kernel_db::RetentionClass::SessionWork,
+                content_hash: hash.to_string(),
+                mime_type: "text/plain".into(),
+                size_bytes: 10,
+                note: None,
+                request_key: None,
+                origin: crate::kernel_db::NewArtifactOrigin {
+                    actor_id: owner,
+                    requester_id: owner,
+                    context_id: Some(ctx_owner),
+                    block_key: None,
+                    turn_id: None,
+                    tool_call_key: None,
+                    source_kind: crate::kernel_db::ArtifactSourceKind::Put,
+                    source_path: None,
+                },
+            }).unwrap();
+        }
+        let mount_table = Arc::new(MountTable::new());
+        mount_table.mount(kaijutsu_types::paths::CAS_ROOT, crate::vfs::CasFs::new(kernel.cas().clone())).await;
+        let path = format!("{}/{}/{hash}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
+        let shard_path = format!("{}/{}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
+
+        let make_backend = |p: PrincipalId, ctx: kaijutsu_types::ContextId| {
+            let sid = kaijutsu_types::SessionId::new();
+            let sc = crate::runtime::context_engine::session_context_map();
+            sc.insert(sid, ctx);
+            let fc = Arc::new(FileDocumentCache::new(blocks.clone(), mount_table.clone(), test_kernel_db()));
+            let docs = Arc::new(KaijutsuBackend::new(
+                blocks.clone(),
+                kernel.clone(),
+                crate::runtime::context_shell::ShellIdentity {
+                    requester: p, performer: p, reviewer: None, context: ctx, session: sid,
+                },
+                sc,
+            ));
+            MountBackend::new(mount_table.clone(), docs, fc, p, ConfigWrites::Open)
+        };
+
+        let owner_b = make_backend(owner, ctx_owner);
+        let outsider_b = make_backend(outsider, ctx_other);
+
+        // Owning context reads fine.
+        assert_eq!(owner_b.read(Path::new(&path), None).await.unwrap(), b"top secret");
+        assert!(owner_b.exists(Path::new(&path)).await);
+
+        // Outsider context gets opaque NotFound on read & stat, false on exists, and hidden in shard listing.
+        assert!(matches!(outsider_b.read(Path::new(&path), None).await, Err(BackendError::NotFound(_))));
+        assert!(matches!(outsider_b.stat(Path::new(&path)).await, Err(BackendError::NotFound(_))));
+        assert!(!outsider_b.exists(Path::new(&path)).await);
+        let listed = outsider_b.list(Path::new(&shard_path)).await.unwrap();
+        assert!(!listed.iter().any(|e| e.name == hash.as_str()), "shard listing must hide private hash");
     }
 
     #[tokio::test(flavor = "current_thread")]

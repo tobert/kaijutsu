@@ -893,6 +893,7 @@ impl RpcGate {
         let conn = self.connection.borrow();
         let session = Some((conn.session_id, conn.session_contexts.clone()));
         let reader = Reader::of(&conn);
+        let reader_for_owner = reader.clone();
         let weak = Arc::downgrade(&self.kernel.kernel);
         let config_reach: kaijutsu_kernel::vfs::ConfigReach = Arc::new(move || match weak.upgrade() {
             Some(kernel) => reader.config_writes(&kernel),
@@ -901,7 +902,13 @@ impl RpcGate {
                 reason: "the kernel is shutting down".to_string(),
             },
         });
-        crate::rpc::VfsImpl::new(self.kernel.kernel.clone(), conn.principal, session, config_reach)
+        crate::rpc::VfsImpl::with_owner_key_check(
+            self.kernel.kernel.clone(),
+            conn.principal,
+            session,
+            config_reach,
+            Arc::new(move || reader_for_owner.is_user_key()),
+        )
     }
 
     pub(crate) fn client_view_key(&self, client_id: &str) -> String {
@@ -1738,6 +1745,24 @@ impl EditorGuard {
         path: &str,
     ) -> Result<(kaijutsu_kernel::editor::EditorSessionId, kaijutsu_kernel::editor::EditorState), capnp::Error> {
         let owner = self.actor();
+        if let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(std::path::Path::new(path)) {
+            let hash_str = hash.to_string();
+            let (active_ctx, owner_user_key) = {
+                let conn = self.connection.borrow();
+                (conn.require_context().ok(), Reader::of(&conn).is_user_key())
+            };
+            let read = kaijutsu_kernel::kernel_db::CasRead {
+                requester: owner,
+                performer: owner,
+                context: active_ctx,
+                hash: Some(&hash_str),
+                route: kaijutsu_kernel::kernel_db::CasReadRoute::RpcVfs,
+                owner_user_key,
+            };
+            if let Err(stop) = self.kernel.kernel_db.lock().cas_read_allowed(&read) {
+                return Err(capnp::Error::failed(format!("editor_open failed: {path}: {stop}")));
+            }
+        }
         let config_writes = self.config_reach();
         let (id, state) = self
             .kernel
@@ -2480,9 +2505,20 @@ impl AudioNodeGuard {
                 context: None,
                 hash: Some(&hash_str),
                 route: kaijutsu_kernel::kernel_db::CasReadRoute::RpcVfs,
+                owner_user_key: self.reader().is_user_key(),
             };
-            if self.kernel.kernel_db.lock().cas_read_allowed(&read).is_err() {
-                return Err(kaijutsu_types::VfsErrorKind::PermissionDenied);
+            if let Err(stop) = self.kernel.kernel_db.lock().cas_read_allowed(&read) {
+                return Err(match stop {
+                    kaijutsu_kernel::kernel_db::CasReadStop::NotFound(_) => {
+                        kaijutsu_types::VfsErrorKind::NotFound
+                    }
+                    kaijutsu_kernel::kernel_db::CasReadStop::Refused(_) => {
+                        kaijutsu_types::VfsErrorKind::PermissionDenied
+                    }
+                    kaijutsu_kernel::kernel_db::CasReadStop::Unrecorded(_) => {
+                        kaijutsu_types::VfsErrorKind::Io
+                    }
+                });
             }
         }
         vfs.read_all(p).await.map_err(|e| e.kind())
@@ -2749,5 +2785,137 @@ mod tests {
         ] {
             assert!(!is_allowed_audio_config_path(bad), "expected denied: {bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn audio_read_config_denies_private_artifact_hash_outside_scope() {
+        use kaijutsu_cas::ContentStore;
+        use kaijutsu_kernel::kernel_db::{
+            ArtifactSourceKind, CharacterRow, GrantMode, GrantScope, NewArtifactOrigin,
+            PutArtifactParams, RetentionClass,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = kaijutsu_kernel::kernel_db::KernelDb::open(dir.path().join("kernel.db")).unwrap();
+            db.insert_character(&CharacterRow {
+                principal_id: PrincipalId::new(),
+                name: "tester".into(),
+                created_at: 0,
+                retired_at: None,
+                handoff_ctx: None,
+                root: true,
+                root_ctx: None,
+                rc_dir: Some("tester".into()),
+                console_ctx: None,
+                mcp_hub_ctx: None,
+            })
+            .unwrap();
+        }
+        let tester_rc = dir.path().join("config/rc/tester");
+        std::fs::create_dir_all(&tester_rc).unwrap();
+        std::fs::write(
+            tester_rc.join("authority.toml"),
+            kaijutsu_kernel::authority_seed::authority_template("person").unwrap(),
+        )
+        .unwrap();
+        let shared = crate::rpc::create_shared_kernel(
+            None,
+            &crate::config_mounts::ConfigMounts::new(dir.path().join("config")),
+            Some(dir.path()),
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        let hash = shared
+            .kernel
+            .cas()
+            .store(b"private-soundfont-draft", "application/octet-stream")
+            .unwrap();
+        let vfs_path = format!("{}/{}/{hash}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
+
+        let author = PrincipalId::new();
+        let rig = PrincipalId::new();
+        let art_id = {
+            let db = shared.kernel_db.lock();
+            for (p, name) in [(author, "author"), (rig, "audio/studio")] {
+                db.insert_character(&CharacterRow {
+                    principal_id: p,
+                    name: name.into(),
+                    created_at: 0,
+                    retired_at: None,
+                    handoff_ctx: None,
+                    root: false,
+                    root_ctx: None,
+                    rc_dir: None,
+                    console_ctx: None,
+                    mcp_hub_ctx: None,
+                })
+                .unwrap();
+            }
+            let (art, _) = db
+                .create_artifact(PutArtifactParams {
+                    artifact_id: None,
+                    subject: "Private draft".into(),
+                    filename: None,
+                    retention_class: RetentionClass::SessionWork,
+                    content_hash: hash.to_string(),
+                    mime_type: "application/octet-stream".into(),
+                    size_bytes: 23,
+                    note: None,
+                    request_key: None,
+                    origin: NewArtifactOrigin {
+                        actor_id: author,
+                        requester_id: author,
+                        context_id: Some(ContextId::new()),
+                        block_key: None,
+                        turn_id: None,
+                        tool_call_key: None,
+                        source_kind: ArtifactSourceKind::Put,
+                        source_path: None,
+                    },
+                })
+                .unwrap();
+            art.artifact_id
+        };
+
+        let auth_db = Arc::new(parking_lot::Mutex::new(
+            crate::auth_db::AuthDb::open(dir.path().join("auth.db")).unwrap(),
+        ));
+        let rig_key = russh::keys::PrivateKey::random(
+            &mut rand::rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let key_fp = auth_db
+            .lock()
+            .add_key_with_role(rig, rig_key.public_key(), Some("rig"), crate::auth_db::KeyRole::Audio)
+            .unwrap();
+        let mut conn_state = crate::rpc::ConnectionState::new(
+            rig,
+            Some(key_fp),
+            shared.session_contexts.clone(),
+        );
+        conn_state.keyring = Some(auth_db);
+        let conn = std::rc::Rc::new(std::cell::RefCell::new(conn_state));
+        let guard = AudioNodeGuard {
+            kernel: shared.clone(),
+            connection: conn,
+            principal: rig,
+        };
+
+        // Private artifact hash MUST be refused opaquely as NotFound by Audio.readAudioConfig.
+        let denied = guard.read_audio_config(&vfs_path).await.unwrap_err();
+        assert_eq!(denied, kaijutsu_types::VfsErrorKind::NotFound);
+
+        // Sharing with `house` allows the audio rig to read it.
+        shared
+            .kernel_db
+            .lock()
+            .create_artifact_grant(&art_id, GrantMode::ThisRevision, 1, GrantScope::House, "", author)
+            .unwrap();
+        let bytes = guard.read_audio_config(&vfs_path).await.unwrap();
+        assert_eq!(bytes, b"private-soundfont-draft");
     }
 }
