@@ -33,6 +33,9 @@ mod shell_case;
 mod checkout;
 mod unseen;
 pub(crate) mod sync;
+pub(crate) mod tool_action;
+#[cfg(test)]
+mod tool_action_tests;
 
 /// The rules the kernel checks a spec against when it reads one: nagaya's
 /// limits, with `text` questions allowed up to 4096 tokens. A server without

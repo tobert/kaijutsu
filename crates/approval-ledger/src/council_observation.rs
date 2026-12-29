@@ -312,6 +312,7 @@ mod tests {
                 house_rules_head: None,
                 bump_flavor: None,
                 seat_bump: None,
+                advisory: false,
                 control_text: vec![],
             },
         )

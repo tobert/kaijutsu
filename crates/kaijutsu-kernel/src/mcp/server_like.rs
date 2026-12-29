@@ -65,6 +65,15 @@ pub trait McpServerLike: Send + Sync + 'static {
     /// external servers may filter based on `_meta`.
     async fn list_tools(&self, ctx: &CallContext) -> McpResult<Vec<KernelTool>>;
 
+    /// Raw `ToolAnnotations` advertised by a remote server for `tool`, if any.
+    /// Always treated as untrusted server claims in pre-dispatch evidence.
+    fn tool_annotations(
+        &self,
+        _tool: &str,
+    ) -> Option<crate::council::tool_action::UntrustedToolAnnotations> {
+        None
+    }
+
     /// Execute a single tool call. `cancel` carries the caller's cancellation;
     /// retained operations transfer control to their operation receipt.
     async fn call_tool(

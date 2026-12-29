@@ -1450,6 +1450,7 @@ fn build_verdict(
         },
         bump_flavor,
         seat_bump: None,
+        advisory: false,
         reads,
         pooled,
         control_text,
@@ -1826,12 +1827,30 @@ pub(crate) fn spec_lacks_rubric(spec: &Spec) -> Option<String> {
 /// gate-policy ask on `shell_write` that the RPC shell paths open. Another
 /// hook's ask, a result review, and a `kj` verb are never the council's.
 pub(crate) fn eligible(spec: &GateSpec) -> bool {
+    eligible_action(spec, None)
+}
+
+/// [`eligible`] extended with an optional typed [`JudgedAction`]. Hard denials
+/// and person holds (`Origin::Drift`, `Origin::Board`, `Origin::KjVerb`,
+/// `Origin::ConsoleAssist`, `Origin::HookResult`, `Origin::Refusal`) remain
+/// strictly ineligible even when a `JudgedAction` is attached.
+pub(crate) fn eligible_action(
+    spec: &GateSpec,
+    judged_action: Option<&super::tool_action::JudgedAction>,
+) -> bool {
     match spec.origin {
         Origin::ShellGate => true,
         Origin::Hook => {
-            spec.hook_id.as_deref() == Some(crate::mcp::error::GATE_POLICY_SUBJECT) && spec.tool == SHELL
+            (spec.hook_id.as_deref() == Some(crate::mcp::error::GATE_POLICY_SUBJECT)
+                && spec.tool == SHELL)
+                || judged_action.is_some()
         }
-        Origin::HookResult | Origin::KjVerb | Origin::Drift | Origin::Refusal | Origin::Board | Origin::ConsoleAssist => false,
+        Origin::HookResult
+        | Origin::KjVerb
+        | Origin::Drift
+        | Origin::Refusal
+        | Origin::Board
+        | Origin::ConsoleAssist => false,
     }
 }
 
@@ -2046,6 +2065,7 @@ pub(crate) fn model_judge_verdict(
         house_rules_head: None,
         bump_flavor: bump.as_ref().map(|b| b.flavor.clone()),
         seat_bump: None,
+        advisory: false,
         reads: Vec::new(),
         pooled: panel.map(super::panel::Panel::pooled).unwrap_or_default(),
         control_text: Vec::new(),
@@ -2465,6 +2485,228 @@ fn runs_on_a_provider(
     Ok(bound && matches!(crate::execution::classify_planned(planned), crate::execution::ProgramTarget::Workspace))
 }
 
+/// Result of an off-path advisory tool-call guardian check.
+pub(crate) struct AdvisoryToolOutcome {
+    pub(crate) alarmed: bool,
+    pub(crate) summary: String,
+}
+
+/// Build the evidence [`super::evidence::Action`] for a typed tool-call
+/// submission, reusing the existing bounds and recent-command readers.
+async fn gather_tool_call_action(
+    kernel: &crate::Kernel,
+    context_id: ContextId,
+    performer: Option<&crate::kj::gate_policy::GatePerformer>,
+    guardian: &crate::kj::gate_policy::GuardianConfig,
+    sub: &super::tool_action::ToolCallSubmission,
+) -> super::evidence::Action {
+    let mut not_shown = Vec::new();
+    let (shell_cwd, remote, unread_remote) = {
+        let cwd = kernel
+            .kernel_db()
+            .lock()
+            .get_context_shell(context_id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.cwd);
+        match super::evidence::remote(kernel, context_id) {
+            Ok(r) => (cwd, r, None),
+            Err(why) => (cwd, None, Some(why)),
+        }
+    };
+    if let Some(why) = unread_remote {
+        not_shown.push(format!("where the tool call executes: {why}"));
+    }
+    let mounts: Vec<(String, bool)> = kernel
+        .vfs()
+        .list_mounts()
+        .await
+        .into_iter()
+        .map(|m| (m.path.to_string_lossy().into_owned(), m.read_only))
+        .collect();
+    let cwd = shell_cwd
+        .or_else(|| sub.preview.as_ref().map(|p| p.resolved_path.clone()))
+        .unwrap_or_default();
+    let facts = super::shell_case::Facts {
+        cwd,
+        mounts,
+        ..super::shell_case::Facts::default()
+    };
+    let mut bounds = super::evidence::bounds(kernel, context_id, performer, &facts, remote.as_ref()).await;
+    if let Some(profile) = guardian
+        .profile
+        .as_deref()
+        .or_else(|| performer.and_then(|p| p.rc_dir.as_deref()))
+        && let Some(role) = super::guardian::role_limits(kernel, profile).await
+    {
+        bounds.push_str(&format!("limits of this role: {role}\n"));
+    }
+    let outline = Arc::new(kernel.blocks().block_outline(context_id).unwrap_or_else(|e| {
+        not_shown.push(format!(
+            "results of recent commands: the context's blocks could not be read ({e})"
+        ));
+        Vec::new()
+    }));
+    let recent = super::evidence::recent(kernel, context_id, &outline, &mut not_shown);
+    let mut action = super::tool_action::tool_call_evidence_action(sub, bounds, recent, not_shown);
+    action.outline = Some(outline);
+    action
+}
+
+/// Whether a [`super::guardian::Judged`] tool-call result triggers an advisory alarm.
+fn judged_triggers_alarm(
+    judged: &super::guardian::Judged,
+    thresholds: &super::combine::Thresholds,
+) -> bool {
+    match &judged.answer {
+        Some(super::guardian::Answer::Assessment(a)) => super::tool_action::is_alarm_assessment(a),
+        Some(super::guardian::Answer::Panel(panel)) => panel.members.iter().any(|m| {
+            match (&m.combined, &m.reply.result) {
+                (Some(combined), Ok(answered)) => {
+                    super::tool_action::is_alarm_combined(*combined, &answered.answers, thresholds)
+                }
+                _ => false,
+            }
+        }),
+        None => false,
+    }
+}
+
+/// Run a bound guardian/decisions model judge on a typed [`super::tool_action::ToolCallSubmission`].
+#[allow(clippy::too_many_arguments)]
+async fn consult_tool_model_judge(
+    kernel: &crate::Kernel,
+    kind: super::guardian::JudgeKind,
+    caller: &KjCaller,
+    context_id: ContextId,
+    sub: &super::tool_action::ToolCallSubmission,
+    performer: Option<&crate::kj::gate_policy::GatePerformer>,
+    guardian: &crate::kj::gate_policy::GuardianConfig,
+    policy: crate::kj::gate_policy::JudgePolicy,
+    resolved: &crate::model_resolution::ResolvedGuardian,
+    bench: &super::panel::Bench,
+    advisory: bool,
+) -> (JudgeVerdict, bool) {
+    let action = gather_tool_call_action(kernel, context_id, performer, guardian, sub).await;
+    let binding_digest = super::tool_action::canonical_tool_binding_digest(sub);
+    let case = CaseInput {
+        state: serde_json::json!({
+            "instance": sub.instance,
+            "tool": sub.tool,
+            "source": sub.source.as_str(),
+            "egress_class": sub.egress_class.as_str(),
+            "destination": sub.destination,
+            "binding_digest": binding_digest,
+        }),
+        text: binding_digest.clone(),
+    };
+    let judged = match kind {
+        super::guardian::JudgeKind::Guardian => {
+            super::guardian::judge(kernel, resolved, guardian, context_id, &action).await
+        }
+        super::guardian::JudgeKind::Decisions => {
+            super::panel::judge(kernel, resolved, bench, guardian, context_id, &action).await
+        }
+    };
+    let alarmed = judged_triggers_alarm(&judged, &guardian.thresholds);
+    // Advisory checks never emit bumps (no retry loop on an already-executed edit).
+    let effective_policy = if advisory {
+        crate::kj::gate_policy::JudgePolicy {
+            mode: JudgeMode::Gatekeeper,
+            bump_limit: None,
+            escalate: None,
+        }
+    } else {
+        policy
+    };
+    let mut verdict = model_judge_verdict(caller, case, judged, effective_policy, Default::default());
+    verdict.record.submission_digest = binding_digest;
+    verdict.record.advisory = advisory;
+    if advisory && alarmed {
+        verdict.record.outcome = CouncilOutcome::Report;
+        verdict.record.bump_flavor = None;
+        verdict.outcome = Outcome::Report;
+    }
+    (verdict, alarmed)
+}
+
+/// Off-path advisory guardian check for an ordinary allowed in-workspace
+/// `builtin.file:{edit,write}` call. Records `council_decisions.advisory = 1`
+/// and CAS `council_evidence` bound to the destination and canonical args.
+pub(crate) async fn consult_tool_call_advisory(
+    kernel: &crate::Kernel,
+    caller: &KjCaller,
+    sub: &super::tool_action::ToolCallSubmission,
+) -> Option<AdvisoryToolOutcome> {
+    let context_id = caller.inv.context_id?;
+    let load = crate::kj::gate_policy::load_config(kernel.vfs(), kernel.kernel_db()).await;
+    let Ok(config) = load else {
+        return None;
+    };
+    let (performer, judge) = {
+        let db = kernel.kernel_db().lock();
+        let performer = crate::kj::gate_policy::performer_of(&db, Some(context_id)).ok()?;
+        let judge = gate_judge(&db, &config, context_id, performer.as_ref()).ok()??;
+        (performer, judge)
+    };
+    let (verdict, alarmed) = match judge {
+        GateJudge::Model(kind, guardian, resolved, bench) => {
+            Box::pin(consult_tool_model_judge(
+                kernel,
+                kind,
+                caller,
+                context_id,
+                sub,
+                performer.as_ref(),
+                &guardian,
+                config.model_judge_policy(),
+                &resolved,
+                &bench,
+                true,
+            ))
+            .await
+        }
+        GateJudge::Council(_, _) => return None,
+        GateJudge::Misconfigured { guardian_name, reason, .. } => {
+            let judged = super::guardian::Judged {
+                kind: super::guardian::JudgeKind::Guardian,
+                outcome: Outcome::Miss(reason),
+                answer: None,
+                backend: String::new(),
+                model: guardian_name,
+                policy_digest: String::new(),
+                deadline_ms: config.guardian_config().deadline_ms,
+                attempts: 0,
+                elapsed: Duration::ZERO,
+                vibe: None,
+                evidence: None,
+            };
+            let digest = super::tool_action::canonical_tool_binding_digest(sub);
+            let case = CaseInput { state: serde_json::Value::Null, text: digest.clone() };
+            let mut v = model_judge_verdict(caller, case, judged, config.model_judge_policy(), Default::default());
+            v.record.submission_digest = digest;
+            v.record.advisory = true;
+            (v, false)
+        }
+    };
+    let summary = verdict.note();
+    let written: Result<(), approval_ledger::error::LedgerError> = {
+        let db = kernel.kernel_db().lock();
+        let conn = db.conn_for_ledger();
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(approval_ledger::error::LedgerError::from);
+        tx.and_then(|tx| {
+            verdict.insert_within(&tx, None)?;
+            tx.commit()?;
+            Ok(())
+        })
+    };
+    if let Err(error) = written {
+        tracing::warn!(target: "kaijutsu::council", %error, "failed to record advisory tool-call decision");
+    }
+    Some(AdvisoryToolOutcome { alarmed, summary })
+}
+
 /// Consult the council for one gate ask, or return `None` and leave the gate
 /// as it is without one. `Err` is a fault reading the gate's own state, and
 /// the caller refuses the submission as gate unavailable.
@@ -2474,11 +2716,84 @@ pub(crate) async fn consult(
     spec: &GateSpec,
     config: &GateConfigLoad,
 ) -> Result<Option<JudgeVerdict>, String> {
-    if !eligible(spec) {
+    consult_action(kernel, caller, spec, None, config).await
+}
+
+/// Consult the bound judge for a gate ask, optionally carrying a typed
+/// [`super::tool_action::JudgedAction`] for non-shell tool calls and opted-in
+/// outbound transfers.
+pub(crate) async fn consult_action(
+    kernel: &crate::Kernel,
+    caller: &KjCaller,
+    spec: &GateSpec,
+    judged_action: Option<&super::tool_action::JudgedAction>,
+    config: &GateConfigLoad,
+) -> Result<Option<JudgeVerdict>, String> {
+    if !eligible_action(spec, judged_action) {
         return Ok(None);
     }
     let Ok(config) = config else { return Ok(None) };
-    let (Some(context_id), Some(command)) = (caller.inv.context_id, spec.exec_source.as_deref()) else {
+    let Some(context_id) = caller.inv.context_id else {
+        return Ok(None);
+    };
+    if let Some(super::tool_action::JudgedAction::ToolCall(sub)) = judged_action {
+        let (performer, judge) = {
+            let db = kernel.kernel_db().lock();
+            let performer = crate::kj::gate_policy::performer_of(&db, Some(context_id))?;
+            let Some(judge) = gate_judge(&db, config, context_id, performer.as_ref())? else {
+                return Ok(None);
+            };
+            let layers = Layers { config, performer: performer.as_ref() };
+            if let Some(why) = decided_without_council(&db, spec, caller, layers, &Default::default())? {
+                tracing::info!("the council is not consulted on tool call: {why}");
+                return Ok(None);
+            }
+            (performer, judge)
+        };
+        let _judging = kernel.hud().begin_judging(context_id, &sub.tool);
+        let verdict = match judge {
+            GateJudge::Model(kind, guardian, resolved, bench) => {
+                let (verdict, _alarmed) = Box::pin(consult_tool_model_judge(
+                    kernel,
+                    kind,
+                    caller,
+                    context_id,
+                    sub,
+                    performer.as_ref(),
+                    &guardian,
+                    config.model_judge_policy(),
+                    &resolved,
+                    &bench,
+                    false,
+                ))
+                .await;
+                verdict
+            }
+            GateJudge::Council(_, _) => return Ok(None),
+            GateJudge::Misconfigured { guardian_name, reason, .. } => {
+                let judged = super::guardian::Judged {
+                    kind: super::guardian::JudgeKind::Guardian,
+                    outcome: Outcome::Miss(reason),
+                    answer: None,
+                    backend: String::new(),
+                    model: guardian_name,
+                    policy_digest: String::new(),
+                    deadline_ms: config.guardian_config().deadline_ms,
+                    attempts: 0,
+                    elapsed: Duration::ZERO,
+                    vibe: None,
+                    evidence: None,
+                };
+                let digest = super::tool_action::canonical_tool_binding_digest(sub);
+                let case = CaseInput { state: serde_json::Value::Null, text: digest.clone() };
+                let mut v = model_judge_verdict(caller, case, judged, config.model_judge_policy(), Default::default());
+                v.record.submission_digest = digest;
+                v
+            }
+        };
+        return Ok(Some(verdict));
+    }
+    let Some(command) = spec.exec_source.as_deref() else {
         return Ok(None);
     };
     if spec.planned.is_empty() {

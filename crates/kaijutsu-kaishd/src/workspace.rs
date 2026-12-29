@@ -184,6 +184,8 @@ impl Workspace {
     }
 
     /// Confined write strictly beneath `self.root` via `openat2(BENEATH | NO_SYMLINKS | NO_XDEV)`.
+    /// Refuses regular files with `nlink != 1` before truncating so hardlinks
+    /// cannot be clobbered across paths.
     #[cfg(target_os = "linux")]
     pub(crate) fn write_bytes_confined(
         &self,
@@ -193,6 +195,7 @@ impl Workspace {
         append: bool,
     ) -> io::Result<()> {
         use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+        use std::os::unix::fs::MetadataExt;
 
         if rel.is_empty() {
             return Err(io::Error::new(
@@ -205,13 +208,13 @@ impl Workspace {
         {
             self.mkdir_all_confined(&parent.to_string_lossy())?;
         }
+        // Omit `OFlags::TRUNC` at open time so we can verify `is_file() && nlink() == 1`
+        // on the opened descriptor before destroying existing bytes.
         let mut flags = OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::CREATE;
         if create_new {
             flags |= OFlags::EXCL;
         } else if append {
             flags |= OFlags::APPEND;
-        } else {
-            flags |= OFlags::TRUNC;
         }
         let mut file = File::from(openat2(
             &self.root,
@@ -220,6 +223,16 @@ impl Workspace {
             Mode::from_raw_mode(0o644),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )?);
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "expected a regular file with one link",
+            ));
+        }
+        if !create_new && !append {
+            file.set_len(0)?;
+        }
         file.write_all(data)?;
         file.flush()?;
         Ok(())
@@ -860,4 +873,23 @@ fn oid(value: &str) -> Result<String> {
         "invalid HEAD object ID"
     );
     Ok(value.to_ascii_lowercase())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn write_bytes_confined_refuses_hardlink_without_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, b"keep-me").unwrap();
+        std::fs::hard_link(&target, &link).unwrap();
+
+        let ws = Workspace::open(dir.path(), false).unwrap();
+        let err = ws.write_bytes_confined("link.txt", b"clobbered", false, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+    }
 }
