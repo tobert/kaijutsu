@@ -3837,35 +3837,35 @@ impl BlockStore {
         let db_error = |e: KernelDbError| BlockStoreError::Db(e.to_string());
         // Loud gate: never silently load a pre-row document as empty if legacy
         // `oplog` or `doc_snapshots` still hold rows for it.
-        if !db.document_has_block_rows(row.document_id).unwrap_or(true) {
-            let has_legacy_table = |name: &str| -> bool {
-                db.conn_for_ledger()
-                    .query_row(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                        [name],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0)
-                    == 1
-            };
+        // A failed query refuses the load: it cannot show the tables are empty.
+        if !db.document_has_block_rows(row.document_id).map_err(db_error)? {
+            let conn = db.conn_for_ledger();
+            let sql_error = |e: rusqlite::Error| BlockStoreError::Db(e.to_string());
             for table in ["oplog", "doc_snapshots"] {
-                if has_legacy_table(table) {
-                    let count: i64 = db
-                        .conn_for_ledger()
-                        .query_row(
-                            &format!("SELECT COUNT(*) FROM {table} WHERE document_id = ?1"),
-                            [row.document_id.as_bytes().as_slice()],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    if count > 0 {
-                        return Err(BlockStoreError::UnreadableRow {
-                            context: row.document_id,
-                            reason: format!(
-                                "rows_written=0 but legacy table {table} still holds {count} row(s); load them once with a build of commit c9c876c96, the last that reads those tables"
-                            ),
-                        });
-                    }
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                        [table],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql_error)?;
+                if !exists {
+                    continue;
+                }
+                let count: i64 = conn
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE document_id = ?1"),
+                        [row.document_id.as_bytes().as_slice()],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql_error)?;
+                if count > 0 {
+                    return Err(BlockStoreError::UnreadableRow {
+                        context: row.document_id,
+                        reason: format!(
+                            "rows_written=0 but legacy table {table} still holds {count} row(s); load them once with a build of commit c9c876c96, the last that reads those tables"
+                        ),
+                    });
                 }
             }
         }
@@ -8578,6 +8578,22 @@ mod tests {
         assert_eq!(lazy.live_status(ctx), Status::Pending, "nothing is loaded yet");
         assert!(lazy.load_one_from_db(ctx).unwrap());
         assert_eq!(lazy.live_status(ctx), Status::Error);
+    }
+
+    /// A legacy table that cannot be queried refuses the load. Reading the
+    /// failure as "no rows" would load the document empty.
+    #[test]
+    fn load_one_from_db_refuses_when_a_legacy_table_cannot_be_queried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store, _healthy, ws) = fresh_db_store(dir.path());
+        let ctx = ContextId::new();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
+        db.lock().conn_for_ledger().execute_batch("CREATE TABLE oplog (unexpected TEXT)").unwrap();
+        drop(store);
+        let reloaded = BlockStore::with_db(db, ws, PrincipalId::system());
+        let err = reloaded.load_one_from_db(ctx).unwrap_err();
+        assert!(matches!(&err, BlockStoreError::Db(reason) if reason.contains("document_id")), "{err:?}");
+        assert!(!reloaded.contains(ctx));
     }
 
     /// A document with no block rows but rows in `oplog` or `doc_snapshots`

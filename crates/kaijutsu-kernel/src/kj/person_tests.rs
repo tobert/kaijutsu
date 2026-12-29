@@ -741,8 +741,12 @@ async fn a_create_that_takes_an_rc_directory_by_name_waits_for_a_person() {
 
 /// A REPL outlives the connection that opened it. What it may answer is what
 /// the connection running the statement holds.
-#[tokio::test]
-async fn a_repl_answers_with_the_calling_connections_key() {
+#[test]
+fn a_repl_answers_with_the_calling_connections_key() {
+    crate::on_rc_thread(a_repl_answers_with_the_calling_connections_key_body);
+}
+
+async fn a_repl_answers_with_the_calling_connections_key_body() {
     let rig = rig(SHIPPED_GATE, false).await;
     let person = test_reviewer_principal();
     let root = register_root_context(&rig.d);
