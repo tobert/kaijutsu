@@ -445,6 +445,7 @@ impl TurnMirror {
                 tool_name: None,
                 tool_input: None,
                 tool_kind: None,
+                source: None,
             })
             .await?;
         Ok(())

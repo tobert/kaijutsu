@@ -2061,6 +2061,7 @@ impl BlockAuthorGuard {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn author(
         self,
+        source: Option<kaijutsu_types::SourcePos>,
         parent_id: Option<&BlockId>,
         after_id: Option<&BlockId>,
         role: kaijutsu_types::Role,
@@ -2073,6 +2074,28 @@ impl BlockAuthorGuard {
         tool_kind: Option<kaijutsu_types::ToolKind>,
     ) -> Result<BlockId, String> {
         let store = &self.kernel.documents;
+        // A mirrored block appends at the end, keyed by its log position.
+        if let Some(at) = source {
+            let tool_input = if tool_input_raw.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_str(tool_input_raw).map_err(|e| format!("tool_input is not valid JSON: {e}"))?
+            };
+            return store
+                .append_mirrored(self.ctx, at, kaijutsu_kernel::block_store::MirroredInsert {
+                    parent_id: parent_id.copied(),
+                    role,
+                    kind,
+                    content,
+                    status,
+                    content_type,
+                    author: self.author,
+                    tool_name,
+                    tool_input,
+                    tool_kind,
+                })
+                .map_err(|e| e.to_string());
+        }
         match kind {
             kaijutsu_types::BlockKind::ToolCall => {
                 let tool_input: serde_json::Value = if tool_input_raw.is_empty() {

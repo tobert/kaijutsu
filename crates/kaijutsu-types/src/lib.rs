@@ -128,7 +128,7 @@ pub fn check_protocol_major(peer: u32) -> Result<(), String> {
 
 // Re-export primary types at crate root for convenience.
 pub use block::{
-    BlockEventFilter, BlockFilter, BlockFlowKind, BlockHeader, BlockId, BlockKind, BlockMetadata,
+    BlockEventFilter, BlockFilter, BlockFlowKind, BlockHeader, BlockId, BlockKind, BlockMetadata, SourcePos,
     BlockQuery, BlockSnapshot, BlockSnapshotBuilder, ContentType, DriftKind, ErrorCategory,
     ErrorPayload,
     ErrorSeverity, ErrorSpan, InputEdge, KIND_NAMES, LogLevel, MAX_DAG_DEPTH, NotificationKind,

@@ -58,6 +58,7 @@ regex = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # e2e tests stand up a real ephemeral SSH server and drive the full MCP
 # store-replica + poll path against it (see tests/e2e_shell.rs).
 kaijutsu-server = { path = "../kaijutsu-server" }

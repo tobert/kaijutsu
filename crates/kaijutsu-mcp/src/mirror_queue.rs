@@ -1,5 +1,5 @@
-//! What a typed subagent's context still needs, done off the hook path: its
-//! prompt and reply blocks, then its archive. A hook has no time to spare for a
+//! Writes done off the hook path: a session log's new blocks, and a typed
+//! subagent's prompt and reply blocks, then its archive. A hook has no time to spare for a
 //! busy or absent kernel, and a hook cut off by its budget loses what it was
 //! awaiting. Each context's jobs run in the order queued, and one context's
 //! slow job delays no other's. A failure that can pass is retried with a
@@ -199,7 +199,8 @@ impl MirrorQueue {
         !*archived
     }
 
-    fn push(&self, id: ContextId, job: impl Future<Output = ()> + Send + 'static) {
+    /// Run `job` after what is already queued for `id`.
+    pub(crate) fn push(&self, id: ContextId, job: impl Future<Output = ()> + Send + 'static) {
         let (ended, tail) = oneshot::channel::<()>();
         let before = self.tails.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tail);
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default() += 1;
@@ -223,6 +224,16 @@ impl MirrorQueue {
         });
     }
 
+    /// Wait up to `timeout` for what is queued for `id`. `false` when it is
+    /// still running; it keeps running.
+    pub(crate) async fn settle(&self, id: ContextId, timeout: Duration) -> bool {
+        let (done, reached) = oneshot::channel::<()>();
+        self.push(id, async move {
+            let _ = done.send(());
+        });
+        tokio::time::timeout(timeout, reached).await.is_ok()
+    }
+
     /// Wait up to `timeout` for the queued jobs, then abandon and log the
     /// rest.
     pub(crate) async fn drain(&self, timeout: Duration) {
@@ -232,7 +243,7 @@ impl MirrorQueue {
         }
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let left: Vec<String> = pending.keys().map(|id| id.short()).collect();
-        tracing::error!(contexts = %left.join(", "), "exiting with finished subagents' mirrors unfinished");
+        tracing::error!(contexts = %left.join(", "), "exiting with mirrors unfinished");
     }
 }
 

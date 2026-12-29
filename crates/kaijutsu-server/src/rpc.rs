@@ -3908,7 +3908,13 @@ impl ui_kernel::Server for KernelImpl {
             return Promise::ok(());
         }
 
+        let source = p.get_has_source().then(|| kaijutsu_types::SourcePos {
+            step: p.get_source_step(),
+            part: p.get_source_part(),
+        });
+
         match guard.author(
+            source,
             parent_id.as_ref(),
             after_id.as_ref(),
             role,

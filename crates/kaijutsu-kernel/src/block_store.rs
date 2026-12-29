@@ -14,7 +14,7 @@ use crate::kernel_db::BlockChange;
 use crate::blocks::{BlockDocument, ForkBlockFilter, SyncPayload, TextEdit};
 use kaijutsu_types::{BlockFilter, BlockQuery};
 use kaijutsu_types::{
-    BlockId, BlockKind, BlockSnapshot, ContentType, ContextId, DocKind, InputEdge, PrincipalId,
+    BlockId, BlockKind, BlockSnapshot, SourcePos, ContentType, ContextId, DocKind, InputEdge, PrincipalId,
     Role, Status, TaskStatus, Tick, ToolKind, WorkspaceId,
 };
 
@@ -117,6 +117,21 @@ pub(crate) struct RecordedBlockInsert<'a> {
     pub author: PrincipalId,
     pub ansi: Option<(Vec<kaijutsu_types::StyleSpan>, &'a [u8])>,
     pub shell: Option<ShellResultFields>,
+}
+
+/// The block [`BlockStore::append_mirrored`] appends.
+pub struct MirroredInsert {
+    /// Required for a `ToolResult`: its `ToolCall`.
+    pub parent_id: Option<BlockId>,
+    pub role: Role,
+    pub kind: BlockKind,
+    pub content: String,
+    pub status: Status,
+    pub content_type: ContentType,
+    pub author: PrincipalId,
+    pub tool_name: String,
+    pub tool_input: serde_json::Value,
+    pub tool_kind: Option<ToolKind>,
 }
 
 /// Text captured for shell submission, tied to one draft revision. This is
@@ -1900,6 +1915,106 @@ impl BlockStore {
             }
             record(db, block_id)
         })
+    }
+
+    /// Append the block that mirrors position `at` of an external session log,
+    /// or return the one already there. The block and its position commit in
+    /// one transaction, and the document guard is held from the lookup on, so
+    /// concurrent writers of one position leave one block.
+    pub fn append_mirrored(
+        &self,
+        context_id: ContextId,
+        at: SourcePos,
+        insert: MirroredInsert,
+    ) -> BlockStoreResult<BlockId> {
+        if self.journaling_db()?.is_none() {
+            return Err(BlockStoreError::NoDatabaseConfigured);
+        }
+        self.ensure_loaded(context_id)?;
+        let mut entry = self.documents.get_mut(&context_id)
+            .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+        if entry.poisoned {
+            return Err(BlockStoreError::Validation(format!(
+                "document {context_id} failed acceptance; restart to recover durable state"
+            )));
+        }
+        let first = {
+            let Some(db) = self.journaling_db()? else { return Err(BlockStoreError::NoDatabaseConfigured) };
+            let db = db.lock();
+            let failed = |error: crate::kernel_db::KernelDbError| BlockStoreError::Db(error.to_string());
+            if let Some(existing) = db.mirrored_block(context_id, at).map_err(failed)? {
+                return Ok(existing);
+            }
+            db.mirror_cursor(context_id).map_err(failed)?.is_none()
+        };
+        let MirroredInsert {
+            parent_id, role, kind, content, status, content_type, author, tool_name, tool_input, tool_kind,
+        } = insert;
+        self.accept_locked_recorded(context_id, &mut entry, None, |entry| {
+            // Before the first mirrored block: the prompts `author` wrote from
+            // hook payloads. The log holds each one, so the import writes them
+            // again in order; the old copies stay in history, excluded.
+            let copies: Vec<BlockId> = if first {
+                entry.doc.blocks_ordered().into_iter()
+                    .filter(|b| b.role == Role::User && b.kind == BlockKind::Text
+                        && b.id.principal_id == author && !b.excluded)
+                    .map(|b| b.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let after_id = entry.doc.block_ids_ordered().last().copied();
+            let after = after_id.as_ref();
+            entry.doc.set_principal_id(author);
+            let block_id = match kind {
+                BlockKind::ToolCall => {
+                    let id = entry.doc.insert_tool_call(
+                        parent_id.as_ref(), after, tool_name, tool_input, tool_kind, Some(role),
+                    )?;
+                    entry.doc.set_status(&id, status)?;
+                    id
+                }
+                BlockKind::ToolResult => {
+                    let call = parent_id.ok_or_else(|| BlockStoreError::Validation(
+                        "a ToolResult needs its ToolCall's id".into(),
+                    ))?;
+                    let id = entry.doc.insert_tool_result_block(
+                        &call, after, content, status == Status::Error, None, tool_kind,
+                    )?;
+                    entry.doc.set_status(&id, status)?;
+                    id
+                }
+                _ => entry.doc.insert_block(
+                    parent_id.as_ref(), after, role, kind, content, status, content_type,
+                )?,
+            };
+            entry.touch(author);
+            let snapshot = entry.doc.get_block_snapshot(&block_id)
+                .ok_or(BlockStoreError::BlockNotFoundAfterInsert)?;
+            let mut payload = SyncPayload::from_new_block(snapshot.clone());
+            for id in &copies {
+                entry.doc.set_excluded(id, true)?;
+                payload.updated_headers.push(
+                    entry.doc.get_block_header(id).expect("the block just excluded has a header"),
+                );
+            }
+            let version = entry.version();
+            let mut events = vec![BlockFlow::Inserted {
+                context_id,
+                block: Arc::new(snapshot),
+                after_id,
+                version,
+                source: OpSource::Local,
+            }];
+            events.extend(copies.into_iter().map(|block_id| BlockFlow::ExcludedChanged {
+                context_id,
+                block_id,
+                excluded: true,
+                version,
+                source: OpSource::Local,
+            }));
+            Ok((payload, events, block_id))
+        }, |db, block_id| db.record_mirrored_block(context_id, at, block_id))
     }
 
     /// Deliver a denied/cancelled answer and consume it in one acceptance.
@@ -6440,6 +6555,122 @@ mod tests {
     /// on-disk main file + WAL via `load_from_db`. Distinct from the
     /// `test_drop_reload_*` tests above, which reuse the live connection and so
     /// never exercise fresh-open WAL recovery.
+    #[test]
+    fn a_mirrored_position_is_written_once_and_sets_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(KernelDb::open(&dir.path().join("mirror.db")).unwrap()));
+        let creator = PrincipalId::system();
+        let ctx = ContextId::new();
+        let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
+        let store = BlockStore::with_db(db.clone(), ws, creator);
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
+        let block = |kind, role, content: &str, parent_id| MirroredInsert {
+            parent_id,
+            role,
+            kind,
+            content: content.to_string(),
+            status: Status::Done,
+            content_type: ContentType::Plain,
+            author: creator,
+            tool_name: if kind == BlockKind::ToolCall { "read_file".into() } else { String::new() },
+            tool_input: serde_json::Value::Null,
+            tool_kind: None,
+        };
+        let at = |step, part| SourcePos { step, part };
+        assert_eq!(db.lock().mirror_cursor(ctx).unwrap(), None);
+
+        let call = store.append_mirrored(ctx, at(1, 2), block(BlockKind::ToolCall, Role::Tool, "", None)).unwrap();
+        let result = store
+            .append_mirrored(ctx, at(2, 0), block(BlockKind::ToolResult, Role::Tool, "body", Some(call)))
+            .unwrap();
+        let again = store.append_mirrored(ctx, at(1, 2), block(BlockKind::ToolCall, Role::Tool, "", None)).unwrap();
+
+        assert_eq!(again, call, "a repeated position returns the block it already has");
+        assert_eq!(store.block_snapshots(ctx).unwrap().len(), 2);
+        assert_eq!(db.lock().mirror_cursor(ctx).unwrap(), Some(at(2, 0)));
+        assert_eq!(db.lock().mirrored_block(ctx, at(2, 0)).unwrap(), Some(result));
+    }
+
+    #[test]
+    fn the_first_mirrored_block_excludes_the_authors_earlier_prompt_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(KernelDb::open(&dir.path().join("mirror.db")).unwrap()));
+        let session = PrincipalId::for_agent_session("s");
+        let ctx = ContextId::new();
+        let ws = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
+        let store = BlockStore::with_db(db.clone(), ws, PrincipalId::system());
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
+        let plain = |role, author| {
+            store
+                .insert_block_as(ctx, None, store.block_snapshots(ctx).unwrap().last().map(|b| b.id).as_ref(),
+                    role, BlockKind::Text, "go", Status::Done, ContentType::Plain, Some(author))
+                .unwrap()
+        };
+        let copy = plain(Role::User, session);
+        let notice = plain(Role::System, session);
+        let other = plain(Role::User, PrincipalId::system());
+        let prompt = |text: &str| MirroredInsert {
+            parent_id: None,
+            role: Role::User,
+            kind: BlockKind::Text,
+            content: text.to_string(),
+            status: Status::Done,
+            content_type: ContentType::Plain,
+            author: session,
+            tool_name: String::new(),
+            tool_input: serde_json::Value::Null,
+            tool_kind: None,
+        };
+
+        let orphan = MirroredInsert { kind: BlockKind::ToolResult, ..prompt("no call") };
+        store.append_mirrored(ctx, SourcePos { step: 0, part: 0 }, orphan).unwrap_err();
+        assert!(store.block_snapshots(ctx).unwrap().iter().all(|b| !b.excluded), "a failed import excludes nothing");
+
+        let first = store.append_mirrored(ctx, SourcePos { step: 0, part: 0 }, prompt("go")).unwrap();
+        let second = store.append_mirrored(ctx, SourcePos { step: 1, part: 0 }, prompt("on")).unwrap();
+
+        let excluded: Vec<_> =
+            store.block_snapshots(ctx).unwrap().into_iter().filter(|b| b.excluded).map(|b| b.id).collect();
+        assert_eq!(excluded, [copy], "not {notice:?}, {other:?}, {first:?} or {second:?}");
+    }
+
+    #[test]
+    fn concurrent_writers_of_the_same_positions_leave_one_block_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(KernelDb::open(&dir.path().join("mirror.db")).unwrap()));
+        let session = PrincipalId::for_agent_session("s");
+        let ctx = ContextId::new();
+        let ws = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
+        let store = BlockStore::with_db(db.clone(), ws, PrincipalId::system());
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for step in 0..25 {
+                        store.append_mirrored(ctx, SourcePos { step, part: 0 }, MirroredInsert {
+                            parent_id: None,
+                            role: Role::User,
+                            kind: BlockKind::Text,
+                            content: step.to_string(),
+                            status: Status::Done,
+                            content_type: ContentType::Plain,
+                            author: session,
+                            tool_name: String::new(),
+                            tool_input: serde_json::Value::Null,
+                            tool_kind: None,
+                        }).unwrap();
+                    }
+                });
+            }
+        });
+
+        let blocks = store.block_snapshots(ctx).unwrap();
+        assert_eq!(blocks.iter().map(|b| b.content.clone()).collect::<Vec<_>>(),
+            (0..25).map(|step| step.to_string()).collect::<Vec<_>>());
+        assert!(blocks.iter().all(|b| !b.excluded), "no writer excluded another's import");
+    }
+
     #[test]
     fn test_durability_across_kill() {
         let dir = tempfile::tempdir().unwrap();

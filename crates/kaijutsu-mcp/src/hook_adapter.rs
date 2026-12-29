@@ -190,21 +190,6 @@ fn adapt_antigravity(object: &Map<String, Value>) -> Option<HookEvent> {
                 .or_else(|| u64_field(object, "duration_ms")),
         });
 
-    // PreInvocation fires before every model call in a turn (invocationNum 0, 1, ...),
-    // and lastUserInput is part of the common payload on every hook. Mirror the user
-    // prompt only at turn start so follow-up calls still deliver drift without duplicating it.
-    let is_followup_invocation = u64_field(object, "invocationNum").is_some_and(|n| n > 0);
-    let prompt = if event == "prompt.submit" {
-        if is_followup_invocation {
-            None
-        } else {
-            owned_non_empty(object, "prompt")
-                .or_else(|| owned_non_empty(object, "lastUserInput"))
-        }
-    } else {
-        owned_non_empty(object, "prompt")
-    };
-
     Some(HookEvent {
         event: event.to_string(),
         source: "antigravity".to_string(),
@@ -218,7 +203,8 @@ fn adapt_antigravity(object: &Map<String, Value>) -> Option<HookEvent> {
             .or_else(|| owned_non_empty(object, "transcript_path")),
         tool,
         file: None,
-        prompt,
+        // Mirroring reads the log at `transcript_path`, not these payload fields.
+        prompt: owned_non_empty(object, "prompt"),
         response: owned_non_empty(object, "response"),
         reason: owned_non_empty(object, "reason")
             .or_else(|| owned_non_empty(object, "terminationReason")),

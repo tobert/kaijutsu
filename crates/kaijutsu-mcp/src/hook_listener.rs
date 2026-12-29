@@ -4,8 +4,10 @@
 //! scripts (or `kaijutsu-mcp hook`) connect, send one JSON line, receive
 //! one JSON response, and disconnect.
 //!
-//! The listener mirrors a session into its kaijutsu context: the user's
-//! prompts and the model's replies, nothing else. On each event it:
+//! The listener mirrors a session into its kaijutsu context. From hook
+//! payloads it takes the user's prompts and the model's replies, nothing
+//! else. An Antigravity session is mirrored whole from its log instead
+//! (`log_mirror`), and its hooks only say to read it. On each event it:
 //! 1. Refuses an event that names another session
 //! 2. Binds the session (or subagent) to its context on first use, then
 //!    authors blocks: into the local store, or through the kernel over RPC
@@ -26,7 +28,10 @@ use kaijutsu_kernel::SharedBlockStore;
 use kaijutsu_client::AuthorBlock;
 
 use crate::RemoteState;
+use crate::log_mirror::{LogMirror, Sink, Target, cursor_of};
+use kaijutsu_client::Mirrored;
 use crate::mirror_queue::MirrorQueue;
+use crate::session_log::AgyLog;
 use crate::hook_types::{HookEvent, HookResponse, PingResponse};
 use crate::session_binding::{BindError, Subagent};
 
@@ -44,7 +49,11 @@ const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// per session holds all their replies.
 const MISC_SUBAGENT: &str = "misc";
 
-/// How long process exit waits for queued subagent writes and archives.
+/// How long a `session.end` hook waits for its log's last read, inside the
+/// hook's own budget.
+const SESSION_END_READ_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How long process exit waits for queued mirror writes and archives.
 const MIRROR_DRAIN_TIMEOUT: Duration = tiers::HANDSHAKE;
 
 /// What the listener has recorded of a typed subagent. Its context is
@@ -141,8 +150,10 @@ pub struct HookListener {
     /// Typed subagents by `(session id, agent id)`, to close each one's
     /// context when its mirror is complete.
     subagents: Mutex<HashMap<(String, String), SubagentMirror>>,
-    /// Subagent blocks and archives on their way, off the hook path.
+    /// Blocks and archives on their way, off the hook path.
     queue: MirrorQueue,
+    /// Cursors of the session logs being mirrored.
+    logs: LogMirror,
 }
 
 /// Whether `incoming`, carried by a hook event named `event`, replaces the
@@ -282,6 +293,7 @@ impl HookListener {
             subscriptions: crate::subscriptions::SubscriptionHub::new(),
             subagents: Mutex::new(HashMap::new()),
             queue: MirrorQueue::default(),
+            logs: LogMirror::default(),
         }
     }
 
@@ -313,6 +325,7 @@ impl HookListener {
             subscriptions,
             subagents: Mutex::new(HashMap::new()),
             queue: MirrorQueue::default(),
+            logs: LogMirror::default(),
         }
     }
 
@@ -593,6 +606,10 @@ impl HookListener {
             author_error.get_or_insert(error);
         };
 
+        // Antigravity's payloads repeat the last prompt on every wake-up and
+        // carry no reply; its log has both.
+        let from_log = event.source == "antigravity";
+
         match event.event.as_str() {
             "session.start" => {
                 let model_info = event.model.as_deref().unwrap_or("unknown");
@@ -607,10 +624,24 @@ impl HookListener {
             }
 
             "session.end" => {
+                // Before the context can be archived: rows no hook announced.
+                if from_log && self.has_binding(event).await {
+                    match self.mirror_log(event).await {
+                        Ok(Some(context)) => {
+                            if !self.queue.settle(context, SESSION_END_READ_TIMEOUT).await {
+                                note("the session log was not read to its end before the session closed".to_string());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => note(e),
+                    }
+                }
                 if let Err(e) = self.session_ended(event).await {
                     note(e);
                 }
             }
+
+            "prompt.submit" | "agent.stop" if from_log => {}
 
             "prompt.submit" => {
                 if let Some(ref prompt) = event.prompt {
@@ -685,12 +716,23 @@ impl HookListener {
             _ => {}
         }
 
+        if from_log && event.event != "session.end" && let Err(e) = self.mirror_log(event).await {
+            note(e);
+        }
+
         // A hook whose reply the host drops still mirrors the event. Leave both
         // local and staged drift for an eligible hook. A source no adapter
         // names takes drift on every event, as before adapters existed.
         let carries = crate::hook_adapter::HookSource::from_event_source(&event.source)
             .is_none_or(|source| source.carries_context(&event.event));
         let response = if carries { self.maybe_inject_drift(event).await } else { HookResponse::allow() };
+        // Failures of queued reads wait for a reply the host will show.
+        if carries {
+            let context = self.current_context().await;
+            for late in context.map(|context| self.logs.take_notes(context)).unwrap_or_default() {
+                note(late);
+            }
+        }
         match author_error {
             Some(err) => {
                 let note = format!("[kaijutsu-mcp mirror error] {err}");
@@ -711,6 +753,44 @@ impl HookListener {
             Some(ask) => format!("{} (ask {ask})", error.message),
             None => error.message,
         }
+    }
+
+    /// Queue a read of the event's session log into the session's context.
+    async fn mirror_log(&self, event: &HookEvent) -> Result<Option<ContextId>, String> {
+        if let Some(agent) = event.principal_id.as_deref() {
+            tracing::warn!(agent, "a subagent's session log is not mirrored");
+            return Ok(None);
+        }
+        let Some(path) = event.transcript_path.as_deref() else {
+            return Err("the hook payload names no session log; nothing was mirrored".to_string());
+        };
+        if let Err(e) = tokio::fs::metadata(path).await {
+            return Err(format!("could not read the session log {path}: {e}"));
+        }
+        let context = self.bind_session(event).await.map_err(Self::bind_failure)?;
+        let (sink, mirrored) = match (&self.remote, &self.local_store) {
+            (Some(remote), _) => {
+                let session = self.session_for(event).map_err(Self::bind_failure)?;
+                let bound = remote.bound(&self.agent_name_for(event), &session).await;
+                let mirrored = cursor_of(bound.map_or(Mirrored::Unsupported, |bound| bound.mirrored))?;
+                (Sink::Remote(remote.actor.clone()), mirrored)
+            }
+            (None, Some(store)) => (Sink::Local(store.clone()), None),
+            (None, None) => return Ok(None),
+        };
+        let target = Target { context, author: self.author_principal(), path: PathBuf::from(path), mirrored };
+        self.logs.remember(&sink, &target);
+        self.queue.push(context, self.logs.clone().catch_up(AgyLog, sink, target));
+        Ok(Some(context))
+    }
+
+    /// Whether the event's session has a context, without making one.
+    async fn has_binding(&self, event: &HookEvent) -> bool {
+        let Some(remote) = &self.remote else { return true };
+        let Ok(session) = self.session_for(event) else { return false };
+        let agent = self.agent_name_for(event);
+        remote.bound(&agent, &session).await.is_some()
+            || matches!(remote.kernel_session(&agent, &session).await, Ok(Some(Some(_))))
     }
 
     /// Author `content` into the event's session context, binding it first.
@@ -862,10 +942,14 @@ impl HookListener {
         Ok(())
     }
 
-    /// Give queued subagent writes and archives a bounded time to finish
-    /// before the process exits; the rest are logged and lost. A later
+    /// Wait for queued mirror writes and archives, bounded, before the
+    /// process exits; the rest are logged and lost. The kernel keeps each log
+    /// cursor, so a later hook recovers what a log holds. A later
     /// `/clear` or ended session archives a context left live.
-    pub async fn finish_subagent_mirrors(&self) {
+    pub async fn finish_mirrors(&self) {
+        for (sink, target) in self.logs.known() {
+            self.queue.push(target.context, self.logs.clone().catch_up(AgyLog, sink, target));
+        }
         self.queue.drain(MIRROR_DRAIN_TIMEOUT).await;
     }
 
@@ -2150,7 +2234,10 @@ mod tests {
     async fn antigravity_keeps_drift_until_the_next_eligible_hook() {
         use crate::hook_adapter::HookSource;
         let source = HookSource::Antigravity;
-        let (listener, store, ctx) = local_listener_with_context();
+        let (listener, _store, ctx) = local_listener_with_context();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("transcript_full.jsonl");
+        std::fs::write(&log, "").unwrap();
         listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
             id: 1,
             source_ctx: ContextId::new().to_hex(),
@@ -2161,7 +2248,7 @@ mod tests {
             created_at: 100,
         });
         let event = |name: &str| source.adapt(serde_json::json!({
-            "conversationId": "session-a", "hookEventName": name, "response": "finished"
+            "conversationId": "session-a", "hookEventName": name, "transcriptPath": log
         })).unwrap();
         for (name, normalized) in [
             ("PreToolUse", "tool.before"),
@@ -2177,28 +2264,23 @@ mod tests {
             assert_eq!(reply.context, None, "{name} must not consume drift");
             assert_eq!(source.response(name, &reply), None);
         }
-        let blocks = store.block_snapshots(ctx).unwrap();
-        assert!(blocks.iter().any(|b| b.role == Role::Model && b.content == "finished"));
-
         let guard = listener.subscriptions.register_subscriber(vec![crate::subscriptions::SubscriptionUri::Drift(ctx)]);
         assert_eq!(listener.handle_event(event("PreInvocation")).await.context, None);
         drop(guard);
 
-        // First PreInvocation of a turn mirrors the user prompt and receives drift as injectSteps.
-        let first_turn = source.adapt(serde_json::json!({
+        // PreInvocation receives drift as injectSteps.
+        let first = source.adapt(serde_json::json!({
             "conversationId": "session-a",
             "hookEventName": "PreInvocation",
-            "invocationNum": 0,
-            "lastUserInput": "check the hook"
+            "transcriptPath": log
         })).unwrap();
-        let reply = listener.handle_event(first_turn).await;
+        let reply = listener.handle_event(first).await;
         let output = source.response("PreInvocation", &reply).expect("PreInvocation receives the drift");
         let json: serde_json::Value = serde_json::from_str(&output).unwrap();
         let injected = json["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
         assert!(injected.contains("check the score"), "unexpected injectSteps payload: {output}");
 
-        // Mid-turn follow-up PreInvocation (invocationNum > 0) does not duplicate
-        // the user prompt, and still delivers newly arrived drift.
+        // A later PreInvocation still delivers newly arrived drift.
         listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
             id: 2,
             source_ctx: ContextId::new().to_hex(),
@@ -2208,13 +2290,12 @@ mod tests {
             drift_kind: "push".into(),
             created_at: 101,
         });
-        let followup = source.adapt(serde_json::json!({
+        let second = source.adapt(serde_json::json!({
             "conversationId": "session-a",
             "hookEventName": "PreInvocation",
-            "invocationNum": 1,
-            "lastUserInput": "check the hook"
+            "transcriptPath": log
         })).unwrap();
-        let reply2 = listener.handle_event(followup).await;
+        let reply2 = listener.handle_event(second).await;
         let output2 = source.response("PreInvocation", &reply2).expect("follow-up PreInvocation receives drift");
         let json2: serde_json::Value = serde_json::from_str(&output2).unwrap();
         assert!(
@@ -2224,15 +2305,38 @@ mod tests {
                 .contains("mid-turn update")
         );
 
-        let user_blocks: Vec<_> = store.block_snapshots(ctx).unwrap()
-            .into_iter()
-            .filter(|b| b.role == Role::User)
-            .collect();
-        assert_eq!(user_blocks.len(), 1, "follow-up PreInvocation must not duplicate the user prompt");
-        assert_eq!(user_blocks[0].content, "check the hook");
-
         let again = listener.handle_event(event("PreInvocation")).await;
         assert_eq!(source.response("PreInvocation", &again), None);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_session_log_is_reported_and_nothing_is_mirrored() {
+        use crate::hook_adapter::HookSource;
+        let (listener, store, ctx) = local_listener_with_context();
+        let event = HookSource::Antigravity
+            .adapt(serde_json::json!({"conversationId": "s", "hookEventName": "PreInvocation",
+                "lastUserInput": "hello", "transcriptPath": "/nonexistent/transcript_full.jsonl"}))
+            .unwrap();
+        let reply = listener.handle_event(event).await;
+        let note = reply.context.expect("the failure is in the reply");
+        assert!(note.contains("could not read the session log"), "{note}");
+        assert!(store.block_snapshots(ctx).unwrap().is_empty(), "a prompt without its position could repeat");
+    }
+
+    #[tokio::test]
+    async fn a_locally_mirrored_tool_call_is_done() {
+        use crate::hook_adapter::HookSource;
+        let (listener, store, ctx) = local_listener_with_context();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("transcript_full.jsonl");
+        std::fs::write(&log, "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"ls\",\"args\":{}}]}\n").unwrap();
+        let event = HookSource::Antigravity
+            .adapt(serde_json::json!({"conversationId": "s", "hookEventName": "Stop", "transcriptPath": log}))
+            .unwrap();
+        listener.handle_event(event).await;
+        listener.finish_mirrors().await;
+        let call = store.block_snapshots(ctx).unwrap().into_iter().find(|b| b.kind == BlockKind::ToolCall).expect("the call");
+        assert_eq!(call.status, Status::Done);
     }
 
     #[tokio::test]

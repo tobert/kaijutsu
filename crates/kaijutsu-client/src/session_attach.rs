@@ -6,7 +6,7 @@
 //! context the new one answers to, a root console for a top-level session
 //! ([`crate::choose_parent`]).
 
-use kaijutsu_types::ContextId;
+use kaijutsu_types::{ContextId, SourcePos};
 
 use crate::actor::{ActorHandle, CallError};
 
@@ -67,6 +67,16 @@ impl SessionAttach<'_> {
     }
 }
 
+/// Where a context's mirror of a session log stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mirrored {
+    /// The kernel keeps no log positions: it would take a position written
+    /// twice as two blocks.
+    Unsupported,
+    /// The newest position the context holds, if it holds any.
+    UpTo(Option<SourcePos>),
+}
+
 /// The context a session is bound to, from the attach reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachedSession {
@@ -81,6 +91,8 @@ pub struct AttachedSession {
     /// The kernel's refusal of `cwd` for a new context, which it then made
     /// without one.
     pub cwd_refused: Option<String>,
+    /// What the kernel holds of the session's log.
+    pub mirrored: Mirrored,
 }
 
 impl AttachedSession {
@@ -98,7 +110,21 @@ impl AttachedSession {
             ),
             None => None,
         };
+        // A kernel that keeps positions always sends the key, null for none.
+        let mirrored = match data.get("mirrored") {
+            None => Mirrored::Unsupported,
+            Some(serde_json::Value::Null) => Mirrored::UpTo(None),
+            Some(at) => {
+                let step = at.get("step").and_then(serde_json::Value::as_u64);
+                let part = at.get("part").and_then(serde_json::Value::as_u64).and_then(|p| u32::try_from(p).ok());
+                match (step, part) {
+                    (Some(step), Some(part)) => Mirrored::UpTo(Some(SourcePos { step, part })),
+                    _ => return Err(format!("kj session attach returned an invalid mirrored position: {at}")),
+                }
+            }
+        };
         Ok(Self {
+            mirrored,
             context_id,
             label: data.get("label").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
             created: data.get("created").and_then(serde_json::Value::as_bool).unwrap_or(false),
@@ -240,7 +266,15 @@ mod tests {
             "previous_context": old.to_hex(), "cwd_refused": null,
         });
         let attached = AttachedSession::from_data(&reply).unwrap();
-        assert_eq!(attached, AttachedSession { context_id: new, label: "kjc".into(), created: true, previous: Some(old), cwd_refused: None });
+        assert_eq!(attached, AttachedSession { context_id: new, label: "kjc".into(), created: true, previous: Some(old), cwd_refused: None, mirrored: Mirrored::Unsupported });
+        let mut empty = reply.clone();
+        empty["mirrored"] = serde_json::Value::Null;
+        assert_eq!(AttachedSession::from_data(&empty).unwrap().mirrored, Mirrored::UpTo(None));
+        let mut reply = reply;
+        reply["mirrored"] = serde_json::json!({"step": 7, "part": 2});
+        assert_eq!(AttachedSession::from_data(&reply).unwrap().mirrored, Mirrored::UpTo(Some(SourcePos { step: 7, part: 2 })));
+        reply["mirrored"] = serde_json::json!({"step": 7});
+        assert!(AttachedSession::from_data(&reply).is_err(), "half a position is not a position");
         assert!(AttachedSession::from_data(&serde_json::json!({"label": "x"})).is_err());
     }
 }

@@ -408,14 +408,9 @@ fn antigravity_fixtures_round_trip_documented_protojson() {
         Some("/work/kaijutsu/.gemini/antigravity-cli/transcript.jsonl")
     );
 
+    // The prompt is read from the session log, never from `lastUserInput`.
     let prompt0 = map_antigravity("pre_invocation.json", "prompt.submit");
-    assert_eq!(prompt0.prompt.as_deref(), Some("Fix the failing unit test"));
-
-    let prompt_followup = map_antigravity("pre_invocation_followup.json", "prompt.submit");
-    assert_eq!(
-        prompt_followup.prompt, None,
-        "follow-up PreInvocation (invocationNum > 0) must not repeat lastUserInput"
-    );
+    assert_eq!(prompt0.prompt, None);
 
     let pre = map_antigravity("pre_tool_use.json", "tool.before");
     assert_eq!(pre.cwd.as_deref(), Some("/work/kaijutsu/crates/kaijutsu-mcp"));
@@ -505,43 +500,6 @@ fn antigravity_adapts_native_protojson_payloads() {
     assert_eq!(start.cwd.as_deref(), Some("/work/repo"));
     assert_eq!(start.model.as_deref(), Some("gemini-4"));
 
-    let first_call = HookSource::Antigravity
-        .adapt(serde_json::json!({
-            "hookEventName": "PreInvocation",
-            "conversationId": "conv-native",
-            "invocationNum": 0,
-            "lastUserInput": "fix the hook"
-        }))
-        .expect("PreInvocation 0 adapted");
-    assert_eq!(first_call.event, "prompt.submit");
-    assert_eq!(first_call.prompt.as_deref(), Some("fix the hook"));
-
-    let followup_call = HookSource::Antigravity
-        .adapt(serde_json::json!({
-            "hookEventName": "PreInvocation",
-            "conversationId": "conv-native",
-            "invocationNum": 1,
-            "lastUserInput": "fix the hook"
-        }))
-        .expect("PreInvocation 1 adapted");
-    assert_eq!(followup_call.event, "prompt.submit");
-    assert_eq!(
-        followup_call.prompt, None,
-        "follow-up PreInvocation in the same turn must not duplicate the user prompt"
-    );
-
-    // Protojson int64 fields can serialize as strings, and empty primary fields
-    // must not shadow non-empty fallbacks.
-    let string_num_followup = HookSource::Antigravity
-        .adapt(serde_json::json!({
-            "hookEventName": "PreInvocation",
-            "conversationId": "conv-native",
-            "invocationNum": "2",
-            "lastUserInput": "fix the hook"
-        }))
-        .expect("PreInvocation string invocationNum adapted");
-    assert_eq!(string_num_followup.prompt, None);
-
     let empty_primary = HookSource::Antigravity
         .adapt(serde_json::json!({
             "hookEventName": "PreInvocation",
@@ -560,7 +518,7 @@ fn antigravity_adapts_native_protojson_payloads() {
     assert_eq!(empty_primary.session_id.as_deref(), Some("conv-fallback"));
     assert_eq!(empty_primary.cwd.as_deref(), Some("/work/fallback"));
     assert_eq!(empty_primary.model.as_deref(), Some("gemini-fallback"));
-    assert_eq!(empty_primary.prompt.as_deref(), Some("real user input"));
+    assert_eq!(empty_primary.prompt, None, "lastUserInput repeats on every wake-up");
     assert_eq!(empty_primary.reason.as_deref(), Some("NO_TOOL_CALL"));
 }
 

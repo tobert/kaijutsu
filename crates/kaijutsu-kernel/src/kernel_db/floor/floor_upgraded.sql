@@ -1720,6 +1720,13 @@ ALTER TABLE contexts ADD COLUMN pinned_slot INTEGER CHECK (pinned_slot BETWEEN 0
 CREATE UNIQUE INDEX IF NOT EXISTS idx_contexts_pinned_slot
                  ON contexts(pinned_slot) WHERE pinned_slot IS NOT NULL AND archived_at IS NULL;
 
+CREATE TABLE mirrored_blocks (
+    context_id BLOB NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    step       INTEGER NOT NULL,
+    part       INTEGER NOT NULL,
+    block_key  TEXT NOT NULL,
+    PRIMARY KEY (context_id, step, part)
+);
 CREATE TABLE agent_session_lru (
     enrolled_principal BLOB NOT NULL,
     owner_id           BLOB NOT NULL,

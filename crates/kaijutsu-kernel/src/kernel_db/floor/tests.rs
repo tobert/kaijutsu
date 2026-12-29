@@ -211,6 +211,7 @@ fn a_database_without_newer_tables_gains_them_empty_and_preserves_rows() {
          DROP TABLE artifact_collection_grants;
          DROP TABLE cas_reads_hourly;
          DROP TABLE agent_session_lru;
+         DROP TABLE mirrored_blocks;
          DROP TABLE approval_admissions;
          DROP INDEX idx_cas_reads_read_at;",
     )

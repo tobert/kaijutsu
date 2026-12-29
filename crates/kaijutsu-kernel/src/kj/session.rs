@@ -409,7 +409,10 @@ impl KjDispatcher {
                 ))
                 .await
                 {
-                    Ok(attached) => attached_result(&agent, &session, &attached),
+                    Ok(attached) => match self.kernel_db().lock().mirror_cursor(attached.context) {
+                        Ok(mirrored) => attached_result(&agent, &session, &attached, mirrored),
+                        Err(e) => KjResult::Err(format!("kj session attach: could not read the mirror cursor: {e}")),
+                    },
                     Err(e) => KjResult::Err(format!("kj session attach: {e}")),
                 }
             }
@@ -1545,7 +1548,7 @@ fn binding_info(db: &KernelDb, row: &AgentSessionRow) -> (serde_json::Value, Str
     (info, format!("{who} -> {label} ({}) {state}", row.context_id.short()))
 }
 
-fn attached_result(agent: &str, session: &str, a: &Attached) -> KjResult {
+fn attached_result(agent: &str, session: &str, a: &Attached, mirrored: Option<kaijutsu_types::SourcePos>) -> KjResult {
     let mut msg = if a.created {
         format!("created context '{}' ({}) for {agent} session {session}", a.label, a.context.short())
     } else {
@@ -1571,7 +1574,9 @@ fn attached_result(agent: &str, session: &str, a: &Attached) -> KjResult {
         // Nothing follows the refusals here, so the reply ends without one.
         msg.push_str(authority_denial_lines(lifecycle).trim_end_matches('\n'));
     }
-    KjResult::ok_with_data(msg, a.data())
+    let mut data = a.data();
+    data["mirrored"] = mirrored.map_or(serde_json::Value::Null, |at| serde_json::json!({"step": at.step, "part": at.part}));
+    KjResult::ok_with_data(msg, data)
 }
 
 /// `base` when no live context holds it, else the first free `base-2`, `-3`, ...

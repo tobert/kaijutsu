@@ -1257,7 +1257,13 @@ interface UiKernel {
     toolInput :Text,
     toolKind :ToolKind,
     hasToolKind :Bool,
-    trace :Common.TraceContext
+    trace :Common.TraceContext,
+    # The block's position in an external session log. A context holds one
+    # block per position: writing a position again returns the block already
+    # there and changes nothing.
+    sourceStep :UInt64,
+    sourcePart :UInt32,
+    hasSource :Bool
   ) -> (blockId :Common.BlockId, error :Text);
   completeBlock @21 (
     contextId :Data,

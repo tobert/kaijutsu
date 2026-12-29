@@ -1933,3 +1933,20 @@ Merged 5-wave `main` (`ff35d2507`) verified green: `kaijutsu-wire` 17/17,
   its own backend, writable or not as a whole. Amy had meant kaish's VFS to do
   this from the start. An operator now mounts directories read-only, read-write
   or hidden, and the `openat2` rules hold inside each mount.
+
+## Antigravity is mirrored from its log (December 29)
+
+Antigravity's hook payloads repeat the last prompt on every wake-up and carry
+no reply, so a mirror built from them showed one prompt several times and none
+of the model's side. The session's `transcript_full.jsonl`, named by each
+payload, is now the source; a hook only says to read it.
+
+- **The whole log is mirrored:** prompts, thinking, replies, tool calls, their
+  results, and the host's notices, without truncation. An entry too large for
+  one UI message (16 MiB) is replaced by a block that says so.
+- **The kernel keeps one block per log position** (`mirrored_blocks`), written
+  in the transaction that inserts the block. The newest position is the cursor,
+  so a lost hook or a restarted bridge costs delay, not blocks.
+- **A first import replaces the old hook copies.** It excludes the prompt
+  blocks the payload path wrote, which stay in history.
+- **Calls and results are paired by order**, since the log gives no call ids.

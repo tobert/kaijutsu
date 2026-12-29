@@ -1,6 +1,7 @@
 //! Agent sessions: which context mirrors an external agent session.
 
 use super::*;
+use kaijutsu_types::{BlockId, SourcePos};
 
 /// One row of `agent_sessions`. `subagent_id` is empty for the top-level
 /// session.
@@ -80,6 +81,45 @@ impl KernelDb {
             ],
         )?;
         Ok(())
+    }
+
+    /// The block `context` mirrored from log position `at`, if it has one.
+    pub fn mirrored_block(&self, context: ContextId, at: SourcePos) -> KernelDbResult<Option<BlockId>> {
+        let key: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT block_key FROM mirrored_blocks WHERE context_id = ?1 AND step = ?2 AND part = ?3",
+                params![blob_param(context.as_bytes()), at.step as i64, at.part],
+                |r| r.get(0),
+            )
+            .optional()?;
+        key.map(|key| {
+            BlockId::from_key(&key)
+                .ok_or_else(|| KernelDbError::Validation(format!("mirrored_blocks holds a bad block key '{key}'")))
+        })
+        .transpose()
+    }
+
+    /// Record that `block` mirrors log position `at`. The caller's transaction
+    /// also inserts the block.
+    pub fn record_mirrored_block(&self, context: ContextId, at: SourcePos, block: &BlockId) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT INTO mirrored_blocks (context_id, step, part, block_key) VALUES (?1, ?2, ?3, ?4)",
+            params![blob_param(context.as_bytes()), at.step as i64, at.part, block.to_key()],
+        )?;
+        Ok(())
+    }
+
+    /// The newest log position `context` has mirrored.
+    pub fn mirror_cursor(&self, context: ContextId) -> KernelDbResult<Option<SourcePos>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT step, part FROM mirrored_blocks WHERE context_id = ?1 ORDER BY step DESC, part DESC LIMIT 1",
+                params![blob_param(context.as_bytes())],
+                |r| Ok(SourcePos { step: r.get::<_, i64>(0)? as u64, part: r.get(1)? }),
+            )
+            .optional()?)
     }
 
     /// Bindings, oldest first, of one agent or of all. A session's row

@@ -10,6 +10,10 @@ ships (move lasting narrative to [devlog.md](devlog.md)).
 - **`kj wait <console>` can skip a late release.** A drift released after a newer visible block sits before the cursor returned by `kj wait`. Resuming with `--since` misses it.
 - **A stored `KJ_TURN` or `KJ_RC_DEPTH` row blocks fork and rotation.** Shells drop such a `context_env` row and warn at each construction, but `insert_forked_context` and `copy_context_env` refuse it. `runtime/remote_run.rs` still sends it to a remote provider.
 
+- **A council test overflows the default test stack.** `council::gate_e2e::a_bound_context_s_hooks_run_in_the_kernel` aborts `cargo test -p kaijutsu-kernel --lib`; it passes with `RUST_MIN_STACK=16777216`.
+
+- **Session log rewrites the mirror cannot see.** The Antigravity mirror reports a log that ends before its cursor. A log rewritten at the same length or longer keeps old positions for new text, and those rows are not written.
+
 ## Identity, authority, and approval
 
 - **Character authority open items (`authority.toml`):**

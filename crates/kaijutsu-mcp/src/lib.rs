@@ -19,11 +19,13 @@ mod helpers;
 pub mod hook_listener;
 pub mod hook_adapter;
 pub mod hook_types;
+mod log_mirror;
 #[doc(hidden)]
 pub mod mirror_queue;
 mod models;
 pub mod pane;
 pub mod session_binding;
+pub mod session_log;
 mod skills;
 pub mod subscriptions;
 mod tree;

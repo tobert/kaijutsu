@@ -998,3 +998,105 @@ fn a_principal_with_no_bound_context_takes_no_drift_and_binds_none() {
         assert!(delivered_to(&listener, || bash_before(SID), "still queued").await, "the main agent's drift was left queued");
     });
 }
+
+/// An Antigravity session is mirrored from its log: hooks only say to read.
+/// Falsified by taking the prompt from the payload (a wake-up repeats it), by
+/// truncating a long result, or by a fresh listener importing the log again.
+#[test]
+fn an_antigravity_log_is_imported_once_in_order_whatever_the_hooks_say() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
+        let long = "line of output\n".repeat(20_000);
+        let wake = "<SYSTEM_MESSAGE>\ntask done\n</SYSTEM_MESSAGE>";
+        let mut rows = vec![
+            serde_json::json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\nlook\n</USER_REQUEST>"}),
+            serde_json::json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "thinking": "hm", "content": "Reading.",
+                "tool_calls": [{"name": "view_file", "args": {"Path": "a"}}]}),
+            serde_json::json!({"step_index": 2, "source": "MODEL", "type": "VIEW_FILE", "status": "DONE", "content": long}),
+            serde_json::json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Done."}),
+        ];
+        let write = |rows: &[serde_json::Value]| {
+            std::fs::write(&path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        };
+        let hook = |name: &str| {
+            kaijutsu_mcp::hook_adapter::HookSource::Antigravity
+                .adapt(serde_json::json!({"conversationId": SID, "hookEventName": name, "invocationNum": 0,
+                    "lastUserInput": "look", "transcriptPath": path}))
+                .expect("an Antigravity event")
+        };
+
+        write(&rows);
+        assert_mirrored(&listener.handle_event(hook("PreInvocation")).await);
+        listener.finish_mirrors().await;
+        let ctx = remote(&mcp).bound("antigravity", SID).await.expect("bound").context_id;
+        let author = PrincipalId::for_agent_session(SID);
+        let imported = || async {
+            blocks(&mcp, ctx).await.into_iter().filter(|b| b.author() == author)
+                .map(|b| (b.kind, b.role, b.content)).collect::<Vec<_>>()
+        };
+        let first = imported().await;
+        let kinds: Vec<_> = first.iter().map(|(kind, role, _)| (*kind, *role)).collect();
+        assert_eq!(kinds, [
+            (BlockKind::Text, Role::User), (BlockKind::Thinking, Role::Model), (BlockKind::Text, Role::Model),
+            (BlockKind::ToolCall, Role::Tool), (BlockKind::ToolResult, Role::Tool), (BlockKind::Text, Role::Model),
+        ]);
+        assert_eq!(first[4].2, long, "a result is mirrored whole");
+
+        // A wake-up repeats lastUserInput. A listener that has read nothing
+        // yet (a restarted bridge) reads the whole log again.
+        rows.push(serde_json::json!({"step_index": 4, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": wake}));
+        write(&rows);
+        let restarted = listener_for(&mcp);
+        assert_mirrored(&restarted.handle_event(hook("Stop")).await);
+        restarted.finish_mirrors().await;
+        let after = imported().await;
+        assert_eq!(after[..first.len()], first[..], "nothing is written twice");
+        assert_eq!(after[first.len()..], [(BlockKind::Text, Role::System, "task done".to_string())]);
+    });
+}
+
+/// Rows no hook announced are read before the session is archived, and before
+/// the process exits.
+#[test]
+fn an_antigravity_log_is_read_once_more_at_shutdown_and_at_session_end() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript_full.jsonl");
+        let user = |step: u64, text: &str| serde_json::json!({"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": text});
+        let write = |rows: &[serde_json::Value]| {
+            std::fs::write(&path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        };
+        let hook = |name: &str| {
+            kaijutsu_mcp::hook_adapter::HookSource::Antigravity
+                .adapt(serde_json::json!({"conversationId": SID, "hookEventName": name, "reason": "clear", "transcriptPath": path}))
+                .expect("an Antigravity event")
+        };
+        let mut rows = vec![user(0, "one")];
+        write(&rows);
+        assert_mirrored(&listener.handle_event(hook("Stop")).await);
+        listener.finish_mirrors().await;
+        let ctx = remote(&mcp).bound("antigravity", SID).await.expect("bound").context_id;
+        let author = PrincipalId::for_agent_session(SID);
+        let texts = || async { mirrored(&mcp, ctx, author).await.into_iter().map(|(_, text)| text).collect::<Vec<_>>() };
+
+        rows.push(user(1, "at shutdown"));
+        write(&rows);
+        listener.finish_mirrors().await;
+        assert_eq!(texts().await, ["one", "at shutdown"]);
+
+        rows.push(user(2, "at session end"));
+        write(&rows);
+        assert_mirrored(&listener.handle_event(hook("SessionEnd")).await);
+        assert!(texts().await.contains(&"at session end".to_string()), "{:?}", texts().await);
+        assert!(is_archived(&mcp, ctx).await);
+    });
+}

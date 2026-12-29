@@ -22,6 +22,15 @@ use crate::track::TrackId;
 /// - `seq`: Agent-local sequence number (monotonically increasing)
 ///
 /// This ensures global uniqueness without coordination.
+/// Where a mirrored block came from in an external session log: the log's
+/// step, and which block of that step. Ordered by step, then part. A context
+/// holds at most one block per position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourcePos {
+    pub step: u64,
+    pub part: u32,
+}
+
 /// UUIDs are hex-only, so `to_key()` / `from_key()` need no slash-escaping.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct BlockId {

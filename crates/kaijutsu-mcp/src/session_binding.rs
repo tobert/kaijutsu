@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use kaijutsu_client::{AttachError, AttachedSession, ParentSource, PeerConfig, SessionAttach};
+use kaijutsu_client::{Mirrored, AttachError, AttachedSession, ParentSource, PeerConfig, SessionAttach};
 use kaijutsu_types::ContextId;
 
 use crate::RemoteState;
@@ -27,6 +27,8 @@ pub struct Subagent<'a> {
 pub struct Bound {
     pub context_id: ContextId,
     pub label: String,
+    /// The newest session-log position the context mirrored when it was bound.
+    pub mirrored: Mirrored,
 }
 
 /// Why a session could not be bound. A binding the gate holds carries the
@@ -351,7 +353,7 @@ impl RemoteState {
     }
 
     fn bound_of(attached: AttachedSession) -> Bound {
-        Bound { context_id: attached.context_id, label: attached.label }
+        Bound { context_id: attached.context_id, label: attached.label, mirrored: attached.mirrored }
     }
 
     fn bound_from(data: &serde_json::Value) -> Result<Bound, BindError> {
@@ -362,7 +364,7 @@ impl RemoteState {
         let context_id = ContextId::parse(id)
             .map_err(|e| BindError::new(format!("kj session attach returned an invalid context_id '{id}': {e}")))?;
         let label = data.get("label").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
-        Ok(Bound { context_id, label })
+        Ok(Bound { context_id, label, mirrored: Mirrored::Unsupported })
     }
 
     /// Make `top` the context this connection acts in: join it, publish it
@@ -427,7 +429,7 @@ mod tests {
         let mut state = SessionBindings::default();
         let key = Key { agent: "claude-code".into(), session_id: "s".into(), subagent_id: None };
         state.sync_epoch(1);
-        state.bound.insert(key.clone(), Bound { context_id: ContextId::new(), label: "l".into() });
+        state.bound.insert(key.clone(), Bound { context_id: ContextId::new(), label: "l".into(), mirrored: Mirrored::Unsupported });
         state.sync_epoch(1);
         assert!(state.bound.contains_key(&key), "the same connection keeps its bindings");
         state.sync_epoch(2);

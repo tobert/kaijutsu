@@ -2018,6 +2018,13 @@ CREATE TRIGGER tool_prices_no_delete BEFORE DELETE ON tool_prices
 BEGIN SELECT RAISE(ABORT, 'tool_prices is append-only: insert a later price instead'); END;
 CREATE TRIGGER tool_prices_no_update BEFORE UPDATE ON tool_prices
 BEGIN SELECT RAISE(ABORT, 'tool_prices is append-only: insert a later price instead'); END;
+CREATE TABLE mirrored_blocks (
+    context_id BLOB NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    step       INTEGER NOT NULL,
+    part       INTEGER NOT NULL,
+    block_key  TEXT NOT NULL,
+    PRIMARY KEY (context_id, step, part)
+);
 CREATE TABLE agent_session_lru (
     enrolled_principal BLOB NOT NULL,
     owner_id           BLOB NOT NULL,

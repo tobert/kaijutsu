@@ -1716,6 +1716,17 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     PRIMARY KEY (agent, session_id, subagent_id)
 );
 
+-- The blocks a context mirrored from an external session log, by log position.
+-- Written in the transaction that inserts the block, so a repeated write of a
+-- position finds it. The newest position is the context's mirror cursor.
+CREATE TABLE IF NOT EXISTS mirrored_blocks (
+    context_id BLOB NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    step       INTEGER NOT NULL,
+    part       INTEGER NOT NULL,
+    block_key  TEXT NOT NULL,
+    PRIMARY KEY (context_id, step, part)
+);
+
 -- Bounded LRU-pruned mapping from `(enrolled_principal, owner_id, agent, session_key)`
 -- to a reserved `context_id` for automatic external MCP session binding under `mcp-<owner>`.
 CREATE TABLE IF NOT EXISTS agent_session_lru (

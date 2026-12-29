@@ -7,7 +7,7 @@ use kaijutsu_wire::{
 };
 use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
 use futures::AsyncReadExt;
-use kaijutsu_types::{ContextId, KernelId};
+use kaijutsu_types::{ContextId, KernelId, SourcePos};
 use kaijutsu_types::{
     BlockFilter, BlockId, BlockKind, BlockQuery, BlockSnapshot, 
     DriftKind, InputEdge, PrincipalId, Role,
@@ -72,6 +72,9 @@ pub struct AuthorBlock {
     pub tool_name: Option<String>,
     pub tool_input: Option<serde_json::Value>,
     pub tool_kind: Option<ToolKind>,
+    /// This block's position in an external session log. The kernel keeps one
+    /// block per context and position.
+    pub source: Option<SourcePos>,
 }
 
 impl AuthorBlock {
@@ -95,6 +98,7 @@ impl AuthorBlock {
             tool_name: None,
             tool_input: None,
             tool_kind: None,
+            source: None,
         }
     }
 
@@ -119,6 +123,7 @@ impl AuthorBlock {
             tool_name: Some(tool_name.into()),
             tool_input: Some(tool_input),
             tool_kind,
+            source: None,
         }
     }
 
@@ -144,6 +149,7 @@ impl AuthorBlock {
             tool_name: None,
             tool_input: None,
             tool_kind,
+            source: None,
         }
     }
 }
@@ -1532,6 +1538,11 @@ impl KernelHandle {
         let mut request = self.kernel.author_block_request();
         {
             let mut b = request.get();
+            if let Some(at) = req.source {
+                b.set_source_step(at.step);
+                b.set_source_part(at.part);
+                b.set_has_source(true);
+            }
             b.set_context_id(req.context_id.as_bytes());
             b.set_principal_id(req.principal_id.as_bytes());
             b.set_role(req.role.into());
