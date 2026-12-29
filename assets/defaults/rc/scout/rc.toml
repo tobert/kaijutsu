@@ -1,0 +1,4 @@
+# An operator-less supervisor seat may spawn read-only scouts ahead of coder
+# contexts (docs/verb-matrix.md, "Defensive forward reconnaissance: scout").
+[supervise]
+spawnable = true

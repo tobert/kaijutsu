@@ -57,7 +57,7 @@ pub mod gate;
 pub mod handoff;
 pub mod hook;
 pub mod hook_gate;
-pub(crate) mod house;
+pub(crate) mod matrix;
 pub mod interrupt;
 pub mod kaish;
 pub mod mcp;
@@ -98,6 +98,8 @@ pub(crate) mod yield_intent;
 pub mod workspace;
 pub(crate) mod person;
 #[cfg(test)]
+mod matrix_tests;
+#[cfg(test)]
 mod person_tests;
 
 use std::sync::Arc;
@@ -135,7 +137,7 @@ impl KjCaller {
     }
     /// No model turn, delegation or rc lifecycle acts for this requester.
     /// The caller still needs the right session key and a live character.
-    fn is_direct_request(&self) -> bool {
+    pub(crate) fn is_direct_request(&self) -> bool {
         let inv = &self.inv;
         !self.privileged && inv.principal_id == inv.actor_id && inv.turn.is_none() && inv.tool_call.is_none()
             && inv.rc_depth == 0 && inv.shell_origin.is_none() && inv.continuation.is_none()
@@ -429,22 +431,350 @@ impl KjDispatcher {
         self.weak_self.read().as_ref().and_then(|w| w.upgrade())
     }
 
-    /// The refusal a Destroy verb's handler would give `caller`, from the same
-    /// capability and rule checks, so the latch asks only when confirming
-    /// could work. `None` lets the latch ask; a target that does not resolve
-    /// is left to the confirmed run to report. A new Destroy verb needs its
-    /// checks here.
-    fn destroy_refusal(&self, cmd: &str, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
-        let operator = |verb| self.require_cap(caller, crate::mcp::Capability::Operator, verb).err();
+    /// Object-level preflight run before returning a `Destroy` latch. Ring 1
+    /// caller scope and Ring 2 capability checks already passed in
+    /// [`Self::dispatch_allowed`].
+    fn destroy_preflight(&self, cmd: &str, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
         match cmd {
-            "preset" => operator("preset"),
-            "workspace" | "ws" => operator("workspace"),
             "doc" => self.doc_destroy_refusal(&argv[1..], caller),
             "character" => self.character_destroy_refusal(&argv[1..], caller),
             "context" | "ctx" => self.context_destroy_refusal(&argv[1..], caller),
             "actor" => self.actor_destroy_refusal(&argv[1..], caller),
             _ => None,
         }
+    }
+
+    /// True when `session attach --subagent ...` targets the caller's own live
+    /// client-placed session context (without crossing to another character).
+    fn is_subagent_own_session(&self, matches: &clap::ArgMatches, caller: &KjCaller) -> bool {
+        let subagent = matches.try_get_one::<String>("subagent").ok().flatten().map(String::as_str);
+        let agent = matches.try_get_one::<String>("agent").ok().flatten().map(String::as_str);
+        let session = matches.try_get_one::<String>("session").ok().flatten().map(String::as_str);
+        let (Some(subagent), Some(agent), Some(session)) = (subagent, agent, session) else {
+            return false;
+        };
+        if subagent.is_empty() || agent.is_empty() || session.is_empty() {
+            return false;
+        }
+        let requested_char = matches
+            .try_get_one::<String>("character")
+            .ok()
+            .flatten()
+            .map(String::as_str);
+        let bound_ctx = {
+            let db = self.kernel_db().lock();
+            let Some(row) = db.get_agent_session(agent, session, "").ok().flatten() else {
+                return false;
+            };
+            if caller.inv.context_id != Some(row.context_id) {
+                return false;
+            }
+            let Some(ctx_row) = db.get_context(row.context_id).ok().flatten() else {
+                return false;
+            };
+            let is_live = !ctx_row.is_archived()
+                && ctx_row.context_state == kaijutsu_types::ContextState::Live
+                && ctx_row.concluded_at.is_none();
+            if !is_live {
+                return false;
+            }
+            if !matches!(
+                db.context_placement(row.context_id),
+                Ok(crate::kernel_db::ContextPlacement::Client)
+            ) {
+                return false;
+            }
+            if let Some(ch) = requested_char {
+                let matches_performer = ctx_row
+                    .performer
+                    .and_then(|p| db.get_character(p).ok().flatten())
+                    .is_some_and(|sheet| sheet.retired_at.is_none() && sheet.name == ch);
+                if !matches_performer {
+                    return false;
+                }
+            }
+            row.context_id
+        };
+        matches!(self.holds_context_authority(caller, bound_ctx), Ok(true))
+    }
+
+    /// Enforce Ring 1 caller scope (`spec.caller_scope`) before Ring 2 loadout
+    /// evaluation. Returns `Ok(true)` when an enrolled-bootstrap or
+    /// sidecar-driver exemption matched so Ring 2 skips ordinary loadout caps.
+    fn check_caller_scope(
+        &self,
+        spec: &matrix::VerbSpec,
+        matches: &clap::ArgMatches,
+        argv: &[String],
+        caller: &KjCaller,
+    ) -> Result<bool, KjResult> {
+        use clap::parser::ValueSource;
+        let top = matrix::canonical_top_verb(argv.first().map(String::as_str).unwrap_or(""));
+        // Returns `Ok(true)` when caller holds context authority (or bypasses),
+        // `Ok(false)` when caller lacks authority on `caller.inv.context_id`,
+        // and `Err(db_err)` on any KernelDb fault.
+        let check_own_state = || -> Result<bool, String> {
+            let Some(ctx) = caller.inv.context_id else {
+                return Ok(true);
+            };
+            if caller.privileged {
+                return Ok(true);
+            }
+            let is_live_root = !self.kernel().session_holds_other_key(caller.inv.session_id)
+                && self
+                    .kernel_db()
+                    .lock()
+                    .get_character(caller.inv.actor_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|c| c.is_live_root());
+            if is_live_root {
+                return Ok(true);
+            }
+            self.holds_context_authority(caller, ctx)
+        };
+        let check_own = || -> Result<(), KjResult> {
+            match check_own_state() {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    let ctx = caller.inv.context_id.expect("Ok(false) only when context_id is Some");
+                    if !matrix::verb_visible_in_help(top, &crate::mcp::ContextToolBinding::default()) {
+                        Err(KjResult::Err(format!(
+                            "kj {top}: not part of this context's work. `kj help` lists the commands this context uses."
+                        )))
+                    } else {
+                        Err(KjResult::Err(format!(
+                            "kj {top}: denied — context {} is not one this caller performs or owns, so its loadout grants this caller nothing",
+                            ctx.short()
+                        )))
+                    }
+                }
+                Err(e) => Err(KjResult::Err(format!(
+                    "kj {top}: authorization unavailable: {e}. The context could not be read, so the verb is refused."
+                ))),
+            }
+        };
+        match spec.caller_scope {
+            matrix::CallerScope::ContextFree => Ok(false),
+            matrix::CallerScope::OwnContext => check_own().map(|()| false),
+            matrix::CallerScope::FlagOwnContext { flag } => {
+                let given = matches.try_contains_id(flag).unwrap_or(false)
+                    && matches.value_source(flag) == Some(ValueSource::CommandLine);
+                if given {
+                    check_own().map(|()| false)
+                } else {
+                    Ok(false)
+                }
+            }
+            matrix::CallerScope::GovernedTarget { target_arg, act } => {
+                if caller.privileged {
+                    return Ok(false);
+                }
+                let target_str = target_arg.and_then(|arg| {
+                    matches
+                        .try_get_one::<String>(arg)
+                        .ok()
+                        .flatten()
+                        .map(String::as_str)
+                });
+                match act {
+                    matrix::GovernedAct::Configure => {
+                        let resolved = {
+                            let db = self.kernel_db().lock();
+                            refs::resolve_context_arg(target_str, caller, &db)
+                        };
+                        let Ok(target_id) = resolved else {
+                            // Let the handler report target resolution / not-found errors.
+                            return Ok(false);
+                        };
+                        let holds_own = self.holds_context_authority(caller, target_id).map_err(|e| {
+                            KjResult::Err(format!(
+                                "kj {}: authorization unavailable: {e}.",
+                                spec.leaf
+                            ))
+                        })?;
+                        if holds_own {
+                            return Ok(false);
+                        }
+                        let governed = {
+                            let db = self.kernel_db().lock();
+                            match db.context_authority(
+                                target_id,
+                                caller.inv.actor_id,
+                                crate::kernel_db::GovernedAct::Move,
+                            ) {
+                                Ok(Ok(crate::kernel_db::Authority::LineageRoot)) => {
+                                    !self.kernel().session_holds_other_key(caller.inv.session_id)
+                                }
+                                Ok(Ok(_)) => true,
+                                Ok(Err(_)) => false,
+                                Err(e) => {
+                                    return Err(KjResult::Err(format!(
+                                        "kj {}: authorization unavailable: {e}.",
+                                        spec.leaf
+                                    )));
+                                }
+                            }
+                        };
+                        if governed {
+                            Ok(false)
+                        } else {
+                            Err(KjResult::Err(format!(
+                                "kj {}: denied — context {} is outside this caller's governed lineage",
+                                spec.leaf,
+                                target_id.short()
+                            )))
+                        }
+                    }
+                    matrix::GovernedAct::Drive => {
+                        let resolved = {
+                            let db = self.kernel_db().lock();
+                            refs::resolve_context_arg_from(target_str, caller.inv.context_id, &db)
+                        };
+                        let Ok(target_id) = resolved else {
+                            return Ok(false);
+                        };
+                        if self.holds_context_authority(caller, target_id).map_err(|e| {
+                            KjResult::Err(format!(
+                                "kj {}: authorization unavailable: {e}.",
+                                spec.leaf
+                            ))
+                        })? {
+                            return Ok(false);
+                        }
+                        let (is_own_supervisor, is_direct_actor) = {
+                            let db = self.kernel_db().lock();
+                            let own_sup = match caller.inv.context_id {
+                                Some(own) => db.supervisor_of(own).map_err(|e| {
+                                    KjResult::Err(format!(
+                                        "kj {}: authorization unavailable: {e}.",
+                                        spec.leaf
+                                    ))
+                                })?,
+                                None => None,
+                            };
+                            let target_sup = db.supervisor_of(target_id).map_err(|e| {
+                                KjResult::Err(format!(
+                                    "kj {}: authorization unavailable: {e}.",
+                                    spec.leaf
+                                ))
+                            })?;
+                            (
+                                own_sup == Some(target_id),
+                                caller.inv.context_id.is_some()
+                                    && target_sup == caller.inv.context_id,
+                            )
+                        };
+                        if is_own_supervisor
+                            || is_direct_actor
+                            || self.require_cap(caller, crate::mcp::Capability::Operator, top).is_ok()
+                        {
+                            Ok(false)
+                        } else {
+                            // Preserve missing-capability denial when caller lacks Drive/Supervise altogether
+                            // on its own seat; otherwise refuse cross-lineage target at Ring 1.
+                            if let Ok(Some(binding)) = self.verb_restrictions(caller)
+                                && !matrix::eval_cap(&spec.capability, &binding, matrix::CapEvalContext::default())
+                            {
+                                return Ok(false);
+                            }
+                            Err(KjResult::Err(format!(
+                                "kj {top}: this seat may {top} itself and its supervisor, and its direct actors with the `supervise` \
+                                 capability; context {} is none of these (the `operator` capability reaches any context)",
+                                target_id.short()
+                            )))
+                        }
+                    }
+                }
+            }
+            matrix::CallerScope::SidecarDriver => {
+                if self.is_sidecar_driver_call(argv, caller) {
+                    Ok(true)
+                } else {
+                    Err(KjResult::Err(format!(
+                        "kj {top}: not part of this context's work. `kj help` lists the commands this context uses."
+                    )))
+                }
+            }
+            matrix::CallerScope::EnrolledOrOwn(_) => {
+                match self.is_enrolled_seat_bootstrap_checked(argv, caller) {
+                    Ok(true) => Ok(true),
+                    Ok(false) => match check_own_state() {
+                        Ok(true) => Ok(false),
+                        Ok(false) => Err(KjResult::Err(format!(
+                            "kj {top}: denied — not part of this context's work. `kj help` lists the commands this context uses."
+                        ))),
+                        Err(e) => Err(KjResult::Err(format!(
+                            "kj {top}: authorization unavailable: {e}. The context could not be read, so the verb is refused."
+                        ))),
+                    },
+                    Err(e) => Err(KjResult::Err(format!(
+                        "kj {top}: authorization unavailable: {e}."
+                    ))),
+                }
+            }
+            matrix::CallerScope::PersonDirect => {
+                // `PersonDirect` requires a direct, unprivileged, non-delegated,
+                // non-turn, non-rc request (`caller.is_direct_request()`) from a
+                // live person (not on a non-user key).
+                let direct = if !caller.is_direct_request() {
+                    Ok(false)
+                } else {
+                    self.person_at_hand(caller)
+                };
+                match direct {
+                    Ok(true) => Ok(false),
+                    Ok(false) => Err(KjResult::Err(format!(
+                        "kj {}: requires a live person directly; nothing was run",
+                        spec.leaf
+                    ))),
+                    Err(e) => Err(KjResult::Err(format!(
+                        "kj {}: authorization unavailable: {e}.",
+                        spec.leaf
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Run Ring 1 (`CallerScope`) and Ring 2 (`CapExpr`) matrix checks for an
+    /// invocation handled outside `KjDispatcher::dispatch_allowed` (specifically
+    /// `kj synth` in `KjBuiltin`, which needs the shell's semantic index and
+    /// block source).
+    pub(crate) async fn check_matrix_gate(&self, argv: &[String], caller: &KjCaller) -> Result<(), KjResult> {
+        let argv_owned = parse::normalize_trailing_help(argv);
+        let argv = argv_owned.as_slice();
+        if argv.is_empty() || effect::is_help_request(argv) {
+            return Ok(());
+        }
+        let cmd = argv[0].as_str();
+        let top = matrix::canonical_top_verb(cmd);
+        let Some((spec, leaf_matches)) = matrix::resolve_parsed_spec(argv) else {
+            return Ok(());
+        };
+        let scope_exempt = self.check_caller_scope(spec, &leaf_matches, argv, caller)?;
+        if !scope_exempt {
+            let binding = self.verb_restrictions(caller).map_err(|e| {
+                KjResult::Err(format!(
+                    "kj {cmd}: authorization unavailable: {e}. The loadout could not be read, so the verb is refused."
+                ))
+            })?;
+            if let Some(binding) = binding {
+                let cap_ctx = matrix::CapEvalContext::default();
+                if !matrix::eval_cap(&spec.capability, &binding, cap_ctx) {
+                    if !matrix::verb_visible_in_help(top, &binding) {
+                        return Err(KjResult::Err(format!(
+                            "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
+                        )));
+                    }
+                    let need = matrix::missing_cap_label(&spec.capability, &binding, cap_ctx);
+                    return Err(KjResult::Err(format!(
+                        "kj {}: denied — missing required capability: context lacks the '{need}' capability",
+                        spec.leaf
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Dispatch a parsed argv to the appropriate subcommand.
@@ -470,54 +800,119 @@ impl KjDispatcher {
             return KjResult::Err(self.help_for(caller));
         }
 
+        // Step 1: Parse and help. Normalize aliases and trailing `help`.
         let argv_owned = parse::normalize_trailing_help(argv);
         let argv = argv_owned.as_slice();
-
         let cmd = argv[0].as_str();
+        let top = matrix::canonical_top_verb(cmd);
 
-        // Async handlers are awaited through `boxed`: an unoptimized build
-        // gives every awaited handler future a slot in this frame, and
-        // `dispatch` is re-entered from rc scripts, so the slots would stack
-        // up on a 2 MB thread.
-        // `dispatch_future_stays_small` pins the sizes.
-        // Commands that don't strictly require an active context
         if cmd == "help" || cmd == "--help" || cmd == "-h" {
             return KjResult::ok_ephemeral(self.help_for(caller), ContentType::Markdown);
         }
 
-        // House and supervisor verbs are refused here, before any handler (or the
-        // destructive-verb latch) runs.
-        // An enrolled agent key bootstraps its own seat from a console whose
-        // loadout it does not hold, with exactly the `session` and
-        // `character show` shapes the wire admits (`effect::seat_bootstrap`);
-        // the handlers narrow it to that one seat (`enrolled_bootstrap`).
-        if (house::is_house_verb(cmd) || house::is_supervisor_verb(cmd))
+        if effect::is_help_request(argv)
             && !self.is_enrolled_seat_bootstrap(argv, caller)
             && !self.is_sidecar_driver_call(argv, caller)
         {
             match self.verb_restrictions(caller) {
-                Ok(Some(binding)) if !house::allows(&binding, cmd) => return KjResult::Err(format!(
-                    "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
-                )),
-                Err(e) => return KjResult::Err(format!(
-                    "kj {cmd}: authorization unavailable: {e}. The loadout could not be read, so the verb is refused."
-                )),
+                Ok(Some(binding)) if !matrix::verb_visible_in_help(top, &binding) => {
+                    return KjResult::Err(format!(
+                        "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
+                    ));
+                }
+                Err(e) => {
+                    return KjResult::Err(format!(
+                        "kj {cmd}: authorization unavailable: {e}. The loadout could not be read, so the verb is refused."
+                    ));
+                }
+                _ => {}
+            }
+        } else if let Some((spec, leaf_matches)) = matrix::resolve_parsed_spec(argv) {
+            // Step 2: Ring 1 caller scope.
+            let scope_exempt = match self.check_caller_scope(spec, &leaf_matches, argv, caller) {
+                Ok(exempt) => exempt,
+                Err(denied) => return denied,
+            };
+            // Step 3: Ring 2 capability expression over effective binding.
+            if !scope_exempt {
+                let binding = match self.verb_restrictions(caller) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return KjResult::Err(format!(
+                            "kj {cmd}: authorization unavailable: {e}. The loadout could not be read, so the verb is refused."
+                        ));
+                    }
+                };
+                if let Some(binding) = binding {
+                    let mut cap_ctx = matrix::CapEvalContext::default();
+                    if spec.leaf == "backend model set"
+                        && !matrix::eval_cap(&spec.capability, &binding, cap_ctx)
+                        && binding.allows(&crate::mcp::Capability::Catalog)
+                    {
+                        match self.check_catalog_inert_model_set(&leaf_matches).await {
+                            Ok(ok) => cap_ctx.catalog_inert_edit = ok,
+                            Err(refusal) => return refusal,
+                        }
+                    }
+                    if spec.leaf == "session attach" {
+                        cap_ctx.subagent_own_session = self.is_subagent_own_session(&leaf_matches, caller);
+                    }
+                    if !matrix::eval_cap(&spec.capability, &binding, cap_ctx) {
+                        if binding.allows(&crate::mcp::Capability::Catalog)
+                            && matches!(top, "price" | "backend" | "character" | "rc" | "config" | "gate")
+                        {
+                            let detail = if spec.leaf == "backend model set" {
+                                " (requires an existing non-guardian model and inert flags only)"
+                            } else {
+                                ""
+                            };
+                            return KjResult::Err(format!(
+                                "kj {}: this operation is outside the catalog grant{detail}; nothing was run",
+                                spec.leaf
+                            ));
+                        }
+                        if !matrix::verb_visible_in_help(top, &binding)
+                            && !(binding.allows(&crate::mcp::Capability::House)
+                                && matches!(top, "drive" | "interrupt"))
+                        {
+                            return KjResult::Err(format!(
+                                "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
+                            ));
+                        }
+                        let need = matrix::missing_cap_label(&spec.capability, &binding, cap_ctx);
+                        return KjResult::Err(format!(
+                            "kj {}: denied — missing required capability: context lacks the '{need}' capability",
+                            spec.leaf
+                        ));
+                    }
+                }
+            }
+        } else if !self.is_enrolled_seat_bootstrap(argv, caller)
+            && !self.is_sidecar_driver_call(argv, caller)
+        {
+            // Unparsed argv (e.g. missing required args on a restricted verb)
+            // still respects top-level help visibility so restricted verbs fail
+            // with the standard refusal rather than leaking usage hints.
+            match self.verb_restrictions(caller) {
+                Ok(Some(binding)) if !matrix::verb_visible_in_help(top, &binding) => {
+                    return KjResult::Err(format!(
+                        "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
+                    ));
+                }
+                Err(e) => {
+                    return KjResult::Err(format!(
+                        "kj {cmd}: authorization unavailable: {e}. The loadout could not be read, so the verb is refused."
+                    ));
+                }
                 _ => {}
             }
         }
 
-        // Verb class: kj/effect.rs. A Destroy verb latches here,
-        // the one place, instead of a handler-local `caller.confirmed`
-        // check — no handler for a Destroy verb runs before this. A
-        // classify failure (help flags, unknown verb, an argument that
-        // doesn't fit its slot) falls through: the domain dispatcher's own
-        // clap error/help rendering stays the user-facing answer.
+        // Step 4: Destroy latch (after Ring 1 and Ring 2 already passed).
         if let Ok(effect::Effect::Destroy) = effect::classify(argv)
             && !caller.confirmed
         {
-            // A caller who may not run the verb, or whose target a rule keeps,
-            // is told so and not asked to confirm.
-            if let Some(refused) = self.destroy_refusal(cmd, argv, caller) {
+            if let Some(refused) = self.destroy_preflight(cmd, argv, caller) {
                 return refused;
             }
             let (command, target) = match effect::leaf_path(argv) {
@@ -536,11 +931,15 @@ impl KjDispatcher {
             };
         }
 
-        // A change to kaijutsu itself waits for a person (kj/person.rs). The
-        // verb's capability checks have their say first.
+        // Step 5: Ring 0 person rule (kj/person.rs).
         let pinned;
+        let mut catalog_bypass = false;
         let argv = match Box::pin(self.hold_for_person(argv, caller, None, person_allowed)).await {
             person::Hold::Run => argv,
+            person::Hold::RunCatalogInert => {
+                catalog_bypass = true;
+                argv
+            }
             person::Hold::RunAs(words) => {
                 pinned = words;
                 pinned.as_slice()
@@ -561,7 +960,7 @@ impl KjDispatcher {
             return self.dispatch_preset(&argv[1..], caller);
         }
         if cmd == "backend" {
-            return boxed(|| self.dispatch_backend(&argv[1..], caller)).await;
+            return boxed(|| self.dispatch_backend(&argv[1..], caller, catalog_bypass)).await;
         }
         if cmd == "decide" {
             return boxed(|| self.dispatch_decide(&argv[1..], caller)).await;
@@ -715,8 +1114,8 @@ impl KjDispatcher {
         let full = include_str!("../../docs/help/kj.md");
         match self.verb_restrictions(caller) {
             Ok(None) => full.to_string(),
-            Ok(Some(binding)) => house::filter_help(full, &binding),
-            Err(_) => house::filter_help(full, &crate::mcp::ContextToolBinding::default()),
+            Ok(Some(binding)) => matrix::filter_help(full, &binding),
+            Err(_) => matrix::filter_help(full, &crate::mcp::ContextToolBinding::default()),
         }
     }
 
@@ -730,7 +1129,7 @@ impl KjDispatcher {
         if caller.privileged {
             return Ok(None);
         }
-        {
+        if !self.kernel().session_holds_other_key(caller.inv.session_id) {
             let db = self.kernel_db().lock();
             if db.get_character(caller.inv.actor_id).map_err(|e| e.to_string())?.is_some_and(|c| c.is_live_root()) {
                 return Ok(None);
@@ -962,15 +1361,41 @@ impl KjDispatcher {
         self.enrolled_bootstrap_checked(caller).ok().flatten()
     }
 
-    /// Whether `argv` is a supervisor-verb shape of an enrolled agent key's own-seat
-    /// bootstrap: `session attach`, `session list`, `session show`, or
-    /// `character show` of its own character, as [`effect::seat_bootstrap`]
-    /// reads them. Asked only of a house or supervisor verb.
+    /// Whether `argv` is a verb shape of an enrolled agent key's own-seat
+    /// bootstrap: `session attach`, `session list`, `session show`,
+    /// `character show` of its own character, `context create` of its own
+    /// character, or `context archive <id> --confirm`, as
+    /// [`effect::seat_bootstrap`] reads them.
+    fn is_enrolled_seat_bootstrap_checked(&self, argv: &[String], caller: &KjCaller) -> Result<bool, String> {
+        let Some(bootstrap) = self.enrolled_bootstrap_checked(caller)? else {
+            return Ok(false);
+        };
+        let matches_shape = |words: &[String]| {
+            matches!(
+                effect::seat_bootstrap(words, &bootstrap.agent_name),
+                Some(
+                    effect::SeatBootstrap::SessionAttach
+                        | effect::SeatBootstrap::SessionRead
+                        | effect::SeatBootstrap::CharacterShow
+                        | effect::SeatBootstrap::ContextCreate
+                        | effect::SeatBootstrap::ContextArchive { .. }
+                )
+            )
+        };
+        if matches_shape(argv) {
+            return Ok(true);
+        }
+        // `KjBuiltin` strips `--confirm` into `caller.confirmed` before dispatch.
+        if caller.confirmed && argv.len() == 3 && !argv.iter().any(|w| w == "--confirm") {
+            let mut with_confirm = argv.to_vec();
+            with_confirm.push("--confirm".to_string());
+            return Ok(matches_shape(&with_confirm));
+        }
+        Ok(false)
+    }
+
     fn is_enrolled_seat_bootstrap(&self, argv: &[String], caller: &KjCaller) -> bool {
-        self.enrolled_bootstrap(caller).is_some_and(|bootstrap| matches!(
-            effect::seat_bootstrap(argv, &bootstrap.agent_name),
-            Some(effect::SeatBootstrap::SessionAttach | effect::SeatBootstrap::SessionRead | effect::SeatBootstrap::CharacterShow)
-        ))
+        self.is_enrolled_seat_bootstrap_checked(argv, caller).unwrap_or(false)
     }
 
     /// Whether `argv` is one of the five `kj session` sidecar-driver verbs run
@@ -2619,31 +3044,24 @@ mod house_verb_tests {
     #[test]
     fn every_top_level_verb_is_classified_exactly_once() {
         let mut missing = Vec::new();
-        let mut doubled = Vec::new();
         for sub in kj_command().get_subcommands() {
             let name = sub.get_name();
-            let count = usize::from(house::HOUSE_VERBS.contains(&name))
-                + usize::from(house::SUPERVISOR_VERBS.contains(&name))
-                + usize::from(house::WORKER_VERBS.contains(&name));
-            if count == 0 {
+            if !matrix::VERB_MATRIX.iter().any(|spec| spec.leaf.split(' ').next() == Some(name)) {
                 missing.push(name.to_string());
-            } else if count > 1 {
-                doubled.push(name.to_string());
             }
         }
-        assert!(missing.is_empty(), "verbs in none of HOUSE_VERBS, SUPERVISOR_VERBS, WORKER_VERBS: {missing:?}");
-        assert!(doubled.is_empty(), "verbs in more than one list: {doubled:?}");
+        assert!(missing.is_empty(), "verbs missing from VERB_MATRIX: {missing:?}");
     }
 
     #[test]
     fn every_listed_verb_is_a_real_verb() {
         let cmd = kj_command();
         let real: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
-        for v in house::HOUSE_VERBS.iter().chain(house::SUPERVISOR_VERBS).chain(house::WORKER_VERBS) {
-            // `help` is answered before routing, so it has no clap subcommand.
-            assert!(*v == "help" || real.contains(v), "{v} is listed but is not a kj verb");
+        for spec in matrix::VERB_MATRIX {
+            let top = spec.leaf.split(' ').next().unwrap_or("");
+            assert!(real.contains(&top), "{} names {top}, which is not a kj verb", spec.leaf);
         }
-        for (alias, verb) in house::VERB_ALIASES {
+        for (alias, verb) in matrix::VERB_ALIASES {
             assert!(real.contains(verb), "alias {alias} names {verb}, which is not a kj verb");
         }
     }
@@ -2823,7 +3241,10 @@ mod house_verb_tests {
     #[tokio::test]
     async fn help_names_every_verb_the_command_tree_has() {
         let d = test_dispatcher().await;
-        let caller = caller_bound(&d, "house", &house_binding());
+        let mut full = house_binding();
+        full.grant(Capability::System);
+        full.grant(Capability::Drive);
+        let caller = caller_bound(&d, "house", &full);
         let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
         let missing: Vec<String> = kj_command()
             .get_subcommands()
@@ -2836,17 +3257,18 @@ mod house_verb_tests {
     #[tokio::test]
     async fn help_leaves_house_verbs_out_for_a_worker_seat() {
         let d = test_dispatcher().await;
-        let caller = caller_bound(&d, "worker", &worker_binding());
+        let worker = worker_binding();
+        let caller = caller_bound(&d, "worker", &worker);
         for argv in [vec!["help"], vec!["--help"], vec!["-h"], vec![]] {
             let argv: Vec<String> = argv.into_iter().map(String::from).collect();
             let result = d.dispatch(&argv, &caller).await;
             let listed = verbs_listed(result.message());
             assert!(!listed.is_empty(), "{argv:?}: no verbs parsed from help:\n{}", result.message());
-            for hidden in house::HOUSE_VERBS.iter().chain(&["ledger", "rc", "binding"]) {
+            for hidden in ["ledger", "rc", "binding", "alias", "backend", "mcp", "hook", "db", "policy"] {
                 assert!(!listed.iter().any(|v| v == hidden), "{argv:?}: help still lists {hidden}");
             }
-            for kept in ["block", "drift", "fork", "wait", "context"] {
-                assert!(listed.iter().any(|v| v == kept), "{argv:?}: help lost worker verb {kept}: {listed:?}");
+            for kept in ["block", "drift", "fork", "wait", "context", "transport"] {
+                assert!(listed.iter().any(|v| v == kept), "{argv:?}: help lost visible verb {kept}: {listed:?}");
             }
         }
     }
@@ -2856,7 +3278,7 @@ mod house_verb_tests {
         let d = test_dispatcher().await;
         let caller = caller_bound(&d, "house", &house_binding());
         let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
-        for verb in house::HOUSE_VERBS.iter().chain(&["ledger", "rc", "binding"]) {
+        for verb in ["ledger", "rc", "binding", "alias", "backend", "mcp", "hook", "db", "policy", "audio", "midi"] {
             assert!(listed.iter().any(|v| v == verb), "house help lacks {verb}: {listed:?}");
         }
     }
@@ -2894,10 +3316,11 @@ mod house_verb_tests {
                 assert!(help.message().split_whitespace().any(|word| word == "cc"), "{help:?}");
             }
             if label == "peer" {
-                for verb in ["binding", "transport", "ledger", "drive"] {
+                for verb in ["binding", "backend", "ledger", "drive"] {
                     assert!(!listed.iter().any(|v| v == verb), "{verb}");
                     assert!(d.dispatch(&[s(verb), s("--help")], &caller).await.message().contains(REFUSAL), "{verb}");
                 }
+                assert!(!d.dispatch(&[s("transport"), s("play")], &caller).await.is_ok(), "transport write denied");
             }
         }
     }
@@ -2910,11 +3333,12 @@ mod house_verb_tests {
             binding.grant(grant);
             let caller = caller_bound(&d, label, &binding);
             let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
-            for (verb, visible) in [("audio", true), ("midi", midi), ("play", false), ("transport", false), ("binding", false)] {
+            for (verb, visible) in [("audio", true), ("midi", midi), ("play", false), ("transport", true), ("binding", false)] {
                 assert_eq!(listed.iter().any(|v| v == verb), visible, "{label}: {verb}");
                 let result = d.dispatch(&[s(verb), s("--help")], &caller).await;
                 assert_eq!(!result.message().contains(REFUSAL), visible, "{label}: {verb}");
             }
+            assert!(!d.dispatch(&[s("transport"), s("play")], &caller).await.is_ok(), "{label}: transport write denied");
         }
     }
 
@@ -2943,18 +3367,23 @@ mod house_verb_tests {
     }
 
     #[tokio::test]
-    async fn drive_alone_exposes_drive_and_interrupt_but_not_transport() {
+    async fn drive_alone_exposes_drive_and_interrupt_but_not_transport_writes() {
         let d = test_dispatcher().await;
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Drive);
         let caller = caller_bound(&d, "driver", &binding);
         let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
+        // `transport list` / `transport work` are Open reads in VERB_MATRIX, so
+        // `transport` appears in help while transport writes remain denied and
+        // `ledger` stays hidden.
         for verb in ["drive", "interrupt", "transport", "ledger"] {
-            let visible = matches!(verb, "drive" | "interrupt");
+            let visible = matches!(verb, "drive" | "interrupt" | "transport");
             assert_eq!(listed.iter().any(|v| v == verb), visible, "{verb}");
             let result = d.dispatch(&[s(verb), s("--help")], &caller).await;
             assert_eq!(!result.message().contains(REFUSAL), visible, "{verb}");
         }
+        let play = d.dispatch(&[s("transport"), s("play")], &caller).await;
+        assert!(!play.is_ok(), "transport write must remain denied without transport cap: {play:?}");
     }
 
     #[tokio::test]
@@ -2965,21 +3394,23 @@ mod house_verb_tests {
         binding.grant(Capability::Drive);
         let caller = caller_bound(&d, "senpai", &binding);
 
-        for line in ["ledger list", "character list"] {
+        for line in ["ledger list", "character list", "transport list"] {
             let result = d.dispatch(&line.split_whitespace().map(String::from).collect::<Vec<_>>(), &caller).await;
             assert!(!result.message().contains(REFUSAL), "{line} was refused: {}", result.message());
         }
-        for line in ["rc list", "binding show", "config list", "transport list"] {
+        for line in ["rc list", "binding show", "config list"] {
             let result = d.dispatch(&line.split_whitespace().map(String::from).collect::<Vec<_>>(), &caller).await;
             assert!(matches!(result, KjResult::Err(_)), "{line}: expected refusal, got {result:?}");
             assert!(result.message().contains(REFUSAL), "{line}: {}", result.message());
         }
+        let play = d.dispatch(&[s("transport"), s("play")], &caller).await;
+        assert!(!play.is_ok(), "transport play must be denied to supervisor without transport cap: {play:?}");
 
         let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
-        for kept in ["ledger", "character", "drive", "interrupt", "context", "drift"] {
+        for kept in ["ledger", "character", "drive", "interrupt", "context", "drift", "transport"] {
             assert!(listed.iter().any(|v| v == kept), "senpai help lacks {kept}: {listed:?}");
         }
-        for hidden in ["rc", "binding", "config", "transport", "system", "backend"] {
+        for hidden in ["rc", "binding", "config", "system", "backend"] {
             assert!(!listed.iter().any(|v| v == hidden), "senpai help still lists house verb {hidden}");
         }
     }

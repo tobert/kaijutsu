@@ -886,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn steward_ships_on_demand_without_a_catalog_grant_in_rc() {
+    fn steward_ships_on_demand_with_optional_catalog_in_authority() {
         assert!(shipped_characters().contains(&"steward"));
         let binding = seed_body("/config/rc/steward/create/S10-binding.kai").unwrap();
         assert!(!binding.contains("kj binding allow"), "steward grants live in authority.toml: {binding}");
@@ -894,7 +894,10 @@ mod tests {
         for grant in ["facade:shell", "builtin.tool_search", "builtin.turn"] {
             assert!(auth.contains(&format!("\"{grant}\"")), "steward.toml grants {grant}: {auth}");
         }
-        assert!(!auth.contains("\"catalog\""), "steward.toml ships without catalog: {auth}");
+        let parsed = crate::authority::parse(auth).expect("valid steward.toml");
+        let native = parsed.native.expect("steward native table");
+        assert!(!native.grants.allows(&crate::mcp::Capability::Catalog), "catalog must be optional, not default grant: {auth}");
+        assert!(native.optional.contains(&crate::mcp::Capability::Catalog), "steward.toml offers optional catalog: {auth}");
         for script in ["S11-person-input", "S16-handoff", "S18-arrival", "S20-cache", "S25-datetime",
             "S35-orient", "S36-house-rules", "S45-shell-guard", "S46-commit-guard", "S50-council-seats"] {
             let link = seed_body(&format!("/config/rc/steward/create/{script}.kai")).unwrap();
@@ -904,6 +907,36 @@ mod tests {
             assert!(!path.contains("/tick/") && !path.contains("/S30-") && !path.contains("/S31-"), "{path}");
         }
         assert!(seed_body("/config/rc/steward/authority.toml").is_none());
+    }
+
+    #[test]
+    fn scout_ships_as_a_read_only_recon_scout() {
+        let shipped = shipped_characters();
+        assert!(shipped.contains(&"scout"), "scout ships: {shipped:?}");
+        assert!(
+            seed_body("/config/rc/scout/rc.toml").unwrap().contains("[supervise]\nspawnable = true"),
+            "scout declares itself spawnable"
+        );
+        let binding = seed_body("/config/rc/scout/create/S10-binding.kai").unwrap();
+        assert!(!binding.contains("kj binding allow"), "scout grants live in authority.toml: {binding}");
+        let auth = crate::authority_seed::authority_template("scout").unwrap();
+        let parsed = crate::authority::parse(auth).expect("valid scout.toml");
+        let native = parsed.native.expect("scout native table");
+        for denied in [
+            crate::mcp::Capability::Exec,
+            crate::mcp::Capability::House,
+            crate::mcp::Capability::ConfigWrite,
+            crate::mcp::Capability::Operator,
+        ] {
+            assert!(!native.ceiling.allows(&denied), "scout.toml must not allow {denied:?}: {auth}");
+        }
+        assert!(auth.contains("\"facade:shell_readonly\""), "scout uses readonly shell: {auth}");
+        assert!(auth.contains("\"builtin.file:read\""), "scout reads files: {auth}");
+        assert!(auth.contains("\"builtin.resources\""), "scout reads resources: {auth}");
+        let stance = seed_body("/config/rc/scout/create/S00-stance.md").unwrap();
+        let words = stance.split_whitespace().count();
+        assert!((80..=160).contains(&words), "scout stance is {words} words");
+        assert!(seed_body("/config/rc/scout/authority.toml").is_none());
     }
 
     /// `reviewer/` ships as the read-only review specialization: its own

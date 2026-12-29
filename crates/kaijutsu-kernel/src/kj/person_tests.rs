@@ -608,7 +608,14 @@ async fn no_combination_of_flags_lets_a_covered_flag_through() {
     let before = (format!("{:?}", sheet()), rig.d.kernel_db().lock().get_character_guardian(target).unwrap());
 
     let mut tried = 0;
-    for (path, covered) in crate::kj::person::flag_decided_verbs() {
+    let flag_decided: Vec<(&str, &[&str])> = crate::kj::matrix::VERB_MATRIX
+        .iter()
+        .filter_map(|spec| match spec.person_rule {
+            crate::kj::matrix::PersonRule::WhenFlags { person, .. } => Some((spec.leaf, person)),
+            _ => None,
+        })
+        .collect();
+    for (path, covered) in flag_decided {
         let positional: Vec<String> = match path {
             "context create" => vec!["target".into()],
             "context set" => vec![".".into()],
@@ -969,19 +976,31 @@ async fn the_catalog_keeper_edits_only_inert_fields_of_rows_no_guardian_uses() {
             (waited, done)
         }
     };
-    let inert = ["--context-window 1000", "--max-tokens 100", "--effort low", "--thinking-budget 10", "--thinking-style auto"];
-    let other = ["--temperature 0.5", "--top-p 0.5", "--extra {}", "--embedding-profile plain", "--clear max-tokens"];
+    let inert = [
+        "--context-window 1000", "--max-tokens 100", "--effort low",
+        "--thinking-budget 10", "--thinking-style auto",
+        "--clear max-tokens", "--clear effort", "--clear thinking-budget", "--clear thinking-style",
+    ];
+    let other = [
+        "--temperature 0.5", "--top-p 0.5", "--extra {}", "--embedding-profile plain",
+        "--clear extra", "--clear temperature", "--clear top-p", "--clear embedding-profile",
+    ];
 
     for flags in inert {
         let (waited, done) = run(format!("backend model set mock plain {flags}")).await;
-        assert!(waited, "nobody keeps the catalog yet: {done:?}");
+        assert!(waited, "without catalog, edits wait for a person: {done:?}");
     }
-    crate::kj::person::TEST_CATALOG_KEEPERS.lock().unwrap().push(rig.actor);
+    {
+        let mut db = rig.d.kernel_db().lock();
+        let mut binding = db.get_context_binding(rig.context()).unwrap().unwrap_or_default();
+        binding.grant(crate::mcp::Capability::Catalog);
+        db.upsert_context_binding(rig.context(), &binding).unwrap();
+    }
     for flags in inert {
         let (waited, done) = run(format!("backend model set mock plain {flags}")).await;
         assert!(!waited, "{flags}: {done:?}");
     }
-    let (waited, done) = run(format!("backend model set mock plain {}", inert.join(" "))).await;
+    let (waited, done) = run("backend model set mock plain --context-window 1000 --max-tokens 100 --effort low --thinking-budget 10 --thinking-style auto".to_string()).await;
     assert!(!waited && done.is_ok(), "{done:?}");
     for flags in other {
         for line in [format!("backend model set mock plain {flags}"), format!("backend model set mock plain --max-tokens 100 {flags}")] {

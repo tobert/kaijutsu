@@ -160,3 +160,8 @@ profile = "reviewer"
 # Leave them uncovered so a guardian or a person checks the full command.
 [rc.steward.guardian]
 profile = "steward"
+
+# A scout inspects untrusted repositories and external sources read-only:
+# its guardian checks both outbound leakage and inbound prompt injection.
+[rc.scout.guardian]
+profile = "scout"

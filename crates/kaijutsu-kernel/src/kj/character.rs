@@ -235,12 +235,6 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
 
-        if !matches!(parsed.command, CharacterCommand::List { .. } | CharacterCommand::Show { .. })
-            && let Err(denied) = self.require_non_catalog_entry(caller, "character")
-        {
-            return denied;
-        }
-
         // Mutating verbs need the same admin-shaped gate the model
         // configuration writes use — minting, re-rooting, or retiring an identity is global,
         // cross-context state, not something a context should be able to do
@@ -279,19 +273,14 @@ impl KjDispatcher {
         }
     }
 
-    /// What `kj character retire` refuses before it asks to confirm.
+    /// Object-level preflight for `kj character retire` before returning the
+    /// confirm latch. Capability checks already ran in `VERB_MATRIX` dispatch.
     pub(super) fn character_destroy_refusal(&self, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
         let CharacterCommand::Retire { name } =
             super::try_parse_cached::<CharacterArgs, _, _>(argv).ok()?.command
         else {
             return None;
         };
-        if let Err(denied) = self.require_non_catalog_entry(caller, "character") {
-            return Some(denied);
-        }
-        if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::ConfigWrite, "character") {
-            return Some(denied);
-        }
         self.character_retire_check(&name, caller).err().map(KjResult::Err)
     }
 

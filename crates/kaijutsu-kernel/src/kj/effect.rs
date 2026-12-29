@@ -255,35 +255,6 @@ pub(super) fn parser_argv(argv: &[String]) -> Vec<String> {
     argv
 }
 
-/// The reads a caller who does not hold the named context may run quietly.
-/// An allow-list, audited verb by verb: each one writes nothing and consults
-/// no capability, loadout or supervisor relation of the context the call names.
-/// The `cas` reads write one thing, the kernel's record of the read, and are
-/// decided by the caller's own character, not by the named context
-/// (`docs/operating.md`, "Stored objects"). `cas get --out` writes a host file
-/// and is not a read.
-/// Everything else, including every read that lazily persists (`tool list`,
-/// `swap list`, `diff`, `roster list`, `binding show`, `context info`, `wait`,
-/// `board topics|recent|search`) or reads that context's authority (`system`,
-/// `ledger`, `board recent --others`), and every house or supervisor verb, takes
-/// the shell gate. `(verb, leaves)`: an empty `leaves` allows the whole verb,
-/// whose every leaf must declare [`Effect::Read`].
-const QUIET_READS: &[(&str, &[&str])] = &[
-    ("help", &[]),
-    ("whoami", &[]),
-    ("models", &[]),
-    ("context", &["list", "current", "log", "turns", "prompt"]),
-    ("ctx", &["list", "current", "log", "turns", "prompt"]),
-    ("block", &["list", "inspect", "count", "read", "render", "history", "diff", "cat", "original"]),
-    ("cache", &["list"]),
-    ("watch", &["list", "show"]),
-    ("search", &[]),
-    ("stage", &["status"]),
-    ("shadow", &["list"]),
-    ("board", &["list", "read", "notes"]),
-    ("cas", &["ls", "list", "info", "get", "log"]),
-];
-
 /// Whether `argv` only asks for help: the dispatcher's own `help` text, which
 /// names no work, or a verb's own `--help` / `-h` / trailing `help`, which the
 /// verb's parser answers before any handler runs. As in [`classify`], strip
@@ -319,8 +290,8 @@ pub fn render_help(argv: &[String]) -> Option<String> {
 /// Whether `argv` needs nothing from the invocation context's own authority,
 /// so a caller who does not hold that context may still run it quietly: a
 /// help request ([`is_help_request`]), or a verb that declares
-/// [`Effect::Read`] (an argv that does not parse is not a read) and is on the
-/// [`QUIET_READS`] allow-list.
+/// [`Effect::Read`] (an argv that does not parse is not a read) and whose
+/// [`super::matrix::VerbSpec`] marks `GateFastPath::Read`.
 pub fn needs_no_context_authority(argv: &[String]) -> bool {
     if is_help_request(argv) {
         return true;
@@ -328,13 +299,7 @@ pub fn needs_no_context_authority(argv: &[String]) -> bool {
     if !matches!(classify(argv), Ok(Effect::Read)) {
         return false;
     }
-    let mut argv = argv.to_vec();
-    super::parse::strip_flag(&mut argv, &["--confirm", "--json"]);
-    let mut words = argv.iter().take_while(|word| !word.starts_with('-'));
-    let (Some(verb), leaf) = (words.next(), words.next()) else { return false };
-    QUIET_READS.iter().any(|(allowed, leaves)| {
-        allowed == verb && (leaves.is_empty() || leaf.is_some_and(|leaf| leaves.contains(&leaf.as_str())))
-    })
+    super::matrix::is_quiet_read(argv)
 }
 
 /// The verbs that make or end an agent's own seat under the person it works

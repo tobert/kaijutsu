@@ -64,6 +64,7 @@ impl From<ContextConfigArgs> for ContextConfig {
             env_spec: a.env,
             egress: None,
             guardian_spec: a.guardian.map(Some),
+            configure_guard: None,
         }
     }
 }
@@ -453,6 +454,16 @@ struct ContextConfig {
     egress: Option<EgressAssignment>,
     /// `None` = unchanged, `Some(None)` = clear, `Some(Some(name))` = bind to character `name`.
     guardian_spec: Option<Option<String>>,
+    /// Re-verified under the DB lock inside `apply_context_config` for
+    /// non-privileged `kj context set` mutations (`--cwd`, `--env`, `--guardian`).
+    configure_guard: Option<ConfigureGuard>,
+}
+
+struct ConfigureGuard {
+    actor_id: kaijutsu_types::PrincipalId,
+    principal_id: kaijutsu_types::PrincipalId,
+    acts_as_owner: bool,
+    holds_other_key: bool,
 }
 
 /// A validated, authority-checked `--egress-allow`/`--egress-deny` change,
@@ -511,6 +522,7 @@ pub(crate) fn client_rotation_refusal(name: &str) -> String {
 /// Insert a new context only while its model approval assignment is valid.
 /// The check follows insertion within one database transaction so a retirement
 /// or a supervisor move cannot leave a visible self-reviewed model context.
+#[cfg(test)]
 fn insert_new_context_checked(db: &KernelDb, row: &ContextRow, placement: CharacterPlacement) -> KernelDbResult<()> {
     db.in_transaction(|db| {
         insert_new_context_rows(db, row, placement)?;
@@ -709,6 +721,32 @@ impl KjDispatcher {
         let changes = {
             let guard = self.kernel_db().lock();
             let applied = guard.in_transaction(|db| {
+                if let Some(guard) = &cfg.configure_guard {
+                    let row = db.get_context(target_id)?.ok_or_else(|| {
+                        crate::kernel_db::KernelDbError::NotFound(format!(
+                            "context {}",
+                            target_id.short()
+                        ))
+                    })?;
+                    let performs = row.performer == Some(guard.actor_id);
+                    let owns = guard.acts_as_owner
+                        && db.live_lineage_root(target_id)? == Some(guard.principal_id);
+                    let governs = match db.context_authority(
+                        target_id,
+                        guard.actor_id,
+                        crate::kernel_db::GovernedAct::Move,
+                    )? {
+                        Ok(crate::kernel_db::Authority::LineageRoot) => !guard.holds_other_key,
+                        Ok(_) => true,
+                        Err(_) => false,
+                    };
+                    if !performs && !owns && !governs {
+                        return Err(crate::kernel_db::KernelDbError::Validation(format!(
+                            "context {} is outside this caller's governed lineage",
+                            target_id.short()
+                        )));
+                    }
+                }
                 let mut changes = Vec::new();
 
                 if let Some(ref cwd) = cfg.cwd_spec {
@@ -847,28 +885,20 @@ impl KjDispatcher {
                         Err(e) => return KjResult::Err(format!("kj context create: {e}")),
                     };
                 }
-                let result = boxed(|| self.context_create(
+                boxed(|| self.context_create_inner(
                     name.as_deref(),
                     parent.as_deref(),
                     supervisor.as_deref(),
                     &character,
                     cwd_optional,
+                    isolated,
                     *config,
                     None,
                     caller,
+                    None,
+                    None,
                 ))
-                .await;
-                if isolated
-                    && let KjResult::Ok { data: Some(ref data), .. } = result
-                    && let Some(new_id) = data["context_id"].as_str().and_then(|s| ContextId::parse(s).ok())
-                {
-                    let db = self.kernel_db().lock();
-                    let owner = db.live_lineage_root(new_id).ok().flatten().unwrap_or(caller.inv.principal_id);
-                    if let Err(e) = db.set_context_isolated(new_id, owner) {
-                        return KjResult::Err(format!("kj context create: context was created, but marking it isolated failed: {e}"));
-                    }
-                }
-                result
+                .await
             }
             ContextCommand::Rotate { context, migrate, drop, dry_run, compact, keep, handoff, continue_work } => {
                 let compact = compact.then(|| keep.map_or(DEFAULT_ROTATE_KEEP, |keep| keep as usize));
@@ -1018,11 +1048,33 @@ impl KjDispatcher {
         )) && let Err(denied) =
             self.require_cap(caller, crate::mcp::Capability::Operator, "context")
         {
+            let house_set = matches!(command, ContextCommand::Set { .. })
+                && self.require_cap(caller, crate::mcp::Capability::House, "context").is_ok();
             let supervisor_seat = self.require_cap(caller, crate::mcp::Capability::Supervise, "context").is_ok();
-            let supervisor_allowed = matches!(
+            let supervisor_set = if let ContextCommand::Set { context, .. } = command
+                && supervisor_seat
+            {
+                let db = self.kernel_db().lock();
+                match super::refs::resolve_context_arg(context.as_deref(), caller, &db) {
+                    Ok(target) => match db.context_authority(
+                        target,
+                        caller.inv.actor_id,
+                        crate::kernel_db::GovernedAct::Move,
+                    ) {
+                        Ok(Ok(_)) => true,
+                        Ok(Err(_)) => false,
+                        Err(e) => return Err(KjResult::Err(format!("kj context set: {e}"))),
+                    },
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            let supervisor_allowed = (matches!(
                 command,
                 ContextCommand::Create { .. } | ContextCommand::Rotate { .. }
-            ) && supervisor_seat;
+            ) && supervisor_seat)
+                || supervisor_set;
             let human = matches!(command, ContextCommand::Archive { .. } | ContextCommand::Rotate { .. })
                 && match self.caller_is_live_root(caller) {
                     Ok(human) => human,
@@ -1033,7 +1085,7 @@ impl KjDispatcher {
             // holds the create to that key's own seat.
             let own_seat = matches!(&command, ContextCommand::Create { character, .. }
                 if self.enrolled_bootstrap(caller).is_some_and(|bootstrap| bootstrap.agent_name == *character));
-            if !supervisor_allowed && !human && !own_seat {
+            if !house_set && !supervisor_allowed && !human && !own_seat {
                 return Err(denied);
             }
         }
@@ -1050,28 +1102,36 @@ impl KjDispatcher {
         }
         let owner_user_key = is_user_key.then_some(caller.inv.principal_id);
         let db = self.kernel_db().lock();
-        let visible = |row: &ContextRow| -> bool {
-            if let Ok(Some(owner)) = db.isolated_context_owner(row.context_id)
+        let visible = |row: &ContextRow| -> Result<bool, String> {
+            if let Some(owner) = db
+                .isolated_context_owner(row.context_id)
+                .map_err(|e| e.to_string())?
                 && owner_user_key != Some(owner)
             {
-                return false;
+                return Ok(false);
             }
             if !all
                 && let Some(label) = row.label.as_deref()
                 && self.kernel().is_private_label(label)
             {
-                return false;
+                return Ok(false);
             }
-            true
+            Ok(true)
         };
         if let Some(supervisor) = supervisor {
             let listed = (|| -> Result<Vec<ContextRow>, String> {
                 let supervisor = resolve_supervisor_arg(supervisor, caller, &db, true)?;
-                db.list_actors(supervisor).map_err(|e| e.to_string())
+                let raw = db.list_actors(supervisor).map_err(|e| e.to_string())?;
+                let mut filtered = Vec::with_capacity(raw.len());
+                for row in raw {
+                    if visible(&row)? {
+                        filtered.push(row);
+                    }
+                }
+                Ok(filtered)
             })();
             match listed {
-                Ok(mut contexts) => {
-                    contexts.retain(&visible);
+                Ok(contexts) => {
                     let bound = context_bindings(&db, contexts.iter());
                     let text = format_context_table(&contexts, caller.inv.context_id, &bound);
                     let ids = context_handles(contexts.iter());
@@ -1080,9 +1140,18 @@ impl KjDispatcher {
                 Err(e) => KjResult::Err(format!("kj context list: {e}")),
             }
         } else if tree {
-            match db.context_dag() {
-                Ok(mut dag) => {
-                    dag.retain(|(row, _)| visible(row));
+            let listed = (|| -> Result<Vec<(ContextRow, i64)>, String> {
+                let raw = db.context_dag().map_err(|e| e.to_string())?;
+                let mut filtered = Vec::with_capacity(raw.len());
+                for (row, depth) in raw {
+                    if visible(&row)? {
+                        filtered.push((row, depth));
+                    }
+                }
+                Ok(filtered)
+            })();
+            match listed {
+                Ok(dag) => {
                     let bound = context_bindings(&db, dag.iter().map(|(row, _)| row));
                     let text = format_context_tree(&dag, caller.inv.context_id, &bound);
                     let ids = context_handles(dag.iter().map(|(row, _)| row));
@@ -1091,9 +1160,18 @@ impl KjDispatcher {
                 Err(e) => KjResult::Err(format!("kj context list: {e}")),
             }
         } else {
-            match db.list_active_contexts() {
-                Ok(mut contexts) => {
-                    contexts.retain(&visible);
+            let listed = (|| -> Result<Vec<ContextRow>, String> {
+                let raw = db.list_active_contexts().map_err(|e| e.to_string())?;
+                let mut filtered = Vec::with_capacity(raw.len());
+                for row in raw {
+                    if visible(&row)? {
+                        filtered.push(row);
+                    }
+                }
+                Ok(filtered)
+            })();
+            match listed {
+                Ok(contexts) => {
                     let bound = context_bindings(&db, contexts.iter());
                     let text = format_context_table(&contexts, caller.inv.context_id, &bound);
                     let ids = context_handles(contexts.iter());
@@ -1421,6 +1499,7 @@ impl KjDispatcher {
     /// the create scripts see `KJ_PLACEMENT=session`. The transaction refuses
     /// when the performer's rc directory is no longer the one whose `rc.toml`
     /// declared the placement.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn context_create(
         &self,
@@ -1433,7 +1512,26 @@ impl KjDispatcher {
         client_session: Option<&ClientSession>,
         caller: &KjCaller,
     ) -> KjResult {
-        self.context_create_expecting(label, parent, supervisor, character, cwd_optional, config, client_session, caller, None).await
+        self.context_create_inner(label, parent, supervisor, character, cwd_optional, false, config, client_session, caller, None, None).await
+    }
+
+    /// [`Self::context_create`] recording the exact `ContextId` committed to
+    /// SQLite (so `kj session attach` never recovers an unrelated context by
+    /// label after a post-commit lifecycle failure).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn context_create_for_session(
+        &self,
+        label: Option<&str>,
+        parent: Option<&str>,
+        supervisor: Option<&str>,
+        character: &str,
+        cwd_optional: bool,
+        config: ContextConfigArgs,
+        client_session: Option<&ClientSession>,
+        caller: &KjCaller,
+        committed_id: &mut Option<ContextId>,
+    ) -> KjResult {
+        self.context_create_inner(label, parent, supervisor, character, cwd_optional, false, config, client_session, caller, None, Some(committed_id)).await
     }
 
     /// [`Self::context_create`] for a template someone reviewed. With
@@ -1453,6 +1551,24 @@ impl KjDispatcher {
         client_session: Option<&ClientSession>,
         caller: &KjCaller,
         expect: Option<&crate::rc::ExpectedCreate>,
+    ) -> KjResult {
+        self.context_create_inner(label, parent, supervisor, character, cwd_optional, false, config, client_session, caller, expect, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn context_create_inner(
+        &self,
+        label: Option<&str>,
+        parent: Option<&str>,
+        supervisor: Option<&str>,
+        character: &str,
+        cwd_optional: bool,
+        isolated: bool,
+        config: ContextConfigArgs,
+        client_session: Option<&ClientSession>,
+        caller: &KjCaller,
+        expect: Option<&crate::rc::ExpectedCreate>,
+        committed_id: Option<&mut Option<ContextId>>,
     ) -> KjResult {
         let execution = config.execution.clone();
         let cwd_only = execution.is_none() && config.sets_only_cwd();
@@ -1519,12 +1635,17 @@ impl KjDispatcher {
         // An enrolled agent key that lacks it makes only its own seat, whatever
         // character it runs; the shape is checked once the parent and supervisor are known.
         let mut own_seat_only = None;
+        let own_client_subagent = client_session.is_some_and(|cs| {
+            !cs.binding.is_top_level()
+                && cs.performer == caller.inv.actor_id
+                && performer == caller.inv.actor_id
+        });
         if self.require_cap(caller, crate::mcp::Capability::Operator, "context").is_err() {
             match self.caller_is_live_root(caller) {
                 Ok(true) => {}
                 Ok(false) => {
                     own_seat_only = self.enrolled_bootstrap(caller);
-                    if own_seat_only.is_none() {
+                    if own_seat_only.is_none() && !own_client_subagent {
                         if let Err(refused) = self.require_spawnable(&character, &rc_dir).await {
                             return refused;
                         }
@@ -1769,38 +1890,45 @@ impl KjDispatcher {
                     Err(e) => return KjResult::Err(format!("kj context create: {e}")),
                 }
             }
-            let inserted = match client_session {
-                None => {
-                    let placement = CharacterPlacement::Start { performer, supervisor: Some(supervisor_ctx) };
-                    match &execution {
-                        Some(binding) => db.in_transaction(|db| {
-                            insert_new_context_rows(db, &row, placement)?;
-                            db.insert_execution_binding(new_id, binding)
-                        }),
-                        None => insert_new_context_checked(&db, &row, placement),
+            let should_isolate = isolated || self.kernel().is_isolated_label(&label);
+            let inserted = db.in_transaction(|db| {
+                match client_session {
+                    None => {
+                        let placement = CharacterPlacement::Start { performer, supervisor: Some(supervisor_ctx) };
+                        insert_new_context_rows(db, &row, placement)?;
+                        if let Some(binding) = &execution {
+                            db.insert_execution_binding(new_id, binding)?;
+                        } else {
+                            db.start_actor_instance(new_id)?;
+                        }
+                    }
+                    Some(session) => {
+                        let now = db.get_character(performer)?.and_then(|sheet| sheet.rc_dir);
+                        if performer != session.performer || now.as_deref() != Some(session.rc_dir.as_str()) {
+                            return Err(KernelDbError::Validation(format!(
+                                "character '{character}' or its rc directory '{}' changed while the session attached; \
+                                 nothing was created. Attach again",
+                                session.rc_dir
+                            )));
+                        }
+                        insert_new_context_rows(db, &row, CharacterPlacement::Session { performer, supervisor: supervisor_ctx })?;
+                        db.upsert_agent_session(&crate::kernel_db::AgentSessionRow { context_id: new_id, ..session.binding.clone() })?;
                     }
                 }
-                Some(session) => db.in_transaction(|db| {
-                    let now = db.get_character(performer)?.and_then(|sheet| sheet.rc_dir);
-                    if performer != session.performer || now.as_deref() != Some(session.rc_dir.as_str()) {
-                        return Err(KernelDbError::Validation(format!(
-                            "character '{character}' or its rc directory '{}' changed while the session attached; \
-                             nothing was created. Attach again",
-                            session.rc_dir
-                        )));
-                    }
-                    insert_new_context_rows(db, &row, CharacterPlacement::Session { performer, supervisor: supervisor_ctx })?;
-                    db.upsert_agent_session(&crate::kernel_db::AgentSessionRow { context_id: new_id, ..session.binding.clone() })
-                }),
-            };
+                if should_isolate {
+                    let owner = match db.live_lineage_root(new_id)? {
+                        Some(root) => root,
+                        None => caller.inv.principal_id,
+                    };
+                    db.set_context_isolated(new_id, owner)?;
+                }
+                Ok(())
+            });
             if let Err(e) = inserted {
                 return KjResult::Err(format!("kj context create: {e}"));
             }
-            if self.kernel().is_isolated_label(&label) {
-                let owner = db.live_lineage_root(new_id).ok().flatten().unwrap_or(caller.inv.principal_id);
-                if let Err(e) = db.set_context_isolated(new_id, owner) {
-                    return KjResult::Err(format!("kj context create: {e}"));
-                }
+            if let Some(slot) = committed_id {
+                *slot = Some(new_id);
             }
             crate::runtime::admission::ContextAdmission::for_inserted(&row)
         };
@@ -1949,6 +2077,9 @@ impl KjDispatcher {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context rebind: {e}")),
             };
+            if let Err(refused) = self.require_target_control(&db, target_id, caller, "rebind") {
+                return refused;
+            }
             if let Err(e) = db.require_local_execution(target_id) {
                 return KjResult::Err(format!("kj context rebind: {e}"));
             }
@@ -2224,6 +2355,22 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj context set: {e}")),
             }
         };
+
+        // Enforce governed-target authority on `target_id` for all `context set`
+        // mutations (including `--cwd`, `--env`, and `--guardian`), so `House` or
+        // `Operator` cannot mutate another lineage's readable context.
+        if !caller.privileged {
+            let db = self.kernel_db().lock();
+            if let Err(refused) = self.require_target_control(&db, target_id, caller, "set") {
+                return refused;
+            }
+            cfg.configure_guard = Some(ConfigureGuard {
+                actor_id: caller.inv.actor_id,
+                principal_id: caller.inv.principal_id,
+                acts_as_owner: self.kernel().session_acts_as_owner(caller.inv.session_id),
+                holds_other_key: self.kernel().session_holds_other_key(caller.inv.session_id),
+            });
+        }
 
         // Validate the env and cwd before touching the DB.
         if let Err(e) = self.resolve_context_config(&cfg, caller, target_id).await {
@@ -2983,14 +3130,72 @@ impl KjDispatcher {
     /// the doc on `ContextRow::paused_at`). Not latched, not
     /// capability-gated. Unlike promote/demote this is a plain on/off flag,
     /// not append-ordered — every call unconditionally overwrites.
+    /// Require that `caller` performs `target_id`, owns it with a verified user
+    /// key, or governs it along `contexts.senpai_ctx` (`SupervisorHolder` or
+    /// `LineageRoot` without a non-user key). Used by `context set`, `pause`,
+    /// `resume`, and `rebind` so callers cannot mutate another lineage's context.
+    fn require_target_control(
+        &self,
+        db: &KernelDb,
+        target_id: ContextId,
+        caller: &KjCaller,
+        verb: &str,
+    ) -> Result<(), KjResult> {
+        if caller.privileged {
+            return Ok(());
+        }
+        let row = db
+            .get_context(target_id)
+            .map_err(|e| KjResult::Err(format!("kj context {verb}: {e}")))?
+            .ok_or_else(|| {
+                KjResult::Err(format!(
+                    "kj context {verb}: context {} not found",
+                    target_id.short()
+                ))
+            })?;
+        if row.performer == Some(caller.inv.actor_id) {
+            return Ok(());
+        }
+        if self.kernel().session_acts_as_owner(caller.inv.session_id)
+            && db
+                .live_lineage_root(target_id)
+                .map_err(|e| KjResult::Err(format!("kj context {verb}: {e}")))?
+                == Some(caller.inv.principal_id)
+        {
+            return Ok(());
+        }
+        let governs = match db
+            .context_authority(target_id, caller.inv.actor_id, crate::kernel_db::GovernedAct::Move)
+            .map_err(|e| KjResult::Err(format!("kj context {verb}: {e}")))?
+        {
+            Ok(crate::kernel_db::Authority::LineageRoot) => {
+                !self.kernel().session_holds_other_key(caller.inv.session_id)
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        if governs {
+            Ok(())
+        } else {
+            Err(KjResult::Err(format!(
+                "kj context {verb}: denied — context {} is outside this caller's governed lineage",
+                target_id.short()
+            )))
+        }
+    }
+
     async fn context_pause(&self, ctx_ref: &str, caller: &KjCaller, paused: bool) -> KjResult {
         let verb = if paused { "pause" } else { "resume" };
         let target_id = {
             let db = self.kernel_db().lock();
-            match super::refs::resolve_context_arg(Some(ctx_ref), caller, &db) {
+            let target_id = match super::refs::resolve_context_arg(Some(ctx_ref), caller, &db) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context {verb}: {e}")),
+            };
+            if let Err(refused) = self.require_target_control(&db, target_id, caller, verb) {
+                return refused;
             }
+            target_id
         };
 
         {
@@ -5606,7 +5811,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("napping"), None, principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d
             .dispatch(&[s("context"), s("pause"), s("napping")], &c)
@@ -8670,7 +8875,7 @@ mod rebind_tests {
             .expect("delete the binding row");
 
         let result = d
-            .dispatch(&[s("context"), s("rebind")], &caller_with_context(ctx))
+            .dispatch(&[s("context"), s("rebind")], &performer_caller(&d, ctx))
             .await;
 
         // This dispatcher has no rc scripts, so the repair cannot actually
@@ -8718,7 +8923,7 @@ mod rebind_tests {
         );
 
         let result = d
-            .dispatch(&[s("context"), s("rebind")], &caller_with_context(ctx))
+            .dispatch(&[s("context"), s("rebind")], &performer_caller(&d, ctx))
             .await;
         let blocks: Vec<String> = d
             .block_store()
@@ -8755,7 +8960,7 @@ mod rebind_tests {
         crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "test");
         d.kernel_db().lock().delete_context_binding(ctx).expect("delete the binding row");
 
-        let result = d.dispatch(&[s("context"), s("rebind")], &caller_with_context(ctx)).await;
+        let result = d.dispatch(&[s("context"), s("rebind")], &performer_caller(&d, ctx)).await;
         assert!(!result.is_ok(), "rebind must not report success: {}", result.message());
         assert!(result.message().contains("none loaded") && result.message().contains("kj tool load"), "{}", result.message());
     }
@@ -8769,7 +8974,7 @@ mod rebind_tests {
         let ctx = register_context(&d, Some("warm"), None, PrincipalId::new());
 
         let result = d
-            .dispatch(&[s("context"), s("rebind")], &caller_with_context(ctx))
+            .dispatch(&[s("context"), s("rebind")], &performer_caller(&d, ctx))
             .await;
         assert!(!result.is_ok(), "a bound context has nothing to repair");
         assert!(
@@ -8795,7 +9000,7 @@ mod rebind_tests {
             .expect("archive the context");
 
         let result = d
-            .dispatch(&[s("context"), s("rebind")], &caller_with_context(ctx))
+            .dispatch(&[s("context"), s("rebind")], &performer_caller(&d, ctx))
             .await;
         assert!(!result.is_ok(), "an archived context must not be rebound");
         assert!(

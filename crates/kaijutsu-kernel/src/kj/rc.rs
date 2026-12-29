@@ -228,11 +228,6 @@ impl KjDispatcher {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
         };
-        if !matches!(parsed.command, RcCommand::List { .. } | RcCommand::Show { .. } | RcCommand::Plan { .. })
-            && let Err(denied) = self.require_non_catalog_entry(caller, "rc")
-        {
-            return denied;
-        }
         // `add` and `rm` are the sanctioned route for rc scripts: whoever
         // holds the verb writes `/config/rc` past the performer's `/config`
         // reach (`vfs::config_writes`), but only at a canonical script path

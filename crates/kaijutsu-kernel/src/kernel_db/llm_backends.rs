@@ -277,8 +277,9 @@ impl KernelDb {
     }
 
     /// Protect judging models beyond the shipped guardian and judge roles.
-    /// A supervisor's binding can judge other contexts, and gate.toml can
-    /// name a character no database binding refers to.
+    /// A supervisor's binding can judge other contexts, gate.toml can name a
+    /// character no database binding refers to, and a live guardian/judge
+    /// context may still hold the model in `context_slots`.
     pub(crate) fn judge_using_model(
         &self,
         backend: BackendId,
@@ -286,11 +287,31 @@ impl KernelDb {
         configured: &[String],
     ) -> KernelDbResult<Option<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.name, COALESCE(c.rc_dir IN ('guardian', 'judge'), 0)
+            "SELECT DISTINCT c.name,
+                    COALESCE(c.rc_dir IN ('guardian', 'judge'), 0)
                     OR EXISTS (SELECT 1 FROM characters WHERE guardian_id = c.principal_id)
                     OR EXISTS (SELECT 1 FROM contexts WHERE guardian_id = c.principal_id)
-             FROM character_models m JOIN characters c ON c.principal_id = m.principal_id
-             WHERE m.backend_id = ?1 AND m.model = ?2 AND c.retired_at IS NULL",
+             FROM characters c
+             WHERE c.retired_at IS NULL
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM character_models m
+                       WHERE m.principal_id = c.principal_id AND m.backend_id = ?1 AND m.model = ?2
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM character_slots s
+                       WHERE s.principal_id = c.principal_id AND s.backend_id = ?1 AND s.model = ?2
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM context_slots cs
+                       JOIN contexts ctx ON ctx.context_id = cs.context_id
+                       WHERE ctx.performer = c.principal_id
+                         AND ctx.archived_at IS NULL
+                         AND ctx.concluded_at IS NULL
+                         AND cs.backend_id = ?1
+                         AND cs.model = ?2
+                   )
+               )",
         )?;
         let mut rows = stmt.query(params![blob_param(backend.as_bytes()), model])?;
         while let Some(row) = rows.next()? {
