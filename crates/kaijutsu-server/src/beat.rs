@@ -2595,8 +2595,8 @@ impl BeatScheduler {
         let Some(dispatcher) = self.dispatcher.clone() else {
             return false;
         };
-        // Reserve runtime slot before deferred `admit_context`; synchronous and non-blocking.
-        let slot = match self.kernel.reserve_runtime_slot() {
+        // Reserve a Burst slot before deferred `admit_context`; synchronous and non-blocking.
+        let slot = match self.kernel.reserve_burst_slot() {
             Ok(slot) => slot,
             Err(error) => {
                 log::warn!("beat: {verb} lifecycle worker was at capacity for context {ctx}: {error}");

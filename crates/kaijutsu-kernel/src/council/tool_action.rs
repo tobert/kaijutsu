@@ -949,10 +949,12 @@ fn advisory_limiter() -> &'static AdvisoryLimiter {
 /// Background-spawn seam for advisory `JudgedAction::ToolCall` checks after an
 /// ordinary in-workspace `builtin.file:{edit,write}` is allowed immediately.
 ///
-/// Kept behind one small helper so Wave 4 can move execution onto
-/// `RuntimePool`'s `Background` class without changing call sites.
-/// Bounded by global and per-context counters so burst edits cannot spawn
-/// unbounded guardian LLM calls or retain idle context entries.
+/// Runs on `RuntimePool`'s `Background` class via
+/// `Kernel::reserve_background_admitted_slot()` so checks triggered from a
+/// pool thread still charge background admission capacity and run off the
+/// reserved `Burst` lane. Bounded by global and per-context counters so burst
+/// edits cannot spawn unbounded guardian LLM calls or retain idle context
+/// entries.
 pub(crate) fn spawn_advisory_tool_check(
     kernel: Arc<crate::Kernel>,
     caller: KjCaller,
@@ -971,8 +973,25 @@ pub(crate) fn spawn_advisory_tool_check(
         );
         return;
     };
-    tokio::spawn(async move {
+    let slot = match kernel.reserve_background_admitted_slot() {
+        Ok(slot) => slot,
+        Err(error) => {
+            tracing::warn!(
+                target: "kaijutsu::council",
+                context_id = %context_id,
+                instance = %sub.instance,
+                tool = %sub.tool,
+                error = %error,
+                "advisory tool-call check skipped: background admission unavailable"
+            );
+            return;
+        }
+    };
+    let kernel_for_task = kernel.clone();
+    let sub_for_warn = sub.clone();
+    let spawned = slot.spawn(move |_stop| async move {
         let _permit = permit;
+        let kernel = kernel_for_task;
         let Some(advisory) = super::gate::consult_tool_call_advisory(&kernel, &caller, &sub).await else {
             return;
         };
@@ -1072,6 +1091,16 @@ pub(crate) fn spawn_advisory_tool_check(
             );
         }
     });
+    if let Err(error) = spawned {
+        tracing::warn!(
+            target: "kaijutsu::council",
+            context_id = %context_id,
+            instance = %sub_for_warn.instance,
+            tool = %sub_for_warn.tool,
+            error = %error,
+            "advisory tool-call check skipped: background worker refused task"
+        );
+    }
 }
 
 #[cfg(test)]
