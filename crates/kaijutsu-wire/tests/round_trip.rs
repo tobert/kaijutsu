@@ -9,7 +9,7 @@ use kaijutsu_types::{
     ResourcePayload, Role, Status, StyleAttrs, StyleColor, StyleSpan, TaskStatus, Tick, ToolKind,
     TrackId,
 };
-use kaijutsu_wire::kaijutsu_capnp::{block_metadata, block_snapshot};
+use kaijutsu_wire::ui_capnp::{block_metadata, block_snapshot};
 use kaijutsu_wire::{
     parse_block_metadata, parse_block_snapshot, set_block_metadata, set_block_snapshot,
 };

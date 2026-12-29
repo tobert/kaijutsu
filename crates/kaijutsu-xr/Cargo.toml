@@ -13,13 +13,18 @@ default = []
 # Real OpenXR + Vulkan 1.3 + gamepad headset runtime (requires glslc).
 openxr = [
     "dep:ash",
+    "dep:capnp",
+    "dep:capnp-rpc",
+    "dep:futures",
     "dep:openxr",
     "dep:gilrs",
     "dep:resvg",
     "dep:tiny-skia",
     "dep:kaijutsu-audio",
-    "dep:kaijutsu-types",
+    "dep:kaijutsu-wire",
+    "dep:russh",
     "dep:tokio",
+    "dep:tokio-util",
     "dep:whoami",
     "kaijutsu-client/cli",
 ]
@@ -29,16 +34,22 @@ anyhow.workspace = true
 clap.workspace = true
 kaijutsu-abc.workspace = true
 kaijutsu-client.workspace = true
+kaijutsu-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vt100.workspace = true
 
 ash = { version = "0.38", optional = true }
+capnp = { workspace = true, optional = true }
+capnp-rpc = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 gilrs = { version = "0.11", optional = true }
 kaijutsu-audio = { workspace = true, optional = true }
-kaijutsu-types = { workspace = true, optional = true }
+kaijutsu-wire = { workspace = true, optional = true }
 openxr = { version = "0.22", features = ["loaded"], optional = true }
 resvg = { version = "0.47", optional = true }
+russh = { workspace = true, optional = true }
 tiny-skia = { version = "0.12", optional = true }
 tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 whoami = { workspace = true, optional = true }

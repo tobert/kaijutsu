@@ -17,7 +17,7 @@ use russh::ChannelStream;
 use russh::client::Msg;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
-use crate::kaijutsu_capnp::world;
+use crate::ui_capnp::ui_world;
 
 /// Chunk size for [`RpcClient::vfs_read_all`]. Matches the SFTP READ window
 /// and `VfsOps::STREAM_CHUNK_SIZE` so a wire-backed backend sees the same
@@ -142,26 +142,42 @@ impl AuthorBlock {
     }
 }
 
+#[derive(Clone)]
+enum RpcWorld {
+    Ui(ui_world::Client),
+    Audio(crate::audio_capnp::audio_world::Client),
+}
+
 /// RPC client wrapper
 ///
-/// Holds the World capability bootstrapped from the server.
+/// Holds the World capability bootstrapped from the server (`UiWorld` on
+/// `kaijutsu-ui` or `AudioWorld` on `kaijutsu-audio`).
 ///
 /// IMPORTANT: Must be created and used within a `tokio::task::LocalSet` context
 /// because capnp-rpc's RpcSystem is not Send.
 #[derive(Clone)]
 pub struct RpcClient {
-    world: world::Client,
+    world: RpcWorld,
     /// Aborts the RPC system task when the last RpcClient clone is dropped.
     /// This closes the underlying stream, causing the server to detect
     /// the disconnect and stop its FlowBus bridge task.
     _rpc_guard: RpcSystemGuard,
-    /// Retained SSH session for clean disconnect and keepalive.
-    /// Without this, no SSH_MSG_DISCONNECT can be sent on shutdown.
-    ssh_session: Option<std::rc::Rc<std::cell::RefCell<crate::ssh::SshClient>>>,
+    /// Shared list of muxed subsystem `RpcSystemGuard`s opened by any
+    /// `KernelHandle` derived from this client, so [`Self::abort`] aborts
+    /// every multiplexed subsystem task cleanly.
+    mux_guards: std::rc::Rc<std::cell::RefCell<Vec<RpcSystemGuard>>>,
+    /// Terminal abort flag shared with derived `SubsystemMux`es so an in-flight
+    /// lazy subsystem bind that finishes after [`Self::abort`] aborts its new
+    /// guard immediately instead of reviving a dead client.
+    aborted: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Retained SSH session for opening multiplexed subsystem channels and
+    /// clean disconnect/keepalive. Immutable `Rc` (no `RefCell`) so
+    /// `open_subsystem(&self, ...)` never holds a `RefCell` borrow across `.await`.
+    ssh_session: Option<std::rc::Rc<crate::ssh::SshClient>>,
 }
 
 impl RpcClient {
-    /// Initialize RPC over an SSH channel stream
+    /// Initialize UI RPC over an SSH channel stream (`kaijutsu-ui`).
     ///
     /// MUST be called within a `tokio::task::LocalSet::run_until()` context.
     pub async fn new(channel_stream: ChannelStream<Msg>) -> Result<Self, RpcError> {
@@ -169,7 +185,16 @@ impl RpcClient {
         Self::from_stream(compat_stream).await
     }
 
-    /// Initialize RPC from any AsyncRead+AsyncWrite stream
+    /// Initialize audio-rig RPC over an SSH channel stream (`kaijutsu-audio`),
+    /// without opening `kaijutsu-ui`.
+    ///
+    /// MUST be called within a `tokio::task::LocalSet::run_until()` context.
+    pub async fn new_audio(channel_stream: ChannelStream<Msg>) -> Result<Self, RpcError> {
+        let compat_stream = TokioAsyncReadCompatExt::compat(channel_stream);
+        Self::from_audio_stream(compat_stream).await
+    }
+
+    /// Initialize UI RPC from any AsyncRead+AsyncWrite stream
     ///
     /// Useful for testing with Unix sockets or in-memory streams.
     pub async fn from_stream<S>(stream: S) -> Result<Self, RpcError>
@@ -182,11 +207,11 @@ impl RpcClient {
             futures::io::BufReader::new(reader),
             futures::io::BufWriter::new(writer),
             rpc_twoparty_capnp::Side::Client,
-            Default::default(),
+            kaijutsu_wire::ui_reader_options(),
         ));
 
         let mut rpc_system = RpcSystem::new(rpc_network, None);
-        let world: world::Client = rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+        let world: ui_world::Client = rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
 
         // Spawn the RPC system to run in the background (requires LocalSet).
         // Store the abort handle so we can cancel it when the connection drops.
@@ -194,71 +219,201 @@ impl RpcClient {
         let rpc_guard = RpcSystemGuard(std::rc::Rc::new(RpcSystemGuardInner(handle.abort_handle())));
 
         Ok(Self {
-            world,
+            world: RpcWorld::Ui(world),
             _rpc_guard: rpc_guard,
+            mux_guards: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            aborted: std::rc::Rc::new(std::cell::Cell::new(false)),
+            ssh_session: None,
+        })
+    }
+
+    /// Initialize audio-rig RPC (`AudioWorld`) from any AsyncRead+AsyncWrite stream.
+    pub async fn from_audio_stream<S>(stream: S) -> Result<Self, RpcError>
+    where
+        S: futures::AsyncRead + futures::AsyncWrite + Unpin + 'static,
+    {
+        let (reader, writer) = stream.split();
+
+        let rpc_network = Box::new(twoparty::VatNetwork::new(
+            futures::io::BufReader::new(reader),
+            futures::io::BufWriter::new(writer),
+            rpc_twoparty_capnp::Side::Client,
+            kaijutsu_wire::audio_reader_options(),
+        ));
+
+        let mut rpc_system = RpcSystem::new(rpc_network, None);
+        let world: crate::audio_capnp::audio_world::Client =
+            rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+
+        let handle = tokio::task::spawn_local(rpc_system);
+        let rpc_guard = RpcSystemGuard(std::rc::Rc::new(RpcSystemGuardInner(handle.abort_handle())));
+
+        Ok(Self {
+            world: RpcWorld::Audio(world),
+            _rpc_guard: rpc_guard,
+            mux_guards: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            aborted: std::rc::Rc::new(std::cell::Cell::new(false)),
             ssh_session: None,
         })
     }
 
     /// Retain the SSH session handle for clean disconnect and keepalive.
     pub fn retain_ssh_session(&mut self, ssh: crate::ssh::SshClient) {
-        self.ssh_session = Some(std::rc::Rc::new(std::cell::RefCell::new(ssh)));
+        self.ssh_session = Some(std::rc::Rc::new(ssh));
     }
 
-    /// Immediately abort the Cap'n Proto RPC system task and close the
-    /// underlying SSH channel, even if detached command tasks still hold
-    /// `RpcClient` clones. Used on suspend/reconnect/close so mobile
-    /// backgrounding does not keep sockets open for long-running commands.
+    /// Immediately abort the primary and all muxed Cap'n Proto RPC system tasks
+    /// and close the underlying SSH channels, even if detached command tasks
+    /// still hold `RpcClient` or `KernelHandle` clones.
     pub fn abort(&self) {
+        self.aborted.set(true);
         self._rpc_guard.0.0.abort();
+        for guard in self.mux_guards.borrow().iter() {
+            guard.0.0.abort();
+        }
     }
 
     /// Get current identity from the server
     #[tracing::instrument(skip(self), name = "rpc_client.whoami")]
     pub async fn whoami(&self) -> Result<Identity, RpcError> {
-        let request = self.world.whoami_request();
-        let response = request.send().promise.await?;
-        let identity = response.get()?.get_identity()?;
-
-        Ok(Identity {
-            username: identity.get_username()?.to_string()?,
-            display_name: identity.get_display_name()?.to_string()?,
-            principal_id: PrincipalId::try_from_slice(identity.get_principal_id()?).ok_or_else(
-                || RpcError::ServerError("whoami: missing/invalid principalId".to_string()),
-            )?,
-        })
+        match &self.world {
+            RpcWorld::Ui(world) => {
+                let request = world.whoami_request();
+                let response = request.send().promise.await?;
+                let identity = response.get()?.get_identity()?;
+                Ok(Identity {
+                    username: identity.get_username()?.to_string()?,
+                    display_name: identity.get_display_name()?.to_string()?,
+                    principal_id: PrincipalId::try_from_slice(identity.get_principal_id()?).ok_or_else(
+                        || RpcError::ServerError("whoami: missing/invalid principalId".to_string()),
+                    )?,
+                })
+            }
+            RpcWorld::Audio(world) => {
+                let request = world.whoami_request();
+                let response = request.send().promise.await?;
+                let identity = response.get()?.get_identity()?;
+                Ok(Identity {
+                    username: identity.get_username()?.to_string()?,
+                    display_name: identity.get_display_name()?.to_string()?,
+                    principal_id: PrincipalId::try_from_slice(identity.get_principal_id()?).ok_or_else(
+                        || RpcError::ServerError("whoami: missing/invalid principalId".to_string()),
+                    )?,
+                })
+            }
+        }
     }
 
-    /// Bind to the server's kernel, returning the shared kernel capability and ID.
+    /// Bind to the server's UI kernel, returning the shared kernel capability and ID.
     /// No per-client state is attached; attach lifecycle lives at `kj attach` and `attach_peer`.
     #[tracing::instrument(skip(self), name = "rpc_client.bind_kernel")]
     pub async fn bind_kernel(&self) -> Result<(KernelHandle, KernelId), RpcError> {
-        let mut request = self.world.bind_kernel_request();
+        let RpcWorld::Ui(world) = &self.world else {
+            return Err(RpcError::Other(
+                "bind_kernel called on an audio-rig RpcClient; use bind_audio".into(),
+            ));
+        };
+        let mut request = world.bind_ui_request();
         {
             let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
             let mut trace = request.get().init_trace();
             trace.set_traceparent(&traceparent);
             trace.set_tracestate(&tracestate);
         }
-        request.get().set_wire_version(kaijutsu_types::WIRE_VERSION);
+        request.get().set_wire_version(kaijutsu_types::UI_WIRE_VERSION);
         let response = request.send().promise.await?;
         let reader = response.get()?;
 
-        // Check wire_version symmetrically: an older kernel without the field sends 0.
         let kernel_wire_version = reader.get_wire_version();
-        if kernel_wire_version != kaijutsu_types::WIRE_VERSION {
+        if kernel_wire_version != kaijutsu_types::UI_WIRE_VERSION {
             return Err(RpcError::Other(kaijutsu_types::wire_version_mismatch_message(
-                kaijutsu_types::WIRE_VERSION,
+                kaijutsu_types::UI_WIRE_VERSION,
                 kernel_wire_version,
             )));
         }
 
         let kernel = reader.get_kernel()?;
         let kernel_id = parse_kernel_id(reader.get_kernel_id()?)?;
+        let mux = std::rc::Rc::new(std::cell::RefCell::new(SubsystemMux {
+            ssh_session: self.ssh_session.clone(),
+            console: None,
+            console_unavailable: false,
+            control: None,
+            audio: None,
+            guards: self.mux_guards.clone(),
+            aborted: self.aborted.clone(),
+            console_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            control_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            audio_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+        }));
 
-        Ok((KernelHandle { kernel }, kernel_id))
+        Ok((
+            KernelHandle {
+                kernel,
+                audio_only: false,
+                mux,
+            },
+            kernel_id,
+        ))
+    }
+
+    /// Bind directly to `kaijutsu-audio` (`AudioWorld.bindAudio`) without
+    /// touching `kaijutsu-ui`. Used by audio rig daemons (`KeyRole::Audio`).
+    #[tracing::instrument(skip(self), name = "rpc_client.bind_audio")]
+    pub async fn bind_audio(&self) -> Result<(KernelHandle, KernelId), RpcError> {
+        let RpcWorld::Audio(world) = &self.world else {
+            return Err(RpcError::Other(
+                "bind_audio called on a UI RpcClient; connect via connect_ssh_audio".into(),
+            ));
+        };
+        let mut request = world.bind_audio_request();
+        {
+            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
+            let mut trace = request.get().init_trace();
+            trace.set_traceparent(&traceparent);
+            trace.set_tracestate(&tracestate);
+        }
+        request.get().set_wire_version(kaijutsu_types::AUDIO_WIRE_VERSION);
+        let response = request.send().promise.await?;
+        let reader = response.get()?;
+
+        let server_wire_version = reader.get_wire_version();
+        if server_wire_version != kaijutsu_types::AUDIO_WIRE_VERSION {
+            return Err(RpcError::Other(kaijutsu_types::wire_version_mismatch_message(
+                kaijutsu_types::AUDIO_WIRE_VERSION,
+                server_wire_version,
+            )));
+        }
+
+        let audio = reader.get_audio()?;
+        let kernel_id = parse_kernel_id(reader.get_kernel_id()?)?;
+        let stub_ui: crate::ui_capnp::ui_kernel::Client = capnp_rpc::new_client(AudioOnlyUiStub);
+        let mux = std::rc::Rc::new(std::cell::RefCell::new(SubsystemMux {
+            ssh_session: self.ssh_session.clone(),
+            console: None,
+            console_unavailable: true,
+            control: None,
+            audio: Some(audio),
+            guards: self.mux_guards.clone(),
+            aborted: self.aborted.clone(),
+            console_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            control_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            audio_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+        }));
+
+        Ok((
+            KernelHandle {
+                kernel: stub_ui,
+                audio_only: true,
+                mux,
+            },
+            kernel_id,
+        ))
     }
 }
+
+struct AudioOnlyUiStub;
+impl crate::ui_capnp::ui_kernel::Server for AudioOnlyUiStub {}
 
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -481,22 +636,387 @@ impl PingReply {
     }
 }
 
-/// Handle to a bound kernel capability returned by `bind_kernel`.
+struct SubsystemMux {
+    ssh_session: Option<std::rc::Rc<crate::ssh::SshClient>>,
+    console: Option<crate::console_capnp::console::Client>,
+    console_unavailable: bool,
+    control: Option<crate::control_capnp::control::Client>,
+    audio: Option<crate::audio_capnp::audio::Client>,
+    guards: std::rc::Rc<std::cell::RefCell<Vec<RpcSystemGuard>>>,
+    aborted: std::rc::Rc<std::cell::Cell<bool>>,
+    console_init: std::rc::Rc<tokio::sync::Mutex<()>>,
+    control_init: std::rc::Rc<tokio::sync::Mutex<()>>,
+    audio_init: std::rc::Rc<tokio::sync::Mutex<()>>,
+}
+
+fn spawn_subsystem_rpc(
+    channel: russh::Channel<russh::client::Msg>,
+    options: capnp::message::ReaderOptions,
+) -> RpcSystem<rpc_twoparty_capnp::Side> {
+    let stream = TokioAsyncReadCompatExt::compat(channel.into_stream());
+    let (reader, writer) = stream.split();
+    let network = Box::new(twoparty::VatNetwork::new(
+        futures::io::BufReader::new(reader),
+        futures::io::BufWriter::new(writer),
+        rpc_twoparty_capnp::Side::Client,
+        options,
+    ));
+    RpcSystem::new(network, None)
+}
+
+/// Handle to a bound UI kernel capability (or standalone audio-rig capability)
+/// plus lazy multiplexed handles for `kaijutsu-console`, `kaijutsu-control`,
+/// and `kaijutsu-audio` on the same authenticated SSH connection.
 #[derive(Clone)]
 pub struct KernelHandle {
-    kernel: crate::kaijutsu_capnp::kernel::Client,
+    kernel: crate::ui_capnp::ui_kernel::Client,
+    audio_only: bool,
+    mux: std::rc::Rc<std::cell::RefCell<SubsystemMux>>,
 }
 
 impl KernelHandle {
-    /// A handle on an in-process kernel capability.
+    /// A handle on an in-process UI kernel capability.
     #[cfg(test)]
-    pub(crate) fn for_test(kernel: crate::kaijutsu_capnp::kernel::Client) -> Self {
-        Self { kernel }
+    pub(crate) fn for_test(kernel: crate::ui_capnp::ui_kernel::Client) -> Self {
+        let mux = std::rc::Rc::new(std::cell::RefCell::new(SubsystemMux {
+            ssh_session: None,
+            console: None,
+            console_unavailable: true,
+            control: None,
+            audio: None,
+            guards: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            aborted: std::rc::Rc::new(std::cell::Cell::new(false)),
+            console_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            control_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            audio_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+        }));
+        Self {
+            kernel,
+            audio_only: false,
+            mux,
+        }
+    }
+
+    /// A handle on an in-process UI kernel capability plus an in-process console capability.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_console(
+        kernel: crate::ui_capnp::ui_kernel::Client,
+        console: crate::console_capnp::console::Client,
+    ) -> Self {
+        let mux = std::rc::Rc::new(std::cell::RefCell::new(SubsystemMux {
+            ssh_session: None,
+            console: Some(console),
+            console_unavailable: false,
+            control: None,
+            audio: None,
+            guards: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            aborted: std::rc::Rc::new(std::cell::Cell::new(false)),
+            console_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            control_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            audio_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+        }));
+        Self {
+            kernel,
+            audio_only: false,
+            mux,
+        }
+    }
+
+    /// A handle on an in-process console capability.
+    #[cfg(test)]
+    pub(crate) fn for_console_test(console: crate::console_capnp::console::Client) -> Self {
+        let ui: crate::ui_capnp::ui_kernel::Client = capnp_rpc::new_client(tests::EmptyKernel);
+        let mux = std::rc::Rc::new(std::cell::RefCell::new(SubsystemMux {
+            ssh_session: None,
+            console: Some(console),
+            console_unavailable: false,
+            control: None,
+            audio: None,
+            guards: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            aborted: std::rc::Rc::new(std::cell::Cell::new(false)),
+            console_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            control_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+            audio_init: std::rc::Rc::new(tokio::sync::Mutex::new(())),
+        }));
+        Self {
+            kernel: ui,
+            audio_only: false,
+            mux,
+        }
+    }
+
+    async fn open_channel(&self, subsystem: &str) -> Result<russh::Channel<russh::client::Msg>, RpcError> {
+        let ssh = self
+            .mux
+            .borrow()
+            .ssh_session
+            .clone()
+            .ok_or_else(|| RpcError::Other(format!("cannot open {subsystem}: no retained SSH session")))?;
+        let chan = ssh
+            .open_subsystem(subsystem)
+            .await
+            .map_err(|e| RpcError::Other(format!("SSH subsystem {subsystem} refused: {e}")))?;
+        Ok(chan)
+    }
+
+    async fn console_client(&self) -> Result<crate::console_capnp::console::Client, RpcError> {
+        let aborted = self.mux.borrow().aborted.clone();
+        if aborted.get() {
+            return Err(RpcError::NotConnected);
+        }
+        if let Some(c) = self.mux.borrow().console.clone() {
+            return Ok(c);
+        }
+        let init_lock = self.mux.borrow().console_init.clone();
+        let _guard = init_lock.lock().await;
+        if aborted.get() {
+            return Err(RpcError::NotConnected);
+        }
+        if let Some(c) = self.mux.borrow().console.clone() {
+            return Ok(c);
+        }
+        let chan = self.open_channel(kaijutsu_types::SSH_CONSOLE_SUBSYSTEM).await?;
+        if aborted.get() {
+            drop(chan);
+            return Err(RpcError::NotConnected);
+        }
+        let mut rpc_system = spawn_subsystem_rpc(chan, kaijutsu_wire::console_reader_options());
+        let world: crate::console_capnp::console_world::Client =
+            rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+        let guard = RpcSystemGuard(std::rc::Rc::new(RpcSystemGuardInner(
+            tokio::task::spawn_local(rpc_system).abort_handle(),
+        )));
+        let mut req = world.bind_console_request();
+        set_trace(req.get().init_trace());
+        req.get().set_wire_version(kaijutsu_types::CONSOLE_WIRE_VERSION);
+        let resp = req.send().promise.await?;
+        if aborted.get() {
+            guard.0.0.abort();
+            return Err(RpcError::NotConnected);
+        }
+        let r = resp.get()?;
+        let server_v = r.get_wire_version();
+        if server_v != kaijutsu_types::CONSOLE_WIRE_VERSION {
+            guard.0.0.abort();
+            return Err(RpcError::Other(kaijutsu_types::wire_version_mismatch_message(
+                kaijutsu_types::CONSOLE_WIRE_VERSION,
+                server_v,
+            )));
+        }
+        let client = r.get_console()?;
+        let mut mux = self.mux.borrow_mut();
+        mux.console = Some(client.clone());
+        mux.guards.borrow_mut().push(guard);
+        Ok(client)
+    }
+
+    async fn control_client(&self) -> Result<crate::control_capnp::control::Client, RpcError> {
+        let aborted = self.mux.borrow().aborted.clone();
+        if aborted.get() {
+            return Err(RpcError::NotConnected);
+        }
+        if let Some(c) = self.mux.borrow().control.clone() {
+            return Ok(c);
+        }
+        let init_lock = self.mux.borrow().control_init.clone();
+        let _guard = init_lock.lock().await;
+        if aborted.get() {
+            return Err(RpcError::NotConnected);
+        }
+        if let Some(c) = self.mux.borrow().control.clone() {
+            return Ok(c);
+        }
+        let chan = self.open_channel(kaijutsu_types::SSH_CONTROL_SUBSYSTEM).await?;
+        if aborted.get() {
+            drop(chan);
+            return Err(RpcError::NotConnected);
+        }
+        let mut rpc_system = spawn_subsystem_rpc(chan, kaijutsu_wire::control_reader_options());
+        let world: crate::control_capnp::control_world::Client =
+            rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+        let guard = RpcSystemGuard(std::rc::Rc::new(RpcSystemGuardInner(
+            tokio::task::spawn_local(rpc_system).abort_handle(),
+        )));
+        let mut req = world.bind_control_request();
+        set_trace(req.get().init_trace());
+        req.get().set_wire_version(kaijutsu_types::CONTROL_WIRE_VERSION);
+        let resp = req.send().promise.await?;
+        if aborted.get() {
+            guard.0.0.abort();
+            return Err(RpcError::NotConnected);
+        }
+        let r = resp.get()?;
+        let server_v = r.get_wire_version();
+        if server_v != kaijutsu_types::CONTROL_WIRE_VERSION {
+            guard.0.0.abort();
+            return Err(RpcError::Other(kaijutsu_types::wire_version_mismatch_message(
+                kaijutsu_types::CONTROL_WIRE_VERSION,
+                server_v,
+            )));
+        }
+        let client = r.get_control()?;
+        let mut mux = self.mux.borrow_mut();
+        mux.control = Some(client.clone());
+        mux.guards.borrow_mut().push(guard);
+        Ok(client)
+    }
+
+    async fn audio_client(&self) -> Result<crate::audio_capnp::audio::Client, RpcError> {
+        let aborted = self.mux.borrow().aborted.clone();
+        if aborted.get() {
+            return Err(RpcError::NotConnected);
+        }
+        if let Some(c) = self.mux.borrow().audio.clone() {
+            return Ok(c);
+        }
+        let init_lock = self.mux.borrow().audio_init.clone();
+        let _guard = init_lock.lock().await;
+        if aborted.get() {
+            return Err(RpcError::NotConnected);
+        }
+        if let Some(c) = self.mux.borrow().audio.clone() {
+            return Ok(c);
+        }
+        let chan = self.open_channel(kaijutsu_types::SSH_AUDIO_SUBSYSTEM).await?;
+        if aborted.get() {
+            drop(chan);
+            return Err(RpcError::NotConnected);
+        }
+        let mut rpc_system = spawn_subsystem_rpc(chan, kaijutsu_wire::audio_reader_options());
+        let world: crate::audio_capnp::audio_world::Client =
+            rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+        let guard = RpcSystemGuard(std::rc::Rc::new(RpcSystemGuardInner(
+            tokio::task::spawn_local(rpc_system).abort_handle(),
+        )));
+        let mut req = world.bind_audio_request();
+        set_trace(req.get().init_trace());
+        req.get().set_wire_version(kaijutsu_types::AUDIO_WIRE_VERSION);
+        let resp = req.send().promise.await?;
+        if aborted.get() {
+            guard.0.0.abort();
+            return Err(RpcError::NotConnected);
+        }
+        let r = resp.get()?;
+        let server_v = r.get_wire_version();
+        if server_v != kaijutsu_types::AUDIO_WIRE_VERSION {
+            guard.0.0.abort();
+            return Err(RpcError::Other(kaijutsu_types::wire_version_mismatch_message(
+                kaijutsu_types::AUDIO_WIRE_VERSION,
+                server_v,
+            )));
+        }
+        let client = r.get_audio()?;
+        let mut mux = self.mux.borrow_mut();
+        mux.audio = Some(client.clone());
+        mux.guards.borrow_mut().push(guard);
+        Ok(client)
+    }
+
+    /// Read one audio-allowed config or CAS file over `kaijutsu-audio`
+    /// (`Audio.readAudioConfig`).
+    #[tracing::instrument(skip(self), name = "rpc_client.read_audio_config")]
+    pub async fn read_audio_config(&self, path: &str) -> Result<Vec<u8>, RpcError> {
+        let audio = self.audio_client().await?;
+        let mut req = audio.read_audio_config_request();
+        req.get().set_path(path);
+        set_trace(req.get().init_trace());
+        let resp = req.send().promise.await?;
+        let reader = resp.get()?;
+        if let Some(kind) = kaijutsu_wire::parse_vfs_error_kind(reader.get_error()?) {
+            return Err(RpcError::Vfs {
+                kind,
+                path: path.to_string(),
+            });
+        }
+        Ok(reader.get_data()?.to_vec())
+    }
+
+    /// List and read all MIDI device profile files over `kaijutsu-audio`
+    /// (`Audio.listMidiProfiles`).
+    #[tracing::instrument(skip(self), name = "rpc_client.list_midi_profiles")]
+    pub async fn list_midi_profiles(&self) -> Result<Vec<(String, String)>, RpcError> {
+        let audio = self.audio_client().await?;
+        let mut req = audio.list_midi_profiles_request();
+        set_trace(req.get().init_trace());
+        let resp = req.send().promise.await?;
+        let list = resp.get()?.get_profiles()?;
+        let mut out = Vec::with_capacity(list.len() as usize);
+        for item in list.iter() {
+            out.push((
+                item.get_name()?.to_string()?,
+                item.get_content()?.to_string()?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Subscribe to `kaijutsu-audio` (`audio.capnp:AudioEvents`) cues, beat sync,
+    /// and MIDI exchange callbacks.
+    pub async fn subscribe_audio_events(
+        &self,
+        callback: crate::audio_capnp::audio_events::Client,
+        instance: &str,
+    ) -> Result<(), RpcError> {
+        let audio = self.audio_client().await?;
+        let mut req = audio.subscribe_audio_events_request();
+        req.get().set_callback(callback);
+        req.get().set_instance(instance);
+        req.send().promise.await?;
+        Ok(())
+    }
+
+    /// Bind an automatic `mcp-<owner>` agent session over `kaijutsu-control`.
+    pub async fn bind_session(
+        &self,
+        agent: &str,
+        session_key: &str,
+        subagent_id: &str,
+        subagent_type: &str,
+        origin_host: &str,
+    ) -> Result<(ContextId, String, PrincipalId), RpcError> {
+        let control = self.control_client().await?;
+        let mut req = control.bind_session_request();
+        {
+            let mut b = req.get().init_request();
+            b.set_agent(agent);
+            b.set_session_key(session_key);
+            b.set_subagent_id(subagent_id);
+            b.set_subagent_type(subagent_type);
+            b.set_origin_host(origin_host);
+        }
+        set_trace(req.get().init_trace());
+        let resp = req.send().promise.await?;
+        match resp.get()?.get_outcome()?.which()? {
+            crate::control_capnp::bind_session_outcome::Bound(b) => {
+                let b = b?;
+                let ctx = ContextId::try_from_slice(b.get_context_id()?)
+                    .ok_or_else(|| RpcError::ServerError("bindSession: invalid contextId".into()))?;
+                let label = b.get_label()?.to_str()?.to_owned();
+                let owner = PrincipalId::try_from_slice(b.get_owner_principal()?)
+                    .ok_or_else(|| RpcError::ServerError("bindSession: invalid ownerPrincipal".into()))?;
+                Ok((ctx, label, owner))
+            }
+            crate::control_capnp::bind_session_outcome::Refused(msg) => {
+                Err(RpcError::ServerError(msg?.to_str()?.to_owned()))
+            }
+        }
     }
 
     /// Cheap liveness probe and clock sample; a `kernel_id` mismatch triggers reconnect.
     #[tracing::instrument(skip(self), name = "rpc_client.ping")]
     pub async fn ping(&self) -> Result<PingReply, RpcError> {
+        if self.audio_only {
+            let audio = self.audio_client().await?;
+            let mut request = audio.ping_request();
+            set_trace(request.get().init_trace());
+            let response = request.send().promise.await?;
+            let reader = response.get()?;
+            return Ok(PingReply {
+                kernel_id: parse_kernel_id(reader.get_kernel_id()?)?,
+                server_time_ms: reader.get_server_time_ms(),
+                server_time_ns: reader.get_server_time_ns(),
+            });
+        }
         let mut request = self.kernel.ping_request();
         {
             let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
@@ -536,6 +1056,36 @@ impl KernelHandle {
     /// List every track's live state. Empty when no tracks exist or no beat scheduler is running.
     #[tracing::instrument(skip(self), name = "rpc_client.list_tracks")]
     pub async fn list_tracks(&self) -> Result<Vec<TrackInfo>, RpcError> {
+        if self.audio_only {
+            let audio = self.audio_client().await?;
+            let mut request = audio.list_tracks_request();
+            set_trace(request.get().init_trace());
+            let response = request.send().promise.await?;
+            let list = response.get()?.get_tracks()?;
+            let mut tracks = Vec::with_capacity(list.len() as usize);
+            for t in list.iter() {
+                let mut attached = Vec::new();
+                for id_bytes in t.get_attached()?.iter() {
+                    if let Some(ctx) = ContextId::try_from_slice(id_bytes?) {
+                        attached.push(ctx);
+                    }
+                }
+                tracks.push(TrackInfo {
+                    id: t.get_id()?.to_string()?,
+                    score_context_id: ContextId::try_from_slice(t.get_score_context_id()?)
+                        .unwrap_or_else(ContextId::nil),
+                    playing: t.get_playing(),
+                    playhead_tick: t.get_playhead_tick(),
+                    period_us: t.get_period_us(),
+                    beats_per_phrase: t.get_beats_per_phrase(),
+                    beat_count: t.get_beat_count(),
+                    last_epoch_ns: t.get_last_epoch_ns(),
+                    clock_kind: t.get_clock_kind()?.to_string()?,
+                    attached,
+                });
+            }
+            return Ok(tracks);
+        }
         let mut request = self.kernel.list_tracks_request();
         {
             let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
@@ -729,14 +1279,14 @@ impl KernelHandle {
         let outcome = response.get()?.get_outcome()?;
         let operation_id = outcome.get_operation_id()?.to_str()?.to_owned();
         match outcome.which()? {
-            crate::kaijutsu_capnp::shell_execute_outcome::Ok(block_id) => {
+            crate::ui_capnp::shell_execute_outcome::Ok(block_id) => {
                 Ok(ShellSubmission {
                     command_block_id: parse_block_id(&block_id?)?,
                     operation_id,
                     refusal: None,
                 })
             }
-            crate::kaijutsu_capnp::shell_execute_outcome::Refused(r) => {
+            crate::ui_capnp::shell_execute_outcome::Refused(r) => {
                 let refusal = refusal_from_capnp(r?)?;
                 if operation_id.is_empty() || refusal.ask_id().is_none() {
                     return Err(RpcError::Refused(refusal));
@@ -940,7 +1490,7 @@ impl KernelHandle {
     pub async fn subscribe_context(
         &self,
         context_id: ContextId,
-        observer: crate::kaijutsu_capnp::context_observer::Client,
+        observer: crate::ui_capnp::context_observer::Client,
     ) -> Result<(), RpcError> {
         let mut request = self.kernel.subscribe_context_request();
         {
@@ -970,7 +1520,7 @@ impl KernelHandle {
     )]
     pub async fn subscribe_blocks_filtered(
         &self,
-        callback: crate::kaijutsu_capnp::block_events::Client,
+        callback: crate::ui_capnp::block_events::Client,
         filter: &kaijutsu_types::BlockEventFilter,
         instance: &str,
     ) -> Result<(), RpcError> {
@@ -1150,7 +1700,7 @@ impl KernelHandle {
     #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_editor")]
     pub async fn subscribe_editor(
         &self,
-        callback: crate::kaijutsu_capnp::editor_events::Client,
+        callback: crate::ui_capnp::editor_events::Client,
     ) -> Result<(), RpcError> {
         let mut request = self.kernel.subscribe_editor_request();
         request.get().set_callback(callback);
@@ -1162,7 +1712,7 @@ impl KernelHandle {
     #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_turn_events")]
     pub async fn subscribe_turn_events(
         &self,
-        callback: crate::kaijutsu_capnp::turn_events::Client,
+        callback: crate::ui_capnp::turn_events::Client,
     ) -> Result<(), RpcError> {
         let mut request = self.kernel.subscribe_turn_events_request();
         request.get().set_callback(callback);
@@ -1208,10 +1758,11 @@ impl KernelHandle {
     #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_ledger_events")]
     pub async fn subscribe_ledger_events(
         &self,
-        callback: crate::kaijutsu_capnp::ledger_events::Client,
+        callback: crate::control_capnp::ledger_events::Client,
         since_generation: i64,
     ) -> Result<(), RpcError> {
-        let mut request = self.kernel.subscribe_ledger_events_request();
+        let control = self.control_client().await?;
+        let mut request = control.subscribe_ledger_events_request();
         request.get().set_callback(callback);
         request.get().set_since_generation(since_generation);
         request.send().promise.await?;
@@ -1222,7 +1773,8 @@ impl KernelHandle {
     /// context: the ledger is kernel-wide.
     #[tracing::instrument(skip(self), name = "rpc_client.list_asks")]
     pub async fn list_asks(&self, filter: &kaijutsu_types::AskFilter) -> Result<AskListing, RpcError> {
-        let mut request = self.kernel.list_asks_request();
+        let control = self.control_client().await?;
+        let mut request = control.list_asks_request();
         crate::ledger_wire::set_ask_filter(request.get().init_filter(), filter);
         set_trace(request.get().init_trace());
         let response = request.send().promise.await?;
@@ -1243,7 +1795,8 @@ impl KernelHandle {
         console: kaijutsu_types::ContextId,
     ) -> Result<crate::console_assist::AssistState, crate::console_assist::AssistCallError> {
         use crate::console_assist as assist;
-        let mut request = self.kernel.console_assist_status_request();
+        let console_rpc = self.console_client().await.map_err(assist::AssistCallError::Rpc)?;
+        let mut request = console_rpc.assist_status_request();
         request.get().set_console_ctx(console.as_bytes());
         set_trace(request.get().init_trace());
         let response = request.send().promise.await.map_err(assist::send_error)?;
@@ -1263,7 +1816,8 @@ impl KernelHandle {
         text: &str,
     ) -> Result<crate::console_assist::Answer<crate::console_assist::Submitted>, crate::console_assist::AssistCallError> {
         use crate::console_assist as assist;
-        let mut request = self.kernel.console_assist_submit_request();
+        let console_rpc = self.console_client().await.map_err(assist::AssistCallError::Rpc)?;
+        let mut request = console_rpc.assist_submit_request();
         request.get().set_console_ctx(console.as_bytes());
         request.get().set_text(text);
         set_trace(request.get().init_trace());
@@ -1284,7 +1838,8 @@ impl KernelHandle {
         allow: bool,
     ) -> Result<crate::console_assist::Answer<crate::console_assist::Decided>, crate::console_assist::AssistCallError> {
         use crate::console_assist as assist;
-        let mut request = self.kernel.console_assist_decide_request();
+        let console_rpc = self.console_client().await.map_err(assist::AssistCallError::Rpc)?;
+        let mut request = console_rpc.assist_decide_request();
         request.get().set_ask_id(ask_id);
         request.get().set_allow(allow);
         set_trace(request.get().init_trace());
@@ -1305,7 +1860,8 @@ impl KernelHandle {
         console: kaijutsu_types::ContextId,
     ) -> Result<crate::console_assist::Answer<crate::console_assist::Stopped>, crate::console_assist::AssistCallError> {
         use crate::console_assist as assist;
-        let mut request = self.kernel.console_assist_stop_request();
+        let console_rpc = self.console_client().await.map_err(assist::AssistCallError::Rpc)?;
+        let mut request = console_rpc.assist_stop_request();
         request.get().set_console_ctx(console.as_bytes());
         set_trace(request.get().init_trace());
         let response = request.send().promise.await.map_err(assist::send_error)?;
@@ -1320,7 +1876,8 @@ impl KernelHandle {
     /// One ask's full record, or `None` when no such ask exists.
     #[tracing::instrument(skip(self), name = "rpc_client.get_ask")]
     pub async fn get_ask(&self, request_id: &str) -> Result<Option<kaijutsu_types::AskDetail>, RpcError> {
-        let mut request = self.kernel.get_ask_request();
+        let control = self.control_client().await?;
+        let mut request = control.get_ask_request();
         request.get().set_request_id(request_id);
         set_trace(request.get().init_trace());
         let response = request.send().promise.await?;
@@ -1338,7 +1895,8 @@ impl KernelHandle {
         verdict: kaijutsu_types::AskVerdict,
         remember: Option<kaijutsu_types::Remember>,
     ) -> Result<AskAnswer, RpcError> {
-        let mut request = self.kernel.decide_ask_request();
+        let control = self.control_client().await?;
+        let mut request = control.decide_ask_request();
         request.get().set_request_id(request_id);
         request.get().set_verdict(verdict.into());
         if let Some(remember) = remember {
@@ -1353,7 +1911,8 @@ impl KernelHandle {
     /// above its reviewer when `to` is `None`. Naming yourself takes it over.
     #[tracing::instrument(skip(self), name = "rpc_client.escalate_ask")]
     pub async fn escalate_ask(&self, request_id: &str, to: Option<PrincipalId>) -> Result<AskAnswer, RpcError> {
-        let mut request = self.kernel.escalate_ask_request();
+        let control = self.control_client().await?;
+        let mut request = control.escalate_ask_request();
         request.get().set_request_id(request_id);
         if let Some(to) = to {
             request.get().set_to(to.as_bytes());
@@ -1373,7 +1932,8 @@ impl KernelHandle {
         context_id: ContextId,
         client_label: &str,
     ) -> Result<ReplSnapshot, RpcError> {
-        let mut request = self.kernel.repl_attach_request();
+        let console = self.console_client().await?;
+        let mut request = console.repl_attach_request();
         request.get().set_context_id(context_id.as_bytes());
         request.get().set_client_label(client_label);
         set_trace(request.get().init_trace());
@@ -1383,12 +1943,18 @@ impl KernelHandle {
 
     #[tracing::instrument(skip(self, code), name = "rpc_client.repl_exec")]
     pub async fn repl_exec(&self, repl_id: u64, code: &str) -> Result<ReplExecReply, RpcError> {
-        let mut request = self.kernel.repl_exec_request();
+        let console = self.console_client().await?;
+        let mut request = console.repl_exec_request();
         request.get().set_repl_id(repl_id);
         request.get().set_code(code);
         set_trace(request.get().init_trace());
         let response = request.send().promise.await?;
-        let r = response.get()?.get_reply()?;
+        let r = match response.get()?.get_outcome()?.which()? {
+            crate::console_capnp::repl_exec_outcome::Ok(r) => r?,
+            crate::console_capnp::repl_exec_outcome::Refused(r) => {
+                return Err(RpcError::Refused(refusal_from_capnp(r?)?));
+            }
+        };
         Ok(ReplExecReply {
             entry: read_repl_entry(r.get_entry()?)?,
             cwd: r.get_cwd()?.to_str()?.to_owned(),
@@ -1400,7 +1966,8 @@ impl KernelHandle {
 
     #[tracing::instrument(skip(self), name = "rpc_client.repl_interrupt")]
     pub async fn repl_interrupt(&self, repl_id: u64) -> Result<bool, RpcError> {
-        let mut request = self.kernel.repl_interrupt_request();
+        let console = self.console_client().await?;
+        let mut request = console.repl_interrupt_request();
         request.get().set_repl_id(repl_id);
         set_trace(request.get().init_trace());
         let response = request.send().promise.await?;
@@ -1409,7 +1976,8 @@ impl KernelHandle {
 
     #[tracing::instrument(skip(self), name = "rpc_client.repl_reset")]
     pub async fn repl_reset(&self, repl_id: u64) -> Result<ReplSnapshot, RpcError> {
-        let mut request = self.kernel.repl_reset_request();
+        let console = self.console_client().await?;
+        let mut request = console.repl_reset_request();
         request.get().set_repl_id(repl_id);
         set_trace(request.get().init_trace());
         let response = request.send().promise.await?;
@@ -1657,10 +2225,11 @@ impl KernelHandle {
         config: &crate::actor::PeerConfig,
         audio_tx: std::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>,
     ) -> Result<crate::actor::PeerAttachResult, RpcError> {
-        let commands_client: crate::kaijutsu_capnp::audio_node_commands::Client =
+        let commands_client: crate::audio_capnp::audio_node_commands::Client =
             capnp_rpc::new_client(AudioNodeCommandsImpl { tx: audio_tx });
 
-        let mut request = self.kernel.attach_audio_node_request();
+        let audio = self.audio_client().await?;
+        let mut request = audio.attach_audio_node_request();
         {
             let mut p = request.get();
             p.set_node(&config.nick);
@@ -1770,7 +2339,8 @@ impl KernelHandle {
         context_id: ContextId,
         servers: &[ContextMcpServerDecl],
     ) -> Result<Result<Vec<String>, ContextMcpRefusal>, RpcError> {
-        let mut request = self.kernel.declare_context_mcp_servers_request();
+        let console = self.console_client().await?;
+        let mut request = console.declare_context_mcp_servers_request();
         request.get().set_context_id(context_id.as_bytes());
         {
             let mut list = request.get().init_servers(servers.len() as u32);
@@ -1836,6 +2406,73 @@ impl KernelHandle {
         argv: &[String],
         quiet: bool,
     ) -> Result<KjExecutionResult, RpcError> {
+        // Use `Console.executeKj` when this connection can open `kaijutsu-console`
+        // (live root `KeyRole::User`); fall back cleanly to `UiKernel.executeKj`
+        // for `Device` / `Agent` / `Unknown` sessions without console access.
+        let try_console = {
+            let m = self.mux.borrow();
+            !m.console_unavailable && (m.console.is_some() || m.ssh_session.is_some())
+        };
+        if try_console {
+            match self.console_client().await {
+                Ok(console) => {
+                    let mut request = console.execute_kj_request();
+                    request.get().set_context_id(context_id.as_bytes());
+                    {
+                        let mut wire_argv = request.get().init_argv(argv.len() as u32);
+                        for (i, arg) in argv.iter().enumerate() {
+                            wire_argv.set(i as u32, arg);
+                        }
+                    }
+                    set_trace(request.get().init_trace());
+                    request.get().set_quiet(quiet);
+                    let response = request.send().promise.await?;
+                    let result = match response.get()?.get_outcome()?.which()? {
+                        crate::console_capnp::execute_kj_outcome::Ok(ok) => ok,
+                        crate::console_capnp::execute_kj_outcome::Refused(r) => {
+                            return Err(RpcError::Refused(refusal_from_capnp(r?)?));
+                        }
+                    };
+                    let latch = if result.get_has_latch() {
+                        Some(KjLatch {
+                            command: result.get_latch_command()?.to_string()?,
+                            target: result.get_latch_target()?.to_string()?,
+                            message: result.get_latch_message()?.to_string()?,
+                        })
+                    } else {
+                        None
+                    };
+                    let data_text = result.get_data()?.to_str()?;
+                    let data = if data_text.is_empty() {
+                        None
+                    } else {
+                        match serde_json::from_str::<serde_json::Value>(data_text) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                log::error!("execute_kj: data did not parse as JSON: {e}");
+                                None
+                            }
+                        }
+                    };
+                    let command_block_id = if result.get_has_command_block_id() {
+                        Some(parse_block_id(&result.get_command_block_id()?)?)
+                    } else {
+                        None
+                    };
+                    return Ok(KjExecutionResult {
+                        exit_code: result.get_exit_code(),
+                        stdout: result.get_stdout()?.to_string()?,
+                        stderr: result.get_stderr()?.to_string()?,
+                        command_block_id,
+                        latch,
+                        data,
+                    });
+                }
+                Err(_) => {
+                    self.mux.borrow_mut().console_unavailable = true;
+                }
+            }
+        }
         let mut request = self.kernel.execute_kj_request();
         request.get().set_context_id(context_id.as_bytes());
         {
@@ -1853,8 +2490,8 @@ impl KernelHandle {
         request.get().set_quiet(quiet);
         let response = request.send().promise.await?;
         let result = match response.get()?.get_outcome()?.which()? {
-            crate::kaijutsu_capnp::execute_kj_outcome::Ok(ok) => ok,
-            crate::kaijutsu_capnp::execute_kj_outcome::Refused(r) => {
+            crate::ui_capnp::execute_kj_outcome::Ok(ok) => ok,
+            crate::ui_capnp::execute_kj_outcome::Refused(r) => {
                 return Err(RpcError::Refused(refusal_from_capnp(r?)?));
             }
         };
@@ -1978,8 +2615,8 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         match response.get()?.get_outcome()?.which()? {
-            crate::kaijutsu_capnp::edit_input_outcome::Ok(ack_version) => Ok(ack_version),
-            crate::kaijutsu_capnp::edit_input_outcome::Refused(r) => {
+            crate::ui_capnp::edit_input_outcome::Ok(ack_version) => Ok(ack_version),
+            crate::ui_capnp::edit_input_outcome::Refused(r) => {
                 Err(RpcError::Refused(refusal_from_capnp(r?)?))
             }
         }
@@ -2035,9 +2672,9 @@ impl KernelHandle {
         let mut request = self.kernel.submit_input_request();
         request.get().set_context_id(context_id.as_bytes());
         request.get().set_mode(if is_shell {
-            crate::kaijutsu_capnp::InputMode::Shell
+            crate::ui_capnp::InputMode::Shell
         } else {
-            crate::kaijutsu_capnp::InputMode::Chat
+            crate::ui_capnp::InputMode::Chat
         });
         if let Some(edge) = edge {
             let mut e = request.get().init_edge();
@@ -2060,10 +2697,10 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         match response.get()?.get_outcome()?.which()? {
-            crate::kaijutsu_capnp::submit_input_outcome::Ok(block_id) => Ok(SubmitResult {
+            crate::ui_capnp::submit_input_outcome::Ok(block_id) => Ok(SubmitResult {
                 block_id: parse_block_id(&block_id?)?,
             }),
-            crate::kaijutsu_capnp::submit_input_outcome::Refused(r) => {
+            crate::ui_capnp::submit_input_outcome::Refused(r) => {
                 Err(RpcError::Refused(refusal_from_capnp(r?)?))
             }
         }
@@ -2078,7 +2715,8 @@ impl KernelHandle {
         mime: &str,
         payload: &[u8],
     ) -> Result<BlockId, RpcError> {
-        let mut request = self.kernel.commit_capture_request();
+        let audio = self.audio_client().await?;
+        let mut request = audio.commit_capture_request();
         request.get().set_context_id(context_id.as_bytes());
         request.get().set_mime(mime);
         request.get().set_payload(payload);
@@ -2091,10 +2729,10 @@ impl KernelHandle {
         }
         let response = request.send().promise.await?;
         match response.get()?.get_outcome()?.which()? {
-            crate::kaijutsu_capnp::commit_capture_outcome::Ok(block_id) => {
+            crate::audio_capnp::commit_capture_outcome::Ok(block_id) => {
                 parse_block_id(&block_id?).map_err(RpcError::from)
             }
-            crate::kaijutsu_capnp::commit_capture_outcome::Refused(r) => {
+            crate::audio_capnp::commit_capture_outcome::Refused(r) => {
                 Err(RpcError::Refused(refusal_from_capnp(r?)?))
             }
         }
@@ -2110,7 +2748,8 @@ impl KernelHandle {
         epoch_ns: u64,
         source: &str,
     ) -> Result<(), RpcError> {
-        let mut request = self.kernel.report_clock_estimate_request();
+        let audio = self.audio_client().await?;
+        let mut request = audio.report_clock_estimate_request();
         request.get().set_context_id(context_id.as_bytes());
         request.get().set_beat(beat);
         request.get().set_tempo_bps(tempo_bps);
@@ -2137,7 +2776,8 @@ impl KernelHandle {
         epoch_ns: u64,
         sink_host: &str,
     ) -> Result<(), RpcError> {
-        let mut request = self.kernel.report_midi_presence_request();
+        let audio = self.audio_client().await?;
+        let mut request = audio.report_midi_presence_request();
         {
             let mut p = request.get();
             p.set_device(device);
@@ -2173,7 +2813,8 @@ impl KernelHandle {
         observed_epoch_ns: u64,
         report: &[u8],
     ) -> Result<(), RpcError> {
-        let mut request = self.kernel.report_audio_inventory_request();
+        let audio = self.audio_client().await?;
+        let mut request = audio.report_audio_inventory_request();
         {
             let mut p = request.get();
             p.set_node(node);
@@ -2322,12 +2963,12 @@ pub struct FileAttr {
 
 /// Parse a capnp `FileAttr` reader into the owned client type.
 fn parse_file_attr(
-    reader: crate::kaijutsu_capnp::file_attr::Reader<'_>,
+    reader: crate::ui_capnp::file_attr::Reader<'_>,
 ) -> Result<FileAttr, RpcError> {
     let kind = match reader.get_kind()? {
-        crate::kaijutsu_capnp::FileType::File => VfsFileType::File,
-        crate::kaijutsu_capnp::FileType::Directory => VfsFileType::Directory,
-        crate::kaijutsu_capnp::FileType::Symlink => VfsFileType::Symlink,
+        crate::ui_capnp::FileType::File => VfsFileType::File,
+        crate::ui_capnp::FileType::Directory => VfsFileType::Directory,
+        crate::ui_capnp::FileType::Symlink => VfsFileType::Symlink,
     };
     Ok(FileAttr {
         size: reader.get_size(),
@@ -2375,13 +3016,13 @@ pub struct SnapshotResult {
 /// Recursively parse a capnp `SnapshotNode` reader into the owned client
 /// type.
 fn parse_snapshot_node(
-    reader: crate::kaijutsu_capnp::snapshot_node::Reader<'_>,
+    reader: crate::ui_capnp::snapshot_node::Reader<'_>,
 ) -> Result<SnapshotNode, RpcError> {
     let name = reader.get_name()?.to_string()?;
     let kind = match reader.get_kind()? {
-        crate::kaijutsu_capnp::FileType::File => VfsFileType::File,
-        crate::kaijutsu_capnp::FileType::Directory => VfsFileType::Directory,
-        crate::kaijutsu_capnp::FileType::Symlink => VfsFileType::Symlink,
+        crate::ui_capnp::FileType::File => VfsFileType::File,
+        crate::ui_capnp::FileType::Directory => VfsFileType::Directory,
+        crate::ui_capnp::FileType::Symlink => VfsFileType::Symlink,
     };
     let mut children = Vec::new();
     for child in reader.get_children()?.iter() {
@@ -2404,7 +3045,7 @@ fn parse_snapshot_node(
 // Block query builders
 
 fn set_block_query_builder(
-    mut builder: crate::kaijutsu_capnp::block_query::Builder<'_>,
+    mut builder: crate::ui_capnp::block_query::Builder<'_>,
     query: &BlockQuery,
 ) {
     match query {
@@ -2424,7 +3065,7 @@ fn set_block_query_builder(
 }
 
 fn set_block_filter_builder(
-    mut builder: crate::kaijutsu_capnp::block_filter::Builder<'_>,
+    mut builder: crate::ui_capnp::block_filter::Builder<'_>,
     filter: &BlockFilter,
 ) {
     if !filter.kinds.is_empty() {
@@ -2464,7 +3105,7 @@ fn set_block_filter_builder(
 }
 
 fn set_block_event_filter_builder(
-    builder: &mut crate::kaijutsu_capnp::block_event_filter::Builder<'_>,
+    builder: &mut crate::ui_capnp::block_event_filter::Builder<'_>,
     filter: &kaijutsu_types::BlockEventFilter,
 ) {
     if !filter.context_ids.is_empty() {
@@ -2519,7 +3160,7 @@ fn parse_kernel_id(data: &[u8]) -> Result<KernelId, RpcError> {
 
 /// Helper to parse ContextInfo from Cap'n Proto ContextHandleInfo.
 fn parse_context_info(
-    reader: &crate::kaijutsu_capnp::context_handle_info::Reader<'_>,
+    reader: &crate::ui_capnp::context_handle_info::Reader<'_>,
 ) -> Result<ContextInfo, RpcError> {
     let id = parse_context_id(reader.get_id()?)?;
     let label = reader.get_label()?.to_string()?;
@@ -2779,7 +3420,7 @@ fn parse_context_info(
 
 /// Helper to parse a TrackInfo from Cap'n Proto.
 fn parse_track_info(
-    reader: &crate::kaijutsu_capnp::track_info::Reader<'_>,
+    reader: &crate::common_capnp::track_info::Reader<'_>,
 ) -> Result<TrackInfo, RpcError> {
     let score_context_id = ContextId::try_from_slice(reader.get_score_context_id()?)
         .ok_or_else(|| RpcError::Other("invalid score context id in TrackInfo".into()))?;
@@ -2808,7 +3449,7 @@ fn parse_track_info(
 /// Parse a `PeerInfo` from Cap'n Proto — shared by `list_peers` decode and
 /// the roundtrip test below.
 fn parse_peer_info(
-    reader: &crate::kaijutsu_capnp::peer_info::Reader<'_>,
+    reader: &crate::common_capnp::peer_info::Reader<'_>,
 ) -> Result<PeerInfo, RpcError> {
     Ok(PeerInfo {
         nick: reader.get_nick()?.to_string()?,
@@ -2881,7 +3522,7 @@ pub struct ReplExecReply {
     pub host_suspend: bool,
 }
 
-fn read_repl_entry(r: crate::kaijutsu_capnp::repl_entry::Reader<'_>) -> Result<ReplEntry, RpcError> {
+fn read_repl_entry(r: crate::console_capnp::repl_entry::Reader<'_>) -> Result<ReplEntry, RpcError> {
     let data = r.get_data_json()?.to_str()?;
     Ok(ReplEntry {
         id: r.get_id(),
@@ -2895,14 +3536,14 @@ fn read_repl_entry(r: crate::kaijutsu_capnp::repl_entry::Reader<'_>) -> Result<R
 }
 
 fn read_repl_jobs(
-    list: capnp::struct_list::Reader<'_, crate::kaijutsu_capnp::repl_job_info::Owned>,
+    list: capnp::struct_list::Reader<'_, crate::console_capnp::repl_job_info::Owned>,
 ) -> Result<Vec<ReplJobInfo>, RpcError> {
     let mut out = Vec::with_capacity(list.len() as usize);
     for r in list.iter() {
         let kind = match r.get_kind()? {
-            crate::kaijutsu_capnp::ReplJobKind::Client => ReplJobKind::Client,
-            crate::kaijutsu_capnp::ReplJobKind::Kaish => ReplJobKind::Kaish,
-            crate::kaijutsu_capnp::ReplJobKind::Editor => ReplJobKind::Editor,
+            crate::console_capnp::ReplJobKind::Client => ReplJobKind::Client,
+            crate::console_capnp::ReplJobKind::Kaish => ReplJobKind::Kaish,
+            crate::console_capnp::ReplJobKind::Editor => ReplJobKind::Editor,
         };
         out.push(ReplJobInfo {
             id: r.get_id(),
@@ -2916,7 +3557,7 @@ fn read_repl_jobs(
 }
 
 fn read_repl_snapshot(
-    r: crate::kaijutsu_capnp::repl_snapshot::Reader<'_>,
+    r: crate::console_capnp::repl_snapshot::Reader<'_>,
 ) -> Result<ReplSnapshot, RpcError> {
     let context_id = ContextId::try_from_slice(r.get_context_id()?)
         .ok_or_else(|| RpcError::ServerError("invalid context_id in ReplSnapshot".into()))?;
@@ -2989,7 +3630,7 @@ pub struct EditorKeysReply {
 }
 
 fn set_register_write(
-    mut b: crate::kaijutsu_capnp::register_write::Builder<'_>,
+    mut b: crate::ui_capnp::register_write::Builder<'_>,
     write: &kaijutsu_types::editor::RegisterWrite,
 ) {
     use kaijutsu_types::editor::RegisterWriteKind;
@@ -3004,9 +3645,9 @@ fn set_register_write(
 
 /// A pushed register write. A named write names one character.
 pub(crate) fn parse_register_write(
-    r: crate::kaijutsu_capnp::register_write::Reader<'_>,
+    r: crate::ui_capnp::register_write::Reader<'_>,
 ) -> Result<kaijutsu_types::editor::RegisterWrite, RpcError> {
-    use crate::kaijutsu_capnp::register_write::Which;
+    use crate::ui_capnp::register_write::Which;
     use kaijutsu_types::editor::RegisterWriteKind;
     let kind = match r.which().map_err(|e| RpcError::ServerError(format!("register write: {e}")))? {
         Which::Yank(()) => RegisterWriteKind::Yank,
@@ -3030,7 +3671,7 @@ pub(crate) fn parse_register_write(
 /// The `yank` of an `editorKeys` reply: `None` when the field is unset, which
 /// is how a kernel that predates it answers too.
 fn parse_editor_yank(
-    r: &crate::kaijutsu_capnp::kernel::editor_keys_results::Reader<'_>,
+    r: &crate::ui_capnp::ui_kernel::editor_keys_results::Reader<'_>,
 ) -> Result<Option<EditorYank>, RpcError> {
     if !r.has_yank() {
         return Ok(None);
@@ -3042,7 +3683,7 @@ fn parse_editor_yank(
 /// Parse a capnp `EditorState` reader into the client struct. Shared by the
 /// `editor_*` RPC methods and the `EditorEvents` push forwarder.
 pub(crate) fn parse_editor_state(
-    r: crate::kaijutsu_capnp::editor_state::Reader<'_>,
+    r: crate::ui_capnp::editor_state::Reader<'_>,
 ) -> Result<EditorState, RpcError> {
     let mode = r.get_mode()?.to_string()?;
     let command_line = r.get_command_line()?.to_string()?;
@@ -3076,7 +3717,7 @@ pub(crate) fn parse_editor_state(
 
 /// Parse a capnp `EditorSelection` into the shared selection type.
 fn parse_editor_selection(
-    r: crate::kaijutsu_capnp::editor_selection::Reader<'_>,
+    r: crate::ui_capnp::editor_selection::Reader<'_>,
 ) -> Result<kaijutsu_types::editor::EditorSelection, RpcError> {
     use kaijutsu_types::editor::EditorSelection;
     let shape = r.get_shape()?.into();
@@ -3099,7 +3740,7 @@ pub struct ToolSchema {
 
 /// Read a gate/capability verdict off the wire.
 fn refusal_from_capnp(
-    r: crate::kaijutsu_capnp::refusal::Reader<'_>,
+    r: crate::common_capnp::refusal::Reader<'_>,
 ) -> Result<kaijutsu_types::Refusal, RpcError> {
     use kaijutsu_types::{AskRef, Refusal};
 
@@ -3144,7 +3785,7 @@ pub struct AskListing {
 /// The ledger's reply to an answer or reassignment.
 pub type AskAnswer = Result<kaijutsu_types::AskAnswered, kaijutsu_types::AskAnswerFailure>;
 
-fn set_trace(mut trace: crate::kaijutsu_capnp::trace_context::Builder<'_>) {
+fn set_trace(mut trace: crate::common_capnp::trace_context::Builder<'_>) {
     let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
     trace.set_traceparent(&traceparent);
     trace.set_tracestate(&tracestate);
@@ -3194,11 +3835,11 @@ struct AudioNodeCommandsImpl {
     tx: std::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>,
 }
 
-impl crate::kaijutsu_capnp::audio_node_commands::Server for AudioNodeCommandsImpl {
+impl crate::audio_capnp::audio_node_commands::Server for AudioNodeCommandsImpl {
     async fn request(
         self: capnp::capability::Rc<Self>,
-        params: crate::kaijutsu_capnp::audio_node_commands::RequestParams,
-        mut results: crate::kaijutsu_capnp::audio_node_commands::RequestResults,
+        params: crate::audio_capnp::audio_node_commands::RequestParams,
+        mut results: crate::audio_capnp::audio_node_commands::RequestResults,
     ) -> Result<(), capnp::Error> {
         let action = params
             .get()?
@@ -3251,9 +3892,13 @@ mod tests {
 
     /// A kernel that implements no method, as a kernel from before console
     /// assist: every call answers `Unimplemented`.
-    struct EmptyKernel;
+    pub(super) struct EmptyKernel;
 
-    impl crate::kaijutsu_capnp::kernel::Server for EmptyKernel {}
+    impl crate::ui_capnp::ui_kernel::Server for EmptyKernel {}
+
+    struct EmptyConsole;
+
+    impl crate::console_capnp::console::Server for EmptyConsole {}
 
     fn run_local<F: std::future::Future<Output = ()>>(f: F) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -3264,7 +3909,7 @@ mod tests {
     fn a_kernel_without_console_assist_is_unavailable_old_kernel() {
         use crate::console_assist::{AssistCallError, Unavailable};
         run_local(async {
-            let kernel = KernelHandle { kernel: capnp_rpc::new_client(EmptyKernel) };
+            let kernel = KernelHandle::for_console_test(capnp_rpc::new_client(EmptyConsole));
             let console = kaijutsu_types::ContextId::new();
             let old = |what: &str, error: AssistCallError| {
                 assert!(
@@ -3282,21 +3927,17 @@ mod tests {
     #[test]
     fn an_undecodable_assist_answer_is_unavailable_unknown_not_a_transport_error() {
         use crate::console_assist::{AssistCallError, Unavailable};
-        use crate::kaijutsu_capnp::{console_assist_state, kernel};
-        // A newer kernel's state names a union variant this client lacks. The
-        // state is written valid, then its discriminant (the u16 at byte 2 of
-        // the data section, after the 8-byte segment table and the 8-byte
-        // root pointer) is overwritten with an ordinal beyond the schema.
+        use crate::console_capnp::{console, console_assist_state};
         let mut message = MessageBuilder::new_default();
         message.init_root::<console_assist_state::Builder>().set_idle("model");
         let mut bytes = capnp::serialize::write_message_to_words(&message);
         bytes[18..20].copy_from_slice(&99u16.to_le_bytes());
-        struct FutureKernel(Vec<u8>);
-        impl kernel::Server for FutureKernel {
-            fn console_assist_status(
+        struct FutureConsole(Vec<u8>);
+        impl console::Server for FutureConsole {
+            fn assist_status(
                 self: std::rc::Rc<Self>,
-                _: kernel::ConsoleAssistStatusParams,
-                mut results: kernel::ConsoleAssistStatusResults,
+                _: console::AssistStatusParams,
+                mut results: console::AssistStatusResults,
             ) -> impl std::future::Future<Output = Result<(), capnp::Error>> + 'static {
                 let message = capnp::serialize::read_message_from_flat_slice(
                     &mut &self.0[..],
@@ -3309,7 +3950,7 @@ mod tests {
             }
         }
         run_local(async {
-            let kernel = KernelHandle { kernel: capnp_rpc::new_client(FutureKernel(bytes)) };
+            let kernel = KernelHandle::for_console_test(capnp_rpc::new_client(FutureConsole(bytes)));
             let error = kernel.console_assist_status(kaijutsu_types::ContextId::new()).await.unwrap_err();
             assert!(matches!(error, AssistCallError::Unavailable(Unavailable::Unknown)), "got {error:?}");
         });
@@ -3319,9 +3960,9 @@ mod tests {
     fn parse_file_attr_round_trip_carries_generation() {
         let mut message = MessageBuilder::new_default();
         {
-            let mut builder = message.init_root::<crate::kaijutsu_capnp::file_attr::Builder>();
+            let mut builder = message.init_root::<crate::ui_capnp::file_attr::Builder>();
             builder.set_size(1234);
-            builder.set_kind(crate::kaijutsu_capnp::FileType::Directory);
+            builder.set_kind(crate::ui_capnp::FileType::Directory);
             builder.set_perm(0o755);
             builder.set_mtime_secs(1_700_000_000);
             builder.set_mtime_nanos(42);
@@ -3329,7 +3970,7 @@ mod tests {
             builder.set_generation(7);
         }
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::file_attr::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::file_attr::Reader>()
             .unwrap();
         let attr = parse_file_attr(reader).expect("parse_file_attr");
 
@@ -3351,7 +3992,7 @@ mod tests {
     fn pinned_slot_distinguishes_zero_from_an_absent_wire_field() {
         for slot in [None, Some(0), Some(9)] {
             let mut message = MessageBuilder::new_default();
-            let mut builder = message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            let mut builder = message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
             builder.set_id(&[7u8; 16]);
             if let Some(digit) = slot {
                 builder.set_pinned_slot(digit as i8);
@@ -3364,11 +4005,11 @@ mod tests {
     fn test_parse_context_info_last_activity_at_roundtrip() {
         let mut message = MessageBuilder::new_default();
         let mut builder =
-            message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder.set_id(&[7u8; 16]);
         builder.set_last_activity_at(1234);
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed = parse_context_info(&reader).unwrap();
         assert_eq!(parsed.last_activity_at, Some(1234));
@@ -3376,10 +4017,10 @@ mod tests {
         // Unset (default 0) must normalize to None, not Some(0).
         let mut message2 = MessageBuilder::new_default();
         let mut builder2 =
-            message2.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message2.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder2.set_id(&[7u8; 16]);
         let reader2 = message2
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed2 = parse_context_info(&reader2).unwrap();
         assert_eq!(parsed2.last_activity_at, None);
@@ -3393,10 +4034,10 @@ mod tests {
         // default (-1.0) must decode as None, never Some(0.0).
         let mut message = MessageBuilder::new_default();
         let mut builder =
-            message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder.set_id(&[9u8; 16]);
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed = parse_context_info(&reader).unwrap();
         assert_eq!(parsed.context_window, None);
@@ -3410,12 +4051,12 @@ mod tests {
         // survive intact.
         let mut message2 = MessageBuilder::new_default();
         let mut builder2 =
-            message2.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message2.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder2.set_id(&[9u8; 16]);
         builder2.set_context_window(200_000);
         builder2.set_context_used_pct(0.0);
         let reader2 = message2
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed2 = parse_context_info(&reader2).unwrap();
         assert_eq!(parsed2.context_window, Some(200_000));
@@ -3428,13 +4069,13 @@ mod tests {
         // A real mid-range usage value round-trips exactly too.
         let mut message3 = MessageBuilder::new_default();
         let mut builder3 =
-            message3.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message3.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder3.set_id(&[9u8; 16]);
         builder3.set_context_window(200_000);
         builder3.set_context_used_tokens(50_000);
         builder3.set_context_used_pct(25.0);
         let reader3 = message3
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed3 = parse_context_info(&reader3).unwrap();
         assert_eq!(parsed3.context_window, Some(200_000));
@@ -3447,10 +4088,10 @@ mod tests {
         // Unset: an old server, or a context that never completed a call.
         let mut message = MessageBuilder::new_default();
         let mut builder =
-            message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder.set_id(&[11u8; 16]);
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed = parse_context_info(&reader).unwrap();
         assert_eq!(parsed.last_call_at, None);
@@ -3463,7 +4104,7 @@ mod tests {
         // Set: a completed Claude call with an Extended-TTL breakpoint.
         let mut message2 = MessageBuilder::new_default();
         let mut builder2 =
-            message2.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message2.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder2.set_id(&[11u8; 16]);
         builder2.set_last_call_at(1_725_000_000_000);
         builder2.set_cache_read_tokens(800);
@@ -3471,7 +4112,7 @@ mod tests {
         builder2.set_cache_ttl_secs(3600);
         builder2.set_input_tokens(40_000);
         let reader2 = message2
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed2 = parse_context_info(&reader2).unwrap();
         assert_eq!(parsed2.last_call_at, Some(1_725_000_000_000));
@@ -3488,13 +4129,13 @@ mod tests {
     fn test_parse_context_info_cost_roundtrip() {
         let parse = |micros: u64, priced: u64, unpriced: u64| {
             let mut message = MessageBuilder::new_default();
-            let mut builder = message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            let mut builder = message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
             builder.set_id(&[12u8; 16]);
             builder.set_cost_micros(micros);
             builder.set_cost_priced_calls(priced);
             builder.set_cost_unpriced_calls(unpriced);
             let reader = message
-                .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+                .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
                 .unwrap();
             parse_context_info(&reader).unwrap().cost
         };
@@ -3511,10 +4152,10 @@ mod tests {
         // decode as the honest "none" sentinel.
         let mut message = MessageBuilder::new_default();
         let mut builder =
-            message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder.set_id(&[11u8; 16]);
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed = parse_context_info(&reader).unwrap();
         assert_eq!(parsed.background_running_count, 0);
@@ -3529,12 +4170,12 @@ mod tests {
         // Two still running, anchored on the oldest one's start time.
         let mut message2 = MessageBuilder::new_default();
         let mut builder2 =
-            message2.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message2.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder2.set_id(&[11u8; 16]);
         builder2.set_background_running_count(2);
         builder2.set_background_oldest_running_started_at(1_000);
         let reader2 = message2
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed2 = parse_context_info(&reader2).unwrap();
         assert_eq!(parsed2.background_running_count, 2);
@@ -3545,13 +4186,13 @@ mod tests {
         // confused with "killed"/"no exit code" (-1).
         let mut message3 = MessageBuilder::new_default();
         let mut builder3 =
-            message3.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message3.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder3.set_id(&[11u8; 16]);
         builder3.set_background_last_finished_at(5_000);
         builder3.set_background_last_finished_status("exited");
         builder3.set_background_last_exit_code(0);
         let reader3 = message3
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed3 = parse_context_info(&reader3).unwrap();
         assert_eq!(parsed3.background_last_finished_at, Some(5_000));
@@ -3566,13 +4207,13 @@ mod tests {
         // a fabricated 0 or the -1 wire sentinel leaking through.
         let mut message4 = MessageBuilder::new_default();
         let mut builder4 =
-            message4.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message4.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder4.set_id(&[11u8; 16]);
         builder4.set_background_last_finished_at(6_000);
         builder4.set_background_last_finished_status("killed");
         builder4.set_background_last_exit_code(-1);
         let reader4 = message4
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed4 = parse_context_info(&reader4).unwrap();
         assert_eq!(parsed4.background_last_finished_status, Some("killed".to_string()));
@@ -3583,11 +4224,11 @@ mod tests {
     fn test_parse_context_info_track_id_roundtrip() {
         let mut message = MessageBuilder::new_default();
         let mut builder =
-            message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder.set_id(&[7u8; 16]);
         builder.set_track_id("bass");
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed = parse_context_info(&reader).unwrap();
         assert_eq!(parsed.track_id.as_deref(), Some("bass"));
@@ -3595,10 +4236,10 @@ mod tests {
         // Unset (old wire / unattached) must normalize to None.
         let mut message2 = MessageBuilder::new_default();
         let mut builder2 =
-            message2.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+            message2.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder2.set_id(&[7u8; 16]);
         let reader2 = message2
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let parsed2 = parse_context_info(&reader2).unwrap();
         assert_eq!(parsed2.track_id, None);
@@ -3609,7 +4250,7 @@ mod tests {
     #[test]
     fn test_parse_track_info_roundtrip() {
         let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::track_info::Builder>();
+        let mut builder = message.init_root::<crate::common_capnp::track_info::Builder>();
         builder.set_id("bass");
         builder.set_score_context_id(&[3u8; 16]);
         builder.set_playing(true);
@@ -3625,7 +4266,7 @@ mod tests {
             att.set(1, &[2u8; 16]);
         }
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::track_info::Reader>()
+            .get_root_as_reader::<crate::common_capnp::track_info::Reader>()
             .unwrap();
         let parsed = parse_track_info(&reader).unwrap();
         assert_eq!(parsed.id, "bass");
@@ -3646,12 +4287,12 @@ mod tests {
     #[test]
     fn test_parse_peer_info_roundtrip() {
         let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::peer_info::Builder>();
+        let mut builder = message.init_root::<crate::common_capnp::peer_info::Builder>();
         builder.set_nick("mcp/toad");
         builder.set_attached_at(1_754_800_000_000);
 
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::peer_info::Reader>()
+            .get_root_as_reader::<crate::common_capnp::peer_info::Reader>()
             .unwrap();
         let parsed = parse_peer_info(&reader).unwrap();
 
@@ -3662,16 +4303,16 @@ mod tests {
     #[test]
     fn test_parse_context_info_hud_roundtrip() {
         let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+        let mut builder = message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder.set_id(&[7u8; 16]);
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let empty = parse_context_info(&reader).unwrap();
         assert_eq!(empty.hud, kaijutsu_types::ContextHud::default());
 
         let mut message = MessageBuilder::new_default();
-        let mut builder = message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
+        let mut builder = message.init_root::<crate::ui_capnp::context_handle_info::Builder>();
         builder.set_id(&[8u8; 16]);
         builder.set_model_effort("none");
         builder.set_turn_in_flight(true);
@@ -3691,7 +4332,7 @@ mod tests {
         builder.set_council_ttft_ms(140);
         builder.set_council_entropy("▂▃▅▂");
         let reader = message
-            .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
+            .get_root_as_reader::<crate::ui_capnp::context_handle_info::Reader>()
             .unwrap();
         let full = parse_context_info(&reader).unwrap();
         assert_eq!(full.hud.model_effort.as_deref(), Some("none"));

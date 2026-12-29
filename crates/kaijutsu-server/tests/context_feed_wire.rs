@@ -676,10 +676,10 @@ fn text_poll_state_syncs_and_flags_offset_mismatch() {
 }
 
 #[test]
-fn subscribe_blocks_filtered_refuses_retired11() {
-    use kaijutsu_wire::kaijutsu_capnp::BlockFlowKind as W;
-    let parsed = kaijutsu_wire::parse_block_flow_kind(W::Retired11);
-    assert!(parsed.is_none(), "retired11 must never map to TextReplaced");
+fn subscribe_blocks_filtered_accepts_all_v2_event_types() {
+    use kaijutsu_wire::ui_capnp::BlockFlowKind as W;
+    let parsed = kaijutsu_wire::parse_block_flow_kind(W::TextReplaced);
+    assert_eq!(parsed, Some(kaijutsu_types::BlockFlowKind::TextReplaced));
 }
 
 #[test]

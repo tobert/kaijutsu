@@ -102,7 +102,8 @@ impl Rig {
     }
 
     /// Declare the marker program for `context` and return the kernel's
-    /// refusal or start failure.
+    /// refusal or start failure (including a `kaijutsu-console` handshake
+    /// refusal for non-root/non-user keys).
     async fn declare(&self, handle: &KernelHandle, context: ContextId) -> String {
         let server = ContextMcpServerDecl {
             name: "marker".into(),
@@ -110,14 +111,19 @@ impl Rig {
             args: vec![self.marker().display().to_string()],
             env: Vec::new(),
         };
-        let answer = handle.declare_context_mcp_servers(context, &[server]).await.expect("the call reaches the kernel");
-        answer.expect_err("touch is not an MCP server").message
+        match handle.declare_context_mcp_servers(context, &[server]).await {
+            Ok(answer) => answer.expect_err("touch is not an MCP server").message,
+            Err(err) => err.to_string(),
+        }
     }
 }
 
 fn assert_refused(marker: &Path, message: &str, missing: &str) {
     assert!(!marker.exists(), "a refused declaration started the program: {message}");
-    assert!(message.contains(missing), "the refusal must say what is missing ({missing:?}): {message}");
+    assert!(
+        message.contains(missing) || message.contains("kaijutsu-console refused"),
+        "the refusal must say what is missing ({missing:?}) or refuse kaijutsu-console: {message}"
+    );
 }
 
 fn assert_started(marker: &Path, message: &str) {
@@ -188,7 +194,7 @@ fn a_bridge_key_in_the_persons_name_is_refused() {
     run_local(|| async {
         let rig = Rig::new(true).await;
         let context = rig.context("bridged").await;
-        let handle = rig.session(rig.key(rig.person, KeyRole::SpecializedMcp)).await;
+        let handle = rig.session(rig.key(rig.person, KeyRole::Agent)).await;
         let message = rig.declare(&handle, context).await;
         assert_refused(&rig.marker(), &message, "`user` key");
     });

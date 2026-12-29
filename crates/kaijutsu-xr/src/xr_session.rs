@@ -22,7 +22,6 @@ use openxr as xr;
 use crate::avatar::{BuddyActivity, EnsembleCandidate, GpuRoster, PlacedBuddy, build_horizon_roster};
 use crate::bubbles::{BubbleCard, render_bubble_svg};
 use crate::distance;
-use crate::gate::{AgentGate, CALM_SECS_DEFAULT};
 use crate::input::{PadButton, XrAction, map_gamepad_button, parse_control_line};
 use crate::live::{self, LiveConfig, LiveEvent};
 use crate::pose::{Quat, corner_rays, recenter_gaze, recenter_yaw};
@@ -816,11 +815,14 @@ pub fn run(opts: RunOptions) -> Result<()> {
         reqs.max_api_version_supported
     );
 
-    let mut gate = AgentGate::new();
     let mut voice = XrVoice::new(opts.voice_backend, None);
     let mut dist_step: u8 = opts.initial_dist.clamp(1, 9);
     let mut bpm = opts.bpm.clamp(30.0, 300.0);
-    let mut calm_active = false;
+    let mut cmd_gate = crate::xr_cmd::HeadsetCommandGate::new(kaijutsu_types::XrSceneState {
+        distance_step: dist_step,
+        bpm: bpm.round() as u16,
+        ..kaijutsu_types::XrSceneState::default()
+    });
     let mut local_beat = LocalBeat::new(BeatRef::new(0.0, bpm / 60.0), Instant::now());
     let mut beat_offset: f64 = 0.0;
     let mut live_locked = false;
@@ -1194,11 +1196,11 @@ pub fn run(opts: RunOptions) -> Result<()> {
             let frame_now = Instant::now();
             last_frame = frame_now;
             react_flash = (react_flash - dt * 2.5).max(0.0);
-            if calm_active && gate.held_for(now) <= 0.0 {
-                calm_active = false;
+            if cmd_gate.expire_calm_if_elapsed(now) {
                 eprintln!("calm: expired");
             }
 
+            let mut actions = Vec::new();
             // Drain live kernel events without blocking the frame loop.
             if let Some(rx) = live_rx.as_ref() {
                 while let Ok(ev) = rx.try_recv() {
@@ -1276,6 +1278,118 @@ pub fn run(opts: RunOptions) -> Result<()> {
                                 Err(e) => eprintln!("bubble raster failed: {e:#}"),
                             }
                         }
+                        LiveEvent::Inspect { reply } => {
+                            cmd_gate.set_local_dist(dist_step);
+                            cmd_gate.set_local_bpm(bpm.round() as u16);
+                            cmd_gate.set_local_recording(recorder.is_some());
+                            cmd_gate.set_local_mic_open(voice.is_mic_open());
+                            let _ = reply.send(cmd_gate.inspect(now));
+                        }
+                        LiveEvent::Command {
+                            cue_id,
+                            command,
+                            reply,
+                        } => {
+                            cmd_gate.set_local_dist(dist_step);
+                            cmd_gate.set_local_bpm(bpm.round() as u16);
+                            cmd_gate.set_local_recording(recorder.is_some());
+                            cmd_gate.set_local_mic_open(voice.is_mic_open());
+                            let (outcome_reply, forwarded) = cmd_gate.apply_remote(now, &command);
+                            if let Some(accepted) = forwarded {
+                                match crate::xr_cmd::from_wire_command(&accepted) {
+                                    Ok(crate::xr_cmd::XrCommand::Action(
+                                        XrAction::SetCalm(true),
+                                    )) => {
+                                        voice.on_calm();
+                                        eprintln!("xr-cmd ({cue_id}): remote calm");
+                                    }
+                                    Ok(crate::xr_cmd::XrCommand::Action(
+                                        XrAction::SetCalm(false),
+                                    )) => {
+                                        eprintln!("xr-cmd ({cue_id}): remote resume");
+                                    }
+                                    Ok(crate::xr_cmd::XrCommand::Action(XrAction::ToggleCalm)) => {
+                                        if cmd_gate.is_calm(now) {
+                                            voice.on_calm();
+                                        }
+                                        eprintln!(
+                                            "xr-cmd ({cue_id}): remote calm={}",
+                                            cmd_gate.is_calm(now)
+                                        );
+                                    }
+                                    Ok(crate::xr_cmd::XrCommand::Action(action)) => {
+                                        actions.push(action);
+                                    }
+                                    Ok(crate::xr_cmd::XrCommand::ToggleRecord { .. }) => {
+                                        actions.push(XrAction::ToggleRecord);
+                                    }
+                                    Ok(crate::xr_cmd::XrCommand::Whisper { target, text }) => {
+                                        let card = BubbleCard::whisper(target, text);
+                                        if let Ok(raster) = rasterize_bubble(&card, &fontdb) {
+                                            device.wait_for_fences(&[fence], true, u64::MAX)?;
+                                            let new_btex = GpuScoreTexture::upload(
+                                                &vk_instance, phys, &device, queue, pool, &raster,
+                                            )?;
+                                            write_descriptor(
+                                                &device,
+                                                desc_set,
+                                                score_tex.view,
+                                                new_btex.view,
+                                                sampler,
+                                                roster_buf,
+                                                roster_size,
+                                            );
+                                            let old_btex =
+                                                std::mem::replace(&mut bubble_tex, new_btex);
+                                            old_btex.destroy(&device);
+                                            bubble_active = true;
+                                            write_roster_header(
+                                                roster_ptr,
+                                                &current_roster,
+                                                bubble_active,
+                                                bubble_tex.aspect,
+                                            );
+                                        }
+                                        eprintln!("xr-cmd ({cue_id}): whisper -> {}", card.target);
+                                    }
+                                    Ok(crate::xr_cmd::XrCommand::Choices {
+                                        target,
+                                        prompt,
+                                        options,
+                                    }) => {
+                                        let card = BubbleCard::choices(target, prompt, options);
+                                        if let Ok(raster) = rasterize_bubble(&card, &fontdb) {
+                                            device.wait_for_fences(&[fence], true, u64::MAX)?;
+                                            let new_btex = GpuScoreTexture::upload(
+                                                &vk_instance, phys, &device, queue, pool, &raster,
+                                            )?;
+                                            write_descriptor(
+                                                &device,
+                                                desc_set,
+                                                score_tex.view,
+                                                new_btex.view,
+                                                sampler,
+                                                roster_buf,
+                                                roster_size,
+                                            );
+                                            let old_btex =
+                                                std::mem::replace(&mut bubble_tex, new_btex);
+                                            old_btex.destroy(&device);
+                                            bubble_active = true;
+                                            write_roster_header(
+                                                roster_ptr,
+                                                &current_roster,
+                                                bubble_active,
+                                                bubble_tex.aspect,
+                                            );
+                                        }
+                                        eprintln!("xr-cmd ({cue_id}): choices -> {}", card.target);
+                                    }
+                                    Err(e) => eprintln!("xr-cmd ({cue_id}) invalid: {e}"),
+                                }
+                            }
+                            let _ = reply.send(outcome_reply);
+                        }
                         LiveEvent::ScoreAbc { track_id, abc } => {
                             abc_source = abc;
                             if let Ok(parsed) = ScorePanel::from_abc(
@@ -1306,8 +1420,6 @@ pub fn run(opts: RunOptions) -> Result<()> {
                     }
                 }
             }
-
-            let mut actions = Vec::new();
             while let Ok(line) = line_rx.try_recv() {
                 match parse_control_line(&line) {
                     Ok(Some(action)) => actions.push(action),
@@ -1340,36 +1452,32 @@ pub fn run(opts: RunOptions) -> Result<()> {
                         eprintln!("recenter: gaze");
                     }
                     XrAction::ToggleCalm => {
-                        calm_active = !calm_active;
-                        if calm_active {
-                            gate.calm(now, CALM_SECS_DEFAULT);
+                        let enable = !cmd_gate.is_calm(now);
+                        cmd_gate.set_local_calm_hold(now, enable);
+                        if enable {
                             voice.on_calm();
-                        } else {
-                            gate.resume();
                         }
-                        eprintln!("calm: {calm_active}");
+                        eprintln!("calm: {enable}");
                     }
                     XrAction::SetCalm(enable) => {
-                        calm_active = enable;
+                        cmd_gate.set_local_calm_hold(now, enable);
                         if enable {
-                            gate.calm(now, CALM_SECS_DEFAULT);
                             voice.on_calm();
-                        } else {
-                            gate.resume();
                         }
-                        eprintln!("calm: {calm_active}");
+                        eprintln!("calm: {enable}");
                     }
                     XrAction::ToggleMic => {
-                        if calm_active {
+                        if cmd_gate.is_calm(now) {
                             eprintln!("mic: refused while calm is active");
                         } else {
                             let open = voice.toggle_mic();
+                            cmd_gate.set_local_mic_open(open);
                             eprintln!("mic: {}", if open { "open" } else { "closed (draft kept)" });
                         }
                     }
                     XrAction::SendDraft => {
                         // Do not enter `DraftPhase::Sending` offline or the draft wedges until discard.
-                        if calm_active {
+                        if cmd_gate.is_calm(now) {
                             eprintln!("draft send refused while calm is active");
                         } else {
                             eprintln!(
@@ -1413,19 +1521,23 @@ pub fn run(opts: RunOptions) -> Result<()> {
                     }
                     XrAction::PushCloser => {
                         dist_step = dist_step.saturating_sub(1).max(1);
+                        cmd_gate.set_local_dist(dist_step);
                         eprintln!("dist: {dist_step} ({:.2} m)", distance::metres(dist_step as f32));
                     }
                     XrAction::PushFarther => {
                         dist_step = (dist_step + 1).min(9);
+                        cmd_gate.set_local_dist(dist_step);
                         eprintln!("dist: {dist_step} ({:.2} m)", distance::metres(dist_step as f32));
                     }
                     XrAction::SetDist(n) => {
                         dist_step = n.clamp(1, 9);
+                        cmd_gate.set_local_dist(dist_step);
                         eprintln!("dist: {dist_step} ({:.2} m)", distance::metres(dist_step as f32));
                     }
                     XrAction::SetBpm(n) => {
                         let cur = local_beat.position(frame_now);
                         bpm = n as f64;
+                        cmd_gate.set_local_bpm(n);
                         local_beat = LocalBeat::new(BeatRef::new(cur, bpm / 60.0), frame_now);
                         live_locked = false;
                         eprintln!("bpm: {bpm:.0}");
@@ -1616,7 +1728,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
                 None => [0.0, 0.0, 0.0, 0.0],
             };
             let dist_m = distance::metres(dist_step as f32);
-            let calm_f = if calm_active || gate.held_for(now) > 0.0 {
+            let calm_f = if cmd_gate.is_calm(now) || cmd_gate.held_for(now) > 0.0 {
                 1.0
             } else {
                 0.0

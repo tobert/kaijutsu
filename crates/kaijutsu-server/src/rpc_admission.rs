@@ -64,86 +64,144 @@ pub struct RpcInventoryEntry {
     pub notes: &'static str,
 }
 
-/// Complete inventory of all 74 active RPC methods (`2 World + 67 Kernel + 5 Vfs`).
-/// Retired `World.retired1 @1` is excluded.
+/// Complete inventory of all active Protocol v2 RPC methods across every
+/// standalone subsystem schema (`ui.capnp`, `console.capnp`, `control.capnp`,
+/// `audio.capnp`, `video.capnp`, `xr.capnp`).
 pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
-    // World (2 active)
-    RpcInventoryEntry { interface: "World", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
-    RpcInventoryEntry { interface: "World", ordinal: 2, method: "bindKernel", tier: RpcTier::T0, returns_capability: Some("Kernel"), callback: None, notes: "enforces exact WIRE_VERSION" },
-    // Vfs (5 active)
+    // UiWorld (2 active)
+    RpcInventoryEntry { interface: "UiWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
+    RpcInventoryEntry { interface: "UiWorld", ordinal: 1, method: "bindUi", tier: RpcTier::T0, returns_capability: Some("UiKernel"), callback: None, notes: "enforces exact UI_WIRE_VERSION" },
+    // Vfs (5 active, on kaijutsu-ui)
     RpcInventoryEntry { interface: "Vfs", ordinal: 0, method: "read", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "admit_cas_read on /v/cas" },
     RpcInventoryEntry { interface: "Vfs", ordinal: 1, method: "write", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "live ConfigReach + OwnerUserKey (#21)" },
     RpcInventoryEntry { interface: "Vfs", ordinal: 2, method: "create", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "live ConfigReach + OwnerUserKey (#21)" },
     RpcInventoryEntry { interface: "Vfs", ordinal: 3, method: "snapshot", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "VFS snapshot" },
     RpcInventoryEntry { interface: "Vfs", ordinal: 4, method: "getattr", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "VFS metadata" },
-    // Kernel (67 active: @0..@66)
-    RpcInventoryEntry { interface: "Kernel", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 1, method: "shellExecute", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "FacadeReq::Shell" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 2, method: "vfs", tier: RpcTier::T0, returns_capability: Some("Vfs"), callback: None, notes: "returns Vfs capability" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 3, method: "getToolSchemas", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner (#8)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 4, method: "prompt", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::SubmitInput (#17)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 5, method: "listContexts", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "hidden_contexts filter" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 6, method: "joinContext", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read before join/heal (#7)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 7, method: "getContextId", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read on active context (#7)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 8, method: "getBlocks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read + conceal_blocks" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 9, method: "getContextVersion", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 10, method: "subscribeBlocksFiltered", tier: RpcTier::T1, returns_capability: None, callback: Some("BlockEvents"), notes: "per-event may_read + conceal; MIDI exchange requires T5 (#2)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 11, method: "subscribeContext", tier: RpcTier::T1, returns_capability: None, callback: Some("ContextObserver"), notes: "open + per-event may_read + conceal" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 12, method: "setBlockExcluded", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner + require_curatable (#13)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 13, method: "moveBlock", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner + require_curatable (#14)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 14, method: "interruptContext", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 15, method: "editInput", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::EditInput" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 16, method: "getInputState", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#5)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 17, method: "submitInput", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::SubmitInput (+ Shell facade if shell mode)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 18, method: "driftQueue", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "per-row may_read + target/owner/sender authz (#10)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 19, method: "driftCancel", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "per-row may_read + target/owner/sender authz (#10)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 20, method: "getConfig", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "canonical /config read" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 21, method: "attachPeer", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal from connection" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 22, method: "listPeers", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "live peer registry" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 23, method: "detachPeer", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal from connection" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 24, method: "editorOpen", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener-owned; live ConfigReach attached (#19)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 25, method: "editorKeys", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "pre-edit Capability::Editor + live ConfigReach (#19)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 26, method: "editorState", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "actor-checked" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 27, method: "editorSave", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener + ConfigReach" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 28, method: "editorQuit", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener-checked" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 29, method: "subscribeEditor", tier: RpcTier::T0, returns_capability: None, callback: Some("EditorEvents"), notes: "per-event principal filter (includes onEditorOpen)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 30, method: "setLastContext", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "keyed by (principal, clientId) (#9)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 31, method: "getClientView", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "keyed by (principal, clientId) (#9)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 32, method: "listTracks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "live beat tracks" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 33, method: "commitCapture", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner + FacadeReq::CommitCapture (#16)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 34, method: "reportClockEstimate", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "live audio/<host> or live User key (#20)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 35, method: "reportMidiPresence", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "live audio/<host> or live User key (#20)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 36, method: "subscribeTurnEvents", tier: RpcTier::T1, returns_capability: None, callback: Some("TurnEvents"), notes: "per-event may_read" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 37, method: "resolveContextLabel", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read opaque found=false (#1)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 38, method: "authorBlock", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey; separate gate_session_mirror path for session-shaped authors" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 39, method: "completeBlock", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner (#12)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 40, method: "getContextCwd", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#4)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 41, method: "setContextCwd", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner (#15)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 42, method: "executeKj", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "T0 help / T1 quiet read / T2 check_shell_facade + (gate_shell || seat_bootstrap) (#11)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 43, method: "getKjCommandCatalog", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#6)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 44, method: "subscribeLedgerEvents", tier: RpcTier::T1, returns_capability: None, callback: Some("LedgerEvents"), notes: "per-push conceal_asks" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 45, method: "turnInFlight", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#3)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 46, method: "reportAudioInventory", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "verified live audio/<host> identity" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 47, method: "editorInsert", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "pre-edit Capability::Editor + live ConfigReach (#19)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 48, method: "declareContextMcpServers", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey (own_seat+exec retired in wave1-1d)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 49, method: "listAsks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "conceal_asks" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 50, method: "getAsk", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "conceal_ask_detail (all origins in isolated/private contexts)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 51, method: "decideAsk", tier: RpcTier::T4, returns_capability: None, callback: None, notes: "live is_user_key() + conceal_asks" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 52, method: "escalateAsk", tier: RpcTier::T4, returns_capability: None, callback: None, notes: "live is_user_key() + conceal_asks" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 53, method: "registersPut", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal-scoped" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 54, method: "registersGet", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal-scoped" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 55, method: "replAttach", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 56, method: "replExec", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey + FacadeReq::Shell + PostCall/receipt (#18)" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 57, method: "replInterrupt", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey on running_context" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 58, method: "replReset", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey on running_context" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 59, method: "attachAudioNode", tier: RpcTier::T5, returns_capability: None, callback: Some("AudioNodeCommands"), notes: "verified live audio/<host> identity" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 60, method: "consoleAssistStatus", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 61, method: "consoleAssistSubmit", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 62, method: "consoleAssistDecide", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_proposal" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 63, method: "consoleAssistStop", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 64, method: "listSkills", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 65, method: "readSkill", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner" },
-    RpcInventoryEntry { interface: "Kernel", ordinal: 66, method: "readText", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "admit_context_read before & after waitMs + held/isolated redaction (gen=0)" },
+    // UiKernel (48 active: @0..@47)
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 1, method: "shellExecute", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "FacadeReq::Shell" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 2, method: "getContextCwd", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#4)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 3, method: "setContextCwd", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner (#15)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 4, method: "vfs", tier: RpcTier::T0, returns_capability: Some("Vfs"), callback: None, notes: "returns Vfs capability" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 5, method: "getToolSchemas", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner (#8)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 6, method: "prompt", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::SubmitInput (#17)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 7, method: "listContexts", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "hidden_contexts filter" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 8, method: "joinContext", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read before join/heal (#7)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 9, method: "getContextId", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read on active context (#7)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 10, method: "resolveContextLabel", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read opaque found=false (#1)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 11, method: "setLastContext", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "keyed by (principal, clientId) (#9)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 12, method: "getClientView", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "keyed by (principal, clientId) (#9)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 13, method: "getBlocks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read + conceal_blocks" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 14, method: "getContextVersion", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 15, method: "turnInFlight", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#3)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 16, method: "subscribeBlocksFiltered", tier: RpcTier::T1, returns_capability: None, callback: Some("BlockEvents"), notes: "per-event may_read + conceal" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 17, method: "subscribeContext", tier: RpcTier::T1, returns_capability: None, callback: Some("ContextObserver"), notes: "open + per-event may_read + conceal" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 18, method: "setBlockExcluded", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner + require_curatable (#13)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 19, method: "moveBlock", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner + require_curatable (#14)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 20, method: "authorBlock", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey; separate gate_session_mirror path for session-shaped authors" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 21, method: "completeBlock", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner (#12)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 22, method: "interruptContext", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "may_read + own_seat/owner" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 23, method: "subscribeTurnEvents", tier: RpcTier::T1, returns_capability: None, callback: Some("TurnEvents"), notes: "per-event may_read" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 24, method: "editInput", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::EditInput" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 25, method: "getInputState", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#5)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 26, method: "submitInput", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::SubmitInput (+ Shell facade if shell mode)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 27, method: "driftQueue", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "per-row may_read + target/owner/sender authz (#10)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 28, method: "driftCancel", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "per-row may_read + target/owner/sender authz (#10)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 29, method: "getConfig", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "canonical /config read" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 30, method: "attachPeer", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal from connection" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 31, method: "listPeers", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "live peer registry" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 32, method: "detachPeer", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal from connection" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 33, method: "editorOpen", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener-owned; live ConfigReach attached (#19)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 34, method: "editorKeys", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "pre-edit Capability::Editor + live ConfigReach (#19)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 35, method: "editorState", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "actor-checked" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 36, method: "editorSave", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener + ConfigReach" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 37, method: "editorQuit", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "opener-checked" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 38, method: "subscribeEditor", tier: RpcTier::T0, returns_capability: None, callback: Some("EditorEvents"), notes: "per-event principal filter (includes onEditorOpen)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 39, method: "editorInsert", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "pre-edit Capability::Editor + live ConfigReach (#19)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 40, method: "registersPut", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal-scoped" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 41, method: "registersGet", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "principal-scoped" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 42, method: "listTracks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "live beat tracks" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 43, method: "executeKj", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "refuses kj::person and root-console admin verbs (must use kaijutsu-console)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 44, method: "getKjCommandCatalog", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read (#6)" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 45, method: "listSkills", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 46, method: "readSkill", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 47, method: "readText", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "admit_context_read before & after waitMs + held/isolated redaction (gen=0)" },
+    // ConsoleWorld (2 active, kaijutsu-console — live root KeyRole::User only)
+    RpcInventoryEntry { interface: "ConsoleWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
+    RpcInventoryEntry { interface: "ConsoleWorld", ordinal: 1, method: "bindConsole", tier: RpcTier::T3, returns_capability: Some("Console"), callback: None, notes: "enforces exact CONSOLE_WIRE_VERSION" },
+    // Console (11 active: @0..@10)
+    RpcInventoryEntry { interface: "Console", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
+    RpcInventoryEntry { interface: "Console", ordinal: 1, method: "executeKj", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "root-console kj execution including kj::person & admin verbs" },
+    RpcInventoryEntry { interface: "Console", ordinal: 2, method: "declareContextMcpServers", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey host stdio MCP declaration" },
+    RpcInventoryEntry { interface: "Console", ordinal: 3, method: "replAttach", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey" },
+    RpcInventoryEntry { interface: "Console", ordinal: 4, method: "replExec", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey + FacadeReq::Shell (typed FacadeDenied on ReadOnly)" },
+    RpcInventoryEntry { interface: "Console", ordinal: 5, method: "replInterrupt", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey on running_context" },
+    RpcInventoryEntry { interface: "Console", ordinal: 6, method: "replReset", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "OwnerUserKey on running_context" },
+    RpcInventoryEntry { interface: "Console", ordinal: 7, method: "assistStatus", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
+    RpcInventoryEntry { interface: "Console", ordinal: 8, method: "assistSubmit", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
+    RpcInventoryEntry { interface: "Console", ordinal: 9, method: "assistDecide", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_proposal" },
+    RpcInventoryEntry { interface: "Console", ordinal: 10, method: "assistStop", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
+    // ControlWorld (2 active, kaijutsu-control)
+    RpcInventoryEntry { interface: "ControlWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
+    RpcInventoryEntry { interface: "ControlWorld", ordinal: 1, method: "bindControl", tier: RpcTier::T0, returns_capability: Some("Control"), callback: None, notes: "enforces exact CONTROL_WIRE_VERSION" },
+    // Control (7 active: @0..@6)
+    RpcInventoryEntry { interface: "Control", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
+    RpcInventoryEntry { interface: "Control", ordinal: 1, method: "listAsks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "conceal_asks" },
+    RpcInventoryEntry { interface: "Control", ordinal: 2, method: "getAsk", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "conceal_ask_detail" },
+    RpcInventoryEntry { interface: "Control", ordinal: 3, method: "decideAsk", tier: RpcTier::T4, returns_capability: None, callback: None, notes: "live is_user_key() + conceal_asks" },
+    RpcInventoryEntry { interface: "Control", ordinal: 4, method: "escalateAsk", tier: RpcTier::T4, returns_capability: None, callback: None, notes: "live is_user_key() + conceal_asks" },
+    RpcInventoryEntry { interface: "Control", ordinal: 5, method: "subscribeLedgerEvents", tier: RpcTier::T1, returns_capability: None, callback: Some("LedgerEvents"), notes: "per-push conceal_asks" },
+    RpcInventoryEntry { interface: "Control", ordinal: 6, method: "bindSession", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "live root owner + live non-root enrolled agent; mcp-<owner> placement" },
+    // AudioWorld (2 active, kaijutsu-audio — verified live audio/<host> rigs)
+    RpcInventoryEntry { interface: "AudioWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
+    RpcInventoryEntry { interface: "AudioWorld", ordinal: 1, method: "bindAudio", tier: RpcTier::T5, returns_capability: Some("Audio"), callback: None, notes: "enforces exact AUDIO_WIRE_VERSION" },
+    // Audio (10 active: @0..@9)
+    RpcInventoryEntry { interface: "Audio", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 1, method: "listTracks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "live beat tracks" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 2, method: "commitCapture", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_audio_capture: live rig/owner + may_read + FacadeReq::CommitCapture" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 3, method: "reportClockEstimate", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "live audio/<host> or OwnerUserKey" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 4, method: "reportMidiPresence", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig_or_owner" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 5, method: "reportAudioInventory", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "verified live audio/<host> identity" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 6, method: "attachAudioNode", tier: RpcTier::T5, returns_capability: None, callback: Some("AudioNodeCommands"), notes: "verified live audio/<host> identity" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 7, method: "subscribeAudioEvents", tier: RpcTier::T5, returns_capability: None, callback: Some("AudioEvents"), notes: "admit_rig_or_owner + timing-only topics + per-event standing/may_read" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 8, method: "readAudioConfig", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig_or_owner + strict allowlist (/config/midi/**, audio/metronome.toml, /v/cas/**)" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 9, method: "listMidiProfiles", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig_or_owner + /config/midi/devices snapshot" },
+    // VideoWorld & Video (3 active, kaijutsu-video reserved)
+    RpcInventoryEntry { interface: "VideoWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
+    RpcInventoryEntry { interface: "VideoWorld", ordinal: 1, method: "bindVideo", tier: RpcTier::T0, returns_capability: Some("Video"), callback: None, notes: "enforces exact VIDEO_WIRE_VERSION" },
+    RpcInventoryEntry { interface: "Video", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
+    // XrHost & XrSession (4 active, kaijutsu-xr)
+    RpcInventoryEntry { interface: "XrHost", ordinal: 0, method: "probe", tier: RpcTier::T0, returns_capability: None, callback: Some("Headset"), notes: "one-shot XR SceneState inspection" },
+    RpcInventoryEntry { interface: "XrHost", ordinal: 1, method: "attachHeadset", tier: RpcTier::T2, returns_capability: Some("XrSession"), callback: Some("Headset"), notes: "registers Headset in Kernel::xr_registry with RAII drop guard" },
+    RpcInventoryEntry { interface: "XrSession", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness + live standing re-check" },
+    RpcInventoryEntry { interface: "XrSession", ordinal: 1, method: "reportChoiceSelected", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "live standing + issued cue validation + may_read target context" },
+    // Server -> Client callbacks (26 methods across 8 interfaces)
+    RpcInventoryEntry { interface: "ContextObserver", ordinal: 0, method: "onContextChanged", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "ContextObserver", ordinal: 1, method: "onTerminated", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 0, method: "onBlockInserted", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 1, method: "onBlockDeleted", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 2, method: "onBlockCollapsed", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 3, method: "onBlockMoved", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 4, method: "onBlockStatusChanged", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 5, method: "onContextSwitched", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 6, method: "onBlockExcludedChanged", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 7, method: "onBlockMetadataChanged", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 8, method: "onBlockOutputChanged", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 9, method: "onSubscriptionTerminated", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "EditorEvents", ordinal: 0, method: "onEditorState", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "EditorEvents", ordinal: 1, method: "onEditorClosed", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "EditorEvents", ordinal: 2, method: "onRegisterWrite", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "EditorEvents", ordinal: 3, method: "onEditorOpen", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "TurnEvents", ordinal: 0, method: "onTurnCompleted", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "TurnEvents", ordinal: 1, method: "onTurnFailed", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "TurnEvents", ordinal: 2, method: "onTurnStarted", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "LedgerEvents", ordinal: 0, method: "onAsks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-control" },
+    RpcInventoryEntry { interface: "AudioNodeCommands", ordinal: 0, method: "request", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-audio" },
+    RpcInventoryEntry { interface: "AudioEvents", ordinal: 0, method: "onRenderCue", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-audio" },
+    RpcInventoryEntry { interface: "AudioEvents", ordinal: 1, method: "onBeatSync", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-audio" },
+    RpcInventoryEntry { interface: "AudioEvents", ordinal: 2, method: "exchange", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-audio" },
+    RpcInventoryEntry { interface: "Headset", ordinal: 0, method: "inspect", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-xr" },
+    RpcInventoryEntry { interface: "Headset", ordinal: 1, method: "applyCommand", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-xr" },
 ];
 
 /// Required Ring 2 facade check bound to an operation helper.
@@ -253,6 +311,136 @@ impl RpcGate {
         LivenessGuard { gate: self }
     }
 
+    /// Re-verify live `kaijutsu-console` standing (live root `KeyRole::User`) on
+    /// an open Console channel before granting console-level execution.
+    pub(crate) fn verify_live_console_standing(&self) -> Result<(), WireAdmissionError> {
+        let reader = self.reader();
+        if !reader.is_user_key() {
+            return Err(WireAdmissionError::Refused(kaijutsu_types::Refusal {
+                kind: kaijutsu_types::RefusalKind::Denied,
+                reason: "kaijutsu-console standing revoked: requires a live user key".into(),
+                subject: "kaijutsu-console".into(),
+                ask: None,
+                remedy: Some("reconnect with a live root user key on kaijutsu-console".into()),
+            }));
+        }
+        let principal = self.connection.borrow().principal;
+        let live_person = matches!(
+            self.kernel.kernel_db.lock().is_live_person(principal),
+            Ok(true)
+        );
+        if !live_person {
+            return Err(WireAdmissionError::Refused(kaijutsu_types::Refusal {
+                kind: kaijutsu_types::RefusalKind::Denied,
+                reason: "kaijutsu-console standing revoked: principal is no longer a live root person".into(),
+                subject: "kaijutsu-console".into(),
+                ask: None,
+                remedy: None,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Re-verify live `kaijutsu-control` standing (`KeyRole::User` or live
+    /// enrolled `KeyRole::Agent` / `KeyRole::Device`, never `KeyRole::Unknown`)
+    /// on an open Control channel.
+    pub(crate) fn verify_live_control_standing(&self, rpc: &str) -> Result<(), capnp::Error> {
+        if !self.reader().has_live_control_standing() {
+            return Err(capnp::Error::failed(format!(
+                "{rpc}: kaijutsu-control standing revoked (requires a live user key or enrolled agent/device key)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Automatic `mcp-<owner>` session binding over `kaijutsu-control`.
+    /// Resolves the live owner (`conn.principal` for `User`, or live enrolled
+    /// owner from `auth.db` for `Agent`/`Device`), enforces live Control role
+    /// standing (never `KeyRole::Unknown`), `sheet.is_live_root()` on the owner
+    /// and live non-root on enrolled agents, locates that owner's root console,
+    /// and dispatches `kj session attach`.
+    pub(crate) async fn control_bind_session(
+        &self,
+        argv: &[String],
+    ) -> Result<(ContextId, String, PrincipalId, bool), String> {
+        let reader = self.reader();
+        if !reader.has_live_control_standing() {
+            return Err("bindSession requires a live user key or enrolled agent/device key".to_string());
+        }
+        let (principal, session_id) = {
+            let conn = self.connection.borrow();
+            (conn.principal, conn.session_id)
+        };
+        let is_user = reader.is_user_key();
+        let owner = if is_user {
+            principal
+        } else if let Some(owner) = reader.enrolled_owner() {
+            owner
+        } else {
+            return Err("bindSession requires a live user key or enrolled agent/device key".to_string());
+        };
+        let console_ctx = {
+            let db = self.kernel.kernel_db.lock();
+            if !is_user {
+                let caller_sheet = db
+                    .get_character(principal)
+                    .map_err(|e| format!("failed to read caller character: {e}"))?
+                    .ok_or_else(|| "enrolled caller has no character sheet".to_string())?;
+                if caller_sheet.root || caller_sheet.retired_at.is_some() {
+                    return Err("bindSession requires a live non-root character for enrolled agent/device keys".to_string());
+                }
+            }
+            let owner_sheet = db
+                .get_character(owner)
+                .map_err(|e| format!("failed to read owner character: {e}"))?
+                .ok_or_else(|| "owner character does not exist".to_string())?;
+            if !owner_sheet.is_live_root() {
+                return Err("bindSession owner is not a live root person".to_string());
+            }
+            owner_sheet
+                .root_ctx
+                .ok_or_else(|| "owner character has no root console".to_string())?
+        };
+        let reviewer = crate::rpc::context_reviewer_for(&self.kernel, console_ctx, principal).await;
+        let identity = kaijutsu_kernel::runtime::context_shell::ShellIdentity {
+            requester: principal,
+            performer: principal,
+            reviewer,
+            context: console_ctx,
+            session: session_id,
+        };
+        match kaijutsu_kernel::runtime::structured::execute_kj(&self.kernel.kernel, identity, argv, true).await? {
+            Ok(executed) => {
+                if executed.exit_code != 0 {
+                    let detail = if !executed.stderr.trim().is_empty() {
+                        executed.stderr.trim().to_string()
+                    } else {
+                        executed.stdout.trim().to_string()
+                    };
+                    return Err(detail);
+                }
+                let data = executed.data.as_ref();
+                let ctx_hex = data
+                    .and_then(|d| d.get("context_id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("session attach returned no context_id: {}", executed.stdout))?;
+                let ctx = ContextId::parse(ctx_hex)
+                    .map_err(|e| format!("invalid context_id '{ctx_hex}': {e}"))?;
+                let label = data
+                    .and_then(|d| d.get("label"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let created = data
+                    .and_then(|d| d.get("created"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok((ctx, label, owner, created))
+            }
+            Err(r) => Err(r.reason),
+        }
+    }
+
     // --- T1: global and per-context concealed reads ---
 
     pub(crate) fn admit_global_read(&self) -> GlobalReadGuard<'_> {
@@ -318,16 +506,74 @@ impl RpcGate {
         })
     }
 
+    /// T5 guard for `Audio.commitCapture`: requires a verified live audio rig
+    /// (`admit_rig_or_owner` via `spawn_blocking`) OR the context's `OwnerUserKey`,
+    /// plus `may_read_context(ctx)` and `FacadeReq::CommitCapture`, without
+    /// requiring the audio rig to be the context's model performer.
+    pub(crate) async fn admit_audio_capture(
+        &self,
+        ctx: ContextId,
+    ) -> Result<ContextActGuard, WireAdmissionError> {
+        let reader = self.reader();
+        let (principal, session_id, owner_for_ctx) = {
+            let conn = self.connection.borrow();
+            (
+                conn.principal,
+                conn.session_id,
+                console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_ok(),
+            )
+        };
+        let live_rig = {
+            let reader = reader.clone();
+            let db = self.kernel.kernel_db.clone();
+            tokio::task::spawn_blocking(move || {
+                (reader.is_audio_key() || reader.is_user_key())
+                    && is_live_audio_node_principal(&db, principal)
+            })
+            .await
+            .unwrap_or(false)
+        };
+        if !live_rig && !owner_for_ctx {
+            return Err(WireAdmissionError::input_refused());
+        }
+        self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
+        let shell_policy = self.check_facade(ctx, FacadeReq::CommitCapture).await?;
+        Ok(ContextActGuard {
+            kernel: self.kernel.clone(),
+            connection: self.connection.clone(),
+            ctx,
+            principal,
+            session_id,
+            shell_policy,
+        })
+    }
+
     /// T2 guard for `executeKj`: separates T0 help and T1 quiet reads from
     /// T2 shell-facade-gated commands (including enrolled seat bootstrap).
+    /// When `on_console == false` (`UiKernel.executeKj`), refuses any verb
+    /// requiring a person (`kj::person`) or root-console administration.
     pub(crate) async fn admit_execute_kj(
         &self,
         ctx: ContextId,
         argv: &[String],
         quiet: bool,
+        on_console: bool,
     ) -> Result<KjAdmission, WireAdmissionError> {
         if quiet && kaijutsu_kernel::kj::effect::is_help_request(argv) {
             return Ok(KjAdmission::Help);
+        }
+        if !on_console
+            && let Some(leaf) = kaijutsu_kernel::kj::person::requires_console_subsystem(argv)
+        {
+            return Err(WireAdmissionError::Refused(kaijutsu_types::Refusal {
+                kind: kaijutsu_types::RefusalKind::Denied,
+                reason: format!(
+                    "kj {leaf} requires the kaijutsu-console subsystem and cannot run on kaijutsu-ui"
+                ),
+                subject: format!("kj {leaf}"),
+                ask: None,
+                remedy: Some("run via kaijutsu-console with a live root user key".into()),
+            }));
         }
         self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
         let (principal, session_id) = {
@@ -452,6 +698,15 @@ impl RpcGate {
             ))));
         }
         let guard = self.admit_owner_input(repl.running_context(), FacadeReq::Shell).await?;
+        if matches!(guard.shell_policy, Some(ShellPolicy::ReadOnly)) {
+            return Err(WireAdmissionError::Refused(kaijutsu_types::Refusal {
+                kind: kaijutsu_types::RefusalKind::FacadeDenied,
+                reason: "this context holds only shell_readonly; the persistent REPL is writable".into(),
+                subject: "facade:shell".into(),
+                ask: None,
+                remedy: None,
+            }));
+        }
         Ok((repl, guard))
     }
 
@@ -574,9 +829,9 @@ impl RpcGate {
 
     pub(crate) fn admit_audio_node(&self, node: &str, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
         let reader = self.reader();
-        if !reader.binding_is_current() {
+        if !(reader.is_audio_key() || reader.is_user_key()) {
             return Err(capnp::Error::failed(format!(
-                "{rpc}: connection key binding is no longer valid"
+                "{rpc}: requires a live audio or user key bound to this audio node"
             )));
         }
         let principal = self.connection.borrow().principal;
@@ -591,7 +846,7 @@ impl RpcGate {
 
     /// T5 guard for `reportClockEstimate`: requires either the verified live
     /// `OwnerUserKey` for `ctx` or a live `audio/<host>` character whose SSH
-    /// key binding is still current.
+    /// key currently holds `KeyRole::Audio` or `KeyRole::User`.
     pub(crate) fn admit_clock_estimate(&self, ctx: ContextId, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
         let reader = self.reader();
         let principal = self.connection.borrow().principal;
@@ -599,7 +854,7 @@ impl RpcGate {
             let conn = self.connection.borrow();
             console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_ok()
         };
-        let live_rig = reader.binding_is_current()
+        let live_rig = (reader.is_audio_key() || reader.is_user_key())
             && is_live_audio_node_principal(&self.kernel.kernel_db, principal);
         if !owner_for_ctx && !live_rig {
             return Err(capnp::Error::failed(format!(
@@ -613,19 +868,16 @@ impl RpcGate {
         })
     }
 
-    /// T5 guard for rig-wide sensor calls (`reportMidiPresence`) and
-    /// `MidiExchangeRegistry` enrollment inside `subscribeBlocksFiltered`:
-    /// requires either a live `KeyRole::User` key or a live `audio/<host>`
-    /// character whose SSH key binding is still current.
+    /// T5 guard for `admit_rig_or_owner`: accepts a live `KeyRole::Audio` key
+    /// or a live `KeyRole::User` key matching a live `audio/<host>` character.
     pub(crate) fn admit_rig_or_owner(&self, rpc: &str) -> Result<AudioNodeGuard, capnp::Error> {
         let reader = self.reader();
         let principal = self.connection.borrow().principal;
-        let authorized = reader.is_user_key()
-            || (reader.binding_is_current()
-                && is_live_audio_node_principal(&self.kernel.kernel_db, principal));
+        let authorized = (reader.is_audio_key() || reader.is_user_key())
+            && is_live_audio_node_principal(&self.kernel.kernel_db, principal);
         if !authorized {
             return Err(capnp::Error::failed(format!(
-                "{rpc}: requires a verified user key or a live audio/<host> rig identity"
+                "{rpc}: requires a verified audio key or a user key for a live audio/<host> rig identity"
             )));
         }
         Ok(AudioNodeGuard {
@@ -804,7 +1056,7 @@ pub(crate) struct BlockStream {
     pub(crate) reader: Reader,
     pub(crate) conn_cancel: tokio_util::sync::CancellationToken,
     pub(crate) disconnect: DisconnectToken,
-    pub(crate) subscription_registry: Arc<parking_lot::Mutex<std::collections::HashMap<(PrincipalId, String), crate::rpc::SubscriptionEntry>>>,
+    pub(crate) subscription_registry: Arc<parking_lot::Mutex<std::collections::HashMap<crate::rpc::SubscriptionKey, crate::rpc::SubscriptionEntry>>>,
 }
 
 /// Narrow read-only handles returned by [`GlobalReadGuard::list_contexts_deps`].
@@ -929,51 +1181,18 @@ impl GlobalReadGuard<'_> {
             .collect()
     }
 
-    /// Enroll this connection in `MidiExchangeRegistry` only when it passes T5
-    /// (`KeyRole::User` or live `audio/<host>` with current key binding).
-    /// Passive listeners are skipped (#2). Standing is re-checked per exchange.
-    pub(crate) fn try_enroll_midi_exchange(
-        &self,
-        callback: crate::kaijutsu_capnp::block_events::Client,
-    ) {
-        if self.gate.admit_rig_or_owner("subscribeBlocksFiltered").is_err() {
-            return;
-        }
-        let registry = self.gate.kernel.kernel.midi_exchange().clone();
-        let connection = {
-            let mut conn = self.gate.connection.borrow_mut();
-            conn.attach_midi_exchange(registry.clone());
-            conn.session_id
-        };
-        let conn_cancel = self.cancel_token();
-        let reader = self.reader();
-        let kernel_db = self.gate.kernel.kernel_db.clone();
-        let principal = reader.principal();
-        let check_standing: crate::rpc::StandingCheck = Box::new(move || {
-            reader.is_user_key()
-                || (reader.binding_is_current() && is_live_audio_node_principal(&kernel_db, principal))
-        });
-        crate::rpc::spawn_midi_exchange_bridge(
-            registry,
-            connection,
-            callback,
-            conn_cancel,
-            check_standing,
-        );
-    }
-
     pub(crate) fn register_block_subscription(
         &self,
         instance: String,
         handle: tokio::task::AbortHandle,
         generation: u64,
     ) -> (
-        Arc<parking_lot::Mutex<std::collections::HashMap<(PrincipalId, String), crate::rpc::SubscriptionEntry>>>,
-        (PrincipalId, String),
+        Arc<parking_lot::Mutex<std::collections::HashMap<crate::rpc::SubscriptionKey, crate::rpc::SubscriptionEntry>>>,
+        crate::rpc::SubscriptionKey,
         crate::rpc::SubscriptionRegistration,
     ) {
         let registry = self.gate.kernel.subscription_registry.clone();
-        let key = (self.principal(), instance);
+        let key = (crate::rpc::SubscriptionKind::Block, self.principal(), instance);
         let outcome = crate::rpc::register_subscription(
             &registry,
             key.clone(),
@@ -1217,7 +1436,7 @@ impl ContextReadGuard<'_> {
         Ok(binding.allows(&Capability::Fork))
     }
 
-    pub(crate) fn start_feed(&self, observer: crate::kaijutsu_capnp::context_observer::Client) {
+    pub(crate) fn start_feed(&self, observer: crate::ui_capnp::context_observer::Client) {
         let block_flows = self.gate.kernel.kernel.block_flows().clone();
         let kernel_id = self.gate.kernel.id;
         let conn_cancel = self.cancel_token();
@@ -2122,6 +2341,226 @@ impl AudioNodeGuard {
     pub(crate) fn cancel_token(&self) -> tokio_util::sync::CancellationToken {
         self.connection.borrow().cancel_token()
     }
+
+    pub(crate) fn disconnect_token(&self) -> DisconnectToken {
+        self.connection.borrow().disconnect_token()
+    }
+
+    pub(crate) fn kernel_id(&self) -> kaijutsu_types::KernelId {
+        self.kernel.id
+    }
+
+    pub(crate) fn kernel_arc(&self) -> Arc<Kernel> {
+        self.kernel.kernel.clone()
+    }
+
+    pub(crate) fn kernel_db_arc(&self) -> Arc<parking_lot::Mutex<KernelDb>> {
+        self.kernel.kernel_db.clone()
+    }
+
+    pub(crate) fn reader(&self) -> Reader {
+        Reader::of(&self.connection.borrow())
+    }
+
+    pub(crate) fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    pub(crate) fn session_id(&self) -> SessionId {
+        self.connection.borrow().session_id
+    }
+
+    /// Enroll this connection in `MidiExchangeRegistry` with per-exchange live
+    /// rig standing re-verification, scoped to `sub_cancel` so aborting or
+    /// replacing the paired `subscribeAudioEvents` stream cleans it up immediately.
+    pub(crate) fn enroll_audio_exchange(
+        &self,
+        callback: crate::audio_capnp::audio_events::Client,
+        sub_cancel: tokio_util::sync::CancellationToken,
+    ) {
+        let registry = self.kernel.kernel.midi_exchange().clone();
+        let connection = {
+            let mut conn = self.connection.borrow_mut();
+            conn.attach_midi_exchange(registry.clone());
+            conn.session_id
+        };
+        let reader = self.reader();
+        let kernel_db = self.kernel.kernel_db.clone();
+        let principal = self.principal;
+        let check_standing: crate::rpc::StandingCheck = Box::new(move || {
+            (reader.is_audio_key() || reader.is_user_key())
+                && is_live_audio_node_principal(&kernel_db, principal)
+        });
+        crate::rpc::spawn_midi_exchange_bridge(
+            registry,
+            connection,
+            callback,
+            sub_cancel,
+            check_standing,
+        );
+    }
+
+    /// Subscribe exclusively to the musical-time FlowBus topics (`block.render_cue`
+    /// and `block.beat_sync`) so audio rigs never receive conversation block traffic.
+    pub(crate) fn subscribe_audio_timing_streams(
+        &self,
+    ) -> (
+        kaijutsu_kernel::flows::Subscription<kaijutsu_kernel::BlockFlow>,
+        kaijutsu_kernel::flows::Subscription<kaijutsu_kernel::BlockFlow>,
+    ) {
+        let flows = self.kernel.kernel.block_flows();
+        (
+            flows.subscribe("block.render_cue"),
+            flows.subscribe("block.beat_sync"),
+        )
+    }
+
+    pub(crate) fn register_audio_subscription(
+        &self,
+        instance: String,
+        handle: tokio::task::AbortHandle,
+        generation: u64,
+    ) -> (
+        Arc<parking_lot::Mutex<std::collections::HashMap<crate::rpc::SubscriptionKey, crate::rpc::SubscriptionEntry>>>,
+        crate::rpc::SubscriptionKey,
+        crate::rpc::SubscriptionRegistration,
+    ) {
+        let registry = self.kernel.subscription_registry.clone();
+        let key = (crate::rpc::SubscriptionKind::Audio, self.principal, instance);
+        let outcome = crate::rpc::register_subscription(
+            &registry,
+            key.clone(),
+            self.session_id(),
+            handle,
+            generation,
+        );
+        (registry, key, outcome)
+    }
+
+    /// Read one audio-allowed config or CAS file through the kernel's
+    /// `AuthorityGuard`-wrapped VFS.
+    ///
+    /// Restricted strictly to:
+    /// - `/config/midi/**`
+    /// - `/config/client/audio.toml` and `/config/client/<host>/audio.toml`
+    /// - `/config/client/<host>/metronome.toml`
+    /// - `/v/cas/**` (subject to the character's CAS read switch)
+    ///
+    /// Rejects symlinks at every path component under the mount so an
+    /// allowlisted filename symlinked to a non-audio file is refused.
+    pub(crate) async fn read_audio_config(
+        &self,
+        path: &str,
+    ) -> Result<Vec<u8>, kaijutsu_types::VfsErrorKind> {
+        use kaijutsu_kernel::VfsOps;
+        if !is_allowed_audio_config_path(path) {
+            return Err(kaijutsu_types::VfsErrorKind::PermissionDenied);
+        }
+        let vfs = self.kernel.kernel.vfs();
+        reject_symlinks_on_audio_path(vfs.as_ref(), path).await?;
+        let p = std::path::Path::new(path);
+        if let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(p) {
+            let hash_str = hash.to_string();
+            let read = kaijutsu_kernel::kernel_db::CasRead {
+                requester: self.principal,
+                performer: self.principal,
+                context: None,
+                hash: Some(&hash_str),
+                route: kaijutsu_kernel::kernel_db::CasReadRoute::RpcVfs,
+            };
+            if self.kernel.kernel_db.lock().cas_read_allowed(&read).is_err() {
+                return Err(kaijutsu_types::VfsErrorKind::PermissionDenied);
+            }
+        }
+        vfs.read_all(p).await.map_err(|e| e.kind())
+    }
+
+    /// Read all MIDI device profile files under `/config/midi/devices`.
+    pub(crate) async fn list_midi_profiles(&self) -> Result<Vec<(String, String)>, capnp::Error> {
+        use kaijutsu_kernel::VfsOps;
+        let dir_str = format!("{}/devices", kaijutsu_types::paths::MIDI_ROOT);
+        let vfs = self.kernel.kernel.vfs();
+        reject_symlinks_on_audio_path(vfs.as_ref(), &dir_str)
+            .await
+            .map_err(|kind| capnp::Error::failed(format!("listMidiProfiles: {kind:?}")))?;
+        let snap = vfs
+            .snapshot(std::path::Path::new(&dir_str), 1, 256)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("listMidiProfiles: {e}")))?;
+        let mut profiles = Vec::new();
+        for child in &snap.root.children {
+            if child.kind != kaijutsu_kernel::FileType::File {
+                continue;
+            }
+            if child.name.contains('/') || child.name == "." || child.name == ".." {
+                continue;
+            }
+            let path = format!("{dir_str}/{}", child.name);
+            if reject_symlinks_on_audio_path(vfs.as_ref(), &path).await.is_err() {
+                continue;
+            }
+            let bytes = vfs
+                .read_all(std::path::Path::new(&path))
+                .await
+                .map_err(|e| capnp::Error::failed(format!("listMidiProfiles ({path}): {e}")))?;
+            let content = String::from_utf8(bytes)
+                .map_err(|e| capnp::Error::failed(format!("listMidiProfiles ({path}): {e}")))?;
+            profiles.push((child.name.clone(), content));
+        }
+        Ok(profiles)
+    }
+}
+
+/// Reject any symlink component along an allowlisted audio config path so a
+/// symlinked filename cannot redirect reads to a non-audio file in the mount.
+async fn reject_symlinks_on_audio_path(
+    vfs: &dyn kaijutsu_kernel::VfsOps,
+    path: &str,
+) -> Result<(), kaijutsu_types::VfsErrorKind> {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut prefix = String::new();
+    for (idx, seg) in parts.iter().enumerate() {
+        prefix.push('/');
+        prefix.push_str(seg);
+        // Check from depth 2 onward (`/config/midi`, `/config/midi/...`,
+        // `/config/client/...`, `/v/cas/...`).
+        if idx < 1 {
+            continue;
+        }
+        let p = std::path::Path::new(&prefix);
+        match vfs.readlink(p).await {
+            Ok(_) => return Err(kaijutsu_types::VfsErrorKind::PermissionDenied),
+            Err(e) if e.kind() == kaijutsu_types::VfsErrorKind::PermissionDenied => {
+                return Err(kaijutsu_types::VfsErrorKind::PermissionDenied);
+            }
+            Err(_) => {}
+        }
+        if let Ok(attr) = vfs.getattr(p).await
+            && attr.kind == kaijutsu_kernel::FileType::Symlink
+        {
+            return Err(kaijutsu_types::VfsErrorKind::PermissionDenied);
+        }
+    }
+    Ok(())
+}
+
+/// Strict allowlist for `Audio.readAudioConfig`. Rejects relative paths,
+/// `.` / `..` traversal components, and everything outside audio config / CAS.
+pub(crate) fn is_allowed_audio_config_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains('\0') {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() || parts.iter().any(|seg| *seg == "." || *seg == "..") {
+        return false;
+    }
+    match parts.as_slice() {
+        ["config", "midi", ..] => true,
+        ["config", "client", "audio.toml"] => true,
+        ["config", "client", _client, "audio.toml" | "metronome.toml"] => true,
+        ["v", "cas", ..] => true,
+        _ => false,
+    }
 }
 
 /// The identity rule for an audio node: `node` is `audio/<host>` and the
@@ -2167,37 +2606,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rpc_inventory_covers_all_74_active_methods_with_unique_ordinals() {
-        let world: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "World").collect();
-        let vfs: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "Vfs").collect();
-        let kernel: Vec<_> = RPC_INVENTORY.iter().filter(|e| e.interface == "Kernel").collect();
-        assert_eq!(world.len(), 2, "World active methods");
-        assert_eq!(vfs.len(), 5, "Vfs active methods");
-        assert_eq!(kernel.len(), 67, "Kernel active methods");
-        assert_eq!(RPC_INVENTORY.len(), 74, "total active methods");
+    fn rpc_inventory_covers_all_wave2_subsystem_methods_with_unique_ordinals() {
+        // Parse every `interface <Name> { <method> @<ordinal>(...); }` from the
+        // actual workspace `.capnp` schema files so any schema drift fails loudly.
+        let schemas: &[(&str, &str)] = &[
+            ("ui.capnp", include_str!("../../../ui.capnp")),
+            ("console.capnp", include_str!("../../../console.capnp")),
+            ("control.capnp", include_str!("../../../control.capnp")),
+            ("audio.capnp", include_str!("../../../audio.capnp")),
+            ("video.capnp", include_str!("../../../video.capnp")),
+            ("xr.capnp", include_str!("../../../xr.capnp")),
+        ];
 
-        let mut seen = HashSet::new();
+        let mut schema_methods: HashSet<(String, u16, String)> = HashSet::new();
+        for (fname, body) in schemas {
+            let mut cur_iface: Option<String> = None;
+            let mut depth: i32 = 0;
+            for raw_line in body.lines() {
+                let line = raw_line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if cur_iface.is_none() {
+                    if let Some(rest) = line.strip_prefix("interface ")
+                        && let Some((name, _)) = rest.split_once('{')
+                    {
+                        cur_iface = Some(name.trim().to_string());
+                        depth = 1;
+                    }
+                    continue;
+                }
+                let opens = line.chars().filter(|&c| c == '{').count() as i32;
+                let closes = line.chars().filter(|&c| c == '}').count() as i32;
+                if depth == 1
+                    && let Some((lhs, _rhs)) = line.split_once('(')
+                    && let Some((method_raw, ord_raw)) = lhs.split_once('@')
+                {
+                    let method = method_raw.trim();
+                    let ord_str = ord_raw.trim();
+                    if !method.is_empty()
+                        && method.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && let Ok(ordinal) = ord_str.parse::<u16>()
+                    {
+                        let iface = cur_iface.as_ref().unwrap().clone();
+                        assert!(
+                            schema_methods.insert((iface.clone(), ordinal, method.to_string())),
+                            "duplicate method {iface}@{ordinal} {method} in {fname}"
+                        );
+                    }
+                }
+                depth += opens - closes;
+                if depth <= 0 {
+                    cur_iface = None;
+                    depth = 0;
+                }
+            }
+        }
+        assert!(!schema_methods.is_empty(), "parsed zero methods from workspace .capnp schemas");
+
+        let mut inv_methods: HashSet<(String, u16, String)> = HashSet::new();
+        let mut seen_ordinals: HashSet<(&str, u16)> = HashSet::new();
         for entry in RPC_INVENTORY {
             assert!(!entry.method.is_empty(), "empty method name at {}@{}", entry.interface, entry.ordinal);
             assert!(
-                seen.insert((entry.interface, entry.ordinal)),
+                seen_ordinals.insert((entry.interface, entry.ordinal)),
                 "duplicate ordinal {}@{}",
                 entry.interface,
                 entry.ordinal
             );
+            inv_methods.insert((
+                entry.interface.to_string(),
+                entry.ordinal,
+                entry.method.to_string(),
+            ));
         }
-        for ordinal in [0u16, 2] {
-            assert!(seen.contains(&("World", ordinal)), "missing World ordinal @{ordinal}");
-        }
-        for ordinal in 0..5u16 {
-            assert!(seen.contains(&("Vfs", ordinal)), "missing Vfs ordinal @{ordinal}");
-        }
-        for ordinal in 0..67u16 {
-            assert!(
-                seen.contains(&("Kernel", ordinal)),
-                "missing Kernel ordinal @{ordinal}"
-            );
-        }
+
+        let missing_from_inventory: Vec<_> = schema_methods.difference(&inv_methods).collect();
+        let extra_in_inventory: Vec<_> = inv_methods.difference(&schema_methods).collect();
+        assert!(
+            missing_from_inventory.is_empty() && extra_in_inventory.is_empty(),
+            "RPC_INVENTORY drifted from workspace .capnp schemas!\n  missing from RPC_INVENTORY: {missing_from_inventory:#?}\n  extra in RPC_INVENTORY: {extra_in_inventory:#?}"
+        );
+
         for read_method in ["subscribeLedgerEvents", "listAsks", "getAsk", "readText"] {
             let entry = RPC_INVENTORY.iter().find(|e| e.method == read_method).unwrap();
             assert_eq!(entry.tier, RpcTier::T1, "{read_method} must match its T1 read gate");
@@ -2212,9 +2702,39 @@ mod tests {
                 "TurnEvents",
                 "LedgerEvents",
                 "AudioNodeCommands",
+                "AudioEvents",
+                "Headset",
             ])
         );
         let caps: HashSet<_> = RPC_INVENTORY.iter().filter_map(|e| e.returns_capability).collect();
-        assert_eq!(caps, HashSet::from(["Kernel", "Vfs"]));
+        assert_eq!(
+            caps,
+            HashSet::from(["UiKernel", "Vfs", "Console", "Control", "Audio", "Video", "XrSession"])
+        );
+    }
+
+    #[test]
+    fn audio_config_allowlist_permits_only_audio_config_and_cas() {
+        for ok in [
+            "/config/midi/devices/minibrute.toml",
+            "/config/client/audio.toml",
+            "/config/client/default/audio.toml",
+            "/config/client/studio/audio.toml",
+            "/config/client/default/metronome.toml",
+            "/v/cas/ab/cdef0123",
+        ] {
+            assert!(is_allowed_audio_config_path(ok), "expected allowed: {ok}");
+        }
+        for bad in [
+            "/config/rc/person/authority.toml",
+            "/config/kernel/models.toml",
+            "/config/client/default/theme.toml",
+            "/config/midi/../rc/person/authority.toml",
+            "/etc/passwd",
+            "config/midi/devices/a",
+            "/config/client/a/b/audio.toml",
+        ] {
+            assert!(!is_allowed_audio_config_path(bad), "expected denied: {bad}");
+        }
     }
 }

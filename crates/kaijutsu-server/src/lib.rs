@@ -22,7 +22,10 @@ pub mod sftp;
 pub mod share;
 pub mod ssh;
 
-pub use kaijutsu_wire::{kaijutsu_capnp, kaishd_capnp};
+pub use kaijutsu_wire::{
+    audio_capnp, common_capnp, console_capnp, control_capnp, kaishd_capnp, ui_capnp, video_capnp,
+    xr_capnp,
+};
 
 pub use auth_db::{AgentEnrollment, AuthDb, EnrollRefusal, EnrollRefusalOrDb, KeyRole, SshKeyRecord};
 pub use kaishd::kaishd_reader_options;
@@ -31,5 +34,8 @@ pub use kaijutsu_kernel::runtime::embedded_kaish::EmbeddedKaish;
 pub use kaijutsu_kernel::runtime::kaish_backend::KaijutsuBackend;
 pub use kaijutsu_kernel::runtime::mount_backend::MountBackend;
 pub use kaijutsu_kernel::{ContextHandle, DriftError, DriftRouter, StagedDrift};
-pub use rpc::{ConnectionState, ServerRegistry, SharedKernel, SharedKernelState, WorldImpl};
+pub use rpc::{
+    AudioWorldImpl, ConnectionState, ConsoleWorldImpl, ControlWorldImpl, ServerRegistry,
+    SharedKernel, SharedKernelState, UiWorldImpl, VideoWorldImpl,
+};
 pub use ssh::{KeySource, SshServer, SshServerConfig};

@@ -11,11 +11,12 @@ use kaijutsu_types::{
     StyleColor, StyleSpan, TaskStatus, Tick, TrackId,
 };
 
-use crate::kaijutsu_capnp as wire;
+use crate::common_capnp as common;
+use crate::ui_capnp as wire;
 use crate::{DecodeError, parse_output_data, set_output_data};
 
 /// Write a block id into its builder.
-pub fn set_block_id(builder: &mut wire::block_id::Builder, id: &BlockId) {
+pub fn set_block_id(builder: &mut common::block_id::Builder, id: &BlockId) {
     builder.set_context_id(id.context_id.as_bytes());
     builder.set_principal_id(id.principal_id.as_bytes());
     builder.set_seq(id.seq);
@@ -23,7 +24,7 @@ pub fn set_block_id(builder: &mut wire::block_id::Builder, id: &BlockId) {
 
 /// Read a block id.
 pub fn parse_block_id(
-    reader: &wire::block_id::Reader<'_>,
+    reader: &common::block_id::Reader<'_>,
 ) -> Result<BlockId, DecodeError> {
     let context_id = ContextId::try_from_slice(reader.get_context_id()?)
         .ok_or_else(|| DecodeError::Corrupt("invalid context_id in BlockId".into()))?;

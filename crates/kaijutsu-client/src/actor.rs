@@ -1183,6 +1183,24 @@ impl ActorHandle {
         self.call(async move |k| k.report_audio_inventory(&node, revision, observed_epoch_ns, &report).await).await
     }
 
+    /// Read an audio-allowed config or CAS file over `kaijutsu-audio`
+    /// (`Audio.readAudioConfig`) without opening `kaijutsu-ui`.
+    #[tracing::instrument(skip(self))]
+    pub async fn read_audio_config(
+        &self,
+        path: impl Into<String> + std::fmt::Debug,
+    ) -> Result<Vec<u8>, CallError> {
+        let path = path.into();
+        self.call(async move |k| k.read_audio_config(&path).await).await
+    }
+
+    /// List and read MIDI device profiles over `kaijutsu-audio`
+    /// (`Audio.listMidiProfiles`) without opening `kaijutsu-ui`.
+    #[tracing::instrument(skip(self))]
+    pub async fn list_midi_profiles(&self) -> Result<Vec<(String, String)>, CallError> {
+        self.call(async move |k| k.list_midi_profiles().await).await
+    }
+
     /// Read a whole VFS file through the kernel's `Vfs` capability.
     #[tracing::instrument(skip(self))]
     pub async fn vfs_read_all(&self, path: impl Into<String> + std::fmt::Debug) -> Result<Vec<u8>, CallError> {
@@ -1474,6 +1492,9 @@ struct RpcActor {
     /// Set once at construction; the server keys subscriptions on
     /// `(principal, instance)`.
     instance: String,
+    /// When true, connect directly on `kaijutsu-audio` without ever opening
+    /// `kaijutsu-ui` (required for `KeyRole::Audio` daemon rigs).
+    audio_rig: bool,
 
     // ── state (updated only inside `run`) ──
     state: ActorState,
@@ -1639,6 +1660,7 @@ impl RpcActor {
         context_id: Option<ContextId>,
         instance: String,
         scope_blocks_to_context: bool,
+        audio_rig: bool,
         rx: mpsc::Receiver<ChannelCmd>,
         event_tx: broadcast::Sender<ServerEvent>,
         status_tx: broadcast::Sender<ConnectionStatus>,
@@ -1653,6 +1675,7 @@ impl RpcActor {
         Self {
             config,
             instance,
+            audio_rig,
             state: ActorState::Idle,
             bound_kernel_id: None,
             context_id,
@@ -1751,6 +1774,7 @@ impl RpcActor {
             self.context_id,
             self.instance.clone(),
             watched,
+            self.audio_rig,
             self.event_tx.clone(),
             peer_registration,
             self.midi_exchange.clone(),
@@ -1928,11 +1952,46 @@ impl RpcActor {
             // stays `Connecting`, inside the same total budget.
             ConnectOutcome::Ok(built) if self.audio_attach_is_pending() => {
                 let registration = self.peer_registration_for_handshake();
+                let event_tx = self.event_tx.clone();
+                let midi_exchange = self.midi_exchange.clone();
                 self.connecting_task = Some(tokio::task::spawn_local(async move {
-                    match reattach_registration(&built.kernel, registration.as_ref()).await {
-                        Ok(()) => ConnectOutcome::Ok(built),
-                        Err(outcome) => outcome,
+                    if let Err(outcome) =
+                        reattach_registration(&built.kernel, registration.as_ref()).await
+                    {
+                        return outcome;
                     }
+                    if let Some((cfg, Some(_))) = registration.as_ref() {
+                        let audio_cb = crate::subscriptions::audio_events_client(
+                            event_tx,
+                            midi_exchange,
+                        );
+                        match tokio::time::timeout(
+                            SUBSCRIBE_TIMEOUT,
+                            built.kernel.subscribe_audio_events(audio_cb, &cfg.instance),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                log::info!(
+                                    "Subscribed AudioEvents on kaijutsu-audio for {}",
+                                    cfg.nick
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                return ConnectOutcome::Permanent(format!(
+                                    "subscribeAudioEvents failed for audio node {}: {e}",
+                                    cfg.nick
+                                ));
+                            }
+                            Err(_) => {
+                                return ConnectOutcome::Transient(format!(
+                                    "subscribeAudioEvents timed out for audio node {}",
+                                    cfg.nick
+                                ));
+                            }
+                        }
+                    }
+                    ConnectOutcome::Ok(built)
                 }));
             }
             ConnectOutcome::Ok(built) => self.enter_connected(built),
@@ -2122,21 +2181,45 @@ impl RpcActor {
                 // storage, then dispatch the attach itself as usual. Clones of
                 // `conn` are taken before the `self` mutation so the immutable
                 // borrow is released first.
-                let client = conn.client.clone();
                 let kernel = conn.kernel.clone();
+                let event_tx = self.event_tx.clone();
+                let midi_exchange = self.midi_exchange.clone();
+                let is_audio = audio_tx.is_some();
                 self.peer_registration = Some((config.clone(), audio_tx.clone()));
                 self.peer_attach_pending = false;
                 tokio::task::spawn_local(
-                    dispatch_kernel_command(
-                        RpcCommand::AttachPeer {
-                            config,
-                            audio_tx,
-                            reply,
-                        },
-                        client,
-                        kernel,
-                        close_tx,
-                    )
+                    async move {
+                        let result = match tokio::time::timeout(
+                            RPC_CALL_TIMEOUT,
+                            kernel.attach_registration(&config, audio_tx),
+                        )
+                        .await
+                        {
+                            Ok(Ok(r)) => {
+                                if is_audio {
+                                    let audio_cb = crate::subscriptions::audio_events_client(
+                                        event_tx,
+                                        midi_exchange,
+                                    );
+                                    match tokio::time::timeout(
+                                        SUBSCRIBE_TIMEOUT,
+                                        kernel.subscribe_audio_events(audio_cb, &config.instance),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => Ok(r),
+                                        Ok(Err(e)) => Err(classify_rpc_error(e, &close_tx)),
+                                        Err(_) => Err(CallError::Timeout(SUBSCRIBE_TIMEOUT)),
+                                    }
+                                } else {
+                                    Ok(r)
+                                }
+                            }
+                            Ok(Err(e)) => Err(classify_rpc_error(e, &close_tx)),
+                            Err(_) => Err(CallError::Timeout(RPC_CALL_TIMEOUT)),
+                        };
+                        let _ = reply.send(result);
+                    }
                     .instrument(span),
                 );
             }
@@ -2232,13 +2315,15 @@ impl RpcActor {
     /// (Re)issue the block-events subscription scoped to `watched_filter_contexts`,
     /// replacing any prior subscription on `(principal, instance)`. Best-effort.
     fn resubscribe_blocks(&self) {
+        if self.audio_rig {
+            return;
+        }
         let Some(conn) = self.connection.as_ref() else {
             return;
         };
         let kernel = conn.kernel.clone();
         let event_tx = self.event_tx.clone();
         let instance = self.instance.clone();
-        let midi_exchange = self.midi_exchange.clone();
         let contexts = watched_filter_contexts(
             self.scope_blocks_to_context,
             self.context_id,
@@ -2246,7 +2331,7 @@ impl RpcActor {
         );
         tokio::task::spawn_local(async move {
             let (block_client, filter) =
-                block_events_client_and_filter(&event_tx, contexts, midi_exchange);
+                block_events_client_and_filter(&event_tx, contexts);
             match tokio::time::timeout(
                 SUBSCRIBE_TIMEOUT,
                 kernel.subscribe_blocks_filtered(block_client, &filter, &instance),
@@ -2544,6 +2629,7 @@ fn spawn_handshake(
     context_id: Option<ContextId>,
     instance: String,
     watched: Vec<ContextId>,
+    audio_rig: bool,
     event_tx: broadcast::Sender<ServerEvent>,
     peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
@@ -2555,6 +2641,7 @@ fn spawn_handshake(
             context_id,
             instance,
             watched,
+            audio_rig,
             event_tx,
             peer_registration,
             midi_exchange,
@@ -2568,20 +2655,17 @@ fn spawn_handshake(
 fn block_events_client_and_filter(
     event_tx: &broadcast::Sender<ServerEvent>,
     contexts: Vec<ContextId>,
-    midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
 ) -> (
-    crate::kaijutsu_capnp::block_events::Client,
+    crate::ui_capnp::block_events::Client,
     kaijutsu_types::BlockEventFilter,
 ) {
     let block_fwd = BlockEventsForwarder {
         event_tx: event_tx.clone(),
-        midi_exchange,
         last_ordered_seq: std::sync::atomic::AtomicU64::new(0),
-        last_timing_seq: std::sync::atomic::AtomicU64::new(0),
         closed: std::sync::atomic::AtomicBool::new(false),
         dropped_since_closed: std::sync::atomic::AtomicU64::new(0),
     };
-    let block_client: crate::kaijutsu_capnp::block_events::Client =
+    let block_client: crate::ui_capnp::block_events::Client =
         capnp_rpc::new_client(block_fwd);
     let filter = if contexts.is_empty() {
         kaijutsu_types::BlockEventFilter::default()
@@ -2655,11 +2739,11 @@ async fn reattach_registration(
 /// handshake ends.
 async fn subscribe_mandatory(
     kernel: &KernelHandle,
-    block_client: crate::kaijutsu_capnp::block_events::Client,
+    block_client: crate::ui_capnp::block_events::Client,
     filter: &kaijutsu_types::BlockEventFilter,
     instance: &str,
-    editor_client: crate::kaijutsu_capnp::editor_events::Client,
-    turn_client: crate::kaijutsu_capnp::turn_events::Client,
+    editor_client: crate::ui_capnp::editor_events::Client,
+    turn_client: crate::ui_capnp::turn_events::Client,
 ) -> Result<(), ConnectOutcome> {
     // `try_join!` short-circuits: if any subscription fails, the others are
     // cancelled and we return immediately. `futures::future::join` would wait
@@ -2710,11 +2794,83 @@ async fn connect_handshake(
     context_id: Option<ContextId>,
     instance: String,
     watched: Vec<ContextId>,
+    audio_rig: bool,
     event_tx: broadcast::Sender<ServerEvent>,
     peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
 ) -> ConnectOutcome {
+    if audio_rig {
+        let client = match tokio::time::timeout(SSH_DIAL_TIMEOUT, crate::connect_ssh_audio(config)).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(ConnectError::Ssh(e))) if e.is_permanent() => {
+                return ConnectOutcome::Permanent(format!("ssh: {e}"));
+            }
+            Ok(Err(e)) => return ConnectOutcome::Transient(format!("ssh: {e}")),
+            Err(_) => {
+                return ConnectOutcome::Transient(format!(
+                    "ssh dial exceeded {:?}",
+                    SSH_DIAL_TIMEOUT
+                ));
+            }
+        };
+        let (kernel, kernel_id) = match tokio::time::timeout(
+            RPC_BIND_KERNEL_TIMEOUT,
+            client.bind_audio(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                let msg = format!("bind_audio: {e}");
+                return if is_disconnect_error(&msg) {
+                    ConnectOutcome::Transient(msg)
+                } else {
+                    ConnectOutcome::Permanent(msg)
+                };
+            }
+            Err(_) => {
+                return ConnectOutcome::Transient(format!(
+                    "bind_audio exceeded {:?}",
+                    RPC_BIND_KERNEL_TIMEOUT
+                ));
+            }
+        };
+        if let Err(outcome) = reattach_registration(&kernel, peer_registration.as_ref()).await {
+            return outcome;
+        }
+        let audio_instance = peer_registration
+            .as_ref()
+            .map(|(cfg, _)| cfg.instance.as_str())
+            .unwrap_or(instance.as_str());
+        let audio_cb =
+            crate::subscriptions::audio_events_client(event_tx.clone(), midi_exchange.clone());
+        match tokio::time::timeout(
+            SUBSCRIBE_TIMEOUT,
+            kernel.subscribe_audio_events(audio_cb, audio_instance),
+        )
+        .await
+        {
+            Ok(Ok(())) => log::info!("Subscribed AudioEvents on kaijutsu-audio ({audio_instance})"),
+            Ok(Err(e)) => {
+                return ConnectOutcome::Permanent(format!(
+                    "subscribeAudioEvents failed: {e}"
+                ));
+            }
+            Err(_) => {
+                return ConnectOutcome::Transient(
+                    "subscribeAudioEvents timed out".to_string(),
+                );
+            }
+        }
+        return ConnectOutcome::Ok(BuiltConnection {
+            client,
+            kernel,
+            kernel_id,
+            joined_context: None,
+        });
+    }
+
     // 1. SSH dial + auth + channel open (with per-phase deadline).
     let client = match tokio::time::timeout(SSH_DIAL_TIMEOUT, connect_ssh(config)).await {
         Ok(Ok(c)) => c,
@@ -2790,9 +2946,33 @@ async fn connect_handshake(
     };
 
     // 3.5. Re-attach the remembered registration (the kernel's registries
-    //      reset on restart).
+    //      reset on restart). Audio nodes also subscribe to `AudioEvents`
+    //      (`onRenderCue`, `onBeatSync`, `exchange`) on `kaijutsu-audio`.
     if let Err(outcome) = reattach_registration(&kernel, peer_registration.as_ref()).await {
         return outcome;
+    }
+    if let Some((cfg, Some(_))) = peer_registration.as_ref() {
+        let audio_cb = crate::subscriptions::audio_events_client(event_tx.clone(), midi_exchange.clone());
+        match tokio::time::timeout(
+            SUBSCRIBE_TIMEOUT,
+            kernel.subscribe_audio_events(audio_cb, &cfg.instance),
+        )
+        .await
+        {
+            Ok(Ok(())) => log::info!("Subscribed AudioEvents on kaijutsu-audio for {}", cfg.nick),
+            Ok(Err(e)) => {
+                return ConnectOutcome::Permanent(format!(
+                    "subscribeAudioEvents failed for audio node {}: {e}",
+                    cfg.nick
+                ));
+            }
+            Err(_) => {
+                return ConnectOutcome::Transient(format!(
+                    "subscribeAudioEvents timed out for audio node {}",
+                    cfg.nick
+                ));
+            }
+        }
     }
 
     // 3.6. Reseed the open asks and subscribe to the ledger push from the
@@ -2806,7 +2986,7 @@ async fn connect_handshake(
                 let generation = listing.generation;
                 ledger_tx.send_replace(crate::ledger::LedgerState::from_listing(generation, listing.asks));
                 let sink = ledger_tx.clone();
-                let ledger_client: crate::kaijutsu_capnp::ledger_events::Client =
+                let ledger_client: crate::control_capnp::ledger_events::Client =
                     capnp_rpc::new_client(LedgerEventsForwarder {
                         on_push: Box::new(move |push| sink.send_modify(|state| state.apply(&push))),
                     });
@@ -2830,7 +3010,7 @@ async fn connect_handshake(
     // 4. Subscribe to block, editor, and turn events in parallel.
     //    `watched` is precomputed before the handshake; `JoinedContext` re-scopes if needed.
     let (block_client, filter) =
-        block_events_client_and_filter(&event_tx, watched, midi_exchange);
+        block_events_client_and_filter(&event_tx, watched);
 
     // Editor push events ride the same shared `event_tx` ServerEvent broadcast,
     // so `EditorStateChanged`/`EditorClosed` reach the app via the same stream
@@ -2839,7 +3019,7 @@ async fn connect_handshake(
     let editor_fwd = EditorEventsForwarder {
         event_tx: event_tx.clone(),
     };
-    let editor_client: crate::kaijutsu_capnp::editor_events::Client =
+    let editor_client: crate::ui_capnp::editor_events::Client =
         capnp_rpc::new_client(editor_fwd);
 
     // Turn outcomes ride the same shared `event_tx`, alongside the editor and
@@ -2851,7 +3031,7 @@ async fn connect_handshake(
     let turn_fwd = TurnEventsForwarder {
         event_tx: event_tx.clone(),
     };
-    let turn_client: crate::kaijutsu_capnp::turn_events::Client =
+    let turn_client: crate::ui_capnp::turn_events::Client =
         capnp_rpc::new_client(turn_fwd);
 
     if let Err(outcome) =
@@ -3170,6 +3350,7 @@ fn build_actor(
     context_id: Option<ContextId>,
     instance: String,
     scope_blocks_to_context: bool,
+    audio_rig: bool,
 ) -> (ActorHandle, impl std::future::Future<Output = ()>) {
     let (tx, rx) = mpsc::channel::<ChannelCmd>(CHANNEL_CAPACITY);
     let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
@@ -3179,7 +3360,7 @@ fn build_actor(
     let (status_watch_tx, status_watch_rx) = watch::channel(ConnectionStatus::Idle);
     let connection_epoch = Arc::new(AtomicU64::new(0));
 
-    // One slot, shared by the actor (which hands it to every block-events
+    // One slot, shared by the actor (which hands it to every AudioEvents
     // forwarder it builds, reconnects included) and the handle (where a
     // MIDI-capable client installs its worker).
     let midi_exchange = crate::midi_exchange::MidiExchangeSlot::new();
@@ -3202,6 +3383,7 @@ fn build_actor(
         context_id,
         instance,
         scope_blocks_to_context,
+        audio_rig,
         rx,
         event_tx.clone(),
         status_tx.clone(),
@@ -3231,7 +3413,18 @@ pub fn spawn_actor(
     instance: String,
     scope_blocks_to_context: bool,
 ) -> ActorHandle {
-    let (handle, fut) = build_actor(config, context_id, instance, scope_blocks_to_context);
+    let (handle, fut) = build_actor(config, context_id, instance, scope_blocks_to_context, false);
+    tokio::task::spawn_local(fut);
+    handle
+}
+
+/// Spawn an audio-rig RPC actor in the current `LocalSet` context.
+///
+/// Connects directly on `kaijutsu-audio` (`AudioWorld` -> `Audio`) and never
+/// opens `kaijutsu-ui`, allowing `KeyRole::Audio` daemon keys to operate
+/// while staying strictly barred from the interactive UI subsystem.
+pub fn spawn_audio_actor(config: SshConfig, instance: String) -> ActorHandle {
+    let (handle, fut) = build_actor(config, None, instance, false, true);
     tokio::task::spawn_local(fut);
     handle
 }
@@ -3249,6 +3442,25 @@ pub fn spawn_actor_thread(
     instance: String,
     scope_blocks_to_context: bool,
 ) -> std::io::Result<ActorHandle> {
+    spawn_actor_thread_inner(config, context_id, instance, scope_blocks_to_context, false)
+}
+
+/// Spawn an audio-rig RPC actor on its own dedicated OS thread (`kaijutsu-audio`
+/// primary channel; never opens `kaijutsu-ui`).
+pub fn spawn_audio_actor_thread(
+    config: SshConfig,
+    instance: String,
+) -> std::io::Result<ActorHandle> {
+    spawn_actor_thread_inner(config, None, instance, false, true)
+}
+
+fn spawn_actor_thread_inner(
+    config: SshConfig,
+    context_id: Option<ContextId>,
+    instance: String,
+    scope_blocks_to_context: bool,
+    audio_rig: bool,
+) -> std::io::Result<ActorHandle> {
     let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("kaijutsu-rpc-actor".into())
@@ -3265,8 +3477,13 @@ pub fn spawn_actor_thread(
             };
             let local = tokio::task::LocalSet::new();
             rt.block_on(async move {
-                let (handle, fut) =
-                    build_actor(config, context_id, instance, scope_blocks_to_context);
+                let (handle, fut) = build_actor(
+                    config,
+                    context_id,
+                    instance,
+                    scope_blocks_to_context,
+                    audio_rig,
+                );
                 if handle_tx.send(handle).is_err() {
                     return;
                 }
@@ -3299,11 +3516,11 @@ mod tests {
         calls: TurnCalls,
     }
 
-    impl crate::kaijutsu_capnp::kernel::Server for TurnKernel {
+    impl crate::ui_capnp::ui_kernel::Server for TurnKernel {
         async fn turn_in_flight(
             self: capnp::capability::Rc<Self>,
-            params: crate::kaijutsu_capnp::kernel::TurnInFlightParams,
-            mut results: crate::kaijutsu_capnp::kernel::TurnInFlightResults,
+            params: crate::ui_capnp::ui_kernel::TurnInFlightParams,
+            mut results: crate::ui_capnp::ui_kernel::TurnInFlightResults,
         ) -> Result<(), capnp::Error> {
             let id = ContextId::try_from_slice(params.get()?.get_context_id()?).unwrap();
             self.calls.borrow_mut().push((id, None));
@@ -3312,8 +3529,8 @@ mod tests {
         }
         async fn interrupt_context(
             self: capnp::capability::Rc<Self>,
-            params: crate::kaijutsu_capnp::kernel::InterruptContextParams,
-            mut results: crate::kaijutsu_capnp::kernel::InterruptContextResults,
+            params: crate::ui_capnp::ui_kernel::InterruptContextParams,
+            mut results: crate::ui_capnp::ui_kernel::InterruptContextResults,
         ) -> Result<(), capnp::Error> {
             let params = params.get()?;
             let id = ContextId::try_from_slice(params.get_context_id()?).unwrap();
@@ -3621,39 +3838,25 @@ mod tests {
     /// A kernel that never answers, except where a test needs a verdict.
     struct StubKernel;
 
-    impl crate::kaijutsu_capnp::kernel::Server for StubKernel {
+    impl crate::ui_capnp::ui_kernel::Server for StubKernel {
         async fn drift_queue(
             self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::DriftQueueParams,
-            _: crate::kaijutsu_capnp::kernel::DriftQueueResults,
+            _: crate::ui_capnp::ui_kernel::DriftQueueParams,
+            _: crate::ui_capnp::ui_kernel::DriftQueueResults,
         ) -> Result<(), capnp::Error> {
             std::future::pending().await
         }
         async fn drift_cancel(
             self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::DriftCancelParams,
-            _: crate::kaijutsu_capnp::kernel::DriftCancelResults,
+            _: crate::ui_capnp::ui_kernel::DriftCancelParams,
+            _: crate::ui_capnp::ui_kernel::DriftCancelResults,
         ) -> Result<(), capnp::Error> {
             Err(capnp::Error::disconnected("Peer disconnected.".into()))
         }
         async fn execute_kj(
             self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::ExecuteKjParams,
-            _: crate::kaijutsu_capnp::kernel::ExecuteKjResults,
-        ) -> Result<(), capnp::Error> {
-            std::future::pending().await
-        }
-        async fn declare_context_mcp_servers(
-            self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::DeclareContextMcpServersParams,
-            _: crate::kaijutsu_capnp::kernel::DeclareContextMcpServersResults,
-        ) -> Result<(), capnp::Error> {
-            std::future::pending().await
-        }
-        async fn repl_exec(
-            self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::ReplExecParams,
-            _: crate::kaijutsu_capnp::kernel::ReplExecResults,
+            _: crate::ui_capnp::ui_kernel::ExecuteKjParams,
+            _: crate::ui_capnp::ui_kernel::ExecuteKjResults,
         ) -> Result<(), capnp::Error> {
             std::future::pending().await
         }
@@ -3665,25 +3868,25 @@ mod tests {
         turns: capnp::Error,
     }
 
-    impl crate::kaijutsu_capnp::kernel::Server for SubscribeKernel {
+    impl crate::ui_capnp::ui_kernel::Server for SubscribeKernel {
         async fn subscribe_blocks_filtered(
             self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::SubscribeBlocksFilteredParams,
-            _: crate::kaijutsu_capnp::kernel::SubscribeBlocksFilteredResults,
+            _: crate::ui_capnp::ui_kernel::SubscribeBlocksFilteredParams,
+            _: crate::ui_capnp::ui_kernel::SubscribeBlocksFilteredResults,
         ) -> Result<(), capnp::Error> {
             Ok(())
         }
         async fn subscribe_editor(
             self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::SubscribeEditorParams,
-            _: crate::kaijutsu_capnp::kernel::SubscribeEditorResults,
+            _: crate::ui_capnp::ui_kernel::SubscribeEditorParams,
+            _: crate::ui_capnp::ui_kernel::SubscribeEditorResults,
         ) -> Result<(), capnp::Error> {
             Ok(())
         }
         async fn subscribe_turn_events(
             self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::SubscribeTurnEventsParams,
-            _: crate::kaijutsu_capnp::kernel::SubscribeTurnEventsResults,
+            _: crate::ui_capnp::ui_kernel::SubscribeTurnEventsParams,
+            _: crate::ui_capnp::ui_kernel::SubscribeTurnEventsResults,
         ) -> Result<(), capnp::Error> {
             Err(self.turns.clone())
         }
@@ -3693,18 +3896,18 @@ mod tests {
     /// default answers for it.
     struct NoTurnsKernel;
 
-    impl crate::kaijutsu_capnp::kernel::Server for NoTurnsKernel {
+    impl crate::ui_capnp::ui_kernel::Server for NoTurnsKernel {
         async fn subscribe_blocks_filtered(
             self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::SubscribeBlocksFilteredParams,
-            _: crate::kaijutsu_capnp::kernel::SubscribeBlocksFilteredResults,
+            _: crate::ui_capnp::ui_kernel::SubscribeBlocksFilteredParams,
+            _: crate::ui_capnp::ui_kernel::SubscribeBlocksFilteredResults,
         ) -> Result<(), capnp::Error> {
             Ok(())
         }
         async fn subscribe_editor(
             self: capnp::capability::Rc<Self>,
-            _: crate::kaijutsu_capnp::kernel::SubscribeEditorParams,
-            _: crate::kaijutsu_capnp::kernel::SubscribeEditorResults,
+            _: crate::ui_capnp::ui_kernel::SubscribeEditorParams,
+            _: crate::ui_capnp::ui_kernel::SubscribeEditorResults,
         ) -> Result<(), capnp::Error> {
             Ok(())
         }
@@ -3713,15 +3916,11 @@ mod tests {
     /// Subscribe against `kernel` and feed a failure to an actor that is
     /// `Connecting`, returning the state it settles in.
     async fn settled_after_subscribing(
-        kernel: impl crate::kaijutsu_capnp::kernel::Server + 'static,
+        kernel: impl crate::ui_capnp::ui_kernel::Server + 'static,
     ) -> ActorState {
         let kernel = KernelHandle::for_test(capnp_rpc::new_client(kernel));
         let (event_tx, _) = broadcast::channel(8);
-        let (block_client, filter) = block_events_client_and_filter(
-            &event_tx,
-            Vec::new(),
-            crate::midi_exchange::MidiExchangeSlot::new(),
-        );
+        let (block_client, filter) = block_events_client_and_filter(&event_tx, Vec::new());
         let outcome = subscribe_mandatory(
             &kernel,
             block_client,
@@ -3767,15 +3966,40 @@ mod tests {
             .await;
     }
 
+    struct StubConsole;
+    impl crate::console_capnp::console::Server for StubConsole {
+        async fn execute_kj(
+            self: std::rc::Rc<Self>,
+            _: crate::console_capnp::console::ExecuteKjParams,
+            _: crate::console_capnp::console::ExecuteKjResults,
+        ) -> capnp::Result<()> {
+            std::future::pending().await
+        }
+        async fn declare_context_mcp_servers(
+            self: std::rc::Rc<Self>,
+            _: crate::console_capnp::console::DeclareContextMcpServersParams,
+            _: crate::console_capnp::console::DeclareContextMcpServersResults,
+        ) -> capnp::Result<()> {
+            std::future::pending().await
+        }
+        async fn repl_exec(
+            self: std::rc::Rc<Self>,
+            _: crate::console_capnp::console::ReplExecParams,
+            _: crate::console_capnp::console::ReplExecResults,
+        ) -> capnp::Result<()> {
+            std::future::pending().await
+        }
+    }
+
     /// An actor in `Connected` against an in-process kernel. The transport behind
     /// `client` is never read; the kernel capability is in-process.
     async fn connected_actor(
-        kernel: crate::kaijutsu_capnp::kernel::Client,
+        kernel: crate::ui_capnp::ui_kernel::Client,
     ) -> (RpcActor, tokio::io::DuplexStream) {
         use tokio_util::compat::TokioAsyncReadCompatExt;
         let (near, far) = tokio::io::duplex(64 * 1024);
         let client = RpcClient::from_stream(near.compat()).await.unwrap();
-        let kernel = KernelHandle::for_test(kernel);
+        let kernel = KernelHandle::for_test_with_console(kernel, capnp_rpc::new_client(StubConsole));
         let mut actor = test_actor();
         actor.connection = Some(ConnectionState { client, kernel });
         (actor, far)
@@ -4040,6 +4264,7 @@ mod tests {
             SshConfig::default(),
             None,
             "test-actor".to_string(),
+            false,
             false,
             rx,
             event_tx,

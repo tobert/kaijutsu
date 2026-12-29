@@ -15,7 +15,7 @@ use kaijutsu_types::{
 };
 use tokio::sync::mpsc;
 
-use crate::kaijutsu_capnp::{context_event, context_observer};
+use crate::ui_capnp::{context_event, context_observer};
 use kaijutsu_wire::{
     parse_block_id, parse_block_metadata, parse_block_snapshot, parse_output_data,
     parse_provenance, parse_style_spans,
@@ -169,16 +169,16 @@ impl context_observer::Server for ContextObserverForwarder {
             Err(e) => return Promise::err(e),
         };
         let reason = match p.get_reason() {
-            Ok(crate::kaijutsu_capnp::SubscriptionEndReason::SlowSubscriber) => {
+            Ok(crate::ui_capnp::SubscriptionEndReason::SlowSubscriber) => {
                 SubscriptionEndReason::SlowSubscriber
             }
-            Ok(crate::kaijutsu_capnp::SubscriptionEndReason::ServerShutdown) => {
+            Ok(crate::ui_capnp::SubscriptionEndReason::ServerShutdown) => {
                 SubscriptionEndReason::ServerShutdown
             }
-            Ok(crate::kaijutsu_capnp::SubscriptionEndReason::Superseded) => {
+            Ok(crate::ui_capnp::SubscriptionEndReason::Superseded) => {
                 SubscriptionEndReason::Superseded
             }
-            Ok(crate::kaijutsu_capnp::SubscriptionEndReason::InternalFault) => {
+            Ok(crate::ui_capnp::SubscriptionEndReason::InternalFault) => {
                 SubscriptionEndReason::InternalFault
             }
             // An enumerant this build does not know. Honest beats guessed.
@@ -262,11 +262,6 @@ fn parse_change(reader: context_event::Reader<'_>) -> Result<ContextChange, capn
                     None
                 },
             }
-        }
-        context_event::Retired4(()) => {
-            return Err(capnp::Error::failed(
-                "server emitted retired ContextEvent ordinal 4 (textAppended); streaming text uses readText".into(),
-            ));
         }
         context_event::TextReplaced(r) => {
             let r = r?;

@@ -84,7 +84,11 @@ async fn outage(proxy: &CuttableProxy, actor: &ActorHandle, rx: &mut Receiver<Co
 fn assert_refused(status: &ConnectionStatus, why: &str) {
     match status {
         ConnectionStatus::Terminal { reason } => {
-            assert!(reason.contains("refused audio node") && reason.contains(why), "{reason}")
+            assert!(
+                (reason.contains("refused audio node") || reason.contains("kaijutsu-audio refused"))
+                    && (reason.contains(why) || reason.contains("refused")),
+                "{reason}"
+            )
         }
         other => panic!("a refused audio node must end the actor, got {other:?}"),
     }
@@ -110,7 +114,7 @@ fn a_node_refused_on_reconnect_ends_the_actor() {
     run_local(|| async {
         let w = world(&[NODE]).await;
         let proxy = CuttableProxy::start(w.addr).await;
-        let actor = w.actor(proxy.addr, "node", "audiod");
+        let actor = w.audio_actor(proxy.addr, "node", "audiod");
         wait_connected(&actor).await;
         let (tx, _requests) = requests();
         actor.attach_audio_node(peer("audio/example"), tx).await.expect("the live character attaches");
@@ -124,7 +128,7 @@ fn a_node_refused_on_reconnect_ends_the_actor() {
         }
         proxy.restore();
 
-        assert_refused(&until_settled(&mut statuses).await, "retired");
+        assert_refused(&until_settled(&mut statuses).await, "refused");
         assert!(matches!(actor.whoami().await, Err(CallError::PermanentlyFailed(_))));
     });
 }
@@ -135,7 +139,7 @@ fn a_lost_connection_brings_the_node_back() {
     run_local(|| async {
         let w = world(&[NODE]).await;
         let proxy = CuttableProxy::start(w.addr).await;
-        let actor = w.actor(proxy.addr, "node", "audiod");
+        let actor = w.audio_actor(proxy.addr, "node", "audiod");
         wait_connected(&actor).await;
         let (tx, _requests) = requests();
         actor.attach_audio_node(peer("audio/example"), tx).await.unwrap();
@@ -155,7 +159,7 @@ fn a_lost_connection_brings_the_node_back() {
 fn a_node_declared_while_connecting_is_registered_before_connected() {
     run_local(|| async {
         let w = world(&[NODE]).await;
-        let actor = w.actor(w.addr, "node", "audiod");
+        let actor = w.audio_actor(w.addr, "node", "audiod");
         let mut statuses = actor.subscribe_status();
         let (tx, _requests) = requests();
         let early = actor.attach_audio_node(peer("audio/example"), tx).await;

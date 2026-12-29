@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::rpc::DisconnectToken;
 
-use crate::kaijutsu_capnp::{context_event, context_observer};
+use crate::ui_capnp::{context_event, context_observer};
 
 /// How long a delivery stays open once its first event arrives.
 /// Shared with `rpc.rs`'s `subscribe_ledger_events`.
@@ -280,7 +280,7 @@ async fn terminate_fault(
     let mut req = observer.on_terminated_request();
     {
         let mut p = req.get();
-        p.set_reason(crate::kaijutsu_capnp::SubscriptionEndReason::InternalFault);
+        p.set_reason(crate::ui_capnp::SubscriptionEndReason::InternalFault);
         p.set_delivered_version(delivered_version);
     }
     if tokio::time::timeout(TERMINATE_TIMEOUT, req.send().promise)
@@ -311,7 +311,7 @@ async fn terminate(
     let mut req = observer.on_terminated_request();
     {
         let mut p = req.get();
-        p.set_reason(crate::kaijutsu_capnp::SubscriptionEndReason::SlowSubscriber);
+        p.set_reason(crate::ui_capnp::SubscriptionEndReason::SlowSubscriber);
         p.set_delivered_version(delivered_version);
     }
     if tokio::time::timeout(TERMINATE_TIMEOUT, req.send().promise)
@@ -453,7 +453,7 @@ mod tests {
         timeout: bool,
         notice_timeout: bool,
         deliveries: tokio::sync::mpsc::UnboundedSender<u64>,
-        terminations: tokio::sync::mpsc::UnboundedSender<(crate::kaijutsu_capnp::SubscriptionEndReason, u64)>,
+        terminations: tokio::sync::mpsc::UnboundedSender<(crate::ui_capnp::SubscriptionEndReason, u64)>,
     }
 
     impl context_observer::Server for FailingObserver {
@@ -519,7 +519,7 @@ mod tests {
             if timeout {
                 assert!(disconnect.reason().is_some(), "an unknown acceptance forces snapshot recovery");
                 assert_eq!(ended.recv().await, Some((
-                    crate::kaijutsu_capnp::SubscriptionEndReason::InternalFault, 1,
+                    crate::ui_capnp::SubscriptionEndReason::InternalFault, 1,
                 )), "only acknowledged deliveries advance the recovery version");
             } else {
                 assert!(

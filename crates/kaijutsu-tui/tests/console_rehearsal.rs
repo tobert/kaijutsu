@@ -35,7 +35,7 @@ impl LocalOnly {
             identity_principal: binding.map(|k| k.principal.clone()),
             identity_role: match binding.map(|k| k.role) {
                 Some(setup::KeyRole::User) => KeyRole::User,
-                Some(setup::KeyRole::SpecializedMcp) => KeyRole::SpecializedMcp,
+                Some(setup::KeyRole::Agent) => KeyRole::Agent,
                 _ => KeyRole::Unknown,
             },
             root: status.root.map(|(name, _)| name),

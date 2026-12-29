@@ -8,7 +8,7 @@ use kaijutsu_types::{
     RememberResult,
 };
 
-use crate::kaijutsu_capnp as wire;
+use crate::control_capnp as wire;
 use crate::rpc::RpcError;
 
 fn text(t: capnp::Result<capnp::text::Reader<'_>>) -> Result<String, RpcError> {
@@ -211,20 +211,20 @@ mod tests {
             {
                 let mut a = asks.reborrow().get(0);
                 a.set_request_id("keep-1");
-                a.set_status(wire::AskStatus::Pending);
+                a.set_status(crate::common_capnp::AskStatus::Pending);
                 a.set_origin(wire::AskOrigin::ShellGate);
             }
             {
                 let mut b = asks.reborrow().get(1);
                 b.set_request_id("future-origin");
-                b.set_status(wire::AskStatus::Pending);
+                b.set_status(crate::common_capnp::AskStatus::Pending);
                 b.set_origin(wire::AskOrigin::Board);
                 b.set_created_at_ms(0x55AA_1234_5678_9ABC);
             }
             {
                 let mut c = asks.reborrow().get(2);
                 c.set_request_id("keep-2");
-                c.set_status(wire::AskStatus::Pending);
+                c.set_status(crate::common_capnp::AskStatus::Pending);
                 c.set_origin(wire::AskOrigin::Refusal);
             }
         }

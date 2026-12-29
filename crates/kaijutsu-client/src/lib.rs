@@ -32,11 +32,14 @@ pub mod ssh;
 pub mod subscriptions;
 pub mod turn_liveness;
 
-pub use kaijutsu_wire::kaijutsu_capnp;
+pub use kaijutsu_wire::{
+    audio_capnp, common_capnp, console_capnp, control_capnp, ui_capnp, video_capnp, xr_capnp,
+};
 
 pub use actor::{
     ActorHandle, AudioNodeInvocation, CallError, NotReadyReason, PeerAttachResult, PeerConfig,
-    UnansweredCommands, spawn_actor, spawn_actor_thread,
+    UnansweredCommands, spawn_actor, spawn_actor_thread, spawn_audio_actor,
+    spawn_audio_actor_thread,
 };
 pub use rpc::{
     AskAnswer, AskListing, AuthorBlock, ContextCost, ContextHud, ContextInfo, ContextMcpRefusal,
@@ -76,8 +79,8 @@ pub use share_server::{
 pub use ssh::{HostKeyPolicy, KeySource, SshClient, SshConfig, SshError};
 pub use subscriptions::{
     ConnectionStatus, ServerEvent, TurnCompletedStopReason, TurnOrigin,
-    block_events_channel, editor_events_channel, ledger_events_channel, turn_events_channel,
-    
+    audio_events_client, block_events_channel, editor_events_channel, ledger_events_channel,
+    turn_events_channel,
 };
 pub use midi_exchange::{
     MidiExchangeReceiver, MidiExchangeRequest, MidiExchangeSender, MidiExchangeSlot,
@@ -95,6 +98,18 @@ pub async fn connect_ssh(config: SshConfig) -> Result<RpcClient, ConnectError> {
     // Retain the SSH session handle for clean disconnect and keepalive.
     // Without this, the Handle<ClientHandler> is dropped and no
     // SSH_MSG_DISCONNECT can be sent for graceful shutdown.
+    client.retain_ssh_session(ssh);
+    Ok(client)
+}
+
+/// Connect to a server via SSH (`kaijutsu-audio` subsystem only) and return an
+/// audio-rig RPC client. Never opens `kaijutsu-ui`.
+/// Must be called within a `tokio::task::LocalSet` context.
+pub async fn connect_ssh_audio(config: SshConfig) -> Result<RpcClient, ConnectError> {
+    let mut ssh = SshClient::new(config);
+    let rpc_channel = ssh.connect_audio().await?;
+    let rpc_stream = rpc_channel.into_stream();
+    let mut client = RpcClient::new_audio(rpc_stream).await?;
     client.retain_ssh_session(ssh);
     Ok(client)
 }

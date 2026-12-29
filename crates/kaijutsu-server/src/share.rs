@@ -59,8 +59,10 @@ impl ShareAuth {
             None => return Err("key is no longer present in auth.db".into()),
         }
         match self.role {
-            KeyRole::Kaishd => Err("kaishd keys may not open kaijutsu-share".into()),
-            KeyRole::User | KeyRole::SpecializedMcp => Ok(()),
+            KeyRole::Kaishd | KeyRole::Audio | KeyRole::Video | KeyRole::Device => {
+                Err(format!("{} keys may not open kaijutsu-share", self.role.as_str()))
+            }
+            KeyRole::User | KeyRole::Agent => Ok(()),
             KeyRole::Unknown => match db.enrolled_owner(&self.fingerprint, self.principal) {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => Err("unknown-role key has no live enrollment".into()),

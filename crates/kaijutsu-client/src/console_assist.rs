@@ -9,7 +9,7 @@
 //! is a reason to fall back to another path: the caller reports the assist
 //! as unavailable.
 
-use crate::kaijutsu_capnp as wire;
+use crate::console_capnp as wire;
 use crate::rpc::RpcError;
 
 /// Why the assist cannot be used on this connection, from the client's side.

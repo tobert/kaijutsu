@@ -6,15 +6,6 @@ use std::collections::BTreeMap;
 
 use crate::midi_match::{MatchedPort, PortFacts};
 
-/// Where device profiles live. The durable half of a device; `/run/midi` (the
-/// kernel's ephemeral half) is written by our reports.
-/// Derived from the shared path builder rather than written out, so the app
-/// cannot drift from the kernel's device tree when a root moves.
-pub(crate) static DEVICES_DIR: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let one = kaijutsu_types::paths::midi_device_path("x");
-    one.rsplit_once('/').expect("device path has a parent").0.to_string()
-});
-
 /// Platform backend name reported to the kernel.
 #[cfg(target_os = "linux")]
 pub(crate) const BACKEND: &str = "alsa";

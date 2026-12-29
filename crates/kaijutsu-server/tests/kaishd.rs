@@ -29,7 +29,7 @@ use kaijutsu_types::kaishd::{
     RunKaishReply, RunKaishRequest, RunOutcome, Termination,
 };
 use kaijutsu_types::{
-    ContextId, SSH_KAISHD_SUBSYSTEM, SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM,
+    ContextId, SSH_KAISHD_SUBSYSTEM, SSH_UI_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM,
     SSH_XR_SUBSYSTEM, SessionId,
 };
 use russh::ChannelMsg;
@@ -468,8 +468,15 @@ fn provider_and_person_cannot_exchange_subsystems() {
     run_local(|| async {
         let f = Fixture::start().await;
         refused(f.root.clone(), SSH_KAISHD_SUBSYSTEM).await;
-        refused(f.root.clone(), SSH_XR_SUBSYSTEM).await;
-        for subsystem in [SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM, SSH_XR_SUBSYSTEM] {
+        for subsystem in [
+            SSH_UI_SUBSYSTEM,
+            kaijutsu_types::SSH_CONSOLE_SUBSYSTEM,
+            kaijutsu_types::SSH_CONTROL_SUBSYSTEM,
+            kaijutsu_types::SSH_AUDIO_SUBSYSTEM,
+            SSH_SFTP_SUBSYSTEM,
+            SSH_SHARE_SUBSYSTEM,
+            SSH_XR_SUBSYSTEM,
+        ] {
             refused(f.provider.clone(), subsystem).await;
         }
     });
@@ -486,7 +493,7 @@ fn agent_enrollment_does_not_authorize_a_headset() {
         // Use separate keys for both enrollment states. An SSH refusal can
         // arrive before authentication's background last-used write finishes.
         let mut cases = Vec::new();
-        for role in [KeyRole::Unknown, KeyRole::SpecializedMcp] {
+        for role in [KeyRole::Unknown, KeyRole::Agent] {
             for enrolled in [false, true] {
                 let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
                 let fp = auth.add_key_with_role(agent, key.public_key(), Some("headset"), role).unwrap();

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use kaijutsu_audio_runtime::{Engine, Options};
-use kaijutsu_client::{ConnectionStatus, KeySource, PeerConfig, SshConfig, spawn_actor};
+use kaijutsu_client::{ConnectionStatus, KeySource, PeerConfig, SshConfig, spawn_audio_actor};
 use kaijutsu_types::ContextId;
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
@@ -128,7 +128,7 @@ async fn run(cli: Cli) -> Result<()> {
         host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(cli.insecure),
     };
     let instance = format!("kaijutsu-audiod-{}", uuid::Uuid::new_v4());
-    let actor = spawn_actor(ssh.clone(), None, instance.clone(), false);
+    let actor = spawn_audio_actor(ssh.clone(), instance.clone());
     let context = tokio::time::timeout(Duration::from_secs(cli.connect_timeout), async {
         let mut status = actor.watch_status();
         // The first command wakes an idle actor and may return NotReady.
@@ -140,13 +140,13 @@ async fn run(cli: Cli) -> Result<()> {
         let target = match cli.context.as_deref() {
             None => None,
             Some(reference) => {
-                let context = if let Ok(id) = ContextId::parse(reference) {
-                    actor.list_contexts().await?.into_iter().find(|c| c.id == id)
-                } else { actor.resolve_context_label(reference).await? };
-                let context = context.with_context(|| format!("capture context '{reference}' does not exist"))?;
-                if context.archived || context.concluded_at.is_some() { bail!("capture context '{reference}' is not live"); }
-                actor.join_context(context.id).await?;
-                Some(context.id)
+                let id = ContextId::parse(reference).with_context(|| {
+                    format!(
+                        "capture context '{reference}' must be a ContextId UUID \
+                         (audio rig connections run on kaijutsu-audio without kaijutsu-ui)"
+                    )
+                })?;
+                Some(id)
             }
         };
         Ok::<_, anyhow::Error>(target)

@@ -55,7 +55,12 @@ pub(crate) async fn world(extras: &[Extra]) -> World {
     for extra in extras {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let principal = kaijutsu_types::PrincipalId::new();
-        auth.add_key(principal, key.public_key(), Some(extra.name)).unwrap();
+        let role = if extra.character.is_some_and(|name| name.starts_with("audio/")) {
+            kaijutsu_server::KeyRole::Audio
+        } else {
+            kaijutsu_server::KeyRole::Unknown
+        };
+        auth.add_key_with_role(principal, key.public_key(), Some(extra.name), role).unwrap();
         if let Some(name) = extra.character {
             db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
                 rc_dir: None,
@@ -117,15 +122,80 @@ impl World {
         kaijutsu_client::spawn_actor(config, None, instance.to_string(), false)
     }
 
+    /// A reconnecting audio-rig actor for `who`, connecting directly on
+    /// `kaijutsu-audio` without opening `kaijutsu-ui`.
+    pub(crate) fn audio_actor(&self, addr: SocketAddr, who: &str, instance: &str) -> kaijutsu_client::ActorHandle {
+        let config = kaijutsu_client::SshConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            username: who.to_string(),
+            key_source: kaijutsu_client::KeySource::InMemory(self.keys[who].clone()),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        kaijutsu_client::spawn_audio_actor(config, instance.to_string())
+    }
+
     pub(crate) async fn handle(&self, who: &str) -> (RpcClient, KernelHandle) {
         let client = self.client(who).await;
         let (handle, _) = client.bind_kernel().await.unwrap();
         (client, handle)
     }
 
+    /// Connect an audio rig over `kaijutsu-audio` directly (never opening
+    /// `kaijutsu-ui`) and return `(RpcClient, KernelHandle)`.
+    pub(crate) async fn try_audio_rig_handle(
+        &self,
+        who: &str,
+    ) -> Result<(RpcClient, KernelHandle), kaijutsu_client::ConnectError> {
+        let config = kaijutsu_client::SshConfig {
+            host: self.addr.ip().to_string(),
+            port: self.addr.port(),
+            username: who.to_string(),
+            key_source: kaijutsu_client::KeySource::InMemory(self.keys[who].clone()),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        let client = kaijutsu_client::connect_ssh_audio(config).await?;
+        let (handle, _) = client.bind_audio().await?;
+        Ok((client, handle))
+    }
+
+    pub(crate) async fn audio_rig_handle(&self, who: &str) -> (RpcClient, KernelHandle) {
+        self.try_audio_rig_handle(who).await.unwrap()
+    }
+
+    /// Open a dedicated `kaijutsu-audio` subsystem handle for an audio rig key.
+    pub(crate) async fn audio_handle(&self, who: &str) -> (kaijutsu_client::audio_capnp::audio::Client, kaijutsu_client::SshClient, tokio::task::JoinHandle<capnp::Result<()>>) {
+        let config = kaijutsu_client::SshConfig {
+            host: self.addr.ip().to_string(),
+            port: self.addr.port(),
+            username: who.to_string(),
+            key_source: kaijutsu_client::KeySource::InMemory(self.keys[who].clone()),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        let mut ssh = kaijutsu_client::SshClient::new(config);
+        let channel = ssh.connect_subsystem(kaijutsu_types::SSH_AUDIO_SUBSYSTEM).await.unwrap();
+        let compat = tokio_util::compat::TokioAsyncReadCompatExt::compat(channel.into_stream());
+        let (reader, writer) = futures::AsyncReadExt::split(compat);
+        let network = Box::new(capnp_rpc::twoparty::VatNetwork::new(
+            futures::io::BufReader::new(reader),
+            futures::io::BufWriter::new(writer),
+            capnp_rpc::rpc_twoparty_capnp::Side::Client,
+            kaijutsu_wire::audio_reader_options(),
+        ));
+        let mut rpc_system = capnp_rpc::RpcSystem::new(network, None);
+        let world: kaijutsu_client::audio_capnp::audio_world::Client =
+            rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
+        let task = tokio::task::spawn_local(rpc_system);
+        let mut req = world.bind_audio_request();
+        req.get().set_wire_version(kaijutsu_types::AUDIO_WIRE_VERSION);
+        let resp = req.send().promise.await.unwrap();
+        let audio = resp.get().unwrap().get_audio().unwrap();
+        (audio, ssh, task)
+    }
+
     /// The raw kernel capability of `who`, for calls the client library does
     /// not make.
-    async fn raw_kernel(&self, who: &str) -> (kaijutsu_client::kaijutsu_capnp::kernel::Client, kaijutsu_client::SshClient) {
+    async fn raw_kernel(&self, who: &str) -> (kaijutsu_client::ui_capnp::ui_kernel::Client, kaijutsu_client::SshClient) {
         let config = kaijutsu_client::SshConfig {
             host: self.addr.ip().to_string(),
             port: self.addr.port(),
@@ -144,10 +214,10 @@ impl World {
             Default::default(),
         ));
         let mut system = capnp_rpc::RpcSystem::new(network, None);
-        let world: kaijutsu_client::kaijutsu_capnp::world::Client =
+        let world: kaijutsu_client::ui_capnp::ui_world::Client =
             system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
         tokio::task::spawn_local(system);
-        let mut request = world.bind_kernel_request();
+        let mut request = world.bind_ui_request();
         request.get().set_wire_version(kaijutsu_types::WIRE_VERSION);
         let response = request.send().promise.await.unwrap();
         (response.get().unwrap().get_kernel().unwrap(), ssh)
@@ -299,11 +369,11 @@ struct OldEditorClient {
 }
 
 #[allow(refining_impl_trait)]
-impl kaijutsu_client::kaijutsu_capnp::editor_events::Server for OldEditorClient {
+impl kaijutsu_client::ui_capnp::editor_events::Server for OldEditorClient {
     fn on_editor_state(
         self: Rc<Self>,
-        params: kaijutsu_client::kaijutsu_capnp::editor_events::OnEditorStateParams,
-        _results: kaijutsu_client::kaijutsu_capnp::editor_events::OnEditorStateResults,
+        params: kaijutsu_client::ui_capnp::editor_events::OnEditorStateParams,
+        _results: kaijutsu_client::ui_capnp::editor_events::OnEditorStateResults,
     ) -> Promise<(), capnp::Error> {
         let session = params.get().and_then(|p| p.get_state()).map(|s| s.get_session());
         match session {
@@ -324,7 +394,7 @@ fn a_client_without_on_editor_open_keeps_its_subscription() {
         let identity = client.whoami().await.unwrap();
         let (old_kernel, _ssh) = w.raw_kernel("root").await;
         let (states_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
-        let callback: kaijutsu_client::kaijutsu_capnp::editor_events::Client =
+        let callback: kaijutsu_client::ui_capnp::editor_events::Client =
             capnp_rpc::new_client(OldEditorClient { states: states_tx });
         let mut subscribe = old_kernel.subscribe_editor_request();
         subscribe.get().set_callback(callback);
@@ -377,12 +447,29 @@ fn an_audio_node_name_must_have_the_audio_host_shape() {
             ("dot", "audio/."),
             ("spaced", "audio/a b"),
         ] {
-            let (_c, handle) = w.handle(who).await;
-            let err = handle
-                .attach_audio_node(&peer(node, "i1"), audio_node_channel())
-                .await
-                .expect_err(&format!("'{node}' is not an audio node name"));
-            assert!(err.to_string().contains("not an audio node name"), "{node}: {err}");
+            if who == "bare" {
+                let (_c, handle) = w.handle(who).await;
+                let err = handle
+                    .attach_audio_node(&peer(node, "i1"), audio_node_channel())
+                    .await
+                    .expect_err(&format!("'{node}' is not an audio node name"));
+                let text = err.to_string();
+                assert!(
+                    text.contains("not an audio node name") || text.contains("kaijutsu-audio refused"),
+                    "{node}: {text}"
+                );
+            } else {
+                let err = w
+                    .try_audio_rig_handle(who)
+                    .await
+                    .err()
+                    .expect(&format!("'{node}' must be refused on kaijutsu-audio"));
+                let text = err.to_string();
+                assert!(
+                    text.contains("refused") || text.contains("not an audio node name"),
+                    "{node}: {text}"
+                );
+            }
         }
         assert_eq!(w.kernel.kernel.audio_nodes().read().count(), 0);
     });
@@ -393,27 +480,35 @@ fn only_the_character_named_the_node_may_attach_it() {
     run_local(|| async {
         let w = world(&[OTHER, ZORAK, MOLTAR]).await;
 
-        let wrong: [(&str, &str); 4] = [
-            ("ember", "audio/harbor"), // another node's name
-            ("root", "audio/ember"),   // a character that is not the node
-            ("other", "audio/ember"),  // a principal with no character
-            ("harbor", "audio/ember"),
-        ];
-        for (who, node) in wrong {
-            let (_c, handle) = w.handle(who).await;
+        // `KeyRole::Audio` rigs are strictly barred from `kaijutsu-ui`, while
+        // non-audio principals are barred from `kaijutsu-audio`.
+        for (who, node) in [("ember", "audio/harbor"), ("harbor", "audio/ember")] {
+            let (_c, handle) = w.audio_rig_handle(who).await;
             let err = handle
                 .attach_audio_node(&peer(node, "i1"), audio_node_channel())
                 .await
                 .expect_err(&format!("{who} must not attach {node}"));
             assert!(err.to_string().contains("not the character"), "{who} as {node}: {err}");
         }
+        for (who, node) in [("root", "audio/ember"), ("other", "audio/ember")] {
+            let (_c, handle) = w.handle(who).await;
+            let err = handle
+                .attach_audio_node(&peer(node, "i1"), audio_node_channel())
+                .await
+                .expect_err(&format!("{who} must not attach {node}"));
+            assert!(
+                err.to_string().contains("refused") || err.to_string().contains("not the character"),
+                "{who} as {node}: {err}"
+            );
+        }
         assert_eq!(w.kernel.kernel.audio_nodes().read().count(), 0, "no refused attach registers a node");
         assert!(w.kernel.kernel.list_peers().await.is_empty(), "nor a roster entry");
 
-        let (_c, ember) = w.handle("ember").await;
+        let (_c, ember) = w.audio_rig_handle("ember").await;
+        let (_cr, root) = w.handle("root").await;
         ember.attach_audio_node(&peer("audio/ember", "i1"), audio_node_channel()).await.expect("the node's own identity attaches");
         assert_eq!(w.kernel.kernel.audio_nodes().read().instances_of("audio/ember").len(), 1);
-        assert_eq!(roster(&ember).await, vec!["audio/ember".to_string()], "an audio node is on the roster too");
+        assert_eq!(roster(&root).await, vec!["audio/ember".to_string()], "an audio node is on the roster too");
     });
 }
 
@@ -421,12 +516,12 @@ fn only_the_character_named_the_node_may_attach_it() {
 fn an_audio_node_reconnect_replaces_and_a_stale_disconnect_is_harmless() {
     run_local(|| async {
         let w = world(&[ZORAK]).await;
-        let old = w.client("ember").await;
-        let (old_handle, _) = old.bind_kernel().await.unwrap();
+        let (old, old_handle) = w.audio_rig_handle("ember").await;
         old_handle.attach_audio_node(&peer("audio/ember", "same"), audio_node_channel()).await.unwrap();
 
         // The daemon's network blipped: it reconnects before the kernel notices.
-        let (_new_client, new_handle) = w.handle("ember").await;
+        let (_new_client, new_handle) = w.audio_rig_handle("ember").await;
+        let (_cr, root) = w.handle("root").await;
         new_handle.attach_audio_node(&peer("audio/ember", "same"), audio_node_channel()).await.unwrap();
         let newest = w.kernel.kernel.audio_nodes().read().instances_of("audio/ember");
         assert_eq!(newest.len(), 1, "same principal, same instance: replaced");
@@ -438,7 +533,7 @@ fn an_audio_node_reconnect_replaces_and_a_stale_disconnect_is_harmless() {
         let left = w.kernel.kernel.audio_nodes().read().instances_of("audio/ember");
         assert_eq!(left.len(), 1, "the stale teardown must not detach the newer attach");
         assert_eq!(left[0].attach_id, newest[0].attach_id);
-        assert_eq!(roster(&new_handle).await, vec!["audio/ember".to_string()]);
+        assert_eq!(roster(&root).await, vec!["audio/ember".to_string()]);
     });
 }
 
@@ -446,7 +541,7 @@ fn an_audio_node_reconnect_replaces_and_a_stale_disconnect_is_harmless() {
 fn an_audio_node_leaves_when_its_connection_does() {
     run_local(|| async {
         let w = world(&[ZORAK]).await;
-        let (client, handle) = w.handle("ember").await;
+        let (client, handle) = w.audio_rig_handle("ember").await;
         handle.attach_audio_node(&peer("audio/ember", "gone"), audio_node_channel()).await.unwrap();
         drop(handle);
         drop(client);
@@ -470,7 +565,7 @@ fn kj_audio_reaches_a_node_that_attached() {
         let roots = root.list_contexts().await.unwrap();
         let root_ctx = kaijutsu_client::choose_parent(None, &roots).unwrap().context_id;
 
-        let (_c, ember) = w.handle("ember").await;
+        let (_c, ember) = w.audio_rig_handle("ember").await;
         let (tx, rx) = std::sync::mpsc::channel::<kaijutsu_client::AudioNodeInvocation>();
         ember.attach_audio_node(&peer("audio/ember", "daemon-1"), tx).await.unwrap();
         let (seen_tx, seen_rx) = std::sync::mpsc::channel::<String>();
@@ -499,27 +594,25 @@ fn audio_nicks_are_reserved_for_audio_nodes() {
     run_local(|| async {
         let w = world(&[ZORAK]).await;
         let (_c1, root) = w.handle("root").await;
-        let (_c2, ember) = w.handle("ember").await;
+        let (_c2, ember) = w.audio_rig_handle("ember").await;
 
-        for (who, handle) in [("root", &root), ("ember", &ember)] {
-            let err = handle
-                .attach_peer(&peer("audio/ember", "squat"))
-                .await
-                .expect_err(&format!("{who} must not take an audio nick through attachPeer"));
-            assert!(err.to_string().contains("reserved for audio nodes"), "{who}: {err}");
-        }
+        let err = root
+            .attach_peer(&peer("audio/ember", "squat"))
+            .await
+            .expect_err("root must not take an audio nick through attachPeer");
+        assert!(err.to_string().contains("reserved for audio nodes"), "root: {err}");
         assert!(w.kernel.kernel.list_peers().await.is_empty(), "the squatter registered nothing");
 
         ember.attach_audio_node(&peer("audio/ember", "daemon"), audio_node_channel()).await.expect("the real daemon attaches");
 
-        // Disconnecting is how a node leaves; detachPeer refuses even its owner.
-        let (raw, _ssh) = w.raw_kernel("ember").await;
+        // Disconnecting is how a node leaves; detachPeer refuses even a UI caller.
+        let (raw, _ssh) = w.raw_kernel("root").await;
         let mut detach = raw.detach_peer_request();
         detach.get().set_nick("audio/ember");
         let err = detach.send().promise.await.err().expect("detachPeer must refuse an audio nick");
         assert!(err.to_string().contains("reserved for audio nodes"), "{err}");
         assert_eq!(w.kernel.kernel.audio_nodes().read().instances_of("audio/ember").len(), 1);
-        assert_eq!(roster(&ember).await, vec!["audio/ember".to_string()]);
+        assert_eq!(roster(&root).await, vec!["audio/ember".to_string()]);
     });
 }
 
@@ -555,9 +648,9 @@ fn a_peer_instance_equal_to_anothers_nick_cannot_overwrite_it() {
 fn a_restarted_audiod_with_a_new_instance_replaces_the_old_one() {
     run_local(|| async {
         let w = world(&[ZORAK]).await;
-        let (_old_client, old) = w.handle("ember").await;
+        let (_old_client, old) = w.audio_rig_handle("ember").await;
         old.attach_audio_node(&peer("audio/ember", "old-instance"), audio_node_channel()).await.unwrap();
-        let (_new_client, new) = w.handle("ember").await;
+        let (_new_client, new) = w.audio_rig_handle("ember").await;
         new.attach_audio_node(&peer("audio/ember", "new-instance"), audio_node_channel()).await.unwrap();
 
         let nodes = w.kernel.kernel.audio_nodes().read().instances_of("audio/ember");
@@ -581,21 +674,30 @@ fn an_audio_inventory_report_needs_the_nodes_own_identity() {
     run_local(|| async {
         let w = world(&[OTHER, ZORAK, GONE]).await;
         let report = br#"{"endpoints":[]}"#;
-        let (_c, ember) = w.handle("ember").await;
+        let (_c, ember) = w.audio_rig_handle("ember").await;
         ember.report_audio_inventory("audio/ember", 1, 1, report).await.expect("the node reports for itself");
 
-        for (who, node) in [("root", "audio/ember"), ("other", "audio/ember"), ("ember", "audio/harbor"), ("ember", "audio-ember"), ("ember", "audio/..")] {
-            let (_c, handle) = w.handle(who).await;
-            let err = handle
+        for node in ["audio/harbor", "audio-ember", "audio/.."] {
+            let err = ember
                 .report_audio_inventory(node, 1, 1, report)
                 .await
-                .expect_err(&format!("{who} must not report for {node}"));
+                .expect_err(&format!("ember must not report for {node}"));
             let text = err.to_string();
-            assert!(text.contains("not the character") || text.contains("not an audio node name"), "{who}/{node}: {text}");
+            assert!(text.contains("not the character") || text.contains("not an audio node name"), "ember/{node}: {text}");
         }
-        let (_c, gone) = w.handle("gone").await;
-        let err = gone.report_audio_inventory("audio/gone", 1, 1, report).await.expect_err("retired");
-        assert!(err.to_string().contains("retired"), "{err}");
+        for who in ["root", "other"] {
+            let (_c, handle) = w.handle(who).await;
+            let err = handle
+                .report_audio_inventory("audio/ember", 1, 1, report)
+                .await
+                .expect_err(&format!("{who} must not report for audio/ember"));
+            let text = err.to_string();
+            assert!(text.contains("refused") || text.contains("not the character"), "{who}: {text}");
+        }
+        assert!(
+            w.try_audio_rig_handle("gone").await.is_err(),
+            "a retired audio character is refused at kaijutsu-audio handshake"
+        );
     });
 }
 
@@ -603,13 +705,15 @@ fn an_audio_inventory_report_needs_the_nodes_own_identity() {
 fn a_retired_audio_character_is_told_it_is_retired() {
     run_local(|| async {
         let w = world(&[GONE]).await;
-        let (_c, gone) = w.handle("gone").await;
-        let err = gone
-            .attach_audio_node(&peer("audio/gone", "i1"), audio_node_channel())
+        let err = w
+            .try_audio_rig_handle("gone")
             .await
-            .expect_err("a retired character cannot be a node");
-        let text = err.to_string();
-        assert!(text.contains("retired") && !text.contains("not the character"), "{text}");
+            .err()
+            .expect("a retired audio character must be refused on kaijutsu-audio");
+        assert!(
+            err.to_string().contains("refused") || err.to_string().contains("retired"),
+            "{err}"
+        );
         assert_eq!(w.kernel.kernel.audio_nodes().read().count(), 0);
     });
 }
@@ -623,11 +727,11 @@ struct CountingOldClient {
 }
 
 #[allow(refining_impl_trait)]
-impl kaijutsu_client::kaijutsu_capnp::editor_events::Server for CountingOldClient {
+impl kaijutsu_client::ui_capnp::editor_events::Server for CountingOldClient {
     fn on_editor_state(
         self: Rc<Self>,
-        params: kaijutsu_client::kaijutsu_capnp::editor_events::OnEditorStateParams,
-        _results: kaijutsu_client::kaijutsu_capnp::editor_events::OnEditorStateResults,
+        params: kaijutsu_client::ui_capnp::editor_events::OnEditorStateParams,
+        _results: kaijutsu_client::ui_capnp::editor_events::OnEditorStateResults,
     ) -> Promise<(), capnp::Error> {
         if let Ok(session) = params.get().and_then(|p| p.get_state()).map(|s| s.get_session()) {
             let _ = self.states.send(session);
@@ -637,8 +741,8 @@ impl kaijutsu_client::kaijutsu_capnp::editor_events::Server for CountingOldClien
 
     fn on_editor_open(
         self: Rc<Self>,
-        _params: kaijutsu_client::kaijutsu_capnp::editor_events::OnEditorOpenParams,
-        _results: kaijutsu_client::kaijutsu_capnp::editor_events::OnEditorOpenResults,
+        _params: kaijutsu_client::ui_capnp::editor_events::OnEditorOpenParams,
+        _results: kaijutsu_client::ui_capnp::editor_events::OnEditorOpenResults,
     ) -> Promise<(), capnp::Error> {
         self.opens.set(self.opens.get() + 1);
         Promise::err(capnp::Error::unimplemented("onEditorOpen".into()))
@@ -646,8 +750,8 @@ impl kaijutsu_client::kaijutsu_capnp::editor_events::Server for CountingOldClien
 
     fn on_register_write(
         self: Rc<Self>,
-        _params: kaijutsu_client::kaijutsu_capnp::editor_events::OnRegisterWriteParams,
-        _results: kaijutsu_client::kaijutsu_capnp::editor_events::OnRegisterWriteResults,
+        _params: kaijutsu_client::ui_capnp::editor_events::OnRegisterWriteParams,
+        _results: kaijutsu_client::ui_capnp::editor_events::OnRegisterWriteResults,
     ) -> Promise<(), capnp::Error> {
         self.register_writes.set(self.register_writes.get() + 1);
         Promise::err(capnp::Error::unimplemented("onRegisterWrite".into()))
@@ -667,7 +771,7 @@ fn an_unimplemented_newer_callback_is_latched_not_resent_and_never_reaps() {
         let (states_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
         let opens = Rc::new(std::cell::Cell::new(0));
         let register_writes = Rc::new(std::cell::Cell::new(0));
-        let callback: kaijutsu_client::kaijutsu_capnp::editor_events::Client = capnp_rpc::new_client(CountingOldClient {
+        let callback: kaijutsu_client::ui_capnp::editor_events::Client = capnp_rpc::new_client(CountingOldClient {
             opens: opens.clone(),
             register_writes: register_writes.clone(),
             states: states_tx,

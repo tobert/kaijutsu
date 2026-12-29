@@ -17,7 +17,7 @@ use common::*;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use kaijutsu_client::kaijutsu_capnp::block_events;
+use kaijutsu_client::ui_capnp::block_events;
 
 /// A callback that answers every `BlockEvents` push it might receive with the
 /// capnp-generated defaults (`Promise::err(unimplemented)`), same as
@@ -235,7 +235,7 @@ async fn bind_kernel_raw_expect_refused(addr: std::net::SocketAddr) {
         Default::default(),
     ));
     let mut rpc_system = capnp_rpc::RpcSystem::new(rpc_network, None);
-    let world: kaijutsu_client::kaijutsu_capnp::world::Client =
+    let world: kaijutsu_client::ui_capnp::ui_world::Client =
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
     // `RpcClient::from_stream` (kaijutsu-client/src/rpc.rs) keeps this task's
     // `AbortHandle` behind an `RpcSystemGuard` specifically so dropping the
@@ -245,7 +245,7 @@ async fn bind_kernel_raw_expect_refused(addr: std::net::SocketAddr) {
     // hand, since this raw helper bypasses `RpcClient` on purpose.
     let task = tokio::task::spawn_local(rpc_system);
 
-    let mut request = world.bind_kernel_request();
+    let mut request = world.bind_ui_request();
     // 0 is the reserved "predates this field" sentinel — always a mismatch.
     request.get().set_wire_version(0);
     match request.send().promise.await {

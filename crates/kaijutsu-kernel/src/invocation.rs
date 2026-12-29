@@ -130,6 +130,11 @@ pub struct Invocation {
     /// budget returns its status instead of being killed. Never derived from
     /// shell variables.
     pub(crate) shell_deadline: Option<tokio::time::Instant>,
+    /// True when this invocation originated from a `kaijutsu-ui` shell path
+    /// rather than `kaijutsu-console` or trusted kernel lifecycle work.
+    /// Console-only verbs (`kj::person::requires_console_subsystem`) are
+    /// refused before dispatch.
+    pub(crate) deny_console_only_verbs: bool,
 }
 
 impl Invocation {
@@ -148,7 +153,14 @@ impl Invocation {
             trace: TraceContext::empty(),
             rc_depth: 0,
             shell_deadline: None,
+            deny_console_only_verbs: false,
         }
+    }
+
+    /// Mark whether this invocation must refuse console-only `kj` verbs.
+    pub(crate) fn with_deny_console_only_verbs(mut self, deny: bool) -> Self {
+        self.deny_console_only_verbs = deny;
+        self
     }
 
     /// Attach the enclosing shell call's kill deadline. Only the real shell

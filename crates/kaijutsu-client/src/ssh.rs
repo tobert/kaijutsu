@@ -5,9 +5,10 @@
 //! - Key file (loads from disk, optional passphrase)
 //! - In-memory key (for testing with ephemeral keys)
 //!
-//! The connection opens a single session channel and binds it to the
-//! `kaijutsu-rpc` subsystem (`SSH_RPC_SUBSYSTEM`); Cap'n Proto then carries
-//! both request/response and server-pushed subscription streams over it.
+//! The connection opens a session channel bound to `kaijutsu-ui`
+//! (`SSH_UI_SUBSYSTEM`) and multiplexes `kaijutsu-console`, `kaijutsu-control`,
+//! `kaijutsu-audio`, `kaijutsu-video`, `kaijutsu-xr`, `sftp`, and
+//! `kaijutsu-share` over the same authenticated SSH handle.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::{Channel, Disconnect};
 
-use kaijutsu_types::SSH_RPC_SUBSYSTEM;
+use kaijutsu_types::SSH_UI_SUBSYSTEM;
 
 use crate::constants::{
     DEFAULT_SSH_HOST, DEFAULT_SSH_PORT, SSH_INACTIVITY_TIMEOUT, SSH_KEEPALIVE_INTERVAL,
@@ -300,13 +301,13 @@ impl SshClient {
         }
     }
 
-    /// Connect to the server and bind a channel to the Cap'n Proto RPC
+    /// Connect to the server and bind a channel to the Cap'n Proto UI RPC
     /// subsystem. Convenience wrapper over [`connect_subsystem`] with
-    /// `SSH_RPC_SUBSYSTEM`.
+    /// `SSH_UI_SUBSYSTEM`.
     ///
     /// [`connect_subsystem`]: Self::connect_subsystem
     pub async fn connect(&mut self) -> Result<Channel<client::Msg>, SshError> {
-        self.connect_subsystem(SSH_RPC_SUBSYSTEM).await
+        self.connect_subsystem(SSH_UI_SUBSYSTEM).await
     }
 
     /// Connect, authenticate, then open one session channel and bind it to the
@@ -376,6 +377,57 @@ impl SshClient {
         self.session = Some(session);
 
         Ok(channel)
+    }
+
+    /// Connect to the server and bind a channel to the Cap'n Proto audio rig
+    /// subsystem (`kaijutsu-audio`), awaiting the server's explicit subsystem
+    /// admission reply so a refusal surfaces immediately as
+    /// [`SshError::SubsystemRefused`] (permanent) rather than a transient EOF.
+    pub async fn connect_audio(&mut self) -> Result<Channel<client::Msg>, SshError> {
+        let mut channel = self
+            .connect_subsystem(kaijutsu_types::SSH_AUDIO_SUBSYSTEM)
+            .await?;
+        match channel.wait().await {
+            Some(russh::ChannelMsg::Success) => Ok(channel),
+            Some(russh::ChannelMsg::Failure) => Err(SshError::SubsystemRefused {
+                subsystem: kaijutsu_types::SSH_AUDIO_SUBSYSTEM.to_string(),
+            }),
+            other => Err(SshError::ChannelFailed(format!(
+                "subsystem {}: unexpected handshake reply {other:?}",
+                kaijutsu_types::SSH_AUDIO_SUBSYSTEM
+            ))),
+        }
+    }
+
+    /// Open an additional SSH subsystem channel over the existing authenticated
+    /// SSH connection (e.g. `kaijutsu-console`, `kaijutsu-control`,
+    /// `kaijutsu-audio`). Fails loudly if not connected or if the server
+    /// rejects the subsystem request at handshake.
+    pub async fn open_subsystem(
+        &self,
+        subsystem: &str,
+    ) -> Result<Channel<client::Msg>, SshError> {
+        let session = self
+            .session
+            .as_ref()
+            .ok_or(SshError::Disconnected)?;
+        let mut channel = session
+            .channel_open_session()
+            .await
+            .map_err(|e| SshError::ChannelFailed(format!("channel open ({subsystem}): {e}")))?;
+        channel
+            .request_subsystem(true, subsystem)
+            .await
+            .map_err(|e| SshError::ChannelFailed(format!("subsystem {subsystem} refused: {e}")))?;
+        match channel.wait().await {
+            Some(russh::ChannelMsg::Success) => Ok(channel),
+            Some(russh::ChannelMsg::Failure) => Err(SshError::SubsystemRefused {
+                subsystem: subsystem.to_string(),
+            }),
+            other => Err(SshError::ChannelFailed(format!(
+                "subsystem {subsystem}: unexpected handshake reply {other:?}"
+            ))),
+        }
     }
 
     /// Authenticate using SSH agent
@@ -587,6 +639,8 @@ pub enum SshError {
     AuthFailed(String),
     #[error("Channel failed: {0}")]
     ChannelFailed(String),
+    #[error("SSH subsystem {subsystem} refused by server")]
+    SubsystemRefused { subsystem: String },
     #[error("SSH agent error: {0}")]
     AgentFailed(String),
     #[error("Failed to load key: {0}")]
@@ -633,6 +687,7 @@ impl SshError {
                 | SshError::KeyLoadFailed(_)
                 | SshError::HostKeyMismatch { .. }
                 | SshError::HostKeyVerificationFailed(_)
+                | SshError::SubsystemRefused { .. }
         )
     }
 }

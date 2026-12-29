@@ -18,7 +18,7 @@ use crate::observer::{Observation, Observer};
 use crate::patch_graph::PatchGraphReader;
 use crate::midi_match::{DeviceMatch, match_ports, parse_profile};
 use crate::pcm_history::PcmHistoryStore;
-use crate::midi_presence::{MidiPortTopology, BACKEND, DEVICES_DIR, MAX_PROFILES, routes_from_match, diff_presence, sink_host};
+use crate::midi_presence::{MidiPortTopology, BACKEND, MAX_PROFILES, routes_from_match, diff_presence, sink_host};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -232,14 +232,12 @@ impl EarState {
 }
 
 async fn fetch_profiles(actor: &ActorHandle) -> Result<Vec<DeviceMatch>, String> {
-    let listing = actor.vfs_snapshot(&DEVICES_DIR, 1, MAX_PROFILES).await.map_err(|e| e.to_string())?;
+    let entries = actor.list_midi_profiles().await.map_err(|e| e.to_string())?;
     let mut profiles = Vec::new();
-    for child in &listing.root.children {
-        if child.kind != kaijutsu_client::VfsFileType::File { continue; }
-        let path = format!("{}/{}", *DEVICES_DIR, child.name);
-        let bytes = actor.vfs_read_all(path.clone()).await.map_err(|e| format!("{path}: {e}"))?;
-        let body = String::from_utf8(bytes).map_err(|e| format!("{path}: {e}"))?;
-        if let Some(profile) = parse_profile(&child.name, &body)? { profiles.push(profile); }
+    for (name, body) in entries.into_iter().take(MAX_PROFILES as usize) {
+        if let Some(profile) = parse_profile(&name, &body)? {
+            profiles.push(profile);
+        }
     }
     Ok(profiles)
 }
@@ -261,7 +259,7 @@ fn policy_paths(options: &Options) -> Vec<String> {
 async fn refresh_policy(actor: &ActorHandle, options: &Options, slot: &crate::device_supervisor::PolicySlot) -> Result<(), String> {
     use crate::device_supervisor::PolicySource;
     for path in policy_paths(options) {
-        let body = match actor.vfs_read_all(path.clone()).await {
+        let body = match actor.read_audio_config(path.clone()).await {
             Ok(bytes) => String::from_utf8(bytes).map_err(|e| format!("{path} is not UTF-8: {e}")),
             Err(kaijutsu_client::CallError::Vfs { kind: kaijutsu_types::VfsErrorKind::NotFound, .. }) => continue,
             Err(e) => {
@@ -401,18 +399,21 @@ async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Obse
                 let layers = options.config_client.as_deref().map(Some).into_iter().chain(std::iter::once(None));
                 for client in layers {
                     let path = kaijutsu_types::paths::client_config_path(client, "metronome.toml");
-                    match actor.get_config(path.clone()).await {
-                    Ok(body) if !body.trim().is_empty() => {
-                        let config: crate::dj::core::MetronomeConfig =
-                            toml::from_str(&body).map_err(|e| format!("invalid metronome config: {e}"))?;
-                        if Some(config) != last_metronome_config {
-                            dj.ctl_tx.send(DjCtl::MetronomeConfig(config)).map_err(|e| e.to_string())?;
-                            last_metronome_config = Some(config);
+                    match actor.read_audio_config(path.clone()).await {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(body) if !body.trim().is_empty() => {
+                            let config: crate::dj::core::MetronomeConfig =
+                                toml::from_str(&body).map_err(|e| format!("invalid metronome config: {e}"))?;
+                            if Some(config) != last_metronome_config {
+                                dj.ctl_tx.send(DjCtl::MetronomeConfig(config)).map_err(|e| e.to_string())?;
+                                last_metronome_config = Some(config);
+                            }
+                            loaded = true;
+                            break;
                         }
-                        loaded = true;
-                        break;
-                    }
-                    Ok(_) => {}
+                        Ok(_) => {}
+                        Err(e) => tracing::debug!("metronome config {path} not UTF-8: {e}"),
+                    },
                     Err(e) => tracing::debug!("metronome config {path} unavailable: {e}"),
                     }
                 }

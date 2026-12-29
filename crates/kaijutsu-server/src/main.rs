@@ -239,8 +239,11 @@ struct PathArgs {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum KeyRoleArg {
     User,
-    SpecializedMcp,
+    Agent,
     Kaishd,
+    Device,
+    Audio,
+    Video,
     Unknown,
 }
 
@@ -248,8 +251,11 @@ impl From<KeyRoleArg> for kaijutsu_server::auth_db::KeyRole {
     fn from(arg: KeyRoleArg) -> Self {
         match arg {
             KeyRoleArg::User => Self::User,
-            KeyRoleArg::SpecializedMcp => Self::SpecializedMcp,
+            KeyRoleArg::Agent => Self::Agent,
             KeyRoleArg::Kaishd => Self::Kaishd,
+            KeyRoleArg::Device => Self::Device,
+            KeyRoleArg::Audio => Self::Audio,
+            KeyRoleArg::Video => Self::Video,
             KeyRoleArg::Unknown => Self::Unknown,
         }
     }
@@ -304,10 +310,10 @@ enum Command {
         #[arg(long)]
         rebind: bool,
         /// What the key is for: `user` (a person's own key; may approve
-        /// console assist proposals), `specialized-mcp` (a key handed to one
-        /// bridge or tool; approves nothing), `kaishd` (execution provider
-        /// only) or `unknown` (unclassified;
-        /// approves nothing). Required when `--as` names a root character.
+        /// console assist proposals), `agent` (a bridge or MCP seat key),
+        /// `device` (XR headset or control-surface key), `audio` / `video`
+        /// (rig daemon keys), `kaishd` (execution provider), or `unknown`
+        /// (unclassified; approves nothing). Required when `--as` names a root character.
         #[arg(long, value_enum)]
         role: Option<KeyRoleArg>,
         /// The key's SHA256 fingerprint, as `ssh-keygen -lf <file>` prints
@@ -320,7 +326,7 @@ enum Command {
     /// kj verb or RPC changes a role, so a session cannot promote its own key.
     ///
     /// Setting `user` also needs `--as <name>`, the character the key is bound
-    /// to; a different name changes nothing. Setting `specialized-mcp`, `kaishd` or
+    /// to; a different name changes nothing. Setting `agent`, `device`, `audio`, `video`, `kaishd` or
     /// `unknown` needs no `--as`.
     ///
     /// Example: `kaijutsu-server set-key-role 'SHA256:...' user --as '<root-name>'`
@@ -1479,8 +1485,17 @@ fn effective_rights(name: &str, root: Option<bool>, role: KeyRole) -> String {
         (KeyRole::User, _) => format!(
             "Role user: console assist approval applies only to a root character's own console, so it adds nothing here."
         ),
-        (KeyRole::SpecializedMcp, _) => {
-            "Role specialized-mcp: approves no console assist proposals; it is a label and adds no authority.".to_string()
+        (KeyRole::Agent, _) => {
+            "Role agent: approves no console assist proposals; may open ui, control (when enrolled), sftp, and share.".to_string()
+        }
+        (KeyRole::Device, _) => {
+            "Role device: may open ui, xr, and control (when enrolled); approves no console assist proposals.".to_string()
+        }
+        (KeyRole::Audio, _) => {
+            return "Rights: role audio opens only kaijutsu-audio; no console, control, ui, sftp, or shares.".into();
+        }
+        (KeyRole::Video, _) => {
+            return "Rights: role video opens only kaijutsu-video; no console, control, ui, sftp, or shares.".into();
         }
         (KeyRole::Unknown, Some(true)) => {
             "Role unknown: approves no console assist proposals, but the key is still a full key for this root character.".to_string()
@@ -1495,6 +1510,8 @@ fn effective_rights(name: &str, root: Option<bool>, role: KeyRole) -> String {
 fn rights_summary(root: Option<bool>, role: KeyRole, enrolled_to: Option<&str>) -> String {
     let base = match (root, role) {
         (_, KeyRole::Kaishd) => return "execution provider only".into(),
+        (_, KeyRole::Audio) => return "audio rig only".into(),
+        (_, KeyRole::Video) => return "video rig only".into(),
         (Some(true), KeyRole::User) => "root; console assist",
         (Some(true), _) => "root; no assist",
         (Some(false), _) => "non-root; no assist",
@@ -1606,7 +1623,10 @@ fn check_enrollment(
             "'{}' is a root character: a key other than kaishd has that person's full SSH and RPC authority. \
              Nothing was changed. Choose the key's role explicitly with --role:\n  \
              user             a person's own key; may approve console assist proposals on the root console\n  \
-             specialized-mcp  a key handed to one bridge or tool; approves nothing\n  \
+             agent            a bridge or MCP seat key; opens ui, control (enrolled), sftp, share\n  \
+             device           a headset or control-surface key; opens ui, xr, control (enrolled)\n  \
+             audio            an audio rig daemon key; opens only kaijutsu-audio\n  \
+             video            a video rig daemon key; opens only kaijutsu-video\n  \
              kaishd           execution provider only; no login or RPC\n  \
              unknown          unclassified; approves nothing, yet still a full key for this root character\n\
              The user role also needs --fingerprint, the key's own SHA256 fingerprint.",
