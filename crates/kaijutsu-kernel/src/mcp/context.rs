@@ -24,6 +24,12 @@ pub struct CallContext {
     pub publishes_pair: bool,
     /// Only a single offered model shell call gets a slot. Never serialized into MCP metadata.
     pub(crate) yield_intent: Option<std::sync::Arc<parking_lot::Mutex<Option<crate::kj::yield_intent::YieldIntent>>>>,
+    /// Remote `execution_rel_cwd` pinned during broker pre-dispatch review so
+    /// `FileToolsServer` does not re-read a shifted cwd after awaiting approval.
+    pub(crate) reviewed_rel_cwd: Option<String>,
+    /// Canonical local path verified during broker pre-dispatch review so
+    /// `FileToolsServer` rejects a swapped target before writing.
+    pub(crate) reviewed_local_path: Option<String>,
 }
 
 impl CallContext {
@@ -38,7 +44,15 @@ impl CallContext {
     }
 
     pub fn of(inv: Invocation, kernel_id: KernelId) -> Self {
-        Self { inv, kernel_id, cwd: None, publishes_pair: false, yield_intent: None }
+        Self {
+            inv,
+            kernel_id,
+            cwd: None,
+            publishes_pair: false,
+            yield_intent: None,
+            reviewed_rel_cwd: None,
+            reviewed_local_path: None,
+        }
     }
 
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {

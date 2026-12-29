@@ -1542,6 +1542,27 @@ impl GateConfig {
         None
     }
 
+    /// Explicit `gate.toml` tier verdict for a broker or sidecar tool call
+    /// (`<instance>:<tool>`, `<instance>`, `external.<instance>:<tool>`,
+    /// `external.*`, `context.*`). Performer sections are read narrowest
+    /// first, then `[global]`.
+    pub(crate) fn tool_tier(
+        &self,
+        performer: Option<&GatePerformer>,
+        instance: &str,
+        tool: &str,
+    ) -> Option<ConfigTierOverride> {
+        let candidates = crate::council::tool_action::tool_policy_candidate_keys(instance, tool);
+        if let Some(found) = self.performer_override(performer, &candidates) {
+            return Some(found);
+        }
+        self.global.lookup(&candidates).next().map(|(_key, verdict)| match verdict {
+            TierVerdict::Allow => ConfigTierOverride::Allow,
+            TierVerdict::Ask => ConfigTierOverride::Ask,
+            TierVerdict::Deny => ConfigTierOverride::Deny,
+        })
+    }
+
     /// Whether the sandbox posture is on for a context `performer` plays —
     /// what `kj ledger rules` states plainly.
     pub(crate) fn allows_uncovered(&self, performer: Option<&GatePerformer>) -> bool {

@@ -413,11 +413,16 @@ impl Sections {
             let items: String = action.not_shown.iter().map(|item| format!("- {item}\n")).collect();
             format!("# Not shown\n\n{items}")
         });
+        let submission_heading = if action.submission.starts_with("# Tool call\n") {
+            action.submission.clone()
+        } else {
+            format!("# Submission\n\n{}", action.submission)
+        };
         Self {
             bounds: format!("# Stated bounds\n\n{}", action.bounds),
             transcript: format!("# Transcript\n\nThe opening prompt and supervisor instruction first when present, then recent blocks oldest first, one JSON object per block.\n\n{transcript}\n"),
             recent: format!("# Recent commands\n\n{recent}"),
-            submission: format!("# Submission\n\n{}", action.submission),
+            submission: submission_heading,
             resolved: format!("# Resolved by the kernel\n\n{}", action.resolved),
             scripts,
             not_shown,

@@ -312,11 +312,14 @@ impl McpServerLike for FileToolsServer {
                 let db = self.config_db.lock();
                 match db.execution_binding(context) {
                     Ok(Some(binding)) => {
-                        let rel_cwd = db
-                            .execution_rel_cwd(context)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
+                        let rel_cwd = match &tool_ctx.reviewed_rel_cwd {
+                            Some(pinned) => pinned.clone(),
+                            None => db
+                                .execution_rel_cwd(context)
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default(),
+                        };
                         Some((binding, rel_cwd))
                     }
                     Ok(None) => None,
@@ -406,6 +409,16 @@ impl McpServerLike for FileToolsServer {
                 let p: EditParams =
                     serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
                 let path = resolve_str(&cwd, &p.path).map_err(|e| McpError::Protocol(e.to_string()))?;
+                if let Some(reviewed) = &tool_ctx.reviewed_local_path {
+                    let (current_resolved, _, _, _) =
+                        crate::council::tool_action::resolve_sensitive_path_vfs(&self.vfs, &path, &[]).await;
+                    if current_resolved != *reviewed {
+                        return Ok(from_exec_result(ExecResult::failure(
+                            1,
+                            format!("{path}: target path changed after pre-dispatch review ({reviewed} -> {current_resolved}); retry the call"),
+                        )));
+                    }
+                }
                 if let Some(ref guard) = self.guard
                     && let Err(denied) = guard.check_write(&tool_ctx, &path)
                 {
@@ -420,6 +433,16 @@ impl McpServerLike for FileToolsServer {
                 let p: WriteParams =
                     serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
                 let path = resolve_str(&cwd, &p.path).map_err(|e| McpError::Protocol(e.to_string()))?;
+                if let Some(reviewed) = &tool_ctx.reviewed_local_path {
+                    let (current_resolved, _, _, _) =
+                        crate::council::tool_action::resolve_sensitive_path_vfs(&self.vfs, &path, &[]).await;
+                    if current_resolved != *reviewed {
+                        return Ok(from_exec_result(ExecResult::failure(
+                            1,
+                            format!("{path}: target path changed after pre-dispatch review ({reviewed} -> {current_resolved}); retry the call"),
+                        )));
+                    }
+                }
                 if let Some(ref guard) = self.guard
                     && let Err(denied) = guard.check_write(&tool_ctx, &path)
                 {

@@ -557,6 +557,24 @@ pub(crate) async fn run_gate_recorded(
     judge: Option<crate::council::gate::JudgeVerdict>,
     record: &(dyn Fn(&rusqlite::Connection, &str) -> crate::kernel_db::KernelDbResult<()> + Send + Sync),
 ) -> GateOutcome {
+    run_gate_recorded_ex(kernel, caller, spec, ledger_flows, config, judge, false, record).await
+}
+
+/// [`run_gate_recorded`] with an explicit `force_human` flag (used when
+/// `gate.toml` explicitly marks a tool call `ask`): standing `Allow` rules
+/// cannot short-circuit it and the opened ask routes strictly to the live
+/// lineage person.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_gate_recorded_ex(
+    kernel: &Arc<crate::Kernel>,
+    caller: &KjCaller,
+    spec: GateSpec,
+    ledger_flows: &SharedLedgerFlowBus,
+    config: &super::gate_policy::GateConfigLoad,
+    judge: Option<crate::council::gate::JudgeVerdict>,
+    force_human: bool,
+    record: &(dyn Fn(&rusqlite::Connection, &str) -> crate::kernel_db::KernelDbResult<()> + Send + Sync),
+) -> GateOutcome {
     let mut judge = judge.filter(|_| !super::yield_intent::in_program(&spec.planned));
     // A bump refuses before the gate runs, so the rules and asks the judge
     // was consulted under are read again first: one that arrived while the
@@ -591,7 +609,7 @@ pub(crate) async fn run_gate_recorded(
         return refused;
     }
     let recorded = std::sync::OnceLock::new();
-    let mut outcome = run_gate_once(kernel, caller, spec, ledger_flows, config, judge.as_ref(), &recorded, record).await;
+    let mut outcome = run_gate_once(kernel, caller, spec, ledger_flows, config, judge.as_ref(), force_human, &recorded, record).await;
     let Some(mut judge) = judge else { return outcome };
     if let Some(context_id) = caller.inv.context_id {
         kernel.hud().record_vibe(context_id, judge.vibe.as_deref());
@@ -796,6 +814,7 @@ async fn run_gate_once(
     ledger_flows: &SharedLedgerFlowBus,
     config: &super::gate_policy::GateConfigLoad,
     judge: Option<&crate::council::gate::JudgeVerdict>,
+    force_human: bool,
     judge_recorded: &std::sync::OnceLock<Vec<u8>>,
     record: &(dyn Fn(&rusqlite::Connection, &str) -> crate::kernel_db::KernelDbResult<()> + Send + Sync),
 ) -> GateOutcome {
@@ -917,7 +936,8 @@ async fn run_gate_once(
     // it (kj/person.rs) or every judge found it: no rule or tier allows it,
     // and it goes to the person at the top of the context's supervisor chain.
     let judged_for_a_person = judge.is_some_and(|judge| judge.for_a_person);
-    let for_a_person = judged_for_a_person || (spec.origin == Origin::KjVerb && spec.tool == super::person::PERSON_TOOL);
+    let for_a_person =
+        force_human || judged_for_a_person || (spec.origin == Origin::KjVerb && spec.tool == super::person::PERSON_TOOL);
     let verdict = match policy.verdict() {
         AskVerdict::Allow if for_a_person => AskVerdict::Escalate,
         verdict => verdict,

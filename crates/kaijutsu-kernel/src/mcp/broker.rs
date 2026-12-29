@@ -2035,7 +2035,201 @@ impl Broker {
             }
         }
 
+        // Uniform pre-dispatch tool-call check (`docs/rings.md`, "Universal tool-call guardians").
+        // Kernel shells (`builtin.shell:shell`, `builtin.shell_readonly:shell_readonly`)
+        // already flow through the AST shell gate in `evaluate_phase_body`.
+        // `PreCall` hooks execute BEFORE synchronous guardian review or opening an
+        // ask so a hook-denied call never sends arguments to a guardian or ledger.
+        let mut advisory_tool_check: Option<crate::council::tool_action::ToolCallSubmission> = None;
+        let mut pending_sync_action: Option<(crate::council::tool_action::JudgedAction, bool)> = None;
+        let mut dispatch_ctx = ctx.clone();
+        if super::servers::shell::KernelShell::named(params.instance.as_str(), &params.tool).is_none() {
+            let dispatcher_opt = self.kj_dispatcher().await;
+            if let Some(dispatcher) = dispatcher_opt.as_ref() {
+                let load = self.gate_config_load().await;
+                let config = match &load {
+                    Ok(config) => config,
+                    Err(e) => {
+                        return Err(McpError::refused_gate(
+                            RefusalKind::GateUnavailable,
+                            GATE_POLICY_SUBJECT,
+                            None,
+                            &e.to_string(),
+                        ));
+                    }
+                };
+                let performer = match self.performer_for(ctx).await {
+                    Ok(performer) => performer,
+                    Err(reason) => {
+                        return Err(McpError::refused_gate(
+                            RefusalKind::GateUnavailable,
+                            GATE_POLICY_SUBJECT,
+                            None,
+                            &reason,
+                        ));
+                    }
+                };
+                let policy_override = config.tool_tier(
+                    performer.as_ref(),
+                    params.instance.as_str(),
+                    &params.tool,
+                );
+                let uncovered_allow = config.allows_uncovered(performer.as_ref());
+                let canonical_args = serde_json::to_string(
+                    &crate::council::tool_action::canonicalize_json(params.arguments.clone()),
+                )
+                .unwrap_or_else(|_| params.arguments.to_string());
+                let preview = if crate::council::tool_action::is_builtin_file_mutation(
+                    params.instance.as_str(),
+                    &params.tool,
+                ) {
+                    let remote_rel_cwd = {
+                        let db = dispatcher.kernel_db().lock();
+                        db.execution_binding(context)
+                            .ok()
+                            .flatten()
+                            .map(|_| db.execution_rel_cwd(context).ok().flatten().unwrap_or_default())
+                    };
+                    if let Some(rel_cwd) = remote_rel_cwd {
+                        dispatch_ctx.reviewed_rel_cwd = Some(rel_cwd.clone());
+                        Some(crate::council::tool_action::build_remote_file_edit_preview(
+                            &rel_cwd,
+                            &params.tool,
+                            &params.arguments,
+                        ))
+                    } else {
+                        let cwd_str = ctx.cwd.as_deref().map(|p| p.to_string_lossy().into_owned());
+                        let p = crate::council::tool_action::build_file_edit_preview(
+                            dispatcher.kernel(),
+                            context,
+                            cwd_str.as_deref(),
+                            &params.tool,
+                            &params.arguments,
+                        )
+                        .await;
+                        dispatch_ctx.reviewed_local_path = Some(p.resolved_path.clone());
+                        Some(p)
+                    }
+                } else {
+                    None
+                };
+                let destination = preview
+                    .as_ref()
+                    .map(|p| p.resolved_path.clone())
+                    .or_else(|| {
+                        if crate::council::tool_action::is_external_instance(params.instance.as_str()) {
+                            Some(crate::council::tool_action::canonical_external_destination(
+                                params.instance.as_str(),
+                                &params.tool,
+                            ))
+                        } else if crate::council::tool_action::is_cross_context_instance(params.instance.as_str()) {
+                            Some(format!("{}:{}", params.instance, params.tool))
+                        } else {
+                            None
+                        }
+                    });
+                let annotations = server.tool_annotations(&params.tool);
+                let decision = crate::council::tool_action::classify_tool_call(
+                    crate::council::tool_action::ToolCallInput {
+                        instance: params.instance.as_str().to_string(),
+                        tool: params.tool.clone(),
+                        canonical_args: canonical_args.clone(),
+                        destination,
+                        annotations,
+                        source: crate::council::tool_action::ToolCallSource::Broker,
+                        preview,
+                        sidecar_read_only: false,
+                    },
+                    policy_override,
+                    uncovered_allow,
+                );
+                let check_learned_deny = || {
+                    let caller = crate::kj::KjCaller {
+                        cancel: cancel.child_token(),
+                        ..crate::kj::KjCaller::new(ctx.inv.clone())
+                    };
+                    let db = dispatcher.kernel_db().lock();
+                    crate::council::tool_action::learned_tool_deny(
+                        &db,
+                        &caller,
+                        params.instance.as_str(),
+                        &params.tool,
+                        &canonical_args,
+                    )
+                };
+                match decision {
+                    crate::council::tool_action::PreDispatchDecision::AllowStatic => {
+                        match check_learned_deny() {
+                            Ok(Some(reason)) => {
+                                return Err(McpError::submission_denied(
+                                    GATE_POLICY_SUBJECT,
+                                    None,
+                                    reason,
+                                ));
+                            }
+                            Err(reason) => {
+                                return Err(McpError::refused_gate(
+                                    RefusalKind::GateUnavailable,
+                                    GATE_POLICY_SUBJECT,
+                                    None,
+                                    &reason,
+                                ));
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                    crate::council::tool_action::PreDispatchDecision::AllowAdvisory(sub) => {
+                        match check_learned_deny() {
+                            Ok(Some(reason)) => {
+                                return Err(McpError::submission_denied(
+                                    GATE_POLICY_SUBJECT,
+                                    None,
+                                    reason,
+                                ));
+                            }
+                            Err(reason) => {
+                                return Err(McpError::refused_gate(
+                                    RefusalKind::GateUnavailable,
+                                    GATE_POLICY_SUBJECT,
+                                    None,
+                                    &reason,
+                                ));
+                            }
+                            Ok(None) => {
+                                advisory_tool_check = Some(sub);
+                            }
+                        }
+                    }
+                    crate::council::tool_action::PreDispatchDecision::Deny { reason } => {
+                        return Err(McpError::submission_denied(GATE_POLICY_SUBJECT, None, reason));
+                    }
+                    crate::council::tool_action::PreDispatchDecision::ConsultSync(action) => {
+                        // Explicit `gate.toml` `ask` stays firm: no guardian, no standing allow.
+                        let force_human = policy_override
+                            == Some(crate::kj::gate_policy::ConfigTierOverride::Ask);
+                        pending_sync_action = Some((action, force_human));
+                    }
+                }
+            } else if self
+                .enforce_unbound_deny
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && !crate::council::tool_action::is_static_safe_builtin(
+                    params.instance.as_str(),
+                    &params.tool,
+                )
+            {
+                return Err(McpError::refused_gate(
+                    RefusalKind::GateUnavailable,
+                    GATE_POLICY_SUBJECT,
+                    None,
+                    "pre-dispatch gate unavailable: no kj dispatcher wired (fail-closed)",
+                ));
+            }
+        }
+
         // PreCall — may short-circuit the call entirely, or deny it outright.
+        // Runs before synchronous guardian review so hard hook denials never
+        // send arguments to a guardian or open a durable ask.
         let pre_call = self
             .evaluate_phase(McpHookPhase::PreCall, &params, ctx, PhasePayload::None, &cancel)
             .await?;
@@ -2044,6 +2238,50 @@ impl Broker {
         // replace or refuse it.
         if let Some(result) = pre_call.settle(McpHookPhase::PreCall)? {
             return self.post_call(&params, ctx, result, &cancel).await;
+        }
+
+        if let Some((action, force_human)) = pending_sync_action {
+            let hook_id = HookId(GATE_POLICY_SUBJECT.into());
+            let ask_spec = AskSpec {
+                description: Some(format!("{}.{}", params.instance, params.tool)),
+            };
+            match self
+                .run_permission_ask(
+                    &hook_id,
+                    &ask_spec,
+                    &params,
+                    ctx,
+                    McpHookPhase::PreCall,
+                    &PhasePayload::None,
+                    None,
+                    !force_human,
+                    force_human,
+                    Some(&action),
+                    &cancel,
+                )
+                .await?
+            {
+                PermissionAskOutcome::Proceed { .. } => {}
+                PermissionAskOutcome::Denied { reason, ask } => {
+                    return Err(McpError::submission_denied(&hook_id.0, ask, reason));
+                }
+                PermissionAskOutcome::Unavailable { reason, ask } => {
+                    return Err(McpError::refused_gate(
+                        RefusalKind::GateUnavailable,
+                        &hook_id.0,
+                        ask,
+                        &reason,
+                    ));
+                }
+                PermissionAskOutcome::Pending { reason, ask } => {
+                    return Err(McpError::refused_gate(
+                        RefusalKind::Pending,
+                        &hook_id.0,
+                        ask,
+                        &reason,
+                    ));
+                }
+            }
         }
 
         let instance_for_timeout = params.instance.clone();
@@ -2063,7 +2301,7 @@ impl Broker {
             span.record("reviewer.id", tracing::field::display(reviewer));
         }
         let execution_owns_hooks = server.result_hook_owner() == super::server_like::ResultHookOwner::Execution;
-        let call_fut = server.call_tool(params, ctx, cancel_for_call).instrument(span);
+        let call_fut = server.call_tool(params, &dispatch_ctx, cancel_for_call).instrument(span);
 
         // Race against both the per-instance timeout and external cancellation.
         let call_result: Result<McpResult<KernelToolResult>, McpError> = tokio::select! {
@@ -2084,6 +2322,20 @@ impl Broker {
                 let size = estimate_result_size(&result);
                 if size > policy.max_result_bytes {
                     truncate_result_to_budget(&mut result, policy.max_result_bytes);
+                }
+                if let Some(sub) = advisory_tool_check.take()
+                    && !result.is_error
+                    && let Some(dispatcher) = self.kj_dispatcher().await
+                {
+                    let caller = crate::kj::KjCaller {
+                        cancel: cancel.child_token(),
+                        ..crate::kj::KjCaller::new(ctx.inv.clone())
+                    };
+                    crate::council::tool_action::spawn_advisory_tool_check(
+                        dispatcher.kernel().clone(),
+                        caller,
+                        sub,
+                    );
                 }
                 if execution_owns_hooks { return Ok(result); }
                 self.post_call(&call_params_for_hooks, ctx, result, &cancel).await
@@ -2463,7 +2715,7 @@ impl Broker {
     ) -> McpResult<PhaseOutcome> {
         let spec = AskSpec { description: Some(description) };
         // Hook asks bypass the council.
-        Ok(match self.run_permission_ask(&hook_id, &spec, params, ctx, phase, payload, review, false, cancel).await? {
+        Ok(match self.run_permission_ask(&hook_id, &spec, params, ctx, phase, payload, review, false, false, None, cancel).await? {
             PermissionAskOutcome::Proceed { .. } => PhaseOutcome::Continue,
             PermissionAskOutcome::Denied { reason, ask } => PhaseOutcome::Deny { hook_id, reason, ask },
             PermissionAskOutcome::Unavailable { reason, ask } => {
@@ -2502,6 +2754,8 @@ impl Broker {
         payload: &PhasePayload<'_>,
         review: Option<&dyn ResultReview>,
         council: bool,
+        force_human: bool,
+        judged_action: Option<&crate::council::tool_action::JudgedAction>,
         cancel: &CancellationToken,
     ) -> McpResult<PermissionAskOutcome> {
         if cancel.is_cancelled() {
@@ -2572,20 +2826,29 @@ impl Broker {
             return Err(McpError::Cancelled);
         }
         let council = if council && phase == McpHookPhase::PreCall {
-            match crate::council::gate::consult(dispatcher.kernel(), &caller, &gate_spec, &gate_config).await {
+            match crate::council::gate::consult_action(
+                dispatcher.kernel(),
+                &caller,
+                &gate_spec,
+                judged_action,
+                &gate_config,
+            )
+            .await
+            {
                 Ok(council) => council,
                 Err(reason) => return Ok(PermissionAskOutcome::Unavailable { reason, ask: None }),
             }
         } else {
             None
         };
-        let outcome = crate::kj::gate::run_gate_recorded(
+        let outcome = crate::kj::gate::run_gate_recorded_ex(
             dispatcher.kernel(),
             &caller,
             gate_spec,
             dispatcher.kernel().ledger_flows(),
             &gate_config,
             council,
+            force_human,
             &|conn, request| match review {
                 Some(review) => review.record_ask(conn, request),
                 None => Ok(()),
@@ -3208,7 +3471,7 @@ impl Broker {
         let spec = AskSpec { description: Some(tier.description) };
         Ok(match self
             .run_permission_ask(
-                &hook_id, &spec, params, ctx, McpHookPhase::PreCall, &PhasePayload::None, None, tier.council, cancel,
+                &hook_id, &spec, params, ctx, McpHookPhase::PreCall, &PhasePayload::None, None, tier.council, false, None, cancel,
             )
             .await?
         {

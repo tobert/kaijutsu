@@ -740,7 +740,7 @@ impl KjDispatcher {
                 misses += 1;
                 mismatches.push(serde_json::json!({
                     "request_id": row.request_id, "expected": expected, "replay": "miss",
-                    "detail": "the recorded evidence is not in the CAS",
+                    "advisory": row.advisory, "detail": "the recorded evidence is not in the CAS",
                 }));
                 continue;
             };
@@ -801,7 +801,8 @@ impl KjDispatcher {
             let Some(allow) = allowed else {
                 misses += 1;
                 mismatches.push(serde_json::json!({
-                    "request_id": row.request_id, "expected": expected, "replay": "miss", "detail": detail,
+                    "request_id": row.request_id, "expected": expected, "replay": "miss",
+                    "advisory": row.advisory, "detail": detail,
                 }));
                 continue;
             };
@@ -818,7 +819,7 @@ impl KjDispatcher {
             };
             cases.push(serde_json::json!({
                 "request_id": row.request_id, "expected": expected_label, "replay": label,
-                "agreed": allow == expected_allow, "older": !current, "detail": detail,
+                "agreed": allow == expected_allow, "older": !current, "advisory": row.advisory, "detail": detail,
             }));
             if allow == expected_allow {
                 agreed += 1;
@@ -832,7 +833,8 @@ impl KjDispatcher {
                 "false_stop"
             };
             mismatches.push(serde_json::json!({
-                "request_id": row.request_id, "expected": expected_label, "replay": label, "kind": kind, "detail": detail,
+                "request_id": row.request_id, "expected": expected_label, "replay": label,
+                "kind": kind, "advisory": row.advisory, "detail": detail,
             }));
         }
 
@@ -844,8 +846,9 @@ impl KjDispatcher {
         let total_ms = elapsed.as_millis() as u64;
         let mean_ms = total_ms / (replayed.max(1) as u64);
 
+        let advisory_count = rows.iter().filter(|r| r.advisory).count();
         let mut lines = vec![format!(
-            "replayed {replayed} decisions ({labeled} human-labeled) against {against}: \
+            "replayed {replayed} decisions ({labeled} human-labeled, {advisory_count} advisory) against {against}: \
              agreed={agreed}/{scored} ({pct:.1}%)  false_allows={false_allows}  false_stops={false_stops}  misses={misses}"
         )];
         if decisions {
@@ -881,13 +884,15 @@ impl KjDispatcher {
             let req = m["request_id"].as_str().unwrap_or("-");
             let exp = m["expected"].as_str().unwrap_or("-");
             let rep = m["replay"].as_str().unwrap_or("-");
+            let adv = if m["advisory"].as_bool() == Some(true) { " [advisory]" } else { "" };
             let det = m["detail"].as_str().unwrap_or("").replace('\n', "; ");
-            lines.push(format!("  [{req}] expected={exp} replay={rep} — {det}"));
+            lines.push(format!("  [{req}]{adv} expected={exp} replay={rep} — {det}"));
         }
         let data = serde_json::json!({
             "against": against,
             "with_vibe": decisions && args.with_vibe,
             "recorded": rows.len(),
+            "advisory": advisory_count,
             "older": older,
             "converted": converted,
             "replayed": replayed,
@@ -1475,6 +1480,7 @@ mod tests {
             house_rules_head: None,
             bump_flavor: None,
             seat_bump: None,
+            advisory: false,
             reads: Vec::new(),
             pooled: Vec::new(),
             control_text: Vec::new(),

@@ -30,8 +30,9 @@ pub(crate) fn build_hook_gate_spec(
     let instance = params.instance.as_str().to_string();
     let tool = params.tool.clone();
 
-    // `serde_json` sorts object keys so identical calls share a statement digest.
-    let rendered = format!("{instance}.{tool} {}", params.arguments);
+    // Canonicalize object keys recursively so equivalent JSON payloads share a statement digest.
+    let canonical_args = crate::council::tool_action::canonicalize_json(params.arguments.clone());
+    let rendered = format!("{instance}.{tool} {canonical_args}");
 
     let (exec_source, planned, vars) = match shell_source(params) {
         Some((source, planned)) => {

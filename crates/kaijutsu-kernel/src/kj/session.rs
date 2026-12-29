@@ -683,6 +683,113 @@ impl KjDispatcher {
                 _ => caller.clone(),
             }
         };
+        let gate_config = super::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await;
+        let (policy_override, uncovered_allow) = match &gate_config {
+            Ok(config) => {
+                let performer = {
+                    let db = self.kernel_db().lock();
+                    super::gate_policy::performer_of(&db, Some(ctx))
+                };
+                let performer = match performer {
+                    Ok(performer) => performer,
+                    Err(reason) => {
+                        return KjResult::ok_with_data(
+                            reason.clone(),
+                            serde_json::json!({
+                                "verdict": "unavailable",
+                                "ask_id": null,
+                                "reason": reason,
+                            }),
+                        );
+                    }
+                };
+                (
+                    config.tool_tier(performer.as_ref(), instance, tool),
+                    config.allows_uncovered(performer.as_ref()),
+                )
+            }
+            Err(e) => {
+                let reason = e.to_string();
+                return KjResult::ok_with_data(
+                    reason.clone(),
+                    serde_json::json!({
+                        "verdict": "unavailable",
+                        "ask_id": null,
+                        "reason": reason,
+                    }),
+                );
+            }
+        };
+        let decision = crate::council::tool_action::classify_tool_call(
+            crate::council::tool_action::ToolCallInput {
+                instance: instance.to_string(),
+                tool: tool.to_string(),
+                canonical_args: canonical_args.clone(),
+                destination: Some(format!("{instance}.{tool}")),
+                annotations: None,
+                source: crate::council::tool_action::ToolCallSource::AcpSidecar,
+                preview: None,
+                sidecar_read_only: false,
+            },
+            policy_override,
+            uncovered_allow,
+        );
+        let judged_action = match decision {
+            crate::council::tool_action::PreDispatchDecision::Deny { reason } => {
+                return KjResult::ok_with_data(
+                    format!("denied: {reason}"),
+                    serde_json::json!({
+                        "verdict": "denied",
+                        "ask_id": null,
+                        "reason": reason,
+                    }),
+                );
+            }
+            crate::council::tool_action::PreDispatchDecision::AllowStatic => {
+                let learned_deny = {
+                    let db = self.kernel_db().lock();
+                    crate::council::tool_action::learned_tool_deny(
+                        &db, &gate_caller, instance, tool, &canonical_args,
+                    )
+                };
+                match learned_deny {
+                    Ok(Some(reason)) => {
+                        return KjResult::ok_with_data(
+                            format!("denied: {reason}"),
+                            serde_json::json!({
+                                "verdict": "denied",
+                                "ask_id": null,
+                                "reason": reason,
+                            }),
+                        );
+                    }
+                    Err(reason) => {
+                        return KjResult::ok_with_data(
+                            reason.clone(),
+                            serde_json::json!({
+                                "verdict": "unavailable",
+                                "ask_id": null,
+                                "reason": reason,
+                            }),
+                        );
+                    }
+                    Ok(None) => {
+                        return KjResult::ok_with_data(
+                            "allowed: pre-dispatch policy".to_string(),
+                            serde_json::json!({
+                                "verdict": "allowed",
+                                "ask_id": null,
+                                "reason": "allowed by pre-dispatch policy",
+                            }),
+                        );
+                    }
+                }
+            }
+            crate::council::tool_action::PreDispatchDecision::AllowAdvisory(sub) => {
+                crate::council::tool_action::JudgedAction::ToolCall(sub)
+            }
+            crate::council::tool_action::PreDispatchDecision::ConsultSync(action) => action,
+        };
         let authorized_label = format!("{instance}.{tool}");
         let rendered = format!("{instance}.{tool} {canonical_args}");
         let spec = super::gate::GateSpec {
@@ -704,27 +811,41 @@ impl KjDispatcher {
             exec_stdin: None,
             planned: vec![],
         };
-        let gate_config = super::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await;
-        let council = match crate::council::gate::consult(self.kernel(), &gate_caller, &spec, &gate_config).await {
-            Ok(council) => council,
-            Err(reason) => {
-                return KjResult::ok_with_data(
-                    reason.clone(),
-                    serde_json::json!({
-                        "verdict": "unavailable",
-                        "ask_id": null,
-                        "reason": reason,
-                    }),
-                );
+        let force_human = policy_override == Some(super::gate_policy::ConfigTierOverride::Ask);
+        // Explicit `gate.toml` `ask` stays firm and goes to a human, never a guardian.
+        let council = if force_human {
+            None
+        } else {
+            match crate::council::gate::consult_action(
+                self.kernel(),
+                &gate_caller,
+                &spec,
+                Some(&judged_action),
+                &gate_config,
+            )
+            .await
+            {
+                Ok(council) => council,
+                Err(reason) => {
+                    return KjResult::ok_with_data(
+                        reason.clone(),
+                        serde_json::json!({
+                            "verdict": "unavailable",
+                            "ask_id": null,
+                            "reason": reason,
+                        }),
+                    );
+                }
             }
         };
-        let outcome = super::gate::run_gate_recorded(
+        let outcome = super::gate::run_gate_recorded_ex(
             self.kernel(),
             &gate_caller,
             spec,
             self.kernel().ledger_flows(),
             &gate_config,
             council,
+            force_human,
             &|_, _| Ok(()),
         )
         .await;

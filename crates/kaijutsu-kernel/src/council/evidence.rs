@@ -514,7 +514,7 @@ fn resolved(planned: &[PlannedStatement], facts: &Facts, scripts: &Scripts, not_
 }
 
 /// The remote execution provider a context is bound to.
-struct Remote {
+pub(crate) struct Remote {
     binding: crate::execution::Binding,
     /// What the provider said of itself, while it is connected.
     live: Option<crate::execution::ProviderInfo>,
@@ -525,7 +525,7 @@ struct Remote {
 }
 
 /// `Ok(None)` for a context whose programs run in the kernel.
-fn remote(kernel: &crate::Kernel, context: ContextId) -> Result<Option<Remote>, String> {
+pub(crate) fn remote(kernel: &crate::Kernel, context: ContextId) -> Result<Option<Remote>, String> {
     let Some(sent) = crate::runtime::remote_run::RemoteSubmission::capture(&kernel.kernel_db().lock(), context)? else {
         return Ok(None);
     };
@@ -598,7 +598,7 @@ impl Remote {
 }
 
 /// What the kernel knows of the bounds the context works within.
-async fn bounds(
+pub(crate) async fn bounds(
     kernel: &crate::Kernel,
     context: ContextId,
     performer: Option<&crate::kj::gate_policy::GatePerformer>,
@@ -730,7 +730,7 @@ fn results_of(
 
 /// The context's latest gated submissions, oldest first: how long ago, who
 /// decided and how, how it ended, and the text.
-fn recent(kernel: &crate::Kernel, context: ContextId, outline: &Outline, not_shown: &mut Vec<String>) -> String {
+pub(crate) fn recent(kernel: &crate::Kernel, context: ContextId, outline: &Outline, not_shown: &mut Vec<String>) -> String {
     let now = kaijutsu_types::now_millis() as i64;
     let mut entries: Vec<(i64, String)> = Vec::new();
     let asks = {

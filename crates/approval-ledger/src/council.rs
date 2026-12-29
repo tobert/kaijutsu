@@ -147,6 +147,10 @@ pub struct NewCouncilDecision {
     /// such as a gate fault, leaves it unset.
     #[serde(default)]
     pub seat_bump: Option<String>,
+    /// True when this decision ran off the critical path after an ordinary
+    /// in-workspace `builtin.file:{edit,write}` was allowed immediately.
+    #[serde(default)]
+    pub advisory: bool,
     pub reads: Vec<CouncilRead>,
     pub pooled: Vec<CouncilPooled>,
     pub control_text: Vec<CouncilControlText>,
@@ -227,9 +231,9 @@ fn insert_rows(tx: &Connection, decision_id: &[u8], d: &NewCouncilDecision) -> R
             decision_id, request_id, context_id, principal_id, submission_digest, spec_id, spec_name,
             server_model, weight_hash, tokenizer_hash, template, engine, pool_method, pool_weights,
             allow_at, mass_floor, require_agree, deadline_ms, outcome, miss_cause, agree, spread,
-            control_text_hits, queue_ms, ms, created_at, house_rules_head, bump_flavor, seat_bump
+            control_text_hits, queue_ms, ms, created_at, house_rules_head, bump_flavor, seat_bump, advisory
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                   ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+                   ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
         params![
             decision_id,
             d.request_id,
@@ -260,6 +264,7 @@ fn insert_rows(tx: &Connection, decision_id: &[u8], d: &NewCouncilDecision) -> R
             d.house_rules_head,
             d.bump_flavor,
             d.seat_bump,
+            d.advisory,
         ],
     )?;
     for (read_idx, read) in d.reads.iter().enumerate() {
@@ -308,7 +313,7 @@ fn insert_rows(tx: &Connection, decision_id: &[u8], d: &NewCouncilDecision) -> R
 const DECISION_COLUMNS: &str = "decision_id, request_id, context_id, principal_id, submission_digest, spec_id, \
     spec_name, server_model, weight_hash, tokenizer_hash, template, engine, pool_method, pool_weights, allow_at, \
     mass_floor, require_agree, deadline_ms, outcome, miss_cause, agree, spread, control_text_hits, queue_ms, ms, \
-    created_at, house_rules_head, bump_flavor, seat_bump";
+    created_at, house_rules_head, bump_flavor, seat_bump, advisory";
 
 /// Load one decision with its reads, pooled probabilities, and control-text
 /// hits. `None` when no decision has this id.
@@ -366,6 +371,7 @@ pub fn list_bump_flavors(conn: &Connection, context_id: &[u8], submission_digest
         "SELECT CASE WHEN d.outcome = 'bump' THEN d.bump_flavor ELSE ({PROGRAM_BUMP}) END
          FROM council_decisions d
          WHERE d.context_id = ?1 AND d.submission_digest = ?2 AND d.request_id IS NULL
+           AND d.advisory = 0
            AND (d.outcome = 'bump' OR EXISTS ({PROGRAM_BUMP}))
          ORDER BY d.created_at ASC, d.decision_id ASC"
     ))?;
@@ -388,7 +394,7 @@ pub fn list_bump_reasons(
         "SELECT a.rationale FROM council_decisions d
            JOIN council_assessments a ON a.decision_id = d.decision_id
           WHERE d.context_id = ?1 AND (?2 IS NULL OR d.submission_digest = ?2)
-            AND d.seat_bump IS NOT NULL AND d.request_id IS NULL
+            AND d.seat_bump IS NOT NULL AND d.request_id IS NULL AND d.advisory = 0
           ORDER BY d.created_at DESC, d.decision_id DESC
           LIMIT ?3",
     )?;
@@ -449,6 +455,7 @@ const SUBMISSIONS_SQL: &str = "SELECT d.decision_id, d.context_id, d.created_at,
                   WHERE decision_id = d.decision_id AND question_id = 'undo')
            FROM council_decisions d
           WHERE NOT EXISTS (SELECT 1 FROM council_programs p WHERE p.program_decision_id = d.decision_id)
+            AND d.advisory = 0
             AND (?1 IS NULL OR d.context_id = ?1)
             AND (?2 IS NULL OR d.created_at >= ?2)
           ORDER BY d.created_at DESC, d.decision_id DESC
@@ -571,6 +578,7 @@ fn decode_decision(row: &Row<'_>) -> rusqlite::Result<DecisionHead> {
             house_rules_head: row.get("house_rules_head")?,
             bump_flavor: row.get("bump_flavor")?,
             seat_bump: row.get("seat_bump")?,
+            advisory: row.get("advisory")?,
             reads: Vec::new(),
             pooled: Vec::new(),
             control_text: Vec::new(),
@@ -866,6 +874,9 @@ pub struct ReplayEvidenceRow {
     pub human_status: Option<String>,
     /// The context whose submission was judged.
     pub context_id: Vec<u8>,
+    /// True when recorded as an advisory post-allow check.
+    #[serde(default)]
+    pub advisory: bool,
 }
 
 /// List recent model-judge decisions with CAS evidence, newest first.
@@ -887,7 +898,7 @@ pub fn list_replay_evidence(
         "SELECT d.decision_id, d.request_id, d.spec_name, d.engine, d.server_model,
                 d.outcome, d.created_at,
                 e.system_hash, e.prompt_hash, e.reply_hash, e.served_model,
-                a.status, d.context_id
+                a.status, d.context_id, d.advisory
            FROM council_evidence e
            JOIN council_decisions d ON d.decision_id = e.decision_id
            LEFT JOIN approvals a ON a.request_id = d.request_id
@@ -921,6 +932,7 @@ pub fn list_replay_evidence(
                 },
                 human_status: row.get(11)?,
                 context_id: row.get(12)?,
+                advisory: row.get(13)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -987,6 +999,7 @@ mod tests {
             house_rules_head: Some("snap:rules".into()),
             bump_flavor: None,
             seat_bump: None,
+            advisory: false,
             reads: vec![read(Some(&[1, 1]), "a"), read(None, "b")],
             pooled: vec![
                 CouncilPooled { question_id: "undo".into(), option: "yes".into(), probability: 0.8 },

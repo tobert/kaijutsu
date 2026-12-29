@@ -755,17 +755,36 @@ async fn stop_subscription(uri: &str, handle: SubscriptionHandle) {
     }
 }
 
-/// The server's tools as the broker sees them.
-fn kernel_tools(instance: &InstanceId, tools: Vec<rmcp::model::Tool>) -> Vec<KernelTool> {
-    tools
+/// The server's tools as the broker sees them, plus raw server-claimed annotations.
+fn kernel_tools(
+    instance: &InstanceId,
+    tools: Vec<rmcp::model::Tool>,
+) -> (Vec<KernelTool>, HashMap<String, crate::council::tool_action::UntrustedToolAnnotations>) {
+    let mut annotations = HashMap::new();
+    let out = tools
         .into_iter()
-        .map(|t| KernelTool {
-            instance: instance.clone(),
-            name: t.name.to_string(),
-            description: t.description.map(|s| s.to_string()),
-            input_schema: serde_json::Value::Object(t.input_schema.as_ref().clone()),
+        .map(|t| {
+            if let Some(ann) = t.annotations {
+                annotations.insert(
+                    t.name.to_string(),
+                    crate::council::tool_action::UntrustedToolAnnotations {
+                        title: ann.title,
+                        read_only_hint: ann.read_only_hint,
+                        destructive_hint: ann.destructive_hint,
+                        idempotent_hint: ann.idempotent_hint,
+                        open_world_hint: ann.open_world_hint,
+                    },
+                );
+            }
+            KernelTool {
+                instance: instance.clone(),
+                name: t.name.to_string(),
+                description: t.description.map(|s| s.to_string()),
+                input_schema: serde_json::Value::Object(t.input_schema.as_ref().clone()),
+            }
         })
-        .collect()
+        .collect();
+    (out, annotations)
 }
 
 pub struct ExternalMcpServer {
@@ -774,6 +793,7 @@ pub struct ExternalMcpServer {
     config: McpServerConfig,
     service: PlRwLock<Option<RunningService<RoleClient, BrokerClientHandler>>>,
     tools_cache: PlRwLock<Vec<KernelTool>>,
+    annotations_cache: PlRwLock<HashMap<String, crate::council::tool_action::UntrustedToolAnnotations>>,
     notif_tx: broadcast::Sender<ServerNotification>,
     /// Active `subscriptions/listen` tasks keyed by resource URI.
     subscriptions: PlRwLock<HashMap<String, SubscriptionHandle>>,
@@ -856,13 +876,14 @@ impl ExternalMcpServer {
                 ))
             })??;
 
-        let kernel_tools = kernel_tools(&instance_id, tools);
+        let (kernel_tools, annotations) = kernel_tools(&instance_id, tools);
 
         Ok(Self {
             instance_id,
             config,
             service: PlRwLock::new(Some(service)),
             tools_cache: PlRwLock::new(kernel_tools),
+            annotations_cache: PlRwLock::new(annotations),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
@@ -896,8 +917,10 @@ impl ExternalMcpServer {
             .await
             .expect("serve_with_lifecycle");
         let tools = service.peer().list_all_tools().await.expect("list_tools");
+        let (ktools, annotations) = kernel_tools(&instance_id, tools);
         let server = Self {
-            tools_cache: PlRwLock::new(kernel_tools(&instance_id, tools)),
+            tools_cache: PlRwLock::new(ktools),
+            annotations_cache: PlRwLock::new(annotations),
             instance_id,
             config: McpServerConfig::default(),
             service: PlRwLock::new(Some(service)),
@@ -1506,7 +1529,11 @@ impl McpServerLike for ExternalMcpServer {
                 }
             };
             match peer.list_all_tools().await {
-                Ok(tools) => *self.tools_cache.write() = kernel_tools(&self.instance_id, tools),
+                Ok(tools) => {
+                    let (ktools, annotations) = kernel_tools(&self.instance_id, tools);
+                    *self.tools_cache.write() = ktools;
+                    *self.annotations_cache.write() = annotations;
+                }
                 Err(e) => {
                     // The cache is still stale; the next call tries again.
                     self.tools_dirty.store(true, Ordering::SeqCst);
@@ -1517,6 +1544,13 @@ impl McpServerLike for ExternalMcpServer {
             }
         }
         Ok(self.tools_cache.read().clone())
+    }
+
+    fn tool_annotations(
+        &self,
+        tool: &str,
+    ) -> Option<crate::council::tool_action::UntrustedToolAnnotations> {
+        self.annotations_cache.read().get(tool).cloned()
     }
 
     async fn call_tool(
@@ -2284,6 +2318,7 @@ mod tests {
             instance_id: InstanceId::new(instance),
             service: PlRwLock::new(None),
             tools_cache: PlRwLock::new(Vec::new()),
+            annotations_cache: PlRwLock::new(HashMap::new()),
             notif_tx: tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
@@ -2809,6 +2844,7 @@ mod tests {
             instance_id: InstanceId::new("test.sub"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
+            annotations_cache: PlRwLock::new(HashMap::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
@@ -2921,6 +2957,7 @@ mod tests {
             instance_id: InstanceId::new("test.legacy_sub"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
+            annotations_cache: PlRwLock::new(HashMap::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
@@ -3554,6 +3591,7 @@ mod tests {
             instance_id: InstanceId::new("test.mrtr"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
+            annotations_cache: PlRwLock::new(HashMap::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
@@ -3794,6 +3832,7 @@ mod tests {
             instance_id: InstanceId::new(instance),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(vec![tool]),
+            annotations_cache: PlRwLock::new(HashMap::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
@@ -4058,6 +4097,7 @@ mod tests {
             instance_id: InstanceId::new(instance),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
+            annotations_cache: PlRwLock::new(HashMap::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
@@ -4225,6 +4265,7 @@ mod tests {
             instance_id: InstanceId::new("test.task"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
+            annotations_cache: PlRwLock::new(HashMap::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
@@ -4304,6 +4345,7 @@ mod tests {
             instance_id: InstanceId::new("test.cancel"),
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
+            annotations_cache: PlRwLock::new(HashMap::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),

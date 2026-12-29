@@ -76,7 +76,7 @@ pub async fn handle_permission_request(
         description.to_string(),
     ];
 
-    let result = match actor.execute_kj_quiet(context_id, argv).await {
+    let result = match actor.execute_kj_quiet(context_id, argv.clone()).await {
         Ok(res) if res.exit_code == 0 => res,
         Ok(res) => {
             let detail = if res.stderr.trim().is_empty() { &res.stdout } else { &res.stderr };
@@ -109,7 +109,41 @@ pub async fn handle_permission_request(
                 tracing::warn!(instance, tool, "pending gate-tool verdict had no ask_id; denying");
                 return RequestPermissionResponse::new(select_permission_outcome(&req.options, false));
             };
-            let outcome = wait_for_ask_decision(actor, context_id, ask_id, &req.options, cancel, shutdown).await;
+            let decided = wait_for_ask_decision(actor, context_id, ask_id, &req.options, cancel, shutdown).await;
+            let outcome = match decided {
+                AskDecision::Allowed => {
+                    // Re-invoke `gate-tool` so the kernel redeems and consumes
+                    // the single-use allow before granting permission.
+                    match actor.execute_kj_quiet(context_id, argv).await {
+                        Ok(res) if res.exit_code == 0 => {
+                            let v = res
+                                .data
+                                .as_ref()
+                                .and_then(|d| d.get("verdict"))
+                                .and_then(Value::as_str);
+                            if v == Some("allowed") {
+                                select_permission_outcome(&req.options, true)
+                            } else {
+                                tracing::warn!(
+                                    instance, tool, ask_id, verdict = ?v,
+                                    "one-time allow redemption did not return allowed; denying"
+                                );
+                                select_permission_outcome(&req.options, false)
+                            }
+                        }
+                        Ok(res) => {
+                            tracing::warn!(instance, tool, ask_id, exit = res.exit_code, "one-time allow redemption failed; denying");
+                            select_permission_outcome(&req.options, false)
+                        }
+                        Err(err) => {
+                            tracing::warn!(instance, tool, ask_id, error = %err, "one-time allow redemption error; denying");
+                            select_permission_outcome(&req.options, false)
+                        }
+                    }
+                }
+                AskDecision::Denied => select_permission_outcome(&req.options, false),
+                AskDecision::Cancelled => RequestPermissionOutcome::Cancelled,
+            };
             RequestPermissionResponse::new(outcome)
         }
         other => {
@@ -119,18 +153,24 @@ pub async fn handle_permission_request(
     }
 }
 
+enum AskDecision {
+    Allowed,
+    Denied,
+    Cancelled,
+}
+
 async fn wait_for_ask_decision(
     actor: &ActorHandle,
     context_id: ContextId,
     ask_id: &str,
-    options: &[PermissionOption],
+    _options: &[PermissionOption],
     cancel: CancellationToken,
     shutdown: CancellationToken,
-) -> RequestPermissionOutcome {
+) -> AskDecision {
     let mut ledger_rx = actor.ledger();
 
     // Check immediately in case the ask was decided before we subscribed.
-    if let Some(outcome) = check_ask_status(actor, ask_id, options).await {
+    if let Some(outcome) = check_ask_status(actor, ask_id).await {
         return outcome;
     }
 
@@ -138,26 +178,26 @@ async fn wait_for_ask_decision(
         tokio::select! {
             () = cancel.cancelled() => {
                 abandon_ask(actor, context_id, ask_id).await;
-                return RequestPermissionOutcome::Cancelled;
+                return AskDecision::Cancelled;
             }
             () = shutdown.cancelled() => {
                 abandon_ask(actor, context_id, ask_id).await;
-                return RequestPermissionOutcome::Cancelled;
+                return AskDecision::Cancelled;
             }
             changed = ledger_rx.changed() => {
                 if changed.is_err() {
                     abandon_ask(actor, context_id, ask_id).await;
-                    return RequestPermissionOutcome::Cancelled;
+                    return AskDecision::Cancelled;
                 }
                 let still_open = ledger_rx.borrow().open.contains_key(ask_id);
                 if !still_open
-                    && let Some(outcome) = check_ask_status(actor, ask_id, options).await
+                    && let Some(outcome) = check_ask_status(actor, ask_id).await
                 {
                     return outcome;
                 }
             }
             () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                if let Some(outcome) = check_ask_status(actor, ask_id, options).await {
+                if let Some(outcome) = check_ask_status(actor, ask_id).await {
                     return outcome;
                 }
             }
@@ -168,17 +208,16 @@ async fn wait_for_ask_decision(
 async fn check_ask_status(
     actor: &ActorHandle,
     ask_id: &str,
-    options: &[PermissionOption],
-) -> Option<RequestPermissionOutcome> {
+) -> Option<AskDecision> {
     match actor.get_ask(ask_id.to_string()).await {
         Ok(Some(detail)) => match detail.summary.status {
             AskStatus::Pending | AskStatus::Claimed => None,
-            AskStatus::Allowed => Some(select_permission_outcome(options, true)),
+            AskStatus::Allowed => Some(AskDecision::Allowed),
             AskStatus::Denied | AskStatus::Expired | AskStatus::Abandoned => {
-                Some(select_permission_outcome(options, false))
+                Some(AskDecision::Denied)
             }
         },
-        Ok(None) => Some(RequestPermissionOutcome::Cancelled),
+        Ok(None) => Some(AskDecision::Cancelled),
         Err(err) => {
             tracing::warn!(ask_id, error = %err, "failed to read ask status from kernel");
             None

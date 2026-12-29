@@ -425,6 +425,7 @@ CREATE TABLE IF NOT EXISTS council_decisions (
     house_rules_head  TEXT,
     bump_flavor       TEXT,
     seat_bump         TEXT,
+    advisory          INTEGER NOT NULL DEFAULT 0 CHECK (advisory IN (0, 1)),
     created_at        INTEGER NOT NULL
         DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
     CHECK ((outcome = 'miss') = (miss_cause IS NOT NULL)),
@@ -615,13 +616,38 @@ CREATE TABLE IF NOT EXISTS council_reviewer_skips (
 "#;
 
 /// Create every table, index, and trigger owned by this crate that the
-/// database lacks. Safe to call on every process start. It changes no existing
-/// table: the caller refuses a database older than this schema.
+/// database lacks, and apply additive column migrations needed on existing
+/// ledgers. Safe to call on every process start.
 pub fn create_schema(conn: &Connection) -> SqliteResult<()> {
     conn.execute_batch(DDL)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_rc_run_scripts_pending_projection
          ON rc_run_scripts(run_id, seq) WHERE result_json IS NOT NULL AND projected_at IS NULL;",
+    )?;
+    let has_advisory: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('council_decisions') WHERE name = 'advisory')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_advisory {
+        conn.execute_batch(
+            "ALTER TABLE council_decisions
+             ADD COLUMN advisory INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS council_decisions_advisory_check_insert
+         BEFORE INSERT ON council_decisions
+         WHEN NEW.advisory NOT IN (0, 1)
+         BEGIN
+             SELECT RAISE(ABORT, 'council_decisions.advisory must be 0 or 1');
+         END;
+         CREATE TRIGGER IF NOT EXISTS council_decisions_advisory_check_update
+         BEFORE UPDATE OF advisory ON council_decisions
+         WHEN NEW.advisory NOT IN (0, 1)
+         BEGIN
+             SELECT RAISE(ABORT, 'council_decisions.advisory must be 0 or 1');
+         END;",
     )?;
     Ok(())
 }
@@ -635,6 +661,85 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         create_schema(&conn).unwrap();
         create_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn pre_migration_council_decisions_gains_advisory_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE approvals (
+                 request_id TEXT NOT NULL PRIMARY KEY,
+                 context_id BLOB NOT NULL DEFAULT X'',
+                 status     TEXT NOT NULL DEFAULT 'pending',
+                 created_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE council_decisions (
+                 decision_id       BLOB    NOT NULL PRIMARY KEY,
+                 request_id        TEXT    REFERENCES approvals(request_id),
+                 context_id        BLOB    NOT NULL,
+                 principal_id      BLOB    NOT NULL,
+                 submission_digest TEXT    NOT NULL,
+                 spec_id           TEXT    NOT NULL,
+                 spec_name         TEXT    NOT NULL,
+                 server_model      TEXT    NOT NULL,
+                 weight_hash       TEXT    NOT NULL,
+                 tokenizer_hash    TEXT    NOT NULL,
+                 template          TEXT    NOT NULL,
+                 engine            TEXT    NOT NULL,
+                 pool_method       TEXT    NOT NULL,
+                 pool_weights      TEXT    NOT NULL,
+                 allow_at          REAL,
+                 mass_floor        REAL,
+                 require_agree     INTEGER,
+                 deadline_ms       INTEGER NOT NULL,
+                 outcome           TEXT    NOT NULL,
+                 miss_cause        TEXT,
+                 agree             INTEGER,
+                 spread            REAL,
+                 control_text_hits INTEGER NOT NULL,
+                 queue_ms          INTEGER NOT NULL,
+                 ms                INTEGER NOT NULL,
+                 house_rules_head  TEXT,
+                 bump_flavor       TEXT,
+                 seat_bump         TEXT,
+                 created_at        INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO council_decisions (
+                 decision_id, context_id, principal_id, submission_digest, spec_id, spec_name,
+                 server_model, weight_hash, tokenizer_hash, template, engine, pool_method,
+                 pool_weights, deadline_ms, outcome, control_text_hits, queue_ms, ms
+             ) VALUES (X'01', X'02', X'03', 'd', 's', 'guardian', 'm', '', '', '', 'mock',
+                       'none', 'none', 1000, 'allow', 0, 0, 1);",
+        )
+        .unwrap();
+
+        create_schema(&conn).unwrap();
+        create_schema(&conn).unwrap();
+
+        let advisory: i64 = conn
+            .query_row("SELECT advisory FROM council_decisions WHERE decision_id = X'01'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(advisory, 0, "pre-existing rows default to advisory = 0");
+        assert!(
+            conn.execute("UPDATE council_decisions SET advisory = 2 WHERE decision_id = X'01'", []).is_err(),
+            "migrated table trigger must reject advisory = 2"
+        );
+
+        let fresh = Connection::open_in_memory().unwrap();
+        create_schema(&fresh).unwrap();
+        assert!(
+            fresh.execute(
+                "INSERT INTO council_decisions (
+                     decision_id, context_id, principal_id, submission_digest, spec_id, spec_name,
+                     server_model, weight_hash, tokenizer_hash, template, engine, pool_method,
+                     pool_weights, deadline_ms, outcome, control_text_hits, queue_ms, ms, advisory
+                 ) VALUES (X'01', X'02', X'03', 'd', 's', 'guardian', 'm', '', '', '', 'mock',
+                           'none', 'none', 1000, 'allow', 0, 0, 1, 2)",
+                [],
+            )
+            .is_err(),
+            "fresh schema CHECK constraint must keep advisory in (0, 1)"
+        );
     }
 
     fn rc_runs_columns(conn: &Connection) -> Vec<String> {
