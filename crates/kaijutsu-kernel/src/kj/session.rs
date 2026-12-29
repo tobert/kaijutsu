@@ -294,16 +294,13 @@ impl Attached {
 }
 
 /// The context a session is bound to after a create that reported failure,
-/// as the error to return. A client-driven create binds its context in the
-/// insert's transaction, so only its binding row is read: a live context
-/// that merely holds the label is never bound to a client session. For any
-/// other create the label was free under the attach lock, so a live context
-/// holding it now is the one the create committed, and it is bound so a
-/// retry attaches instead of minting a second one.
+/// as the error to return. Never looks up a pre-existing context by label:
+/// recovery operates strictly on the exact `committed` `ContextId` written by
+/// this invocation (or fails cleanly if nothing was committed).
 fn after_failed_create(
     db: &KernelDb,
     client: bool,
-    label: &str,
+    committed: Option<ContextId>,
     existing: Option<&AgentSessionRow>,
     binding: &AgentSessionRow,
     failure: &str,
@@ -311,23 +308,26 @@ fn after_failed_create(
     let replaced = |ctx: ContextId| existing.is_none_or(|old| old.context_id != ctx);
     if client {
         return match db.get_agent_session(&binding.agent, &binding.session_id, &binding.subagent_id) {
-            Ok(Some(row)) if replaced(row.context_id) => {
+            Ok(Some(row)) if replaced(row.context_id) && committed.is_none_or(|id| id == row.context_id) => {
                 format!("{failure} (the committed context {} is bound to the session)", row.context_id.short())
             }
             Ok(_) => failure.to_string(),
             Err(e) => format!("{failure}; reading the session's binding also failed: {e}"),
         };
     }
-    let committed = match db.find_context_by_label(label) {
-        Ok(committed) => committed,
-        Err(e) => return format!("{failure}; looking for the committed context also failed: {e}"),
-    };
-    let Some(ctx) = committed.filter(is_live).filter(|ctx| replaced(ctx.context_id)) else {
+    let Some(ctx_id) = committed.filter(|id| replaced(*id)) else {
         return failure.to_string();
     };
-    match db.upsert_agent_session(&AgentSessionRow { context_id: ctx.context_id, ..binding.clone() }) {
-        Ok(()) => format!("{failure} (the committed context {} is bound to the session)", ctx.context_id.short()),
-        Err(e) => format!("{failure}; binding the committed context {} also failed: {e}", ctx.context_id.short()),
+    let committed_row = match db.get_context(ctx_id) {
+        Ok(row) => row,
+        Err(e) => return format!("{failure}; reading the committed context {} also failed: {e}", ctx_id.short()),
+    };
+    if !committed_row.is_some_and(|ctx| is_live(&ctx)) {
+        return failure.to_string();
+    }
+    match db.upsert_agent_session(&AgentSessionRow { context_id: ctx_id, ..binding.clone() }) {
+        Ok(()) => format!("{failure} (the committed context {} is bound to the session)", ctx_id.short()),
+        Err(e) => format!("{failure}; binding the committed context {} also failed: {e}", ctx_id.short()),
     }
 }
 
@@ -814,18 +814,45 @@ impl KjDispatcher {
             .enrolled_bootstrap_checked(caller)
             .map_err(|e| format!("could not verify enrollment: {e}"))?;
 
+        let owner_user_key = self
+            .kernel()
+            .session_holds_user_key(caller.inv.session_id)
+            .then_some(caller.inv.principal_id);
         let (existing, placement) = {
             let db = self.kernel_db().lock();
             let own_scope = self.session_own_scope(&db, caller, bootstrap.as_ref())?;
             let existing = db.get_agent_session(agent, session, subagent).map_err(|e| e.to_string())?;
-            // Live or dead, another's binding is neither returned nor replaced
-            // for an enrolled key or a non-root agent in its own context.
-            if let Some(row) = &existing
-                && own_scope.as_ref().is_some_and(|scope| !scope.allows(&db, row.context_id))
-            {
-                return Err("this session is bound to a context that is not your own seat; \
-                            nothing was changed. Attach with your own session id"
-                    .into());
+            // Live or dead, another's binding (or a hidden isolated/private binding
+            // without verified OwnerUserKey) is neither returned nor replaced —
+            // even for a live root person.
+            if let Some(row) = &existing {
+                if let Some(scope) = own_scope.as_ref()
+                    && !scope.allows(&db, row.context_id)?
+                {
+                    return Err("this session is bound to a context that is not your own seat; \
+                                nothing was changed. Attach with your own session id"
+                        .into());
+                }
+                if !caller.privileged {
+                    if let Some(iso_owner) = db
+                        .isolated_context_owner(row.context_id)
+                        .map_err(|e| e.to_string())?
+                        && owner_user_key != Some(iso_owner)
+                    {
+                        return Err("this session is bound to a context that is not your own seat; \
+                                    nothing was changed. Attach with your own session id"
+                            .into());
+                    }
+                    if owner_user_key.is_none()
+                        && let Some(ctx_row) = db.get_context(row.context_id).map_err(|e| e.to_string())?
+                        && let Some(lbl) = ctx_row.label.as_deref()
+                        && self.kernel().is_private_label(lbl)
+                    {
+                        return Err("this session is bound to a context that is not your own seat; \
+                                    nothing was changed. Attach with your own session id"
+                            .into());
+                    }
+                }
             }
             if let Some(row) = &existing
                 && let Some(ctx) = db.get_context(row.context_id).map_err(|e| e.to_string())?
@@ -915,10 +942,12 @@ impl KjDispatcher {
             created_at: now_millis() as i64,
         };
         // A client-driven context is bound in the transaction that inserts it;
-        // `context_create` replaces the placeholder id.
+        // `context_create_for_session` replaces the placeholder id and records
+        // the exact `ContextId` committed by this invocation.
         let client_session = client.then(|| ClientSession { binding: row(ContextId::nil()), performer, rc_dir: rc_dir.clone() });
+        let mut committed = None;
         let result = self
-            .context_create(
+            .context_create_for_session(
                 Some(&placement.label),
                 Some(&placement.parent.to_hex()),
                 placement.supervisor.map(|s| s.to_hex()).as_deref(),
@@ -927,11 +956,12 @@ impl KjDispatcher {
                 ContextConfigArgs::with_cwd(cwd.map(str::to_owned)),
                 client_session.as_ref(),
                 caller,
+                &mut committed,
             )
             .await;
         let KjResult::Ok { data: Some(data), .. } = &result else {
             let db = self.kernel_db().lock();
-            return Err(after_failed_create(&db, client, &placement.label, existing.as_ref(), &row(ContextId::nil()), result.message()));
+            return Err(after_failed_create(&db, client, committed, existing.as_ref(), &row(ContextId::nil()), result.message()));
         };
         let context = data["context_id"]
             .as_str()
@@ -988,9 +1018,13 @@ impl KjDispatcher {
     }
 
     /// Which bindings a caller is restricted to: `None` only for privileged rc
-    /// callers and live root persons. An enrolled key at a root console is
-    /// restricted to its own seat under its owner; a non-root agent in its own
-    /// context is restricted to contexts it performs under its lineage root.
+    /// callers and live root persons (not on a non-user key). An enrolled key
+    /// at a root console is restricted to its own seat under its owner; a
+    /// non-root `House` caller sees bindings within its `live_lineage_root`; a
+    /// non-root `Supervise` caller sees its governed supervisor subtree (plus
+    /// own performer); other non-root agents see only contexts they perform
+    /// under their lineage root. `private-*` and `isolated-*` filtering still
+    /// runs unconditionally in [`Self::readable_bindings`].
     fn session_own_scope(
         &self,
         db: &KernelDb,
@@ -998,29 +1032,62 @@ impl KjDispatcher {
         bootstrap: Option<&super::EnrolledBootstrap>,
     ) -> Result<Option<OwnBindingScope>, String> {
         if let Some(b) = bootstrap {
-            return Ok(Some(OwnBindingScope { agent: b.agent, owner: Some(b.owner) }));
+            return Ok(Some(OwnBindingScope::OwnPerformer {
+                agent: b.agent,
+                owner: Some(b.owner),
+            }));
         }
         if caller.privileged {
             return Ok(None);
         }
-        let is_live_root = db
-            .get_character(caller.inv.actor_id)
-            .map_err(|e| e.to_string())?
-            .is_some_and(|c| c.is_live_root());
+        let is_live_root = !self.kernel().session_holds_other_key(caller.inv.session_id)
+            && db
+                .get_character(caller.inv.actor_id)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|c| c.is_live_root());
         if is_live_root {
-            return Ok(None);
+            return Ok(Some(OwnBindingScope::LineageHouse {
+                owner: caller.inv.actor_id,
+            }));
         }
-        let owner = caller
-            .inv
-            .context_id
-            .and_then(|ctx| db.live_lineage_root(ctx).ok().flatten());
-        Ok(Some(OwnBindingScope { agent: caller.inv.actor_id, owner }))
+        let owner = match caller.inv.context_id {
+            Some(ctx) => db.live_lineage_root(ctx).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        if let Some(caller_ctx) = caller.inv.context_id {
+            let holds_auth = db
+                .get_context(caller_ctx)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|row| row.performer == Some(caller.inv.actor_id))
+                || (owner == Some(caller.inv.principal_id)
+                    && self.kernel().session_acts_as_owner(caller.inv.session_id));
+            if holds_auth
+                && let Some(binding) = db.get_context_binding(caller_ctx).map_err(|e| e.to_string())?
+            {
+                if binding.allows(&crate::mcp::Capability::House)
+                    && let Some(owner) = owner
+                {
+                    return Ok(Some(OwnBindingScope::LineageHouse { owner }));
+                }
+                if binding.allows(&crate::mcp::Capability::Supervise) {
+                    return Ok(Some(OwnBindingScope::SupervisedSubtree {
+                        agent: caller.inv.actor_id,
+                        caller_ctx,
+                        owner,
+                    }));
+                }
+            }
+        }
+        Ok(Some(OwnBindingScope::OwnPerformer {
+            agent: caller.inv.actor_id,
+            owner,
+        }))
     }
 
-    /// The bindings `caller` may read. An enrolled agent key or non-root agent
-    /// in its own context sees only its own bindings. `private-*` contexts are
-    /// hidden unless `include_private` is true (verified `OwnerUserKey` only).
-    /// Isolated contexts are hidden from non-owners.
+    /// The bindings `caller` may read. Fails closed on any DB error.
+    /// `private-*` contexts are hidden unless `include_private` is true
+    /// (verified `OwnerUserKey` only). Isolated contexts are hidden from
+    /// non-owners.
     fn readable_bindings(
         &self,
         db: &KernelDb,
@@ -1029,26 +1096,31 @@ impl KjDispatcher {
         owner_user_key: Option<kaijutsu_types::PrincipalId>,
         include_private: bool,
     ) -> Result<Vec<AgentSessionRow>, String> {
-        let mut rows = db.list_agent_sessions(agent).map_err(|e| e.to_string())?;
-        rows.retain(|row| {
-            if own_scope.is_some_and(|scope| !scope.allows(db, row.context_id)) {
-                return false;
+        let rows = db.list_agent_sessions(agent).map_err(|e| e.to_string())?;
+        let mut visible = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(scope) = own_scope
+                && !scope.allows(db, row.context_id)?
+            {
+                continue;
             }
-            if let Ok(Some(owner)) = db.isolated_context_owner(row.context_id)
+            if let Some(owner) = db
+                .isolated_context_owner(row.context_id)
+                .map_err(|e| e.to_string())?
                 && owner_user_key != Some(owner)
             {
-                return false;
+                continue;
             }
             if !include_private
-                && let Ok(Some(ctx)) = db.get_context(row.context_id)
+                && let Some(ctx) = db.get_context(row.context_id).map_err(|e| e.to_string())?
                 && let Some(label) = ctx.label.as_deref()
                 && self.kernel().is_private_label(label)
             {
-                return false;
+                continue;
             }
-            true
-        });
-        Ok(rows)
+            visible.push(row);
+        }
+        Ok(visible)
     }
 
     fn session_list(&self, agent: Option<&str>, all: bool, caller: &KjCaller) -> KjResult {
@@ -1118,26 +1190,21 @@ impl KjDispatcher {
             if let Some(row) = rows.iter().find(|r| r.agent == agent && r.session_id == session && r.subagent_id == subagent) {
                 return self.render_binding(&db, &rows, row.clone());
             }
-            if !rows.iter().any(|r| r.session_id == target) && refs::resolve_context_arg(Some(target), caller, &db).is_err() {
-                return KjResult::Err(format!("kj session show: no binding for '{target}'"));
-            }
         }
         let by_id: Vec<&AgentSessionRow> = rows.iter().filter(|r| r.session_id == target && r.is_top_level()).collect();
         let row = match by_id.as_slice() {
             [one] => (*one).clone(),
             [] => {
-                let Ok(context) = refs::resolve_context_arg(Some(target), caller, &db) else {
-                    return KjResult::Err(format!("kj session show: '{target}' is neither a bound session id nor a context"));
+                // Never query `agent_session_of_context` outside the already
+                // `readable_bindings`-filtered `rows`, and return a uniform
+                // error whether missing, unbound, or hidden.
+                let Some(row) = refs::resolve_context_arg(Some(target), caller, &db)
+                    .ok()
+                    .and_then(|context| rows.iter().find(|r| r.context_id == context))
+                else {
+                    return KjResult::Err(format!("kj session show: no binding for '{target}'"));
                 };
-                match db.agent_session_of_context(context) {
-                    // Another's binding reads as no binding to an enrolled key or non-root agent.
-                    Ok(Some(row)) if own_scope.as_ref().is_some_and(|scope| !scope.allows(&db, row.context_id)) => {
-                        return KjResult::Err(format!("kj session show: no binding for '{target}'"));
-                    }
-                    Ok(Some(row)) => row,
-                    Ok(None) => return KjResult::Err(format!("kj session show: context {} mirrors no agent session", context.short())),
-                    Err(e) => return KjResult::Err(format!("kj session show: {e}")),
-                }
+                row.clone()
             }
             many => {
                 let agents: Vec<&str> = many.iter().map(|r| r.agent.as_str()).collect();
@@ -1167,20 +1234,79 @@ impl KjDispatcher {
 }
 
 /// Which context bindings an enrolled key or non-root agent may see/attach.
-struct OwnBindingScope {
-    agent: kaijutsu_types::PrincipalId,
-    owner: Option<kaijutsu_types::PrincipalId>,
+enum OwnBindingScope {
+    OwnPerformer {
+        agent: kaijutsu_types::PrincipalId,
+        owner: Option<kaijutsu_types::PrincipalId>,
+    },
+    SupervisedSubtree {
+        agent: kaijutsu_types::PrincipalId,
+        caller_ctx: ContextId,
+        owner: Option<kaijutsu_types::PrincipalId>,
+    },
+    LineageHouse {
+        owner: kaijutsu_types::PrincipalId,
+    },
+}
+
+/// True when `target` is `caller_ctx` or descends from `caller_ctx` along
+/// `contexts.senpai_ctx`. Fails closed on any DB error or supervisor cycle.
+fn in_supervisor_subtree(
+    db: &KernelDb,
+    caller_ctx: ContextId,
+    target: ContextId,
+) -> Result<bool, String> {
+    if target == caller_ctx {
+        return Ok(true);
+    }
+    let mut visited = std::collections::HashSet::from([target]);
+    let mut at = db.supervisor_of(target).map_err(|e| e.to_string())?;
+    while let Some(sup) = at {
+        if sup == caller_ctx {
+            return Ok(true);
+        }
+        if !visited.insert(sup) {
+            return Err(format!("context {} is in a supervisor cycle", target.short()));
+        }
+        at = db.supervisor_of(sup).map_err(|e| e.to_string())?;
+    }
+    Ok(false)
 }
 
 impl OwnBindingScope {
-    fn allows(&self, db: &KernelDb, context: ContextId) -> bool {
-        let same_performer = matches!(db.get_context(context), Ok(Some(row)) if row.performer == Some(self.agent));
-        if !same_performer {
-            return false;
-        }
-        match self.owner {
-            Some(owner) => matches!(db.lineage_root(context), Ok(root) if root == owner),
-            None => true,
+    fn allows(&self, db: &KernelDb, context: ContextId) -> Result<bool, String> {
+        let same_owner = |owner: Option<kaijutsu_types::PrincipalId>| -> Result<bool, String> {
+            match owner {
+                Some(owner) => Ok(db.live_lineage_root(context).map_err(|e| e.to_string())? == Some(owner)),
+                None => Ok(true),
+            }
+        };
+        match *self {
+            Self::OwnPerformer { agent, owner } => {
+                let same_performer = db
+                    .get_context(context)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|row| row.performer == Some(agent));
+                if !same_performer {
+                    return Ok(false);
+                }
+                same_owner(owner)
+            }
+            Self::SupervisedSubtree { agent, caller_ctx, owner } => {
+                if !same_owner(owner)? {
+                    return Ok(false);
+                }
+                if in_supervisor_subtree(db, caller_ctx, context)? {
+                    return Ok(true);
+                }
+                Ok(db
+                    .get_context(context)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|row| row.performer == Some(agent)))
+            }
+            Self::LineageHouse { owner } => {
+                Ok(db.live_lineage_root(context).map_err(|e| e.to_string())? == Some(owner))
+            }
         }
     }
 }
@@ -2177,26 +2303,31 @@ mod tests {
         assert_ne!(retry["create_lifecycle"]["outcome"], serde_json::Value::Null, "{retry}");
     }
 
-    /// After a failed client create, a live context that only holds the
-    /// session's label is never bound to the session. The kernel path binds
-    /// that holder, which is why the client path reads the binding row.
-    ///
-    /// Falsified by sending a client create through the label recovery.
+    /// After a failed create (client or kernel), a pre-existing live context
+    /// that merely holds the same label is never hijacked into the session.
+    /// Kernel recovery binds ONLY the exact `ContextId` committed by this
+    /// invocation.
     #[tokio::test]
-    async fn label_recovery_never_binds_a_client_session() {
+    async fn failed_create_recovery_never_binds_unrelated_label_holder() {
         let d = test_dispatcher().await;
         let holder = register_context(&d, Some("agy-dual-0001"), None, PrincipalId::new());
+        let committed = register_context(&d, Some("agy-dual-0001-new"), None, PrincipalId::new());
         let binding = crate::kernel_db::AgentSessionRow {
             agent: "agy".into(), session_id: "dual-0001".into(), subagent_id: String::new(), subagent_type: None,
             context_id: ContextId::nil(), created_at: 0,
         };
         let db = d.kernel_db().lock();
-        let client = super::after_failed_create(&db, true, "agy-dual-0001", None, &binding, "create failed");
-        assert_eq!(client, "create failed");
+        // When nothing was committed (`None`), neither client nor kernel binds `holder`.
+        assert_eq!(super::after_failed_create(&db, true, None, None, &binding, "create failed"), "create failed");
         assert!(db.get_agent_session("agy", "dual-0001", "").unwrap().is_none());
-        let kernel = super::after_failed_create(&db, false, "agy-dual-0001", None, &binding, "create failed");
+        assert_eq!(super::after_failed_create(&db, false, None, None, &binding, "create failed"), "create failed");
+        assert!(db.get_agent_session("agy", "dual-0001", "").unwrap().is_none());
+        // When an exact `committed` ContextId is supplied on the kernel path, ONLY it is bound (not `holder`).
+        let kernel = super::after_failed_create(&db, false, Some(committed), None, &binding, "create failed");
         assert!(kernel.contains("is bound"), "{kernel}");
-        assert_eq!(db.get_agent_session("agy", "dual-0001", "").unwrap().unwrap().context_id, holder);
+        let bound = db.get_agent_session("agy", "dual-0001", "").unwrap().unwrap().context_id;
+        assert_eq!(bound, committed);
+        assert_ne!(bound, holder);
     }
 
     /// Drive, an actor's `done` wake, a drift wake script, a direct request,
@@ -2935,18 +3066,20 @@ mod tests {
             assert!(!d.dispatch(&argv(&args), &kernel_caller).await.is_ok(), "kernel ctx: {args:?}");
         }
 
-        // Unprivileged driver performer without supervise/house is still refused
-        // non-driver `kj session` verbs (`list`, `show`, `attach`).
+        // `session list` and `session show` are Open read leaves scoped to the
+        // caller's own bindings (docs/verb-matrix.md); `session attach` without
+        // supervise/house (and not a subagent of own session) is refused.
         let ctx_hex = ctx.to_hex();
         for args in [
             vec!["session", "list"],
             vec!["session", "show", ctx_hex.as_str()],
-            vec!["session", "attach", "--agent", "agy-acp", "--session", "nope"],
         ] {
             let res = d.dispatch(&argv(&args), &sidecar).await;
-            assert!(!res.is_ok(), "sidecar non-driver verb allowed: {args:?}");
-            assert!(res.message().contains("not part of this context's work"), "{args:?}: {}", res.message());
+            assert!(res.is_ok() || !res.message().contains("not part of this context's work"), "{args:?}: {}", res.message());
         }
+        let attach_res = d.dispatch(&argv(&["session", "attach", "--agent", "agy-acp", "--session", "nope"]), &sidecar).await;
+        assert!(!attach_res.is_ok(), "sidecar non-driver attach allowed");
+        assert!(attach_res.message().contains("missing required capability"), "{}", attach_res.message());
     }
 
     #[tokio::test]

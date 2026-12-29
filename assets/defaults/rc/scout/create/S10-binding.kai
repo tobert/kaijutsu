@@ -1,0 +1,5 @@
+# Grants come from host-only rc/<character>/authority.toml.
+# Loaded tools: the definitions each request carries (docs/tools.md).
+set -e
+kj tool load 'builtin.shell_readonly:shell_readonly' 'builtin.tool_search:tool_search' 'builtin.turn:done'
+kj tool load 'builtin.file:read'

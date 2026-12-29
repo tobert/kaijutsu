@@ -1,0 +1,4 @@
+# Musicians default to explicit creation; opt in to spawnable = true per
+# ensemble config (docs/musician.md).
+[supervise]
+spawnable = false

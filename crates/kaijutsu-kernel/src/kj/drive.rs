@@ -61,6 +61,49 @@ pub(crate) struct DriveArgs {
 }
 
 impl KjDispatcher {
+    /// Enforce `Any([Drive, SuperviseDirectActor])` before target resolution
+    /// (`docs/verb-matrix.md`): returns `Ok(true)` if the caller holds `drive`
+    /// (or is privileged), `Ok(false)` if the caller holds `supervise` without
+    /// `drive` (admitted only for direct governed actors), or `Err(denied)`.
+    pub(crate) fn check_drive_entry_cap(&self, caller: &KjCaller, verb: &str) -> Result<bool, KjResult> {
+        match self.require_cap(caller, crate::mcp::Capability::Drive, verb) {
+            Ok(()) => Ok(true),
+            Err(drive_denied) => {
+                if self.require_cap(caller, crate::mcp::Capability::Supervise, verb).is_ok() {
+                    Ok(false)
+                } else {
+                    Err(drive_denied)
+                }
+            }
+        }
+    }
+
+    /// Enforce `SuperviseDirectActor` when the caller entered without `drive`:
+    /// only a direct governed actor (`target.senpai_ctx == caller.inv.context_id`)
+    /// is admitted; self, supervisor, and unrelated contexts are refused.
+    pub(crate) fn require_direct_actor_for_supervise(
+        &self,
+        caller: &KjCaller,
+        target: kaijutsu_types::ContextId,
+        verb: &str,
+    ) -> Result<(), KjResult> {
+        let target_supervisor = self
+            .kernel_db()
+            .lock()
+            .supervisor_of(target)
+            .map_err(|e| KjResult::Err(format!("kj {verb}: could not check supervisor of context {}: {e}", target.short())))?;
+        if caller.inv.context_id.is_some() && target_supervisor == caller.inv.context_id {
+            return Ok(());
+        }
+        match self.require_cap(caller, crate::mcp::Capability::Drive, verb) {
+            Err(denied) => Err(denied),
+            Ok(()) => Err(KjResult::Err(format!(
+                "kj {verb}: without `drive`, `supervise` reaches only direct governed actors; context {} is not one",
+                target.short()
+            ))),
+        }
+    }
+
     /// Which contexts a seat holding `drive` may act on (`kj drive`, `kj
     /// interrupt`). `drive` alone reaches this context and the one it answers
     /// to; `supervise` also reaches direct actors (contexts answering to this one);
@@ -126,11 +169,14 @@ impl KjDispatcher {
             None => None,
         };
 
-        // Self-driving is gated: the caller's loadout must hold `drive`. This is
-        // what makes narrowing a musician's binding actually stop its OODA tick.
-        if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Drive, "drive") {
-            return denied;
-        }
+        // Match `VERB_MATRIX` (`Any([Drive, SuperviseDirectActor])`): `drive`
+        // reaches self, own supervisor, direct actors (with `supervise`), or
+        // any target (with `operator`); `supervise` without `drive` reaches
+        // only direct governed actors (never self-driving).
+        let has_drive = match self.check_drive_entry_cap(caller, "drive") {
+            Ok(has_drive) => has_drive,
+            Err(denied) => return denied,
+        };
 
         // The positional target context; default to the caller's current
         // context (".") when omitted. `kj drive` drives here; `kj drive
@@ -172,7 +218,11 @@ impl KjDispatcher {
             }
         }
 
-        if let Err(denied) = self.require_drive_scope(caller, target, "drive") {
+        if has_drive {
+            if let Err(denied) = self.require_drive_scope(caller, target, "drive") {
+                return denied;
+            }
+        } else if let Err(denied) = self.require_direct_actor_for_supervise(caller, target, "drive") {
             return denied;
         }
         if let Err(why) = self.check_context_input(target, caller.inv.actor_id, caller).await {

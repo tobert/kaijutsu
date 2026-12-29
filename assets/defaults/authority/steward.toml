@@ -9,3 +9,4 @@ grants = [
     "builtin.tool_search",
     "builtin.turn",
 ]
+optional = ["catalog"]

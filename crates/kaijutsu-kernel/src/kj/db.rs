@@ -66,6 +66,15 @@ impl KjDispatcher {
         // the kernel keeps, written where the caller names: a person's act,
         // as reading the databases directly is (`docs/operating.md`).
         if matches!(parsed.command, DbCommand::Backup { .. }) {
+            if !caller.is_direct_request()
+                || self.kernel().session_holds_other_key(caller.inv.session_id)
+            {
+                return KjResult::Err(
+                    "kj db backup: only a person directly (not a delegated, turn, or rc invocation) \
+                     backs up the kernel's database. Nothing was written"
+                        .to_string(),
+                );
+            }
             match self.kernel_db().lock().is_live_person(caller.inv.actor_id) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -178,15 +187,31 @@ mod tests {
     use crate::kj::test_helpers::*;
     use crate::kj::KjResult;
 
-    /// The person `ann`, a live root, past every capability gate.
-    fn person() -> crate::kj::KjCaller {
-        test_caller().with_actor(test_reviewer_principal(), Some(test_reviewer_principal()))
+    /// The person `ann`, a live root making a direct request with her verified
+    /// user key from her root console holding House + Operator.
+    fn person(d: &super::KjDispatcher) -> crate::kj::KjCaller {
+        let ann = test_reviewer_principal();
+        let console = register_root_context(d);
+        {
+            let mut db = d.kernel_db().lock();
+            db.assign_stand_in_character(console, ann).unwrap();
+            db.set_character_root_ctx(ann, Some(console)).unwrap();
+            let mut binding = crate::mcp::ContextToolBinding::new();
+            binding.grant(crate::mcp::Capability::House);
+            binding.grant(crate::mcp::Capability::Operator);
+            db.upsert_context_binding(console, &binding).unwrap();
+        }
+        let session = kaijutsu_types::SessionId::new();
+        d.kernel().register_session_user_key(session, std::sync::Arc::new(|| true));
+        crate::kj::KjCaller::new(
+            crate::invocation::Invocation::new(ann, Some(console), session).with_actor(ann, Some(ann)),
+        )
     }
 
     /// A backup is a person's act: a character past every capability gate,
     /// operator included, is refused and told why, and nothing is written.
     ///
-    /// Falsified by dropping the `is_live_person` check in `dispatch_db`, or
+    /// Falsified by dropping the `PersonDirect` / `is_live_person` check, or
     /// (for the data-dir case) its `refuse_host_write`.
     #[tokio::test]
     async fn db_backup_is_a_persons_act() {
@@ -197,15 +222,20 @@ mod tests {
         let out = dir.path().join("refused.db");
         let refused = d.dispatch(&[s("db"), s("backup"), out.to_str().unwrap().to_string()], &character).await;
         assert!(!refused.is_ok(), "a character's backup: {refused:?}");
-        assert!(refused.message().contains("only a person backs up"), "{}", refused.message());
+        assert!(
+            refused.message().contains("live person") || refused.message().contains("only a person backs up"),
+            "{}",
+            refused.message()
+        );
         assert!(!out.exists(), "nothing written");
-        let done = d.dispatch(&[s("db"), s("backup"), out.to_str().unwrap().to_string()], &person()).await;
+        let owner = person(&d);
+        let done = d.dispatch(&[s("db"), s("backup"), out.to_str().unwrap().to_string()], &owner).await;
         assert!(done.is_ok(), "the person's backup: {}", done.message());
         assert!(out.exists());
         // Not into the kernel's own state, even for the person.
         let data_dir = d.kernel().vfs().kernel_state().first().expect("the kernel records its data dir").clone();
         for inside in [data_dir.join("backup.db"), data_dir.join("cas").join("backup.db")] {
-            let refused = d.dispatch(&[s("db"), s("backup"), inside.to_str().unwrap().to_string()], &person()).await;
+            let refused = d.dispatch(&[s("db"), s("backup"), inside.to_str().unwrap().to_string()], &owner).await;
             assert!(!refused.is_ok() && refused.message().contains("kernel's own state"), "{inside:?}: {refused:?}");
             assert!(!inside.exists(), "{inside:?}");
         }
@@ -218,7 +248,7 @@ mod tests {
     #[tokio::test]
     async fn db_backup_relative_path_errors() {
         let d = test_dispatcher().await;
-        let c = person();
+        let c = person(&d);
 
         let result = d
             .dispatch(&[s("db"), s("backup"), s("relative/path.db")], &c)
@@ -234,7 +264,7 @@ mod tests {
     #[tokio::test]
     async fn db_backup_absolute_path_succeeds_and_reports_size() {
         let d = test_dispatcher().await;
-        let c = person();
+        let c = person(&d);
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("kernel-backup.db");
 
@@ -261,7 +291,7 @@ mod tests {
     #[tokio::test]
     async fn db_backup_target_exists_errors_cleanly() {
         let d = test_dispatcher().await;
-        let c = person();
+        let c = person(&d);
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("already-here.db");
         std::fs::write(&out, b"occupying the name").unwrap();

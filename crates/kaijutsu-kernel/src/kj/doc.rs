@@ -120,14 +120,12 @@ impl KjDispatcher {
         }
     }
 
-    /// What `kj doc delete` refuses before it asks to confirm.
-    pub(super) fn doc_destroy_refusal(&self, argv: &[String], caller: &KjCaller) -> Option<KjResult> {
+    /// Object-level preflight for `kj doc delete` before returning the confirm
+    /// latch. Capability checks already ran in `VERB_MATRIX` dispatch.
+    pub(super) fn doc_destroy_refusal(&self, argv: &[String], _caller: &KjCaller) -> Option<KjResult> {
         let DocCommand::Delete { doc_id } = super::try_parse_cached::<DocArgs, _, _>(argv).ok()?.command else {
             return None;
         };
-        if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, "doc") {
-            return Some(denied);
-        }
         let id = ContextId::parse(&doc_id).ok()?;
         self.doc_retention(id).err().map(KjResult::Err)
     }

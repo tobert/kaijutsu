@@ -52,10 +52,12 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
 
-        // Whoever can drive a context can stop it too — same gate and target scope as `kj drive`.
-        if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Drive, "interrupt") {
-            return denied;
-        }
+        // Whoever can drive a context can stop it too — same `Any([Drive, SuperviseDirectActor])`
+        // gate and target scope as `kj drive`.
+        let has_drive = match self.check_drive_entry_cap(caller, "interrupt") {
+            Ok(has_drive) => has_drive,
+            Err(denied) => return denied,
+        };
 
         let target = {
             let db = self.kernel_db().lock();
@@ -64,7 +66,11 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj interrupt: {e}")),
             }
         };
-        if let Err(denied) = self.require_drive_scope(caller, target, "interrupt") {
+        if has_drive {
+            if let Err(denied) = self.require_drive_scope(caller, target, "interrupt") {
+                return denied;
+            }
+        } else if let Err(denied) = self.require_direct_actor_for_supervise(caller, target, "interrupt") {
             return denied;
         }
 

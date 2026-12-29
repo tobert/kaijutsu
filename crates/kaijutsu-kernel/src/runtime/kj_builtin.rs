@@ -249,11 +249,21 @@ impl KjBuiltin {
         if force && matches!(sub, "status" | "rebuild" | "help") {
             return ExecResult::failure(2, "--force applies only to synthesis for a context or all active contexts");
         }
+        if sub == "help" {
+            return ExecResult::success(Self::synth_help());
+        }
+        // Route non-help `kj synth` invocations through the shared Ring 1 /
+        // Ring 2 matrix gate before touching the semantic index.
+        let full_argv: Vec<String> = std::iter::once("synth".to_string())
+            .chain(argv.iter().cloned())
+            .collect();
+        if let Err(denied) = self.dispatcher.check_matrix_gate(&full_argv, caller).await {
+            return ExecResult::failure(1, denied.message().to_string());
+        }
         match sub {
-            "all" => self.synth_all(force).await,
+            "all" => self.synth_all(caller, force).await,
             "status" => self.synth_status(),
             "rebuild" => self.synth_rebuild().await,
-            "help" => ExecResult::success(Self::synth_help()),
             _ => self.synth_context(sub, caller, force).await,
         }
     }
@@ -272,17 +282,49 @@ impl KjBuiltin {
         Ok((indexed, synthesis))
     }
 
-    /// Index and prepare synthesis for all active contexts, reusing unchanged results.
-    async fn synth_all(&self, force: bool) -> ExecResult {
+    /// Index and prepare synthesis for all active contexts visible to `caller`,
+    /// reusing unchanged results. Excludes `private-*` and non-owned
+    /// `isolated-*` contexts (failing closed on DB errors) so cross-tenant
+    /// content never enters the shared semantic index.
+    async fn synth_all(&self, caller: &KjCaller, force: bool) -> ExecResult {
         let Some(ref idx) = self.semantic_index else {
             return ExecResult::failure(1, "semantic index unavailable; `kj embedding show` says why");
         };
+        let owner_user_key = self
+            .dispatcher
+            .kernel()
+            .session_holds_user_key(caller.inv.session_id)
+            .then_some(caller.inv.principal_id);
         let contexts = {
             let db = self.dispatcher.kernel_db().lock();
-            match db.list_active_contexts() {
+            let raw = match db.list_active_contexts() {
                 Ok(rows) => rows,
                 Err(e) => return ExecResult::failure(1, format!("failed to list contexts: {e}")),
+            };
+            let mut visible = Vec::with_capacity(raw.len());
+            for row in raw {
+                match db.isolated_context_owner(row.context_id) {
+                    Ok(Some(owner)) if owner_user_key != Some(owner) => continue,
+                    Ok(_) => {}
+                    Err(e) => return ExecResult::failure(1, format!("failed to check context isolation: {e}")),
+                }
+                if let Some(label) = row.label.as_deref()
+                    && self.dispatcher.kernel().is_private_label(label)
+                {
+                    let owned_private = match owner_user_key {
+                        Some(owner) => match db.live_lineage_root(row.context_id) {
+                            Ok(root) => root == Some(owner),
+                            Err(e) => return ExecResult::failure(1, format!("failed to check context lineage: {e}")),
+                        },
+                        None => false,
+                    };
+                    if !owned_private {
+                        continue;
+                    }
+                }
+                visible.push(row);
             }
+            visible
         };
         if contexts.is_empty() { return ExecResult::success("no active contexts"); }
         let mut indexed = 0;
@@ -334,15 +376,49 @@ impl KjBuiltin {
             );
         };
 
-        // Resolve context reference
+        // Resolve context reference and fail closed on private/isolated targets.
         let parsed = crate::kj::refs::parse_context_ref(ctx_ref);
         let _kernel_id = self.dispatcher.kernel_id();
+        let owner_user_key = self
+            .dispatcher
+            .kernel()
+            .session_holds_user_key(caller.inv.session_id)
+            .then_some(caller.inv.principal_id);
         let ctx_id = {
             let db = self.dispatcher.kernel_db().lock();
-            match crate::kj::refs::resolve_context_ref(&parsed, caller, &db) {
+            let id = match crate::kj::refs::resolve_context_ref(&parsed, caller, &db) {
                 Ok(id) => id,
                 Err(e) => return ExecResult::failure(1, e),
+            };
+            match db.isolated_context_owner(id) {
+                Ok(Some(owner)) if owner_user_key != Some(owner) => {
+                    return ExecResult::failure(1, format!("kj synth: context {} is isolated", id.short()));
+                }
+                Ok(_) => {}
+                Err(e) => return ExecResult::failure(1, format!("kj synth: {e}")),
             }
+            match db.get_context(id) {
+                Ok(Some(row))
+                    if row
+                        .label
+                        .as_deref()
+                        .is_some_and(|l| self.dispatcher.kernel().is_private_label(l)) =>
+                {
+                    let owned_private = match owner_user_key {
+                        Some(owner) => match db.live_lineage_root(id) {
+                            Ok(root) => root == Some(owner),
+                            Err(e) => return ExecResult::failure(1, format!("kj synth: {e}")),
+                        },
+                        None => false,
+                    };
+                    if !owned_private {
+                        return ExecResult::failure(1, format!("kj synth: context {} is private", id.short()));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => return ExecResult::failure(1, format!("kj synth: {e}")),
+            }
+            id
         };
 
         match self.refresh_synthesis(ctx_id, idx.clone(), force).await {
@@ -1063,6 +1139,37 @@ mod tests {
             let result = kaish.execute_with_options(command, ExecuteOptions::default()).await.unwrap();
             assert_eq!(result.code, 2, "{command}: {result:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn synth_all_excludes_private_and_isolated_and_rebuild_enforces_own_context() {
+        let dispatcher = Arc::new(test_dispatcher().await);
+        dispatcher.set_self_arc();
+        let pub_ctx = register_context(&dispatcher, Some("synth-pub"), None, PrincipalId::system());
+        let priv_ctx = register_context(&dispatcher, Some("private-synth-secret"), None, PrincipalId::system());
+        let iso_ctx = register_context(&dispatcher, Some("isolated-synth-vault"), None, PrincipalId::system());
+        {
+            let db = dispatcher.kernel_db().lock();
+            db.set_context_isolated(iso_ctx, PrincipalId::new()).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(kaijutsu_index::SemanticIndex::new(
+            kaijutsu_index::IndexConfig::new(3, 2048, dir.path()),
+            Box::new(SynthEmbedder(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        ).unwrap());
+        let kaish = embedded_with_index(dispatcher.clone(), pub_ctx, Some(index.clone()), Arc::new(SynthSource)).await;
+        let res = kaish.execute_with_options("kj synth all", ExecuteOptions::default()).await.unwrap();
+        assert!(res.ok(), "{res:?}");
+        assert!(index.synthesis_cache().get_any(pub_ctx).is_some(), "public context indexed");
+        assert!(index.synthesis_cache().get_any(priv_ctx).is_none(), "private-* must not be indexed by synth all");
+        assert!(index.synthesis_cache().get_any(iso_ctx).is_none(), "isolated-* must not be indexed by synth all");
+
+        // Non-performer stranger sitting on `pub_ctx` must be refused `kj synth rebuild` via Ring 1 OwnContext.
+        let other_ctx = register_context(&dispatcher, Some("synth-other"), None, PrincipalId::new());
+        dispatcher.kernel_db().lock().update_performer(other_ctx, Some(PrincipalId::new())).unwrap();
+        let stranger_kaish = embedded_with_index(dispatcher, other_ctx, Some(index), Arc::new(SynthSource)).await;
+        let refused = stranger_kaish.execute_with_options("kj synth rebuild", ExecuteOptions::default()).await.unwrap();
+        assert!(!refused.ok(), "stranger must not run `kj synth rebuild`: {refused:?}");
     }
 
     /// Contents of every block in `ctx`, read from the dispatcher's store —

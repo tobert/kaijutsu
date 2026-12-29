@@ -64,8 +64,11 @@ window and budget; allow room for instructions, reasoning and tools.
 kj backend model set 'local' 'small' --context-window 65536 --max-tokens 4096 --effort 'medium'
 ```
 
-The edit waits for the person to allow it; once they have, run the same
-command again.
+With `catalog`, inert edits on an existing model that no guardian or council
+judge uses apply directly without a separate person ask. Non-inert fields
+(`--extra`, `--temperature`, `--top-p`, `--embedding-profile`), `--clear` of
+those fields, nonexistent rows, and guardian or council judge models are
+refused.
 
 Use `--thinking-style` and `--thinking-budget` only where documented for the
 model. `--clear effort` removes an override, which is different from setting

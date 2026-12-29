@@ -2,3 +2,4 @@ version = 1
 
 [native]
 grants = ["drive", "builtin.notes"]
+optional = ["listen", "render"]

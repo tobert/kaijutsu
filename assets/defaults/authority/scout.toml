@@ -1,0 +1,16 @@
+version = 1
+
+[native]
+grants = [
+    "facade:shell_readonly",
+    "facade:edit_input",
+    "facade:submit_input",
+    "facade:commit_capture",
+    "builtin.file:read",
+    "builtin.resources",
+    "builtin.tool_search",
+    "builtin.turn",
+    "fork",
+    "drift",
+    "drive",
+]

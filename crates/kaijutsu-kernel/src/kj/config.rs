@@ -123,11 +123,6 @@ impl KjDispatcher {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
         };
-        if !matches!(parsed.command, ConfigCommand::List | ConfigCommand::Show { .. })
-            && let Err(denied) = self.require_non_catalog_entry(caller, "config")
-        {
-            return denied;
-        }
         // A `reset` meets the caller's `/config` reach (`vfs::config_writes`)
         // like any other write: a person's, a granted path or the rc
         // lifecycle.
