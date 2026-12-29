@@ -38,8 +38,9 @@ pub mod interactive;
 pub(crate) mod tool_command;
 pub(crate) mod worker;
 pub(crate) mod workbench;
-/// The worker pool's reservation, public so `beat::fire_lifecycle`
-/// (`kaijutsu-server`) can hold one across its own admission read; see
+/// Worker-pool slot reservation, public so `beat::fire_lifecycle`
+/// (`kaijutsu-server`) can reserve capacity on the clock thread and pass it to
+/// [`crate::Kernel::submit_reserved_rc_lifecycle`] for off-clock admission; see
 /// `docs/time.md`.
 pub use worker::RuntimeSlot;
 pub mod command_result;

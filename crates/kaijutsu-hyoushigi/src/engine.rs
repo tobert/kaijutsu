@@ -91,6 +91,59 @@ pub struct SquashEvent {
 /// How many settled works and squash events a timeline keeps.
 const HISTORY_LIMIT: usize = 256;
 
+/// Default retention window for committed cells past materialization ack.
+pub const COMMITTED_RETENTION: usize = HISTORY_LIMIT;
+
+/// Default retention window for resolver failure events past failure ack.
+pub const FAILURE_RETENTION: usize = HISTORY_LIMIT;
+
+/// Ordered acknowledgment from the async materializer back to [`Timeline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterializeAck {
+    /// Partial progress on a multi-artifact cell (e.g. source block inserted,
+    /// derived sibling failed and awaits retry). Keeps the cell and its
+    /// RAM-CAS bytes pinned until a matching `Complete` or `Skipped` arrives.
+    Partial { index: usize, artifacts_done: usize },
+    /// All artifacts (source + every derived sibling) for `index` are durable.
+    Complete { index: usize },
+    /// Poison cell explicitly skipped after exhausting its retry budget.
+    Skipped { index: usize },
+}
+
+/// Errors surfaced loudly when an ack is out of order or a consumer falls
+/// behind the timeline's retention window.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TimelineGapError {
+    #[error("{kind} cursor {requested} fell behind trimmed base {base} (water {water})")]
+    Trimmed { kind: &'static str, requested: usize, base: usize, water: usize },
+    #[error("materialization ack out of order: expected logical index {expected}, got {got}")]
+    OutOfOrderAck { expected: usize, got: usize },
+    #[error("materialization ack for index {index} is already past ack water {ack_water}")]
+    AlreadyAcked { index: usize, ack_water: usize },
+    #[error("materialization ack for index {index} exceeds committed water {committed_len}")]
+    FutureAck { index: usize, committed_len: usize },
+    #[error(
+        "materialization gap: {pending} unacked committed cell(s) exceed retention window \
+         {retention} (ack_water {ack_water}, committed_len {committed_len})"
+    )]
+    LaggingPastRetention { ack_water: usize, committed_len: usize, pending: usize, retention: usize },
+    #[error("failure ack out of order: expected logical index {expected}, got {got}")]
+    OutOfOrderFailureAck { expected: usize, got: usize },
+    #[error("failure ack for index {index} exceeds failure water {failure_len}")]
+    FutureFailureAck { index: usize, failure_len: usize },
+}
+
+/// Snapshot of one committed cell header plus optional RAM-CAS bytes, copied
+/// under a brief timeline lock so materialization runs lock-free off-thread.
+#[derive(Debug, Clone)]
+pub struct CommittedCellSnapshot {
+    /// Logical committed index (stable across trims).
+    pub index: usize,
+    pub cell: Cell,
+    /// Cloned bytes if still present in `Timeline.cas`; `None` if durable-only.
+    pub cas_bytes: Option<Vec<u8>>,
+}
+
 /// A resolve that errored — recorded for Error-block surfacing and evals.
 /// Sibling to [`SquashEvent`]: a squash is a recoverable misprediction; a
 /// failure produced nothing (CAS read miss, validator reject).
@@ -128,6 +181,10 @@ struct Scheduled {
     start: Tick,
     commit_deadline: Tick,
     resolution: Option<crate::resolver::Resolution>,
+    /// Exact refcount pin held for `resolution`'s `ContentHash` while ready in `future`.
+    resolution_pin: Option<ContentHash>,
+    /// Exact refcount pin held for `Fallback::Literal(cref)` while in `future`.
+    literal_pin: Option<ContentHash>,
     /// Set once a squash re-speculated; the next commit check is at `start` and
     /// is the last — diverge there and the fallback fires.
     final_attempt: bool,
@@ -204,16 +261,48 @@ pub struct Timeline {
     capacity: usize,
     next_order: u64,
     history: VecDeque<WorkStatus>,
-    /// The durable past (in-RAM stand-in for the block log).
+    /// The durable past (retained window; logical index 0 starts at `committed_base`).
     committed: Vec<Cell>,
-    /// The content store (in-RAM stand-in for CAS). Crystallized at commit.
+    /// Logical index of `committed[0]`.
+    committed_base: usize,
+    /// Retention cap for acked committed cells.
+    committed_retention: usize,
+    /// Next logical committed index awaiting a full (`Complete` / `Skipped`) ack.
+    materialize_ack: usize,
+    /// Unacked committed cells dropped by hard-cap eviction or lagging recovery.
+    unacked_committed_drops: u64,
+    /// Active partial-sibling progress (`(logical_index, artifacts_done)`).
+    partial_materialize: Option<(usize, usize)>,
+    /// Parallel to `committed`: `Some(hash)` iff that cell holds a live pin in `cas_pins`.
+    cell_cas_pins: Vec<Option<ContentHash>>,
+    /// Parallel to `committed`: `true` iff the cell was acked with `MaterializeAck::Skipped`
+    /// and must therefore never satisfy `UseLastGood`.
+    cell_skipped: Vec<bool>,
+    /// Latest eligible non-repeat phrase per `(track, performer)`, preserved even
+    /// if 256+ `PrincipalId::beat()` repeat copies evict the performer's original
+    /// cell from the retained `committed` window.
+    last_good_by_performer: HashMap<(TrackId, PrincipalId), (Tick, ContentRef)>,
+    /// The content store (in-RAM stand-in for CAS). Crystallized at commit and
+    /// evicted only when its refcount in `cas_pins` reaches zero.
     cas: HashMap<ContentHash, Vec<u8>>,
+    /// Exact refcount of every live reference to a `ContentHash` across unacked
+    /// committed cells, partial siblings, ready in-flight resolutions, and
+    /// `Fallback::Literal` recipes in `future`.
+    cas_pins: HashMap<ContentHash, usize>,
     /// The squash ledger — the bill, and the anticipation-model feedback. Keeps
     /// the newest [`HISTORY_LIMIT`] events.
     squashes: Vec<SquashEvent>,
     /// Resolver errors, drained by the kernel into each producer's conversation.
     /// Failed work keeps its deadline until its declared fallback settles.
     failures: Vec<FailureEvent>,
+    /// Logical index of `failures[0]`.
+    failure_base: usize,
+    /// Retention cap for acked failure events.
+    failure_retention: usize,
+    /// Next logical failure index awaiting delivery ack.
+    failure_ack: usize,
+    /// Unacked failure events dropped by hard-cap eviction or lagging recovery.
+    unacked_failure_drops: u64,
     /// The newest measured attempts per resolver id, oldest first, kept as raw
     /// samples. Nothing reads them yet; predictions will roll them on the fly.
     costs: HashMap<String, VecDeque<CostSample>>,
@@ -233,11 +322,192 @@ impl Timeline {
             next_order: 0,
             history: VecDeque::new(),
             committed: Vec::new(),
+            committed_base: 0,
+            committed_retention: COMMITTED_RETENTION,
+            materialize_ack: 0,
+            unacked_committed_drops: 0,
+            partial_materialize: None,
+            cell_cas_pins: Vec::new(),
+            cell_skipped: Vec::new(),
+            last_good_by_performer: HashMap::new(),
             cas: HashMap::new(),
+            cas_pins: HashMap::new(),
             squashes: Vec::new(),
             failures: Vec::new(),
+            failure_base: 0,
+            failure_retention: FAILURE_RETENTION,
+            failure_ack: 0,
+            unacked_failure_drops: 0,
             costs: HashMap::new(),
         }
+    }
+
+    fn add_cas_pin(&mut self, hash: &ContentHash) {
+        *self.cas_pins.entry(hash.clone()).or_insert(0) += 1;
+    }
+
+    fn release_cas_pin(&mut self, hash: &ContentHash) {
+        if let Some(count) = self.cas_pins.get_mut(hash) {
+            debug_assert!(*count > 0, "cas pin count underflow for {}", hash.as_str());
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.cas_pins.remove(hash);
+                self.cas.remove(hash);
+            }
+        } else {
+            debug_assert!(
+                false,
+                "release_cas_pin called for unpinned hash {}",
+                hash.as_str()
+            );
+        }
+    }
+
+    fn release_scheduled_pins(&mut self, mut s: Scheduled) {
+        if let Some(hash) = s.resolution_pin.take() {
+            self.release_cas_pin(&hash);
+        }
+        if let Some(hash) = s.literal_pin.take() {
+            self.release_cas_pin(&hash);
+        }
+    }
+
+    fn push_committed_cell(&mut self, cell: Cell, pin_hash: Option<ContentHash>) {
+        if let Some(ref hash) = pin_hash {
+            self.add_cas_pin(hash);
+        }
+        if cell.played_by != PrincipalId::beat()
+            && let Body::Concrete(cref) = &cell.body
+        {
+            let key = (cell.track.clone(), cell.played_by);
+            let should_update = self
+                .last_good_by_performer
+                .get(&key)
+                .is_none_or(|(tick, _)| cell.span.start >= *tick);
+            if should_update {
+                self.last_good_by_performer
+                    .insert(key, (cell.span.start, cref.clone()));
+            }
+        }
+        self.committed.push(cell);
+        self.cell_cas_pins.push(pin_hash);
+        self.cell_skipped.push(false);
+        self.trim_committed();
+    }
+
+    fn recompute_last_good_for(&mut self, track: &TrackId, performer: PrincipalId) {
+        if performer == PrincipalId::beat() {
+            return;
+        }
+        let latest = self
+            .committed
+            .iter()
+            .zip(self.cell_skipped.iter())
+            .filter(|(_, skipped)| !**skipped)
+            .filter(|(c, _)| &c.track == track && c.played_by == performer)
+            .filter_map(|(c, _)| match &c.body {
+                Body::Concrete(cref) => Some((c.span.start, cref.clone())),
+                _ => None,
+            })
+            .max_by_key(|(t, _)| *t);
+        let key = (track.clone(), performer);
+        match latest {
+            Some(entry) => {
+                self.last_good_by_performer.insert(key, entry);
+            }
+            None => {
+                self.last_good_by_performer.remove(&key);
+            }
+        }
+    }
+
+    fn push_failure(&mut self, event: FailureEvent) {
+        self.failures.push(event);
+        self.trim_failures();
+    }
+
+    fn committed_hard_cap(&self) -> usize {
+        self.committed_retention.saturating_mul(2)
+    }
+
+    fn failure_hard_cap(&self) -> usize {
+        self.failure_retention.saturating_mul(2)
+    }
+
+    fn trim_committed(&mut self) -> usize {
+        let mut trimmed = 0;
+        let excess = self.committed.len().saturating_sub(self.committed_retention);
+        if excess > 0 {
+            let acked_available = self.materialize_ack.saturating_sub(self.committed_base);
+            let acked_trim = excess.min(acked_available);
+            if acked_trim > 0 {
+                for pin in &self.cell_cas_pins[..acked_trim] {
+                    debug_assert!(
+                        pin.is_none(),
+                        "trim_committed: acked cell still holds a live CAS pin"
+                    );
+                }
+                self.committed.drain(..acked_trim);
+                self.cell_cas_pins.drain(..acked_trim);
+                self.cell_skipped.drain(..acked_trim);
+                self.committed_base += acked_trim;
+                trimmed += acked_trim;
+            }
+        }
+        // Hard unacked ceiling (`2 * committed_retention`) prevents unbounded
+        // RAM growth when a consumer stalls or stops acking.
+        let hard_excess = self.committed.len().saturating_sub(self.committed_hard_cap());
+        if hard_excess > 0 {
+            let dropped_pins: Vec<ContentHash> = self
+                .cell_cas_pins
+                .drain(..hard_excess)
+                .flatten()
+                .collect();
+            for hash in dropped_pins {
+                self.release_cas_pin(&hash);
+            }
+            self.committed.drain(..hard_excess);
+            self.cell_skipped.drain(..hard_excess);
+            self.committed_base += hard_excess;
+            if self.materialize_ack < self.committed_base {
+                let unacked_dropped = self.committed_base - self.materialize_ack;
+                self.materialize_ack = self.committed_base;
+                self.unacked_committed_drops += unacked_dropped as u64;
+                if let Some((partial_idx, _)) = self.partial_materialize
+                    && partial_idx < self.materialize_ack
+                {
+                    self.partial_materialize = None;
+                }
+            }
+            trimmed += hard_excess;
+        }
+        trimmed
+    }
+
+    fn trim_failures(&mut self) -> usize {
+        let mut trimmed = 0;
+        let excess = self.failures.len().saturating_sub(self.failure_retention);
+        if excess > 0 {
+            let acked_available = self.failure_ack.saturating_sub(self.failure_base);
+            let acked_trim = excess.min(acked_available);
+            if acked_trim > 0 {
+                self.failures.drain(..acked_trim);
+                self.failure_base += acked_trim;
+                trimmed += acked_trim;
+            }
+        }
+        let hard_excess = self.failures.len().saturating_sub(self.failure_hard_cap());
+        if hard_excess > 0 {
+            self.failures.drain(..hard_excess);
+            self.failure_base += hard_excess;
+            if self.failure_ack < self.failure_base {
+                let unacked_dropped = self.failure_base - self.failure_ack;
+                self.failure_ack = self.failure_base;
+                self.unacked_failure_drops += unacked_dropped as u64;
+            }
+            trimmed += hard_excess;
+        }
+        trimmed
     }
 
     pub fn register_resolver(&mut self, resolver: Box<dyn Resolver>) {
@@ -287,8 +557,15 @@ impl Timeline {
 
     pub fn cancel(&mut self, id: WorkId) -> bool {
         let Some(idx) = self.future.iter().position(|s| s.status.id == id) else { return false };
-        let s = self.future.swap_remove(idx);
-        self.finish(s.status, Disposition::Cancelled);
+        let mut s = self.future.swap_remove(idx);
+        let status = s.status.clone();
+        if let Some(hash) = s.resolution_pin.take() {
+            self.release_cas_pin(&hash);
+        }
+        if let Some(hash) = s.literal_pin.take() {
+            self.release_cas_pin(&hash);
+        }
+        self.finish(status, Disposition::Cancelled);
         true
     }
 
@@ -296,8 +573,15 @@ impl Timeline {
     pub fn supersede(&mut self, id: WorkId, cell: Cell) -> Result<WorkId, ScheduleError> {
         let idx = self.future.iter().position(|s| s.status.id == id).ok_or(ScheduleError::NotPending)?;
         let by = self.schedule_inner(cell, true, None)?;
-        let old = self.future.swap_remove(idx);
-        self.finish(old.status, Disposition::Superseded { by });
+        let mut old = self.future.swap_remove(idx);
+        let status = old.status.clone();
+        if let Some(hash) = old.resolution_pin.take() {
+            self.release_cas_pin(&hash);
+        }
+        if let Some(hash) = old.literal_pin.take() {
+            self.release_cas_pin(&hash);
+        }
+        self.finish(status, Disposition::Superseded { by });
         drop(old.work);
         drop(old.resolver);
         let idx = self.future.iter().position(|s| s.status.id == by).expect("replacement was admitted");
@@ -339,7 +623,7 @@ impl Timeline {
     /// without writing its bytes to RAM-CAS, to test missing-CAS handling.
     #[cfg(any(test, feature = "test-util"))]
     pub fn push_committed_for_test(&mut self, cell: Cell) {
-        self.committed.push(cell);
+        self.push_committed_cell(cell, None);
     }
 
     /// Rehydrate a virgin timeline's committed log from durable history so
@@ -349,10 +633,33 @@ impl Timeline {
     /// non-empty; empty `cells` is a no-op.
     pub fn rehydrate_committed(&mut self, cells: Vec<Cell>) {
         assert!(
-            self.committed.is_empty(),
+            self.committed.is_empty() && self.committed_base == 0,
             "rehydrate_committed requires a virgin timeline (committed must be empty)"
         );
+        let count = cells.len();
+        self.last_good_by_performer.clear();
+        for cell in &cells {
+            if cell.played_by != PrincipalId::beat()
+                && let Body::Concrete(cref) = &cell.body
+            {
+                let key = (cell.track.clone(), cell.played_by);
+                let should_update = self
+                    .last_good_by_performer
+                    .get(&key)
+                    .is_none_or(|(tick, _)| cell.span.start >= *tick);
+                if should_update {
+                    self.last_good_by_performer
+                        .insert(key, (cell.span.start, cref.clone()));
+                }
+            }
+        }
         self.committed = cells;
+        self.cell_cas_pins = vec![None; count];
+        self.cell_skipped = vec![false; count];
+        self.committed_base = 0;
+        self.materialize_ack = count;
+        self.partial_materialize = None;
+        self.trim_committed();
     }
 
     pub fn playhead(&self) -> Tick {
@@ -376,6 +683,273 @@ impl Timeline {
     /// into Error blocks independently of the later fallback commitment.
     pub fn failures(&self) -> &[FailureEvent] {
         &self.failures
+    }
+
+    /// Configure retention windows for committed cells and failure events.
+    pub fn with_retention(mut self, committed_retention: usize, failure_retention: usize) -> Self {
+        self.committed_retention = committed_retention.max(1);
+        self.failure_retention = failure_retention.max(1);
+        self.trim_committed();
+        self.trim_failures();
+        self
+    }
+
+    /// Total unacked committed cells dropped via hard-cap eviction or lagging recovery.
+    pub fn unacked_committed_drops(&self) -> u64 {
+        self.unacked_committed_drops
+    }
+
+    /// Total unacked failure events dropped via hard-cap eviction or lagging recovery.
+    pub fn unacked_failure_drops(&self) -> u64 {
+        self.unacked_failure_drops
+    }
+
+    /// Advance `materialize_ack` past cells that fell beyond `committed_retention`,
+    /// releasing their RAM-CAS pins and trimming them so snapshotting can resume.
+    /// Returns `(dropped_unacked_count, new_ack_water)`.
+    pub fn fast_forward_lagging_ack(&mut self) -> (usize, usize) {
+        let committed_len = self.committed_len();
+        let target_ack = committed_len.saturating_sub(self.committed_retention);
+        if target_ack <= self.materialize_ack {
+            return (0, self.materialize_ack);
+        }
+        let start_offset = self.materialize_ack.saturating_sub(self.committed_base);
+        let end_offset = target_ack
+            .saturating_sub(self.committed_base)
+            .min(self.cell_cas_pins.len());
+        let mut dropped_pins = Vec::new();
+        for pin in &mut self.cell_cas_pins[start_offset..end_offset] {
+            if let Some(hash) = pin.take() {
+                dropped_pins.push(hash);
+            }
+        }
+        for hash in dropped_pins {
+            self.release_cas_pin(&hash);
+        }
+        let dropped = target_ack - self.materialize_ack;
+        self.materialize_ack = target_ack;
+        if let Some((partial_idx, _)) = self.partial_materialize
+            && partial_idx < self.materialize_ack
+        {
+            self.partial_materialize = None;
+        }
+        self.unacked_committed_drops += dropped as u64;
+        self.trim_committed();
+        (dropped, self.materialize_ack)
+    }
+
+    /// Advance `failure_ack` past failure events that fell beyond `failure_retention`
+    /// and trim them. Returns `(dropped_unacked_count, new_failure_ack)`.
+    pub fn fast_forward_lagging_failures(&mut self) -> (usize, usize) {
+        let failure_len = self.failure_len();
+        let target_ack = failure_len.saturating_sub(self.failure_retention);
+        if target_ack <= self.failure_ack {
+            return (0, self.failure_ack);
+        }
+        let dropped = target_ack - self.failure_ack;
+        self.failure_ack = target_ack;
+        self.unacked_failure_drops += dropped as u64;
+        self.trim_failures();
+        (dropped, self.failure_ack)
+    }
+
+    /// Logical index of `committed()[0]`.
+    pub fn committed_base(&self) -> usize {
+        self.committed_base
+    }
+
+    /// Total logical committed cell count (`committed_base() + committed().len()`).
+    pub fn committed_len(&self) -> usize {
+        self.committed_base + self.committed.len()
+    }
+
+    /// Fetch a committed cell by logical index; errors loudly if trimmed.
+    pub fn committed_get(&self, logical_index: usize) -> Result<Option<&Cell>, TimelineGapError> {
+        if logical_index < self.committed_base {
+            return Err(TimelineGapError::Trimmed {
+                kind: "committed",
+                requested: logical_index,
+                base: self.committed_base,
+                water: self.committed_len(),
+            });
+        }
+        Ok(self.committed.get(logical_index - self.committed_base))
+    }
+
+    /// Slice committed cells starting at `logical_index`; errors loudly if trimmed.
+    pub fn committed_from(&self, logical_index: usize) -> Result<&[Cell], TimelineGapError> {
+        if logical_index < self.committed_base {
+            return Err(TimelineGapError::Trimmed {
+                kind: "committed",
+                requested: logical_index,
+                base: self.committed_base,
+                water: self.committed_len(),
+            });
+        }
+        let start = (logical_index - self.committed_base).min(self.committed.len());
+        Ok(&self.committed[start..])
+    }
+
+    /// Next logical committed index awaiting a full (`Complete`/`Skipped`) ack.
+    pub fn materialize_ack_water(&self) -> usize {
+        self.materialize_ack
+    }
+
+    /// Number of entries currently retained in RAM-only `Timeline.cas`.
+    pub fn cas_len(&self) -> usize {
+        self.cas.len()
+    }
+
+    /// Active pin count for `hash` across all live references in `Timeline`.
+    pub fn cas_pin_count(&self, hash: &ContentHash) -> usize {
+        self.cas_pins.get(hash).copied().unwrap_or(0)
+    }
+
+    /// Deliver an ordered materialization ack (`Partial`, `Complete`, or `Skipped`).
+    /// Returns the number of committed cells trimmed.
+    pub fn ack_materialized(&mut self, ack: MaterializeAck) -> Result<usize, TimelineGapError> {
+        let committed_len = self.committed_len();
+        match ack {
+            MaterializeAck::Partial { index, artifacts_done } => {
+                if index >= committed_len {
+                    return Err(TimelineGapError::FutureAck { index, committed_len });
+                }
+                if index < self.materialize_ack {
+                    return Err(TimelineGapError::AlreadyAcked {
+                        index,
+                        ack_water: self.materialize_ack,
+                    });
+                }
+                if index > self.materialize_ack {
+                    return Err(TimelineGapError::OutOfOrderAck {
+                        expected: self.materialize_ack,
+                        got: index,
+                    });
+                }
+                self.partial_materialize = Some((index, artifacts_done));
+                Ok(0)
+            }
+            MaterializeAck::Complete { index } | MaterializeAck::Skipped { index } => {
+                if index >= committed_len {
+                    return Err(TimelineGapError::FutureAck { index, committed_len });
+                }
+                if index < self.materialize_ack {
+                    return Err(TimelineGapError::AlreadyAcked {
+                        index,
+                        ack_water: self.materialize_ack,
+                    });
+                }
+                if index > self.materialize_ack {
+                    return Err(TimelineGapError::OutOfOrderAck {
+                        expected: self.materialize_ack,
+                        got: index,
+                    });
+                }
+                let offset = index - self.committed_base;
+                if let Some(hash) = self.cell_cas_pins[offset].take() {
+                    self.release_cas_pin(&hash);
+                }
+                if matches!(ack, MaterializeAck::Skipped { .. }) {
+                    self.cell_skipped[offset] = true;
+                    let track = self.committed[offset].track.clone();
+                    let played_by = self.committed[offset].played_by;
+                    self.recompute_last_good_for(&track, played_by);
+                }
+                self.partial_materialize = None;
+                self.materialize_ack += 1;
+                Ok(self.trim_committed())
+            }
+        }
+    }
+
+    /// Copy committed cell headers and any RAM-CAS bytes starting at `high_water`.
+    pub fn snapshot_committed_since(
+        &self,
+        high_water: usize,
+    ) -> Result<Vec<CommittedCellSnapshot>, TimelineGapError> {
+        let committed_len = self.committed_len();
+        if high_water < self.committed_base {
+            return Err(TimelineGapError::Trimmed {
+                kind: "committed",
+                requested: high_water,
+                base: self.committed_base,
+                water: committed_len,
+            });
+        }
+        let pending = committed_len.saturating_sub(self.materialize_ack);
+        if pending > self.committed_retention {
+            return Err(TimelineGapError::LaggingPastRetention {
+                ack_water: self.materialize_ack,
+                committed_len,
+                pending,
+                retention: self.committed_retention,
+            });
+        }
+        let start = (high_water - self.committed_base).min(self.committed.len());
+        Ok(self.committed[start..]
+            .iter()
+            .enumerate()
+            .map(|(offset, cell)| {
+                let cas_bytes = match &cell.body {
+                    Body::Concrete(cref) => self.cas.get(&cref.hash).cloned(),
+                    Body::Deferred(_) => None,
+                };
+                CommittedCellSnapshot {
+                    index: self.committed_base + start + offset,
+                    cell: cell.clone(),
+                    cas_bytes,
+                }
+            })
+            .collect())
+    }
+
+    /// Logical index of `failures()[0]`.
+    pub fn failure_base(&self) -> usize {
+        self.failure_base
+    }
+
+    /// Total logical failure count (`failure_base() + failures().len()`).
+    pub fn failure_len(&self) -> usize {
+        self.failure_base + self.failures.len()
+    }
+
+    /// Next logical failure index awaiting delivery ack.
+    pub fn failure_ack_water(&self) -> usize {
+        self.failure_ack
+    }
+
+    /// Slice failures starting at `logical_index`; errors loudly if trimmed.
+    pub fn failures_from(&self, logical_index: usize) -> Result<&[FailureEvent], TimelineGapError> {
+        if logical_index < self.failure_base {
+            return Err(TimelineGapError::Trimmed {
+                kind: "failures",
+                requested: logical_index,
+                base: self.failure_base,
+                water: self.failure_len(),
+            });
+        }
+        let start = (logical_index - self.failure_base).min(self.failures.len());
+        Ok(&self.failures[start..])
+    }
+
+    /// Confirm failures strictly before `next_water` have been delivered or moved
+    /// to lost+found. Returns the number of failure entries trimmed.
+    pub fn ack_failures_through(&mut self, next_water: usize) -> Result<usize, TimelineGapError> {
+        if next_water < self.failure_ack {
+            return Err(TimelineGapError::OutOfOrderFailureAck {
+                expected: self.failure_ack,
+                got: next_water,
+            });
+        }
+        let failure_len = self.failure_len();
+        if next_water > failure_len {
+            return Err(TimelineGapError::FutureFailureAck {
+                index: next_water,
+                failure_len,
+            });
+        }
+        self.failure_ack = next_water;
+        Ok(self.trim_failures())
     }
     /// Cells awaiting resolution, commitment, or their declared fallback.
     pub fn future_len(&self) -> usize {
@@ -447,6 +1021,16 @@ impl Timeline {
         let id = WorkId(uuid::Uuid::new_v4());
         let order = self.next_order;
         self.next_order = self.next_order.checked_add(1).expect("timeline admission order overflow");
+        let literal_pin = match &cell.body {
+            Body::Deferred(recipe) => match &recipe.fallback {
+                Fallback::Literal(cref) => {
+                    self.add_cas_pin(&cref.hash);
+                    Some(cref.hash.clone())
+                }
+                _ => None,
+            },
+            Body::Concrete(_) => None,
+        };
         self.future.push(Scheduled {
             status: WorkStatus {
                 id, track: cell.track.clone(), played_by: cell.played_by,
@@ -466,6 +1050,8 @@ impl Timeline {
             start,
             commit_deadline: start - self.clock.commit_margin,
             resolution: None,
+            resolution_pin: None,
+            literal_pin,
             final_attempt: false,
             cell,
         });
@@ -609,11 +1195,23 @@ impl Timeline {
             let resolver = s.resolver().id();
             self.record_cost(resolver, sample);
         }
+        let res_pin = match &result {
+            Ok(res) => Some(res.content_ref().hash),
+            Err(_) => None,
+        };
+        if let Some(ref hash) = res_pin {
+            self.add_cas_pin(hash);
+        }
         let s = &mut self.future[idx];
         match result {
             Ok(res) => {
+                debug_assert!(
+                    s.resolution_pin.is_none(),
+                    "poll_work overwriting an unreleased resolution_pin"
+                );
                 s.status.readiness = Readiness::Ready;
                 s.status.ready_at = Some(self.playhead);
+                s.resolution_pin = res_pin;
                 s.resolution = Some(res);
                 s.cell.state = CellState::Speculated;
             }
@@ -622,12 +1220,13 @@ impl Timeline {
                 s.status.error = Some(error.clone());
                 s.cell.state = CellState::Failed;
                 let Body::Deferred(recipe) = &s.cell.body else { unreachable!("scheduled work is deferred") };
-                self.failures.push(FailureEvent {
+                let event = FailureEvent {
                     source_block: s.resolver().source_block(),
                     work_id: Some(s.status.id), attempt: s.status.attempt,
                     at: self.playhead, start: s.start, resolver: recipe.resolver.clone(),
                     error, played_by: s.cell.played_by,
-                });
+                };
+                self.push_failure(event);
             }
         }
     }
@@ -689,10 +1288,14 @@ impl Timeline {
             // Re-speculate immediately against the new context; the next commit
             // check is the final one at `start`. The Squashed → Speculating edge
             // is legal; `speculate` re-enters from there.
-            {
+            let old_pin = {
                 let s = &mut self.future[idx];
                 s.final_attempt = true;
                 s.resolution = None;
+                s.resolution_pin.take()
+            };
+            if let Some(hash) = old_pin {
+                self.release_cas_pin(&hash);
             }
             self.speculate(idx);
         } else {
@@ -717,8 +1320,17 @@ impl Timeline {
         // them before the cell moves into the committed log.
         let parent_track = s.cell.track.clone();
         let parent_player = s.cell.played_by;
-        self.finish(s.status, Disposition::Committed { content: cref.clone() });
-        self.committed.push(s.cell);
+        let status = s.status.clone();
+        // Add the committed cell's pin BEFORE releasing `Scheduled`'s pins so
+        // the refcount never transiently drops to 0.
+        self.push_committed_cell(s.cell, Some(cref.hash.clone()));
+        if let Some(hash) = s.resolution_pin.take() {
+            self.release_cas_pin(&hash);
+        }
+        if let Some(hash) = s.literal_pin.take() {
+            self.release_cas_pin(&hash);
+        }
+        self.finish(status, Disposition::Committed { content: cref.clone() });
 
         // Emitted cells become real only on commit; squashed emissions vanish.
         for mut emitted in res.emitted {
@@ -786,22 +1398,30 @@ impl Timeline {
             Fallback::Literal(content) => Some(content.clone()),
         };
         if let Some(content) = &content {
-            self.committed.push(Cell::concrete_on(s.cell.span, content.clone(), s.cell.track, PrincipalId::beat()));
+            self.push_committed_cell(
+                Cell::concrete_on(s.cell.span, content.clone(), s.cell.track.clone(), PrincipalId::beat()),
+                Some(content.hash.clone()),
+            );
         }
-        self.finish(s.status, Disposition::Fallback { reason, policy, content });
+        let status = s.status.clone();
+        self.release_scheduled_pins(s);
+        self.finish(status, Disposition::Fallback { reason, policy, content });
     }
 
     /// Place an emitted cell: a deferred emission re-enters scheduling; a concrete
     /// emission appends to the past without rewriting committed history.
     fn absorb_emitted(&mut self, cell: Cell) {
         match &cell.body {
-            Body::Concrete(_) => self.committed.push(cell),
+            Body::Concrete(cref) => {
+                let pin = Some(cref.hash.clone());
+                self.push_committed_cell(cell, pin);
+            }
             Body::Deferred(recipe) => {
                 let resolver = recipe.resolver.clone();
                 let start = cell.span.start;
                 let played_by = cell.played_by;
                 if let Err(error) = self.schedule(cell) {
-                    self.failures.push(FailureEvent {
+                    self.push_failure(FailureEvent {
                         source_block: None,
                         work_id: None, attempt: 0,
                         at: self.playhead, start, resolver, played_by,
@@ -819,23 +1439,44 @@ impl Timeline {
         }
     }
 
-    /// Most recent committed content on `track` played by `performer` at or
-    /// before `before` (what `UseLastGood` repeats).
+    /// Most recent eligible committed content on `track` played by `performer`
+    /// at or before `before` (what `UseLastGood` repeats).
     ///
     /// Scoped to both `track` and `performer`: another lane or performer's
-    /// phrase does not satisfy `UseLastGood`, and transport copies
-    /// ([`PrincipalId::beat()`]) do not shadow the performer's own phrase.
+    /// phrase does not satisfy `UseLastGood`, transport copies
+    /// ([`PrincipalId::beat()`]) do not shadow the performer's own phrase,
+    /// poison cells acked with [`MaterializeAck::Skipped`] are ineligible, and
+    /// `last_good_by_performer` keeps the latest eligible phrase alive even if
+    /// many transport repeat copies trim the retained committed window.
     fn last_committed_content_in(&self, track: &TrackId, performer: PrincipalId, before: Tick) -> Option<ContentRef> {
-        self.committed
+        let in_window = self
+            .committed
             .iter()
-            .filter(|c| c.span.start <= before)
-            .filter(|c| &c.track == track && c.played_by == performer)
-            .filter_map(|c| match &c.body {
+            .zip(self.cell_skipped.iter())
+            .filter(|(_, skipped)| !**skipped)
+            .filter(|(c, _)| c.span.start <= before)
+            .filter(|(c, _)| &c.track == track && c.played_by == performer)
+            .filter_map(|(c, _)| match &c.body {
                 Body::Concrete(cref) => Some((c.span.start, cref.clone())),
                 _ => None,
             })
-            .max_by_key(|(t, _)| *t)
-            .map(|(_, cref)| cref)
+            .max_by_key(|(t, _)| *t);
+        let cached = if performer == PrincipalId::beat() {
+            None
+        } else {
+            self.last_good_by_performer
+                .get(&(track.clone(), performer))
+                .filter(|(t, _)| *t <= before)
+                .cloned()
+        };
+        match (in_window, cached) {
+            (Some((wt, wc)), Some((ct, cc))) => {
+                if wt >= ct { Some(wc) } else { Some(cc) }
+            }
+            (Some((_, wc)), None) => Some(wc),
+            (None, Some((_, cc))) => Some(cc),
+            (None, None) => None,
+        }
     }
 }
 
@@ -2112,5 +2753,468 @@ mod tests {
         assert_eq!(samples.len(), COST_WINDOW);
         assert_eq!(samples[0].timing.compute, Duration::from_millis(extra as u64));
         assert_eq!(samples.last().unwrap().timing.compute, Duration::from_millis((COST_WINDOW + extra - 1) as u64));
+    }
+
+    /// Helper: commit `bytes` at `at` through `EchoBeat` (writes bytes into RAM-CAS).
+    fn commit_bytes(tl: &mut Timeline, at: i64, bytes: &[u8]) -> ContentHash {
+        tl.set_ambient("beat", bytes.to_vec());
+        tl.schedule(deferred_at(at, Fallback::Skip)).unwrap();
+        step_to(tl, at);
+        ContentRef::of(bytes, "text/plain").hash
+    }
+
+    #[test]
+    fn timeline_trims_committed_and_cas_only_after_ordered_acks_preserving_partial_sibling_pins() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        })
+        .with_retention(3, 3);
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(0) }));
+
+        // Cells 0 and 1 share the same bytes/hash; cells 2, 3, 4 are distinct.
+        let shared = commit_bytes(&mut tl, 1, b"shared-phrase");
+        let shared_again = commit_bytes(&mut tl, 2, b"shared-phrase");
+        assert_eq!(shared, shared_again);
+        let h2 = commit_bytes(&mut tl, 3, b"phrase-2");
+        let h3 = commit_bytes(&mut tl, 4, b"phrase-3");
+        let _h4 = commit_bytes(&mut tl, 5, b"phrase-4");
+
+        // Nothing acked -> nothing trimmed (within hard cap 2 * 3 = 6), all RAM-CAS bytes stay pinned.
+        assert_eq!(tl.committed().len(), 5);
+        assert_eq!(tl.committed_base(), 0);
+        assert_eq!(tl.committed_len(), 5);
+        assert_eq!(tl.cas_pin_count(&shared), 2, "two unacked cells pin the shared hash");
+        assert!(tl.content_bytes(&shared).is_some());
+
+        // Partial sibling ack on cell 0 must NOT advance ack_water, trim, or unpin CAS.
+        tl.ack_materialized(MaterializeAck::Partial { index: 0, artifacts_done: 1 }).unwrap();
+        assert_eq!(tl.materialize_ack_water(), 0);
+        assert_eq!(tl.committed_base(), 0);
+        assert_eq!(tl.cas_pin_count(&shared), 2, "partial sibling keeps cell 0's pin alive");
+        assert!(tl.content_bytes(&shared).is_some());
+
+        // Completing cell 0 decrements the shared pin from 2 -> 1; bytes stay for cell 1.
+        let mut trimmed = tl.ack_materialized(MaterializeAck::Complete { index: 0 }).unwrap();
+        assert_eq!(tl.materialize_ack_water(), 1);
+        assert_eq!(tl.cas_pin_count(&shared), 1, "cell 1 still pins shared bytes");
+        assert!(tl.content_bytes(&shared).is_some());
+
+        // Completing cell 1 drops the last pin -> RAM-CAS bytes are evicted.
+        trimmed += tl.ack_materialized(MaterializeAck::Complete { index: 1 }).unwrap();
+        assert_eq!(tl.materialize_ack_water(), 2);
+        assert_eq!(tl.cas_pin_count(&shared), 0);
+        assert!(tl.content_bytes(&shared).is_none(), "unpinned bytes evicted from RAM-CAS");
+
+        // Completing cells 2 and 3 trims committed past retention (3), preserving logical indices.
+        trimmed += tl.ack_materialized(MaterializeAck::Complete { index: 2 }).unwrap();
+        assert!(tl.content_bytes(&h2).is_none());
+        trimmed += tl.ack_materialized(MaterializeAck::Complete { index: 3 }).unwrap();
+        assert_eq!(trimmed, 2, "acked entries past retention must trim");
+        assert_eq!(tl.committed().len(), 3, "retention window keeps 3 cells");
+        assert_eq!(tl.committed_base(), 2);
+        assert_eq!(tl.committed_len(), 5, "high water preserves logical count across trim");
+        assert!(tl.content_bytes(&h3).is_none());
+        assert!(matches!(
+            tl.committed_get(0),
+            Err(TimelineGapError::Trimmed { kind: "committed", requested: 0, base: 2, water: 5 })
+        ));
+        assert!(tl.committed_get(2).unwrap().is_some());
+    }
+
+    #[test]
+    fn timeline_trims_failures_only_after_ordered_acks_preserving_water() {
+        let mut tl = Timeline::new(TickClock::default()).with_retention(3, 3);
+        tl.register_resolver(Box::new(AlwaysFails { message: "boom" }));
+        for i in 1..=5 {
+            tl.schedule(Cell::deferred_on(
+                Span::instant(Tick::new(i * 10)),
+                Recipe {
+                    resolver: ResolverId::new("always_fails"),
+                    params: serde_json::json!({ "cost": 1 }),
+                    query: ContextQuery::default(),
+                    fallback: Fallback::Skip,
+                },
+                TrackId::solo(),
+                PrincipalId::beat(),
+            ))
+            .unwrap();
+            tl.advance_to(Tick::new(i * 10));
+        }
+
+        // Unacked failures within hard cap (2 * 3 = 6) are retained in full.
+        assert_eq!(tl.failures().len(), 5);
+        assert_eq!(tl.failure_base(), 0);
+        assert_eq!(tl.failure_len(), 5);
+
+        let trimmed = tl.ack_failures_through(4).unwrap();
+        assert_eq!(trimmed, 2, "acked failures past retention must trim");
+        assert_eq!(tl.failures().len(), 3);
+        assert_eq!(tl.failure_base(), 2);
+        assert_eq!(tl.failure_len(), 5, "logical failure water stays monotonic");
+        assert!(matches!(
+            tl.failures_from(1),
+            Err(TimelineGapError::Trimmed { kind: "failures", requested: 1, base: 2, water: 5 })
+        ));
+        assert_eq!(tl.failures_from(2).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn timeline_rejects_out_of_order_ack_and_lagging_gap_loudly() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        })
+        .with_retention(2, 2);
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(0) }));
+        for i in 1..=4 {
+            commit_bytes(&mut tl, i, format!("p{i}").as_bytes());
+        }
+
+        // Skipping index 0 is rejected loudly.
+        assert!(matches!(
+            tl.ack_materialized(MaterializeAck::Complete { index: 1 }),
+            Err(TimelineGapError::OutOfOrderAck { expected: 0, got: 1 })
+        ));
+
+        // Partial progress on index 0 does not allow completing index 1.
+        tl.ack_materialized(MaterializeAck::Partial { index: 0, artifacts_done: 1 }).unwrap();
+        assert!(matches!(
+            tl.ack_materialized(MaterializeAck::Complete { index: 1 }),
+            Err(TimelineGapError::OutOfOrderAck { expected: 0, got: 1 })
+        ));
+
+        // Future index beyond committed water is rejected loudly.
+        assert!(matches!(
+            tl.ack_materialized(MaterializeAck::Complete { index: 99 }),
+            Err(TimelineGapError::FutureAck { index: 99, committed_len: 4 })
+        ));
+
+        // 4 unacked cells exceed retention window 2 -> explicit lagging-gap error.
+        assert!(matches!(
+            tl.snapshot_committed_since(0),
+            Err(TimelineGapError::LaggingPastRetention {
+                ack_water: 0,
+                committed_len: 4,
+                pending: 4,
+                retention: 2,
+            })
+        ));
+
+        // Failure ack cannot move backwards.
+        tl.ack_failures_through(0).unwrap();
+        tl.failures.push(FailureEvent {
+            source_block: None,
+            work_id: None,
+            attempt: 1,
+            at: Tick::new(1),
+            start: Tick::new(1),
+            resolver: ResolverId::new("r"),
+            error: "e".into(),
+            played_by: PrincipalId::beat(),
+        });
+        tl.ack_failures_through(1).unwrap();
+        assert!(matches!(
+            tl.ack_failures_through(0),
+            Err(TimelineGapError::OutOfOrderFailureAck { expected: 1, got: 0 })
+        ));
+    }
+
+    /// When committed cells `i` and `i + 3` share one `ContentHash`, acking and
+    /// trimming `i` keeps `i + 3`'s bytes in `Timeline.cas` until `i + 3` is
+    /// also acked. An in-flight `Fallback::Literal` referencing the same hash
+    /// likewise keeps it pinned.
+    #[test]
+    fn shared_content_hash_stays_pinned_until_last_live_reference_acks() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        })
+        .with_retention(2, 2);
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(0) }));
+
+        let shared_bytes = b"shared-across-gap";
+        let shared = commit_bytes(&mut tl, 1, shared_bytes); // index 0
+        let _h1 = commit_bytes(&mut tl, 2, b"distinct-1"); // index 1
+        let _h2 = commit_bytes(&mut tl, 3, b"distinct-2"); // index 2
+        let shared_again = commit_bytes(&mut tl, 4, shared_bytes); // index 3
+        assert_eq!(shared, shared_again);
+        assert_eq!(tl.cas_pin_count(&shared), 2);
+
+        // Also schedule an in-flight cell with Fallback::Literal pointing at `shared`.
+        let lit_id = tl
+            .schedule(deferred_at(50, Fallback::Literal(ContentRef::of(shared_bytes, "text/plain"))))
+            .unwrap();
+        assert_eq!(tl.cas_pin_count(&shared), 3);
+
+        // Ack and trim indices 0, 1, 2 (indices 0 and 1 are trimmed; 2 and 3 remain).
+        let mut trimmed = tl.ack_materialized(MaterializeAck::Complete { index: 0 }).unwrap();
+        trimmed += tl.ack_materialized(MaterializeAck::Complete { index: 1 }).unwrap();
+        trimmed += tl.ack_materialized(MaterializeAck::Complete { index: 2 }).unwrap();
+        assert_eq!(trimmed, 2, "indices 0 and 1 must be trimmed past retention 2");
+        assert_eq!(tl.committed_base(), 2);
+        assert_eq!(
+            tl.cas_pin_count(&shared),
+            2,
+            "index 3 and the in-flight Fallback::Literal still pin the shared hash"
+        );
+        assert_eq!(tl.content_bytes(&shared), Some(shared_bytes.as_slice()));
+
+        // Ack index 3; the in-flight Fallback::Literal still holds 1 pin.
+        tl.ack_materialized(MaterializeAck::Complete { index: 3 }).unwrap();
+        assert_eq!(tl.cas_pin_count(&shared), 1);
+        assert_eq!(tl.content_bytes(&shared), Some(shared_bytes.as_slice()));
+
+        // Cancelling the in-flight literal drops the final pin and evicts RAM-CAS.
+        assert!(tl.cancel(lit_id));
+        assert_eq!(tl.cas_pin_count(&shared), 0);
+        assert!(tl.content_bytes(&shared).is_none());
+    }
+
+    #[test]
+    fn hard_cap_evicts_oldest_unacked_cells_and_failures_releasing_pins() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        })
+        .with_retention(2, 2);
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(0) }));
+        tl.register_resolver(Box::new(AlwaysFails { message: "boom" }));
+
+        let mut hashes = Vec::new();
+        for i in 1..=6 {
+            hashes.push(commit_bytes(&mut tl, i, format!("cell-{i}").as_bytes()));
+        }
+        // Hard cap is 2 * 2 = 4; oldest 2 unacked cells must be evicted with pins released.
+        assert_eq!(tl.committed().len(), 4);
+        assert_eq!(tl.committed_base(), 2);
+        assert_eq!(tl.materialize_ack_water(), 2);
+        assert_eq!(tl.unacked_committed_drops(), 2);
+        assert!(tl.content_bytes(&hashes[0]).is_none());
+        assert!(tl.content_bytes(&hashes[1]).is_none());
+        assert!(tl.content_bytes(&hashes[2]).is_some());
+        assert!(tl.content_bytes(&hashes[5]).is_some());
+
+        for i in 1..=6 {
+            tl.schedule(Cell::deferred_on(
+                Span::instant(Tick::new(10 + i * 10)),
+                Recipe {
+                    resolver: ResolverId::new("always_fails"),
+                    params: serde_json::json!({ "cost": 1 }),
+                    query: ContextQuery::default(),
+                    fallback: Fallback::Skip,
+                },
+                TrackId::solo(),
+                PrincipalId::beat(),
+            ))
+            .unwrap();
+            tl.advance_to(Tick::new(10 + i * 10));
+        }
+        assert_eq!(tl.failures().len(), 4);
+        assert_eq!(tl.failure_base(), 2);
+        assert_eq!(tl.failure_ack_water(), 2);
+        assert_eq!(tl.unacked_failure_drops(), 2);
+
+        // Tightening retention via with_retention immediately enforces the new hard cap.
+        let tl = tl.with_retention(1, 1);
+        assert_eq!(tl.committed().len(), 2);
+        assert_eq!(tl.committed_base(), 4);
+        assert_eq!(tl.unacked_committed_drops(), 4);
+        assert_eq!(tl.failures().len(), 2);
+        assert_eq!(tl.failure_base(), 4);
+        assert_eq!(tl.unacked_failure_drops(), 4);
+    }
+
+    #[test]
+    fn fast_forward_lagging_ack_recovers_snapshot_and_releases_pins() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        })
+        .with_retention(2, 2);
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(0) }));
+
+        let h0 = commit_bytes(&mut tl, 1, b"p0");
+        let h1 = commit_bytes(&mut tl, 2, b"p1");
+        let h2 = commit_bytes(&mut tl, 3, b"p2");
+        let h3 = commit_bytes(&mut tl, 4, b"p3");
+
+        assert!(matches!(
+            tl.snapshot_committed_since(0),
+            Err(TimelineGapError::LaggingPastRetention { pending: 4, retention: 2, .. })
+        ));
+        let (dropped, new_ack) = tl.fast_forward_lagging_ack();
+        assert_eq!((dropped, new_ack), (2, 2));
+        assert_eq!(tl.committed_base(), 2);
+        assert_eq!(tl.unacked_committed_drops(), 2);
+        assert!(tl.content_bytes(&h0).is_none());
+        assert!(tl.content_bytes(&h1).is_none());
+        assert!(tl.content_bytes(&h2).is_some());
+        assert!(tl.content_bytes(&h3).is_some());
+
+        let snaps = tl.snapshot_committed_since(new_ack).unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].index, 2);
+        assert_eq!(snaps[1].index, 3);
+    }
+
+    #[test]
+    fn supersede_preserves_shared_literal_pin_until_replacement_releases() {
+        let mut tl = Timeline::new(TickClock::default());
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(1) }));
+        let bytes = b"shared-literal";
+        let hash = commit_bytes(&mut tl, 2, bytes);
+        tl.ack_materialized(MaterializeAck::Complete { index: 0 }).unwrap();
+        assert!(tl.content_bytes(&hash).is_none());
+
+        // Commit again and keep pin via two literals across supersede.
+        let hash = commit_bytes(&mut tl, 4, bytes);
+        let lit = ContentRef::of(bytes, "text/plain");
+        let old_id = tl.schedule(deferred_at(20, Fallback::Literal(lit.clone()))).unwrap();
+        tl.ack_materialized(MaterializeAck::Complete { index: 1 }).unwrap();
+        assert_eq!(tl.cas_pin_count(&hash), 1);
+
+        let new_id = tl.supersede(old_id, deferred_at(20, Fallback::Literal(lit))).unwrap();
+        assert_eq!(tl.cas_pin_count(&hash), 1, "replacement still holds literal pin");
+        assert_eq!(tl.content_bytes(&hash), Some(bytes.as_slice()));
+
+        assert!(tl.cancel(new_id));
+        assert_eq!(tl.cas_pin_count(&hash), 0);
+        assert!(tl.content_bytes(&hash).is_none());
+    }
+
+    #[test]
+    fn commit_or_squash_releases_only_squashed_resolution_pin_when_hash_shared() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 2.0,
+            commit_margin: TickDelta::new(3),
+        });
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(2) }));
+        let hash_a = concrete_hash(b"A");
+        tl.set_ambient("beat", b"A".to_vec());
+        tl.schedule(deferred_at(10, Fallback::Skip)).unwrap();
+        step_to(&mut tl, 10);
+        assert_eq!(tl.cas_pin_count(&hash_a), 1);
+
+        // start=30: lead=4 -> prepare_at=26, commit_deadline=27 (budget 3 >= est 2 -> ReSpeculated).
+        tl.schedule(deferred_at(30, Fallback::Skip)).unwrap();
+        step_to(&mut tl, 26);
+        assert_eq!(tl.cas_pin_count(&hash_a), 2, "committed cell + ready resolution pin");
+
+        tl.set_ambient("beat", b"B".to_vec());
+        step_to(&mut tl, 27);
+        assert_eq!(tl.squashes().len(), 1);
+        assert_eq!(tl.squashes()[0].recovery, Recovery::ReSpeculated);
+        assert_eq!(tl.cas_pin_count(&hash_a), 1, "squashed resolution pin released, committed pin kept");
+        assert_eq!(tl.content_bytes(&hash_a), Some(b"A".as_slice()));
+    }
+
+    #[test]
+    fn materialize_ack_skipped_releases_pin_and_evicts_cas() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        });
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(0) }));
+        let hash = commit_bytes(&mut tl, 1, b"poison-cell");
+        assert_eq!(tl.cas_pin_count(&hash), 1);
+        assert!(tl.content_bytes(&hash).is_some());
+
+        tl.ack_materialized(MaterializeAck::Skipped { index: 0 }).unwrap();
+        assert_eq!(tl.materialize_ack_water(), 1);
+        assert_eq!(tl.cas_pin_count(&hash), 0);
+        assert!(tl.content_bytes(&hash).is_none());
+    }
+
+    #[test]
+    fn ack_failures_through_rejects_future_water_with_future_failure_ack() {
+        let mut tl = Timeline::new(TickClock::default());
+        assert!(matches!(
+            tl.ack_failures_through(5),
+            Err(TimelineGapError::FutureFailureAck { index: 5, failure_len: 0 })
+        ));
+    }
+
+    #[test]
+    fn skipped_poison_cell_is_ineligible_for_use_last_good() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        });
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(0) }));
+        tl.register_resolver(Box::new(AlwaysFails { message: "boom" }));
+        let track = TrackId::new("band").unwrap();
+        let bass = PrincipalId::new();
+
+        // Cell 0: valid phrase (acked Complete).
+        play(&mut tl, 2, &track, bass, b"good-phrase");
+        tl.ack_materialized(MaterializeAck::Complete { index: 0 }).unwrap();
+
+        // Cell 1: poison phrase (acked Skipped -> ineligible for UseLastGood).
+        play(&mut tl, 4, &track, bass, b"poison-phrase");
+        tl.ack_materialized(MaterializeAck::Skipped { index: 1 }).unwrap();
+
+        // Cell 2: resolver fails -> UseLastGood must repeat cell 0, NOT the skipped poison cell 1.
+        tl.schedule(failing_by(6, &track, bass)).unwrap();
+        step_to(&mut tl, 6);
+        let repeats = committed_at(&tl, 6);
+        assert_eq!(repeats.len(), 1);
+        assert_eq!(
+            repeats[0].body,
+            Body::Concrete(ContentRef::of(b"good-phrase", "text/plain")),
+            "skipped poison cell must never satisfy UseLastGood"
+        );
+    }
+
+    #[test]
+    fn use_last_good_survives_more_than_256_beat_repeat_copies() {
+        let mut tl = Timeline::new(TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        });
+        tl.register_resolver(Box::new(EchoBeat { cost: Duration::from_secs(0) }));
+        let track = TrackId::new("band").unwrap();
+        let bass = PrincipalId::new();
+
+        // Performer plays one phrase at tick 1 (logical index 0) and it is acked.
+        let expected = ContentRef::of(b"bass-anchor", "text/plain");
+        play(&mut tl, 1, &track, bass, b"bass-anchor");
+        tl.ack_materialized(MaterializeAck::Complete { index: 0 }).unwrap();
+
+        // 270 requested repeats (> COMMITTED_RETENTION = 256) authored by PrincipalId::beat()
+        // trim index 0 out of the retained `committed` window.
+        for i in 1..=270i64 {
+            let tick = 1 + i;
+            tl.request_fallback(Span::instant(Tick::new(tick)), track.clone(), bass, Fallback::UseLastGood)
+                .unwrap();
+            step_to(&mut tl, tick);
+            let idx = tl.materialize_ack_water();
+            tl.ack_materialized(MaterializeAck::Complete { index: idx }).unwrap();
+        }
+        assert!(tl.committed_base() > 0, "original phrase at index 0 must have trimmed from committed");
+
+        // The 271st repeat must STILL resolve to bass's original phrase from `last_good_by_performer`.
+        let final_tick = 272;
+        tl.request_fallback(
+            Span::instant(Tick::new(final_tick)),
+            track.clone(),
+            bass,
+            Fallback::UseLastGood,
+        )
+        .unwrap();
+        step_to(&mut tl, final_tick);
+        let cells = committed_at(&tl, final_tick);
+        assert_eq!(cells.len(), 1, "repeat must not silently turn into silence after >256 copies");
+        assert_eq!(cells[0].body, Body::Concrete(expected));
+        assert_eq!(cells[0].played_by, PrincipalId::beat());
     }
 }

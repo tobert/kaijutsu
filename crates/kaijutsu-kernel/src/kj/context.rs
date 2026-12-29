@@ -8046,8 +8046,7 @@ pub(crate) mod tests {
         // Own the only beat ingress so we can observe what create sends. Dispatch
         // now AWAITs the scheduler's ack, so stub a replier that acks Ok and
         // forwards each command for inspection — else create's arm rc would hang.
-        let (tx, mut ingress) =
-            tokio::sync::mpsc::unbounded_channel::<crate::hyoushigi::BeatRequest>();
+        let (tx, mut ingress) = crate::hyoushigi::BeatIngress::with_capacity(64);
         assert!(d.kernel().set_beat_ingress(tx), "test owns the ingress");
         let (cmd_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {

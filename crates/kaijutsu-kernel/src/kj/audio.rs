@@ -852,11 +852,17 @@ impl KjDispatcher {
         rate: u32,
         caller: &KjCaller,
     ) -> Result<(Vec<RenderPart>, Vec<String>), String> {
-        let Some(reply) = self.kernel().request_track_snapshot() else {
-            return Err(format!(
+        let reply = self.kernel().request_track_snapshot().map_err(|e| match e {
+            crate::hyoushigi::BeatSendError::NotWired => format!(
                 "kj audio render: no beat scheduler is running, so track '{track}' has no live state"
-            ));
-        };
+            ),
+            crate::hyoushigi::BeatSendError::Full => format!(
+                "kj audio render: beat scheduler ingress queue is full, so track '{track}' live state is unavailable"
+            ),
+            crate::hyoushigi::BeatSendError::Closed => format!(
+                "kj audio render: beat scheduler is closed, so track '{track}' live state is unavailable"
+            ),
+        })?;
         let snapshots = reply.await.map_err(|_| {
             "kj audio render: the beat scheduler dropped the snapshot request without a reply"
                 .to_string()
@@ -1889,7 +1895,7 @@ mod tests {
 
     /// Answer snapshot requests with `snapshots`, as the beat scheduler would.
     fn serve_snapshots(
-        mut ingress: tokio::sync::mpsc::UnboundedReceiver<crate::hyoushigi::BeatRequest>,
+        mut ingress: tokio::sync::mpsc::Receiver<crate::hyoushigi::BeatRequest>,
         snapshots: Vec<crate::hyoushigi::TrackSnapshot>,
     ) {
         tokio::spawn(async move {
@@ -1916,7 +1922,7 @@ mod tests {
             block.id = kaijutsu_types::BlockId::new(score, writer, seq);
             after = Some(d.block_store().insert_from_snapshot(score, block, after.as_ref()).unwrap());
         }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let hush_score = ContextId::new();
         d.block_store().create_document(hush_score, crate::DocumentKind::Conversation, None).unwrap();
@@ -2090,7 +2096,7 @@ mod tests {
     }
 
     fn serve_track(d: &crate::kj::KjDispatcher, snapshots: Vec<crate::hyoushigi::TrackSnapshot>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         serve_snapshots(rx, snapshots);
     }

@@ -446,9 +446,17 @@ impl KjDispatcher {
 
     async fn notes_inner(&self, request: &NotesRequest) -> Result<Value, String> {
         let kernel = self.kernel();
-        let Some(reply) = kernel.request_track_snapshot() else {
-            return Err(format!("no beat scheduler is running, so track '{}' has no live state", request.track));
-        };
+        let reply = kernel.request_track_snapshot().map_err(|e| match e {
+            crate::hyoushigi::BeatSendError::NotWired => {
+                format!("no beat scheduler is running, so track '{}' has no live state", request.track)
+            }
+            crate::hyoushigi::BeatSendError::Full => {
+                format!("beat scheduler ingress queue is full, so track '{}' live state is unavailable", request.track)
+            }
+            crate::hyoushigi::BeatSendError::Closed => {
+                format!("beat scheduler is closed, so track '{}' live state is unavailable", request.track)
+            }
+        })?;
         let snapshots = reply.await.map_err(|_| "the beat scheduler dropped the snapshot request without a reply".to_string())?;
         let Some(track) = snapshots.iter().find(|t| t.id.as_str() == request.track) else {
             let live: Vec<&str> = snapshots.iter().map(|t| t.id.as_str()).collect();
@@ -2659,7 +2667,7 @@ mod tests {
 
     fn serve_track(d: &crate::kj::KjDispatcher, playing: bool, anchor_ns: u64) {
         use crate::hyoushigi::{BeatRequest, TrackSnapshot};
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let snapshot = TrackSnapshot {
             id: kaijutsu_types::TrackId::new("jam").unwrap(), score_context: kaijutsu_types::ContextId::new(), playing,

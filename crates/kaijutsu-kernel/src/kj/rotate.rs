@@ -1059,7 +1059,11 @@ impl KjDispatcher {
         if !reattach.is_empty() {
             let live = self.kernel_db().lock().get_context(predecessor);
             match live {
-                Ok(Some(row)) if !row.is_archived() => self.attach_from_rows(predecessor, Some(reattach)),
+                Ok(Some(row)) if !row.is_archived() => {
+                    if let Err(e) = self.attach_from_rows(predecessor, Some(reattach)) {
+                        tracing::error!(predecessor = %predecessor.short(), "re-attaching predecessor after abandoned rotation failed: {e}");
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => tracing::error!(
                     predecessor = %predecessor.short(),
@@ -1152,7 +1156,11 @@ impl KjDispatcher {
         }
         let live = self.kernel_db().lock().get_context(context);
         match live {
-            Ok(Some(row)) if !row.is_archived() => self.attach_from_rows(context, None),
+            Ok(Some(row)) if !row.is_archived() => {
+                if let Err(e) = self.attach_from_rows(context, None) {
+                    tracing::error!(context = %context.short(), "re-attaching context after rotate lifecycle failed: {e}");
+                }
+            }
             Ok(_) => {}
             Err(e) => tracing::error!(context = %context.short(), "could not read the context to attach it after its rotate lifecycle: {e}"),
         }
@@ -1280,7 +1288,7 @@ impl KjDispatcher {
             crate::kj::gate::announce_ledger_change(self.kernel_db(), self.kernel().ledger_flows());
         }
         self.delete_persisted_attachments(commit.shadows.iter().copied().chain(std::iter::once(predecessor)));
-        self.attach_from_rows(successor, None);
+        let attach_error = self.attach_from_rows(successor, None).err();
         self.kernel().repls().rebind_context(predecessor, successor);
         // The committed label, not one read when the rotation began: a rename
         // or retag during the signoff is what the row transferred.
@@ -1288,7 +1296,12 @@ impl KjDispatcher {
             let mut drift = self.drift_router().write();
             drift.rename(successor, Some(label)).err().map(|e| e.to_string())
         });
-        Ok((commit.handoffs_moved, label_error))
+        let post_commit_error = match (label_error, attach_error) {
+            (Some(l), Some(a)) => Some(format!("{l}; {a}")),
+            (Some(e), None) | (None, Some(e)) => Some(e),
+            (None, None) => None,
+        };
+        Ok((commit.handoffs_moved, post_commit_error))
     }
 
     /// Settle a rotation a turn deferred to its end.
@@ -1466,7 +1479,22 @@ impl KjDispatcher {
             let track_id = kaijutsu_types::TrackId::new(track.clone())
                 .map_err(|e| format!("track '{track}' of {} is not a valid track id: {e}", context.short()))?;
             let command = crate::hyoushigi::BeatCommand::Detach { track: track_id, context_id: context };
-            let Some(reply) = self.kernel().send_beat_request(command) else { return Ok(()) };
+            let reply = match self.kernel().send_beat_request(command) {
+                Ok(reply) => reply,
+                Err(crate::hyoushigi::BeatSendError::NotWired) => return Ok(()),
+                Err(crate::hyoushigi::BeatSendError::Full) => {
+                    return Err(format!(
+                        "the beat scheduler ingress queue is full; could not detach {} from track '{track}'",
+                        context.short()
+                    ));
+                }
+                Err(crate::hyoushigi::BeatSendError::Closed) => {
+                    return Err(format!(
+                        "the beat scheduler is closed; could not detach {} from track '{track}'",
+                        context.short()
+                    ));
+                }
+            };
             left.push(track.clone());
             match tokio::time::timeout(ROTATION_DETACH_TIMEOUT, reply).await {
                 Ok(Ok(Ok(_))) => {}
@@ -1512,12 +1540,11 @@ impl KjDispatcher {
     }
 
     /// Attach `context` to every track its persisted attachment rows name,
-    /// with each track's policy, and play a track whose row says it plays.
-    /// A rotation attaches its successor this way after the predecessor's
-    /// detach, and an abandoned rotation its predecessor after the
-    /// successor's detach; the beat ingress keeps them in that order. `only`
-    /// limits the attach to the tracks it names.
-    fn attach_from_rows(&self, context: ContextId, only: Option<&[String]>) {
+    /// with each track's policy, and resume a cold (unarmed) track whose row
+    /// says it was playing. Live tracks already own their authoritative
+    /// `playing` state in the scheduler, so a stale persisted `playing = true`
+    /// never overwrites a newer `Pause`/`Stop`.
+    fn attach_from_rows(&self, context: ContextId, only: Option<&[String]>) -> Result<(), String> {
         let entries: Vec<_> = {
             let db = self.kernel_db().lock();
             let rows = match db.list_attachments_for_context(context) {
@@ -1527,7 +1554,7 @@ impl KjDispatcher {
                         context = %context.short(),
                         "could not read the track attachments to attach in the beat scheduler: {e}"
                     );
-                    return;
+                    return Err(format!("could not read track attachments: {e}"));
                 }
             };
             rows.into_iter()
@@ -1556,6 +1583,7 @@ impl KjDispatcher {
                 .collect()
         };
 
+        let mut errors: Vec<String> = Vec::new();
         for (row, policy, was_playing) in entries {
             let track = match kaijutsu_types::TrackId::new(row.track_id.clone()) {
                 Ok(track) => track,
@@ -1574,15 +1602,46 @@ impl KjDispatcher {
                 ooda_armed: row.ooda_armed,
                 pulse: 0,
             };
-            self.kernel().send_beat_command(crate::hyoushigi::BeatCommand::Attach {
+            let track_is_cold = self.kernel().track_timeline(&track).is_none();
+            match self.kernel().send_beat_request(crate::hyoushigi::BeatCommand::Attach {
                 track: track.clone(),
                 context_id: context,
                 attachment,
                 policy,
-            });
-            if was_playing {
-                self.kernel().send_beat_command(crate::hyoushigi::BeatCommand::Play(track));
+            }) {
+                Ok(_rx) => {}
+                Err(crate::hyoushigi::BeatSendError::NotWired) => return Ok(()),
+                Err(err) => {
+                    let msg = format!(
+                        "could not queue beat attach of {} on track '{}': {err}",
+                        context.short(),
+                        track.as_str()
+                    );
+                    tracing::error!(context = %context.short(), track = track.as_str(), "{msg}");
+                    errors.push(msg);
+                    continue;
+                }
             }
+            if was_playing && track_is_cold {
+                match self.kernel().send_beat_request(crate::hyoushigi::BeatCommand::Play(track.clone())) {
+                    Ok(_rx) => {}
+                    Err(crate::hyoushigi::BeatSendError::NotWired) => return Ok(()),
+                    Err(err) => {
+                        let msg = format!(
+                            "could not queue beat play on cold track '{}' after attaching {}: {err}",
+                            track.as_str(),
+                            context.short()
+                        );
+                        tracing::error!(context = %context.short(), track = track.as_str(), "{msg}");
+                        errors.push(msg);
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 }

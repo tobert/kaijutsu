@@ -22,7 +22,10 @@ mod anticipation;
 
 pub use cell::{Body, Cell, CellState, ContextQuery, Fallback, Recipe, ResolverId};
 pub use content::{ContentRef, ContextHash};
-pub use engine::{Recovery, ScheduleError, SeedError, SquashEvent, TickClock, Timeline};
+pub use engine::{
+    COMMITTED_RETENTION, CommittedCellSnapshot, FAILURE_RETENTION, FailureEvent, MaterializeAck,
+    Recovery, ScheduleError, SeedError, SquashEvent, TickClock, Timeline, TimelineGapError,
+};
 pub use resolver::{ResolveError, ResolveFuture, Resolution, Resolver, ResolverCtx};
 pub use work::{CostSample, Disposition, FallbackReason, Readiness, SampleOutcome, Timing, WorkId, WorkStatus};
 

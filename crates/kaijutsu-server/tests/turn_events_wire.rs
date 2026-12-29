@@ -474,6 +474,7 @@ fn timed_drives_keep_admission_targets_through_the_client() {
                 beat += 1;
                 scheduler.fire_due(base + Duration::from_secs(beat));
             }
+            scheduler.flush_materializer();
             if let Some(work) = work {
                 let result = kj.execute_kj_quiet(context, &[
                     "transport".into(), "work".into(), "--track".into(), track.as_str().into(),
@@ -531,6 +532,7 @@ fn timed_drives_keep_admission_targets_through_the_client() {
             beat += 1;
             scheduler.fire_due(base + Duration::from_secs(beat));
         }
+        scheduler.flush_materializer();
         let blocks = kj.get_blocks(score, &BlockQuery::All).await.unwrap();
         assert_eq!(blocks.iter().filter(|block| block.content == abc && block.tick == Some(admitted_at + TickDelta::new(8))).count(), 1);
         // Neither missing track nor a past target may start a producer.
@@ -1365,6 +1367,7 @@ fn a_slow_performer_gets_a_later_target_and_no_second_open_phrase() {
             beat += 1;
             scheduler.fire_due(base + Duration::from_secs(beat));
         }
+        scheduler.flush_materializer();
         let repeat = timeline.lock().statuses().into_iter().find(|s| s.start.get() == uncovered).unwrap();
         assert!(matches!(&repeat.disposition, Some(Disposition::Fallback { reason: FallbackReason::Requested, content: Some(_), .. })),
             "{repeat:?}");

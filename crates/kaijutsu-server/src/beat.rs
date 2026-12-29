@@ -18,16 +18,22 @@ use kaijutsu_types::BlockId;
 use kaijutsu_kernel::block_store::SharedBlockStore;
 use kaijutsu_kernel::flows::BlockFlow;
 use kaijutsu_kernel::hyoushigi::{
-    Attachment, BeatAck, BeatCommand, BeatPolicy, BeatRequest, Body, Cadence, Cell, ClockKind,
-    ContentRef, DeriverRegistry, MaterializeCursor, ResolverId, Span, TickClock, TrackSnapshot,
-    bpm_for_period, materialize_committed,
+    Attachment, BEAT_INGRESS_CAPACITY, BeatAck, BeatCommand, BeatIngress, BeatPolicy, BeatRequest,
+    Body, Cadence, Cell, ClockKind, CommittedCellSnapshot, ContentRef, DeriverRegistry,
+    FailureEvent, MATERIALIZE_QUEUE_CAPACITY, MaterializeAck, MaterializeCursor, PreparedRenderCue,
+    RENDER_CUE_RING_CAPACITY, RenderCueRing, ResolverId, Span, TickClock, TimelineGapError,
+    TrackSnapshot, apply_materialize_acks, bpm_for_period, materialize_snapshots,
 };
+#[cfg(test)]
+use kaijutsu_kernel::hyoushigi::BeatIngressError;
 use kaijutsu_kernel::kernel_db::{
     ContextRow, PersistedAttachment, PersistedTrack,
 };
-use kaijutsu_kernel::{ContentStore, Kernel, KjDispatcher};
+use kaijutsu_kernel::{Kernel, KjDispatcher};
+#[cfg(test)]
+use kaijutsu_types::BlockSnapshot;
 use kaijutsu_types::{
-    BlockSnapshot, ContentType, ContextId, ContextState, DocKind, PrincipalId,
+    ContentType, ContextId, ContextState, DocKind, PrincipalId,
     Tick, TickDelta, TrackId, now_millis,
 };
 
@@ -64,6 +70,15 @@ struct TrackState {
     playing: bool,
     /// Bumped by `play()` so stale heap entries from before a stop/pause are ignored.
     generation: u64,
+    /// Monotonic generation identifying this armed `TrackState` instance (bumped on
+    /// every new track creation so completions from a deleted/re-armed track are dropped).
+    track_gen: u64,
+    /// Bumped on every play/pause/stop transition so lookahead cues materialized
+    /// before a pause/hold are never published afterwards.
+    play_gen: u64,
+    /// Monotonic persistence generation shared with `"beat-materializer"` so stale
+    /// off-thread `PersistTrack` jobs skip before touching `KernelDb`.
+    persist_gen: Arc<std::sync::atomic::AtomicU64>,
     /// Event-counted musical time (forward-only, frozen across pause).
     playhead: Tick,
     /// Beats elapsed while playing (drives wakeup/phrase/rotate cadences).
@@ -74,12 +89,23 @@ struct TrackState {
     score_context: ContextId,
     /// Single materialization cursor over the track's committed log.
     cursor: MaterializeCursor,
+    /// True while a materialization job for this track is in flight on `"beat-materializer"`.
+    materializing: bool,
     /// Consecutive failures on the head cell; skips at [`MATERIALIZE_RETRY_BUDGET`].
     materialize_failures: u32,
     /// Monotone cursor over the track's failure ledger (routed by `played_by`).
     failure_water: usize,
+    /// True while a failure-drain job for this track is in flight on `"beat-materializer"`.
+    failure_draining: bool,
     /// Consecutive pulses the head failure could not reach its producer; moves to lost+found at budget.
     failure_misses: u32,
+    /// Bounded 8-phrase `$HEARD` ring updated on rehydrate and commit (zero `block_snapshots` on tick).
+    heard: HeardRing,
+    /// Next logical committed index not yet mirrored into `heard` (prevents duplicates between
+    /// eager same-beat `$HEARD` updates and asynchronous worker completions).
+    heard_water: usize,
+    /// Bounded warm ring of pre-staged `RenderCue` payloads prepared off-thread.
+    render_cue_ring: RenderCueRing,
     attached: HashMap<ContextId, AttachedContext>,
     /// Scheduled heap fire instant latched in `fire_due` (jitter-free render reference).
     last_fire_scheduled: Instant,
@@ -98,10 +124,15 @@ impl TrackState {
 /// One context's durable binding to a track.
 struct AttachedContext {
     attachment: Attachment,
+    /// Cached performer `PrincipalId` populated at `attach()` time so
+    /// `transport_env` acquires zero `KernelDb` locks on the tick path.
+    performer: Option<PrincipalId>,
 }
 
 impl AttachedContext {
-    fn new(attachment: Attachment) -> Self { Self { attachment } }
+    fn new(attachment: Attachment, performer: Option<PrincipalId>) -> Self {
+        Self { attachment, performer }
+    }
 }
 
 /// How many consecutive beats may fail to materialize the SAME poison cell before
@@ -194,7 +225,604 @@ fn cost_vars(
 /// TODO: make per-context tunable.
 const HEARD_WINDOW_PHRASES: u64 = 8;
 
-#[derive(serde::Serialize)]
+/// Maximum phrases retained in each track's in-memory `$HEARD` ring.
+const HEARD_RING_CAPACITY: usize = 8;
+
+/// Bounded in-memory ring of the newest [`HEARD_RING_CAPACITY`] committed ABC
+/// phrases on a track, preserving commit order.
+#[derive(Debug, Default)]
+struct HeardRing {
+    entries: std::collections::VecDeque<HeardEntry>,
+}
+
+impl HeardRing {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&mut self, entry: HeardEntry) {
+        if self.entries.len() >= HEARD_RING_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn as_slice(&self) -> Vec<HeardEntry> {
+        self.entries.iter().cloned().collect()
+    }
+
+    /// Format phrases within `[now - window, now]`, oldest tick first, keeping
+    /// commit order on ties.
+    fn to_json(&self, now: Tick, window: TickDelta) -> String {
+        let since = now - window;
+        let mut entries: Vec<(Tick, &HeardEntry)> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let tick = Tick::new(e.tick);
+                (tick >= since && tick <= now).then_some((tick, e))
+            })
+            .collect();
+        entries.sort_by_key(|(t, _)| *t);
+        let list: Vec<&HeardEntry> = entries.into_iter().map(|(_, e)| e).collect();
+        serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+/// Work sent from `"beat-scheduler"` to the dedicated `"beat-materializer"` thread.
+enum WorkerJob {
+    Materialize {
+        track_id: TrackId,
+        track_gen: u64,
+        play_gen: u64,
+        score_context: ContextId,
+        timeline: kaijutsu_kernel::hyoushigi::SharedTimeline,
+        snapshots: Vec<CommittedCellSnapshot>,
+        cursor: MaterializeCursor,
+        materialize_failures: u32,
+        period: Duration,
+        producer_contexts: Vec<(Option<PrincipalId>, ContextId)>,
+        gap_notice: Option<String>,
+    },
+    RecordGapError {
+        track_id: TrackId,
+        score_context: ContextId,
+        detail: String,
+    },
+    DrainFailures {
+        track_id: TrackId,
+        track_gen: u64,
+        score_context: ContextId,
+        timeline: kaijutsu_kernel::hyoushigi::SharedTimeline,
+        events: Vec<FailureEvent>,
+        start_water: usize,
+        prior_misses: u32,
+        producer_contexts: Vec<(Option<PrincipalId>, ContextId)>,
+    },
+    PersistTrack {
+        track_id: TrackId,
+        persist_gen: u64,
+        current_persist_gen: Arc<std::sync::atomic::AtomicU64>,
+        row: PersistedTrack,
+        period: Duration,
+    },
+    RotateFallback {
+        track_id: TrackId,
+        track_gen: u64,
+        context_id: ContextId,
+        attach_gen: u64,
+        attachment: Attachment,
+    },
+    Flush {
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+}
+
+/// Lightweight completion returned from `"beat-materializer"` to `"beat-scheduler"`.
+enum WorkerCompletion {
+    Materialized {
+        track_id: TrackId,
+        track_gen: u64,
+        play_gen: u64,
+        timeline: kaijutsu_kernel::hyoushigi::SharedTimeline,
+        cursor: MaterializeCursor,
+        materialize_failures: u32,
+        heard_phrases: Vec<(usize, Tick, TrackId, String)>,
+        prepared_cues: Vec<PreparedRenderCue>,
+    },
+    Failures {
+        track_id: TrackId,
+        track_gen: u64,
+        timeline: kaijutsu_kernel::hyoushigi::SharedTimeline,
+        new_water: usize,
+        misses: u32,
+    },
+    RotateFallbackReattach {
+        track_id: TrackId,
+        track_gen: u64,
+        context_id: ContextId,
+        attach_gen: u64,
+        attachment: Attachment,
+        performer: Option<PrincipalId>,
+    },
+}
+
+/// Helper used on the `"beat-materializer"` thread to route failures and
+/// poison skips without touching `"beat-scheduler"`.
+fn worker_producer_ctx_for(
+    kernel: &Kernel,
+    producer_contexts: &[(Option<PrincipalId>, ContextId)],
+    played_by: PrincipalId,
+) -> Option<ContextId> {
+    let matches: Vec<ContextId> = producer_contexts
+        .iter()
+        .filter(|(p, _)| *p == Some(played_by))
+        .map(|(_, c)| *c)
+        .collect();
+    if matches.len() == 1 {
+        return Some(matches[0]);
+    }
+    // Fall back to KernelDb off the clock thread if performer cache had no match.
+    let db = kernel.kernel_db().lock();
+    let mut db_matches = Vec::new();
+    for &(_, context) in producer_contexts {
+        match db.get_context(context) {
+            Ok(Some(row)) if row.performer == Some(played_by) => db_matches.push(context),
+            Err(error) => log::error!("beat: could not read producer {context}: {error}"),
+            _ => {}
+        }
+    }
+    if db_matches.len() == 1 {
+        return Some(db_matches[0]);
+    }
+    if db_matches.is_empty() && producer_contexts.len() == 1 {
+        return Some(producer_contexts[0].1);
+    }
+    None
+}
+
+fn worker_deliver_failure(
+    documents: &SharedBlockStore,
+    target: ContextId,
+    source_block: Option<BlockId>,
+    detail: &str,
+) -> Result<(), String> {
+    let payload = failure_payload(detail);
+    let summary = payload.summary_line();
+    let anchor = source_block
+        .or_else(|| documents.last_block_id(target))
+        .ok_or_else(|| format!("{target} has no anchor block"))?;
+    documents
+        .insert_error_block_as(target, &anchor, &payload, summary, Some(PrincipalId::beat()))
+        .map(|_| ())
+        .map_err(|e| format!("insert into {target} failed: {e}"))
+}
+
+fn worker_write_lost_found_error(
+    kernel: &Kernel,
+    documents: &SharedBlockStore,
+    detail: &str,
+) -> Result<ContextId, String> {
+    let lost_found = kaijutsu_kernel::drift::ensure_lost_found_context(
+        kernel.drift(),
+        documents,
+        kernel.kernel_db(),
+    )
+    .map_err(|e| format!("lost+found unavailable: {e}"))?;
+    let payload = failure_payload(detail);
+    let summary = payload.summary_line();
+    let block_id = documents
+        .reserve_block_id(lost_found, PrincipalId::beat())
+        .map_err(|e| format!("lost+found reserve: {e}"))?;
+    let snapshot = kaijutsu_types::BlockSnapshotBuilder::new(block_id, kaijutsu_types::BlockKind::Error)
+        .error_payload(payload)
+        .content(summary)
+        .build();
+    let after = documents.last_block_id(lost_found);
+    documents
+        .insert_from_snapshot_as(lost_found, snapshot, after.as_ref(), Some(PrincipalId::beat()))
+        .map_err(|e| format!("lost+found insert: {e}"))?;
+    Ok(lost_found)
+}
+
+fn worker_surface_gap_error(
+    documents: &SharedBlockStore,
+    score_context: ContextId,
+    track_id: &TrackId,
+    detail: &str,
+) {
+    let payload = kaijutsu_types::ErrorPayload {
+        category: kaijutsu_types::ErrorCategory::Kernel,
+        severity: kaijutsu_types::ErrorSeverity::Error,
+        code: None,
+        detail: Some(detail.to_string()),
+        span: None,
+        source_kind: None,
+    };
+    let summary = payload.summary_line();
+    let res = match documents.last_block_id(score_context) {
+        Some(anchor) => documents
+            .insert_error_block_as(score_context, &anchor, &payload, summary, Some(PrincipalId::beat()))
+            .map(|_| ()),
+        None => documents
+            .reserve_block_id(score_context, PrincipalId::beat())
+            .and_then(|block_id| {
+                let snapshot = kaijutsu_types::BlockSnapshotBuilder::new(
+                    block_id,
+                    kaijutsu_types::BlockKind::Error,
+                )
+                .error_payload(payload)
+                .content(summary)
+                .build();
+                documents
+                    .insert_from_snapshot_as(score_context, snapshot, None, Some(PrincipalId::beat()))
+                    .map(|_| ())
+            }),
+    };
+    if let Err(e) = res {
+        log::error!(
+            "beat-materializer: failed to surface gap Error block on track {} ({score_context}): {e}",
+            track_id.as_str()
+        );
+    }
+}
+
+fn spawn_beat_materializer(
+    kernel: Arc<Kernel>,
+    documents: SharedBlockStore,
+) -> (
+    std::sync::mpsc::SyncSender<WorkerJob>,
+    mpsc::Receiver<WorkerCompletion>,
+    Arc<std::sync::atomic::AtomicU64>,
+    Option<std::thread::JoinHandle<()>>,
+) {
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<WorkerJob>(MATERIALIZE_QUEUE_CAPACITY);
+    let (done_tx, done_rx) = mpsc::channel::<WorkerCompletion>(MATERIALIZE_QUEUE_CAPACITY);
+    let drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let handle = match std::thread::Builder::new()
+        .name("beat-materializer".into())
+        .spawn(move || {
+            let derivers = DeriverRegistry::production();
+            let cas = kernel.cas().clone();
+            while let Ok(job) = job_rx.recv() {
+                match job {
+                    WorkerJob::Materialize {
+                        track_id,
+                        track_gen,
+                        play_gen,
+                        score_context,
+                        timeline,
+                        snapshots,
+                        mut cursor,
+                        mut materialize_failures,
+                        period,
+                        producer_contexts,
+                        gap_notice,
+                    } => {
+                        if let Some(detail) = gap_notice {
+                            worker_surface_gap_error(&documents, score_context, &track_id, &detail);
+                        }
+                        let hw_before = cursor.high_water;
+                        let mut poison_skipped: Option<(usize, String)> = None;
+
+                        let (heard_phrases, prepared_cues) = match materialize_snapshots(
+                            &snapshots,
+                            &cas,
+                            &documents,
+                            score_context,
+                            &mut cursor,
+                            &derivers,
+                            period,
+                        ) {
+                            Ok(outcome) => {
+                                if let Err(e) = apply_materialize_acks(&timeline, &outcome.acks) {
+                                    log::error!(
+                                        "beat-materializer: ack failed for track {}: {e}",
+                                        track_id.as_str()
+                                    );
+                                }
+                                materialize_failures = 0;
+                                (outcome.heard_phrases, outcome.prepared_cues)
+                            }
+                            Err(batch_err) => {
+                                if let Err(e) = apply_materialize_acks(&timeline, &batch_err.outcome.acks) {
+                                    log::error!(
+                                        "beat-materializer: partial/completed ack failed for track {}: {e}",
+                                        track_id.as_str()
+                                    );
+                                }
+                                if cursor.high_water > hw_before {
+                                    materialize_failures = 0;
+                                    log::error!(
+                                        "beat: materialize failed for track {} after crossing {} \
+                                         cell(s) this beat; will retry the next cell: {}",
+                                        track_id.as_str(),
+                                        cursor.high_water - hw_before,
+                                        batch_err.error
+                                    );
+                                } else {
+                                    materialize_failures += 1;
+                                    log::error!(
+                                        "beat: materialize failed for track {} on cell at high_water={} \
+                                         (consecutive failure #{materialize_failures} on the same cell): {}",
+                                        track_id.as_str(),
+                                        cursor.high_water,
+                                        batch_err.error
+                                    );
+                                    if poison_action(materialize_failures) == PoisonAction::SkipPoison {
+                                        let skipped_hw = cursor.high_water;
+                                        cursor.high_water += 1;
+                                        cursor.artifacts_done = 0;
+                                        cursor.source_block_id = None;
+                                        materialize_failures = 0;
+                                        log::error!(
+                                            "beat: skipping poison cell at high_water={skipped_hw} for track {} \
+                                             after {MATERIALIZE_RETRY_BUDGET} failed attempts — cell \
+                                             will NOT be materialized",
+                                            track_id.as_str()
+                                        );
+                                        poison_skipped = Some((skipped_hw, batch_err.error.to_string()));
+                                    }
+                                }
+                                (batch_err.outcome.heard_phrases, batch_err.outcome.prepared_cues)
+                            }
+                        };
+
+                        if let Some((skipped_hw, err)) = poison_skipped {
+                            let played_by = {
+                                let mut g = timeline.lock();
+                                let p = g.committed_get(skipped_hw).ok().flatten().map(|c| c.played_by);
+                                if let Err(e) = g.ack_materialized(
+                                    MaterializeAck::Skipped { index: skipped_hw },
+                                ) {
+                                    log::error!(
+                                        "beat-materializer: poison-skip ack failed for track {} at {skipped_hw}: {e}",
+                                        track_id.as_str()
+                                    );
+                                }
+                                p
+                            };
+                            let target = played_by
+                                .and_then(|p| worker_producer_ctx_for(&kernel, &producer_contexts, p))
+                                .unwrap_or(score_context);
+                            let payload = kaijutsu_types::ErrorPayload {
+                                category: kaijutsu_types::ErrorCategory::Kernel,
+                                severity: kaijutsu_types::ErrorSeverity::Error,
+                                code: None,
+                                detail: Some(format!(
+                                    "a committed phrase could not be materialized after \
+                                     {MATERIALIZE_RETRY_BUDGET} attempts and was skipped: {err}"
+                                )),
+                                span: None,
+                                source_kind: None,
+                            };
+                            let summary = payload.summary_line();
+                            match documents.last_block_id(target) {
+                                Some(anchor) => {
+                                    if let Err(e) = documents.insert_error_block_as(
+                                        target,
+                                        &anchor,
+                                        &payload,
+                                        summary,
+                                        Some(PrincipalId::beat()),
+                                    ) {
+                                        log::error!(
+                                            "beat: failed to surface poison-skip Error block for {target} \
+                                             (skipped cell at high_water={skipped_hw}): {e}"
+                                        );
+                                    }
+                                }
+                                None => log::error!(
+                                    "beat: poison-skip for {target} at high_water={skipped_hw} found no anchor block"
+                                ),
+                            }
+                        }
+
+                        if done_tx
+                            .blocking_send(WorkerCompletion::Materialized {
+                                track_id,
+                                track_gen,
+                                play_gen,
+                                timeline,
+                                cursor,
+                                materialize_failures,
+                                heard_phrases,
+                                prepared_cues,
+                            })
+                            .is_err()
+                        {
+                            log::info!("beat-materializer: completion channel closed, worker exiting");
+                            break;
+                        }
+                    }
+                    WorkerJob::RecordGapError { track_id, score_context, detail } => {
+                        worker_surface_gap_error(&documents, score_context, &track_id, &detail);
+                    }
+                    WorkerJob::DrainFailures {
+                        track_id,
+                        track_gen,
+                        score_context,
+                        timeline,
+                        events,
+                        start_water,
+                        mut prior_misses,
+                        producer_contexts,
+                    } => {
+                        let mut new_water = start_water;
+                        for event in &events {
+                            let detail = format!(
+                                "a scheduled phrase failed to resolve at beat {} (resolver {}): {}",
+                                event.start.get(),
+                                event.resolver.as_str(),
+                                event.error,
+                            );
+                            let target = event
+                                .source_block
+                                .as_ref()
+                                .map(|id| id.context_id)
+                                .or_else(|| {
+                                    worker_producer_ctx_for(&kernel, &producer_contexts, event.played_by)
+                                })
+                                .or(Some(score_context));
+                            let delivered = match target {
+                                Some(target) => {
+                                    worker_deliver_failure(&documents, target, event.source_block, &detail)
+                                }
+                                None => Err("no producer or score context to deliver to".to_string()),
+                            };
+                            if let Err(reason) = delivered {
+                                prior_misses += 1;
+                                let target_s =
+                                    target.map_or_else(|| "no target".to_string(), |t| t.to_string());
+                                if prior_misses == 1 {
+                                    log::warn!(
+                                        "beat: track {} failure feedback for {target_s} is pending ({reason}); \
+                                         later failures wait behind it for up to \
+                                         {FAILURE_FEEDBACK_PULSE_BUDGET} pulses: {detail}",
+                                        track_id.as_str(),
+                                    );
+                                }
+                                if prior_misses < FAILURE_FEEDBACK_PULSE_BUDGET {
+                                    break;
+                                }
+                                let lost = format!(
+                                    "failure feedback for {target_s} on track {} was undeliverable for {prior_misses} \
+                                     pulses; {detail}; last delivery error: {reason}",
+                                    track_id.as_str(),
+                                );
+                                match worker_write_lost_found_error(&kernel, &documents, &lost) {
+                                    Ok(lost_found) => {
+                                        log::error!(
+                                            "beat: moved undeliverable failure feedback to lost+found \
+                                             {lost_found}: {lost}"
+                                        );
+                                        kaijutsu_telemetry::record_failure_feedback_lost(
+                                            track_id.as_str(),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        log::error!(
+                                            "beat: could not move failure feedback to lost+found, retrying next \
+                                             pulse ({e}): {lost}"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            new_water += 1;
+                            prior_misses = 0;
+                        }
+                        if new_water > start_water
+                            && let Err(e) = timeline.lock().ack_failures_through(new_water)
+                        {
+                            log::error!(
+                                "beat-materializer: failure ack failed for track {}: {e}",
+                                track_id.as_str()
+                            );
+                        }
+                        if done_tx
+                            .blocking_send(WorkerCompletion::Failures {
+                                track_id,
+                                track_gen,
+                                timeline,
+                                new_water,
+                                misses: prior_misses,
+                            })
+                            .is_err()
+                        {
+                            log::info!("beat-materializer: completion channel closed, worker exiting");
+                            break;
+                        }
+                    }
+                    WorkerJob::PersistTrack {
+                        track_id,
+                        persist_gen,
+                        current_persist_gen,
+                        row,
+                        period,
+                    } => {
+                        // Lock-free fast-path skip if a newer command save/delete already happened.
+                        if current_persist_gen.load(std::sync::atomic::Ordering::Acquire)
+                            != persist_gen
+                        {
+                            continue;
+                        }
+                        if let Some(db) = documents.db() {
+                            let guard = db.lock();
+                            // Re-check under the DB lock to close any TOCTOU window with a
+                            // concurrent synchronous command save or delete.
+                            if current_persist_gen.load(std::sync::atomic::Ordering::Acquire)
+                                != persist_gen
+                            {
+                                continue;
+                            }
+                            if let Err(e) = guard.upsert_track_with_period(&row, period) {
+                                log::error!(
+                                    "beat-materializer: failed to persist track {}: {e}",
+                                    track_id.as_str()
+                                );
+                            }
+                        }
+                    }
+                    WorkerJob::RotateFallback {
+                        track_id,
+                        track_gen,
+                        context_id,
+                        attach_gen,
+                        attachment,
+                    } => {
+                        let performer = match documents.db() {
+                            Some(db) => match db.lock().get_context(context_id) {
+                                Ok(Some(row)) if row.is_archived() => continue,
+                                Ok(row) => row.and_then(|r| r.performer),
+                                Err(error) => {
+                                    log::error!(
+                                        "beat: {context_id} left track '{}' for a page turn that could \
+                                         not start; reading it to attach it again failed: {error}",
+                                        track_id.as_str()
+                                    );
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
+                        if done_tx
+                            .blocking_send(WorkerCompletion::RotateFallbackReattach {
+                                track_id,
+                                track_gen,
+                                context_id,
+                                attach_gen,
+                                attachment,
+                                performer,
+                            })
+                            .is_err()
+                        {
+                            log::info!("beat-materializer: completion channel closed, worker exiting");
+                            break;
+                        }
+                    }
+                    WorkerJob::Flush { reply } => {
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        }) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            log::error!("beat: failed to spawn beat-materializer thread: {e}");
+            None
+        }
+    };
+    (job_tx, done_rx, drops, handle)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct HeardEntry {
     tick: i64,
     track: String,
@@ -204,6 +832,7 @@ struct HeardEntry {
 /// Build `$HEARD` JSON (`now - window`..=`now`, oldest-first, `ContentType::Abc` only
 /// because materialized score blocks are ephemeral and hydration-silent).
 /// TODO: expose as a kaish array/pull query when kaish supports structured vars.
+#[cfg(test)]
 fn heard_json(blocks: &[BlockSnapshot], now: Tick, window: TickDelta) -> String {
     let since = now - window;
     let mut entries: Vec<(Tick, HeardEntry)> = blocks
@@ -263,7 +892,24 @@ pub struct BeatScheduler {
     tracks: HashMap<TrackId, TrackState>,
     /// 1:1 reverse index context -> track.
     context_track: HashMap<ContextId, TrackId>,
-    derivers: DeriverRegistry,
+    /// Next monotonic `track_gen` assigned to newly armed tracks.
+    next_track_gen: u64,
+    /// Per-context explicit attach/detach generation (bumped on explicit `attach`
+    /// and `detach` so an explicit detach invalidates any in-flight rotate fallback).
+    context_attach_gen: HashMap<ContextId, u64>,
+    /// Bounded retry queue for `WorkerJob::RotateFallback` when `materializer_tx`
+    /// hits `Full`, so rotating contexts are never permanently stranded.
+    pending_rotate_fallbacks: std::collections::VecDeque<(TrackId, u64, ContextId, u64, Attachment)>,
+    /// Bounded queue to the dedicated `"beat-materializer"` thread (`None` after shutdown).
+    materializer_tx: Option<std::sync::mpsc::SyncSender<WorkerJob>>,
+    /// Bounded completion channel drained non-blockingly on `"beat-scheduler"`.
+    materializer_rx: mpsc::Receiver<WorkerCompletion>,
+    /// Join handle for `"beat-materializer"`, joined cleanly on [`Self::run`] exit.
+    materializer_handle: Option<std::thread::JoinHandle<()>>,
+    /// Count of jobs shed when the bounded materializer queue filled.
+    materializer_drops: Arc<std::sync::atomic::AtomicU64>,
+    /// Last `kernel.beat_backpressure_drops()` value forwarded to `kaijutsu_telemetry`.
+    last_reported_ingress_drops: u64,
     /// What each context held when it last left a track, until it attaches
     /// there again. An attach never rewinds `KJ_PULSE`, and a page turn that
     /// cannot run puts its context back with the attachment it left with.
@@ -276,6 +922,8 @@ pub struct BeatScheduler {
 
 impl BeatScheduler {
     pub fn new(kernel: Arc<Kernel>, documents: SharedBlockStore) -> Self {
+        let (materializer_tx, materializer_rx, materializer_drops, materializer_handle) =
+            spawn_beat_materializer(kernel.clone(), documents.clone());
         Self {
             kernel,
             documents,
@@ -283,10 +931,41 @@ impl BeatScheduler {
             heap: BinaryHeap::new(),
             tracks: HashMap::new(),
             context_track: HashMap::new(),
-            derivers: DeriverRegistry::production(),
+            next_track_gen: 1,
+            context_attach_gen: HashMap::new(),
+            pending_rotate_fallbacks: std::collections::VecDeque::new(),
+            materializer_tx: Some(materializer_tx),
+            materializer_rx,
+            materializer_handle,
+            materializer_drops,
+            last_reported_ingress_drops: 0,
             departed: HashMap::new(),
             unsaved: None,
         }
+    }
+
+    fn record_materializer_drop(&self, track_id: &TrackId) {
+        self.materializer_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        kaijutsu_telemetry::record_beat_materializer_drop(track_id.as_str());
+    }
+
+    fn sync_ingress_drop_metrics(&mut self) {
+        let current = self.kernel.beat_backpressure_drops();
+        let delta = current.saturating_sub(self.last_reported_ingress_drops);
+        if delta > 0 {
+            self.last_reported_ingress_drops = current;
+            kaijutsu_telemetry::record_beat_ingress_drops(delta);
+        }
+    }
+
+    fn bump_attach_gen(&mut self, ctx: ContextId) -> u64 {
+        let entry = self.context_attach_gen.entry(ctx).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    fn current_attach_gen(&self, ctx: ContextId) -> u64 {
+        self.context_attach_gen.get(&ctx).copied().unwrap_or(0)
     }
 
     /// Resolve a context's track via the reverse index.
@@ -357,8 +1036,8 @@ impl BeatScheduler {
     }
 
     /// Rebuild committed `ContentType::Abc` cells from the score context for `UseLastGood`
-    /// rehydration on restart (derived MIDI siblings are re-derived at the barrier).
-    fn reconstruct_score_cells(&self, score_ctx: ContextId, track_id: &TrackId) -> Vec<Cell> {
+    /// rehydration on restart and seed the bounded 8-phrase `$HEARD` ring.
+    fn reconstruct_score_cells(&self, score_ctx: ContextId, track_id: &TrackId) -> (Vec<Cell>, HeardRing) {
         let blocks = match self.documents.block_snapshots(score_ctx) {
             Ok(blocks) => blocks,
             Err(e) => {
@@ -366,23 +1045,30 @@ impl BeatScheduler {
                     "beat: track {} starts with no committed phrases: reading its score context {score_ctx} failed: {e}",
                     track_id.as_str()
                 );
-                return Vec::new();
+                return (Vec::new(), HeardRing::new());
             }
         };
-        blocks
-            .into_iter()
-            .filter(|b| b.content_type == ContentType::Abc)
-            .filter_map(|b| {
-                let tick = b.tick?;
-                let track = b.track.clone().unwrap_or_else(|| track_id.clone());
-                Some(Cell::concrete_on(
-                    Span::instant(tick),
-                    ContentRef::of(b.content.as_bytes(), ABC_MIME),
-                    track,
-                    b.id.principal_id,
-                ))
-            })
-            .collect()
+        let mut cells = Vec::new();
+        let mut heard = HeardRing::new();
+        for b in blocks {
+            if b.content_type != ContentType::Abc {
+                continue;
+            }
+            let Some(tick) = b.tick else { continue };
+            let track = b.track.clone().unwrap_or_else(|| track_id.clone());
+            heard.push(HeardEntry {
+                tick: tick.get(),
+                track: track.as_str().to_string(),
+                abc: b.content.clone(),
+            });
+            cells.push(Cell::concrete_on(
+                Span::instant(tick),
+                ContentRef::of(b.content.as_bytes(), ABC_MIME),
+                track,
+                b.id.principal_id,
+            ));
+        }
+        (cells, heard)
     }
 
     /// A track's current playhead, if the track has a live clock domain. Used by
@@ -418,7 +1104,7 @@ impl BeatScheduler {
         attachment: Attachment,
         policy: BeatPolicy,
     ) -> Result<(), String> {
-        self.refuse_a_second_context_of_one_performer(&track_id, context_id)?;
+        let performer = self.refuse_a_second_context_of_one_performer(&track_id, context_id)?;
         // Both seeds use this tick. Read it before creating the track so a
         // failed read leaves no unattached track.
         let ctx_from_log = self
@@ -457,9 +1143,11 @@ impl BeatScheduler {
             let score_context = self.ensure_score_context(&track_id, persisted_score)?;
             let tl = self.kernel.arm_track_timeline(track_id.clone(), active_policy.clock(), seed);
             // Rehydrate committed ABC cells for `UseLastGood`; cursor starts past them.
-            let restored = self.reconstruct_score_cells(score_context, &track_id);
+            let (restored, heard) = self.reconstruct_score_cells(score_context, &track_id);
             let restored_n = restored.len();
             tl.lock().rehydrate_committed(restored);
+            let track_gen = self.next_track_gen;
+            self.next_track_gen += 1;
             self.tracks.insert(
                 track_id.clone(),
                 TrackState {
@@ -467,14 +1155,22 @@ impl BeatScheduler {
                     beats_per_phrase: active_policy.beats_per_phrase,
                     playing: false,
                     generation: 0,
+                    track_gen,
+                    play_gen: 0,
+                    persist_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     playhead: seed,
                     beat_count: 0,
                     last_epoch_ns: 0,
                     score_context,
                     cursor: MaterializeCursor { high_water: restored_n, ..Default::default() },
+                    materializing: false,
                     materialize_failures: 0,
                     failure_water: 0,
+                    failure_draining: false,
                     failure_misses: 0,
+                    heard,
+                    heard_water: restored_n,
+                    render_cue_ring: RenderCueRing::new(RENDER_CUE_RING_CAPACITY),
                     attached: HashMap::new(),
                     last_fire_scheduled: Instant::now(),
                 },
@@ -527,9 +1223,16 @@ impl BeatScheduler {
             .and_modify(|ac| {
                 let pulse = ac.attachment.pulse.max(attachment.pulse);
                 ac.attachment = Attachment { pulse, ..attachment };
+                ac.performer = performer;
             })
-            .or_insert_with(|| AttachedContext::new(Attachment { pulse: attachment.pulse.max(departed_pulse), ..attachment }));
+            .or_insert_with(|| {
+                AttachedContext::new(
+                    Attachment { pulse: attachment.pulse.max(departed_pulse), ..attachment },
+                    performer,
+                )
+            });
         self.context_track.insert(context_id, track_id.clone());
+        self.bump_attach_gen(context_id);
         self.persist_track(&track_id);
         self.persist_attachment(&track_id, context_id);
 
@@ -538,17 +1241,23 @@ impl BeatScheduler {
 
     /// Refuse if another live (non-archived) context with the same performer is already
     /// attached to `track_id` (work, cost, and last-good are keyed by performer).
-    fn refuse_a_second_context_of_one_performer(&self, track_id: &TrackId, context_id: ContextId) -> Result<(), String> {
-        let Some(track) = self.tracks.get(track_id) else {
-            return Ok(());
-        };
+    /// Returns the attaching context's cached performer `PrincipalId` so `transport_env`
+    /// never locks `KernelDb` on the tick path.
+    fn refuse_a_second_context_of_one_performer(
+        &self,
+        track_id: &TrackId,
+        context_id: ContextId,
+    ) -> Result<Option<PrincipalId>, String> {
         let db = self.kernel.kernel_db().lock();
         let read = |context: ContextId| {
             db.get_context(context)
                 .map_err(|e| format!("beat: attach to {}: reading context {context}: {e}", track_id.as_str()))
         };
         let Some(performer) = read(context_id)?.and_then(|row| row.performer) else {
-            return Ok(());
+            return Ok(None);
+        };
+        let Some(track) = self.tracks.get(track_id) else {
+            return Ok(Some(performer));
         };
         for &other in track.attached.keys().filter(|&&other| other != context_id) {
             let Some(row) = read(other)? else { continue };
@@ -565,7 +1274,7 @@ impl BeatScheduler {
                 ));
             }
         }
-        Ok(())
+        Ok(Some(performer))
     }
 
     /// Log a failed write and keep it for the command that caused it.
@@ -574,28 +1283,77 @@ impl BeatScheduler {
         self.unsaved.get_or_insert(message);
     }
 
-    /// Mirror a track's clock state into the `tracks` row.
-    fn persist_track(&mut self, track_id: &TrackId) {
-        let Some(track) = self.tracks.get(track_id) else {
-            return; // unknown track: nothing to mirror
-        };
-        let Some(db) = self.documents.db() else {
-            return; // db-less store (embedded/test): nothing to persist to.
-        };
-        // Playhead is forward-only from `Tick::ZERO`, so the i64 coordinate is
-        // non-negative; `Some(..)` once the track exists (it has a real playhead).
+    /// Build the durable `PersistedTrack` snapshot and period for `track_id`
+    /// purely from in-memory state (no `KernelDb` lock).
+    fn persisted_track_snapshot(&self, track_id: &TrackId) -> Option<(PersistedTrack, Duration)> {
+        let track = self.tracks.get(track_id)?;
+        let period = track.clock.period();
         let row = PersistedTrack {
             track_id: track_id.as_str().to_string(),
-            period_ms: track.clock.period().as_millis() as u64,
+            period_ms: period.as_millis() as u64,
             beats_per_phrase: track.beats_per_phrase,
             playhead_tick: Some(track.playhead.get()),
             playing: track.playing,
             score_context_id: Some(track.score_context),
             clock_kind: track.clock.kind_str().to_string(),
         };
-        let saved = db.lock().upsert_track_with_period(&row, track.clock.period());
+        Some((row, period))
+    }
+
+    /// Mirror a track's clock state into the `tracks` row synchronously (command paths).
+    /// Bumps `persist_gen` first so any queued off-thread `PersistTrack` skips stale writes.
+    fn persist_track(&mut self, track_id: &TrackId) {
+        if let Some(track) = self.tracks.get(track_id) {
+            track.persist_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let Some((row, period)) = self.persisted_track_snapshot(track_id) else {
+            return; // unknown track: nothing to mirror
+        };
+        let Some(db) = self.documents.db() else {
+            return; // db-less store (embedded/test): nothing to persist to.
+        };
+        let saved = db.lock().upsert_track_with_period(&row, period);
         if let Err(e) = saved {
             self.note_unsaved(format!("beat: failed to persist track {}: {e}", track_id.as_str()));
+        }
+    }
+
+    /// Offload track persistence to `"beat-materializer"` so the tick path never
+    /// acquires `KernelDb`. Tagged with a monotonic `persist_gen` so any later
+    /// synchronous command save or delete causes the worker to skip this write.
+    fn queue_persist_track(&self, track_id: &TrackId) {
+        if self.documents.db().is_none() {
+            return;
+        }
+        let Some((persist_gen, current_persist_gen)) = self.tracks.get(track_id).map(|t| {
+            let next = t.persist_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            (next, t.persist_gen.clone())
+        }) else {
+            return;
+        };
+        let Some((row, period)) = self.persisted_track_snapshot(track_id) else {
+            return;
+        };
+        let job = WorkerJob::PersistTrack {
+            track_id: track_id.clone(),
+            persist_gen,
+            current_persist_gen,
+            row,
+            period,
+        };
+        match self.materializer_tx.as_ref().map(|tx| tx.try_send(job)) {
+            Some(Ok(())) => {}
+            Some(Err(std::sync::mpsc::TrySendError::Full(_))) => {
+                self.record_materializer_drop(track_id);
+                log::warn!(
+                    "beat: materializer queue full ({MATERIALIZE_QUEUE_CAPACITY}); \
+                     dropping async persist_track for {}",
+                    track_id.as_str()
+                );
+            }
+            Some(Err(std::sync::mpsc::TrySendError::Disconnected(_))) | None => {
+                log::error!("beat: beat-materializer worker disconnected during persist_track");
+            }
         }
     }
 
@@ -640,6 +1398,7 @@ impl BeatScheduler {
         }
         track.playing = true;
         track.generation += 1;
+        track.play_gen += 1;
         let generation = track.generation;
         // Ask the clock for `next_fire` (`ModeledClock` phase-locks onto the master beat;
         // `from = max(last, now)` ensures resume starts from `now` without catch-up).
@@ -670,6 +1429,8 @@ impl BeatScheduler {
         let mut flush_ctx = None;
         if let Some(track) = self.tracks.get_mut(track_id) {
             track.playing = false;
+            track.play_gen += 1;
+            let _ = track.render_cue_ring.drain_all();
             flush_ctx = Some(track.score_context);
         }
         if let Some(ctx) = flush_ctx {
@@ -834,17 +1595,15 @@ impl BeatScheduler {
         self.persist_attachment(track_id, context_id);
     }
 
-    /// Unbind a context from a track in memory only.
-    ///
-    /// Keeps the persisted `attachments` row so rotation successors inherit it on
-    /// `insert_forked_context`, and keeps the track timeline alive. Only `delete`
-    /// removes persisted rows and disarms the track.
-    pub fn detach(&mut self, track_id: &TrackId, context_id: ContextId) {
-        if let Some(left) = self.tracks.get_mut(track_id).and_then(|track| track.attached.remove(&context_id)) {
+    /// Unbind `context_id` from `track_id` in memory only, without touching `KernelDb`.
+    fn detach_in_memory(&mut self, track_id: &TrackId, context_id: ContextId) {
+        if let Some(left) = self
+            .tracks
+            .get_mut(track_id)
+            .and_then(|track| track.attached.remove(&context_id))
+        {
             self.departed.insert((track_id.clone(), context_id), left.attachment);
         }
-        // Persist playhead on detach so a rotation gap crash doesn't re-seed stale.
-        self.persist_track(track_id);
         let other = self
             .tracks
             .iter()
@@ -857,6 +1616,18 @@ impl BeatScheduler {
                 self.context_track.remove(&context_id);
             }
         }
+    }
+
+    /// Unbind a context from a track in memory only and persist the track playhead.
+    ///
+    /// Keeps the persisted `attachments` row so rotation successors inherit it on
+    /// `insert_forked_context`, and keeps the track timeline alive. Only `delete`
+    /// removes persisted rows and disarms the track.
+    pub fn detach(&mut self, track_id: &TrackId, context_id: ContextId) {
+        self.bump_attach_gen(context_id);
+        self.detach_in_memory(track_id, context_id);
+        // Persist playhead on detach so a rotation gap crash doesn't re-seed stale.
+        self.persist_track(track_id);
     }
 
     /// Tombstone-delete a track (leaves the score context intact as durable history).
@@ -914,6 +1685,11 @@ impl BeatScheduler {
                     )
                 })?;
             }
+        }
+        // Invalidate any queued async `PersistTrack` jobs before tombstoning in DB.
+        if let Some(track) = self.tracks.get_mut(track_id) {
+            track.persist_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            track.play_gen += 1;
         }
         // Tombstone in DB before removing in-memory state.
         let tombstone = match self.documents.db() {
@@ -985,6 +1761,8 @@ impl BeatScheduler {
 
     /// Process every track due at or before `now` and re-arm its next beat.
     pub fn fire_due(&mut self, now: Instant) -> BeatOutcome {
+        self.drain_materializer_completions();
+        self.retry_pending_rotate_fallbacks();
         let mut outcome = BeatOutcome::default();
         while let Some(Reverse((t, track_id, generation))) = self.heap.peek().cloned() {
             if t > now {
@@ -1101,30 +1879,14 @@ impl BeatScheduler {
                 outcome.ooda_due.push(ctx);
             }
         }
-        // Detach rotating contexts after iteration (clock keeps running across the handoff).
-        for ctx in to_detach {
-            self.detach(track_id, ctx);
-        }
-    }
-
-    /// Route feedback without an admission anchor to a unique current performer.
-    /// Ambiguous or detached producers fall back to the track's score context.
-    fn producer_ctx_for(&self, track_id: &TrackId, played_by: PrincipalId) -> Option<ContextId> {
-        let track = self.tracks.get(track_id)?;
-        let db = self.kernel.kernel_db().lock();
-        let mut matches = Vec::new();
-        for context in track.attached.keys() {
-            match db.get_context(*context) {
-                Ok(Some(row)) if row.performer == Some(played_by) => matches.push(*context),
-                Err(error) => log::error!("beat: could not read producer {context}: {error}"),
-                _ => {}
+        // Detach rotating contexts in memory after iteration (clock keeps running
+        // across the handoff), and offload track playhead persistence off the tick path.
+        if !to_detach.is_empty() {
+            for ctx in to_detach {
+                self.detach_in_memory(track_id, ctx);
             }
+            self.queue_persist_track(track_id);
         }
-        if matches.len() == 1 { return Some(matches[0]); }
-        if matches.is_empty() && track.attached.len() == 1 {
-            return track.attached.keys().next().copied();
-        }
-        None
     }
 
     /// Record a captured-MIDI batch as an ephemeral block in the attached track's
@@ -1208,209 +1970,432 @@ impl BeatScheduler {
             .map_err(|e| format!("capture commit insert: {e}"))
     }
 
-    /// Materialize the TRACK's newly-committed score this beat: pump the track
-    /// timeline to the playhead (firing speculate/commit/squash), then run the
-    /// CAS+block bridge ONCE into the track's score context with the track's single
-    /// cursor + poison budget. A poison-skip is surfaced as an Error block attributed
-    /// to the poisoned cell's producer. (The failure-ledger drain is a separate
-    /// per-track pass, `drain_track_failures`.)
-    fn materialize_track(&mut self, track_id: &TrackId, playhead: Tick) {
-        let Some(timeline) = self.kernel.track_timeline(track_id) else {
-            return;
-        };
-        let Some(score_ctx) = self.tracks.get(track_id).map(|t| t.score_context) else {
-            return;
-        };
-        // Advance once per track. Non-advancing ticks are ignored by the timeline.
-        {
-            let mut g = timeline.lock();
-            if playhead > g.playhead() {
-                g.advance_to(playhead);
-            }
+    /// Drain completed jobs from `"beat-materializer"` without blocking,
+    /// updating track cursors, `$HEARD` rings, and publishing pre-staged cues.
+    fn drain_materializer_completions(&mut self) {
+        while let Ok(completion) = self.materializer_rx.try_recv() {
+            self.apply_worker_completion(completion);
         }
-        let cas = self.kernel.cas().clone();
-        let Some((mut cursor, period)) = self.tracks.get(track_id).map(|t| (t.cursor, t.clock.period())) else {
-            return;
-        };
-        let hw_before = cursor.high_water;
-        let result = materialize_committed(
-            &timeline,
-            &cas,
-            &self.documents,
-            score_ctx,
-            &mut cursor,
-            &self.derivers,
-            period,
-        );
-        // Set when the SAME cell exhausts MATERIALIZE_RETRY_BUDGET and is skipped:
-        // (skipped high_water index, last error). Surfaced once after the borrow ends.
-        let mut poison_skipped: Option<(usize, String)> = None;
-        match result {
-            Ok(_) => {
-                if let Some(t) = self.tracks.get_mut(track_id) {
+        self.retry_pending_rotate_fallbacks();
+    }
+
+    fn apply_worker_completion(&mut self, completion: WorkerCompletion) {
+        match completion {
+            WorkerCompletion::Materialized {
+                track_id,
+                track_gen,
+                play_gen,
+                timeline,
+                cursor,
+                materialize_failures,
+                heard_phrases,
+                prepared_cues,
+            } => {
+                // Drop stale completions from a deleted or re-armed track.
+                let timeline_matches = self
+                    .kernel
+                    .track_timeline(&track_id)
+                    .is_some_and(|cur| Arc::ptr_eq(&cur, &timeline));
+                let mut cue_evictions = 0u64;
+                let Some((playhead, should_publish_cues)) = self.tracks.get_mut(&track_id).and_then(|t| {
+                    if t.track_gen != track_gen || !timeline_matches {
+                        log::debug!(
+                            "beat: dropping stale Materialized completion for track {} \
+                             (job track_gen={track_gen}, current={})",
+                            track_id.as_str(),
+                            t.track_gen
+                        );
+                        return None;
+                    }
+                    t.materializing = false;
                     t.cursor = cursor;
-                    t.materialize_failures = 0; // a clean beat clears the poison count
-                }
-                // Publish wire RenderCue for cells that crossed the write barrier.
-                self.publish_render_cues(track_id, hw_before, cursor.high_water, playhead);
-            }
-            Err(e) => {
-                if let Some(t) = self.tracks.get_mut(track_id) {
-                    if cursor.high_water > hw_before {
-                        // Whole-cell progress → the poison is a FRESH cell; persist.
-                        t.cursor = cursor;
-                        t.materialize_failures = 0;
-                        log::error!(
-                            "beat: materialize failed for track {} after crossing {} \
-                             cell(s) this beat; will retry the next cell: {e}",
-                            track_id.as_str(),
-                            cursor.high_water - hw_before
-                        );
-                    } else {
-                        // Same cell failed again — escalate; skip once the budget is spent.
-                        t.cursor = cursor;
-                        t.materialize_failures += 1;
-                        let failures = t.materialize_failures;
-                        log::error!(
-                            "beat: materialize failed for track {} on cell at high_water={} \
-                             (consecutive failure #{failures} on the same cell): {e}",
-                            track_id.as_str(),
-                            cursor.high_water
-                        );
-                        if poison_action(failures) == PoisonAction::SkipPoison {
-                            t.cursor.high_water += 1;
-                            t.cursor.artifacts_done = 0;
-                            t.cursor.source_block_id = None;
-                            t.materialize_failures = 0;
-                            log::error!(
-                                "beat: skipping poison cell at high_water={} for track {} \
-                                 after {MATERIALIZE_RETRY_BUDGET} failed attempts — cell \
-                                 will NOT be materialized",
-                                cursor.high_water,
-                                track_id.as_str()
-                            );
-                            poison_skipped = Some((cursor.high_water, e.to_string()));
+                    t.materialize_failures = materialize_failures;
+                    for (index, tick, track, abc) in heard_phrases {
+                        if index >= t.heard_water {
+                            t.heard.push(HeardEntry {
+                                tick: tick.get(),
+                                track: track.as_str().to_string(),
+                                abc,
+                            });
+                            t.heard_water = index + 1;
                         }
                     }
+                    // Publish lookahead cues only if the track is still playing in the
+                    // same play generation; durable cursor advances still land above.
+                    let can_publish = t.playing && t.play_gen == play_gen;
+                    if can_publish {
+                        for cue in prepared_cues {
+                            if t.render_cue_ring.push(cue) {
+                                cue_evictions += 1;
+                            }
+                        }
+                    }
+                    Some((t.playhead, can_publish))
+                }) else {
+                    return;
+                };
+                for _ in 0..cue_evictions {
+                    kaijutsu_telemetry::record_render_cue_ring_drop(track_id.as_str());
+                }
+                if should_publish_cues {
+                    self.publish_render_cues(&track_id, playhead);
+                }
+                // If additional cells committed while this batch was in flight and the
+                // batch did not stall on a retryable poison head, immediately kick off
+                // the follow-up batch instead of waiting an extra beat.
+                if materialize_failures == 0 {
+                    self.materialize_track(&track_id, playhead);
                 }
             }
-        }
-
-        // Surface the poison-skip as an Error block in the producer's conversation
-        // (anchored at its document tail). The poisoned cell stays in `committed`
-        // (skipping only advances the cursor), so we read its author for attribution.
-        if let Some((skipped_hw, err)) = poison_skipped {
-            let played_by = {
-                let g = timeline.lock();
-                g.committed().get(skipped_hw).map(|c| c.played_by)
-            };
-            let target = played_by
-                .and_then(|p| self.producer_ctx_for(track_id, p))
-                .unwrap_or(score_ctx);
-            let payload = kaijutsu_types::ErrorPayload {
-                category: kaijutsu_types::ErrorCategory::Kernel,
-                severity: kaijutsu_types::ErrorSeverity::Error,
-                code: None,
-                detail: Some(format!(
-                    "a committed phrase could not be materialized after \
-                     {MATERIALIZE_RETRY_BUDGET} attempts and was skipped: {err}"
-                )),
-                span: None,
-                source_kind: None,
-            };
-            let summary = payload.summary_line();
-            match self.documents.last_block_id(target) {
-                Some(anchor) => {
-                    if let Err(e) = self.documents.insert_error_block_as(
-                        target,
-                        &anchor,
-                        &payload,
-                        summary,
-                        Some(PrincipalId::beat()),
-                    ) {
-                        log::error!(
-                            "beat: failed to surface poison-skip Error block for {target} \
-                             (skipped cell at high_water={skipped_hw}): {e}"
-                        );
+            WorkerCompletion::Failures {
+                track_id,
+                track_gen,
+                timeline,
+                new_water,
+                misses,
+            } => {
+                let timeline_matches = self
+                    .kernel
+                    .track_timeline(&track_id)
+                    .is_some_and(|cur| Arc::ptr_eq(&cur, &timeline));
+                let applied = match self.tracks.get_mut(&track_id) {
+                    Some(t) if t.track_gen == track_gen && timeline_matches => {
+                        t.failure_draining = false;
+                        t.failure_water = new_water;
+                        t.failure_misses = misses;
+                        true
                     }
+                    _ => false,
+                };
+                if applied && misses == 0 {
+                    self.drain_track_failures(&track_id);
                 }
-                None => log::error!(
-                    "beat: poison-skip for {target} at high_water={skipped_hw} found no anchor block"
-                ),
+            }
+            WorkerCompletion::RotateFallbackReattach {
+                track_id,
+                track_gen,
+                context_id,
+                attach_gen,
+                attachment,
+                performer,
+            } => {
+                // Drop stale fallback reattach if the context was explicitly detached or
+                // re-attached since the rotate horizon triggered.
+                if self.current_attach_gen(context_id) != attach_gen {
+                    log::debug!(
+                        "beat: dropping stale RotateFallbackReattach for {context_id} on track {} \
+                         (attach_gen={attach_gen}, current={})",
+                        track_id.as_str(),
+                        self.current_attach_gen(context_id)
+                    );
+                    return;
+                }
+                if self.track_of(context_id).is_some() {
+                    return;
+                }
+                let Some(track) = self.tracks.get_mut(&track_id) else {
+                    return;
+                };
+                if track.track_gen != track_gen {
+                    return;
+                }
+                if let Some(p) = performer
+                    && track
+                        .attached
+                        .iter()
+                        .any(|(&other, ac)| other != context_id && ac.performer == Some(p))
+                {
+                    log::warn!(
+                        "beat: {context_id} left track '{}' for a page turn that could not start, \
+                         but another context of the same character is now attached; skipping re-attach",
+                        track_id.as_str()
+                    );
+                    return;
+                }
+                let departed_pulse = self
+                    .departed
+                    .remove(&(track_id.clone(), context_id))
+                    .map_or(0, |left| left.pulse);
+                track.attached.insert(
+                    context_id,
+                    AttachedContext::new(
+                        Attachment {
+                            pulse: attachment.pulse.max(departed_pulse),
+                            ..attachment
+                        },
+                        performer,
+                    ),
+                );
+                self.context_track.insert(context_id, track_id);
             }
         }
     }
 
-    /// Publish a mime-agnostic wire `RenderCue` (with inlined symbolic bytes and
-    /// relative `lead`) for each newly committed cell when a sink is subscribed.
-    fn publish_render_cues(
-        &mut self,
-        track_id: &TrackId,
-        hw_before: usize,
-        hw_after: usize,
-        playhead: Tick,
-    ) {
-        if hw_after <= hw_before {
-            return;
+    /// Synchronously drain every in-flight `"beat-materializer"` job and apply
+    /// all completions. Intended for tests that call [`Self::fire_due`] directly
+    /// without running [`Self::run`].
+    #[doc(hidden)]
+    pub fn flush_materializer(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            self.drain_materializer_completions();
+            let Some(tx) = self.materializer_tx.clone() else {
+                break;
+            };
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            let mut pending_job = Some(WorkerJob::Flush { reply: reply_tx });
+            while let Some(job) = pending_job.take() {
+                match tx.try_send(job) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TrySendError::Full(job)) => {
+                        self.drain_materializer_completions();
+                        if std::time::Instant::now() >= deadline {
+                            log::error!("beat: flush_materializer timed out queuing Flush");
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        pending_job = Some(job);
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+            loop {
+                self.drain_materializer_completions();
+                match reply_rx.try_recv() {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if std::time::Instant::now() >= deadline {
+                            log::error!("beat: flush_materializer timed out waiting for worker");
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+            self.drain_materializer_completions();
+            if self.pending_rotate_fallbacks.is_empty()
+                && !self.tracks.values().any(|t| t.materializing || t.failure_draining)
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                log::error!("beat: flush_materializer timed out with tracks still in flight");
+                break;
+            }
         }
-        if self.kernel.block_flows().topic_subscribers("block.render_cue") == 0 {
-            return;
-        }
+    }
+
+    /// Snapshot newly committed cells on `track_id` under a brief `timeline.lock()`,
+    /// release the lock immediately, populate same-beat `$HEARD` from RAM-CAS bytes
+    /// (even while a prior materialization batch is in flight), and hand CAS I/O,
+    /// derivation, `BlockStore`, and `KernelDb` inserts to `"beat-materializer"`.
+    fn materialize_track(&mut self, track_id: &TrackId, playhead: Tick) {
         let Some(timeline) = self.kernel.track_timeline(track_id) else {
             return;
         };
-        let crossed: Vec<(ContentRef, Tick)> = {
-            let g = timeline.lock();
-            let committed = g.committed();
-            (hw_before..hw_after)
-                .filter_map(|i| committed.get(i))
-                .filter_map(|cell| match &cell.body {
-                    Body::Concrete(cref) => Some((cref.clone(), cell.span.start)),
-                    Body::Deferred(_) => None,
-                })
-                .collect()
-        };
-        let Some((period, base, score_ctx)) = self
-            .tracks
-            .get(track_id)
-            .map(|t| (t.clock.period(), t.last_fire_scheduled, t.score_context))
+        let Some((
+            track_gen,
+            play_gen,
+            score_context,
+            cursor,
+            heard_water,
+            materialize_failures,
+            materializing,
+            period,
+            producer_contexts,
+        )) = self.tracks.get(track_id).map(|t| {
+            let pcs = t
+                .attached
+                .iter()
+                .map(|(&c, ac)| (ac.performer, c))
+                .collect::<Vec<_>>();
+            (
+                t.track_gen,
+                t.play_gen,
+                t.score_context,
+                t.cursor,
+                t.heard_water,
+                t.materialize_failures,
+                t.materializing,
+                t.clock.period(),
+                pcs,
+            )
+        })
         else {
             return;
         };
-        let cas = self.kernel.cas().clone();
-        let mut rendered: Vec<(String, Vec<u8>, Instant, Tick)> = Vec::with_capacity(crossed.len());
-        for (cref, start) in crossed {
-            let bytes = match cas.retrieve(&cref.hash) {
-                Ok(Some(b)) => b,
-                Ok(None) => {
-                    log::error!(
-                        "beat: render of track {} skipped a cell — its source bytes \
-                         ({}) are missing from durable CAS",
-                        track_id.as_str(),
-                        cref.hash.as_str()
-                    );
-                    continue;
+        // Advance once per track, eagerly mirror newly committed RAM-CAS ABC phrases
+        // for same-beat `$HEARD` (even if a prior batch is in flight), and snapshot
+        // headers + RAM-CAS bytes under one brief lock.
+        let mut recovered_cursor = cursor;
+        let mut gap_notice: Option<String> = None;
+        let mut eager_heard: Vec<HeardEntry> = Vec::new();
+        let mut new_heard_water = heard_water;
+        let snapshots = {
+            let mut g = timeline.lock();
+            if playhead > g.playhead() {
+                g.advance_to(playhead);
+            }
+            // Mirror pure RAM-CAS ABC cells into `eager_heard` BEFORE checking
+            // `materializing`, so same-beat `$HEARD` never lags behind an in-flight batch.
+            let mut hw = new_heard_water.max(g.committed_base());
+            if let Ok(slice) = g.committed_from(hw) {
+                for cell in slice {
+                    match &cell.body {
+                        Body::Concrete(cref) if cref.mime == ABC_MIME => {
+                            let Some(bytes) = g.content_bytes(&cref.hash) else {
+                                break;
+                            };
+                            if let Ok(abc) = std::str::from_utf8(bytes) {
+                                eager_heard.push(HeardEntry {
+                                    tick: cell.span.start.get(),
+                                    track: cell.track.as_str().to_string(),
+                                    abc: abc.to_string(),
+                                });
+                            }
+                            hw += 1;
+                        }
+                        Body::Concrete(_) => {
+                            hw += 1;
+                        }
+                        Body::Deferred(_) => break,
+                    }
                 }
-                Err(e) => {
-                    log::error!(
-                        "beat: render of track {} skipped a cell — durable CAS read \
-                         for {} failed: {e}",
-                        track_id.as_str(),
-                        cref.hash.as_str()
-                    );
-                    continue;
-                }
-            };
-            // A phrase that names no tempo plays at the track's.
-            let bytes = match (cref.mime.as_str(), std::str::from_utf8(&bytes)) {
-                (kaijutsu_audio::ABC_MIME, Ok(abc)) => {
-                    kaijutsu_abc::with_default_tempo(abc, period).into_owned().into_bytes()
-                }
-                _ => bytes,
-            };
-            rendered.push((cref.mime, bytes, render_instant(base, period, start, playhead), start));
+            }
+            new_heard_water = hw;
+            if materializing {
+                None
+            } else {
+                Some(match g.snapshot_committed_since(recovered_cursor.high_water) {
+                    Ok(s) => s,
+                    Err(TimelineGapError::LaggingPastRetention {
+                        ack_water,
+                        committed_len,
+                        pending,
+                        retention,
+                    }) => {
+                        let (dropped, new_ack) = g.fast_forward_lagging_ack();
+                        let old_hw = recovered_cursor.high_water;
+                        if new_ack > recovered_cursor.high_water {
+                            recovered_cursor.high_water = new_ack;
+                            recovered_cursor.artifacts_done = 0;
+                            recovered_cursor.source_block_id = None;
+                        }
+                        gap_notice = Some(format!(
+                            "materialization fell behind retention ({pending} unacked > {retention}, \
+                             ack_water {ack_water}, committed_len {committed_len}); dropped {dropped} \
+                             unacked cell(s) and fast-forwarded cursor from {old_hw} to {}",
+                            recovered_cursor.high_water
+                        ));
+                        g.snapshot_committed_since(recovered_cursor.high_water).unwrap_or_default()
+                    }
+                    Err(TimelineGapError::Trimmed { base, water, requested, .. }) => {
+                        let (dropped, new_ack) = g.fast_forward_lagging_ack();
+                        let new_hw = base.max(new_ack);
+                        recovered_cursor.high_water = new_hw;
+                        recovered_cursor.artifacts_done = 0;
+                        recovered_cursor.source_block_id = None;
+                        gap_notice = Some(format!(
+                            "materialization cursor {requested} fell behind trimmed base {base} \
+                             (water {water}); dropped {dropped} additional unacked cell(s) and \
+                             fast-forwarded cursor to {new_hw}"
+                        ));
+                        g.snapshot_committed_since(recovered_cursor.high_water).unwrap_or_default()
+                    }
+                    Err(e) => {
+                        log::error!(
+                            "beat: track {} unexpected materialization snapshot error: {e}",
+                            track_id.as_str()
+                        );
+                        return;
+                    }
+                })
+            }
+        };
+        if let Some(t) = self.tracks.get_mut(track_id) {
+            for entry in eager_heard {
+                t.heard.push(entry);
+            }
+            t.heard_water = t.heard_water.max(new_heard_water);
         }
-        if rendered.is_empty() {
+        let Some(snapshots) = snapshots else {
+            return;
+        };
+        let mut effective_failures = materialize_failures;
+        if let Some(ref detail) = gap_notice {
+            log::error!("beat: track {} {detail}", track_id.as_str());
+            effective_failures = 0;
+            if let Some(t) = self.tracks.get_mut(track_id) {
+                t.cursor = recovered_cursor;
+                t.materialize_failures = 0;
+                t.heard_water = t.heard_water.max(recovered_cursor.high_water);
+            }
+        }
+        if snapshots.is_empty() {
+            if let Some(detail) = gap_notice {
+                let job = WorkerJob::RecordGapError {
+                    track_id: track_id.clone(),
+                    score_context,
+                    detail,
+                };
+                match self.materializer_tx.as_ref().map(|tx| tx.try_send(job)) {
+                    Some(Ok(())) => {}
+                    Some(Err(std::sync::mpsc::TrySendError::Full(_))) => {
+                        self.record_materializer_drop(track_id);
+                    }
+                    Some(Err(std::sync::mpsc::TrySendError::Disconnected(_))) | None => {
+                        log::error!("beat: beat-materializer worker disconnected");
+                    }
+                }
+            }
+            return;
+        }
+        let job = WorkerJob::Materialize {
+            track_id: track_id.clone(),
+            track_gen,
+            play_gen,
+            score_context,
+            timeline,
+            snapshots,
+            cursor: recovered_cursor,
+            materialize_failures: effective_failures,
+            period,
+            producer_contexts,
+            gap_notice,
+        };
+        match self.materializer_tx.as_ref().map(|tx| tx.try_send(job)) {
+            Some(Ok(())) => {
+                if let Some(t) = self.tracks.get_mut(track_id) {
+                    t.materializing = true;
+                }
+            }
+            Some(Err(std::sync::mpsc::TrySendError::Full(_))) => {
+                self.record_materializer_drop(track_id);
+                log::warn!(
+                    "beat: materializer queue full ({MATERIALIZE_QUEUE_CAPACITY}); deferring track {}",
+                    track_id.as_str()
+                );
+            }
+            Some(Err(std::sync::mpsc::TrySendError::Disconnected(_))) | None => {
+                log::error!("beat: beat-materializer worker disconnected");
+            }
+        }
+    }
+
+    /// Publish pre-staged wire `RenderCue`s from the track's warm in-memory ring.
+    /// Zero `timeline.lock()`, zero `cas.retrieve`, and zero ABC tempo rewrite on tick.
+    fn publish_render_cues(&mut self, track_id: &TrackId, playhead: Tick) {
+        let Some((period, base, score_ctx, cues)) = self.tracks.get_mut(track_id).map(|t| {
+            let cues = t.render_cue_ring.drain_all();
+            (t.clock.period(), t.last_fire_scheduled, t.score_context, cues)
+        }) else {
+            return;
+        };
+        if cues.is_empty() {
+            return;
+        }
+        if self.kernel.block_flows().topic_subscribers("block.render_cue") == 0 {
             return;
         }
         // Share one `(now, now_epoch_ns)` read across the batch so the sink's
@@ -1420,18 +2405,19 @@ impl BeatScheduler {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        for (mime, bytes, at, start) in rendered {
+        for cue in cues {
+            let at = render_instant(base, period, cue.start, playhead);
             let lead = at.saturating_duration_since(now);
-            let cue = kaijutsu_audio::RenderCue {
-                mime,
-                payload: kaijutsu_audio::CuePayload::Inline(bytes),
+            let wire_cue = kaijutsu_audio::RenderCue {
+                mime: cue.mime,
+                payload: kaijutsu_audio::CuePayload::Inline(cue.bytes),
                 lead,
                 epoch_ns: now_epoch_ns,
-                onset_beat: Some(start.get() as f64),
+                onset_beat: Some(cue.start.get() as f64),
             };
             self.kernel
                 .block_flows()
-                .publish(BlockFlow::RenderCue { context_id: score_ctx, cue });
+                .publish(BlockFlow::RenderCue { context_id: score_ctx, cue: wire_cue });
         }
     }
 
@@ -1462,144 +2448,97 @@ impl BeatScheduler {
         kaijutsu_telemetry::record_beat_sync_published();
     }
 
-    /// Surface each new resolver failure in its producer's conversation. Fallback
-    /// content is selected separately at commitment; playing it does not hide the
-    /// failure. `failure_water` prevents repeated delivery on later beats.
-    ///
-    /// Use the admission's source block when available, otherwise the document
-    /// tail. Delivery is in ledger order: a missing anchor or failed insert stays
-    /// pending for the next pulse and holds back later failures on the track.
-    /// After [`FAILURE_FEEDBACK_PULSE_BUDGET`] consecutive missed pulses the
-    /// pending failure moves to lost+found and the drain continues behind it.
-    /// Every write here is a synchronous block-store insert; nothing awaits.
+    /// Snapshot newly observed resolver failures under a brief `timeline.lock()`,
+    /// release the lock immediately, and hand `KernelDb` producer routing,
+    /// `BlockStore` inserts, and lost+found writes to `"beat-materializer"`.
     fn drain_track_failures(&mut self, track_id: &TrackId) {
         let Some(timeline) = self.kernel.track_timeline(track_id) else {
             return;
         };
-        // Snapshot the new events (with their author) under the lock, then release it
-        // before touching the block store (no nested lock; no `.await` here).
+        let Some((track_gen, score_context, water, prior_misses, failure_draining, producer_contexts)) =
+            self.tracks.get(track_id).map(|t| {
+                let pcs = t
+                    .attached
+                    .iter()
+                    .map(|(&c, ac)| (ac.performer, c))
+                    .collect::<Vec<_>>();
+                (
+                    t.track_gen,
+                    t.score_context,
+                    t.failure_water,
+                    t.failure_misses,
+                    t.failure_draining,
+                    pcs,
+                )
+            })
+        else {
+            return;
+        };
+        if failure_draining {
+            return;
+        }
+        let mut start_water = water;
+        let mut effective_misses = prior_misses;
         let new_events = {
             let g = timeline.lock();
-            let failures = g.failures();
-            let Some(water) = self.tracks.get(track_id).map(|t| t.failure_water) else {
-                return;
-            };
-            if failures.len() <= water {
-                return; // nothing new since the last drain
-            }
-            failures[water..].to_vec()
-        };
-
-        for event in &new_events {
-            let detail = format!(
-                "a scheduled phrase failed to resolve at beat {} (resolver {}): {}",
-                event.start.get(),
-                event.resolver.as_str(),
-                event.error,
-            );
-            // Route to the PRODUCING context (so a player reads its own failures, not
-            // a sibling's); an orphan (producer rotated out) goes to the score context
-            // rather than being dropped.
-            let score_ctx = self.tracks.get(track_id).map(|t| t.score_context);
-            let target = event.source_block.as_ref().map(|id| id.context_id)
-                .or_else(|| self.producer_ctx_for(track_id, event.played_by)).or(score_ctx);
-            let delivered = match target {
-                Some(target) => self.deliver_track_failure(target, event.source_block, &detail),
-                None => Err("no producer or score context to deliver to".to_string()),
-            };
-            if let Err(reason) = delivered {
-                let Some(misses) = self.tracks.get_mut(track_id).map(|t| {
-                    t.failure_misses += 1;
-                    t.failure_misses
-                }) else {
-                    return;
-                };
-                let target = target.map_or_else(|| "no target".to_string(), |t| t.to_string());
-                if misses == 1 {
-                    log::warn!(
-                        "beat: track {} failure feedback for {target} is pending ({reason}); \
-                         later failures wait behind it for up to \
-                         {FAILURE_FEEDBACK_PULSE_BUDGET} pulses: {detail}",
-                        track_id.as_str(),
+            match g.failures_from(start_water) {
+                Ok(slice) if slice.is_empty() => return,
+                Ok(slice) => slice.to_vec(),
+                Err(TimelineGapError::Trimmed { base, water: fwater, requested, .. }) => {
+                    log::error!(
+                        "beat: track {} failure cursor {requested} fell behind trimmed base {base} \
+                         (water {fwater}); fast-forwarding failure cursor to {base}",
+                        track_id.as_str()
                     );
+                    start_water = base;
+                    effective_misses = 0;
+                    g.failures_from(base).map(|s| s.to_vec()).unwrap_or_default()
                 }
-                if misses < FAILURE_FEEDBACK_PULSE_BUDGET {
-                    break;
-                }
-                let lost = format!(
-                    "failure feedback for {target} on track {} was undeliverable for {misses} \
-                     pulses; {detail}; last delivery error: {reason}",
-                    track_id.as_str(),
-                );
-                match self.write_lost_found_error(&lost) {
-                    Ok(lost_found) => {
-                        log::error!(
-                            "beat: moved undeliverable failure feedback to lost+found \
-                             {lost_found}: {lost}"
-                        );
-                        kaijutsu_telemetry::record_failure_feedback_lost(track_id.as_str());
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "beat: could not move failure feedback to lost+found, retrying next \
-                             pulse ({e}): {lost}"
-                        );
-                        break;
-                    }
+                Err(e) => {
+                    log::error!(
+                        "beat: track {} failure drain snapshot error: {e}",
+                        track_id.as_str()
+                    );
+                    return;
                 }
             }
-            // Advance only after a durable insert succeeds, into the producer or
-            // into lost+found. Prior deliveries stay done.
-            if let Some(t) = self.tracks.get_mut(track_id) {
-                t.failure_water += 1;
-                t.failure_misses = 0;
+        };
+        if start_water != water
+            && let Some(t) = self.tracks.get_mut(track_id)
+        {
+            t.failure_water = start_water;
+            t.failure_misses = 0;
+        }
+        if new_events.is_empty() {
+            return;
+        }
+        let job = WorkerJob::DrainFailures {
+            track_id: track_id.clone(),
+            track_gen,
+            score_context,
+            timeline,
+            events: new_events,
+            start_water,
+            prior_misses: effective_misses,
+            producer_contexts,
+        };
+        match self.materializer_tx.as_ref().map(|tx| tx.try_send(job)) {
+            Some(Ok(())) => {
+                if let Some(t) = self.tracks.get_mut(track_id) {
+                    t.failure_draining = true;
+                }
+            }
+            Some(Err(std::sync::mpsc::TrySendError::Full(_))) => {
+                self.record_materializer_drop(track_id);
+                log::warn!(
+                    "beat: materializer queue full ({MATERIALIZE_QUEUE_CAPACITY}); deferring failures for track {}",
+                    track_id.as_str()
+                );
+            }
+            Some(Err(std::sync::mpsc::TrySendError::Disconnected(_))) | None => {
+                log::error!("beat: beat-materializer worker disconnected");
             }
         }
-    }
-
-    /// Insert one resolver-failure Error block into `target`, anchored at the
-    /// failure's source block or, without one, at the document tail.
-    fn deliver_track_failure(
-        &self,
-        target: ContextId,
-        source_block: Option<BlockId>,
-        detail: &str,
-    ) -> Result<(), String> {
-        let payload = failure_payload(detail);
-        let summary = payload.summary_line();
-        let anchor = source_block
-            .or_else(|| self.documents.last_block_id(target))
-            .ok_or_else(|| format!("{target} has no anchor block"))?;
-        self.documents
-            .insert_error_block_as(target, &anchor, &payload, summary, Some(PrincipalId::beat()))
-            .map(|_| ())
-            .map_err(|e| format!("insert into {target} failed: {e}"))
-    }
-
-    /// Append an Error block to lost+found, creating that context if needed,
-    /// and return its id. Lost+found is the same sink dead-letter drifts use.
-    fn write_lost_found_error(&self, detail: &str) -> Result<ContextId, String> {
-        let lost_found = kaijutsu_kernel::drift::ensure_lost_found_context(
-            self.kernel.drift(),
-            &self.documents,
-            self.kernel.kernel_db(),
-        )
-        .map_err(|e| format!("lost+found unavailable: {e}"))?;
-        let payload = failure_payload(detail);
-        let summary = payload.summary_line();
-        let block_id = self
-            .documents
-            .reserve_block_id(lost_found, PrincipalId::beat())
-            .map_err(|e| format!("lost+found reserve: {e}"))?;
-        let snapshot = kaijutsu_types::BlockSnapshotBuilder::new(block_id, kaijutsu_types::BlockKind::Error)
-            .error_payload(payload)
-            .content(summary)
-            .build();
-        let after = self.documents.last_block_id(lost_found);
-        self.documents
-            .insert_from_snapshot_as(lost_found, snapshot, after.as_ref(), Some(PrincipalId::beat()))
-            .map_err(|e| format!("lost+found insert: {e}"))?;
-        Ok(lost_found)
     }
 
     /// Snapshot the transport heartbeat for `ctx` — `KJ_TICK`/`KJ_PHRASE`/`KJ_TEMPO`
@@ -1627,21 +2566,11 @@ impl BeatScheduler {
         vars.insert("KJ_TRACK".into(), track_id.as_str().into());
         // 0 means "no phrasing".
         vars.insert("KJ_PHRASE_BEATS".to_string(), track.beats_per_phrase.to_string());
-        // Read $HEARD from the track's score context; fall back to "[]" on read error.
+        // Read $HEARD from the bounded in-memory 8-phrase ring (zero BlockStore snapshot).
         let window = TickDelta::new((HEARD_WINDOW_PHRASES * track.beats_per_phrase) as i64);
-        let heard = self
-            .documents
-            .block_snapshots(track.score_context)
-            .map(|blocks| heard_json(&blocks, playhead, window))
-            .unwrap_or_else(|_| "[]".to_string());
-        vars.insert("KJ_HEARD".to_string(), heard);
-        let performer = match self.kernel.kernel_db().lock().get_context(ctx) {
-            Ok(row) => row.and_then(|row| row.performer),
-            Err(error) => {
-                log::warn!("beat: tick env could not read the performer of {ctx}: {error}");
-                None
-            }
-        };
+        vars.insert("KJ_HEARD".to_string(), track.heard.to_json(playhead, window));
+        // Read performer from attachment cache (zero KernelDb lock).
+        let performer = ac.performer;
         let (measured, open) = match (performer, self.kernel.track_timeline(&track_id)) {
             (Some(performer), Some(timeline)) => {
                 let timeline = timeline.lock();
@@ -1659,13 +2588,14 @@ impl BeatScheduler {
         vars
     }
 
-    /// Admit a lifecycle and capture its transport variables on the clock thread.
-    /// The kernel runtime owns execution and cleanup without blocking the pulse.
+    /// Reserve a runtime slot and capture transport variables on the clock thread.
+    /// `ContextAdmission::acquire` (and its `KernelDb` lock) runs off-clock inside
+    /// the spawned runtime task via [`Kernel::submit_reserved_rc_lifecycle`].
     fn fire_lifecycle(&self, ctx: ContextId, verb: &'static str) -> bool {
         let Some(dispatcher) = self.dispatcher.clone() else {
             return false;
         };
-        // Reserve runtime slot before `admit_context`; synchronous and non-blocking.
+        // Reserve runtime slot before deferred `admit_context`; synchronous and non-blocking.
         let slot = match self.kernel.reserve_runtime_slot() {
             Ok(slot) => slot,
             Err(error) => {
@@ -1673,15 +2603,8 @@ impl BeatScheduler {
                 return false;
             }
         };
-        let admission = match self.kernel.admit_context(ctx) {
-            Ok(admission) => admission,
-            Err(error) => {
-                log::warn!("beat: {verb} lifecycle was not admitted for context {ctx}: {error}");
-                return false;
-            }
-        };
         let vars = self.transport_env(ctx);
-        if let Err(error) = kaijutsu_kernel::runtime::rc_lifecycle::submit(dispatcher, admission, slot, verb, vars) {
+        if let Err(error) = self.kernel.submit_reserved_rc_lifecycle(dispatcher, slot, ctx, verb, vars) {
             log::warn!("beat: accepted {verb} lifecycle for context {ctx} could not start: {error}");
             return false;
         }
@@ -1692,10 +2615,51 @@ impl BeatScheduler {
         self.fire_lifecycle(ctx, "tick");
     }
 
+    /// Retry any `WorkerJob::RotateFallback` deferred while `materializer_tx` was full,
+    /// discarding entries superseded by a track delete/re-arm or explicit attach/detach.
+    fn retry_pending_rotate_fallbacks(&mut self) {
+        while let Some((track_id, track_gen, context_id, attach_gen, attachment)) =
+            self.pending_rotate_fallbacks.pop_front()
+        {
+            if self.current_attach_gen(context_id) != attach_gen {
+                continue;
+            }
+            if !self.tracks.get(&track_id).is_some_and(|t| t.track_gen == track_gen) {
+                continue;
+            }
+            let job = WorkerJob::RotateFallback {
+                track_id: track_id.clone(),
+                track_gen,
+                context_id,
+                attach_gen,
+                attachment,
+            };
+            match self.materializer_tx.as_ref().map(|tx| tx.try_send(job)) {
+                Some(Ok(())) => {}
+                Some(Err(std::sync::mpsc::TrySendError::Full(_))) => {
+                    self.pending_rotate_fallbacks
+                        .push_front((track_id, track_gen, context_id, attach_gen, attachment));
+                    break;
+                }
+                Some(Err(std::sync::mpsc::TrySendError::Disconnected(_))) | None => {
+                    log::error!(
+                        "beat: beat-materializer worker disconnected; cannot reattach {context_id} \
+                         on track {}",
+                        track_id.as_str()
+                    );
+                }
+            }
+        }
+    }
+
     /// Run `rotate` after detaching the predecessor. The track clock keeps
-    /// advancing and the successor’s `create` rc attaches it. Restore the old
-    /// attachment if the lifecycle cannot start. If it starts without rotating,
-    /// the kernel restores the attachment when the verb ends.
+    /// advancing and the successor’s `create` rc attaches it. If the lifecycle
+    /// cannot start, offload the archived-status check to `"beat-materializer"`
+    /// so the clock thread never acquires `KernelDb`, and re-attach live
+    /// contexts when the completion returns. If `materializer_tx` is full,
+    /// buffer the fallback for automatic retry on subsequent ticks/completions.
+    /// If the lifecycle starts without rotating, the kernel restores the
+    /// attachment when the verb ends.
     fn fire_rotate(&mut self, track_id: &TrackId, ctx: ContextId) {
         if self.fire_lifecycle(ctx, "rotate") {
             return;
@@ -1703,23 +2667,43 @@ impl BeatScheduler {
         let Some(attachment) = self.departed.get(&(track_id.clone(), ctx)).copied() else {
             return;
         };
-        // An archived context is not put back: it would log "not admitted" every beat.
-        let row = match self.documents.db() {
-            Some(db) => db.lock().get_context(ctx),
-            None => Ok(None),
+        let Some(track_gen) = self.tracks.get(track_id).map(|t| t.track_gen) else {
+            return;
         };
-        match row {
-            Ok(Some(row)) if row.is_archived() => return,
-            Ok(_) => {}
-            Err(error) => {
-                log::error!("beat: {ctx} left track '{}' for a page turn that could not start; reading it to attach it again failed: {error}", track_id.as_str());
-                return;
+        let attach_gen = self.current_attach_gen(ctx);
+        let job = WorkerJob::RotateFallback {
+            track_id: track_id.clone(),
+            track_gen,
+            context_id: ctx,
+            attach_gen,
+            attachment,
+        };
+        match self.materializer_tx.as_ref().map(|tx| tx.try_send(job)) {
+            Some(Ok(())) => {}
+            Some(Err(std::sync::mpsc::TrySendError::Full(_))) => {
+                self.record_materializer_drop(track_id);
+                if self.pending_rotate_fallbacks.len() < BEAT_INGRESS_CAPACITY {
+                    self.pending_rotate_fallbacks
+                        .push_back((track_id.clone(), track_gen, ctx, attach_gen, attachment));
+                    log::warn!(
+                        "beat: materializer queue full ({MATERIALIZE_QUEUE_CAPACITY}); \
+                         queued rotate-fallback retry for {ctx} on track {}",
+                        track_id.as_str()
+                    );
+                } else {
+                    log::error!(
+                        "beat: pending rotate-fallback buffer full ({BEAT_INGRESS_CAPACITY}); \
+                         cannot retry reattach for {ctx} on track {}",
+                        track_id.as_str()
+                    );
+                }
             }
-        }
-        let Some(track) = self.tracks.get(track_id) else { return };
-        let policy = BeatPolicy { period: track.clock.period(), beats_per_phrase: track.beats_per_phrase };
-        if let Err(error) = self.attach(track_id.clone(), ctx, attachment, policy) {
-            log::error!("beat: {ctx} left track '{}' for a page turn that could not start and could not be attached again: {error}", track_id.as_str());
+            Some(Err(std::sync::mpsc::TrySendError::Disconnected(_))) | None => {
+                log::error!(
+                    "beat: beat-materializer worker disconnected; cannot reattach {ctx} on track {}",
+                    track_id.as_str()
+                );
+            }
         }
     }
 
@@ -1932,52 +2916,97 @@ impl BeatScheduler {
         resumed
     }
 
-    /// Run the scheduler/transport loop until the ingress sender is dropped. One
-    /// `select!` over the heap's nearest deadline and the command ingress.
-    pub async fn run(mut self, mut ingress: mpsc::UnboundedReceiver<BeatRequest>) {
-        log::info!("Beat scheduler online");
+    fn handle_request(&mut self, msg: BeatRequest) {
+        self.sync_ingress_drop_metrics();
+        match msg {
+            BeatRequest::Command { command, reply } => {
+                // Reply without waiting for lifecycle execution. The
+                // clock keeps serving transport while rc runs elsewhere.
+                let ack = self.apply_command(command);
+                // Report the real outcome to a caller that wants it (`kj
+                // transport`), so its message can't lie about an un-armed
+                // no-op. A dropped receiver (fire-and-forget) is fine.
+                if let Some(reply) = reply {
+                    let _ = reply.send(ack);
+                }
+            }
+            BeatRequest::Snapshot { reply } => {
+                let _ = reply.send(self.snapshot_tracks());
+            }
+            BeatRequest::CommitCapture { context_id, payload, played_by, reply } => {
+                let _ = reply.send(self.commit_capture(context_id, payload, played_by));
+            }
+            BeatRequest::ClockEstimate { context_id, beat, tempo_bps, epoch_ns, source } => {
+                self.apply_clock_estimate(context_id, beat, tempo_bps, epoch_ns, &source);
+            }
+        }
+    }
+
+    fn handle_tick(&mut self) {
+        self.sync_ingress_drop_metrics();
+        let outcome = self.fire_due(Instant::now());
+        for ctx in outcome.ooda_due {
+            self.fire_tick(ctx);
+        }
+        // Rotate-due contexts were already detached synchronously in
+        // fire_due; fire their page-turn lifecycle (rotate + re-attach).
+        for (track, ctx) in outcome.rotate_due {
+            self.fire_rotate(&track, ctx);
+        }
+    }
+
+    /// Run the scheduler/transport loop over the bounded [`BeatRequest`] ingress
+    /// until the sender is dropped or [`Kernel::stop_beat_scheduler`] cancels
+    /// shutdown. One `select!` over shutdown, the heap's nearest deadline, the
+    /// bounded command ingress, and materializer completions.
+    pub async fn run(mut self, mut ingress: mpsc::Receiver<BeatRequest>) {
+        log::info!("Beat scheduler online (bounded ingress)");
         self.restore_autostart_tracks(Instant::now());
+        let shutdown = self.kernel.beat_shutdown_token();
+        let mut materializer_alive = true;
         loop {
             let next = self.next_wake();
             tokio::select! {
                 biased;
+                _ = shutdown.cancelled() => {
+                    log::info!("Beat scheduler: shutdown token cancelled, exiting");
+                    break;
+                }
                 msg = ingress.recv() => match msg {
-                    Some(BeatRequest::Command { command, reply }) => {
-                        // Reply without waiting for lifecycle execution. The
-                        // clock keeps serving transport while rc runs elsewhere.
-                        let ack = self.apply_command(command);
-                        // Report the real outcome to a caller that wants it (`kj
-                        // transport`), so its message can't lie about an un-armed
-                        // no-op. A dropped receiver (fire-and-forget) is fine.
-                        if let Some(reply) = reply {
-                            let _ = reply.send(ack);
+                    Some(req) => self.handle_request(req),
+                    None => break,
+                },
+                completion = self.materializer_rx.recv(), if materializer_alive => match completion {
+                    Some(completion) => {
+                        self.apply_worker_completion(completion);
+                        self.retry_pending_rotate_fallbacks();
+                    }
+                    None => {
+                        materializer_alive = false;
+                        log::error!(
+                            "beat-scheduler: beat-materializer worker exited unexpectedly; \
+                             clearing in-flight materialization and failure-drain flags"
+                        );
+                        for track in self.tracks.values_mut() {
+                            track.materializing = false;
+                            track.failure_draining = false;
                         }
                     }
-                    Some(BeatRequest::Snapshot { reply }) => {
-                        let _ = reply.send(self.snapshot_tracks());
-                    }
-                    Some(BeatRequest::CommitCapture { context_id, payload, played_by, reply }) => {
-                        let _ = reply.send(self.commit_capture(context_id, payload, played_by));
-                    }
-                    Some(BeatRequest::ClockEstimate { context_id, beat, tempo_bps, epoch_ns, source }) => {
-                        self.apply_clock_estimate(context_id, beat, tempo_bps, epoch_ns, &source);
-                    }
-                    None => break, // all senders dropped → shut down
                 },
-                _ = sleep_until_opt(next) => {
-                    let outcome = self.fire_due(Instant::now());
-                    for ctx in outcome.ooda_due {
-                        self.fire_tick(ctx);
-                    }
-                    // Rotate-due contexts were already detached synchronously in
-                    // fire_due; fire their page-turn lifecycle (rotate + re-attach).
-                    for (track, ctx) in outcome.rotate_due {
-                        self.fire_rotate(&track, ctx);
-                    }
-                }
+                _ = sleep_until_opt(next) => self.handle_tick(),
             }
         }
-        log::warn!("Beat scheduler: ingress closed, scheduler exiting");
+        log::warn!("Beat scheduler: exiting and joining beat-materializer");
+        // Drop job sender and drain completion receiver so any blocked
+        // `blocking_send` wakes before joining the worker thread.
+        drop(self.materializer_tx.take());
+        self.materializer_rx.close();
+        while self.materializer_rx.try_recv().is_ok() {}
+        if let Some(handle) = self.materializer_handle.take()
+            && let Err(e) = handle.join()
+        {
+            log::error!("beat-scheduler: beat-materializer thread panicked on join: {e:?}");
+        }
     }
 }
 
@@ -1991,10 +3020,13 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
 }
 
 /// Spawn the server-lifetime clock/transport runtime. Lifecycle execution is
-/// queued on the kernel runtime; transport commands return through this ingress.
+/// queued on the kernel runtime; transport commands return through this bounded ingress.
 pub fn spawn_beat_scheduler(registry: Arc<ServerRegistry>) {
-    let (tx, rx) = mpsc::unbounded_channel::<BeatRequest>();
-    registry.kernel.kernel.set_beat_ingress(tx);
+    let (tx, rx) = BeatIngress::with_capacity(BEAT_INGRESS_CAPACITY);
+    if !registry.kernel.kernel.set_beat_ingress(tx) {
+        log::warn!("beat-scheduler: beat ingress already installed; skipping duplicate scheduler spawn");
+        return;
+    }
 
     let kernel = registry.kernel.kernel.clone();
     let documents = registry.kernel.documents.clone();
@@ -2254,8 +3286,6 @@ mod tests {
         }
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
-        sched.attach(track.clone(), a, slow_attachment(), policy).unwrap();
-        sched.attach(track.clone(), b, slow_attachment(), policy).unwrap();
         for (context, performer) in [(a, pa), (b, pb)] {
             let db = kernel.kernel_db().lock();
             let workspace = db.get_or_create_default_workspace(performer).unwrap();
@@ -2270,8 +3300,11 @@ mod tests {
             }, workspace).unwrap();
             db.update_performer(context, Some(performer)).unwrap();
         }
+        sched.attach(track.clone(), a, slow_attachment(), policy).unwrap();
+        sched.attach(track.clone(), b, slow_attachment(), policy).unwrap();
         sched.play(&track, base);
         sched.fire_due(base + Duration::from_millis(500)); // tick 1 settles pa's measured turn
+        sched.flush_materializer();
 
         let env_a = sched.transport_env(a);
         assert_eq!(env_a["KJ_COST_MS"], "20000");
@@ -2628,8 +3661,9 @@ mod tests {
         // Invisible to the notation consumers — score first, perception later.
         let heard = heard_json(&blocks, Tick::new(10), TickDelta::new(100));
         assert_eq!(heard, "[]", "KJ_HEARD stays notation-pure: {heard}");
+        let (cells, heard) = sched.reconstruct_score_cells(score, &track_id);
         assert!(
-            sched.reconstruct_score_cells(score, &track_id).is_empty(),
+            cells.is_empty() && heard.len() == 0,
             "timeline reconstruction ignores capture blocks"
         );
     }
@@ -2898,6 +3932,7 @@ mod tests {
         sched.play(&track_id, base);
         for i in 1..=5 {
             let out = sched.fire_due(base + Duration::from_secs(i));
+            sched.flush_materializer();
             assert_eq!(out.fired, vec![ctx], "beat {i}");
             assert_eq!(contents(&documents, score).len(), i as usize);
         }
@@ -3086,6 +4121,7 @@ mod tests {
         let msg = (1..5)
             .find_map(|beat| {
                 sched.fire_due(base + Duration::from_secs(beat));
+                sched.flush_materializer();
                 sub.try_recv()
             })
             .expect("the cell commits ahead and is cued");
@@ -3146,6 +4182,7 @@ mod tests {
 
         sched.play(&track, base);
         sched.fire_due(base + Duration::from_secs(1)); // playhead reaches tick 1
+        sched.flush_materializer();
 
         let msg = sub
             .try_recv()
@@ -3230,9 +4267,12 @@ mod tests {
         let base = Instant::now();
         sched.play(&track, base);
         sched.fire_due(base + period);
+        sched.flush_materializer();
         sched.fire_due(base + period * 2);
+        sched.flush_materializer();
         sched.set_tempo(&track, Duration::from_millis(500));
         sched.fire_due(base + period * 3);
+        sched.flush_materializer();
 
         let mut cues = Vec::new();
         while let Some(msg) = sub.try_recv() {
@@ -3335,6 +4375,7 @@ mod tests {
 
         sched.play(&track, base);
         sched.fire_due(base + Duration::from_secs(1)); // playhead reaches tick 1
+        sched.flush_materializer();
 
         let msg = sub
             .try_recv()
@@ -3627,17 +4668,21 @@ mod tests {
         sched.play(&track_id, base);
 
         sched.fire_due(base + Duration::from_secs(1)); // tick 1
+        sched.flush_materializer();
         sched.fire_due(base + Duration::from_secs(2)); // tick 2
+        sched.flush_materializer();
         assert_eq!(contents(&documents, score), vec!["beat-1", "beat-2"]);
 
         // Pause; the stale heap entry fires once and is dropped — no advance.
         sched.pause(&track_id);
         sched.fire_due(base + Duration::from_secs(3));
+        sched.flush_materializer();
         assert_eq!(contents(&documents, score).len(), 2, "paused → frozen");
 
         // Resume much later in wall-clock; the tick continues at 3, not jumping.
         sched.play(&track_id, base + Duration::from_secs(3600));
         sched.fire_due(base + Duration::from_secs(3601));
+        sched.flush_materializer();
         assert_eq!(
             contents(&documents, score),
             vec!["beat-1", "beat-2", "beat-3"],
@@ -3665,7 +4710,9 @@ mod tests {
         sched.play(&track_id, base);
 
         let out1 = sched.fire_due(base + Duration::from_secs(1));
+        sched.flush_materializer();
         let out2 = sched.fire_due(base + Duration::from_secs(2));
+        sched.flush_materializer();
         assert_eq!(out1.fired, vec![a]);
         assert_eq!(out2.fired, vec![a], "only a attached so far");
         // The score is the TRACK's — materialized once per beat regardless of how
@@ -3679,6 +4726,7 @@ mod tests {
         // Beat 3: BOTH a and b fire (the beat wakes every attached context); the
         // shared score advances by exactly one, not once per producer.
         let out3 = sched.fire_due(base + Duration::from_secs(3));
+        sched.flush_materializer();
         assert!(
             out3.fired.contains(&a) && out3.fired.contains(&b),
             "both contexts fire on beat 3"
@@ -4745,6 +5793,7 @@ mod tests {
 
         // The scheduler has no dispatcher, so the lifecycle cannot start.
         sched.fire_rotate(&track_id, ctx);
+        sched.flush_materializer();
         assert_eq!(sched.track_of(ctx), Some(track_id.clone()), "the context is attached again");
         assert_eq!(sched.transport_env(ctx)["KJ_PULSE"], "1", "with the pulse it had");
     }
@@ -4768,6 +5817,7 @@ mod tests {
             sched.attach(b.clone(), ctx, attachment, policy).unwrap();
             sched.detach(&b, ctx);
             sched.fire_rotate(&b, ctx);
+            sched.flush_materializer();
             assert_eq!(sched.track_of(ctx), Some(b.clone()), "the context returns to the track that fired");
         }
     }
@@ -4784,6 +5834,7 @@ mod tests {
         sched.detach(&track_id, ctx);
         db.lock().archive_context(ctx).unwrap();
         sched.fire_rotate(&track_id, ctx);
+        sched.flush_materializer();
         assert!(sched.track_of(ctx).is_none(), "an archived context is not attached again");
     }
 
@@ -4821,7 +5872,7 @@ mod tests {
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::new("bass").unwrap();
         sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = super::BeatIngress::with_capacity(64);
         kernel.set_beat_ingress(tx);
         refuse_saves(&path);
 
@@ -4904,7 +5955,7 @@ mod tests {
             let dispatcher = dispatcher_for(&kernel);
             let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
             sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = super::BeatIngress::with_capacity(64);
             kernel.set_beat_ingress(tx);
             let live = tokio::select! {
                 _ = sched.run(rx) => panic!("the scheduler stopped"),
@@ -5018,6 +6069,7 @@ mod tests {
 
         sched.play(&track, base);
         sched.fire_due(base + Duration::from_secs(1));
+        sched.flush_materializer();
 
         // No Error block: a DuplicateBlock collision would surface (or wedge) here.
         let snaps = documents.block_snapshots(score).unwrap();
@@ -5104,16 +6156,19 @@ mod tests {
 
         // Beat 1: the tick-1 cell fails → one Error block drained.
         sched.fire_due(base + Duration::from_secs(1));
+        sched.flush_materializer();
         assert_eq!(errors(&documents).len(), 1, "first failure surfaces one Error block");
 
         // Beat 2: the tick-2 cell fails → a second, distinct Error block.
         sched.fire_due(base + Duration::from_secs(2));
+        sched.flush_materializer();
         assert_eq!(errors(&documents).len(), 2, "second failure surfaces a second Error block");
 
         // Later beats with no new failures must NOT re-drain old events: the
         // failure_water cursor is monotone, so no duplicates.
         for i in 3..=6 {
             sched.fire_due(base + Duration::from_secs(i));
+            sched.flush_materializer();
         }
         assert_eq!(
             errors(&documents).len(),
@@ -5151,13 +6206,17 @@ mod tests {
         let base = Instant::now();
         scheduler.play(&track, base);
         scheduler.fire_due(base + Duration::from_secs(1));
+        scheduler.flush_materializer();
         assert_eq!(scheduler.tracks[&track].failure_water, 0, "failed insert retains feedback");
         assert!(!documents.block_snapshots(attached).unwrap().iter().any(|b| b.kind == BlockKind::Error),
             "an unavailable origin must not retarget feedback to an attached sibling");
         documents.create_document(source.context_id, DocumentKind::Conversation, None).unwrap();
         documents.insert_from_snapshot_as(source.context_id, BlockSnapshotBuilder::new(source, BlockKind::Text)
             .role(BlockRole::User).content("original seed").build(), None, Some(source.principal_id)).unwrap();
-        for beat in 2..=6 { scheduler.fire_due(base + Duration::from_secs(beat)); }
+        for beat in 2..=6 {
+            scheduler.fire_due(base + Duration::from_secs(beat));
+            scheduler.flush_materializer();
+        }
         assert_eq!(scheduler.tracks[&track].failure_water, 1);
         let errors: Vec<_> = documents.block_snapshots(source.context_id).unwrap().into_iter()
             .filter(|block| block.kind == BlockKind::Error).collect();
@@ -5177,9 +6236,13 @@ mod tests {
         scheduler.attach(track.clone(), context, slow_attachment(), slow_policy()).unwrap();
         scheduler.play(&track, base);
         scheduler.fire_due(base + Duration::from_secs(1));
+        scheduler.flush_materializer();
         assert_eq!(scheduler.tracks[&track].failure_water, 0, "missing anchor retains delivery");
         let anchor = insert_player_abc(&documents, context, PrincipalId::new(), "X:1\nK:C\nCDEF|\n");
-        for beat in 2..=4 { scheduler.fire_due(base + Duration::from_secs(beat)); }
+        for beat in 2..=4 {
+            scheduler.fire_due(base + Duration::from_secs(beat));
+            scheduler.flush_materializer();
+        }
         assert_eq!(scheduler.tracks[&track].failure_water, 1);
         let errors: Vec<_> = documents.block_snapshots(context).unwrap().into_iter()
             .filter(|block| block.kind == kaijutsu_types::BlockKind::Error).collect();
@@ -5228,6 +6291,7 @@ mod tests {
         let base = Instant::now();
         scheduler.play(&track, base);
         scheduler.fire_due(base + Duration::from_secs(1));
+        scheduler.flush_materializer();
         assert_eq!(scheduler.tracks[&track].failure_water, 0, "the head failure is still pending");
         assert!(errors_in(attached).is_empty(), "a later failure waits behind the pending head");
 
@@ -5236,6 +6300,7 @@ mod tests {
             pulses += 1;
             assert!(pulses <= 4 * u64::from(FAILURE_FEEDBACK_PULSE_BUDGET), "the stuck failure never moved");
             scheduler.fire_due(base + Duration::from_secs(pulses));
+            scheduler.flush_materializer();
         }
         assert!(pulses >= u64::from(FAILURE_FEEDBACK_PULSE_BUDGET),
             "the stuck failure moved after {pulses} pulses, before the budget");
@@ -5246,7 +6311,10 @@ mod tests {
         assert!(detail.contains("sourced-failure") && detail.contains(&missing.context_id.to_string()),
             "the lost+found entry names the resolver and the missing target: {detail}");
 
-        for beat in 1..=3 { scheduler.fire_due(base + Duration::from_secs(pulses + beat)); }
+        for beat in 1..=3 {
+            scheduler.fire_due(base + Duration::from_secs(pulses + beat));
+            scheduler.flush_materializer();
+        }
         assert_eq!(scheduler.tracks[&track].failure_water, 2, "the later failure delivers");
         let delivered = errors_in(attached);
         assert_eq!(delivered.len(), 1);
@@ -5301,8 +6369,6 @@ mod tests {
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
-        sched.attach(track.clone(), a, slow_attachment(), slow_policy()).unwrap();
-        sched.attach(track.clone(), b, slow_attachment(), slow_policy()).unwrap();
         for (context, performer) in [(a, pa), (b, pb)] {
             let db = kernel.kernel_db().lock();
             let workspace = db.get_or_create_default_workspace(performer).unwrap();
@@ -5317,6 +6383,8 @@ mod tests {
             }, workspace).unwrap();
             db.update_performer(context, Some(performer)).unwrap();
         }
+        sched.attach(track.clone(), a, slow_attachment(), slow_policy()).unwrap();
+        sched.attach(track.clone(), b, slow_attachment(), slow_policy()).unwrap();
         sched.play(&track, base);
 
         let errors = |ctx: ContextId| -> usize {
@@ -5329,7 +6397,9 @@ mod tests {
         };
 
         sched.fire_due(base + Duration::from_secs(1)); // pa's cell fails
+        sched.flush_materializer();
         sched.fire_due(base + Duration::from_secs(2)); // pb's cell fails
+        sched.flush_materializer();
 
         assert_eq!(errors(a), 1, "producer a's failure surfaces in a's conversation");
         assert_eq!(errors(b), 1, "producer b's failure surfaces in b's conversation — not a's");
@@ -5412,6 +6482,7 @@ mod tests {
         // fails to derive every beat (Retry, no Error block yet).
         for i in 1..MATERIALIZE_RETRY_BUDGET as u64 {
             sched.fire_due(base + Duration::from_secs(i));
+            sched.flush_materializer();
             assert_eq!(
                 errors(&documents),
                 0,
@@ -5421,6 +6492,7 @@ mod tests {
 
         // The budget-th failure trips SkipPoison → exactly one Error block.
         sched.fire_due(base + Duration::from_secs(MATERIALIZE_RETRY_BUDGET as u64));
+        sched.flush_materializer();
         assert_eq!(
             errors(&documents),
             1,
@@ -5431,6 +6503,7 @@ mod tests {
         // duplicate poison Error block.
         for i in (MATERIALIZE_RETRY_BUDGET as u64 + 1)..(MATERIALIZE_RETRY_BUDGET as u64 + 5) {
             sched.fire_due(base + Duration::from_secs(i));
+            sched.flush_materializer();
         }
         assert_eq!(
             errors(&documents),
@@ -5583,12 +6656,14 @@ mod tests {
         sched.play(&bass, base);
 
         sched.fire_due(base + Duration::from_secs(1));
+        sched.flush_materializer();
         assert_eq!(contents(&documents, score_a).len(), 1);
         assert_eq!(contents(&documents, score_b).len(), 1);
 
         // Stop only the solo track; the bass track is a separate clock domain.
         sched.stop(&solo);
         let out = sched.fire_due(base + Duration::from_secs(2));
+        sched.flush_materializer();
         assert_eq!(out.fired, vec![b], "only the bass track still beats");
         assert_eq!(contents(&documents, score_a).len(), 1, "solo frozen");
         assert_eq!(contents(&documents, score_b).len(), 2, "bass kept beating");
@@ -5639,6 +6714,7 @@ mod tests {
         let score = sched.score_context(&track_id);
         sched.play(&track_id, base);
         sched.fire_due(base + Duration::from_secs(1)); // beat 1 → re-pushes at +2 (gen 1)
+        sched.flush_materializer();
         assert_eq!(contents(&documents, score).len(), 1);
 
         // stop + play WITHIN the same period, before the re-pushed (gen 1) entry pops.
@@ -5648,6 +6724,7 @@ mod tests {
         // At +2 BOTH the stale gen-1 re-push and the fresh gen-2 entry are due; only the
         // current generation processes.
         let out = sched.fire_due(base + Duration::from_secs(2));
+        sched.flush_materializer();
         assert_eq!(out.fired, vec![ctx], "exactly one beat, not two (generation token)");
         assert_eq!(contents(&documents, score).len(), 2, "playhead advanced once: +beat-2");
     }
@@ -6034,5 +7111,622 @@ mod tests {
             logged.contains(&ctx.short().to_string()) && logged.contains("banto-watch"),
             "the read error was dropped; logged: {logged}"
         );
+    }
+
+    /// Verifies that a track's tick path (`fire_due` + `transport_env` + `fire_tick`)
+    /// completes without stalling when `KernelDb` mutex is held on another thread,
+    /// with a real dispatcher wired so `reserve_runtime_slot()` and
+    /// `submit_reserved_rc_lifecycle()` execute, and that the tick runs once unlocked.
+    #[test]
+    fn beat_scheduler_tick_does_not_stall_when_kernel_db_is_locked() {
+        run_lifecycle_test(|| async {
+            let (mut sched, kernel, ctx) = lifecycle_scheduler(
+                "offload-tick",
+                "tick",
+                "kj block create --role system --kind text --content offload-tick-ran",
+            )
+            .await;
+            kernel.kernel_db().lock().seed_test_root_console().unwrap();
+            let track = TrackId::new("offload").unwrap();
+            arm_track_with_markers(&kernel, &track, 1);
+
+            let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 16 };
+            let att = Attachment { wakeup: Cadence::new(1), rotate: None, ooda_armed: true, pulse: 0 };
+            sched.attach(track.clone(), ctx, att, policy).unwrap();
+            let base = Instant::now();
+            sched.play(&track, base);
+
+            let db = kernel.kernel_db().clone();
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let db_holder = std::thread::spawn(move || {
+                let _guard = db.lock();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            });
+            locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let tick_thread = std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let outcome = sched.fire_due(base + Duration::from_secs(1));
+                assert_eq!(outcome.ooda_due, vec![ctx]);
+                let _env = sched.transport_env(ctx);
+                for c in outcome.ooda_due {
+                    sched.fire_tick(c);
+                }
+                let _ = done_tx.send(started.elapsed());
+            });
+
+            let wait_res = done_rx.recv_timeout(Duration::from_millis(200));
+            let _ = release_tx.send(());
+            let _ = db_holder.join();
+            let _ = tick_thread.join();
+
+            let elapsed = wait_res.expect(
+                "beat-scheduler tick stalled >200ms while KernelDb mutex was held on another thread",
+            );
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "tick took {elapsed:?} while KernelDb was held (expected <100ms)"
+            );
+
+            wait_for_lifecycle_marker(&kernel, ctx, "offload-tick-ran").await;
+            kernel.shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// Verifies that a rotate horizon beat (`rotate: Some(Cadence::new(1))`)
+    /// completes without stalling when `KernelDb` mutex is held on another thread
+    /// (both the detach persistence and the rotate lifecycle submission/fallback),
+    /// and that the rotate lifecycle runs once `KernelDb` unlocks.
+    #[test]
+    fn beat_scheduler_rotate_tick_does_not_stall_when_kernel_db_is_locked() {
+        run_lifecycle_test(|| async {
+            let (mut sched, kernel, ctx) = lifecycle_scheduler(
+                "offload-rotate",
+                "rotate",
+                "kj block create --role system --kind text --content offload-rotate-ran",
+            )
+            .await;
+            kernel.kernel_db().lock().seed_test_root_console().unwrap();
+            let track = TrackId::new("offload-rot").unwrap();
+            arm_track_with_markers(&kernel, &track, 1);
+
+            let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 1 };
+            let att = Attachment {
+                wakeup: Cadence::new(1),
+                rotate: Some(Cadence::new(1)),
+                ooda_armed: true,
+                pulse: 0,
+            };
+            sched.attach(track.clone(), ctx, att, policy).unwrap();
+            let base = Instant::now();
+            sched.play(&track, base);
+
+            let db = kernel.kernel_db().clone();
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let db_holder = std::thread::spawn(move || {
+                let _guard = db.lock();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            });
+            locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+            let track_expected = track.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let tick_thread = std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let outcome = sched.fire_due(base + Duration::from_secs(1));
+                assert_eq!(outcome.rotate_due, vec![(track_expected, ctx)]);
+                for (t, c) in outcome.rotate_due {
+                    sched.fire_rotate(&t, c);
+                }
+                let _ = done_tx.send(started.elapsed());
+            });
+
+            let wait_res = done_rx.recv_timeout(Duration::from_millis(200));
+            let _ = release_tx.send(());
+            let _ = db_holder.join();
+            let _ = tick_thread.join();
+
+            let elapsed = wait_res.expect(
+                "beat-scheduler rotate tick stalled >200ms while KernelDb mutex was held",
+            );
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "rotate tick took {elapsed:?} while KernelDb was held (expected <100ms)"
+            );
+
+            wait_for_lifecycle_marker(&kernel, ctx, "offload-rotate-ran").await;
+            kernel.shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// Verifies that `LaggingPastRetention` recovers loudly (fast-forwarding the
+    /// cursor and surfacing an Error block) instead of wedging materialization.
+    #[tokio::test]
+    async fn materialize_track_recovers_from_lagging_past_retention_and_surfaces_error() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let track = TrackId::new("gap-recover").unwrap();
+
+        let clock = TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        };
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 16 };
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        let score = sched.score_context(&track);
+        let tl = kernel.track_timeline(&track).unwrap();
+        {
+            let mut g = tl.lock();
+            *g = std::mem::replace(&mut *g, kaijutsu_hyoushigi::Timeline::new(clock))
+                .with_retention(2, 2);
+            struct FixedAbc;
+            impl Resolver for FixedAbc {
+                fn id(&self) -> ResolverId { ResolverId::new("fixed_abc") }
+                fn estimate_cost(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> Duration { Duration::ZERO }
+                fn compute_basis(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> ContextHash { ContextHash::of(b"ok") }
+                fn resolve(&self, p: &serde_json::Value, _: &dyn ResolverCtx) -> kaijutsu_hyoushigi::ResolveFuture {
+                    let abc = p["abc"].as_str().unwrap().to_string();
+                    Box::pin(std::future::ready(Ok(Resolution::new(abc.into_bytes(), super::ABC_MIME))))
+                }
+            }
+            g.register_resolver(Box::new(FixedAbc));
+            for beat in 1..=4 {
+                g.schedule(Cell::deferred_on(
+                    Span::instant(Tick::new(beat)),
+                    Recipe {
+                        resolver: ResolverId::new("fixed_abc"),
+                        params: serde_json::json!({ "abc": format!("X:{beat}\nK:C\nCDEF|\n") }),
+                        query: ContextQuery::default(),
+                        fallback: Fallback::Skip,
+                    },
+                    track.clone(),
+                    PrincipalId::beat(),
+                ))
+                .unwrap();
+            }
+            // Commit 4 cells without acking (pending = 4 > retention = 2 -> LaggingPastRetention).
+            for beat in 1..=4 {
+                g.advance_to(Tick::new(beat));
+            }
+            assert_eq!(g.committed_len(), 4);
+        }
+
+        let base = Instant::now();
+        sched.play(&track, base);
+
+        // Next beat triggers materialize_track, which must recover from LaggingPastRetention,
+        // surface an Error block, and materialize the retained tail (cells 2 and 3).
+        sched.fire_due(base + Duration::from_secs(1));
+        sched.flush_materializer();
+
+        let blocks = documents.block_snapshots(score).unwrap();
+        assert!(
+            blocks.iter().any(|b| b.kind == BlockKind::Error && b.content.contains("retention")),
+            "expected gap recovery Error block in score, got: {blocks:?}"
+        );
+        let abc_blocks: Vec<_> = blocks
+            .iter()
+            .filter(|b| b.content_type == ContentType::Abc)
+            .collect();
+        assert_eq!(abc_blocks.len(), 2, "retained cells 2 and 3 must materialize after recovery");
+        assert!(abc_blocks.iter().any(|b| b.content.contains("X:3")));
+        assert!(abc_blocks.iter().any(|b| b.content.contains("X:4")));
+    }
+
+    /// Verifies that same-beat `$HEARD` sees newly committed ABC phrases
+    /// immediately after `fire_due` (before `flush_materializer` completes),
+    /// and that worker completion does not duplicate them.
+    #[tokio::test]
+    async fn same_beat_heard_sees_newly_committed_abc_before_worker_flush() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let track = TrackId::new("same-beat-heard").unwrap();
+        let clock = TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        };
+        let tl = kernel.arm_track_timeline(track.clone(), clock, Tick::ZERO);
+        {
+            let mut g = tl.lock();
+            struct OnceAbc;
+            impl Resolver for OnceAbc {
+                fn id(&self) -> ResolverId { ResolverId::new("once_abc") }
+                fn estimate_cost(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> Duration { Duration::ZERO }
+                fn compute_basis(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> ContextHash { ContextHash::of(b"ok") }
+                fn resolve(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> kaijutsu_hyoushigi::ResolveFuture {
+                    Box::pin(std::future::ready(Ok(Resolution::new(
+                        b"X:1\nK:C\nCDEF|\n".to_vec(),
+                        super::ABC_MIME,
+                    ))))
+                }
+            }
+            g.register_resolver(Box::new(OnceAbc));
+            g.schedule(Cell::deferred_on(
+                Span::instant(Tick::new(1)),
+                Recipe {
+                    resolver: ResolverId::new("once_abc"),
+                    params: serde_json::Value::Null,
+                    query: ContextQuery::default(),
+                    fallback: Fallback::Skip,
+                },
+                track.clone(),
+                PrincipalId::beat(),
+            ))
+            .unwrap();
+        }
+
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 16 };
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        let base = Instant::now();
+        sched.play(&track, base);
+
+        // Fire beat 1 WITHOUT calling flush_materializer: `$HEARD` must already contain X:1.
+        sched.fire_due(base + Duration::from_secs(1));
+        let before_flush: Vec<serde_json::Value> =
+            serde_json::from_str(&sched.transport_env(ctx)["KJ_HEARD"]).unwrap();
+        assert_eq!(before_flush.len(), 1, "same-beat $HEARD must see X:1 immediately");
+        assert_eq!(before_flush[0]["abc"], "X:1\nK:C\nCDEF|\n");
+
+        // After worker flush, X:1 must NOT be duplicated.
+        sched.flush_materializer();
+        let after_flush: Vec<serde_json::Value> =
+            serde_json::from_str(&sched.transport_env(ctx)["KJ_HEARD"]).unwrap();
+        assert_eq!(after_flush.len(), 1, "worker completion must not duplicate eager $HEARD entry");
+    }
+
+    #[tokio::test]
+    async fn beat_scheduler_run_joins_materializer_on_shutdown() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let (tx, rx) = super::BeatIngress::with_capacity(8);
+        let sched = BeatScheduler::new(kernel, documents);
+        let run_task = tokio::spawn(sched.run(rx));
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("scheduler exits promptly when ingress closes")
+            .expect("scheduler task joins cleanly");
+    }
+
+    #[test]
+    fn heard_ring_caps_at_eight_phrases_in_commit_order() {
+        let mut ring = super::HeardRing::new();
+        for i in 1..=12i64 {
+            ring.push(super::HeardEntry {
+                tick: (i / 2) * 16, // intentional ties to assert commit-order preservation
+                track: "bass".into(),
+                abc: format!("p{i}"),
+            });
+        }
+        assert_eq!(ring.len(), super::HEARD_RING_CAPACITY, "ring must cap at 8 phrases");
+        let abcs: Vec<String> = ring.as_slice().into_iter().map(|e| e.abc).collect();
+        assert_eq!(
+            abcs,
+            vec!["p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12"],
+            "oldest phrases must drop first, preserving commit order"
+        );
+    }
+
+    #[test]
+    fn bounded_beat_ingress_reports_backpressure_when_full() {
+        let (tx, _rx) = super::BeatIngress::with_capacity(2);
+        let mk_req = || kaijutsu_kernel::hyoushigi::BeatRequest::Command {
+            command: kaijutsu_kernel::hyoushigi::BeatCommand::Play(TrackId::solo()),
+            reply: None,
+        };
+        assert_eq!(tx.try_send(mk_req()), Ok(()));
+        assert_eq!(tx.try_send(mk_req()), Ok(()));
+        assert_eq!(
+            tx.try_send(mk_req()),
+            Err(super::BeatIngressError::Full),
+            "ingress must reject with Full instead of growing unbounded"
+        );
+        assert_eq!(tx.backpressure_drops(), 1, "backpressure drop metric must increment");
+    }
+
+    #[tokio::test]
+    async fn stale_persist_track_is_skipped_after_pause_and_delete() {
+        let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let track = TrackId::new("persist-gen").unwrap();
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 16 };
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        sched.play(&track, Instant::now());
+
+        // Capture a stale playing snapshot + generation BEFORE pause().
+        let (stale_row, stale_period) = sched.persisted_track_snapshot(&track).unwrap();
+        let (stale_gen, current_persist_gen) = {
+            let t = &sched.tracks[&track];
+            (t.persist_gen.load(std::sync::atomic::Ordering::Acquire), t.persist_gen.clone())
+        };
+        assert!(stale_row.playing);
+
+        // Synchronous pause() bumps persist_gen and persists playing = false.
+        sched.pause(&track);
+        assert!(!db.lock().get_track(track.as_str()).unwrap().unwrap().playing);
+
+        // Deliver the stale PersistTrack job; worker must skip it before writing to DB.
+        sched
+            .materializer_tx
+            .as_ref()
+            .unwrap()
+            .send(super::WorkerJob::PersistTrack {
+                track_id: track.clone(),
+                persist_gen: stale_gen,
+                current_persist_gen: current_persist_gen.clone(),
+                row: stale_row.clone(),
+                period: stale_period,
+            })
+            .unwrap();
+        sched.flush_materializer();
+        assert!(
+            !db.lock().get_track(track.as_str()).unwrap().unwrap().playing,
+            "stale PersistTrack must not overwrite a newer pause"
+        );
+
+        // Now delete the track and send another stale PersistTrack with pre-delete gen.
+        let pre_delete_gen = current_persist_gen.load(std::sync::atomic::Ordering::Acquire);
+        sched.delete(&track).unwrap();
+        assert!(db.lock().get_track(track.as_str()).unwrap().is_none());
+        sched
+            .materializer_tx
+            .as_ref()
+            .unwrap()
+            .send(super::WorkerJob::PersistTrack {
+                track_id: track.clone(),
+                persist_gen: pre_delete_gen,
+                current_persist_gen,
+                row: stale_row,
+                period: stale_period,
+            })
+            .unwrap();
+        sched.flush_materializer();
+        assert!(
+            db.lock().get_track(track.as_str()).unwrap().is_none(),
+            "stale PersistTrack must not resurrect a deleted track"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_materialization_completion_is_dropped_after_delete_and_rearm() {
+        let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
+        let mut sub = kernel.block_flows().subscribe("block.render_cue");
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let track = TrackId::new("rearm-gen").unwrap();
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 16 };
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        sched.play(&track, Instant::now());
+        let old_score = sched.score_context(&track);
+        let old_gen = sched.tracks[&track].track_gen;
+        let old_play_gen = sched.tracks[&track].play_gen;
+        let old_tl = kernel.track_timeline(&track).unwrap();
+
+        // Delete, archive old score label, and re-arm the same track name -> strictly newer track_gen and Timeline.
+        sched.delete(&track).unwrap();
+        db.lock().archive_context(old_score).unwrap();
+        let _ = kernel.drift().write().rename(old_score, None);
+        while sub.try_recv().is_some() {}
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        sched.play(&track, Instant::now());
+        assert_ne!(sched.tracks[&track].track_gen, old_gen);
+
+        sched.apply_worker_completion(super::WorkerCompletion::Materialized {
+            track_id: track.clone(),
+            track_gen: old_gen,
+            play_gen: old_play_gen,
+            timeline: old_tl,
+            cursor: kaijutsu_kernel::hyoushigi::MaterializeCursor {
+                high_water: 99,
+                artifacts_done: 0,
+                source_block_id: None,
+            },
+            materialize_failures: 2,
+            heard_phrases: vec![(0, Tick::new(1), track.clone(), "X:1\nK:C\nC|\n".into())],
+            prepared_cues: vec![kaijutsu_kernel::hyoushigi::PreparedRenderCue {
+                index: 0,
+                track: track.clone(),
+                mime: super::ABC_MIME.into(),
+                bytes: b"X:1\nK:C\nC|\n".to_vec(),
+                start: Tick::new(1),
+            }],
+        });
+
+        assert_eq!(sched.tracks[&track].cursor.high_water, 0, "stale cursor must be ignored");
+        assert_eq!(sched.tracks[&track].materialize_failures, 0);
+        assert_eq!(sched.tracks[&track].heard.len(), 0, "stale heard phrase must be ignored");
+        assert!(sub.try_recv().is_none(), "stale cue from deleted track must not publish");
+    }
+
+    #[tokio::test]
+    async fn explicit_detach_invalidates_inflight_rotate_fallback_reattach() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let mut sched = BeatScheduler::new(kernel, documents);
+        let track = TrackId::new("detach-gen").unwrap();
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 1 };
+        let att = Attachment {
+            wakeup: Cadence::new(1),
+            rotate: Some(Cadence::new(1)),
+            ooda_armed: true,
+            pulse: 0,
+        };
+        sched.attach(track.clone(), ctx, att, policy).unwrap();
+        let track_gen = sched.tracks[&track].track_gen;
+        let pre_detach_gen = sched.current_attach_gen(ctx);
+        let base = Instant::now();
+        sched.play(&track, base);
+        let out = sched.fire_due(base + Duration::from_secs(1));
+        assert_eq!(out.rotate_due, vec![(track.clone(), ctx)]);
+
+        // Explicit detach bumps attach_gen before the in-flight fallback completion returns.
+        sched.detach(&track, ctx);
+        sched.apply_worker_completion(super::WorkerCompletion::RotateFallbackReattach {
+            track_id: track,
+            track_gen,
+            context_id: ctx,
+            attach_gen: pre_detach_gen,
+            attachment: att,
+            performer: None,
+        });
+        assert!(
+            sched.track_of(ctx).is_none(),
+            "explicit detach must invalidate in-flight RotateFallbackReattach"
+        );
+    }
+
+    #[tokio::test]
+    async fn play_gen_blocks_stale_lookahead_cues_after_pause() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let mut sub = kernel.block_flows().subscribe("block.render_cue");
+        let mut sched = BeatScheduler::new(kernel.clone(), documents);
+        let track = TrackId::new("play-gen").unwrap();
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 16 };
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        sched.play(&track, Instant::now());
+
+        let track_gen = sched.tracks[&track].track_gen;
+        let old_play_gen = sched.tracks[&track].play_gen;
+        let tl = kernel.track_timeline(&track).unwrap();
+
+        // Pause flushes cues and bumps play_gen.
+        sched.pause(&track);
+        let flush = sub.try_recv().expect("pause emits flush cue");
+        assert!(matches!(
+            flush.payload,
+            BlockFlow::RenderCue { ref cue, .. } if cue.mime == kaijutsu_audio::RENDER_FLUSH_MIME
+        ));
+
+        // Completion from before pause lands: cursor advances, cue is suppressed.
+        sched.apply_worker_completion(super::WorkerCompletion::Materialized {
+            track_id: track.clone(),
+            track_gen,
+            play_gen: old_play_gen,
+            timeline: tl.clone(),
+            cursor: kaijutsu_kernel::hyoushigi::MaterializeCursor {
+                high_water: 1,
+                artifacts_done: 0,
+                source_block_id: None,
+            },
+            materialize_failures: 0,
+            heard_phrases: Vec::new(),
+            prepared_cues: vec![kaijutsu_kernel::hyoushigi::PreparedRenderCue {
+                index: 0,
+                track: track.clone(),
+                mime: super::ABC_MIME.into(),
+                bytes: b"X:1\nK:C\nC|\n".to_vec(),
+                start: Tick::new(2),
+            }],
+        });
+        assert_eq!(sched.tracks[&track].cursor.high_water, 1, "durable cursor must still advance");
+        assert!(sub.try_recv().is_none(), "paused track must not publish stale lookahead cue");
+
+        // Even after resuming with a new play_gen, an older play_gen completion is still suppressed.
+        sched.play(&track, Instant::now());
+        sched.apply_worker_completion(super::WorkerCompletion::Materialized {
+            track_id: track.clone(),
+            track_gen,
+            play_gen: old_play_gen,
+            timeline: tl,
+            cursor: kaijutsu_kernel::hyoushigi::MaterializeCursor {
+                high_water: 2,
+                artifacts_done: 0,
+                source_block_id: None,
+            },
+            materialize_failures: 0,
+            heard_phrases: Vec::new(),
+            prepared_cues: vec![kaijutsu_kernel::hyoushigi::PreparedRenderCue {
+                index: 1,
+                track: track.clone(),
+                mime: super::ABC_MIME.into(),
+                bytes: b"X:2\nK:C\nD|\n".to_vec(),
+                start: Tick::new(3),
+            }],
+        });
+        assert_eq!(sched.tracks[&track].cursor.high_water, 2);
+        assert!(sub.try_recv().is_none(), "stale play_gen cue must stay suppressed after resume");
+    }
+
+    #[tokio::test]
+    async fn beat_shutdown_token_joins_materializer_while_kernel_retains_ingress() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let (tx, rx) = super::BeatIngress::with_capacity(8);
+        // Kernel retains `tx`, so dropping nothing would otherwise keep `rx` open.
+        assert!(kernel.set_beat_ingress(tx));
+        let sched = BeatScheduler::new(kernel.clone(), documents);
+        let run_task = tokio::spawn(sched.run(rx));
+
+        kernel.stop_beat_scheduler();
+        tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("stop_beat_scheduler must terminate run() even while Kernel holds beat_ingress")
+            .expect("scheduler task joins cleanly");
+    }
+
+    #[tokio::test]
+    async fn same_beat_heard_updates_even_while_prior_materialization_is_in_flight() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let track = TrackId::new("inflight-heard").unwrap();
+        let clock = TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        };
+        let tl = kernel.arm_track_timeline(track.clone(), clock, Tick::ZERO);
+        {
+            let mut g = tl.lock();
+            struct AbcCell;
+            impl Resolver for AbcCell {
+                fn id(&self) -> ResolverId { ResolverId::new("abc_cell") }
+                fn estimate_cost(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> Duration { Duration::ZERO }
+                fn compute_basis(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> ContextHash { ContextHash::of(b"ok") }
+                fn resolve(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> kaijutsu_hyoushigi::ResolveFuture {
+                    Box::pin(std::future::ready(Ok(Resolution::new(
+                        b"X:1\nK:C\nEFGA|\n".to_vec(),
+                        super::ABC_MIME,
+                    ))))
+                }
+            }
+            g.register_resolver(Box::new(AbcCell));
+            g.schedule(Cell::deferred_on(
+                Span::instant(Tick::new(1)),
+                Recipe {
+                    resolver: ResolverId::new("abc_cell"),
+                    params: serde_json::Value::Null,
+                    query: ContextQuery::default(),
+                    fallback: Fallback::Skip,
+                },
+                track.clone(),
+                PrincipalId::beat(),
+            ))
+            .unwrap();
+        }
+        let mut sched = BeatScheduler::new(kernel, documents);
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 16 };
+        sched.attach(track.clone(), ctx, slow_attachment(), policy).unwrap();
+        let base = Instant::now();
+        sched.play(&track, base);
+        // Simulate a prior materialization batch still in flight.
+        sched.tracks.get_mut(&track).unwrap().materializing = true;
+
+        sched.fire_due(base + Duration::from_secs(1));
+        let heard: Vec<serde_json::Value> =
+            serde_json::from_str(&sched.transport_env(ctx)["KJ_HEARD"]).unwrap();
+        assert_eq!(heard.len(), 1, "$HEARD must update even while materializing == true");
+        assert_eq!(heard[0]["abc"], "X:1\nK:C\nEFGA|\n");
     }
 }

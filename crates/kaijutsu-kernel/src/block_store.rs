@@ -3754,6 +3754,18 @@ impl BlockStore {
         Ok(entry.doc.get_block_snapshot(block_id))
     }
 
+    /// Read one block snapshot only if `context_id` is already resident in memory,
+    /// never triggering `ensure_loaded` or SQLite I/O. Intended for latency-sensitive
+    /// callers (such as timeline basis validation on the beat thread).
+    pub fn get_block_snapshot_if_loaded(
+        &self,
+        context_id: ContextId,
+        block_id: &BlockId,
+    ) -> Option<BlockSnapshot> {
+        let entry = self.get(context_id)?;
+        entry.doc.get_block_snapshot(block_id)
+    }
+
     /// Get multiple block snapshots by ID. Missing blocks are silently skipped.
     pub fn get_blocks_by_ids(
         &self,

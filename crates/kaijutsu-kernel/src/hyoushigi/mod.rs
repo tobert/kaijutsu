@@ -10,9 +10,7 @@ use std::time::Duration;
 use kaijutsu_abc::ParseMode;
 use kaijutsu_audio::{Clip, CuePayload, RenderCue, CLIP_MIME, PREPARE_MIME};
 use kaijutsu_cas::{ContentHash, ContentStore, FileStore};
-use kaijutsu_hyoushigi::{
-    ContextQuery, Fallback, Recipe, TickDelta, Timeline,
-};
+use kaijutsu_hyoushigi::{ContextQuery, Fallback, Recipe, TickDelta, Timeline};
 use kaijutsu_types::{
     BlockId, BlockKind, BlockSnapshotBuilder, ContentType, ContextId, PrincipalId, Role, TrackId,
 };
@@ -25,7 +23,10 @@ use resolver::CasCommitResolver;
 use crate::flows::BlockFlow;
 
 // Re-exported for `kaijutsu-server`'s beat scheduler.
-pub use kaijutsu_hyoushigi::{Body, Cell, ContentRef, ResolverId, Span, TickClock, WorkStatus};
+pub use kaijutsu_hyoushigi::{
+    Body, Cell, CommittedCellSnapshot, ContentRef, FailureEvent, MaterializeAck, ResolverId, Span,
+    TickClock, TimelineGapError, WorkStatus,
+};
 
 use crate::block_store::SharedBlockStore;
 use crate::kernel::Kernel;
@@ -212,9 +213,95 @@ pub enum BeatRequest {
     },
 }
 
+impl BeatRequest {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            BeatRequest::Command { .. } => "command",
+            BeatRequest::Snapshot { .. } => "snapshot",
+            BeatRequest::ClockEstimate { .. } => "clock_estimate",
+            BeatRequest::CommitCapture { .. } => "commit_capture",
+        }
+    }
+}
+
 impl From<BeatCommand> for BeatRequest {
     fn from(command: BeatCommand) -> Self {
         BeatRequest::Command { command, reply: None }
+    }
+}
+
+/// Bounded command ingress capacity for the beat scheduler.
+pub const BEAT_INGRESS_CAPACITY: usize = 256;
+
+/// Error returned when a bounded [`BeatIngress`] cannot accept a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeatIngressError {
+    Full,
+    Closed,
+}
+
+/// Error returned when [`Kernel`](crate::Kernel) cannot submit a request to the
+/// beat scheduler, distinguishing an unwired scheduler from backpressure or shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BeatSendError {
+    #[error("no beat scheduler is active")]
+    NotWired,
+    #[error("beat scheduler ingress queue is full")]
+    Full,
+    #[error("beat scheduler ingress channel is closed")]
+    Closed,
+}
+
+impl From<BeatIngressError> for BeatSendError {
+    fn from(err: BeatIngressError) -> Self {
+        match err {
+            BeatIngressError::Full => BeatSendError::Full,
+            BeatIngressError::Closed => BeatSendError::Closed,
+        }
+    }
+}
+
+/// Bounded [`BeatRequest`] ingress carrying an explicit backpressure counter.
+#[derive(Clone)]
+pub struct BeatIngress {
+    tx: tokio::sync::mpsc::Sender<BeatRequest>,
+    backpressure_drops: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl BeatIngress {
+    pub fn with_capacity(capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<BeatRequest>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+        (
+            Self {
+                tx,
+                backpressure_drops: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            },
+            rx,
+        )
+    }
+
+    pub fn try_send(&self, req: BeatRequest) -> Result<(), BeatIngressError> {
+        let request = req.kind_name();
+        match self.tx.try_send(req) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                self.backpressure_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    request,
+                    drops = self.backpressure_drops(),
+                    "beat ingress queue full; dropping BeatRequest"
+                );
+                Err(BeatIngressError::Full)
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(request, "beat ingress channel closed; dropping BeatRequest");
+                Err(BeatIngressError::Closed)
+            }
+        }
+    }
+
+    pub fn backpressure_drops(&self) -> u64 {
+        self.backpressure_drops.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -307,14 +394,14 @@ fn publish_prepare_cue(kernel: &Kernel, media: ContentHash) {
     });
 }
 
-/// Fast, deterministic projection run at the write barrier under the timeline lock.
+/// Fast, deterministic projection run off the timeline lock during materialization.
 pub trait Deriver: Send + Sync {
     fn source_mime(&self) -> &'static str;
     /// `beat` is the track's beat period, one quarter note.
     fn derive(&self, bytes: &[u8], beat: Duration) -> anyhow::Result<Vec<(Vec<u8>, String)>>;
 }
 
-/// Mime-keyed derivation registry run at the write barrier.
+/// Mime-keyed derivation registry run off the timeline lock during materialization.
 pub struct DeriverRegistry {
     by_mime: HashMap<&'static str, Box<dyn Deriver>>,
 }
@@ -372,60 +459,188 @@ pub struct MaterializeCursor {
     pub source_block_id: Option<BlockId>,
 }
 
-/// Bridge newly-committed timeline cells into `context_id`'s block log:
-/// fetch bytes (RAM-CAS then durable CAS), derive siblings before inserting
-/// anything, store in durable CAS, and insert resumably with `ephemeral = true`
-/// so score blocks don't flood conversation hydration.
-pub fn materialize_committed(
+/// Bounded queue depth for the off-thread beat materializer worker.
+pub const MATERIALIZE_QUEUE_CAPACITY: usize = 64;
+
+/// Bounded warm ring capacity for pre-staged `RenderCue` payloads per track.
+pub const RENDER_CUE_RING_CAPACITY: usize = 64;
+
+/// Off-thread pre-staged cue payload ready for zero-I/O emission on beat tick.
+#[derive(Debug, Clone)]
+pub struct PreparedRenderCue {
+    /// Logical committed cell index this cue originated from.
+    pub index: usize,
+    pub track: TrackId,
+    pub mime: String,
+    /// Already tempo-normalized bytes (no `cas.retrieve` or ABC rewrite on tick).
+    pub bytes: Vec<u8>,
+    pub start: kaijutsu_types::Tick,
+}
+
+/// Bounded warm ring of pre-staged `RenderCue` payloads per track.
+#[derive(Debug)]
+pub struct RenderCueRing {
+    entries: std::collections::VecDeque<PreparedRenderCue>,
+    capacity: usize,
+    dropped: u64,
+}
+
+impl RenderCueRing {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: std::collections::VecDeque::with_capacity(capacity.min(RENDER_CUE_RING_CAPACITY)),
+            capacity: capacity.max(1),
+            dropped: 0,
+        }
+    }
+
+    /// Push a pre-staged cue into the ring, evicting the oldest unsent cue when
+    /// at capacity. Returns `true` if an unsent cue was evicted.
+    pub fn push(&mut self, cue: PreparedRenderCue) -> bool {
+        let evicted = if self.entries.len() >= self.capacity {
+            if let Some(old) = self.entries.pop_front() {
+                self.dropped += 1;
+                tracing::warn!(
+                    track = old.track.as_str(),
+                    index = old.index,
+                    capacity = self.capacity,
+                    dropped = self.dropped,
+                    "render cue ring full; evicting unsent cue"
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        self.entries.push_back(cue);
+        evicted
+    }
+
+    pub fn drain_all(&mut self) -> Vec<PreparedRenderCue> {
+        self.entries.drain(..).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+/// Copy newly committed cell headers and any RAM-CAS bytes under a brief
+/// `timeline.lock()`, releasing the lock immediately before any CAS I/O,
+/// derivation, or `BlockStore`/`KernelDb` access runs.
+pub fn snapshot_committed(
     timeline: &SharedTimeline,
+    from_high_water: usize,
+) -> Result<Vec<CommittedCellSnapshot>, TimelineGapError> {
+    timeline.lock().snapshot_committed_since(from_high_water)
+}
+
+/// Outcome of materializing a batch of committed-cell snapshots off the lock.
+#[derive(Debug, Default)]
+pub struct MaterializeBatchOutcome {
+    pub inserted: Vec<BlockId>,
+    pub acks: Vec<MaterializeAck>,
+    pub prepared_cues: Vec<PreparedRenderCue>,
+    /// Committed ABC phrases `(logical_index, tick, track, abc)` in commit order
+    /// for updating the track's `$HEARD` ring.
+    pub heard_phrases: Vec<(usize, kaijutsu_types::Tick, TrackId, String)>,
+}
+
+/// Error from [`materialize_snapshots`], preserving any ordered acks and cues
+/// produced for whole cells completed before the fault (plus a `Partial` ack
+/// if the failing cell faulted mid-group).
+#[derive(Debug)]
+pub struct MaterializeBatchError {
+    pub outcome: MaterializeBatchOutcome,
+    pub error: anyhow::Error,
+}
+
+/// Materialize committed-cell snapshots into `context_id`'s block log and
+/// durable CAS **without holding `timeline.lock()`**.
+pub fn materialize_snapshots(
+    snapshots: &[CommittedCellSnapshot],
     cas: &FileStore,
     blocks: &SharedBlockStore,
     context_id: ContextId,
     cursor: &mut MaterializeCursor,
     derivers: &DeriverRegistry,
     beat: Duration,
-) -> anyhow::Result<Vec<BlockId>> {
-    let guard = timeline.lock();
-    let committed = guard.committed();
-    let mut inserted = Vec::new();
+) -> Result<MaterializeBatchOutcome, MaterializeBatchError> {
+    let mut outcome = MaterializeBatchOutcome::default();
     let mut after = blocks.last_block_id(context_id);
 
-    while cursor.high_water < committed.len() {
-        let cell = &committed[cursor.high_water];
+    for snap in snapshots {
+        if snap.index < cursor.high_water {
+            continue;
+        }
+        let cell = &snap.cell;
         let Body::Concrete(cref) = &cell.body else {
-            anyhow::bail!(
-                "committed cell at index {} is not concrete — timeline invariant violated",
-                cursor.high_water
-            );
+            return Err(MaterializeBatchError {
+                outcome,
+                error: anyhow::anyhow!(
+                    "committed cell at index {} is not concrete — timeline invariant violated",
+                    snap.index
+                ),
+            });
         };
 
-        let src_bytes = match guard.content_bytes(&cref.hash) {
-            Some(b) => b.to_vec(),
-            None => cas
-                .retrieve(&cref.hash)
-                .map_err(|e| anyhow::anyhow!("materialize: durable CAS read: {e}"))?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "materialize: committed cref {} has no bytes in RAM-CAS or durable CAS — \
-                         corruption, refusing to materialize a dangling-hash block",
-                        cref.hash.as_str()
-                    )
-                })?,
+        let src_bytes = match &snap.cas_bytes {
+            Some(b) => b.clone(),
+            None => match cas.retrieve(&cref.hash) {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    return Err(MaterializeBatchError {
+                        outcome,
+                        error: anyhow::anyhow!(
+                            "materialize: committed cref {} has no bytes in RAM-CAS or durable CAS — \
+                             corruption, refusing to materialize a dangling-hash block",
+                            cref.hash.as_str()
+                        ),
+                    });
+                }
+                Err(e) => {
+                    return Err(MaterializeBatchError {
+                        outcome,
+                        error: anyhow::anyhow!("materialize: durable CAS read: {e}"),
+                    });
+                }
+            },
         };
 
         // Derive before any insert so a failure leaves no half-cell.
         let derived = match derivers.get(&cref.mime) {
-            Some(d) => d.derive(&src_bytes, beat).map_err(|e| {
-                anyhow::anyhow!(
-                    "materialize: deriver for mime {} failed (invariant violation — \
-                     committed content must derive): {e}",
-                    cref.mime
-                )
-            })?,
+            Some(d) => match d.derive(&src_bytes, beat) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(MaterializeBatchError {
+                        outcome,
+                        error: anyhow::anyhow!(
+                            "materialize: deriver for mime {} failed (invariant violation — \
+                             committed content must derive): {e}",
+                            cref.mime
+                        ),
+                    });
+                }
+            },
             None => Vec::new(),
         };
 
-        let stored = cas.store(&src_bytes, &cref.mime)?;
+        let stored = match cas.store(&src_bytes, &cref.mime) {
+            Ok(h) => h,
+            Err(e) => {
+                return Err(MaterializeBatchError { outcome, error: e.into() });
+            }
+        };
         debug_assert_eq!(
             stored, cref.hash,
             "durable CAS hash must match the cell's ContentRef hash"
@@ -433,7 +648,12 @@ pub fn materialize_committed(
         let mut artifacts: Vec<(String, ContentHash)> = Vec::with_capacity(1 + derived.len());
         artifacts.push((cref.mime.clone(), cref.hash.clone()));
         for (bytes, dmime) in derived {
-            let dhash = cas.store(&bytes, &dmime)?;
+            let dhash = match cas.store(&bytes, &dmime) {
+                Ok(h) => h,
+                Err(e) => {
+                    return Err(MaterializeBatchError { outcome, error: e.into() });
+                }
+            };
             artifacts.push((dmime, dhash));
         }
 
@@ -450,15 +670,26 @@ pub fn materialize_committed(
                 continue;
             }
 
-            let block_id = blocks.reserve_block_id(context_id, cell.played_by)?;
+            let block_id = match blocks.reserve_block_id(context_id, cell.played_by) {
+                Ok(id) => id,
+                Err(e) => {
+                    if cursor.artifacts_done > 0 {
+                        outcome.acks.push(MaterializeAck::Partial {
+                            index: snap.index,
+                            artifacts_done: cursor.artifacts_done,
+                        });
+                    }
+                    return Err(MaterializeBatchError { outcome, error: e.into() });
+                }
+            };
             debug_assert_eq!(block_id.principal_id, cell.played_by);
 
             let snapshot = if i == 0 {
-                let mut snap = cell
+                let mut snap_block = cell
                     .materialize(block_id, &src_bytes)
                     .expect("a concrete cell always materializes");
-                snap.ephemeral = true;
-                snap
+                snap_block.ephemeral = true;
+                snap_block
             } else {
                 let parent = src_id.expect("source artifact precedes its siblings");
                 BlockSnapshotBuilder::new(block_id, BlockKind::Text)
@@ -472,28 +703,115 @@ pub fn materialize_committed(
                     .build()
             };
 
-            let id = blocks.insert_from_snapshot_as(
+            let id = match blocks.insert_from_snapshot_as(
                 context_id,
                 snapshot,
                 after.as_ref(),
                 Some(cell.played_by),
-            )?;
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    if cursor.artifacts_done > 0 {
+                        outcome.acks.push(MaterializeAck::Partial {
+                            index: snap.index,
+                            artifacts_done: cursor.artifacts_done,
+                        });
+                    }
+                    return Err(MaterializeBatchError { outcome, error: e.into() });
+                }
+            };
             if i == 0 {
                 src_id = Some(id);
                 // Persist before bumping artifacts_done so a sibling fault resumes with the real source.
                 cursor.source_block_id = Some(id);
             }
             after = Some(id);
-            inserted.push(id);
+            outcome.inserted.push(id);
             cursor.artifacts_done = i + 1;
         }
 
+        // Pre-stage cue bytes (tempo-normalized off-thread) for zero-I/O tick emission.
+        let cue_bytes = match (cref.mime.as_str(), std::str::from_utf8(&src_bytes)) {
+            (kaijutsu_audio::ABC_MIME, Ok(abc)) => {
+                outcome
+                    .heard_phrases
+                    .push((snap.index, cell.span.start, cell.track.clone(), abc.to_string()));
+                kaijutsu_abc::with_default_tempo(abc, beat).into_owned().into_bytes()
+            }
+            _ => src_bytes,
+        };
+        outcome.prepared_cues.push(PreparedRenderCue {
+            index: snap.index,
+            track: cell.track.clone(),
+            mime: cref.mime.clone(),
+            bytes: cue_bytes,
+            start: cell.span.start,
+        });
+
         cursor.artifacts_done = 0;
         cursor.source_block_id = None;
-        cursor.high_water += 1;
+        cursor.high_water = snap.index + 1;
+        outcome.acks.push(MaterializeAck::Complete { index: snap.index });
     }
 
-    Ok(inserted)
+    Ok(outcome)
+}
+
+/// Apply ordered [`MaterializeAck`]s under a brief `timeline.lock()`.
+///
+/// Prefix acks already superseded by hard-ceiling eviction or lagging recovery
+/// (`TimelineGapError::AlreadyAcked`) are skipped so valid suffix acks in the
+/// same batch still release their pins and advance water.
+pub fn apply_materialize_acks(
+    timeline: &SharedTimeline,
+    acks: &[MaterializeAck],
+) -> Result<usize, TimelineGapError> {
+    if acks.is_empty() {
+        return Ok(0);
+    }
+    let mut g = timeline.lock();
+    let mut trimmed = 0;
+    for &ack in acks {
+        match g.ack_materialized(ack) {
+            Ok(n) => trimmed += n,
+            Err(TimelineGapError::AlreadyAcked { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(trimmed)
+}
+
+/// Bridge newly-committed timeline cells into `context_id`'s block log using
+/// snapshot-and-release: holds `timeline.lock()` only to copy headers + RAM-CAS
+/// bytes and to deliver ordered acks afterwards, never during CAS I/O, derive,
+/// or `BlockStore`/`KernelDb` inserts.
+pub fn materialize_committed(
+    timeline: &SharedTimeline,
+    cas: &FileStore,
+    blocks: &SharedBlockStore,
+    context_id: ContextId,
+    cursor: &mut MaterializeCursor,
+    derivers: &DeriverRegistry,
+    beat: Duration,
+) -> anyhow::Result<Vec<BlockId>> {
+    let snapshots = snapshot_committed(timeline, cursor.high_water)
+        .map_err(|e| anyhow::anyhow!("materialize snapshot: {e}"))?;
+    if snapshots.is_empty() {
+        return Ok(Vec::new());
+    }
+    match materialize_snapshots(&snapshots, cas, blocks, context_id, cursor, derivers, beat) {
+        Ok(outcome) => {
+            apply_materialize_acks(timeline, &outcome.acks)
+                .map_err(|e| anyhow::anyhow!("materialize ack: {e}"))?;
+            Ok(outcome.inserted)
+        }
+        Err(batch_err) => {
+            if let Err(ack_err) = apply_materialize_acks(timeline, &batch_err.outcome.acks) {
+                tracing::error!("materialize: failed to apply partial/completed acks after error: {ack_err}");
+            }
+            Err(batch_err.error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1815,5 +2133,140 @@ mod tests {
         assert_eq!(snap.track, Some(track), "carries the lane");
         assert!(snap.ephemeral, "score blocks are hydration-silent");
         assert_eq!(snap.id.principal_id, played_by, "materializes under the committing principal");
+    }
+
+    /// Verifies that derivation never runs while `timeline.lock()` is held.
+    #[tokio::test]
+    async fn materialize_does_not_hold_timeline_lock_during_derive() {
+        let (blocks, cas, ctx, _dir) = store_and_cas();
+        let tl = timeline_with_committed_abc(&cas, VAMP_ABC).await;
+        let saw_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = saw_unlocked.clone();
+        let tl_check = tl.clone();
+
+        struct ProbeDeriver {
+            tl: SharedTimeline,
+            saw_unlocked: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl super::Deriver for ProbeDeriver {
+            fn source_mime(&self) -> &'static str {
+                super::ABC_MIME
+            }
+            fn derive(
+                &self,
+                _bytes: &[u8],
+                _beat: std::time::Duration,
+            ) -> anyhow::Result<Vec<(Vec<u8>, String)>> {
+                if let Some(_g) = self.tl.try_lock() {
+                    self.saw_unlocked.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(Vec::new())
+            }
+        }
+
+        let mut by_mime: std::collections::HashMap<&'static str, Box<dyn super::Deriver>> =
+            std::collections::HashMap::new();
+        by_mime.insert(super::ABC_MIME, Box::new(ProbeDeriver { tl: tl_check, saw_unlocked: flag }));
+        let derivers = DeriverRegistry { by_mime };
+        let mut cursor = MaterializeCursor::default();
+        materialize_committed(
+            &tl,
+            &cas,
+            &blocks,
+            ctx,
+            &mut cursor,
+            &derivers,
+            std::time::Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(
+            saw_unlocked.load(std::sync::atomic::Ordering::SeqCst),
+            "timeline.lock() must be released before deriver.derive() runs"
+        );
+    }
+
+    #[test]
+    fn beat_ingress_reports_closed_and_full_distinctly() {
+        let (tx, rx) = super::BeatIngress::with_capacity(1);
+        let mk = || super::BeatRequest::Command {
+            command: super::BeatCommand::Play(kaijutsu_types::TrackId::solo()),
+            reply: None,
+        };
+        assert_eq!(tx.try_send(mk()), Ok(()));
+        assert_eq!(tx.try_send(mk()), Err(super::BeatIngressError::Full));
+        assert_eq!(tx.backpressure_drops(), 1);
+        drop(rx);
+        assert_eq!(tx.try_send(mk()), Err(super::BeatIngressError::Closed));
+        assert_eq!(tx.backpressure_drops(), 1, "closed channel does not count as backpressure drop");
+    }
+
+    #[test]
+    fn render_cue_ring_evicts_oldest_unsent_cue_at_capacity() {
+        let mut ring = super::RenderCueRing::new(2);
+        let mk = |index| super::PreparedRenderCue {
+            index,
+            track: kaijutsu_types::TrackId::solo(),
+            mime: "text/plain".into(),
+            bytes: vec![index as u8],
+            start: Tick::new(index as i64),
+        };
+        assert!(!ring.push(mk(0)));
+        assert!(!ring.push(mk(1)));
+        assert!(ring.push(mk(2)), "third push at capacity 2 must evict oldest cue");
+        assert_eq!(ring.dropped(), 1);
+        let drained: Vec<usize> = ring.drain_all().into_iter().map(|c| c.index).collect();
+        assert_eq!(drained, vec![1, 2]);
+    }
+
+    #[test]
+    fn apply_materialize_acks_skips_already_acked_prefix_after_hard_cap_eviction() {
+        let clock = TickClock {
+            ticks_per_sec: 1.0,
+            safety_factor: 1.0,
+            commit_margin: TickDelta::new(0),
+        };
+        let mut tl = Timeline::new(clock).with_retention(2, 2);
+        tl.register_resolver(Box::new(Fixed {
+            bytes: b"p".to_vec(),
+            mime: "text/plain".into(),
+        }));
+        let mut hashes = Vec::new();
+        for i in 1..=5i64 {
+            let bytes = format!("cell-{i}").into_bytes();
+            hashes.push(kaijutsu_hyoushigi::ContentRef::of(&bytes, "text/plain").hash);
+            tl.register_resolver(Box::new(Fixed { bytes, mime: "text/plain".into() }));
+            tl.schedule(Cell::deferred_on(
+                Span::instant(Tick::new(i)),
+                Recipe {
+                    resolver: ResolverId::new("fixed"),
+                    params: serde_json::Value::Null,
+                    query: ContextQuery::default(),
+                    fallback: Fallback::Skip,
+                },
+                kaijutsu_types::TrackId::solo(),
+                kaijutsu_types::PrincipalId::beat(),
+            ))
+            .unwrap();
+            tl.advance_to(Tick::new(i));
+        }
+        // Hard cap = 2 * 2 = 4 -> index 0 was evicted and materialize_ack is already 1.
+        assert_eq!(tl.materialize_ack_water(), 1);
+        let shared: SharedTimeline = Arc::new(Mutex::new(tl));
+
+        // A worker batch carrying Complete(0) + Complete(1) + Partial(2, 1) must skip
+        // AlreadyAcked(0) and still apply Complete(1) and Partial(2, 1).
+        super::apply_materialize_acks(
+            &shared,
+            &[
+                super::MaterializeAck::Complete { index: 0 },
+                super::MaterializeAck::Complete { index: 1 },
+                super::MaterializeAck::Partial { index: 2, artifacts_done: 1 },
+            ],
+        )
+        .unwrap();
+        let g = shared.lock();
+        assert_eq!(g.materialize_ack_water(), 2, "Complete(1) must still apply past AlreadyAcked(0)");
+        assert_eq!(g.cas_pin_count(&hashes[1]), 0, "index 1's RAM-CAS pin must be released");
+        assert_eq!(g.cas_pin_count(&hashes[2]), 1, "Partial(2, 1) keeps index 2 pinned");
     }
 }

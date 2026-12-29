@@ -241,8 +241,11 @@ pub struct Kernel {
     timelines: dashmap::DashMap<kaijutsu_types::ContextId, crate::hyoushigi::SharedTimeline>,
     /// Per-track hyoushigi timelines; survives context detach and drops only on track teardown.
     track_timelines: dashmap::DashMap<kaijutsu_types::TrackId, crate::hyoushigi::SharedTimeline>,
-    /// Ingress to the server's beat scheduler (`None` in embedded/test setups).
-    beat_ingress: OnceLock<tokio::sync::mpsc::UnboundedSender<crate::hyoushigi::BeatRequest>>,
+    /// Bounded ingress to the server's beat scheduler (`None` in embedded/test setups).
+    beat_ingress: OnceLock<crate::hyoushigi::BeatIngress>,
+    /// Explicit shutdown token for `BeatScheduler::run` so shutdown joins
+    /// `"beat-materializer"` even while `Kernel` still holds `beat_ingress`.
+    beat_shutdown: tokio_util::sync::CancellationToken,
     /// RAII guard that removes `new_ephemeral()`'s temp dir on drop.
     temp_cleanup: Option<std::sync::Arc<TempDirGuard>>,
     /// Synced council server state.
@@ -558,6 +561,7 @@ impl Kernel {
             timelines: dashmap::DashMap::new(),
             track_timelines: dashmap::DashMap::new(),
             beat_ingress: OnceLock::new(),
+            beat_shutdown: tokio_util::sync::CancellationToken::new(),
             temp_cleanup: None,
             council_sync: crate::council::sync::CouncilSync::default(),
             endpoints: crate::llm::endpoint::Endpoints::default(),
@@ -1542,12 +1546,25 @@ impl Kernel {
         self.track_timelines.remove(track_id);
     }
 
-    /// Install the beat-scheduler ingress once at startup. Returns false if already set.
-    pub fn set_beat_ingress(
-        &self,
-        tx: tokio::sync::mpsc::UnboundedSender<crate::hyoushigi::BeatRequest>,
-    ) -> bool {
+    /// Install the bounded beat-scheduler ingress once at startup. Returns false if already set.
+    pub fn set_beat_ingress(&self, tx: crate::hyoushigi::BeatIngress) -> bool {
         self.beat_ingress.set(tx).is_ok()
+    }
+
+    /// Number of `BeatRequest`s shed because the bounded beat ingress was full.
+    pub fn beat_backpressure_drops(&self) -> u64 {
+        self.beat_ingress.get().map_or(0, crate::hyoushigi::BeatIngress::backpressure_drops)
+    }
+
+    /// Shutdown token observed by `BeatScheduler::run`.
+    pub fn beat_shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.beat_shutdown.clone()
+    }
+
+    /// Signal the server's beat scheduler loop to exit cleanly and join its
+    /// `"beat-materializer"` worker thread, even while `Kernel` retains `beat_ingress`.
+    pub fn stop_beat_scheduler(&self) {
+        self.beat_shutdown.cancel();
     }
 
     /// Install the bound Claude Code peer inbox once at startup. Returns false if already set.
@@ -1559,10 +1576,10 @@ impl Kernel {
         self.cc_inbox.get()
     }
 
-    /// Fire-and-forget beat scheduler command; returns false if no scheduler is wired.
+    /// Fire-and-forget beat scheduler command; returns false if no scheduler is wired or queue is full.
     pub fn send_beat_command(&self, cmd: crate::hyoushigi::BeatCommand) -> bool {
         match self.beat_ingress.get() {
-            Some(tx) => tx.send(cmd.into()).is_ok(),
+            Some(tx) => tx.try_send(cmd.into()).is_ok(),
             None => false,
         }
     }
@@ -1571,14 +1588,12 @@ impl Kernel {
     pub fn send_beat_request(
         &self,
         cmd: crate::hyoushigi::BeatCommand,
-    ) -> Option<tokio::sync::oneshot::Receiver<crate::hyoushigi::BeatAck>> {
-        let tx = self.beat_ingress.get()?;
+    ) -> Result<tokio::sync::oneshot::Receiver<crate::hyoushigi::BeatAck>, crate::hyoushigi::BeatSendError> {
+        let tx = self.beat_ingress.get().ok_or(crate::hyoushigi::BeatSendError::NotWired)?;
         let (reply, reply_rx) = tokio::sync::oneshot::channel();
         let request = crate::hyoushigi::BeatRequest::Command { command: cmd, reply: Some(reply) };
-        match tx.send(request) {
-            Ok(()) => Some(reply_rx),
-            Err(_) => None,
-        }
+        tx.try_send(request)?;
+        Ok(reply_rx)
     }
 
     /// Forward a clock reference to the beat scheduler.
@@ -1592,7 +1607,7 @@ impl Kernel {
     ) -> bool {
         match self.beat_ingress.get() {
             Some(tx) => tx
-                .send(crate::hyoushigi::BeatRequest::ClockEstimate {
+                .try_send(crate::hyoushigi::BeatRequest::ClockEstimate {
                     context_id,
                     beat,
                     tempo_bps,
@@ -1610,8 +1625,11 @@ impl Kernel {
         context_id: kaijutsu_types::ContextId,
         payload: Vec<u8>,
         played_by: kaijutsu_types::PrincipalId,
-    ) -> Option<tokio::sync::oneshot::Receiver<Result<kaijutsu_types::BlockId, String>>> {
-        let tx = self.beat_ingress.get()?;
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<Result<kaijutsu_types::BlockId, String>>,
+        crate::hyoushigi::BeatSendError,
+    > {
+        let tx = self.beat_ingress.get().ok_or(crate::hyoushigi::BeatSendError::NotWired)?;
         let (reply, reply_rx) = tokio::sync::oneshot::channel();
         let request = crate::hyoushigi::BeatRequest::CommitCapture {
             context_id,
@@ -1619,22 +1637,21 @@ impl Kernel {
             played_by,
             reply,
         };
-        match tx.send(request) {
-            Ok(()) => Some(reply_rx),
-            Err(_) => None,
-        }
+        tx.try_send(request)?;
+        Ok(reply_rx)
     }
 
     /// Request a live snapshot of all tracks from the beat scheduler.
     pub fn request_track_snapshot(
         &self,
-    ) -> Option<tokio::sync::oneshot::Receiver<Vec<crate::hyoushigi::TrackSnapshot>>> {
-        let tx = self.beat_ingress.get()?;
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<Vec<crate::hyoushigi::TrackSnapshot>>,
+        crate::hyoushigi::BeatSendError,
+    > {
+        let tx = self.beat_ingress.get().ok_or(crate::hyoushigi::BeatSendError::NotWired)?;
         let (reply, reply_rx) = tokio::sync::oneshot::channel();
-        match tx.send(crate::hyoushigi::BeatRequest::Snapshot { reply }) {
-            Ok(()) => Some(reply_rx),
-            Err(_) => None,
-        }
+        tx.try_send(crate::hyoushigi::BeatRequest::Snapshot { reply })?;
+        Ok(reply_rx)
     }
 
     // Identity

@@ -137,6 +137,95 @@ impl Kernel {
         };
         slot.spawn(move |stop| work(admission, stop))
     }
+
+    /// Queue work using an already-reserved runtime slot, acquiring
+    /// `ContextAdmission` off the caller's thread so latency-critical callers
+    /// (such as `beat-scheduler`) never block on `KernelDb`.
+    pub fn spawn_reserved_with_deferred_admission<F, W>(
+        self: &std::sync::Arc<Self>,
+        slot: crate::runtime::RuntimeSlot,
+        context: ContextId,
+        work: W,
+    ) -> Result<(), String>
+    where
+        F: std::future::Future<Output = ()> + 'static,
+        W: FnOnce(ContextAdmission, tokio_util::sync::CancellationToken) -> F + Send + 'static,
+    {
+        self.spawn_reserved_with_deferred_admission_or(slot, context, work, |_| {})
+    }
+
+    /// Like [`Self::spawn_reserved_with_deferred_admission`], invoking
+    /// `on_refused` on the runtime worker if deferred admission fails so
+    /// callers can run recovery without blocking the submitter.
+    pub fn spawn_reserved_with_deferred_admission_or<F, W, R>(
+        self: &std::sync::Arc<Self>,
+        slot: crate::runtime::RuntimeSlot,
+        context: ContextId,
+        work: W,
+        on_refused: R,
+    ) -> Result<(), String>
+    where
+        F: std::future::Future<Output = ()> + 'static,
+        W: FnOnce(ContextAdmission, tokio_util::sync::CancellationToken) -> F + Send + 'static,
+        R: FnOnce(&str) + Send + 'static,
+    {
+        let kernel = self.clone();
+        slot.spawn(move |stop| async move {
+            let admission = match kernel.admit_context(context) {
+                Ok(admission) => admission,
+                Err(error) => {
+                    tracing::warn!(context = %context, "off-clock admission refused: {error}");
+                    on_refused(&error);
+                    return;
+                }
+            };
+            work(admission, stop).await;
+        })
+    }
+
+    /// Queue a beat-scheduler RC lifecycle using an already-reserved runtime
+    /// slot, deferring `ContextAdmission::acquire` (and its `KernelDb` lock)
+    /// off the `"beat-scheduler"` clock thread.
+    pub fn submit_reserved_rc_lifecycle(
+        self: &std::sync::Arc<Self>,
+        dispatcher: std::sync::Arc<crate::KjDispatcher>,
+        slot: crate::runtime::RuntimeSlot,
+        context: ContextId,
+        verb: &'static str,
+        vars: std::collections::HashMap<String, String>,
+    ) -> Result<(), String> {
+        let on_refused_dispatcher = dispatcher.clone();
+        self.spawn_reserved_with_deferred_admission_or(
+            slot,
+            context,
+            move |admission, stop| async move {
+                let context = admission.context();
+                let caller = crate::KjCaller {
+                    cancel: stop.child_token(),
+                    ..crate::KjCaller::new(crate::invocation::Invocation::new(
+                        kaijutsu_types::PrincipalId::system(),
+                        Some(context),
+                        kaijutsu_types::SessionId::new(),
+                    ))
+                };
+                let invocation = crate::rc::RcInvocation {
+                    vars,
+                    ..crate::rc::RcInvocation::new(verb, &admission, &caller.cancel)
+                };
+                if let Err(error) = crate::rc::run(&dispatcher, invocation, &caller).await {
+                    tracing::warn!(context = %context, verb, "scheduled rc lifecycle: {error}");
+                }
+                if verb == crate::rc::VERB_ROTATE {
+                    dispatcher.attach_after_rotate_verb(context);
+                }
+            },
+            move |_error| {
+                if verb == crate::rc::VERB_ROTATE {
+                    on_refused_dispatcher.attach_after_rotate_verb(context);
+                }
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +336,108 @@ mod tests {
         assert!(error.contains("could not admit"), "{error}");
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
         assert!(kernel.shell_operations().list_for_context(context).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deferred_admission_does_not_block_caller_when_kernel_db_is_locked() {
+        let dispatcher = test_dispatcher_persistent().await;
+        let kernel = dispatcher.kernel().clone();
+        let context = register_context(&dispatcher, Some("deferred-admission"), None, PrincipalId::new());
+        let slot = kernel.reserve_runtime_slot().unwrap();
+        let db = kernel.kernel_db().clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = db.lock();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+        });
+        locked_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+
+        let (ran_tx, ran_rx) = tokio::sync::oneshot::channel();
+        let started = std::time::Instant::now();
+        kernel
+            .spawn_reserved_with_deferred_admission(slot, context, move |admission, _| async move {
+                assert_eq!(admission.context(), context);
+                let _ = ran_tx.send(());
+            })
+            .unwrap();
+        let submit_elapsed = started.elapsed();
+        assert!(
+            submit_elapsed < std::time::Duration::from_millis(50),
+            "submitting with deferred admission blocked for {submit_elapsed:?}"
+        );
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ran_rx)
+            .await
+            .expect("deferred admission task runs after db unlocks")
+            .unwrap();
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotate_recovery_reattaches_live_context_when_deferred_admission_refused() {
+        let dispatcher = Arc::new(test_dispatcher_persistent().await);
+        dispatcher.set_self_arc();
+        let kernel = dispatcher.kernel().clone();
+        let context = register_context(&dispatcher, Some("fenced-rotate"), None, PrincipalId::new());
+        {
+            let db = kernel.kernel_db().lock();
+            db.upsert_track(&crate::kernel_db::PersistedTrack {
+                track_id: "solo".into(),
+                period_ms: 500,
+                beats_per_phrase: 32,
+                playhead_tick: Some(0),
+                playing: false,
+                score_context_id: None,
+                clock_kind: "system".into(),
+            })
+            .unwrap();
+            db.upsert_attachment(&crate::kernel_db::PersistedAttachment {
+                track_id: "solo".into(),
+                context_id: context,
+                wakeup_every: 32,
+                rotate_every_phrases: Some(1),
+                ooda_armed: true,
+            })
+            .unwrap();
+        }
+        let (tx, mut rx) = crate::hyoushigi::BeatIngress::with_capacity(8);
+        assert!(kernel.set_beat_ingress(tx));
+
+        // Fence the context so deferred `admit_context` refuses, while the context
+        // remains live (unarchived) in `kernel.db`.
+        let _fence = {
+            let _db = kernel.kernel_db().lock();
+            super::fence_actor(context).unwrap()
+        };
+        let slot = kernel.reserve_runtime_slot().unwrap();
+        kernel
+            .submit_reserved_rc_lifecycle(
+                dispatcher.clone(),
+                slot,
+                context,
+                crate::rc::VERB_ROTATE,
+                std::collections::HashMap::new(),
+            )
+            .unwrap();
+
+        let req = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("rotate refusal must still invoke attach_after_rotate_verb")
+            .expect("ingress stays open");
+        assert!(
+            matches!(
+                req,
+                crate::hyoushigi::BeatRequest::Command {
+                    command: crate::hyoushigi::BeatCommand::Attach { context_id, .. },
+                    ..
+                } if context_id == context
+            ),
+            "expected re-attach BeatCommand after refused rotate admission, got {req:?}"
+        );
+        kernel.shutdown_runtime_worker().await.unwrap();
     }
 }

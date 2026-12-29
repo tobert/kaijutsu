@@ -132,6 +132,7 @@ fn different_producer_paces_share_one_pulse_and_reject_obsolete_output() {
         for beat in 10..=18 {
             scheduler.fire_due(base + Duration::from_secs(beat));
         }
+        scheduler.flush_materializer();
         assert!(senders.remove("missed").unwrap().send(Ok(Resolution::new(b"too late", "text/plain"))).is_err());
         let final_status = work_status(&kj, context, &track).await;
         let status = |name: &str| final_status.iter().find(|s| s.id == ids[name]).unwrap();
@@ -160,6 +161,7 @@ fn different_producer_paces_share_one_pulse_and_reject_obsolete_output() {
         for beat in 19..=22 {
             scheduler.fire_due(base + Duration::from_secs(beat));
         }
+        scheduler.flush_materializer();
         assert_eq!(kj.get_blocks(score, &BlockQuery::All).await.unwrap().len(), blocks.len());
         assert_eq!(timeline.lock().future_len(), 0);
     });
@@ -245,6 +247,7 @@ fn failed_producer_reports_error_and_plays_declared_fallback_once() {
         for beat in 1..=3 {
             scheduler.fire_due(base + Duration::from_secs(beat));
         }
+        scheduler.flush_materializer();
         let feedback = kj.get_blocks(context, &BlockQuery::All).await.unwrap();
         assert_eq!(feedback.iter().filter(|b| b.kind == BlockKind::Error).count(), 1);
         assert!(feedback.iter().any(|b| b.content.contains("controlled producer failed")));
@@ -254,6 +257,7 @@ fn failed_producer_reports_error_and_plays_declared_fallback_once() {
         for beat in 4..=6 {
             scheduler.fire_due(base + Duration::from_secs(beat));
         }
+        scheduler.flush_materializer();
         let blocks = kj.get_blocks(score, &BlockQuery::All).await.unwrap();
         let fallback: Vec<_> = blocks.iter().filter(|b| b.content == next && b.tick == Some(origin + TickDelta::new(6))).collect();
         assert_eq!(fallback.len(), 1, "the latest accepted phrase must play at the missed commitment");
@@ -264,6 +268,7 @@ fn failed_producer_reports_error_and_plays_declared_fallback_once() {
         for beat in 7..=9 {
             scheduler.fire_due(base + Duration::from_secs(beat));
         }
+        scheduler.flush_materializer();
         let later = kj.get_blocks(score, &BlockQuery::All).await.unwrap();
         assert_eq!(later.len(), blocks.len(), "neither failure nor fallback repeats");
         let later_feedback = kj.get_blocks(context, &BlockQuery::All).await.unwrap();
