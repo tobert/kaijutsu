@@ -70,6 +70,7 @@ pub(crate) mod test_logs;
 #[cfg(test)]
 pub(crate) mod test_backends;
 pub mod vfs;
+pub mod weather;
 
 /// Stack size for any thread that drives rc lifecycles (the server's beat
 /// scheduler and SSH session threads; the equivalent test harnesses).
@@ -213,8 +214,11 @@ pub use flows::{
     HasSubject,
     OpSource,
     SharedBlockFlowBus,
+    SharedWeatherFlowBus,
     Subscription,
+    WeatherFlow,
     shared_block_flow_bus,
+    shared_weather_flow_bus,
 };
 pub use kernel_db::{
     ContextEdgeRow, ContextEnvRow, ContextRow, ContextShellRow, ContextUsageRow, DocSnapshotRow,

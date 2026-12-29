@@ -124,9 +124,27 @@ enum ProviderEvent {
     },
 }
 
+/// Live heartbeat snapshot for one connected remote `kaijutsu-kaishd` node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteNodeHeartbeat {
+    pub provider: String,
+    pub label: Option<String>,
+    pub workspace: String,
+    pub confinement_backend: String,
+    pub max_concurrent_ops: u32,
+    pub connected_at_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub last_rtt_ms: Option<u64>,
+    pub healthy: bool,
+}
+
 struct SessionEntry {
     info: ProviderInfo,
     tx: mpsc::Sender<ProviderCommand>,
+    connected_at_ms: u64,
+    last_heartbeat_ms: u64,
+    last_rtt_ms: Option<u64>,
+    healthy: bool,
 }
 
 struct LastDetached {
@@ -455,6 +473,44 @@ impl Registry {
 
     pub fn available(&self, binding: &Binding) -> bool {
         self.info_for_binding(binding).is_some()
+    }
+
+    /// Record a keepalive ping result for an attached `kaijutsu-kaishd` provider.
+    pub fn record_heartbeat(&self, provider: &str, attach_id: u64, rtt_ms: Option<u64>, ok: bool) {
+        let now = kaijutsu_types::now_millis();
+        let mut inner = self.inner.lock();
+        if let Some(entry) = inner.sessions.get_mut(provider)
+            && entry.info.attach_id == attach_id
+        {
+            entry.healthy = ok;
+            if ok {
+                entry.last_heartbeat_ms = now;
+                entry.last_rtt_ms = rtt_ms;
+            }
+        }
+    }
+
+    /// Snapshot live remote `kaijutsu-kaishd` node heartbeats (distinct from local cgroups).
+    pub fn snapshot_heartbeats(&self) -> Vec<RemoteNodeHeartbeat> {
+        let inner = self.inner.lock();
+        let mut out: Vec<RemoteNodeHeartbeat> = inner
+            .sessions
+            .values()
+            .filter(|e| !e.tx.is_closed())
+            .map(|e| RemoteNodeHeartbeat {
+                provider: e.info.binding.provider.clone(),
+                label: e.info.label.clone(),
+                workspace: e.info.binding.workspace.clone(),
+                confinement_backend: e.info.confinement_backend.clone(),
+                max_concurrent_ops: e.info.max_concurrent_ops,
+                connected_at_ms: e.connected_at_ms,
+                last_heartbeat_ms: e.last_heartbeat_ms,
+                last_rtt_ms: e.last_rtt_ms,
+                healthy: e.healthy,
+            })
+            .collect();
+        out.sort_by(|a, b| a.provider.cmp(&b.provider));
+        out
     }
 
     /// Snapshot current `(ProviderInfo, tx)` for a matching binding.
@@ -954,10 +1010,18 @@ fn insert_session(
         label: hello.label.clone(),
         attach_id,
     };
+    let now = kaijutsu_types::now_millis();
     let (tx, rx) = mpsc::channel(64);
     inner
         .sessions
-        .insert(binding.provider.clone(), SessionEntry { info: info.clone(), tx });
+        .insert(binding.provider.clone(), SessionEntry {
+            info: info.clone(),
+            tx,
+            connected_at_ms: now,
+            last_heartbeat_ms: now,
+            last_rtt_ms: None,
+            healthy: true,
+        });
     (info, rx)
 }
 

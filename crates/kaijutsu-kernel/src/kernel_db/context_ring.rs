@@ -327,7 +327,7 @@ impl KernelDb {
         predecessor: ContextId,
         successor: ContextId,
     ) -> KernelDbResult<RotationCommit> {
-        self.in_transaction(|db| {
+        let commit = self.in_transaction(|db| {
             let row = db.get_context(predecessor)?.ok_or_else(|| {
                 KernelDbError::NotFound(format!("context {}", predecessor.short()))
             })?;
@@ -393,6 +393,13 @@ impl KernelDb {
                 "UPDATE contexts SET label = ?1, promoted_at = ?2, demoted_at = ?3, pinned_slot = ?4 WHERE context_id = ?5",
                 params![row.label, row.promoted_at, row.demoted_at, row.pinned_slot, blob_param(successor.as_bytes())],
             )?;
+            // Preserve explicit isolation across rotation so an isolated context's
+            // successor never loses its isolated_contexts row.
+            db.conn.execute(
+                "INSERT OR IGNORE INTO isolated_contexts (context_id, owner_id)
+                 SELECT ?1, owner_id FROM isolated_contexts WHERE context_id = ?2",
+                params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes())],
+            )?;
             let moved = db.conn.execute(
                 "UPDATE characters SET handoff_ctx = ?1 WHERE handoff_ctx = ?2",
                 params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes())],
@@ -415,7 +422,15 @@ impl KernelDb {
                 label: row.label,
                 swept_asks: archived.swept_asks,
             })
-        })
+        })?;
+        // Skip recording rotations of isolated or console-private contexts so
+        // hidden traffic cannot evict unread public rotations from the ring.
+        let hidden = self.is_db_hidden_context(predecessor).unwrap_or(true)
+            || self.is_db_hidden_context(successor).unwrap_or(true);
+        if !hidden {
+            self.record_committed_rotation(predecessor, successor);
+        }
+        Ok(commit)
     }
 
     /// Record that `successor` replaces `predecessor` once the rotation

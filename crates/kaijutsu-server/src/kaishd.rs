@@ -254,6 +254,7 @@ async fn run_provider_pump(
                     revoked = true;
                     break;
                 }
+                let ping_start = std::time::Instant::now();
                 let ping_req = provider.ping_request();
                 let ok = matches!(
                     tokio::time::timeout(
@@ -263,6 +264,10 @@ async fn run_provider_pump(
                     .await,
                     Ok(Ok(_))
                 );
+                let rtt_ms = ok.then(|| ping_start.elapsed().as_millis() as u64);
+                kernel
+                    .execution()
+                    .record_heartbeat(&info.binding.provider, info.attach_id, rtt_ms, ok);
                 if !ok {
                     tracing::info!(target: "kaishd", event = "keepalive_timeout", attach_id = info.attach_id);
                     break;

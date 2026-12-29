@@ -1165,12 +1165,55 @@ impl FlowTopics for LedgerFlow {
     }
 }
 
+// Operational Weather Flow Events
+
+/// Operational weather update emitted off-clock on a `Timing` lane.
+///
+/// Slow subscribers drop stale snapshots rather than stalling the sampler or
+/// terminating the subscription; zero subscribers is a no-op.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WeatherFlow {
+    Updated {
+        weather: Arc<crate::weather::SystemWeather>,
+    },
+}
+
+impl WeatherFlow {
+    pub fn subject(&self) -> &'static str {
+        match self {
+            Self::Updated { .. } => "weather.updated",
+        }
+    }
+
+    pub fn weather(&self) -> &Arc<crate::weather::SystemWeather> {
+        match self {
+            Self::Updated { weather } => weather,
+        }
+    }
+}
+
+impl HasSubject for WeatherFlow {
+    fn subject(&self) -> &'static str {
+        WeatherFlow::subject(self)
+    }
+}
+
+impl FlowTopics for WeatherFlow {
+    const TOPICS: &[&'static str] = &["weather.updated"];
+
+    /// Timing lane: drop-oldest without terminating, since only the freshest weather matters.
+    fn topic_class(_topic: &str) -> TopicClass {
+        TopicClass::Timing
+    }
+}
+
 // Shared FlowBus Handles
 
 pub type SharedBlockFlowBus = Arc<FlowBus<BlockFlow>>;
 pub type SharedTurnFlowBus = Arc<FlowBus<TurnFlow>>;
 pub type SharedEditorFlowBus = Arc<FlowBus<EditorFlow>>;
 pub type SharedLedgerFlowBus = Arc<FlowBus<LedgerFlow>>;
+pub type SharedWeatherFlowBus = Arc<FlowBus<WeatherFlow>>;
 
 pub fn shared_block_flow_bus(capacity: usize) -> SharedBlockFlowBus {
     Arc::new(FlowBus::new(capacity))
@@ -1185,6 +1228,10 @@ pub fn shared_editor_flow_bus(capacity: usize) -> SharedEditorFlowBus {
 }
 
 pub fn shared_ledger_flow_bus(capacity: usize) -> SharedLedgerFlowBus {
+    Arc::new(FlowBus::new(capacity))
+}
+
+pub fn shared_weather_flow_bus(capacity: usize) -> SharedWeatherFlowBus {
     Arc::new(FlowBus::new(capacity))
 }
 
@@ -2457,5 +2504,30 @@ mod tests {
         let msg = sub_a.try_recv().expect("matching event must be delivered");
         assert_eq!(msg.payload.context_id(), ctx_a);
         assert!(msg.group_end);
+    }
+
+    /// WeatherFlow uses the Timing lane: zero subscribers is drop-safe, and a
+    /// slow subscriber drops oldest snapshots without terminating.
+    #[test]
+    fn weather_flow_uses_timing_lane_drop_oldest_and_no_sub_is_safe() {
+        let bus: FlowBus<WeatherFlow> = FlowBus::with_capacities(4, 2);
+        let cold = Arc::new(crate::weather::SystemWeather::cold(5_000));
+        assert_eq!(bus.publish(WeatherFlow::Updated { weather: Arc::clone(&cold) }), 0);
+
+        let mut sub = bus.subscribe("weather.updated");
+        for seq in 1..=5u64 {
+            let mut w = crate::weather::SystemWeather::cold(5_000);
+            w.sample_seq = seq;
+            w.sampled_at_ms = seq * 1_000;
+            w.stale = false;
+            assert_eq!(bus.publish(WeatherFlow::Updated { weather: Arc::new(w) }), 1);
+        }
+        assert!(!sub.is_terminated(), "Timing lane must never terminate slow subscribers");
+        assert_eq!(sub.timing_dropped(), 3);
+        let first = sub.try_recv().expect("4th sample retained");
+        let second = sub.try_recv().expect("5th sample retained");
+        assert_eq!(first.payload.weather().sample_seq, 4);
+        assert_eq!(second.payload.weather().sample_seq, 5);
+        assert!(sub.try_recv().is_none());
     }
 }

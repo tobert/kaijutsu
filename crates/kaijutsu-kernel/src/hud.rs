@@ -88,6 +88,17 @@ pub struct LiveHudSnapshot {
     pub council_entropy: Option<String>,
 }
 
+/// Aggregated ephemeral HUD signals across visible (non-private, non-isolated) contexts.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct HudAggregate {
+    pub visible_entries: usize,
+    pub judging_in_flight: usize,
+    pub streaming_council: usize,
+    pub total_tps: f64,
+    pub median_ttft_ms: Option<u32>,
+    pub p95_ttft_ms: Option<u32>,
+}
+
 impl KernelHudStore {
     pub fn new() -> Self {
         Self::default()
@@ -217,6 +228,51 @@ impl KernelHudStore {
         hud.council_tps = snap.council_tps;
         hud.council_ttft_ms = snap.council_ttft_ms;
         hud.council_entropy = snap.council_entropy;
+    }
+
+    /// Aggregate live HUD telemetry across contexts accepted by `is_visible`.
+    /// Callers pass a privacy predicate excluding `isolated-*`, `private-*`, and
+    /// private `console_assist` contexts so hidden contexts contribute zero delta.
+    pub fn aggregate_visible(&self, is_visible: impl Fn(ContextId) -> bool) -> HudAggregate {
+        let mut agg = HudAggregate::default();
+        let mut ttfts: Vec<u32> = Vec::new();
+        for entry in self.by_context.iter() {
+            let ctx = *entry.key();
+            if self.archived.contains(&ctx) || !is_visible(ctx) {
+                continue;
+            }
+            agg.visible_entries += 1;
+            if entry.judging.is_some() {
+                agg.judging_in_flight += 1;
+            }
+            // Only active streaming council turns contribute live TPS and TTFT so
+            // idle contexts settle cleanly back to 0.0 / None after a turn ends.
+            if let Some(live) = &entry.live_council {
+                agg.streaming_council += 1;
+                let live_tps = live.tps_tenths.load(Ordering::Relaxed);
+                if live_tps > 0 {
+                    agg.total_tps += live_tps as f64 / 10.0;
+                }
+                let live_ttft = live.ttft_ms.load(Ordering::Relaxed);
+                if live_ttft > 0 {
+                    ttfts.push(live_ttft);
+                }
+            }
+        }
+        if !ttfts.is_empty() {
+            ttfts.sort_unstable();
+            let mid = ttfts.len() / 2;
+            agg.median_ttft_ms = Some(if ttfts.len() % 2 == 1 {
+                ttfts[mid]
+            } else {
+                ((ttfts[mid - 1] as u64 + ttfts[mid] as u64) / 2) as u32
+            });
+            let p95_idx = ((ttfts.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(ttfts.len() - 1);
+            agg.p95_ttft_ms = Some(ttfts[p95_idx]);
+        }
+        agg
     }
 }
 
