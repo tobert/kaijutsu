@@ -1050,7 +1050,7 @@ mod tests {
             .unwrap();
             row
         };
-        assert!(!w.d.block_store().contains(stranded.context_id));
+        assert!(!w.d.block_store().is_loaded(stranded.context_id));
         let recovered = w.d.ensure_description_shadow(other).unwrap();
         assert_eq!(recovered.context_id, stranded.context_id);
         assert!(w.d.block_store().contains(recovered.context_id));

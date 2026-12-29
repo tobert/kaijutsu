@@ -2396,7 +2396,7 @@ mod tests {
             db.insert_placed_context(&row, ws).unwrap();
             db.set_character_mcp_hub_ctx(sheet.principal_id, Some(hub)).unwrap();
         }
-        assert!(!d.block_store().contains(hub), "precondition: no document");
+        assert!(!d.block_store().is_loaded(hub), "precondition: no document");
         assert!(d.drift_router().read().get(hub).is_none(), "precondition: not registered");
         assert_eq!(d.ensure_mcp_hub(sheet.principal_id).unwrap(), hub);
         assert!(d.block_store().contains(hub), "the pointer path seeds the document");

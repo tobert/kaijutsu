@@ -98,7 +98,7 @@ async fn run_kj(
         } => result?,
     };
     let documents = kernel.blocks();
-    if documents.get(context).is_none() { return Err(format!("context {context} is not materialized")); }
+    if !documents.ensure_loaded(context).map_err(|e| e.to_string())? { return Err(format!("context {context} is not materialized")); }
     let mut code = String::from("kj");
     for arg in argv { code.push(' '); code.push_str(&kaish_quote(arg)); }
     let receipt = if quiet { None } else {

@@ -120,6 +120,31 @@ fn list_contexts_recovers_live_context_after_restart() {
     });
 }
 
+/// The kernel boots with no document in memory. The first call into an old
+/// context may be `kjc --context`, which reads nothing beforehand.
+#[test]
+fn a_kj_verb_runs_in_a_context_nothing_has_loaded_since_the_restart() {
+    run_local(|| async {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().to_path_buf();
+        let server = start_state_dir_server(state_dir.clone()).await;
+        let context_id = {
+            let client = connect_client(server.addr).await;
+            let (kernel, _) = client.bind_kernel().await.unwrap();
+            create_context(&kernel, "cold-kj").await.unwrap()
+        };
+
+        let addr = simulate_kernel_restart(server, state_dir).await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+        for quiet in [false, true] {
+            let argv = ["context".to_string(), "info".to_string()];
+            let result = if quiet { kernel.execute_kj_quiet(context_id, &argv).await } else { kernel.execute_kj(context_id, &argv).await };
+            result.expect("the verb runs in a cold context");
+        }
+    });
+}
+
 /// The real registry gap: `KernelDb::list_active_contexts` (the query boot
 /// recovery walks) filters `WHERE archived_at IS NULL`, so an archived
 /// context's DriftRouter entry does NOT survive a restart — unlike the live/

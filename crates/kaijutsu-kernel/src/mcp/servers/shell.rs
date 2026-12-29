@@ -1464,7 +1464,7 @@ mod tests {
         let mut cc = actor_caller(&broker, &d, sender).await;
         d.kernel_db().lock().in_transaction(|tx| tx.start_actor_instance(worker)).unwrap();
         // Reserve before the worker's document is resident. No drift can land yet.
-        assert!(!d.block_store().contains(worker));
+        assert!(!d.block_store().is_loaded(worker));
         // Reject the first target acceptance so the assignment stays queued for retry.
         d.block_store().arm_accept_fault(1);
         let first = broker.call_tool(call_write("kj drift push worker --assign 'one'"), &cc, CancellationToken::new()).await.unwrap();

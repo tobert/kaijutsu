@@ -876,6 +876,7 @@ impl BlockStore {
         &self,
         context_id: ContextId,
     ) -> Option<dashmap::mapref::one::Ref<'_, ContextId, DocumentEntry>> {
+        self.load_if_cold(context_id);
         self.documents.get(&context_id).inspect(|entry| {
             assert!(!entry.poisoned, "document {context_id} failed acceptance; restart to recover durable state");
         })
@@ -895,6 +896,7 @@ impl BlockStore {
         &self,
         context_id: ContextId,
     ) -> Option<dashmap::mapref::one::RefMut<'_, ContextId, DocumentEntry>> {
+        self.load_if_cold(context_id);
         self.documents.get_mut(&context_id).inspect(|entry| {
             assert!(!entry.poisoned, "document {context_id} failed acceptance; restart to recover durable state");
         })
@@ -971,9 +973,20 @@ impl BlockStore {
         Ok(self.documents.contains_key(&context_id))
     }
 
-    /// Check if a document is resident in memory.
+    /// Whether a document can be read, loading it if it is not resident. A
+    /// document whose load is refused reads as absent; the refusal is logged.
+    /// [`Self::is_loaded`] asks about memory alone.
     pub fn contains(&self, context_id: ContextId) -> bool {
+        self.load_if_cold(context_id);
         self.documents.contains_key(&context_id)
+    }
+
+    /// Load `context_id` for an accessor that reports only presence. Takes the
+    /// database lock when the document is cold, so no caller may hold it.
+    fn load_if_cold(&self, context_id: ContextId) {
+        if let Err(e) = self.ensure_loaded(context_id) {
+            tracing::error!(%context_id, error = %e, "document could not be loaded; it reads as absent");
+        }
     }
 
     /// Delete a document without context metadata. Durable deletion must
@@ -1830,6 +1843,7 @@ impl BlockStore {
         if self.journaling_db()?.is_none() {
             return Err(BlockStoreError::NoDatabaseConfigured);
         }
+        self.ensure_loaded(context_id)?;
         let mut entry = self.documents.get_mut(&context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
         if entry.poisoned {
@@ -2242,6 +2256,7 @@ impl BlockStore {
         if content.is_none() && ansi.is_some() {
             return Err(BlockStoreError::Validation("ANSI projection requires replacement text".into()));
         }
+        self.ensure_loaded(context_id)?;
         let mut entry = self.documents.get_mut(&context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
         if entry.poisoned {
             return Err(BlockStoreError::Validation(format!("document {context_id} failed acceptance; restart to recover durable state")));
@@ -3721,7 +3736,7 @@ impl BlockStore {
     /// Cached per-context live status reduced from block statuses and updated in `journal_op`.
     /// Lazily populated on miss; unresident contexts return `Pending` without caching.
     pub fn live_status(&self, context_id: ContextId) -> Status {
-        let entry = self.get(context_id);
+        let entry = self.documents.get(&context_id);
         if let Some(status) = self.live_status.get(&context_id) {
             return *status;
         }
@@ -3764,7 +3779,7 @@ impl BlockStore {
         context_id: ContextId,
         block_id: &BlockId,
     ) -> Option<BlockSnapshot> {
-        let entry = self.get(context_id)?;
+        let entry = self.documents.get(&context_id)?;
         entry.doc.get_block_snapshot(block_id)
     }
 
@@ -7408,7 +7423,7 @@ mod tests {
             "expected DocumentDiverged({ctx}), got: {err}"
         );
         assert!(
-            store.get(ctx).is_none(),
+            !store.is_loaded(ctx),
             "a diverged document must not be inserted into memory"
         );
     }
@@ -8578,6 +8593,36 @@ mod tests {
         assert_eq!(lazy.live_status(ctx), Status::Pending, "nothing is loaded yet");
         assert!(lazy.load_one_from_db(ctx).unwrap());
         assert_eq!(lazy.live_status(ctx), Status::Error);
+    }
+
+    /// The kernel boots with metadata only, so a reader can be the first to
+    /// touch a document. A cold document is present: reading it as absent
+    /// refused `kjc --context`, skipped the draft check in `kj block read` and
+    /// dropped rotation notices.
+    #[test]
+    fn a_cold_document_is_present_to_every_accessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store, ctx, ws) = fresh_db_store(dir.path());
+        let id = store
+            .insert_block(ctx, None, None, Role::User, BlockKind::Text, "kept", Status::Running, ContentType::Plain)
+            .unwrap();
+        drop(store);
+        let cold = || {
+            let store = BlockStore::with_db(db.clone(), ws, PrincipalId::system());
+            store.load_metadata_from_db().unwrap();
+            assert!(!store.is_loaded(ctx), "the store starts cold");
+            store
+        };
+
+        assert!(cold().contains(ctx));
+        assert!(cold().get(ctx).is_some_and(|entry| entry.doc.get_block_header(&id).is_some()));
+        assert_eq!(cold().live_status(ctx), Status::Pending, "status reads stay off the database");
+        assert!(cold().get_block_snapshot_if_loaded(ctx, &id).is_none(), "the beat thread never loads");
+        cold().reserve_block_id(ctx, test_agent()).unwrap();
+        assert!(cold().draft_for_submission(ctx, test_agent()).unwrap().is_none());
+        cold().get_or_create_draft(ctx, test_agent()).unwrap();
+        cold().set_status(ctx, &id, Status::Done).unwrap();
+        assert!(!cold().contains(ContextId::new()), "an unknown id is still absent");
     }
 
     /// A legacy table that cannot be queried refuses the load. Reading the

@@ -786,7 +786,7 @@ mod tests {
             .unwrap();
             row
         };
-        assert!(!d.block_store().contains(stranded_row.context_id));
+        assert!(!d.block_store().is_loaded(stranded_row.context_id));
         let (judge, created) = judge_shadow(d.kernel(), good_seat, &config).unwrap().unwrap();
         assert!(!created);
         assert_eq!(judge.shadow, stranded_row.context_id);

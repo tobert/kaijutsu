@@ -1421,7 +1421,7 @@ impl ContextReadGuard<'_> {
 
     pub(crate) fn binding_allows_fork(&self) -> Result<bool, capnp::Error> {
         crate::rpc::require_context_exists(&self.gate.kernel, self.ctx)?;
-        if self.gate.kernel.documents.get(self.ctx).is_none() {
+        if !self.gate.kernel.documents.ensure_loaded(self.ctx).map_err(|e| capnp::Error::failed(e.to_string()))? {
             return Err(capnp::Error::failed(format!("context {} is not materialized", self.ctx)));
         }
         let binding = self

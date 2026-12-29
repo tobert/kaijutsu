@@ -707,7 +707,7 @@ fn an_unreadable_row_is_one_record_however_many_starts_find_it() {
         ctx.to_hex(), block.principal_id.to_hex(), block.seq));
     for _ in 0..4 {
         let store = rig.reopen();
-        assert!(!store.contains(ctx), "unreadable rows skip the document on load");
+        assert!(!store.is_loaded(ctx), "unreadable rows skip the document on load");
     }
     let report = rig.db.lock().block_row_divergences(5).unwrap();
     assert_eq!(report.count, 1);
