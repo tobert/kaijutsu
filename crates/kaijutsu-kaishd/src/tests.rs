@@ -63,6 +63,29 @@ fn setup_repo() -> (tempfile::TempDir, Arc<Workspace>) {
     (dir, ws)
 }
 
+/// A context's variables reach the programs a command starts, not only the
+/// command's own text. `HOME` stays the workspace root.
+#[tokio::test]
+async fn an_exec_program_sees_the_request_s_variables() {
+    let (_dir, ws) = setup_repo();
+    let mut req = make_req("env", "", "/usr/bin/env");
+    req.read_only = false;
+    for (name, value) in [("RUSTUP_HOME", "/work/rustup"), ("HOME", "/work/elsewhere")] {
+        req.env.push(kaijutsu_types::kaishd::EnvVar { name: name.into(), value: value.into() });
+    }
+    let RunKaishReply::Completed(o) = execute_kaish(
+        Arc::clone(&ws), ConfinementHandle::noop_for_tests(), Profile::Exec, req, CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("expected Completed");
+    };
+    assert_eq!(o.exit_code, 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.lines().any(|l| l == "RUSTUP_HOME=/work/rustup"), "{out}");
+    assert!(out.lines().any(|l| l == format!("HOME={}", ws.root_path().display())), "{out}");
+}
+
 #[tokio::test]
 async fn confined_kaish_runs_readonly_pipelines_git_info_and_blocks_escapes_and_writes() {
     let (_dir, ws) = setup_repo();

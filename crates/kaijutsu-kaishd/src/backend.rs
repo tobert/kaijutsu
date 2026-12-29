@@ -510,6 +510,14 @@ pub(crate) async fn execute_kaish(
         .with_cwd(initial_abs.clone())
         .with_output_limit(limit_cfg);
     config.initial_vars = scrubbed_initial_vars(workspace.root_path(), is_exec);
+    // Initial variables are exported, so the programs a command starts see them.
+    for ev in &req.env {
+        // Never allow env overrides of HOME to escape workspace root, or PATH override in ReadOnly.
+        if ev.name == "HOME" || (!is_exec && ev.name == "PATH") {
+            continue;
+        }
+        config.initial_vars.insert(ev.name.clone(), Value::String(ev.value.clone()));
+    }
 
     let timeout_dur = if req.timeout_ms == 0 {
         Duration::from_secs(if req.background { 1800 } else { 60 })
@@ -587,16 +595,6 @@ pub(crate) async fn execute_kaish(
             });
         }
     };
-
-    for ev in &req.env {
-        // Never allow env overrides of HOME to escape workspace root, or PATH override in ReadOnly.
-        if ev.name == "HOME" || (!is_exec && ev.name == "PATH") {
-            continue;
-        }
-        kernel
-            .set_var(&ev.name, Value::String(ev.value.clone()))
-            .await;
-    }
 
     let mut exec_opts = kaish_kernel::ExecuteOptions::new().with_timeout(timeout_dur);
     if let Some(stdin) = req.stdin {
