@@ -200,7 +200,11 @@ impl EmbeddedKaish {
         let ShellIdentity {
             requester: principal, context: context_id, session: session_id, ..
         } = identity;
-        let bound_rc = if matches!(&policy, ShellPolicy::Rc(_)) {
+        // Work a person installed: what the context stores is data to it.
+        let installed_script = matches!(&policy, ShellPolicy::Rc(_) | ShellPolicy::Hook);
+        // An installed script runs in the kernel even when the context's own
+        // commands run on a provider.
+        let bound_script = if installed_script {
             dispatcher.kernel_db().lock().execution_binding(context_id)?.is_some()
         } else {
             dispatcher.kernel_db().lock().require_local_execution(context_id)?;
@@ -211,8 +215,6 @@ impl EmbeddedKaish {
             _ => None,
         };
         let carries_model_origin = matches!(&policy, ShellPolicy::Agent);
-        // Work a person installed: what the context stores is data to it.
-        let installed_script = matches!(&policy, ShellPolicy::Rc(_) | ShellPolicy::Hook);
         // A model-facing shell cuts output at the context's preview limit.
         let (privileged, read_only, model_facing) = match policy {
             ShellPolicy::Agent | ShellPolicy::Approved(_) => (false, false, true),
@@ -234,9 +236,9 @@ impl EmbeddedKaish {
         // Loaded before `configure_tools` so the closure can move the
         // context's egress rows straight into `curl_tool`. The shell reads
         // them once, when it is built.
-        // Trusted lifecycle scripts still see the kernel VFS. Start them in
+        // Installed scripts still see the kernel VFS. Start them in
         // the rc tree without importing a workspace directory or exports.
-        let inputs = if bound_rc {
+        let inputs = if bound_script {
             ContextShellInputs {
                 cwd: Some(kaijutsu_types::paths::RC_ROOT.into()), exports: Vec::new(),
                 external_exec: super::embedded_kaish::ExternalExec::Deny,
@@ -314,7 +316,7 @@ impl EmbeddedKaish {
             configure_tools,
         )?;
 
-        if bound_rc {
+        if bound_script {
             kaish.set_var("HOME", kaish_kernel::ast::Value::String(kaijutsu_types::paths::RC_ROOT.into())).await;
         }
         if installed_script {
@@ -326,8 +328,8 @@ impl EmbeddedKaish {
         if let Some(path) = &inputs.cwd
             && !kaish.try_set_cwd(path.clone()).await
         {
-                if bound_rc {
-                    anyhow::bail!("bound lifecycle requires the kernel rc directory '{}'; nothing was run", path.display());
+                if bound_script {
+                    anyhow::bail!("an installed script of a bound context requires the kernel rc directory '{}'; nothing was run", path.display());
                 }
                 kaijutsu_telemetry::record_cwd_restore_failed();
                 if matches!(cwd, ShellCwd::Captured(_)) {

@@ -6421,6 +6421,37 @@ async fn a_bound_context_s_command_is_not_put_to_the_council_server() {
     rig.finish().await;
 }
 
+/// The guards a loadout installs are kernel scripts. They run for a bound
+/// context too: one that passes lets the command reach the provider, and one
+/// that denies stops it before the provider or a judge sees it.
+#[tokio::test]
+async fn a_bound_context_s_hooks_run_in_the_kernel() {
+    use crate::mcp::{GlobPattern, HookAction, HookBody, HookEntry, HookId};
+    let guard = r#"test "$(pwd)" = /config/rc || exit 3
+case "$KJ_TOOL_PLAN" in *forbidden*) echo 'no forbidden' >&2; exit 1;; esac
+exit 0"#;
+    let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
+    let mut jobs = bind_remote(&rig).await;
+    rig.broker.hooks().write().await.pre_call.entries.insert(0, HookEntry {
+        id: HookId("guard".into()),
+        match_instance: None,
+        match_tool: Some(GlobPattern("shell".into())),
+        match_context: None,
+        match_principal: None,
+        action: HookAction::Invoke(HookBody::Kaish(guard.into())),
+        priority: 0,
+        kaish_script_id: None,
+    });
+    let denied = rig.run_text("echo forbidden").await;
+    assert!(denied.contains("no forbidden"), "{denied}");
+    nothing_sent(&mut jobs);
+    assert_eq!(sent.calls(), 0, "a denied command is not judged");
+    let (ran, request) = tokio::join!(rig.run_text("cargo --version"), serve_one(&mut jobs, "ran-there"));
+    assert!(ran.contains("ran-there"), "{ran}");
+    assert_eq!(request.program, "cargo --version");
+    rig.finish().await;
+}
+
 /// A bound context's command is judged like any other, is told the judge the
 /// real bounds, and runs on the provider with what the judge was shown.
 #[tokio::test]
