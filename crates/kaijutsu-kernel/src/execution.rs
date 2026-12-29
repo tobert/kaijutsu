@@ -5,7 +5,7 @@
 mod classify;
 mod provider;
 pub use classify::{ProgramTarget, classify_bound_program, classify_planned};
-pub use provider::{Binding, ProviderCommand, ProviderInfo, ReconcileNotice, Registry, RunError};
+pub use provider::{Binding, ProviderCommand, ProviderInfo, ReconcileNotice, Registry, RemoteNodeHeartbeat, RunError};
 
 /// Result of an engine call. Mirrors the shape the virtual-server adapter
 /// needs to translate into a `KernelToolResult`.

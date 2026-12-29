@@ -99,7 +99,7 @@ impl BlockStore {
         if !prepared.is_empty() {
             drop(db_guard);
             self.recompute_live_status(next, &entry.doc.statuses_ordered());
-            self.emit_group(anchor_inserts(&entry.doc, events));
+            self.emit_group(entry.kind, anchor_inserts(&entry.doc, events));
             entry.poisoned = false;
         }
         Ok(value)

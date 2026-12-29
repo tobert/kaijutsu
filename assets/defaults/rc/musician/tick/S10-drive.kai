@@ -31,6 +31,14 @@
 # modeled`). A failed read does not stop the phrase: the tick still drives,
 # then ends with status 1 and the cause. Unset, nothing changes.
 #
+# KJ_LISTEN_SYSTEM, from the context env, opts into operational weather cues
+# when set to `1`. On each tick it reads `/run/pulse/weather.json`; when the
+# file is present and fresh (`stale == false`), it adds a compact summary of the
+# normalized `[0.0, 1.0]` channels (`load`, `turn_pressure`, `burst_pressure`,
+# `db_contention`, `pending_asks`, `cadence`, `remote_rig_health`) to the
+# prompt. A missing, unreadable, or stale snapshot is skipped quietly without
+# failing the tick. Unset or any value other than `1`, nothing changes.
+#
 # One phrase is open at a time. While this performer still has unsettled work
 # on the track (KJ_OPEN_WORK above 0), the tick admits nothing and ends with
 # status 0. A repeat is not open work.
@@ -134,6 +142,24 @@ $played_feel
 $played_note"
   else
     notes_failed="$played"
+  fi
+fi
+if [[ "${KJ_LISTEN_SYSTEM:-}" = "1" ]]; then
+  weather_raw="$(cat /run/pulse/weather.json 2>/dev/null || true)"
+  weather_line="$(jq -n -r --arg raw "$weather_raw" '
+    ($raw | fromjson?) |
+    if (type == "object")
+       and (.stale == false)
+       and ([.load, .turn_pressure, .burst_pressure, .db_contention, .pending_asks, .cadence, .remote_rig_health] | all(type == "number"))
+    then
+      "load=\((.load * 100 + 0.5 | floor) / 100) turn=\((.turn_pressure * 100 + 0.5 | floor) / 100) burst=\((.burst_pressure * 100 + 0.5 | floor) / 100) db=\((.db_contention * 100 + 0.5 | floor) / 100) asks=\((.pending_asks * 100 + 0.5 | floor) / 100) cadence=\((.cadence * 100 + 0.5 | floor) / 100) rig_health=\((.remote_rig_health * 100 + 0.5 | floor) / 100)"
+    else
+      ""
+    end' 2>/dev/null || true)"
+  if test -n "$weather_line"; then
+    extra="$extra
+System weather (0..1; load..cadence 0=idle..1=high, rig_health 1=healthy):
+$weather_line"
   fi
 fi
 kj drive --track "$KJ_TRACK" --score-at "$target" --fallback last-good --prompt "Commit at tick $target. Transport: tick $KJ_TICK, phrase $KJ_PHRASE, $KJ_TEMPO BPM, 4/4. Recently played (oldest to newest JSON): $KJ_HEARD. Play the next $KJ_PHRASE_BEATS beats ($bars bars), continuing seamlessly from what we just played. Your header and register come from your chair. Output raw ABC only.$extra"

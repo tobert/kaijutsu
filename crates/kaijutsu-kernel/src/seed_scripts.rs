@@ -1978,4 +1978,25 @@ mod tests {
             assert!(!is_authority_path(rel), "{rel}");
         }
     }
+
+    /// Musician tick weather coupling is strictly opt-in behind `KJ_LISTEN_SYSTEM=1`,
+    /// reads `/run/pulse/weather.json`, skips stale snapshots, and keeps Rust paths
+    /// out of model/operator-facing RC prose (`docs/writing.md`).
+    #[test]
+    fn musician_tick_weather_coupling_is_opt_in_and_clean() {
+        let body = seed_body("/config/rc/musician/tick/S10-drive.kai")
+            .expect("musician tick script seeded");
+        assert!(
+            body.contains("if [[ \"${KJ_LISTEN_SYSTEM:-}\" = \"1\" ]]; then"),
+            "system weather coupling must be strictly gated on KJ_LISTEN_SYSTEM=1"
+        );
+        assert!(body.contains("/run/pulse/weather.json"));
+        assert!(body.contains(".stale == false"));
+        assert!(body.contains("all(type == \"number\")"));
+        assert!(body.contains("rig_health="));
+        assert!(
+            !body.contains("::"),
+            "RC scripts must not contain internal Rust module paths"
+        );
+    }
 }

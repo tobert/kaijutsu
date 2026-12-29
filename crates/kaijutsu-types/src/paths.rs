@@ -50,6 +50,9 @@ pub const ROSTER_RUN_ROOT: &str = "/run/roster";
 /// Root of the read-only price tables as CSV (`/run/prices/current.csv`, `history.csv`).
 pub const PRICES_RUN_ROOT: &str = "/run/prices";
 
+/// Root of the ephemeral operational-weather view (`/run/pulse/weather.json`).
+pub const PULSE_RUN_ROOT: &str = "/run/pulse";
+
 /// Root of the read-only content-addressed object pool (`/v/cas/<shard>/<hash>`).
 pub const CAS_ROOT: &str = "/v/cas";
 

@@ -485,6 +485,23 @@ fn map_unique_violation(e: rusqlite::Error, msg: impl Into<String>) -> KernelDbE
 // KernelDb
 // ============================================================================
 
+/// Bounded in-memory log of committed context rotations so `SystemWeather` can
+/// count public rotation cadence while excluding hidden contexts.
+const MAX_ROTATION_EVENTS: usize = 512;
+
+#[derive(Default)]
+struct RotationEventLog {
+    next_seq: u64,
+    entries: std::collections::VecDeque<(u64, ContextId, ContextId)>,
+}
+
+/// Lightweight ID-only visibility snapshot consumed by `SystemWeather`.
+#[derive(Debug, Default)]
+pub struct WeatherVisibilitySnapshot {
+    pub hidden: HashSet<ContextId>,
+    pub pending_ask_contexts: Vec<Vec<u8>>,
+}
+
 /// SQLite database for kernel context metadata.
 pub struct KernelDb {
     conn: Connection,
@@ -503,6 +520,8 @@ pub struct KernelDb {
     /// (default `["isolated-"]`). Kept in sync with
     /// [`Kernel::set_isolated_label_prefixes`](crate::Kernel::set_isolated_label_prefixes).
     isolated_label_prefixes: Vec<String>,
+    /// Bounded recent committed rotations `(seq, predecessor, successor)`.
+    rotation_events: parking_lot::Mutex<RotationEventLog>,
     /// Owns the throwaway directory a `temporary()` database was opened
     /// under; `None` for every `open()`. Held only for its `Drop` — removing
     /// the directory (and the `.db` file inside it) once nothing can reach
@@ -518,6 +537,127 @@ impl KernelDb {
 
     pub(crate) fn conn_for_ledger(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Record a committed rotation in the bounded in-memory ring.
+    pub(crate) fn record_committed_rotation(&self, predecessor: ContextId, successor: ContextId) {
+        let mut log = self.rotation_events.lock();
+        log.next_seq = log.next_seq.saturating_add(1);
+        let seq = log.next_seq;
+        log.entries.push_back((seq, predecessor, successor));
+        while log.entries.len() > MAX_ROTATION_EVENTS {
+            log.entries.pop_front();
+        }
+    }
+
+    /// Return `(latest_seq, rotations_after_seq)` as `(predecessor, successor)` pairs.
+    pub fn rotation_events_since(&self, after_seq: u64) -> (u64, Vec<(ContextId, ContextId)>) {
+        let log = self.rotation_events.lock();
+        let pairs = log
+            .entries
+            .iter()
+            .filter(|(seq, _, _)| *seq > after_seq)
+            .map(|(_, pred, succ)| (*pred, *succ))
+            .collect();
+        (log.next_seq, pairs)
+    }
+
+    /// Return every context (live or archived) whose label starts with any non-empty
+    /// prefix in `prefixes`.
+    pub fn private_labeled_contexts(&self, prefixes: &[String]) -> KernelDbResult<Vec<ContextId>> {
+        if !prefixes.iter().any(|p| !p.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT context_id, label FROM contexts WHERE label IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((read_context_id(row, 0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (ctx, label) = row?;
+            if prefixes.iter().any(|p| !p.is_empty() && label.starts_with(p)) {
+                out.push(ctx);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lightweight single-pass visibility snapshot for `SystemWeather`.
+    ///
+    /// Returns the exact set of hidden `ContextId`s (`isolated_contexts`,
+    /// `console_assists`, `internal_actors`-performed contexts, plus contexts
+    /// whose label matches `isolated_label_prefixes` or `private_prefixes`) and
+    /// raw `context_id` BLOBs of `pending` approvals — avoiding full
+    /// `ApprovalRow` hydration and per-context lineage queries. Any SQL error
+    /// propagates loudly so callers fail closed.
+    pub fn weather_visibility_snapshot(
+        &self,
+        private_prefixes: &[String],
+    ) -> KernelDbResult<WeatherVisibilitySnapshot> {
+        let mut hidden = HashSet::new();
+
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT context_id FROM isolated_contexts
+                 UNION
+                 SELECT assist_ctx FROM console_assists
+                 UNION
+                 SELECT c.context_id FROM contexts c
+                   JOIN internal_actors i ON i.principal_id = c.performer",
+            )?;
+            let rows = stmt.query_map([], |row| read_context_id(row, 0))?;
+            for row in rows {
+                hidden.insert(row?);
+            }
+        }
+
+        let has_isolated_prefix = self.isolated_label_prefixes.iter().any(|p| !p.is_empty());
+        let has_private_prefix = private_prefixes.iter().any(|p| !p.is_empty());
+        if has_isolated_prefix || has_private_prefix {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT context_id, label FROM contexts WHERE label IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((read_context_id(row, 0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (ctx, label) = row?;
+                if self.is_isolated_label(&label)
+                    || private_prefixes
+                        .iter()
+                        .any(|p| !p.is_empty() && label.starts_with(p))
+                {
+                    hidden.insert(ctx);
+                }
+            }
+        }
+
+        let pending_ask_contexts: Vec<Vec<u8>> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT context_id FROM approvals WHERE status = 'pending'")?;
+            let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+            rows.collect::<SqliteResult<_>>()?
+        };
+
+        Ok(WeatherVisibilitySnapshot {
+            hidden,
+            pending_ask_contexts,
+        })
+    }
+
+    /// Cheap check used when recording a rotation event so hidden-context
+    /// rotations cannot evict unread public rotations from the bounded ring.
+    pub(crate) fn is_db_hidden_context(&self, ctx: ContextId) -> KernelDbResult<bool> {
+        if self.isolated_context_owner(ctx)?.is_some() {
+            return Ok(true);
+        }
+        if self.console_private_owner(ctx)?.is_some() {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// The file this database was opened from, or `None` for an in-memory
@@ -567,6 +707,7 @@ impl KernelDb {
             binding_generations: std::sync::Mutex::new(std::collections::HashMap::new()),
             block_rows_ok: std::sync::OnceLock::new(),
             isolated_label_prefixes: vec!["isolated-".to_string()],
+            rotation_events: parking_lot::Mutex::new(RotationEventLog::default()),
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })
@@ -659,6 +800,7 @@ impl KernelDb {
             binding_generations: std::sync::Mutex::new(std::collections::HashMap::new()),
             block_rows_ok: std::sync::OnceLock::new(),
             isolated_label_prefixes: vec!["isolated-".to_string()],
+            rotation_events: parking_lot::Mutex::new(RotationEventLog::default()),
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })

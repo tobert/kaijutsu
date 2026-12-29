@@ -1470,6 +1470,10 @@ pub async fn create_shared_kernel_with_confinement(
     let prices_fs = kaijutsu_kernel::vfs::PricesFs::new(kernel_db_arc.clone());
     kernel.mount(paths::PRICES_RUN_ROOT, prices_fs).await;
 
+    // Ephemeral operational weather at /run/pulse/weather.json.
+    let pulse_fs = kaijutsu_kernel::vfs::PulseFs::new(kernel.weather_store().clone());
+    kernel.mount(paths::PULSE_RUN_ROOT, pulse_fs).await;
+
     // Read-only CAS object pool at /v/cas.
     let cas_fs = kaijutsu_kernel::vfs::CasFs::new(kernel.cas().clone());
     kernel.mount(paths::CAS_ROOT, cas_fs).await;

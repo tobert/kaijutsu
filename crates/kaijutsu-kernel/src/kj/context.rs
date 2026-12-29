@@ -3421,6 +3421,7 @@ impl KjDispatcher {
         let archived: Vec<ContextId> = archived.into_iter().collect();
         for &id in &archived {
             self.kernel().hud().forget(id);
+            self.kernel().blocks().forget_commit_counter(id);
             self.detach_from_scheduler_unacked(id);
         }
         let mut drift = self.drift_router().write();

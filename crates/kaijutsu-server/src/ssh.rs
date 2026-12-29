@@ -666,6 +666,14 @@ impl SshServer {
             );
         }
 
+        // Off-clock operational weather sampler backing `/run/pulse/weather.json`
+        // and the `weather.updated` Timing FlowBus topic (never on `beat-scheduler`).
+        kaijutsu_kernel::weather::spawn_weather_sampler(
+            Arc::clone(&shared_kernel.kernel),
+            kaijutsu_kernel::weather::WeatherConfig::default(),
+            shared_kernel.shutdown.clone(),
+        );
+
         // Subscribe before publishing the kernel so startup fails rather than leaving approved work undelivered.
         shared_kernel.kernel.start_approval_delivery().map_err(std::io::Error::other)?;
         shared_kernel.kernel.warn_if_unguarded().await;

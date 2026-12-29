@@ -23,7 +23,8 @@ use crate::execution::ExecResult;
 use crate::mcp::CallContext;
 use crate::flows::{
     SharedBlockFlowBus, SharedEditorFlowBus, SharedLedgerFlowBus, SharedTurnFlowBus,
-    shared_block_flow_bus, shared_editor_flow_bus, shared_ledger_flow_bus, shared_turn_flow_bus,
+    SharedWeatherFlowBus, shared_block_flow_bus, shared_editor_flow_bus, shared_ledger_flow_bus,
+    shared_turn_flow_bus, shared_weather_flow_bus,
 };
 use crate::llm::{LlmRegistry, Provider};
 use crate::mcp::Broker;
@@ -269,6 +270,12 @@ pub struct Kernel {
     editor_flows: SharedEditorFlowBus,
     /// Kernel-wide FlowBus for approval-ledger change notifications.
     ledger_flows: SharedLedgerFlowBus,
+    /// Kernel-wide FlowBus for off-clock operational weather updates (`Timing` lane).
+    weather_flows: SharedWeatherFlowBus,
+    /// Latest off-clock operational weather snapshot backing `/run/pulse/weather.json`.
+    weather_store: Arc<crate::weather::WeatherStore>,
+    /// Lock-free atomic histogram of `KernelDb` mutex acquisition wait times.
+    db_lock_wait: Arc<crate::weather::LockWaitHistogram>,
     /// What a connection's session says about its key right now: whether it
     /// is a verified `user` key. Registered by the server for each live
     /// connection and asked at decision time, so a demotion takes effect on
@@ -581,6 +588,9 @@ impl Kernel {
             board_editors: parking_lot::Mutex::new(std::collections::HashMap::new()),
             editor_flows: shared_editor_flow_bus(default_flow_capacity()),
             ledger_flows: shared_ledger_flow_bus(default_flow_capacity()),
+            weather_flows: shared_weather_flow_bus(default_flow_capacity()),
+            weather_store: Arc::new(crate::weather::WeatherStore::default()),
+            db_lock_wait: Arc::new(crate::weather::LockWaitHistogram::new()),
             session_user_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             session_key_fingerprints: parking_lot::Mutex::new(std::collections::HashMap::new()),
             session_callers: Default::default(),
@@ -1466,6 +1476,25 @@ impl Kernel {
         &self.ledger_flows
     }
 
+    pub fn weather_flows(&self) -> &SharedWeatherFlowBus {
+        &self.weather_flows
+    }
+
+    /// Ephemeral operational-weather snapshot store backing `/run/pulse/weather.json`.
+    pub fn weather_store(&self) -> &Arc<crate::weather::WeatherStore> {
+        &self.weather_store
+    }
+
+    /// Lock-free atomic histogram of `KernelDb` lock-acquisition wait times.
+    pub fn db_lock_wait(&self) -> &Arc<crate::weather::LockWaitHistogram> {
+        &self.db_lock_wait
+    }
+
+    /// Acquire `KernelDb` while recording mutex wait duration into [`Self::db_lock_wait`].
+    pub fn lock_db(&self) -> parking_lot::MutexGuard<'_, crate::kernel_db::KernelDb> {
+        self.db_lock_wait.lock_timed(&self.db)
+    }
+
     pub fn drift(&self) -> &SharedDriftRouter {
         &self.drift
     }
@@ -1962,6 +1991,11 @@ impl Kernel {
         }
         let check = self.agent_enrollment.read().clone();
         Ok(check.is_some_and(|check| check(agent, owner)))
+    }
+
+    /// Snapshot the configured private list-filter prefixes (default `["private-"]`).
+    pub fn private_label_prefixes(&self) -> Vec<String> {
+        self.private_label_prefixes.read().clone()
     }
 
     /// Whether `label` matches a configured private list-filter prefix

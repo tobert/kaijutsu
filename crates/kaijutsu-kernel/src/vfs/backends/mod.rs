@@ -64,6 +64,7 @@ pub(crate) mod faulty;
 mod local;
 mod memory;
 mod prices;
+mod pulse;
 mod roster;
 mod share;
 
@@ -95,6 +96,7 @@ pub use cas::{CasFs, object_at as cas_object_at};
 pub use local::LocalBackend;
 pub use memory::MemoryBackend;
 pub use prices::PricesFs;
+pub use pulse::PulseFs;
 pub use roster::RosterFs;
 pub use share::{ShareFs, ShareRegisterError, ShareRegistry, ShareRow, SHARE_OP_TIMEOUT};
 
@@ -108,9 +110,10 @@ mod tests {
     async fn the_read_only_views_refuse_every_write() {
         let db = std::sync::Arc::new(parking_lot::Mutex::new(crate::kernel_db::KernelDb::temporary().unwrap()));
         let pool = tempfile::TempDir::new().unwrap();
-        let views: [(&str, Box<dyn VfsOps>); 4] = [
+        let views: [(&str, Box<dyn VfsOps>); 5] = [
             ("cas", Box::new(CasFs::new(std::sync::Arc::new(kaijutsu_cas::FileStore::at_path(pool.path()))))),
             ("prices", Box::new(PricesFs::new(db.clone()))),
+            ("pulse", Box::new(PulseFs::new(std::sync::Arc::new(crate::weather::WeatherStore::default())))),
             ("roster", Box::new(RosterFs::new(std::sync::Arc::new(crate::roster::RosterStore::new(db))))),
             ("share", Box::new(ShareFs::new(std::sync::Arc::new(ShareRegistry::new())))),
         ];

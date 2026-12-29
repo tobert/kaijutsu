@@ -296,6 +296,9 @@ pub struct BlockStore {
     live_status: DashMap<ContextId, Status>,
     /// In-memory streaming tail state and async `block_chunks` flush tracker.
     stream_tracker: stream_text::StreamTracker,
+    /// Per-context monotonic commit counters (sampled off-clock by `SystemWeather`
+    /// with privacy filtering applied at read time).
+    commits_by_context: DashMap<ContextId, std::sync::atomic::AtomicU64>,
     /// Test fault injection: `insert_from_snapshot_as` fails when this countdown hits 1.
     #[cfg(test)]
     fail_insert_countdown: std::sync::atomic::AtomicUsize,
@@ -350,6 +353,7 @@ impl BlockStore {
             block_flows: None,
             live_status: DashMap::new(),
             stream_tracker: stream_text::StreamTracker::default(),
+            commits_by_context: DashMap::new(),
             #[cfg(test)]
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -379,6 +383,7 @@ impl BlockStore {
             block_flows: Some(block_flows),
             live_status: DashMap::new(),
             stream_tracker: stream_text::StreamTracker::default(),
+            commits_by_context: DashMap::new(),
             #[cfg(test)]
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -412,6 +417,7 @@ impl BlockStore {
             block_flows: None,
             live_status: DashMap::new(),
             stream_tracker: stream_text::StreamTracker::default(),
+            commits_by_context: DashMap::new(),
             #[cfg(test)]
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -446,6 +452,7 @@ impl BlockStore {
             block_flows: Some(block_flows),
             live_status: DashMap::new(),
             stream_tracker: stream_text::StreamTracker::default(),
+            commits_by_context: DashMap::new(),
             #[cfg(test)]
             fail_insert_countdown: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -514,8 +521,11 @@ impl BlockStore {
     }
 
     /// Publish a complete accepted mutation while its document guard is held.
-    fn emit_group(&self, events: Vec<BlockFlow>) {
+    fn emit_group(&self, kind: DocKind, events: Vec<BlockFlow>) {
         if events.is_empty() { return; }
+        if kind == DocKind::Conversation {
+            self.record_commit_events(&events);
+        }
         #[cfg(test)]
         {
             let hook = self.before_publish.lock().take();
@@ -524,6 +534,39 @@ impl BlockStore {
         if let Some(bus) = &self.block_flows {
             bus.publish_batch(events);
         }
+    }
+
+    fn record_commit_events(&self, events: &[BlockFlow]) {
+        use std::sync::atomic::Ordering;
+        let Some(ctx) = events
+            .iter()
+            .find(|e| e.version().is_some())
+            .map(BlockFlow::context_id)
+        else {
+            return;
+        };
+        if let Some(counter) = self.commits_by_context.get(&ctx) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.commits_by_context
+                .entry(ctx)
+                .or_default()
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Lock-free snapshot of cumulative commit counts keyed by context.
+    pub fn commit_counts_snapshot(&self) -> Vec<(ContextId, u64)> {
+        use std::sync::atomic::Ordering;
+        self.commits_by_context
+            .iter()
+            .map(|e| (*e.key(), e.value().load(Ordering::Relaxed)))
+            .collect()
+    }
+
+    /// Drop the in-memory commit counter for an archived or retired context.
+    pub fn forget_commit_counter(&self, context_id: ContextId) {
+        self.commits_by_context.remove(&context_id);
     }
 
     /// Get the current agent ID.
@@ -670,6 +713,9 @@ impl BlockStore {
                 }
 
                 vacant.insert(entry);
+                if kind == DocKind::Conversation {
+                    self.commits_by_context.entry(context_id).or_default();
+                }
 
                 Ok(())
             }
@@ -861,7 +907,7 @@ impl BlockStore {
                 }
                 self.recompute_live_status(context_id, &[snapshot.status]);
                 let _entry = vacant.insert(entry);
-                self.emit_group(vec![BlockFlow::Inserted {
+                self.emit_group(kind, vec![BlockFlow::Inserted {
                     context_id,
                     block: Arc::new(snapshot),
                     after_id: None,
@@ -1017,6 +1063,7 @@ impl BlockStore {
         }
         self.doc_metadata.remove(&context_id);
         self.live_status.remove(&context_id);
+        self.commits_by_context.remove(&context_id);
         self.stream_tracker.forget_context(context_id);
         Ok(())
     }
@@ -1421,7 +1468,7 @@ impl BlockStore {
                 _ => {}
             }
         }
-        self.emit_group(anchor_inserts(&entry.doc, events));
+        self.emit_group(entry.kind, anchor_inserts(&entry.doc, events));
         entry.poisoned = false;
         Ok(result)
     }
