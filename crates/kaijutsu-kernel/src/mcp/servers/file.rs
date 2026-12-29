@@ -367,6 +367,8 @@ impl McpServerLike for FileToolsServer {
                     && let Err(denied) = guard.check_read(&tool_ctx, &path)
                 {
                     denied
+                } else if let Some(denied) = self.admit_cas_path_read(&path, &tool_ctx) {
+                    denied
                 } else {
                     match self.cache.read_text(&path).await {
                         Ok(content) => {
@@ -400,6 +402,8 @@ impl McpServerLike for FileToolsServer {
                 if let Some(ref guard) = self.guard
                     && let Err(denied) = guard.check_read(&tool_ctx, &path)
                 {
+                    denied
+                } else if let Some(denied) = self.admit_cas_path_read(&path, &tool_ctx) {
                     denied
                 } else {
                     self.view_image(&path, &tool_ctx).await?
@@ -503,19 +507,39 @@ impl McpServerLike for FileToolsServer {
                         .with_options(options);
                     match walker.collect().await {
                         Ok(paths) => {
-                            let output: String = paths
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-
-                            if paths.is_empty() {
+                            let reader = self.artifact_reader_for(&tool_ctx);
+                            let mut visible = Vec::with_capacity(paths.len());
+                            let mut auth_err = None;
+                            {
+                                let db = self.config_db.lock();
+                                for p in paths {
+                                    if let Some(hash) = crate::vfs::cas_object_at(&p) {
+                                        match db.can_read_cas_hash(hash.as_str(), &reader) {
+                                            Ok(true) => {}
+                                            Ok(false) => continue,
+                                            Err(e) => {
+                                                auth_err = Some(format!("Glob walk failed: {e}"));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    visible.push(p);
+                                }
+                            }
+                            if let Some(err) = auth_err {
+                                ExecResult::failure(1, err)
+                            } else if visible.is_empty() {
                                 ExecResult::success("No matches found.")
                             } else {
+                                let output: String = visible
+                                    .iter()
+                                    .map(|p| p.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
                                 ExecResult::success(format!(
                                     "{}\n\n{} matches",
                                     output,
-                                    paths.len()
+                                    visible.len()
                                 ))
                             }
                         }
@@ -540,6 +564,39 @@ impl McpServerLike for FileToolsServer {
 }
 
 impl FileToolsServer {
+    fn artifact_reader_for(&self, tool_ctx: &CallContext) -> crate::kernel_db::ArtifactReader {
+        crate::kernel_db::ArtifactReader {
+            requester: tool_ctx.inv.principal_id,
+            performer: tool_ctx.inv.actor_id,
+            context: tool_ctx.inv.context_id,
+            owner_user_key: false,
+        }
+    }
+
+    /// Gate a tool read of a `/v/cas/<ab>/<hash>` path through the uniform
+    /// CAS/artifact seam. Returns `Some(ExecResult)` on refusal or DB fault.
+    fn admit_cas_path_read(&self, path: &str, tool_ctx: &CallContext) -> Option<ExecResult> {
+        let hash = crate::vfs::cas_object_at(std::path::Path::new(path))?;
+        let hash_str = hash.to_string();
+        let reader = self.artifact_reader_for(tool_ctx);
+        let read = crate::kernel_db::CasRead {
+            requester: reader.requester,
+            performer: reader.performer,
+            context: reader.context,
+            hash: Some(&hash_str),
+            route: crate::kernel_db::CasReadRoute::Shell,
+            owner_user_key: false,
+        };
+        match self.config_db.lock().cas_read_allowed(&read) {
+            Ok(()) => None,
+            Err(crate::kernel_db::CasReadStop::NotFound(_)) => Some(ExecResult::failure(
+                1,
+                format!("{path}: not found or not a text file"),
+            )),
+            Err(stop) => Some(ExecResult::failure(1, format!("{path}: {stop}"))),
+        }
+    }
+
     /// The refusal for a change at `path` outside the performer's `/config`
     /// reach, before the file cache or the disk sees it.
     async fn refuse_config_write(&self, actor: kaijutsu_types::PrincipalId, path: &str) -> Option<ExecResult> {

@@ -223,6 +223,17 @@ impl KjDispatcher {
     /// Deliberately a raw VFS read, bypassing the file-doc cache: this side
     /// exists to answer "what would a cold reader see?".
     async fn read_disk(&self, path: &str, caller: &KjCaller) -> Result<Option<String>, String> {
+        if let Some(hash) = crate::vfs::cas_object_at(std::path::Path::new(path)) {
+            match self.admit_cas_read(
+                caller,
+                Some(hash.as_str()),
+                crate::kernel_db::CasReadRoute::Shell,
+            ) {
+                Ok(()) => {}
+                Err(crate::kernel_db::CasReadStop::NotFound(_)) => return Ok(None),
+                Err(stop) => return Err(format!("read {path}: {stop}")),
+            }
+        }
         match self
             .kernel()
             .vfs()
@@ -268,6 +279,19 @@ impl KjDispatcher {
         caller: &KjCaller,
         read_paths: &mut Vec<String>,
     ) -> Result<String, String> {
+        if let Some(hash) = crate::vfs::cas_object_at(std::path::Path::new(path)) {
+            match self.admit_cas_read(
+                caller,
+                Some(hash.as_str()),
+                crate::kernel_db::CasReadRoute::Shell,
+            ) {
+                Ok(()) => {}
+                Err(crate::kernel_db::CasReadStop::NotFound(_)) => {
+                    return Err(format!("read {path}: not found or not a text file"));
+                }
+                Err(stop) => return Err(format!("read {path}: {stop}")),
+            }
+        }
         let (text, from_disk) = self
             .kernel()
             .file_cache()

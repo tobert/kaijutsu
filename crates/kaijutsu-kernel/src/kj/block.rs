@@ -574,7 +574,7 @@ impl KjDispatcher {
                     && ctf.as_ref().is_none_or(|ct| match ct {
                         ContentTypeFilter::Kind(kind) => b.content_type == *kind,
                         ContentTypeFilter::Mime(mime) => {
-                            self.block_resolved_mime(b).as_deref() == Some(mime.as_str())
+                            self.block_resolved_mime(b, caller).as_deref() == Some(mime.as_str())
                         }
                     })
             })
@@ -960,25 +960,37 @@ impl KjDispatcher {
         if !snapshots.iter().any(|b| self.block_cas_hash(b).is_some()) {
             return Ok(());
         }
+        let reader = self.artifact_reader(caller);
         let read = crate::kernel_db::CasRead {
-            requester: caller.inv.principal_id,
-            performer: caller.inv.actor_id,
-            context: caller.inv.context_id,
+            requester: reader.requester,
+            performer: reader.performer,
+            context: reader.context,
             hash: None,
             route: crate::kernel_db::CasReadRoute::KjBlockMime,
+            owner_user_key: reader.owner_user_key,
         };
         self.kernel_db().lock().cas_read_allowed(&read)
     }
 
-    fn block_resolved_mime(&self, snap: &kaijutsu_types::BlockSnapshot) -> Option<String> {
+    fn block_resolved_mime(&self, snap: &kaijutsu_types::BlockSnapshot, caller: &KjCaller) -> Option<String> {
         match self.block_cas_hash(snap) {
-            Some(hash) => self
-                .kernel()
-                .cas()
-                .inspect(&hash)
-                .ok()
-                .flatten()
-                .map(|r| r.mime_type),
+            Some(hash) => {
+                let reader = self.artifact_reader(caller);
+                let allowed = self
+                    .kernel_db()
+                    .lock()
+                    .can_read_cas_hash(hash.as_str(), &reader)
+                    .unwrap_or(false);
+                if !allowed {
+                    return None;
+                }
+                self.kernel()
+                    .cas()
+                    .inspect(&hash)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.mime_type)
+            }
             None => Some(snap.content_type.as_mime().to_string()),
         }
     }
@@ -1043,7 +1055,7 @@ impl KjDispatcher {
                 let found = snapshots
                     .into_iter()
                     .rev()
-                    .find(|b| self.block_resolved_mime(b).as_deref() == Some(mime));
+                    .find(|b| self.block_resolved_mime(b, caller).as_deref() == Some(mime));
                 let snap = match found {
                     Some(s) => s,
                     None => {
@@ -1074,12 +1086,14 @@ impl KjDispatcher {
         let (bytes, mime): (Vec<u8>, String) = match &cas_ref {
             Some(hash) => {
                 let hash_text = hash.to_string();
+                let reader = self.artifact_reader(caller);
                 let read = crate::kernel_db::CasRead {
-                    requester: caller.inv.principal_id,
-                    performer: caller.inv.actor_id,
-                    context: caller.inv.context_id,
+                    requester: reader.requester,
+                    performer: reader.performer,
+                    context: reader.context,
                     hash: Some(&hash_text),
                     route: crate::kernel_db::CasReadRoute::KjBlockCat,
+                    owner_user_key: reader.owner_user_key,
                 };
                 if let Err(stop) = self.kernel_db().lock().cas_read_allowed(&read) {
                     return KjResult::Err(format!("kj block cat: {stop}"));
@@ -1737,7 +1751,7 @@ impl KjDispatcher {
         // or video object by its CAS-recorded type) and refuse loudly rather
         // than label something that does not match as `ContentType::Media`.
         if declared_content_type == ContentType::Media
-            && let Err(e) = self.validate_image_block_content(&content_type, &content_str)
+            && let Err(e) = self.validate_image_block_content(&content_type, &content_str, caller)
         {
             return KjResult::Err(format!("kj block create: {e}"));
         }
@@ -1785,6 +1799,7 @@ impl KjDispatcher {
         &self,
         content_type: &str,
         content: &str,
+        caller: &KjCaller,
     ) -> Result<(), String> {
         let hash = content.parse::<kaijutsu_cas::ContentHash>().map_err(|_| {
             format!(
@@ -1792,6 +1807,13 @@ impl KjDispatcher {
                  (32 hex chars); '{content}' is not one"
             )
         })?;
+        if let Err(stop) = self.admit_cas_read(
+            caller,
+            Some(hash.as_str()),
+            crate::kernel_db::CasReadRoute::KjBlockMime,
+        ) {
+            return Err(stop.to_string());
+        }
         let cas = self.kernel().cas();
         if content_type.starts_with("audio/") || content_type.starts_with("video/") {
             let recorded = cas

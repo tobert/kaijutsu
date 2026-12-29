@@ -12,9 +12,10 @@ mod rate_limit;
 mod shadow;
 mod slot;
 pub mod alias;
+pub mod artifact;
 pub mod attach;
 pub mod audio;
-mod audio_capture;
+pub(crate) mod audio_capture;
 pub mod backend;
 pub mod binding;
 pub mod ledger;
@@ -997,6 +998,9 @@ impl KjDispatcher {
         }
         if cmd == "board" {
             return boxed(|| self.dispatch_board(&argv[1..], caller)).await;
+        }
+        if cmd == "artifact" {
+            return boxed(|| self.dispatch_artifact(&argv[1..], caller)).await;
         }
         if cmd == "cas" {
             return boxed(|| self.dispatch_cas(&argv[1..], caller)).await;

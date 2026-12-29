@@ -1525,10 +1525,26 @@ pub(crate) async fn resolve_turn_media(
     db: &std::sync::Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
     documents: &crate::block_store::SharedBlockStore,
     slots: &crate::model_resolution::TurnMediaSlots,
+    context_id: kaijutsu_types::ContextId,
 ) {
     use base64::Engine;
     use kaijutsu_cas::ContentHash;
     use media_cache::ResolvedMedia;
+
+    let turn_reader: Option<crate::kernel_db::ArtifactReader> = {
+        let guard = db.lock();
+        guard
+            .get_context(context_id)
+            .ok()
+            .flatten()
+            .and_then(|c| c.performer.or(Some(c.created_by)))
+            .map(|performer| crate::kernel_db::ArtifactReader {
+                requester: performer,
+                performer,
+                context: Some(context_id),
+                owner_user_key: false,
+            })
+    };
 
     for msg in messages.iter_mut() {
         let MessageContent::Blocks(blocks) = &mut msg.content else {
@@ -1547,6 +1563,25 @@ pub(crate) async fn resolve_turn_media(
                 Ok(h) => h,
                 Err(_) => continue,
             };
+
+            // Enforce uniform artifact byte authorization before inspecting or
+            // hydrating bytes from cache or CAS. Fail closed if the context
+            // lookup or DB authorization fails.
+            let allowed = match turn_reader {
+                Some(ref reader) => db
+                    .lock()
+                    .can_read_cas_hash(parsed.as_str(), reader)
+                    .unwrap_or(false),
+                None => false,
+            };
+            if !allowed {
+                *block = ContentBlock::Text {
+                    text: format!(
+                        "[media {hash} omitted: private artifact outside this context's granted scope]"
+                    ),
+                };
+                continue;
+            }
 
             // Identify real CAS MIME type first (from cache or CAS sidecar)
             // without loading or cloning payload bytes unless the slot sends

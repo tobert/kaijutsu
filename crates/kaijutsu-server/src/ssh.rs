@@ -1556,6 +1556,7 @@ impl server::Handler for ConnectionHandler {
                 let kernel = &self.registry.kernel.kernel;
                 let reader = crate::console_assist_wire::Reader::new(
                     principal, self.key_fingerprint.clone(), Some(self.registry.auth_db.clone()));
+                let reader_for_owner = reader.clone();
                 let weak = Arc::downgrade(kernel);
                 let reach: kaijutsu_kernel::vfs::ConfigReach = Arc::new(move || match weak.upgrade() {
                     Some(kernel) => reader.config_writes(&kernel),
@@ -1566,7 +1567,12 @@ impl server::Handler for ConnectionHandler {
                 });
                 let vfs = std::sync::Arc::new(kaijutsu_kernel::vfs::ScopedVfs::live(
                     kernel.vfs().clone(), reach));
-                let session_handler = crate::sftp::SftpSession::new(principal, vfs, self.registry.kernel.kernel_db.clone());
+                let session_handler = crate::sftp::SftpSession::with_owner_key_check(
+                    principal,
+                    vfs,
+                    self.registry.kernel.kernel_db.clone(),
+                    Arc::new(move || reader_for_owner.is_user_key()),
+                );
                 russh_sftp::server::run(chan.into_stream(), session_handler).await;
                 session.channel_success(channel)?;
                 Ok(())

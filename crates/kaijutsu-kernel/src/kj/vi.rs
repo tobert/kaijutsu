@@ -141,21 +141,31 @@ impl KjDispatcher {
             session_id: caller.inv.session_id,
         });
         match parsed.command {
-            EditorCommand::Open { paths } => match kernel
-                .editor_open_signaled(&paths, opener)
-                .await
-            {
-                Ok((id, _)) if opener.is_none()
-                    && kernel.editor_set_owner(id, &[caller.inv.principal_id, caller.inv.actor_id]).is_err() =>
-                {
-                    KjResult::Err(format!("kj vi open: session {} vanished while opening", id.as_u64()))
+            EditorCommand::Open { paths } => {
+                for p in &paths {
+                    if let Some(hash) = crate::vfs::cas_object_at(std::path::Path::new(p))
+                        && let Err(stop) = self.admit_cas_read(
+                            caller,
+                            Some(hash.as_str()),
+                            crate::kernel_db::CasReadRoute::Shell,
+                        )
+                    {
+                        return KjResult::Err(format!("kj vi open: {p}: {stop}"));
+                    }
                 }
-                Ok((id, st)) => KjResult::ok_with_data(
-                    format!("opened editor {}", status_line(id, &st)),
-                    st.to_json(id),
-                ),
-                Err(e) => KjResult::Err(format!("kj vi open: {e}")),
-            },
+                match kernel.editor_open_signaled(&paths, opener).await {
+                    Ok((id, _)) if opener.is_none()
+                        && kernel.editor_set_owner(id, &[caller.inv.principal_id, caller.inv.actor_id]).is_err() =>
+                    {
+                        KjResult::Err(format!("kj vi open: session {} vanished while opening", id.as_u64()))
+                    }
+                    Ok((id, st)) => KjResult::ok_with_data(
+                        format!("opened editor {}", status_line(id, &st)),
+                        st.to_json(id),
+                    ),
+                    Err(e) => KjResult::Err(format!("kj vi open: {e}")),
+                }
+            }
             EditorCommand::Recover { pick: None, .. } => match kernel.editor_recoveries(&[caller.inv.principal_id, caller.inv.actor_id]) {
                 Ok(lists) => {
                     let line = crate::kernel::render_recoverable_lists(&lists);

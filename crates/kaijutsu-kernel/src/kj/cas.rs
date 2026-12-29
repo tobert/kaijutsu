@@ -10,11 +10,13 @@ use crate::kernel_db::{CasRead, CasReadRoute};
     name = "cas",
     about = "Content-addressed storage for binary blobs",
     long_about = "Content-addressed storage for binary blobs.\n\n\
-        Any character reads stored objects (`get`, `info`, `list`, and files under `/v/cas`) \
-        from any context, unless a person has turned its reads off with \
-        `kj character set '<name>' --no-cas`. Every read, allowed or refused, is recorded \
-        before anything is returned, and a read whose record cannot be written fails. \
-        `kj cas log` lists the record. `put` and `rm` need the `operator` capability.",
+        Legacy non-artifact objects are readable by any character whose reads are enabled \
+        (`kj character set '<name>' --no-cas` turns reads off). Any digest backing a private \
+        artifact revision enforces that revision's grant across `get`, `info`, `list`, `/v/cas`, \
+        SFTP, and RPC (unauthorized digests read as not found). Every read, allowed or refused, \
+        is recorded before anything is returned, and a read whose record cannot be written fails. \
+        `kj cas log` lists the record. `put` and `rm` need the `operator` capability; `gc` needs \
+        both `house` and `operator`.",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -52,6 +54,20 @@ enum CasCommand {
         /// Content hash to remove.
         hash: String,
     },
+    /// Pin-safe mark-and-sweep garbage collection over unreferenced CAS objects.
+    /// Respects live block media, timelines, council evidence, active artifact pins,
+    /// uncollected artifact revisions, and the concurrent-write grace window.
+    Gc {
+        /// Report candidate objects and bytes without deleting anything or compacting logs.
+        #[arg(long)]
+        dry_run: bool,
+        /// Minimum object age in seconds before an unreferenced blob is eligible for removal.
+        #[arg(long, default_value_t = crate::artifacts::DEFAULT_GC_GRACE_SECS)]
+        grace_secs: u64,
+        /// Skip compacting `cas_reads` rows older than 7 days into hourly rollups.
+        #[arg(long)]
+        no_compact_reads: bool,
+    },
     /// Recorded reads of stored objects, newest first: who read which object,
     /// by which route, from which context, and whether it was allowed.
     Log {
@@ -74,12 +90,20 @@ impl KjDispatcher {
             Err(answer) => return answer,
         };
 
-        // Writing/removing blobs is operator authority. Reads take no
+        // Writing/removing blobs is operator authority; `gc` requires both
+        // `house` and `operator` (matching `VERB_MATRIX`). Reads take no
         // capability; each one is decided by the performer's `reads_cas` and
-        // recorded in its handler.
-        if matches!(parsed.command, CasCommand::Put { .. } | CasCommand::Rm { .. })
-            && let Err(denied) =
-                self.require_cap(caller, crate::mcp::Capability::Operator, "cas")
+        // artifact revision grants, and recorded in its handler.
+        if matches!(parsed.command, CasCommand::Gc { .. })
+            && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::House, "cas")
+        {
+            return denied;
+        }
+        if matches!(
+            parsed.command,
+            CasCommand::Put { .. } | CasCommand::Rm { .. } | CasCommand::Gc { .. }
+        ) && let Err(denied) =
+            self.require_cap(caller, crate::mcp::Capability::Operator, "cas")
         {
             return denied;
         }
@@ -105,19 +129,26 @@ impl KjDispatcher {
             CasCommand::List => self.cas_list(caller),
             CasCommand::Info { hash } => self.cas_info(&hash, caller),
             CasCommand::Rm { hash } => self.cas_rm(&hash),
-            CasCommand::Log { character, hash, limit } => self.cas_log(character.as_deref(), hash.as_deref(), limit),
+            CasCommand::Gc {
+                dry_run,
+                grace_secs,
+                no_compact_reads,
+            } => self.cas_gc(caller, dry_run, grace_secs, !no_compact_reads),
+            CasCommand::Log { character, hash, limit } => self.cas_log(caller, character.as_deref(), hash.as_deref(), limit),
         }
     }
 
     /// Decide and record one read by the caller's performer before anything
     /// is read (`docs/operating.md`, "Stored objects").
     pub(super) fn admit_cas_read(&self, caller: &KjCaller, hash: Option<&str>, route: CasReadRoute) -> Result<(), crate::kernel_db::CasReadStop> {
+        let reader = self.artifact_reader(caller);
         let read = CasRead {
-            requester: caller.inv.principal_id,
-            performer: caller.inv.actor_id,
-            context: caller.inv.context_id,
+            requester: reader.requester,
+            performer: reader.performer,
+            context: reader.context,
             hash,
             route,
+            owner_user_key: reader.owner_user_key,
         };
         self.kernel_db().lock().cas_read_allowed(&read)
     }
@@ -251,7 +282,10 @@ impl KjDispatcher {
         };
 
         // Collect (hash, formatted line) pairs so `.data` can carry full
-        // hashes while the text view keeps size/mime columns.
+        // hashes while the text view keeps size/mime columns. Private artifact
+        // digests outside the caller's scope are filtered out (fail closed).
+        let reader = self.artifact_reader(caller);
+        let db = self.kernel_db().lock();
         let mut rows: Vec<(String, String)> = Vec::new();
         for prefix_entry in prefix_dirs.flatten() {
             if !prefix_entry.path().is_dir() {
@@ -263,6 +297,16 @@ impl KjDispatcher {
                     let remainder = file_entry.file_name().to_string_lossy().to_string();
                     let hash_str = format!("{}{}", prefix, remainder);
                     if let Ok(hash) = hash_str.parse::<kaijutsu_cas::ContentHash>() {
+                        let hash_full = hash.to_string();
+                        match db.can_read_cas_hash(&hash_full, &reader) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(e) => {
+                                return KjResult::Err(format!(
+                                    "kj cas list: failed to verify artifact access: {e}"
+                                ));
+                            }
+                        }
                         let (size, mime) = match cas.inspect(&hash) {
                             Ok(Some(r)) => (r.size_bytes, r.mime_type),
                             _ => {
@@ -270,13 +314,13 @@ impl KjDispatcher {
                                 (size, "?".into())
                             }
                         };
-                        let hash_full = hash.to_string();
                         let line = format!("{}  {:>8}  {}", hash_full, size, mime);
                         rows.push((hash_full, line));
                     }
                 }
             }
         }
+        drop(db);
 
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         // Iteration handles: full content hashes. `cas info <hash>` and
@@ -319,12 +363,30 @@ impl KjDispatcher {
     }
 
     /// The read record, newest first, narrowed by character and by object.
-    fn cas_log(&self, character: Option<&str>, hash: Option<&str>, limit: usize) -> KjResult {
+    fn cas_log(&self, caller: &KjCaller, character: Option<&str>, hash: Option<&str>, limit: usize) -> KjResult {
         let hash = match hash.map(str::parse::<kaijutsu_cas::ContentHash>).transpose() {
             Ok(h) => h.map(|h| h.to_string()),
             Err(e) => return KjResult::Err(format!("kj cas log: invalid hash: {e}")),
         };
+        let reader = self.artifact_reader(caller);
         let db = self.kernel_db().lock();
+        let owner_audit = match db.is_verified_owner_audit(&reader) {
+            Ok(v) => v,
+            Err(e) => return KjResult::Err(format!("kj cas log: {e}")),
+        };
+        if let Some(ref h) = hash {
+            match db.can_read_cas_hash(h, &reader) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return KjResult::ok_ephemeral_with_data(
+                        "(none)",
+                        ContentType::Plain,
+                        serde_json::Value::Array(Vec::new()),
+                    );
+                }
+                Err(e) => return KjResult::Err(format!("kj cas log: {e}")),
+            }
+        }
         let performer = match character {
             None => None,
             Some(name) => match db.get_character_by_name(name) {
@@ -344,7 +406,32 @@ impl KjDispatcher {
         let mut lines = Vec::with_capacity(rows.len());
         let mut data = Vec::with_capacity(rows.len());
         for row in &rows {
+            if let Some(ref h) = row.hash {
+                match db.can_read_cas_hash(h, &reader) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => return KjResult::Err(format!("kj cas log: {e}")),
+                }
+            }
             let character = db.name_for(row.performer);
+            let (ctx_display, ctx_json) = match row.context {
+                None => ("-".to_string(), serde_json::Value::Null),
+                Some(ctx) => {
+                    let iso_owner = match db.isolated_context_owner(ctx) {
+                        Ok(o) => o,
+                        Err(e) => return KjResult::Err(format!("kj cas log: {e}")),
+                    };
+                    let hide_ctx = match iso_owner {
+                        Some(owner) => !(owner_audit && (reader.performer == owner || reader.performer == kaijutsu_types::PrincipalId::system())),
+                        None => false,
+                    };
+                    if hide_ctx {
+                        ("[isolated]".to_string(), serde_json::Value::Null)
+                    } else {
+                        (db.context_name(ctx), serde_json::json!(ctx.to_hex()))
+                    }
+                }
+            };
             lines.push(format!(
                 "{}  {:<7}  {}  {}  {}  {}",
                 super::format::format_timestamp(row.read_at),
@@ -352,14 +439,14 @@ impl KjDispatcher {
                 character,
                 row.route,
                 row.hash.as_deref().unwrap_or("-"),
-                row.context.map_or_else(|| "-".to_string(), |ctx| db.context_name(ctx)),
+                ctx_display,
             ));
             data.push(serde_json::json!({
                 "at": row.read_at,
                 "character": character,
                 "performer": row.performer.to_hex(),
                 "requester": row.requester.to_hex(),
-                "context": row.context.map(|ctx| ctx.to_hex()),
+                "context": ctx_json,
                 "hash": row.hash,
                 "route": row.route,
                 "allowed": row.allowed,
@@ -375,8 +462,8 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj cas rm: invalid hash: {}", e)),
         };
 
-        // The KernelDb lock stays held through the remove, so no judgment can
-        // record this object as evidence between the check and the delete.
+        // The KernelDb lock stays held through the remove, so no judgment or
+        // artifact pin can record this object between the check and the delete.
         let db = self.kernel().kernel_db();
         let db = db.lock();
         match approval_ledger::council::council_evidence_naming(db.conn_for_ledger(), hash.as_ref()) {
@@ -389,11 +476,80 @@ impl KjDispatcher {
             }
             Err(e) => return KjResult::Err(format!("kj cas rm: could not check council_evidence: {e}")),
         }
+        let now_ms = kaijutsu_types::now_millis() as i64;
+        match db.cas_hash_retention_blocker(hash.as_ref(), now_ms) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return KjResult::Err(format!(
+                    "kj cas rm: {hash} is {reason}; it is not removed"
+                ));
+            }
+            Err(e) => return KjResult::Err(format!("kj cas rm: could not check artifact retention pins: {e}")),
+        }
         let cas = self.kernel().cas();
+        let mut live_roots = match db.collect_db_live_cas_hashes(0, now_ms) {
+            Ok(r) => r,
+            Err(e) => return KjResult::Err(format!("kj cas rm: could not check live CAS roots: {e}")),
+        };
+        for h in self.kernel().all_live_timeline_cas_hashes() {
+            live_roots.insert(h.to_string());
+        }
+        crate::artifacts::expand_transitive_cas_roots(cas, &mut live_roots);
+        if live_roots.contains(hash.as_str()) {
+            return KjResult::Err(format!(
+                "kj cas rm: {hash} is referenced by a live block, timeline, or artifact revision; it is not removed"
+            ));
+        }
         match cas.remove(&hash) {
             Ok(true) => KjResult::ok_ephemeral(format!("removed {}", hash), ContentType::Plain),
             Ok(false) => KjResult::Err(format!("kj cas rm: not found: {}", hash)),
             Err(e) => KjResult::Err(format!("kj cas rm: {}", e)),
+        }
+    }
+
+    fn cas_gc(&self, caller: &KjCaller, dry_run: bool, grace_secs: u64, compact_reads: bool) -> KjResult {
+        let reader = self.artifact_reader(caller);
+        let include_hashes = match self.kernel_db().lock().is_verified_owner_audit(&reader) {
+            Ok(v) => v,
+            Err(e) => return KjResult::Err(format!("kj cas gc: {e}")),
+        };
+        match crate::artifacts::run_cas_gc(self.kernel(), dry_run, grace_secs, compact_reads) {
+            Ok(report) => {
+                let mut lines = vec![format!(
+                    "{}: scanned={} kept_live={} kept_grace={} candidates={} ({} bytes) removed={} ({} bytes)",
+                    if report.dry_run { "cas gc (dry-run)" } else { "cas gc" },
+                    report.scanned_objects,
+                    report.kept_live_roots,
+                    report.kept_within_grace,
+                    report.candidate_hashes.len(),
+                    report.candidate_bytes,
+                    report.removed_objects,
+                    report.removed_bytes,
+                )];
+                if let Some(c) = report.reads_compaction {
+                    lines.push(format!(
+                        "cas_reads compacted: {} raw rows into {} hourly bucket(s)",
+                        c.compacted_raw_rows, c.buckets_touched
+                    ));
+                }
+                let mut data = serde_json::json!({
+                    "dry_run": report.dry_run,
+                    "grace_secs": report.grace_secs,
+                    "scanned_objects": report.scanned_objects,
+                    "kept_live_roots": report.kept_live_roots,
+                    "kept_within_grace": report.kept_within_grace,
+                    "candidate_count": report.candidate_hashes.len(),
+                    "candidate_bytes": report.candidate_bytes,
+                    "removed_objects": report.removed_objects,
+                    "removed_bytes": report.removed_bytes,
+                    "reads_compacted": report.reads_compaction.map(|c| c.compacted_raw_rows),
+                });
+                if include_hashes {
+                    data["candidate_hashes"] = serde_json::json!(report.candidate_hashes);
+                }
+                KjResult::ok_ephemeral_with_data(lines.join("\n"), ContentType::Plain, data)
+            }
+            Err(e) => KjResult::Err(format!("kj cas gc: {e}")),
         }
     }
 
@@ -609,6 +765,8 @@ impl Classify for CasCommand {
             Self::List | Self::Info { .. } | Self::Log { .. } => Effect::Read,
             Self::Get { out: None, .. } => Effect::Read,
             Self::Get { out: Some(_), .. } => Effect::Write,
+            Self::Gc { dry_run: true, .. } => Effect::Read,
+            Self::Gc { dry_run: false, .. } => Effect::Write,
             Self::Put { .. } | Self::Rm { .. } => Effect::Write,
         }
     }
@@ -1356,5 +1514,69 @@ mod tests {
             &caller,
         ).await;
         assert!(!res.is_ok(), "empty .mid must be refused: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn cas_gc_dry_run_and_sweep_respects_pins_and_grace() {
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        let op = test_caller();
+        let orphan = stored(&d, "orphan-blob").await;
+        let kept_put = d
+            .dispatch(
+                &argv(&["artifact", "put", "--text", "kept-blob", "--subject", "Kept"]),
+                &op,
+            )
+            .await;
+        assert!(kept_put.is_ok(), "{kept_put:?}");
+        let kept_hash = match &kept_put {
+            crate::kj::KjResult::Ok { data: Some(v), .. } => v["hash"].as_str().unwrap().to_string(),
+            other => panic!("expected Ok with data: {other:?}"),
+        };
+
+        // Dry-run with --grace-secs 0 by non-owner operator+house reports count
+        // WITHOUT leaking raw candidate_hashes (M5).
+        let dry_non_owner = d
+            .dispatch(&argv(&["cas", "gc", "--dry-run", "--grace-secs", "0"]), &op)
+            .await;
+        assert!(dry_non_owner.is_ok(), "{dry_non_owner:?}");
+        let non_owner_data = match &dry_non_owner {
+            crate::kj::KjResult::Ok { data: Some(v), .. } => v,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(non_owner_data["dry_run"], true);
+        assert_eq!(non_owner_data["candidate_count"], 1);
+        assert!(
+            non_owner_data.get("candidate_hashes").is_none(),
+            "non-owner GC output must omit raw candidate_hashes: {non_owner_data}"
+        );
+
+        // Verified owner/host-admin dry-run (live root person + verified user key)
+        // DOES include candidate_hashes.
+        let mut owner_row = character_row(op.inv.principal_id, "owner-op");
+        owner_row.root = true;
+        d.kernel_db().lock().insert_character(&owner_row).unwrap();
+        d.kernel().register_host_admin_session(op.inv.session_id);
+        let dry = d
+            .dispatch(&argv(&["cas", "gc", "--dry-run", "--grace-secs", "0"]), &op)
+            .await;
+        assert!(dry.is_ok(), "{dry:?}");
+        let dry_data = match &dry {
+            crate::kj::KjResult::Ok { data: Some(v), .. } => v,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(dry_data["dry_run"], true);
+        assert_eq!(dry_data["removed_objects"], 0);
+        assert!(dry_data["candidate_hashes"].as_array().unwrap().iter().any(|h| h == &orphan));
+        assert!(!dry_data["candidate_hashes"].as_array().unwrap().iter().any(|h| h == &kept_hash));
+        assert!(d.kernel().cas().exists(&orphan.parse().unwrap()));
+
+        // Real GC removes orphan and keeps the live artifact blob.
+        let real = d
+            .dispatch(&argv(&["cas", "gc", "--grace-secs", "0"]), &op)
+            .await;
+        assert!(real.is_ok(), "{real:?}");
+        assert!(!d.kernel().cas().exists(&orphan.parse().unwrap()));
+        assert!(d.kernel().cas().exists(&kept_hash.parse().unwrap()));
     }
 }

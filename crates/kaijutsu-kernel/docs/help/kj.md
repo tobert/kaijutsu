@@ -47,7 +47,8 @@ skill           list guides; read one by name or URI
 diff            diff a kernel file against disk, a file, or history
 vi              kernel-owned vi editor sessions
 vfs             VFS snapshot listings and activity totals
-cas             content-addressed storage (put, get, ls, info, rm, log)
+artifact        revision-scoped private artifacts (put, get, update, share, keep)
+cas             content-addressed storage (put, get, ls, info, rm, log, gc)
 cache           prompt-cache breakpoints on the current context
 tool            search, show, and load bound tools
 cp              copy a file between VFS paths

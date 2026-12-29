@@ -557,14 +557,39 @@ pub fn spawn_user_prompt_gloss(
             return;
         };
         let attachment = if let Some(hash) = media_hash {
-            let cas = call.kernel.cas().clone();
-            tokio::task::spawn_blocking(move || {
-                use kaijutsu_cas::{ContentHash, ContentStore};
+            // Authorize the context's performer against the uniform CAS/artifact
+            // seam before inspecting or retrieving bytes (fail closed).
+            let allowed = {
+                let db = call.kernel.kernel_db().lock();
+                match db.get_context(context_id) {
+                    Ok(Some(ctx)) => {
+                        let perf = ctx.performer.unwrap_or(ctx.created_by);
+                        let reader = crate::kernel_db::ArtifactReader {
+                            requester: perf,
+                            performer: perf,
+                            context: Some(context_id),
+                            owner_user_key: false,
+                        };
+                        db.can_read_cas_hash(&hash, &reader).unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            };
+            if allowed {
+                let cas = call.kernel.cas().clone();
+                tokio::task::spawn_blocking(move || {
+                    use kaijutsu_cas::{ContentHash, ContentStore};
 
-                let parsed = ContentHash::from_str_checked(&hash).ok()?;
-                let reference = cas.inspect(&parsed).ok()??;
-                gloss_attachment(hash, reference.mime_type, || cas.retrieve(&parsed).ok().flatten())
-            }).await.ok().flatten()
+                    let parsed = ContentHash::from_str_checked(&hash).ok()?;
+                    let reference = cas.inspect(&parsed).ok()??;
+                    gloss_attachment(hash, reference.mime_type, || cas.retrieve(&parsed).ok().flatten())
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
         } else {
             None
         };

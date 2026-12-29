@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use kaijutsu_kernel::kernel_db::{CasRead, CasReadRoute, CasReadStop, KernelDb};
+use kaijutsu_kernel::kernel_db::{ArtifactReader, CasHashAuth, CasRead, CasReadRoute, CasReadStop, KernelDb};
 use kaijutsu_kernel::{
-    DirEntry, FileAttr, FileType, SetAttr, StatFs, VfsError, VfsOps, VfsResult,
+    DirEntry, FileAttr, FileType, SetAttr, StatFs, VfsError, VfsOps,
 };
 use kaijutsu_types::PrincipalId;
 
@@ -95,19 +95,40 @@ pub struct SftpSession {
     vfs: Arc<dyn VfsOps>,
     /// Decides and records each open of a stored object under `/v/cas`.
     kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
+    /// Live verified `OwnerUserKey` standing check (re-reads `auth.db`).
+    is_owner_key: Arc<dyn Fn() -> bool + Send + Sync>,
     handles: HashMap<String, HandleEntry>,
     next_handle: u64,
 }
 
 impl SftpSession {
     pub fn new(principal: PrincipalId, vfs: Arc<dyn VfsOps>, kernel_db: Arc<parking_lot::Mutex<KernelDb>>) -> Self {
+        Self::with_owner_key_check(principal, vfs, kernel_db, Arc::new(|| false))
+    }
+
+    pub fn with_owner_key_check(
+        principal: PrincipalId,
+        vfs: Arc<dyn VfsOps>,
+        kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
+        is_owner_key: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
         Self {
             principal,
             session_id: uuid::Uuid::now_v7().to_string(),
             vfs,
             kernel_db,
+            is_owner_key,
             handles: HashMap::new(),
             next_handle: 0,
+        }
+    }
+
+    fn artifact_reader(&self) -> ArtifactReader {
+        ArtifactReader {
+            requester: self.principal,
+            performer: self.principal,
+            context: None,
+            owner_user_key: (self.is_owner_key)(),
         }
     }
 
@@ -117,17 +138,51 @@ impl SftpSession {
     fn admit_cas_read(&self, path: &Path) -> Result<(), StatusReply> {
         let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(path) else { return Ok(()) };
         let hash = hash.to_string();
+        let reader = self.artifact_reader();
         let read = CasRead {
-            requester: self.principal,
-            performer: self.principal,
+            requester: reader.requester,
+            performer: reader.performer,
             context: None,
             hash: Some(&hash),
             route: CasReadRoute::Sftp,
+            owner_user_key: reader.owner_user_key,
         };
         self.kernel_db.lock().cas_read_allowed(&read).map_err(|stop| match stop {
             CasReadStop::Refused(why) => StatusReply::new(StatusCode::PermissionDenied).with_message(why),
+            CasReadStop::NotFound(why) => StatusReply::new(StatusCode::NoSuchFile).with_message(why),
             CasReadStop::Unrecorded(why) => StatusReply::new(StatusCode::Failure).with_message(why),
         })
+    }
+
+    /// Non-recording authorization check for `stat`/`lstat`/`fstat`/`readdir`/`read`
+    /// on `/v/cas` paths. Maps `ArtifactDenied` opaquely to `NoSuchFile` and
+    /// `ReadsCasOff` to `PermissionDenied`. Fails closed on DB error.
+    fn require_cas_path_readable(&self, path: &Path) -> Result<(), StatusReply> {
+        let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(path) else { return Ok(()) };
+        let reader = self.artifact_reader();
+        match self.kernel_db.lock().authorize_cas_hash(hash.as_str(), &reader) {
+            Ok(CasHashAuth::Allowed) => Ok(()),
+            Ok(CasHashAuth::ReadsCasOff) => Err(
+                StatusReply::new(StatusCode::PermissionDenied)
+                    .with_message("stored object reads are disabled for this character"),
+            ),
+            Ok(CasHashAuth::ArtifactDenied) => Err(
+                StatusReply::new(StatusCode::NoSuchFile).with_message("no such file"),
+            ),
+            Err(e) => Err(
+                StatusReply::new(StatusCode::Failure)
+                    .with_message(format!("artifact authorization failed: {e}")),
+            ),
+        }
+    }
+
+    fn can_read_cas_path(&self, path: &Path) -> Result<bool, StatusReply> {
+        let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(path) else { return Ok(true) };
+        let reader = self.artifact_reader();
+        self.kernel_db
+            .lock()
+            .can_read_cas_hash(hash.as_str(), &reader)
+            .map_err(|e| StatusReply::new(StatusCode::Failure).with_message(format!("artifact authorization failed: {e}")))
     }
 
     /// Fail loud if this session is at its open-handle ceiling, so a client
@@ -150,15 +205,17 @@ impl SftpSession {
     }
 
     /// Follow symlinks (`STAT` semantics, bounded by [`MAX_SYMLINK_HOPS`]);
-    /// `LSTAT` calls `VfsOps::getattr` directly.
-    async fn getattr_following(&self, path: &Path) -> VfsResult<FileAttr> {
+    /// checks `/v/cas` authorization on EVERY hop so a symlink pointing to a
+    /// private artifact digest cannot bypass `stat`.
+    async fn getattr_following(&self, path: &Path) -> Result<FileAttr, StatusReply> {
         let mut cur = path.to_path_buf();
         for _ in 0..MAX_SYMLINK_HOPS {
-            let attr = self.vfs.getattr(&cur).await?;
+            self.require_cas_path_readable(&cur)?;
+            let attr = self.vfs.getattr(&cur).await.map_err(reply)?;
             if !attr.is_symlink() {
                 return Ok(attr);
             }
-            let target = self.vfs.readlink(&cur).await?;
+            let target = self.vfs.readlink(&cur).await.map_err(reply)?;
             cur = if target.is_absolute() {
                 canonicalize(&target.to_string_lossy())
             } else {
@@ -167,7 +224,7 @@ impl SftpSession {
                 canonicalize(&parent.join(&target).to_string_lossy())
             };
         }
-        Err(VfsError::TooManySymlinks)
+        Err(reply(VfsError::TooManySymlinks))
     }
 }
 
@@ -315,9 +372,9 @@ impl Handler for SftpSession {
 
     #[tracing::instrument(name = "sftp.stat", level = "debug", skip_all, fields(sftp.session = %self.session_id, sftp.user = %self.principal.short(), sftp.path = %path))]
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        // STAT follows symlinks to the final target.
+        // STAT follows symlinks to the final target, checking `/v/cas` auth on every hop.
         let path = canonicalize(&path);
-        let attr = self.getattr_following(&path).await.map_err(reply)?;
+        let attr = self.getattr_following(&path).await?;
         Ok(Attrs {
             id,
             attrs: to_attributes(&attr),
@@ -328,6 +385,7 @@ impl Handler for SftpSession {
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         // LSTAT does not follow the final symlink; getattr is lstat-shaped.
         let path = canonicalize(&path);
+        self.require_cas_path_readable(&path)?;
         let attr = self.vfs.getattr(&path).await.map_err(reply)?;
         Ok(Attrs {
             id,
@@ -342,6 +400,7 @@ impl Handler for SftpSession {
             Some(HandleEntry::Dir(d)) => d.path.clone(),
             None => return Err(StatusReply::new(StatusCode::Failure).with_message("bad handle")),
         };
+        self.require_cas_path_readable(&path)?;
         let attr = self.vfs.getattr(&path).await.map_err(reply)?;
         Ok(Attrs {
             id,
@@ -361,8 +420,16 @@ impl Handler for SftpSession {
         }
         let path = canonicalize(&path);
         // Hold only the lightweight DirEntry list; per-entry attrs are resolved
-        // chunk-by-chunk in readdir, not all up front.
-        let entries = self.vfs.readdir(&path).await.map_err(reply)?;
+        // chunk-by-chunk in readdir, not all up front. Filter private artifact
+        // hashes under `/v/cas` so listings never leak private digests.
+        let raw_entries = self.vfs.readdir(&path).await.map_err(reply)?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            let child = path.join(&entry.name);
+            if self.can_read_cas_path(&child)? {
+                entries.push(entry);
+            }
+        }
         let handle = self.alloc_handle(HandleEntry::Dir(OpenDir {
             path,
             entries,
@@ -413,6 +480,11 @@ impl Handler for SftpSession {
         }
         for entry in &batch {
             let child = dir_path.join(&entry.name);
+            // Re-verify `/v/cas` authorization at `readdir` time so grants
+            // revoked after `opendir` stop surfacing immediately.
+            if !self.can_read_cas_path(&child)? {
+                continue;
+            }
             let attr = match self.vfs.getattr(&child).await {
                 Ok(a) => a,
                 Err(e) => {
@@ -455,6 +527,13 @@ impl Handler for SftpSession {
         let wants_write =
             pflags.intersects(OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE);
         tracing::Span::current().record("sftp.write", wants_write);
+        let readable = pflags.contains(OpenFlags::READ) || !wants_write;
+        // Decide and record `/v/cas` authorization BEFORE probing `vfs.getattr`
+        // so existence of private artifact objects is never leaked prior to
+        // authz and refusals are recorded even before VFS metadata is touched.
+        if readable {
+            self.admit_cas_read(&path)?;
+        }
 
         // Probe current state once. Rejecting a directory open happens *before*
         // any mutation — truncating or creating over a directory is nonsense
@@ -501,10 +580,6 @@ impl Handler for SftpSession {
             }
         };
 
-        let readable = pflags.contains(OpenFlags::READ) || !wants_write;
-        if readable {
-            self.admit_cas_read(&path)?;
-        }
         let handle = self.alloc_handle(HandleEntry::File(OpenFile {
             // A pure-read open still records read access; a write open may also
             // be readable (the client set READ alongside WRITE).
@@ -738,6 +813,9 @@ impl Handler for SftpSession {
             }
             _ => return Err(StatusReply::new(StatusCode::Failure).with_message("bad file handle")),
         };
+        // Re-verify `/v/cas` authorization on every read chunk so grant
+        // revocation or `--no-cas` takes effect on already-open handles.
+        self.require_cas_path_readable(&path)?;
         // Cap the request so a client can't make us allocate an unbounded buffer.
         let len = len.min(MAX_READ_LEN);
         let data = self.vfs.read(&path, offset, len).await.map_err(reply)?;
@@ -961,6 +1039,99 @@ mod tests {
         assert_eq!(failed.status_code, StatusCode::Failure);
         let message = failed.error_message.unwrap_or_default();
         assert!(message.contains("not recorded"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn sftp_denies_private_artifact_raw_hash_and_allows_owner_audit() {
+        use kaijutsu_cas::ContentStore;
+        use kaijutsu_kernel::kernel_db::{
+            ArtifactSourceKind, CharacterRow, NewArtifactOrigin, PutArtifactParams, RetentionClass,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(kaijutsu_cas::FileStore::at_path(dir.path().join("cas")));
+        let hash = store.store(b"private-sftp-bytes", "text/plain").unwrap();
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount(kaijutsu_types::paths::CAS_ROOT, kaijutsu_kernel::vfs::CasFs::new(store)).await;
+        let db = test_db();
+        let author = PrincipalId::new();
+        let outsider = PrincipalId::new();
+        let owner = PrincipalId::new();
+        {
+            let guard = db.lock();
+            for (p, name, root) in [(author, "author", false), (outsider, "outsider", false), (owner, "owner", true)] {
+                guard.insert_character(&CharacterRow {
+                    principal_id: p, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None,
+                    root, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
+                }).unwrap();
+            }
+            guard.create_artifact(PutArtifactParams {
+                artifact_id: None,
+                subject: "SFTP private".into(),
+                filename: None,
+                retention_class: RetentionClass::SessionWork,
+                content_hash: hash.to_string(),
+                mime_type: "text/plain".into(),
+                size_bytes: 18,
+                note: None,
+                request_key: None,
+                origin: NewArtifactOrigin {
+                    actor_id: author,
+                    requester_id: author,
+                    context_id: Some(kaijutsu_types::ContextId::new()),
+                    block_key: None,
+                    turn_id: None,
+                    tool_call_key: None,
+                    source_kind: ArtifactSourceKind::Put,
+                    source_path: None,
+                },
+            }).unwrap();
+        }
+        let path = format!("{}/{}/{hash}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
+        let shard = format!("{}/{}", kaijutsu_types::paths::CAS_ROOT, hash.prefix());
+
+        // Outsider gets opaque NoSuchFile on open & stat, and shard readdir hides the hash.
+        let mut s_out = SftpSession::new(outsider, vfs.clone(), db.clone());
+        let open_err = Handler::open(&mut s_out, 1, path.clone(), OpenFlags::READ, FileAttributes::empty()).await.unwrap_err();
+        assert_eq!(open_err.status_code, StatusCode::NoSuchFile);
+        let stat_err = Handler::stat(&mut s_out, 2, path.clone()).await.unwrap_err();
+        assert_eq!(stat_err.status_code, StatusCode::NoSuchFile);
+        let dh = Handler::opendir(&mut s_out, 3, shard.clone()).await.unwrap();
+        let names = Handler::readdir(&mut s_out, 4, dh.handle).await.unwrap();
+        assert!(!names.files.iter().any(|f| f.filename == hash.as_str()), "readdir must hide private artifact hash");
+
+        // Verified OwnerUserKey can audit via SFTP.
+        let mut s_owner = SftpSession::with_owner_key_check(owner, vfs.clone(), db.clone(), Arc::new(|| true));
+        let h = Handler::open(&mut s_owner, 5, path.clone(), OpenFlags::READ, FileAttributes::empty()).await.unwrap();
+        let data = Handler::read(&mut s_owner, 6, h.handle, 0, 64).await.unwrap();
+        assert_eq!(data.data, b"private-sftp-bytes");
+
+        // B3: Symlink pointing into `/v/cas/<ab>/<hash>` is blocked on `stat`!
+        vfs.mount("/links", MemoryBackend::new()).await;
+        vfs.symlink(Path::new("/links/sneaky"), Path::new(&path)).await.unwrap();
+        let link_stat_err = Handler::stat(&mut s_out, 7, "/links/sneaky".into()).await.unwrap_err();
+        assert_eq!(link_stat_err.status_code, StatusCode::NoSuchFile);
+
+        // M2: Mid-transfer revocation stops subsequent `read` on an already-open SFTP handle!
+        let art_id = db.lock().list_artifacts_for_reader(&ArtifactReader {
+            requester: owner,
+            performer: owner,
+            context: None,
+            owner_user_key: true,
+        }).unwrap()[0].0.artifact_id.clone();
+        let grant = db.lock().create_artifact_grant(
+            &art_id,
+            kaijutsu_kernel::kernel_db::GrantMode::ThisRevision,
+            1,
+            kaijutsu_kernel::kernel_db::GrantScope::House,
+            "",
+            author,
+        ).unwrap();
+        let h_out = Handler::open(&mut s_out, 8, path, OpenFlags::READ, FileAttributes::empty()).await.unwrap();
+        let first_chunk = Handler::read(&mut s_out, 9, h_out.handle.clone(), 0, 4).await.unwrap();
+        assert_eq!(first_chunk.data, b"priv");
+        db.lock().revoke_artifact_grants(&art_id, Some(grant.grant_id), None, None, author).unwrap();
+        let revoked_read = Handler::read(&mut s_out, 10, h_out.handle, 4, 4).await.unwrap_err();
+        assert_eq!(revoked_read.status_code, StatusCode::NoSuchFile);
     }
 
     #[tokio::test]

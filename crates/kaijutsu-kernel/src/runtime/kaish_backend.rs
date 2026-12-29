@@ -96,17 +96,46 @@ impl KaijutsuBackend {
         self.session_contexts.current(&self.identity.session)
     }
 
-    /// Decide and record a shell read of the stored object `hash` by this
-    /// shell's performer, from the context it has joined.
-    pub(super) fn admit_cas_read(&self, hash: &str) -> Result<(), crate::kernel_db::CasReadStop> {
-        let read = crate::kernel_db::CasRead {
+    /// Caller standing for artifact and `/v/cas` authorization checks from this shell.
+    pub(super) fn artifact_reader(&self) -> crate::kernel_db::ArtifactReader {
+        let owner_user_key = self.kernel.session_may_audit_as_owner(self.identity.session);
+        crate::kernel_db::ArtifactReader {
             requester: self.identity.requester,
             performer: self.identity.performer,
             context: self.current_context(),
+            owner_user_key,
+        }
+    }
+
+    /// Decide and record a shell read of the stored object `hash` by this
+    /// shell's performer, from the context it has joined.
+    pub(super) fn admit_cas_read(&self, hash: &str) -> Result<(), crate::kernel_db::CasReadStop> {
+        let reader = self.artifact_reader();
+        let read = crate::kernel_db::CasRead {
+            requester: reader.requester,
+            performer: reader.performer,
+            context: reader.context,
             hash: Some(hash),
             route: crate::kernel_db::CasReadRoute::Shell,
+            owner_user_key: reader.owner_user_key,
         };
         self.kernel.kernel_db().lock().cas_read_allowed(&read)
+    }
+
+    /// Non-recording authorization check for `/v/cas` `stat`/`exists`/`list`
+    /// so private artifact hashes never leak through directory listings or
+    /// existence probes. Fails closed on DB error.
+    pub(super) fn authorize_cas_hash(&self, hash: &str) -> Result<crate::kernel_db::CasHashAuth, String> {
+        let reader = self.artifact_reader();
+        self.kernel
+            .kernel_db()
+            .lock()
+            .authorize_cas_hash(hash, &reader)
+            .map_err(|e| format!("failed to verify artifact access: {e}"))
+    }
+
+    pub(super) fn can_read_cas_hash(&self, hash: &str) -> Result<bool, String> {
+        Ok(self.authorize_cas_hash(hash)? == crate::kernel_db::CasHashAuth::Allowed)
     }
 
     /// Create a new backend with block store, kernel, and identity fields.

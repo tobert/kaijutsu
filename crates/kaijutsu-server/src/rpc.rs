@@ -6726,39 +6726,76 @@ pub(crate) struct VfsImpl {
     admitted: RefCell<HashSet<String>>,
     /// Live `/config` reach closure, re-read on every `write` and `create`.
     config_reach: kaijutsu_kernel::vfs::ConfigReach,
+    /// Live verified `OwnerUserKey` standing check (re-reads `auth.db`).
+    is_owner_key: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl VfsImpl {
+    #[cfg(test)]
     pub(crate) fn new(
         kernel: Arc<Kernel>,
         principal: PrincipalId,
         session: Option<(SessionId, kaijutsu_kernel::runtime::context_engine::SessionContextMap)>,
         config_reach: kaijutsu_kernel::vfs::ConfigReach,
     ) -> Self {
-        Self { kernel, principal, session, admitted: RefCell::default(), config_reach }
+        let session_id = session.as_ref().map(|(id, _)| *id);
+        let k_for_owner = kernel.clone();
+        let is_owner_key: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            session_id.is_some_and(|sid| k_for_owner.session_holds_user_key(sid))
+        });
+        Self::with_owner_key_check(kernel, principal, session, config_reach, is_owner_key)
+    }
+
+    pub(crate) fn with_owner_key_check(
+        kernel: Arc<Kernel>,
+        principal: PrincipalId,
+        session: Option<(SessionId, kaijutsu_kernel::runtime::context_engine::SessionContextMap)>,
+        config_reach: kaijutsu_kernel::vfs::ConfigReach,
+        is_owner_key: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            kernel,
+            principal,
+            session,
+            admitted: RefCell::default(),
+            config_reach,
+            is_owner_key,
+        }
+    }
+
+    fn artifact_reader(&self) -> kaijutsu_kernel::kernel_db::ArtifactReader {
+        use kaijutsu_kernel::runtime::context_engine::SessionContextExt;
+        kaijutsu_kernel::kernel_db::ArtifactReader {
+            requester: self.principal,
+            performer: self.principal,
+            context: self.session.as_ref().and_then(|(id, contexts)| contexts.current(id)),
+            owner_user_key: (self.is_owner_key)(),
+        }
     }
 
     /// Admit a read of `path` at `offset` when it names a stored object:
     /// one record for each read of a whole object, not one per chunk.
     fn admit_cas_read(&self, path: &Path, offset: u64) -> Result<(), kaijutsu_kernel::kernel_db::CasReadStop> {
         use kaijutsu_kernel::kernel_db::{CasRead, CasReadRoute};
-        use kaijutsu_kernel::runtime::context_engine::SessionContextExt;
         let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(path) else { return Ok(()) };
         let hash = hash.to_string();
+        let reader = self.artifact_reader();
         if offset != 0 && self.admitted.borrow().contains(&hash) {
-            // A continuing chunk is not recorded again, but the switch is read
-            // each time: reads turned off mid-object are decided and recorded below.
-            let reads = self.kernel.kernel_db().lock().character_reads_cas(self.principal);
-            if matches!(reads, Ok(None | Some(true))) {
+            // A continuing chunk is not recorded again, but both `reads_cas`
+            // and artifact grants are re-checked each time so mid-transfer
+            // revocation takes effect immediately.
+            let still_ok = self.kernel.kernel_db().lock().can_read_cas_hash(&hash, &reader);
+            if matches!(still_ok, Ok(true)) {
                 return Ok(());
             }
         }
         let read = CasRead {
-            requester: self.principal,
-            performer: self.principal,
-            context: self.session.as_ref().and_then(|(id, contexts)| contexts.current(id)),
+            requester: reader.requester,
+            performer: reader.performer,
+            context: reader.context,
             hash: Some(&hash),
             route: CasReadRoute::RpcVfs,
+            owner_user_key: reader.owner_user_key,
         };
         let admitted = self.kernel.kernel_db().lock().cas_read_allowed(&read);
         // A refused or unrecorded read forgets an earlier admission, so the
@@ -6843,6 +6880,10 @@ impl vfs::Server for VfsImpl {
             Err(kaijutsu_kernel::kernel_db::CasReadStop::Refused(why)) => {
                 log::info!("vfs read of {path} refused: {why}");
                 results.get().set_error(VfsErrorKind::PermissionDenied);
+                return Promise::ok(());
+            }
+            Err(kaijutsu_kernel::kernel_db::CasReadStop::NotFound(_)) => {
+                results.get().set_error(VfsErrorKind::NotFound);
                 return Promise::ok(());
             }
             Err(stop) => return Promise::err(capnp::Error::failed(format!("{path}: {stop}"))),
@@ -6943,12 +6984,18 @@ impl vfs::Server for VfsImpl {
         let depth = params.get_depth();
         let max_entries = params.get_max_entries();
         let kernel = self.kernel.clone();
+        let reader = self.artifact_reader();
 
         Promise::from_future(async move {
-            let snap = kernel
-                .snapshot(Path::new(&path), depth, max_entries)
-                .await
-                .map_err(vfs_err_to_capnp)?;
+            let snap = kaijutsu_kernel::artifacts::filtered_vfs_snapshot(
+                &kernel,
+                Path::new(&path),
+                depth,
+                max_entries,
+                &reader,
+            )
+            .await
+            .map_err(vfs_err_to_capnp)?;
             {
                 let mut root_builder = results.get().init_root();
                 set_snapshot_node(&mut root_builder, &snap.root);
@@ -6973,10 +7020,32 @@ impl vfs::Server for VfsImpl {
             Err(e) => return Promise::err(capnp::Error::failed(format!("{}", e))),
         };
         let kernel = self.kernel.clone();
+        let reader = self.artifact_reader();
 
         Promise::from_future(async move {
+            let p = Path::new(&path);
+            if let Some(hash) = kaijutsu_kernel::vfs::cas_object_at(p) {
+                match kernel
+                    .kernel_db()
+                    .lock()
+                    .authorize_cas_hash(hash.as_str(), &reader)
+                    .map_err(|e| capnp::Error::failed(format!("artifact authorization failed: {e}")))?
+                {
+                    kaijutsu_kernel::kernel_db::CasHashAuth::Allowed => {}
+                    kaijutsu_kernel::kernel_db::CasHashAuth::ReadsCasOff => {
+                        return Err(vfs_err_to_capnp(kaijutsu_kernel::VfsError::permission_denied(
+                            path.clone(),
+                        )));
+                    }
+                    kaijutsu_kernel::kernel_db::CasHashAuth::ArtifactDenied => {
+                        return Err(vfs_err_to_capnp(kaijutsu_kernel::VfsError::not_found(
+                            path.clone(),
+                        )));
+                    }
+                }
+            }
             let attr = kernel
-                .getattr(Path::new(&path))
+                .getattr(p)
                 .await
                 .map_err(vfs_err_to_capnp)?;
             let mut builder = results.get().init_attr();
@@ -7171,6 +7240,113 @@ mod vfs_getattr_generation_tests {
                 }
                 let refused: Vec<_> = rows().iter().filter(|r| !r.allowed).map(|r| r.route.clone()).collect();
                 assert_eq!(refused, ["rpc vfs", "rpc vfs"]);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn vfs_rpc_denies_private_artifact_raw_hash_and_revokes_mid_transfer() {
+        use kaijutsu_cas::ContentStore;
+        use kaijutsu_kernel::kernel_db::{
+            ArtifactSourceKind, CharacterRow, GrantMode, GrantScope, NewArtifactOrigin,
+            PutArtifactParams, RetentionClass,
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let kernel = Arc::new(Kernel::new_ephemeral("vfs-priv-art").await);
+                kernel.mount(paths::CAS_ROOT, kaijutsu_kernel::vfs::CasFs::new(kernel.cas().clone())).await;
+                let hash = kernel.cas().store(b"0123456789", "text/plain").unwrap();
+                let path = format!("{}/{}/{hash}", paths::CAS_ROOT, hash.prefix());
+                let author = PrincipalId::new();
+                let reader = PrincipalId::new();
+                let owner = PrincipalId::new();
+                let art_id = {
+                    let db = kernel.kernel_db().lock();
+                    for (p, name, root) in [(author, "author", false), (reader, "reader", false), (owner, "owner", true)] {
+                        db.insert_character(&CharacterRow {
+                            principal_id: p, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None,
+                            root, root_ctx: None, rc_dir: None, console_ctx: None, mcp_hub_ctx: None,
+                        }).unwrap();
+                    }
+                    let (art, _) = db.create_artifact(PutArtifactParams {
+                        artifact_id: None,
+                        subject: "RPC private".into(),
+                        filename: None,
+                        retention_class: RetentionClass::SessionWork,
+                        content_hash: hash.to_string(),
+                        mime_type: "text/plain".into(),
+                        size_bytes: 10,
+                        note: None,
+                        request_key: None,
+                        origin: NewArtifactOrigin {
+                            actor_id: author,
+                            requester_id: author,
+                            context_id: Some(ContextId::new()),
+                            block_key: None,
+                            turn_id: None,
+                            tool_call_key: None,
+                            source_kind: ArtifactSourceKind::Put,
+                            source_path: None,
+                        },
+                    }).unwrap();
+                    art.artifact_id
+                };
+
+                let client_reader: vfs::Client = capnp_rpc::new_client(VfsImpl::new(
+                    kernel.clone(),
+                    reader,
+                    None,
+                    std::sync::Arc::new(|| kaijutsu_kernel::vfs::ConfigWrites::Open),
+                ));
+                let (kind, data) = wire_read_kind(&client_reader, &path, 0, 5).await;
+                assert!(matches!(kind, VfsErrorKind::NotFound) && data.is_empty());
+
+                // Grant house -> chunk 0 allowed; revoke -> chunk 1 immediately returns opaque NotFound!
+                let grant = kernel.kernel_db().lock().create_artifact_grant(
+                    &art_id, GrantMode::ThisRevision, 1, GrantScope::House, "", author,
+                ).unwrap();
+                assert_eq!(wire_read(&client_reader, &path, 0, 4).await, b"0123");
+                kernel.kernel_db().lock().revoke_artifact_grants(&art_id, Some(grant.grant_id), None, None, author).unwrap();
+                let (kind2, data2) = wire_read_kind(&client_reader, &path, 4, 4).await;
+                assert!(matches!(kind2, VfsErrorKind::NotFound) && data2.is_empty(), "mid-transfer revocation must block next chunk");
+
+                // B2: Noncanonical `/v/cas` paths (`//v/cas`, `/v/./cas`, `/a/../v/cas`)
+                // MUST NOT bypass `Vfs.read` or `Vfs.snapshot` filtering!
+                for noncanon in [
+                    format!("//v/cas/{}/{hash}", hash.prefix()),
+                    format!("/v/./cas/{}/{hash}", hash.prefix()),
+                    format!("/a/../v/cas/{}/{hash}", hash.prefix()),
+                ] {
+                    let (k, d) = wire_read_kind(&client_reader, &noncanon, 0, 5).await;
+                    assert!(matches!(k, VfsErrorKind::NotFound) && d.is_empty(), "{noncanon} leaked");
+                }
+                for noncanon_dir in [
+                    format!("//v/cas/{}", hash.prefix()),
+                    format!("/v/./cas/{}", hash.prefix()),
+                    format!("/a/../v/cas/{}", hash.prefix()),
+                ] {
+                    let mut req = client_reader.snapshot_request();
+                    req.get().set_path(&noncanon_dir);
+                    req.get().set_depth(2);
+                    req.get().set_max_entries(64);
+                    let resp = req.send().promise.await.unwrap();
+                    let root = resp.get().unwrap().get_root().unwrap();
+                    let children = root.get_children().unwrap();
+                    for i in 0..children.len() {
+                        let name = children.get(i).get_name().unwrap().to_str().unwrap();
+                        assert_ne!(name, hash.as_str(), "snapshot({noncanon_dir}) leaked private hash");
+                    }
+                }
+
+                // Verified OwnerUserKey can audit via VfsImpl.
+                let client_owner: vfs::Client = capnp_rpc::new_client(VfsImpl::with_owner_key_check(
+                    kernel.clone(),
+                    owner,
+                    None,
+                    std::sync::Arc::new(|| kaijutsu_kernel::vfs::ConfigWrites::Open),
+                    std::sync::Arc::new(|| true),
+                ));
+                assert_eq!(wire_read(&client_owner, &path, 0, 10).await, b"0123456789");
             })
             .await;
     }
