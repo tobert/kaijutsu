@@ -124,6 +124,9 @@ trait AskKernel: Clone + Send + Sync + 'static {
         verdict: AskVerdict,
         remember: Option<Remember>,
     ) -> impl Future<Output = Result<AskAnswer, String>> + Send;
+    fn kernel_id(&self) -> Option<kaijutsu_types::KernelId> {
+        None
+    }
 }
 
 impl AskKernel for KernelBridge {
@@ -137,6 +140,10 @@ impl AskKernel for KernelBridge {
 
     async fn decide_ask(&self, request_id: String, verdict: AskVerdict, remember: Option<Remember>) -> Result<AskAnswer, String> {
         self.actor().decide_ask(request_id, verdict, remember).await.map_err(|e| e.to_string())
+    }
+
+    fn kernel_id(&self) -> Option<kaijutsu_types::KernelId> {
+        Some(KernelBridge::kernel_id(self))
     }
 }
 
@@ -362,7 +369,20 @@ async fn answer_ask<K: AskKernel>(
     };
     let title = if ask.description.is_empty() { request_id.clone() } else { ask.description };
 
-    let decision = match prompt(cx, session, &session_id, &request_id, tool_call, title, request_timeout, withdrawn).await {
+    let decision = match prompt(
+        cx,
+        session,
+        &session_id,
+        kernel.kernel_id(),
+        ask.context_id.unwrap_or(session.context_id),
+        &request_id,
+        tool_call,
+        title,
+        request_timeout,
+        withdrawn,
+    )
+    .await
+    {
         Prompted::Answered(decision) => decision,
         Prompted::Withdrawn => {
             tracing::info!(request = %request_id, "ask is no longer ours to answer; prompt withdrawn");
@@ -434,6 +454,8 @@ async fn prompt(
     cx: &ConnectionTo<Client>,
     session: &Session,
     session_id: &SessionId,
+    kernel_id: Option<kaijutsu_types::KernelId>,
+    ask_context_id: ContextId,
     request_id: &str,
     tool_call: Option<BlockId>,
     title: String,
@@ -452,7 +474,15 @@ async fn prompt(
             return Prompted::Withdrawn;
         }
         let (options, kinds) = build_options();
-        let request = permission_request(session_id.clone(), tool_call, request_id, title.clone(), options);
+        let request = permission_request(
+            session_id.clone(),
+            kernel_id,
+            ask_context_id,
+            tool_call,
+            request_id,
+            title.clone(),
+            options,
+        );
         let sent = {
             let _emission = session.emission.lock();
             cx.send_request(request)
@@ -544,6 +574,8 @@ fn build_options() -> (Vec<PermissionOption>, OptionKinds) {
 /// id is always in `_meta.kaijutsu.askId`.
 fn permission_request(
     session_id: SessionId,
+    kernel_id: Option<kaijutsu_types::KernelId>,
+    context_id: ContextId,
     tool_call: Option<BlockId>,
     request_id: &str,
     title: impl Into<String>,
@@ -553,8 +585,30 @@ fn permission_request(
         Some(call) => crate::update::tool_call_id(call),
         None => request_id.to_string().into(),
     };
+    let ctx_hex = context_id.to_hex();
+    let mut pending_ask_chain = vec![request_id.to_string()];
+    let mut visited_waiting_turns = vec![ctx_hex.clone()];
+    let mut kj_meta = serde_json::Map::new();
+    kj_meta.insert("askId".into(), serde_json::json!(request_id));
+    kj_meta.insert("contextId".into(), serde_json::json!(ctx_hex));
+    if let Some(kid) = kernel_id {
+        let kid_hex = kid.to_hex();
+        pending_ask_chain.push(format!("{kid_hex}:{request_id}"));
+        visited_waiting_turns.push(format!("{kid_hex}:{ctx_hex}"));
+        kj_meta.insert("kernelId".into(), serde_json::json!(kid_hex));
+    }
+    kj_meta.insert("pendingAskChain".into(), serde_json::json!(pending_ask_chain));
+    kj_meta.insert("visitedWaitingTurns".into(), serde_json::json!(visited_waiting_turns));
+
     let mut meta = serde_json::Map::new();
-    meta.insert("kaijutsu".into(), serde_json::json!({ "askId": request_id }));
+    meta.insert("kaijutsu".into(), serde_json::Value::Object(kj_meta));
+    meta.insert(
+        "io.kaijutsu.v1.causal".into(),
+        serde_json::json!({
+            "pending_ask_chain": pending_ask_chain,
+            "visited_waiting_turns": visited_waiting_turns,
+        }),
+    );
     RequestPermissionRequest::new(
         session_id,
         ToolCallUpdate::new(tool_call_id, ToolCallUpdateFields::new().title(title.into())),
@@ -637,7 +691,15 @@ mod tests {
     #[test]
     fn the_request_names_the_session_and_carries_every_option() {
         let (options, _) = build_options();
-        let req = permission_request(SessionId::new("s"), None, "req-1", "rm -rf /", options);
+        let req = permission_request(
+            SessionId::new("s"),
+            None,
+            ContextId::new(),
+            None,
+            "req-1",
+            "rm -rf /",
+            options,
+        );
         assert_eq!(req.session_id, SessionId::new("s"));
         assert_eq!(req.tool_call.tool_call_id.0.as_ref(), "req-1", "an ask no model call raised names itself");
         assert_eq!(req.tool_call.fields.title.as_deref(), Some("rm -rf /"));
@@ -647,11 +709,25 @@ mod tests {
     #[test]
     fn the_request_names_the_model_call_and_carries_the_ask_id() {
         let (options, _) = build_options();
-        let call = BlockId::new(ContextId::new(), PrincipalId::new(), 3);
-        let req = permission_request(SessionId::new("s"), Some(call), "req-1", "mkdir x", options);
+        let ctx = ContextId::new();
+        let kid = kaijutsu_types::KernelId::new();
+        let call = BlockId::new(ctx, PrincipalId::new(), 3);
+        let req = permission_request(
+            SessionId::new("s"),
+            Some(kid),
+            ctx,
+            Some(call),
+            "req-1",
+            "mkdir x",
+            options,
+        );
         assert_eq!(req.tool_call.tool_call_id, crate::update::tool_call_id(call));
         let meta = serde_json::Value::Object(req.meta.expect("the request carries its ask"));
         assert_eq!(meta["kaijutsu"]["askId"], "req-1");
+        assert_eq!(meta["kaijutsu"]["kernelId"], kid.to_hex());
+        assert_eq!(meta["kaijutsu"]["contextId"], ctx.to_hex());
+        assert!(meta["kaijutsu"]["pendingAskChain"].as_array().unwrap().len() == 2);
+        assert!(meta["io.kaijutsu.v1.causal"]["visited_waiting_turns"].as_array().unwrap().len() == 2);
     }
 
     #[test]
@@ -814,7 +890,19 @@ mod tests {
             async move {
                 let session_id = SessionId::new("s");
                 let session = Session::new(ContextId::new(), "test".into(), crate::update::UpdateMapper::new(session_id.clone()), Vec::new());
-                let outcome = prompt(&cx, &session, &session_id, "req-1", tool_call, "mkdir x".into(), timeout, &mut withdrawn).await;
+                let outcome = prompt(
+                    &cx,
+                    &session,
+                    &session_id,
+                    None,
+                    session.context_id,
+                    "req-1",
+                    tool_call,
+                    "mkdir x".into(),
+                    timeout,
+                    &mut withdrawn,
+                )
+                .await;
                 notify_decision_failure(&cx, &session_id, FINISHED.into());
                 let _ = outcome_tx.send(outcome);
                 Ok(())

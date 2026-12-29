@@ -13,7 +13,7 @@ use agent_client_protocol::v1::schema::{
 use anyhow::Result;
 use kaijutsu_client::ActorHandle;
 use kaijutsu_client::rpc::AuthorBlock;
-use kaijutsu_types::{BlockId, BlockKind, ContextId, PrincipalId, Role, Status, ToolKind};
+use kaijutsu_types::{BlockId, BlockKind, ContextId, KernelId, PrincipalId, Role, Status, ToolKind};
 use serde_json::{Value, json};
 
 /// True when `tool_call` is a duplicate of `kaijutsu-mcp`'s `shell` tool,
@@ -24,7 +24,35 @@ pub fn is_suppressed_kaijutsu_shell(
     raw_input: Option<&Value>,
     meta: Option<&Meta>,
 ) -> bool {
-    const EXACT_NAMES: &[&str] = &["mcp__kaijutsu__shell", "kaijutsu:shell", "kaijutsu/shell"];
+    is_suppressed_kaijutsu_shell_for_kernel(name, title, raw_input, meta, None)
+}
+
+/// Like [`is_suppressed_kaijutsu_shell`], taking this sidecar's own
+/// `local_kernel_id` when known.
+///
+/// Explicit callback MCP shell names (`mcp__kaijutsu__shell`, `kaijutsu:shell`,
+/// `kaijutsu/shell`, `kaijutsu.shell`, `kaijutsu__shell`, `external_kaijutsu__shell`,
+/// `client_kaijutsu__shell`, or `call_mcp_tool(kaijutsu, shell)`) are always
+/// suppressed. A bare `shell` stamped with `_meta.server = "kaijutsu"` is
+/// suppressed when `_meta.kernel_id` is absent or matches `local_kernel_id`,
+/// while a different peer kernel's own `shell` (`_meta.kernel_id != local_kernel_id`)
+/// stays visible.
+pub fn is_suppressed_kaijutsu_shell_for_kernel(
+    name: Option<&str>,
+    title: Option<&str>,
+    raw_input: Option<&Value>,
+    meta: Option<&Meta>,
+    local_kernel_id: Option<&str>,
+) -> bool {
+    const EXACT_NAMES: &[&str] = &[
+        "mcp__kaijutsu__shell",
+        "kaijutsu:shell",
+        "kaijutsu/shell",
+        "kaijutsu.shell",
+        "kaijutsu__shell",
+        "external_kaijutsu__shell",
+        "client_kaijutsu__shell",
+    ];
 
     let matches_prefixed = |s: &str| {
         let trimmed = s.trim();
@@ -36,11 +64,26 @@ pub fn is_suppressed_kaijutsu_shell(
         })
     };
 
+    let meta_matches_local_kernel = || -> bool {
+        if !meta_names_kaijutsu_server(meta) {
+            return false;
+        }
+        let remote_kid = meta
+            .and_then(|m| m.get("kernel_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (local_kernel_id, remote_kid) {
+            (Some(local), Some(remote)) => local.eq_ignore_ascii_case(remote),
+            _ => true,
+        }
+    };
+
     if let Some(name) = name {
         if EXACT_NAMES.contains(&name) {
             return true;
         }
-        if name == "shell" && meta_names_kaijutsu_server(meta) {
+        if name == "shell" && meta_matches_local_kernel() {
             return true;
         }
     }
@@ -49,7 +92,7 @@ pub fn is_suppressed_kaijutsu_shell(
             return true;
         }
         let first_word = title.split_whitespace().next().unwrap_or("");
-        if first_word == "shell" && meta_names_kaijutsu_server(meta) {
+        if (first_word == "shell" || first_word == "shell:") && meta_matches_local_kernel() {
             return true;
         }
     }
@@ -148,6 +191,8 @@ fn render_tool_call_output(content: Option<&[ToolCallContent]>, raw_output: Opti
 pub struct TurnMirror {
     context_id: ContextId,
     principal: PrincipalId,
+    /// Hex kernel id of the sidecar's own kernel for `_meta.kernel_id` dedup.
+    local_kernel_id: Option<String>,
     thought_buf: String,
     text_buf: String,
     last_output_block: Option<BlockId>,
@@ -165,6 +210,7 @@ impl TurnMirror {
         Self {
             context_id,
             principal,
+            local_kernel_id: None,
             thought_buf: String::new(),
             text_buf: String::new(),
             last_output_block: None,
@@ -172,6 +218,14 @@ impl TurnMirror {
             pending_lazy: HashMap::new(),
             suppressed_tools: HashSet::new(),
         }
+    }
+
+    /// Record the sidecar's own kernel id so bare `shell` calls stamped with
+    /// `_meta.server = "kaijutsu"` and a different peer `kernel_id` stay visible
+    /// while same-kernel and callback MCP shells dedup cleanly.
+    pub fn with_kernel_id(mut self, kernel_id: KernelId) -> Self {
+        self.local_kernel_id = Some(kernel_id.to_hex());
+        self
     }
 
     pub fn last_output_block(&self) -> Option<BlockId> {
@@ -201,11 +255,12 @@ impl TurnMirror {
 
     pub async fn on_tool_call(&mut self, actor: &ActorHandle, call: &ToolCall) -> Result<()> {
         let id = call.tool_call_id.0.to_string();
-        if is_suppressed_kaijutsu_shell(
+        if is_suppressed_kaijutsu_shell_for_kernel(
             call.name.as_deref(),
             Some(&call.title),
             call.raw_input.as_ref(),
             call.meta.as_ref(),
+            self.local_kernel_id.as_deref(),
         ) {
             tracing::debug!(tool_call_id = %id, title = %call.title, "suppressing duplicate kaijutsu MCP shell block");
             self.suppressed_tools.insert(id);
@@ -252,13 +307,19 @@ impl TurnMirror {
         if self.suppressed_tools.contains(&id) {
             return Ok(());
         }
-        if is_suppressed_kaijutsu_shell(
+        if is_suppressed_kaijutsu_shell_for_kernel(
             update.fields.name.as_deref(),
             update.fields.title.as_deref(),
             update.fields.raw_input.as_ref(),
             update.meta.as_ref(),
+            self.local_kernel_id.as_deref(),
         ) {
             self.pending_lazy.remove(&id);
+            if let Some((block_id, _)) = self.open_tools.remove(&id) {
+                let _ = actor
+                    .complete_block(self.context_id, block_id, Status::Done, false, None)
+                    .await;
+            }
             self.suppressed_tools.insert(id);
             return Ok(());
         }
@@ -509,5 +570,79 @@ mod tests {
         assert!(!is_suppressed_kaijutsu_shell(Some("shell"), None, None, None));
         assert!(!is_suppressed_kaijutsu_shell(Some("bash"), Some("cargo test"), None, None));
         assert!(!is_suppressed_kaijutsu_shell(Some("mcp__other__shell"), None, None, None));
+    }
+
+    #[test]
+    fn stamped_kaijutsu_acp_tool_call_dedups_callback_shells_without_no_mcp() {
+        use agent_client_protocol::v1::schema::{SessionId, SessionUpdate};
+        use crate::update::UpdateMapper;
+
+        let kernel_a = KernelId::new();
+        let kernel_b = KernelId::new();
+        let a_hex = kernel_a.to_hex();
+        let b_hex = kernel_b.to_hex();
+
+        let mut mapper_a = UpdateMapper::new(SessionId::new("s-a")).with_kernel_id(kernel_a);
+        let ctx = ContextId::new();
+        let shell_block = kaijutsu_types::BlockSnapshotBuilder::new(
+            BlockId::new(ctx, PrincipalId::new(), 1),
+            BlockKind::ToolCall,
+        )
+        .role(Role::Model)
+        .status(Status::Running)
+        .tool_name("shell")
+        .tool_kind(ToolKind::Shell)
+        .build();
+        let emitted = mapper_a.observe(&shell_block);
+        let SessionUpdate::ToolCall(call_from_a) = &emitted[0] else {
+            panic!("expected ToolCall");
+        };
+
+        // Without local kernel filter, server="kaijutsu" shell dedups automatically.
+        assert!(is_suppressed_kaijutsu_shell(
+            call_from_a.name.as_deref(),
+            Some(&call_from_a.title),
+            call_from_a.raw_input.as_ref(),
+            call_from_a.meta.as_ref(),
+        ));
+        // Same kernel id (case-insensitive) suppresses duplicate callback shell.
+        assert!(is_suppressed_kaijutsu_shell_for_kernel(
+            call_from_a.name.as_deref(),
+            Some(&call_from_a.title),
+            call_from_a.raw_input.as_ref(),
+            call_from_a.meta.as_ref(),
+            Some(&a_hex.to_ascii_uppercase()),
+        ));
+        // `shell:` title prefix with matching server/kernel also dedups.
+        assert!(is_suppressed_kaijutsu_shell_for_kernel(
+            None,
+            Some("shell: kj whoami"),
+            None,
+            call_from_a.meta.as_ref(),
+            Some(&a_hex),
+        ));
+        // Distinct peer kernel's own local shell stays visible.
+        assert!(!is_suppressed_kaijutsu_shell_for_kernel(
+            call_from_a.name.as_deref(),
+            Some(&call_from_a.title),
+            call_from_a.raw_input.as_ref(),
+            call_from_a.meta.as_ref(),
+            Some(&b_hex),
+        ));
+        // Callback MCP shell variants (`kaijutsu.shell`, `external_kaijutsu__shell`) always dedup.
+        assert!(is_suppressed_kaijutsu_shell_for_kernel(
+            Some("external_kaijutsu__shell"),
+            None,
+            None,
+            call_from_a.meta.as_ref(),
+            Some(&b_hex),
+        ));
+        assert!(is_suppressed_kaijutsu_shell_for_kernel(
+            None,
+            Some("kaijutsu.shell"),
+            None,
+            call_from_a.meta.as_ref(),
+            Some(&b_hex),
+        ));
     }
 }

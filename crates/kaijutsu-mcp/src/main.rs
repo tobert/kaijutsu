@@ -28,7 +28,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rmcp::{ServiceExt, transport::stdio};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt};
 
-use kaijutsu_client::{KeyArgs, KeySource};
+use kaijutsu_client::{HostKeyArgs, KeyArgs, KeySource};
 use kaijutsu_mcp::KaijutsuMcp;
 use kaijutsu_mcp::hook_listener::{
     HookListener, default_socket_path, hook_client_socket_path, send_hook_event,
@@ -75,18 +75,19 @@ struct ServeArgs {
     #[arg(long, default_value_t = 2222)]
     port: u16,
 
-    /// Accept the server's host key without checking known_hosts (testing
-    /// only). Off by default: the connection verifies the key and learns it
-    /// on first use. Pass this for a throwaway kernel, which mints a fresh
-    /// host key at every boot — otherwise the first connection writes your
-    /// real ~/.ssh/known_hosts, and the next boot on the same port is refused
-    /// as a host-key mismatch. Same flag, same meaning, as kaijutsu-acp.
-    #[arg(long)]
-    insecure: bool,
+    #[command(flatten)]
+    host_key: HostKeyArgs,
 
     /// Kernel ID to attach to
     #[arg(long, default_value = "lobby")]
     kernel: String,
+
+    /// Run as a peer-kernel MCP bridge with deterministic session defaults.
+    /// Sets default agent `kaijutsu-peer`, model-facing text output, default
+    /// session `<origin-kernel>:<label>` (or `mcp-peer:<label>`), and distinct
+    /// server identity `kaijutsu-mcp-peer-<label>`.
+    #[arg(long, value_name = "LABEL")]
+    peer: Option<String>,
 
     /// Name this bridge's session yourself, for a script with no agent host
     /// to name one: the context binds as agent `script` unless `--agent` or
@@ -177,6 +178,32 @@ async fn main() -> Result<()> {
 /// MCP stdio server + hook socket listener.
 async fn run_serve(args: ServeArgs) -> Result<()> {
     let key_source = args.key.key_source()?;
+    let host_key_policy = args.host_key.host_key_policy()?;
+    let origin_kernel_env = std::env::var("KAIJUTSU_ORIGIN_KERNEL").ok();
+    let origin_kernel = origin_kernel_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_session = args
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("KAIJUTSU_SESSION")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        });
+    let env_agent = std::env::var("KAIJUTSU_AGENT").ok();
+    let explicit_agent = resolve_explicit_agent(args.agent.as_deref(), env_agent.as_deref());
+    let peer_cfg = resolve_peer_config(
+        args.peer.as_deref(),
+        origin_kernel,
+        raw_session,
+        explicit_agent,
+    )?;
 
     // Detect the hosting agent (Claude Code, etc.). Its session id is not
     // read here: it comes from a hook event or Claude Code's descriptor,
@@ -190,7 +217,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     // Cap'n Proto RPC requires LocalSet for !Send types
     let local_set = tokio::task::LocalSet::new();
     local_set.run_until(async {
-        let mut pinned_session = false;
+        let pinned_session = peer_cfg.session.is_some();
         let mcp = if args.connect {
             let ssh_dir = dirs::home_dir().map(|home| home.join(".ssh"));
             if let Some(warning) = personal_key_warning(&key_source, ssh_dir.as_deref()) {
@@ -201,32 +228,22 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 host = %args.host,
                 port = %args.port,
                 kernel = %args.kernel,
+                peer = ?peer_cfg.peer_label,
                 "Connecting via SSH"
             );
-            let session = args
-                .session
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(String::from)
-                .or_else(|| {
-                    std::env::var("KAIJUTSU_SESSION")
-                        .ok()
-                        .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty())
-                });
-            pinned_session = session.is_some();
-            let env_agent = std::env::var("KAIJUTSU_AGENT").ok();
-            let explicit_agent = resolve_explicit_agent(args.agent.as_deref(), env_agent.as_deref());
-            let (agent_name, structured_output) =
-                resolve_session_agent(session.as_deref(), explicit_agent, detected_agent_name);
-            KaijutsuMcp::connect(
+            let session = peer_cfg.session.clone();
+            let (agent_name, structured_output) = resolve_session_agent(
+                session.as_deref(),
+                peer_cfg.agent.as_deref(),
+                detected_agent_name,
+            );
+            let mut server = KaijutsuMcp::connect_with_policy(
                 &args.host,
                 args.port,
                 session.as_deref(),
                 agent_name,
                 key_source.clone(),
-                args.insecure,
+                host_key_policy.clone(),
             )
             .with_parent(args.parent.clone().or_else(|| {
                 std::env::var("KAIJUTSU_PARENT").ok().filter(|value| !value.trim().is_empty())
@@ -235,10 +252,18 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 std::env::var("KAIJUTSU_CHARACTER").ok().filter(|value| !value.trim().is_empty())
             }))
             // A script reads the envelope; an agent host's model reads text.
-            .with_structured_output(structured_output)
+            .with_structured_output(structured_output);
+            if let Some(label) = &peer_cfg.peer_label {
+                server = server.with_peer_label(label);
+            }
+            server
         } else {
             tracing::info!("Starting with in-memory store");
-            KaijutsuMcp::new()
+            let mut server = KaijutsuMcp::new();
+            if let Some(label) = &peer_cfg.peer_label {
+                server = server.with_peer_label(label);
+            }
+            server
         };
 
         let socket_path = args.hook_socket.clone().or_else(default_socket_path);
@@ -502,6 +527,55 @@ fn should_bind_hook_socket(pinned_session: bool, explicit_hook_socket: Option<&P
     explicit_hook_socket.is_some() || !pinned_session
 }
 
+/// Default agent host name used when `--peer '<label>'` is passed.
+const PEER_AGENT_NAME: &str = "kaijutsu-peer";
+
+/// Resolved session, agent, and peer-label defaults for `run_serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeerConfig {
+    peer_label: Option<String>,
+    session: Option<String>,
+    agent: Option<String>,
+}
+
+/// Apply `--peer '<label>'` defaults on top of explicit `--session` / `--agent`
+/// values. Rejects an empty `--peer` label loudly.
+fn resolve_peer_config(
+    peer: Option<&str>,
+    origin_kernel: Option<&str>,
+    explicit_session: Option<String>,
+    explicit_agent: Option<&str>,
+) -> Result<PeerConfig> {
+    let Some(raw_peer) = peer else {
+        return Ok(PeerConfig {
+            peer_label: None,
+            session: explicit_session,
+            agent: explicit_agent.map(String::from),
+        });
+    };
+    let label = raw_peer.trim();
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        anyhow::bail!(
+            "--peer label '{raw_peer}' is invalid; use non-empty ASCII letters, digits, '-', or '_'"
+        );
+    }
+    let origin = origin_kernel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcp-peer");
+    let session = explicit_session.unwrap_or_else(|| format!("{origin}:{label}"));
+    let agent = explicit_agent.unwrap_or(PEER_AGENT_NAME).to_string();
+    Ok(PeerConfig {
+        peer_label: Some(label.to_string()),
+        session: Some(session),
+        agent: Some(agent),
+    })
+}
+
 /// Pick the explicit agent host from `--agent`, falling back to a non-empty
 /// `KAIJUTSU_AGENT`. Whitespace-only values count as unset.
 fn resolve_explicit_agent<'a>(flag: Option<&'a str>, env: Option<&'a str>) -> Option<&'a str> {
@@ -625,13 +699,107 @@ mod tests {
     fn insecure_reaches_the_field_run_serve_reads() {
         let cli = Cli::try_parse_from(["kaijutsu-mcp", "--connect", "--insecure"])
             .expect("--insecure parses alongside --connect");
-        assert!(cli.serve.insecure, "the flag must reach the field run_serve reads");
+        assert!(cli.serve.host_key.insecure, "the flag must reach the field run_serve reads");
+        assert_eq!(
+            cli.serve.host_key.host_key_policy().unwrap(),
+            kaijutsu_client::HostKeyPolicy::AcceptAny
+        );
     }
 
     #[test]
     fn known_hosts_verification_is_on_unless_asked_otherwise() {
         let cli = Cli::try_parse_from(["kaijutsu-mcp", "--connect"]).expect("bare --connect parses");
-        assert!(!cli.serve.insecure, "skipping verification must be opt-in");
+        assert!(!cli.serve.host_key.insecure, "skipping verification must be opt-in");
+        assert_eq!(
+            cli.serve.host_key.host_key_policy().unwrap(),
+            kaijutsu_client::HostKeyPolicy::DefaultKnownHosts
+        );
+    }
+
+    #[test]
+    fn pin_host_key_and_known_hosts_parse_and_refuse_conflicts() {
+        const VALID_PIN: &str = "SHA256:36I3B8xOMk3u4OY0+2bdYqwm420ECJ54esl4ZN79f/I";
+        const LOWER_PIN: &str = "sha256:36I3B8xOMk3u4OY0+2bdYqwm420ECJ54esl4ZN79f/I";
+
+        let pinned = Cli::try_parse_from([
+            "kaijutsu-mcp",
+            "--connect",
+            "--pin-host-key",
+            LOWER_PIN,
+        ])
+        .expect("--pin-host-key parses");
+        assert_eq!(
+            pinned.serve.host_key.host_key_policy().unwrap(),
+            kaijutsu_client::HostKeyPolicy::PinnedFingerprint(VALID_PIN.into())
+        );
+
+        let kh = Cli::try_parse_from([
+            "kaijutsu-mcp",
+            "--connect",
+            "--known-hosts",
+            "/work/peer_known_hosts",
+        ])
+        .expect("--known-hosts parses");
+        assert_eq!(
+            kh.serve.host_key.host_key_policy().unwrap(),
+            kaijutsu_client::HostKeyPolicy::KnownHostsFile(PathBuf::from("/work/peer_known_hosts"))
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "kaijutsu-mcp",
+                "--connect",
+                "--insecure",
+                "--pin-host-key",
+                VALID_PIN,
+            ])
+            .is_err(),
+            "--insecure and --pin-host-key must conflict"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "kaijutsu-mcp",
+                "--connect",
+                "--pin-host-key",
+                VALID_PIN,
+                "--known-hosts",
+                "/work/kh",
+            ])
+            .is_err(),
+            "--pin-host-key and --known-hosts must conflict"
+        );
+    }
+
+    #[test]
+    fn peer_flag_sets_deterministic_agent_session_and_model_text_output() {
+        let cli = Cli::try_parse_from(["kaijutsu-mcp", "--connect", "--peer", "beta"])
+            .expect("--peer parses");
+        assert_eq!(cli.serve.peer.as_deref(), Some("beta"));
+
+        let resolved = resolve_peer_config(cli.serve.peer.as_deref(), Some("alpha"), None, None)
+            .expect("resolve peer");
+        assert_eq!(resolved.peer_label.as_deref(), Some("beta"));
+        assert_eq!(resolved.session.as_deref(), Some("alpha:beta"));
+        assert_eq!(resolved.agent.as_deref(), Some("kaijutsu-peer"));
+        let (agent, structured) = resolve_session_agent(
+            resolved.session.as_deref(),
+            resolved.agent.as_deref(),
+            None,
+        );
+        assert_eq!(agent, Some("kaijutsu-peer"));
+        assert!(!structured, "--peer must serve model-facing text, not script JSON");
+
+        // Without origin kernel, falls back to mcp-peer:<label>.
+        let fallback = resolve_peer_config(Some("beta_2"), None, None, None).unwrap();
+        assert_eq!(fallback.session.as_deref(), Some("mcp-peer:beta_2"));
+
+        // Empty or invalid --peer label fails loudly.
+        for bad in ["   ", "beta:bad", "beta/slash", "beta space"] {
+            assert!(
+                resolve_peer_config(Some(bad), None, None, None).is_err(),
+                "expected invalid --peer label {bad:?} to fail"
+            );
+        }
     }
 
     #[test]

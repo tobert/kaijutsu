@@ -5,18 +5,72 @@
 
 use std::collections::HashMap;
 
-use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, TurnId};
+use kaijutsu_types::{BlockId, ContextId, PrincipalId, Refusal, RefusalKind, SessionId, TurnId};
 use kaish_kernel::ast::Value;
+use serde::{Deserialize, Serialize};
 
 use crate::runtime::context_shell::ShellIdentity;
+
+/// Default remaining cross-kernel hop budget for a new invocation.
+pub const DEFAULT_HOP_BUDGET: u32 = 4;
+/// Upper bound on active-wait and pending-ask cycle chains accepted from peers.
+pub const MAX_CAUSAL_CHAIN_LEN: usize = 64;
+
+/// Serializable causal-budget claim carried across peer boundaries
+/// (`_meta["io.kaijutsu.v1.causal"]`).
+///
+/// Incoming peer claims are untrusted: they may tighten a local budget or add
+/// cycle-detection markers, never raise local ceilings or grant authority.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerCausalClaim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_epoch_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visited_waiting_turns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_ask_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kernel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_kernel_id: Option<String>,
+}
+
+fn push_unique_bounded(vec: &mut Vec<String>, item: String) -> Result<(), Refusal> {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if vec.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+        return Ok(());
+    }
+    if vec.len() >= MAX_CAUSAL_CHAIN_LEN {
+        return Err(Refusal {
+            kind: RefusalKind::Denied,
+            reason: format!(
+                "causal chain length limit exceeded (max {MAX_CAUSAL_CHAIN_LEN} entries)"
+            ),
+            subject: trimmed.to_string(),
+            ask: None,
+            remedy: Some("break the cross-kernel chain or start a fresh turn".into()),
+        });
+    }
+    vec.push(trimmed.to_string());
+    Ok(())
+}
 
 /// The shell variable carrying the rc recursion depth.
 pub const RC_DEPTH_VAR: &str = "KJ_RC_DEPTH";
 /// The shell variable naming the turn a command runs in; unset outside one.
 pub const TURN_VAR: &str = "KJ_TURN";
+/// The shell variable carrying serialized cross-kernel causal budgets (tighten-only).
+pub const CAUSAL_VAR: &str = "KJ_CAUSAL";
 /// The variables [`Invocation::shell_vars`] owns. A context's durable exports
 /// share the scope [`Invocation::from_shell`] reads, so they may not use these.
-pub const SHELL_VARS: [&str; 2] = [RC_DEPTH_VAR, TURN_VAR];
+pub const SHELL_VARS: [&str; 3] = [RC_DEPTH_VAR, TURN_VAR, CAUSAL_VAR];
 
 /// W3C trace context (§5.2, D-23). Thin wrapper around the traceparent +
 /// tracestate pair produced by `kaijutsu_telemetry::inject_trace_context()`.
@@ -135,6 +189,27 @@ pub struct Invocation {
     /// Console-only verbs (`kj::person::requires_console_subsystem`) are
     /// refused before dispatch.
     pub(crate) deny_console_only_verbs: bool,
+    /// Remaining cross-kernel hops (default [`DEFAULT_HOP_BUDGET`] = 4).
+    /// Decremented on every peer crossing; incoming remote claims may lower
+    /// this ceiling, never raise it.
+    pub hop_budget: u32,
+    /// Optional cumulative token budget enforced before admitting peer work.
+    /// Incoming remote claims may tighten this cap, never raise or clear it.
+    pub token_budget: Option<u64>,
+    /// Optional wall-clock deadline (Unix epoch milliseconds) enforced before
+    /// admitting peer work. Incoming remote claims may move it earlier, never later.
+    pub deadline_epoch_ms: Option<u64>,
+    /// Active waiting turn or context keys already blocked along this call
+    /// chain, used to break cross-kernel wait cycles without blocking
+    /// intentional bounded `A -> B -> A` round trips.
+    pub visited_waiting_turns: Vec<String>,
+    /// Open approval ask keys along this call chain, used to refuse mutual
+    /// cross-kernel approval deadlocks immediately with `RefusalKind::Denied`.
+    pub pending_ask_chain: Vec<String>,
+    /// Earliest kernel id that originated this cross-kernel chain, if any.
+    pub origin_kernel_id: Option<String>,
+    /// Immediate target peer kernel id for an outbound crossing, if any.
+    pub peer_kernel_id: Option<String>,
 }
 
 impl Invocation {
@@ -154,7 +229,239 @@ impl Invocation {
             rc_depth: 0,
             shell_deadline: None,
             deny_console_only_verbs: false,
+            hop_budget: DEFAULT_HOP_BUDGET,
+            token_budget: None,
+            deadline_epoch_ms: None,
+            visited_waiting_turns: Vec::new(),
+            pending_ask_chain: Vec::new(),
+            origin_kernel_id: None,
+            peer_kernel_id: None,
         }
+    }
+
+    /// Snapshot this invocation's causal loop-safety fields for outbound peer metadata.
+    pub fn to_peer_claim(&self) -> PeerCausalClaim {
+        PeerCausalClaim {
+            hop_budget: Some(self.hop_budget),
+            token_budget: self.token_budget,
+            deadline_epoch_ms: self.deadline_epoch_ms,
+            visited_waiting_turns: self.visited_waiting_turns.clone(),
+            pending_ask_chain: self.pending_ask_chain.clone(),
+            origin_kernel_id: self.origin_kernel_id.clone(),
+            peer_kernel_id: self.peer_kernel_id.clone(),
+        }
+    }
+
+    /// Tighten local causal budgets and merge cycle-detection sets from an
+    /// untrusted peer claim. Remote claims can only lower budgets or move
+    /// deadlines earlier — never raise a local ceiling or overwrite the local
+    /// `peer_kernel_id`. Fails closed with `RefusalKind::Denied` if a causal
+    /// chain exceeds [`MAX_CAUSAL_CHAIN_LEN`].
+    pub fn tighten_from_peer_claim(&mut self, claim: &PeerCausalClaim) -> Result<(), Refusal> {
+        if let Some(remote_hops) = claim.hop_budget {
+            self.hop_budget = self.hop_budget.min(remote_hops);
+        }
+        if let Some(remote_tokens) = claim.token_budget {
+            self.token_budget = Some(
+                self.token_budget
+                    .map_or(remote_tokens, |local| local.min(remote_tokens)),
+            );
+        }
+        if let Some(remote_deadline) = claim.deadline_epoch_ms {
+            self.deadline_epoch_ms = Some(
+                self.deadline_epoch_ms
+                    .map_or(remote_deadline, |local| local.min(remote_deadline)),
+            );
+        }
+        for key in &claim.visited_waiting_turns {
+            push_unique_bounded(&mut self.visited_waiting_turns, key.clone())?;
+        }
+        for key in &claim.pending_ask_chain {
+            push_unique_bounded(&mut self.pending_ask_chain, key.clone())?;
+        }
+        if self.origin_kernel_id.is_none()
+            && let Some(origin) = claim.origin_kernel_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.origin_kernel_id = Some(origin.to_string());
+        }
+        Ok(())
+    }
+
+    /// Record an active waiting turn/context key on this invocation.
+    pub fn record_waiting_turn(&mut self, key: impl Into<String>) -> Result<(), Refusal> {
+        push_unique_bounded(&mut self.visited_waiting_turns, key.into())
+    }
+
+    /// Record an open approval ask key on this invocation.
+    pub fn record_pending_ask(&mut self, key: impl Into<String>) -> Result<(), Refusal> {
+        push_unique_bounded(&mut self.pending_ask_chain, key.into())
+    }
+
+    /// Admit or refuse a cross-kernel peer crossing from `local_kernel_id` to
+    /// `peer_kernel_id`.
+    ///
+    /// Enforces, in order:
+    /// 1. Non-empty `local_kernel_id` and `peer_kernel_id` (fail closed).
+    /// 2. 0-hop self-peering refusal (`peer_kernel_id == local_kernel_id`,
+    ///    case-insensitive) before spending a hop or opening a peer turn.
+    /// 3. Active waiting turn cycle detection against `visited_waiting_turns`.
+    /// 4. Wall-clock `deadline_epoch_ms` expiry.
+    /// 5. Optional `token_budget` cap.
+    /// 6. Non-zero `hop_budget`.
+    ///
+    /// Intentional bounded `A -> B -> A` round trips succeed whenever the target
+    /// is not currently deadlocked on the same active waiting turn and budgets
+    /// remain above zero.
+    pub fn check_peer_crossing(
+        &self,
+        local_kernel_id: &str,
+        peer_kernel_id: &str,
+        now_epoch_ms: u64,
+        requested_tokens: Option<u64>,
+        active_waiting_key: Option<&str>,
+    ) -> Result<Self, Refusal> {
+        let local = local_kernel_id.trim();
+        let peer = peer_kernel_id.trim();
+        if local.is_empty() || peer.is_empty() {
+            return Err(Refusal {
+                kind: RefusalKind::Denied,
+                reason: "cross-kernel crossing refused: local_kernel_id and peer_kernel_id must both be non-empty".into(),
+                subject: format!("peer:{peer}"),
+                ask: None,
+                remedy: Some("ensure both local and target peer kernel identities are bound".into()),
+            });
+        }
+        if peer.eq_ignore_ascii_case(local) {
+            return Err(Refusal {
+                kind: RefusalKind::Denied,
+                reason: format!(
+                    "0-hop self-peering refused: peer kernel '{peer}' matches local kernel '{local}'"
+                ),
+                subject: format!("peer:{peer}"),
+                ask: None,
+                remedy: Some("configure the peer link with a distinct target kernel".into()),
+            });
+        }
+        if let Some(wait_key) = active_waiting_key.map(str::trim).filter(|s| !s.is_empty())
+            && self
+                .visited_waiting_turns
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(wait_key))
+        {
+            return Err(Refusal {
+                kind: RefusalKind::Denied,
+                reason: format!(
+                    "cross-kernel waiting-turn cycle detected on '{wait_key}'"
+                ),
+                subject: wait_key.to_string(),
+                ask: None,
+                remedy: Some("break the active wait dependency before peering back".into()),
+            });
+        }
+        if let Some(deadline) = self.deadline_epoch_ms
+            && now_epoch_ms >= deadline
+        {
+            return Err(Refusal {
+                kind: RefusalKind::Denied,
+                reason: format!(
+                    "cross-kernel deadline expired (now {now_epoch_ms} ms >= deadline {deadline} ms)"
+                ),
+                subject: format!("peer:{peer}"),
+                ask: None,
+                remedy: Some("start a fresh bounded turn with a new deadline".into()),
+            });
+        }
+        if let Some(cap) = self.token_budget {
+            if cap == 0 {
+                return Err(Refusal {
+                    kind: RefusalKind::Denied,
+                    reason: "cross-kernel token budget exhausted (token_budget=0)".into(),
+                    subject: format!("peer:{peer}"),
+                    ask: None,
+                    remedy: Some("increase or reset the local token budget for a new turn".into()),
+                });
+            }
+            if let Some(need) = requested_tokens
+                && need > cap
+            {
+                return Err(Refusal {
+                    kind: RefusalKind::Denied,
+                    reason: format!(
+                        "cross-kernel token budget exceeded (requested {need} > remaining {cap})"
+                    ),
+                    subject: format!("peer:{peer}"),
+                    ask: None,
+                    remedy: Some("reduce request size or start a fresh bounded turn".into()),
+                });
+            }
+        }
+        if self.hop_budget == 0 {
+            return Err(Refusal {
+                kind: RefusalKind::Denied,
+                reason: "cross-kernel hop budget exhausted (hop_budget=0)".into(),
+                subject: format!("peer:{peer}"),
+                ask: None,
+                remedy: Some("start a fresh turn or raise the local hop budget ceiling".into()),
+            });
+        }
+
+        let mut next = self.clone();
+        next.hop_budget = self.hop_budget - 1;
+        if let (Some(cap), Some(need)) = (next.token_budget, requested_tokens) {
+            next.token_budget = Some(cap.saturating_sub(need));
+        }
+        if next.origin_kernel_id.is_none() {
+            next.origin_kernel_id = Some(local.to_string());
+        }
+        next.peer_kernel_id = Some(peer.to_string());
+        if let Some(wait_key) = active_waiting_key.map(str::trim).filter(|s| !s.is_empty()) {
+            next.record_waiting_turn(wait_key)?;
+        }
+        Ok(next)
+    }
+
+    /// Refuse immediately with `RefusalKind::Denied` when any local context,
+    /// turn, or open ask key already appears in `pending_ask_chain` or
+    /// `visited_waiting_turns` (case-insensitive), preventing mutual
+    /// cross-kernel approval deadlocks.
+    pub fn check_approval_cycle(&self, local_keys: &[String]) -> Result<(), Refusal> {
+        for key in local_keys {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self
+                .pending_ask_chain
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(trimmed))
+            {
+                return Err(Refusal {
+                    kind: RefusalKind::Denied,
+                    reason: format!(
+                        "cross-kernel approval cycle detected on '{trimmed}' (already in pending_ask_chain)"
+                    ),
+                    subject: trimmed.to_string(),
+                    ask: None,
+                    remedy: Some("resolve the upstream ask locally instead of escalating in a loop".into()),
+                });
+            }
+            if self
+                .visited_waiting_turns
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(trimmed))
+            {
+                return Err(Refusal {
+                    kind: RefusalKind::Denied,
+                    reason: format!(
+                        "cross-kernel approval cycle detected on '{trimmed}' (already in visited_waiting_turns)"
+                    ),
+                    subject: trimmed.to_string(),
+                    ask: None,
+                    remedy: Some("resolve the active waiting turn before requesting approval back".into()),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Mark whether this invocation must refuse console-only `kj` verbs.
@@ -256,6 +563,17 @@ impl Invocation {
         if let Some(turn) = self.turn {
             vars.insert(TURN_VAR.to_string(), Value::String(turn.to_string()));
         }
+        let has_causal = self.hop_budget < DEFAULT_HOP_BUDGET
+            || self.token_budget.is_some()
+            || self.deadline_epoch_ms.is_some()
+            || !self.visited_waiting_turns.is_empty()
+            || !self.pending_ask_chain.is_empty()
+            || self.origin_kernel_id.is_some();
+        if has_causal
+            && let Ok(encoded) = serde_json::to_string(&self.to_peer_claim())
+        {
+            vars.insert(CAUSAL_VAR.to_string(), Value::String(encoded));
+        }
         vars
     }
 
@@ -287,6 +605,14 @@ impl Invocation {
             inv.turn = Some(TurnId::parse(raw.trim()).map_err(|e| {
                 format!("{TURN_VAR} is set but does not name a turn (got {raw:?}): {e}")
             })?);
+        }
+        if let Some(value) = var(CAUSAL_VAR) {
+            let raw = kaish_kernel::interpreter::value_to_string(&value);
+            let claim: PeerCausalClaim = serde_json::from_str(raw.trim()).map_err(|e| {
+                format!("{CAUSAL_VAR} is set but not valid causal JSON: {e}")
+            })?;
+            inv.tighten_from_peer_claim(&claim)
+                .map_err(|r| format!("{CAUSAL_VAR} refused: {r}"))?;
         }
         Ok(inv)
     }
@@ -424,5 +750,144 @@ mod tests {
             let err = depth(Some(Value::String(bad.into()))).expect_err(&format!("{bad:?} must not parse as a depth"));
             assert!(err.contains(RC_DEPTH_VAR), "error must name the var: {err}");
         }
+    }
+
+    #[test]
+    fn self_peering_and_empty_ids_are_refused_at_zero_hops_before_spending_budget() {
+        let inv = Invocation::new(PrincipalId::new(), Some(ContextId::new()), SessionId::new());
+        assert_eq!(inv.hop_budget, DEFAULT_HOP_BUDGET);
+        let refusal = inv
+            .check_peer_crossing("kernel-a", "KERNEL-A", 1_000, None, None)
+            .expect_err("case-insensitive self-peering must fail loudly");
+        assert_eq!(refusal.kind, RefusalKind::Denied);
+        assert!(refusal.reason.contains("0-hop self-peering"), "{refusal}");
+
+        for (local, peer) in [("", "kernel-b"), ("kernel-a", ""), ("   ", "kernel-b")] {
+            let err = inv
+                .check_peer_crossing(local, peer, 1_000, None, None)
+                .expect_err("empty kernel ids must fail closed");
+            assert_eq!(err.kind, RefusalKind::Denied);
+        }
+    }
+
+    #[test]
+    fn peer_claim_tightens_budgets_never_raises_ceilings_and_fails_closed_past_chain_limit() {
+        let mut inv = Invocation::new(PrincipalId::new(), Some(ContextId::new()), SessionId::new());
+        inv.hop_budget = 2;
+        inv.token_budget = Some(1_000);
+        inv.deadline_epoch_ms = Some(5_000);
+        inv.peer_kernel_id = Some("local-target".into());
+
+        // Remote attempts to inflate all three ceilings and overwrite peer_kernel_id: must be ignored.
+        let inflate = PeerCausalClaim {
+            hop_budget: Some(99),
+            token_budget: Some(999_999),
+            deadline_epoch_ms: Some(99_999),
+            visited_waiting_turns: vec!["turn-1".into()],
+            pending_ask_chain: vec!["ask-1".into()],
+            origin_kernel_id: Some("kernel-a".into()),
+            peer_kernel_id: Some("spoofed-peer".into()),
+        };
+        inv.tighten_from_peer_claim(&inflate).unwrap();
+        assert_eq!(inv.hop_budget, 2, "remote claim must never increase hop_budget");
+        assert_eq!(inv.token_budget, Some(1_000), "remote claim must never increase token_budget");
+        assert_eq!(inv.deadline_epoch_ms, Some(5_000), "remote claim must never extend deadline");
+        assert_eq!(
+            inv.peer_kernel_id.as_deref(),
+            Some("local-target"),
+            "remote claim must never overwrite local peer_kernel_id"
+        );
+        assert_eq!(inv.visited_waiting_turns, vec!["turn-1"]);
+        assert_eq!(inv.pending_ask_chain, vec!["ask-1"]);
+
+        // Remote tightens all three ceilings: must take the stricter values.
+        let tighten = PeerCausalClaim {
+            hop_budget: Some(1),
+            token_budget: Some(400),
+            deadline_epoch_ms: Some(4_000),
+            ..Default::default()
+        };
+        inv.tighten_from_peer_claim(&tighten).unwrap();
+        assert_eq!(inv.hop_budget, 1);
+        assert_eq!(inv.token_budget, Some(400));
+        assert_eq!(inv.deadline_epoch_ms, Some(4_000));
+
+        // Exceeding MAX_CAUSAL_CHAIN_LEN fails closed with RefusalKind::Denied.
+        let overflow = PeerCausalClaim {
+            visited_waiting_turns: (0..=MAX_CAUSAL_CHAIN_LEN).map(|i| format!("t-{i}")).collect(),
+            ..Default::default()
+        };
+        let err = inv
+            .tighten_from_peer_claim(&overflow)
+            .expect_err("overflowing causal chain must fail closed");
+        assert_eq!(err.kind, RefusalKind::Denied);
+        assert!(err.reason.contains("causal chain length limit"), "{err}");
+    }
+
+    #[test]
+    fn bounded_a_b_a_round_trips_succeed_until_hop_deadline_or_token_exhaustion() {
+        let mut start = Invocation::new(PrincipalId::new(), Some(ContextId::new()), SessionId::new());
+        start.hop_budget = 2;
+        start.token_budget = Some(500);
+        start.deadline_epoch_ms = Some(10_000);
+
+        // Hop 1: A -> B succeeds (hop_budget 2 -> 1, tokens 500 -> 300).
+        let hop1 = start
+            .check_peer_crossing("kernel-a", "kernel-b", 1_000, Some(200), Some("turn-a1"))
+            .expect("A -> B should succeed");
+        assert_eq!(hop1.hop_budget, 1);
+        assert_eq!(hop1.token_budget, Some(300));
+        assert_eq!(hop1.origin_kernel_id.as_deref(), Some("kernel-a"));
+        assert_eq!(hop1.peer_kernel_id.as_deref(), Some("kernel-b"));
+
+        // Hop 2: intentional B -> A round trip succeeds (new non-cyclic turn, hop_budget 1 -> 0).
+        let hop2 = hop1
+            .check_peer_crossing("kernel-b", "kernel-a", 2_000, Some(100), Some("turn-b1"))
+            .expect("bounded B -> A round trip should succeed");
+        assert_eq!(hop2.hop_budget, 0);
+        assert_eq!(hop2.token_budget, Some(200));
+
+        // Hop 3: hop_budget == 0 refuses loudly with Denied.
+        let exhausted = hop2
+            .check_peer_crossing("kernel-a", "kernel-b", 3_000, Some(10), Some("turn-a2"))
+            .expect_err("hop_budget=0 must refuse");
+        assert_eq!(exhausted.kind, RefusalKind::Denied);
+        assert!(exhausted.reason.contains("hop_budget=0"), "{exhausted}");
+
+        // Expired deadline refuses loudly even with hops remaining.
+        let expired = hop1
+            .check_peer_crossing("kernel-b", "kernel-a", 10_000, Some(10), None)
+            .expect_err("expired deadline must refuse");
+        assert_eq!(expired.kind, RefusalKind::Denied);
+        assert!(expired.reason.contains("deadline expired"), "{expired}");
+
+        // Exceeded token budget refuses loudly.
+        let over_tokens = hop1
+            .check_peer_crossing("kernel-b", "kernel-a", 2_000, Some(301), None)
+            .expect_err("over-budget token request must refuse");
+        assert_eq!(over_tokens.kind, RefusalKind::Denied);
+        assert!(over_tokens.reason.contains("token budget"), "{over_tokens}");
+    }
+
+    #[test]
+    fn approval_cycle_check_refuses_matching_pending_ask_or_waiting_turn() {
+        let mut inv = Invocation::new(PrincipalId::new(), Some(ContextId::new()), SessionId::new());
+        inv.record_pending_ask("ask-alpha-1").unwrap();
+        inv.record_waiting_turn("kernel-a:ctx-1").unwrap();
+
+        let by_ask = inv
+            .check_approval_cycle(&["ASK-ALPHA-1".to_string()])
+            .expect_err("case-insensitive pending ask cycle must refuse");
+        assert_eq!(by_ask.kind, RefusalKind::Denied);
+        assert!(by_ask.reason.contains("approval cycle") && by_ask.reason.contains("ASK-ALPHA-1"));
+
+        let by_turn = inv
+            .check_approval_cycle(&["KERNEL-A:CTX-1".to_string()])
+            .expect_err("case-insensitive waiting turn cycle must refuse");
+        assert_eq!(by_turn.kind, RefusalKind::Denied);
+        assert!(by_turn.reason.contains("approval cycle") && by_turn.reason.contains("KERNEL-A:CTX-1"));
+
+        inv.check_approval_cycle(&["kernel-b:ctx-2".to_string()])
+            .expect("disjoint key must pass");
     }
 }

@@ -625,7 +625,7 @@ fn resolve_default_xr_context(
         ids
     };
     for ctx in preferred_ids {
-        if registry.kernel.documents.contains(ctx)
+        if registry.kernel.documents.exists(ctx)
             && reader.may_read(&registry.kernel.kernel, ctx).is_ok()
         {
             return Some(ctx);
@@ -639,7 +639,7 @@ fn resolve_default_xr_context(
         .ok()?;
     contexts
         .into_iter()
-        .filter(|row| !row.is_archived() && registry.kernel.documents.contains(row.context_id))
+        .filter(|row| !row.is_archived() && registry.kernel.documents.exists(row.context_id))
         .filter(|row| reader.may_read(&registry.kernel.kernel, row.context_id).is_ok())
         .max_by_key(|row| row.last_activity_at.unwrap_or(row.created_at))
         .map(|row| row.context_id)

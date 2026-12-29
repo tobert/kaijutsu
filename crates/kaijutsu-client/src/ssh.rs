@@ -111,6 +111,144 @@ impl HostKeyPolicy {
             Self::DefaultKnownHosts
         }
     }
+
+    /// Verify a server public key directly against this policy.
+    pub fn verify_public_key(
+        &self,
+        host: &str,
+        port: u16,
+        server_public_key: &PublicKey,
+    ) -> Result<(), SshError> {
+        verify_host_key(host, port, self, server_public_key)
+    }
+}
+
+/// Errors returned when resolving CLI host-key verification flags.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HostKeyPolicyError {
+    /// `--pin-host-key` was given as the empty string.
+    #[error("--pin-host-key must name an OpenSSH SHA256:<base64> fingerprint, not the empty string")]
+    EmptyPin,
+    /// `--pin-host-key` did not match `SHA256:<digest>` (case-insensitive prefix).
+    #[error(
+        "--pin-host-key '{value}' is not a valid SHA256 fingerprint; expected 'SHA256:<base64>'"
+    )]
+    InvalidPinFormat { value: String },
+    /// `--known-hosts` was given as the empty string.
+    #[error("--known-hosts must name a file path, not the empty string")]
+    EmptyKnownHosts,
+    /// More than one of `--insecure`, `--pin-host-key`, or `--known-hosts` was set.
+    #[error(
+        "{flags} are mutually exclusive; pass at most one host-key verification policy"
+    )]
+    ConflictingFlags { flags: String },
+}
+
+/// Normalize an OpenSSH SHA-256 fingerprint (`SHA256:<base64>` or `sha256:<base64>`,
+/// case-insensitive prefix) to canonical `SHA256:<base64>`, validating that the
+/// digest is valid base64 decoding to exactly 32 bytes.
+pub fn normalize_sha256_fingerprint(raw: &str) -> Result<String, HostKeyPolicyError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HostKeyPolicyError::EmptyPin);
+    }
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("sha256:") {
+        return Err(HostKeyPolicyError::InvalidPinFormat {
+            value: raw.to_string(),
+        });
+    }
+    let rest = &trimmed[7..];
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+        return Err(HostKeyPolicyError::InvalidPinFormat {
+            value: raw.to_string(),
+        });
+    }
+    let canonical_input = format!("SHA256:{rest}");
+    let parsed: russh::keys::ssh_key::Fingerprint = canonical_input
+        .parse()
+        .map_err(|_| HostKeyPolicyError::InvalidPinFormat {
+            value: raw.to_string(),
+        })?;
+    match parsed {
+        russh::keys::ssh_key::Fingerprint::Sha256(_) => Ok(parsed.to_string()),
+        _ => Err(HostKeyPolicyError::InvalidPinFormat {
+            value: raw.to_string(),
+        }),
+    }
+}
+
+/// Resolve CLI host-key flags (`--insecure`, `--pin-host-key`, `--known-hosts`)
+/// into a [`HostKeyPolicy`]. Refuses mutually conflicting flags and empty or
+/// malformed values loudly instead of silently choosing one.
+pub fn resolve_host_key_policy(
+    insecure: bool,
+    pin_host_key: Option<String>,
+    known_hosts: Option<PathBuf>,
+) -> Result<HostKeyPolicy, HostKeyPolicyError> {
+    let mut set = Vec::new();
+    if insecure {
+        set.push("--insecure");
+    }
+    if pin_host_key.is_some() {
+        set.push("--pin-host-key");
+    }
+    if known_hosts.is_some() {
+        set.push("--known-hosts");
+    }
+    if set.len() > 1 {
+        return Err(HostKeyPolicyError::ConflictingFlags {
+            flags: set.join(" and "),
+        });
+    }
+    if insecure {
+        return Ok(HostKeyPolicy::AcceptAny);
+    }
+    if let Some(pin) = pin_host_key {
+        let normalized = normalize_sha256_fingerprint(&pin)?;
+        return Ok(HostKeyPolicy::PinnedFingerprint(normalized));
+    }
+    if let Some(path) = known_hosts {
+        if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+            return Err(HostKeyPolicyError::EmptyKnownHosts);
+        }
+        return Ok(HostKeyPolicy::KnownHostsFile(path));
+    }
+    Ok(HostKeyPolicy::DefaultKnownHosts)
+}
+
+/// `--insecure` / `--pin-host-key` / `--known-hosts`, shared across SSH client
+/// binaries. Flatten into a `clap::Parser` struct with `#[command(flatten)]`.
+#[cfg(feature = "cli")]
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct HostKeyArgs {
+    /// Accept the server host key without checking known_hosts (testing only).
+    /// Mutually exclusive with `--pin-host-key` and `--known-hosts`.
+    #[arg(long, conflicts_with_all = ["pin_host_key", "known_hosts"])]
+    pub insecure: bool,
+
+    /// Require the server host key to match this exact OpenSSH `SHA256:<base64>`
+    /// fingerprint (case-insensitive `SHA256:` prefix). Mutually exclusive with
+    /// `--insecure` and `--known-hosts`.
+    #[arg(long, value_name = "SHA256:...", conflicts_with_all = ["insecure", "known_hosts"])]
+    pub pin_host_key: Option<String>,
+
+    /// Verify and learn the server host key using this `known_hosts` file instead
+    /// of `~/.ssh/known_hosts`. Mutually exclusive with `--insecure` and
+    /// `--pin-host-key`.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["insecure", "pin_host_key"])]
+    pub known_hosts: Option<PathBuf>,
+}
+
+#[cfg(feature = "cli")]
+impl HostKeyArgs {
+    /// Resolve these flags into a [`HostKeyPolicy`].
+    pub fn host_key_policy(&self) -> Result<HostKeyPolicy, HostKeyPolicyError> {
+        resolve_host_key_policy(
+            self.insecure,
+            self.pin_host_key.clone(),
+            self.known_hosts.clone(),
+        )
+    }
 }
 
 /// SSH connection configuration
@@ -157,7 +295,9 @@ fn verify_host_key(
             Ok(())
         }
         HostKeyPolicy::PinnedFingerprint(expected) => {
-            if fingerprint == *expected {
+            let normalized_expected = normalize_sha256_fingerprint(expected)
+                .map_err(|e| SshError::HostKeyVerificationFailed(e.to_string()))?;
+            if fingerprint == normalized_expected {
                 log::info!(
                     "Server key matched pinned fingerprint for {}:{} ({})",
                     host,
@@ -170,7 +310,7 @@ fn verify_host_key(
                     host: host.to_string(),
                     port,
                     fingerprint,
-                    known_hosts_path: format!("pinned ({expected})"),
+                    known_hosts_path: format!("pinned ({normalized_expected})"),
                     line: 0,
                 })
             }
@@ -336,9 +476,10 @@ impl SshClient {
             server_key: None,
         };
         let addr = (self.config.host.as_str(), self.config.port);
-        let mut session = client::connect(Arc::new(config), addr, handler)
-            .await
-            .map_err(|e| SshError::ConnectionFailed(e.to_string()))?;
+        // Preserve `SshError::HostKeyMismatch` / `HostKeyVerificationFailed`
+        // directly from `ClientHandler` so `is_permanent()` stays true and
+        // `RpcActor` transitions to `Terminal` instead of retrying forever.
+        let mut session = client::connect(Arc::new(config), addr, handler).await?;
 
         log::info!(
             "Connected to {}:{}, attempting authentication",
@@ -920,5 +1061,82 @@ mod tests {
 
         let err = KeySource::from_openssh_str("not-a-key", None).expect_err("invalid pem fails");
         assert!(err.is_permanent());
+    }
+
+    #[test]
+    fn resolve_host_key_policy_handles_pin_known_hosts_insecure_and_conflicts() {
+        const VALID_PIN: &str = "SHA256:36I3B8xOMk3u4OY0+2bdYqwm420ECJ54esl4ZN79f/I";
+        const LOWER_PIN: &str = "sha256:36I3B8xOMk3u4OY0+2bdYqwm420ECJ54esl4ZN79f/I";
+        const MIXED_PIN: &str = "Sha256:36I3B8xOMk3u4OY0+2bdYqwm420ECJ54esl4ZN79f/I";
+
+        assert_eq!(
+            resolve_host_key_policy(false, None, None).unwrap(),
+            HostKeyPolicy::DefaultKnownHosts
+        );
+        assert_eq!(
+            resolve_host_key_policy(true, None, None).unwrap(),
+            HostKeyPolicy::AcceptAny
+        );
+        assert_eq!(
+            resolve_host_key_policy(false, Some(LOWER_PIN.into()), None).unwrap(),
+            HostKeyPolicy::PinnedFingerprint(VALID_PIN.into())
+        );
+        assert_eq!(
+            resolve_host_key_policy(false, Some(MIXED_PIN.into()), None).unwrap(),
+            HostKeyPolicy::PinnedFingerprint(VALID_PIN.into())
+        );
+        assert_eq!(
+            resolve_host_key_policy(false, None, Some(PathBuf::from("/work/known_hosts"))).unwrap(),
+            HostKeyPolicy::KnownHostsFile(PathBuf::from("/work/known_hosts"))
+        );
+
+        assert_eq!(
+            resolve_host_key_policy(false, Some("".into()), None).unwrap_err(),
+            HostKeyPolicyError::EmptyPin
+        );
+        for bad in ["md5:bad", "sha256:not-32-bytes", "SHA256:!!!invalid!!!"] {
+            assert!(
+                matches!(
+                    resolve_host_key_policy(false, Some(bad.into()), None).unwrap_err(),
+                    HostKeyPolicyError::InvalidPinFormat { .. }
+                ),
+                "expected InvalidPinFormat for {bad:?}"
+            );
+        }
+        assert_eq!(
+            resolve_host_key_policy(false, None, Some(PathBuf::new())).unwrap_err(),
+            HostKeyPolicyError::EmptyKnownHosts
+        );
+        assert_eq!(
+            resolve_host_key_policy(false, None, Some(PathBuf::from("   "))).unwrap_err(),
+            HostKeyPolicyError::EmptyKnownHosts
+        );
+        assert!(matches!(
+            resolve_host_key_policy(true, Some(VALID_PIN.into()), None).unwrap_err(),
+            HostKeyPolicyError::ConflictingFlags { .. }
+        ));
+        assert!(matches!(
+            resolve_host_key_policy(true, None, Some(PathBuf::from("/work/kh"))).unwrap_err(),
+            HostKeyPolicyError::ConflictingFlags { .. }
+        ));
+        assert!(matches!(
+            resolve_host_key_policy(false, Some(VALID_PIN.into()), Some(PathBuf::from("/work/kh"))).unwrap_err(),
+            HostKeyPolicyError::ConflictingFlags { .. }
+        ));
+
+        // Malformed PinnedFingerprint fails closed as HostKeyVerificationFailed.
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .expect("key")
+            .public_key()
+            .clone();
+        let err = verify_host_key(
+            "ember.example",
+            2222,
+            &HostKeyPolicy::PinnedFingerprint("SHA256:bogus".into()),
+            &key,
+        )
+        .expect_err("malformed pin must fail closed");
+        assert!(err.is_permanent());
+        assert!(matches!(err, SshError::HostKeyVerificationFailed(_)), "{err:?}");
     }
 }

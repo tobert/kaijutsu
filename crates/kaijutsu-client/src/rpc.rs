@@ -1265,10 +1265,24 @@ impl KernelHandle {
         context_id: ContextId,
         user_initiated: bool,
     ) -> Result<ShellSubmission, RpcError> {
+        self.shell_submit_with_causal(code, context_id, user_initiated, None)
+            .await
+    }
+
+    pub async fn shell_submit_with_causal(
+        &self,
+        code: &str,
+        context_id: ContextId,
+        user_initiated: bool,
+        causal_json: Option<&str>,
+    ) -> Result<ShellSubmission, RpcError> {
         let mut request = self.kernel.shell_execute_request();
         request.get().set_code(code);
         request.get().set_context_id(context_id.as_bytes());
         request.get().set_user_initiated(user_initiated);
+        if let Some(causal) = causal_json {
+            request.get().set_causal_json(causal);
+        }
         {
             let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
             let mut trace = request.get().init_trace();

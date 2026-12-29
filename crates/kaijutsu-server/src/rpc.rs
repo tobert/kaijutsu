@@ -2066,8 +2066,13 @@ pub(crate) async fn ensure_context_joinable(
     kernel: &SharedKernelState,
     context_id: ContextId,
 ) -> Result<[u8; 16], capnp::Error> {
-    // Context must already exist — no auto-creation.
-    if !kernel.documents.contains(context_id) {
+    // Context must already exist — no auto-creation. Metadata-only boot leaves
+    // documents on disk until loaded, so ensure_loaded() rather than contains().
+    let loaded = kernel
+        .documents
+        .ensure_loaded(context_id)
+        .map_err(|e| capnp::Error::failed(e.to_string()))?;
+    if !loaded {
         return Err(capnp::Error::failed(format!(
             "context {} does not exist; create it with `kj context create`",
             context_id
@@ -2965,12 +2970,75 @@ impl ui_kernel::Server for KernelImpl {
         let code = pry!(pry!(params.get_code()).to_str()).to_owned();
         let context_id = pry!(context_id_param(pry!(params.get_context_id())));
         let user_initiated = params.get_user_initiated();
+        let raw_causal = if params.has_causal_json() {
+            pry!(pry!(params.get_causal_json()).to_str()).trim().to_owned()
+        } else {
+            String::new()
+        };
         let principal = self.gate.admit_liveness().principal();
         trace_span.record("principal.id", principal.to_string());
         let gate = self.gate.clone();
 
         Promise::from_future(
             async move {
+                let causal = if raw_causal.is_empty() {
+                    None
+                } else {
+                    match serde_json::from_str::<kaijutsu_kernel::invocation::PeerCausalClaim>(
+                        &raw_causal,
+                    ) {
+                        Ok(claim) => {
+                            let mut check_inv = kaijutsu_kernel::invocation::Invocation::new(
+                                principal,
+                                Some(context_id),
+                                kaijutsu_types::SessionId::new(),
+                            );
+                            if let Err(refusal) = check_inv.tighten_from_peer_claim(&claim) {
+                                set_refusal(&mut results.get().init_outcome().init_refused(), &refusal);
+                                return Ok(());
+                            }
+                            let now = kaijutsu_types::now_millis();
+                            if check_inv.deadline_epoch_ms.is_some_and(|d| now >= d) {
+                                let refusal = kaijutsu_types::Refusal {
+                                    kind: kaijutsu_types::RefusalKind::Denied,
+                                    reason: format!(
+                                        "cross-kernel deadline expired (now {now} ms >= deadline {} ms)",
+                                        check_inv.deadline_epoch_ms.unwrap()
+                                    ),
+                                    subject: "shell".into(),
+                                    ask: None,
+                                    remedy: Some("start a fresh bounded turn with a new deadline".into()),
+                                };
+                                set_refusal(&mut results.get().init_outcome().init_refused(), &refusal);
+                                return Ok(());
+                            }
+                            if check_inv.token_budget == Some(0) {
+                                let refusal = kaijutsu_types::Refusal {
+                                    kind: kaijutsu_types::RefusalKind::Denied,
+                                    reason: "cross-kernel token budget exhausted (token_budget=0)".into(),
+                                    subject: "shell".into(),
+                                    ask: None,
+                                    remedy: Some("start a fresh bounded turn".into()),
+                                };
+                                set_refusal(&mut results.get().init_outcome().init_refused(), &refusal);
+                                return Ok(());
+                            }
+                            Some(claim)
+                        }
+                        Err(e) => {
+                            let refusal = kaijutsu_types::Refusal {
+                                kind: kaijutsu_types::RefusalKind::Denied,
+                                reason: format!("malformed cross-kernel causal metadata: {e}"),
+                                subject: "shell".into(),
+                                ask: None,
+                                remedy: Some("send a valid PeerCausalClaim JSON payload".into()),
+                            };
+                            set_refusal(&mut results.get().init_outcome().init_refused(), &refusal);
+                            return Ok(());
+                        }
+                    }
+                };
+
                 let guard = match gate
                     .admit_context_facade(context_id, crate::rpc_admission::FacadeReq::Shell)
                     .await
@@ -2997,7 +3065,7 @@ impl ui_kernel::Server for KernelImpl {
                     return Ok(());
                 }
 
-                let submission = guard.execute_shell(code, user_initiated).await?;
+                let submission = guard.execute_shell_with_causal(code, user_initiated, causal).await?;
                 let mut outcome = results.get().init_outcome();
                 outcome.set_operation_id(&submission.operation_id);
                 set_block_id(&mut outcome.reborrow().init_command_block_id(), &submission.command_block_id);
@@ -5452,13 +5520,37 @@ pub(crate) async fn execute_shell_command(
     kernel: &SharedKernelState,
     connection: &Rc<RefCell<ConnectionState>>,
 ) -> Result<kaijutsu_kernel::runtime::interactive::ShellSubmission, capnp::Error> {
+    execute_shell_command_with_causal(
+        source,
+        context_id,
+        user_principal_id,
+        policy,
+        user_initiated,
+        None,
+        kernel,
+        connection,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_shell_command_with_causal(
+    source: kaijutsu_kernel::runtime::interactive::ShellSource,
+    context_id: ContextId,
+    user_principal_id: PrincipalId,
+    policy: ShellPolicy,
+    user_initiated: bool,
+    causal: Option<kaijutsu_kernel::invocation::PeerCausalClaim>,
+    kernel: &SharedKernelState,
+    connection: &Rc<RefCell<ConnectionState>>,
+) -> Result<kaijutsu_kernel::runtime::interactive::ShellSubmission, capnp::Error> {
     refuse_private_read(connection, &kernel.kernel, context_id)?;
     let session = connection.borrow().session_id;
     let reviewer = context_reviewer_for(kernel, context_id, user_principal_id).await;
     let identity = ShellIdentity { requester: user_principal_id, performer: user_principal_id,
         reviewer, context: context_id, session };
-    let (submission, mut switches) = kaijutsu_kernel::runtime::interactive::submit_scoped(
-        &kernel.kernel, identity, policy, source, user_initiated, true,
+    let (submission, mut switches) = kaijutsu_kernel::runtime::interactive::submit_scoped_with_causal(
+        &kernel.kernel, identity, policy, source, user_initiated, true, causal,
     ).await.map_err(capnp::Error::failed)?;
     let connection = connection.clone();
     tokio::task::spawn_local(async move {

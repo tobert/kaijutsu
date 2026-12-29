@@ -42,6 +42,30 @@ pub async fn submit_scoped(
     kernel: &Arc<Kernel>, identity: ShellIdentity, policy: ShellPolicy, source: ShellSource,
     user_initiated: bool, deny_console_only_verbs: bool,
 ) -> Result<(ShellSubmission, mpsc::UnboundedReceiver<ContextSwitch>), String> {
+    submit_scoped_with_causal(
+        kernel,
+        identity,
+        policy,
+        source,
+        user_initiated,
+        deny_console_only_verbs,
+        None,
+    )
+    .await
+}
+
+/// Like [`submit_scoped`], tightening the shell execution's [`Invocation`] from
+/// an incoming cross-kernel [`PeerCausalClaim`] before hooks or execution run.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_scoped_with_causal(
+    kernel: &Arc<Kernel>,
+    identity: ShellIdentity,
+    policy: ShellPolicy,
+    source: ShellSource,
+    user_initiated: bool,
+    deny_console_only_verbs: bool,
+    causal: Option<crate::invocation::PeerCausalClaim>,
+) -> Result<(ShellSubmission, mpsc::UnboundedReceiver<ContextSwitch>), String> {
     kernel.kernel_db().lock().require_local_execution(identity.context).map_err(|e| e.to_string())?;
     let (switches, receiver) = mpsc::unbounded_channel();
     let (reply, submitted) = oneshot::channel();
@@ -51,7 +75,7 @@ pub async fn submit_scoped(
     let depth = crate::mcp::broker::current_hook_depth();
     let read_only = matches!(policy, ShellPolicy::ReadOnly);
     kernel.spawn_context_task(identity.context, move |admission, stop| crate::mcp::broker::inherit_hook_depth(depth, async move {
-        match prepare(&owner, &admission, identity, policy, source, user_initiated, deny_console_only_verbs, &stop).await {
+        match prepare(&owner, &admission, identity, policy, source, user_initiated, deny_console_only_verbs, causal, &stop).await {
             Err(error) => {
                 if let Err(Err(error)) = reply.send(Err(error)) {
                     tracing::error!("interactive admission failed after its caller departed: {error}");
@@ -93,7 +117,8 @@ type PreparedExecution = (
 async fn prepare(
     kernel: &Arc<Kernel>, admission: &super::admission::ContextAdmission,
     identity: ShellIdentity, policy: ShellPolicy, source: ShellSource, user_initiated: bool,
-    deny_console_only_verbs: bool, stop: &CancellationToken,
+    deny_console_only_verbs: bool, causal: Option<crate::invocation::PeerCausalClaim>,
+    stop: &CancellationToken,
 ) -> Result<(ShellSubmission, Option<PreparedExecution>), String> {
     let context = admission.context();
     debug_assert_eq!(context, identity.context);
@@ -134,6 +159,12 @@ async fn prepare(
     let mut call_ctx = crate::mcp::CallContext::new(identity.requester, context, identity.session, kernel.id())
         .with_actor(identity.performer, identity.reviewer);
     call_ctx.publishes_pair = true;
+    if let Some(claim) = causal {
+        call_ctx
+            .inv
+            .tighten_from_peer_claim(&claim)
+            .map_err(|refusal| refusal.to_string())?;
+    }
     // Preparation owns this exact pair until command settlement takes over.
     // Capture and result-hook unwinds belong to command::run_into_blocks.
     let mut settlement_started = false;
@@ -324,7 +355,7 @@ mod tests {
                 ).unwrap();
             }
             let admission = kernel.admit_context(identity.context).unwrap();
-            let result = prepare(kernel, &admission, identity, ShellPolicy::Agent, ShellSource::Code("echo never-run".into()), true, false, &CancellationToken::new()).await;
+            let result = prepare(kernel, &admission, identity, ShellPolicy::Agent, ShellSource::Code("echo never-run".into()), true, false, None, &CancellationToken::new()).await;
             let db = kernel.kernel_db().clone();
             let workspace = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
             let restored = crate::block_store::BlockStore::with_db(db, workspace, PrincipalId::system());
@@ -377,7 +408,7 @@ mod tests {
             });
             let admission = kernel.admit_context(context).unwrap();
             let (_, execution) = prepare(kernel, &admission, identity, policy,
-                ShellSource::Code("echo probe > /probe".into()), true, false, &CancellationToken::new()).await.unwrap();
+                ShellSource::Code("echo probe > /probe".into()), true, false, None, &CancellationToken::new()).await.unwrap();
             assert!(execution.is_none(), "{tool}: the ask holds the command");
             let row = approval_ledger::ask::list_pending(kernel.kernel_db().lock().conn_for_ledger()).unwrap()
                 .into_iter().find(|row| row.context_id == context.as_bytes()).expect("PreCall must leave its ask");

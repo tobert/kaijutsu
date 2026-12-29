@@ -13,7 +13,7 @@ use kaijutsu_client::{
     connect_ssh, spawn_actor,
 };
 use kaijutsu_client::rpc::{KjCommandInfo, KjExecutionResult};
-use kaijutsu_types::{BlockId, ContextId};
+use kaijutsu_types::{BlockId, ContextId, KernelId};
 use tokio::sync::mpsc;
 
 /// Per-process subscription identity.
@@ -63,6 +63,7 @@ pub fn peer_nick_for_client(name: &str) -> String {
 #[derive(Clone)]
 pub struct KernelBridge {
     actor: ActorHandle,
+    kernel_id: KernelId,
     /// The character that performs a context this bridge creates. `None`
     /// is this connection's own character, which must not be a root.
     character: Option<String>,
@@ -167,6 +168,7 @@ impl KernelBridge {
 
         Ok(Self {
             actor,
+            kernel_id,
             character,
             parent,
         })
@@ -174,6 +176,12 @@ impl KernelBridge {
 
     pub fn actor(&self) -> &ActorHandle {
         &self.actor
+    }
+
+    /// The currently bound kernel id, tracking reconnects via `ActorHandle`
+    /// with fallback to the initial `World.bindKernel` id.
+    pub fn kernel_id(&self) -> KernelId {
+        self.actor.bound_kernel_id().unwrap_or(self.kernel_id)
     }
 
     /// Advertise the ACP client process as one peer, independent of how many

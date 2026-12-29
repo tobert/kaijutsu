@@ -915,9 +915,9 @@ fn resuming_with_the_same_servers_keeps_the_running_process() {
     }
 }
 
-/// The bridge on its character's own key, where that character holds no
-/// `exec` (the ephemeral kernel's actor): declaring a server is refused, the
-/// editor's error says why, and the server's program does not start.
+/// The bridge on its character's own key (not an `OwnerUserKey`): declaring a
+/// server is refused, the editor's error says why, and the server's program
+/// does not start.
 #[test]
 fn an_own_seat_without_exec_is_told_why_its_servers_are_refused() {
     let kernel = Kernel::start(Vec::new());
@@ -930,5 +930,10 @@ fn an_own_seat_without_exec_is_told_why_its_servers_are_refused() {
 
     assert!(!marker.exists(), "a refused declaration started the program: {error}");
     let message = error.error["message"].as_str().unwrap_or_default();
-    assert!(message.contains("does not hold `exec`"), "{error}");
+    assert!(
+        message.contains("`user` key")
+            || message.contains("owns this context")
+            || message.contains("kaijutsu-console refused"),
+        "{error}"
+    );
 }

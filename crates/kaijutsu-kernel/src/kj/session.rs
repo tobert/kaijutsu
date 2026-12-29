@@ -140,6 +140,14 @@ enum SessionCommand {
         /// Human-readable description shown to reviewers
         #[arg(long)]
         description: String,
+        /// Active waiting turn or context keys from upstream peers for cycle detection
+        /// (canonical forms: `<id>`, `<kernel_id>:<context_id>`, or `<kernel_id>:<context_id>:<turn_id>`)
+        #[arg(long = "visited-turn")]
+        visited_turns: Vec<String>,
+        /// Open approval ask chain keys from upstream peers for cycle detection
+        /// (canonical forms: `<ask_id>`, `<kernel_id>:<ask_id>`, or `<kernel_id>:<context_id>:<ask_id>`)
+        #[arg(long = "ask-chain")]
+        ask_chain: Vec<String>,
     },
     /// Abandon an open hook ask owned by this sidecar context.
     AbandonAsk {
@@ -418,8 +426,8 @@ impl KjDispatcher {
                 provider, model, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_tokens, reasoning_tokens, cache_ttl_secs, caller,
             ),
-            SessionCommand::GateTool { instance, tool, args_json, description } => {
-                self.session_gate_tool(&instance, &tool, &args_json, &description, caller).await
+            SessionCommand::GateTool { instance, tool, args_json, description, visited_turns, ask_chain } => {
+                self.session_gate_tool(&instance, &tool, &args_json, &description, &visited_turns, &ask_chain, caller).await
             }
             SessionCommand::AbandonAsk { ask_id } => self.session_abandon_ask(&ask_id, caller),
             SessionCommand::List { agent, all } => self.session_list(agent.as_deref(), all, caller),
@@ -630,12 +638,15 @@ impl KjDispatcher {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn session_gate_tool(
         &self,
         instance: &str,
         tool: &str,
         args_json: &str,
         description: &str,
+        visited_turns: &[String],
+        ask_chain: &[String],
         caller: &KjCaller,
     ) -> KjResult {
         let ctx = match self.require_sidecar_caller(caller, "gate-tool") {
@@ -651,6 +662,81 @@ impl KjDispatcher {
                 "kj session gate-tool: invalid --instance '{instance}' (use non-empty lowercase ASCII letters, digits, '-', or '_')"
             ));
         }
+        // Fail loudly before opening an ask if the upstream wait/ask chain
+        // already loops back through this kernel/context/turn/open-ask.
+        let mut cycle_inv = caller.inv.clone();
+        if let Err(refusal) = cycle_inv.tighten_from_peer_claim(&crate::invocation::PeerCausalClaim {
+            visited_waiting_turns: visited_turns.to_vec(),
+            pending_ask_chain: ask_chain.to_vec(),
+            ..Default::default()
+        }) {
+            return KjResult::ok_with_data(
+                format!("denied: {}", refusal.reason),
+                serde_json::json!({
+                    "verdict": "denied",
+                    "refusal_kind": refusal.kind.as_str(),
+                    "ask_id": null,
+                    "reason": refusal.reason,
+                    "cycle_subject": refusal.subject,
+                }),
+            );
+        }
+        let kernel_hex = self.kernel().id().to_hex();
+        let ctx_hex = ctx.to_hex();
+        let mut local_keys = vec![
+            ctx_hex.clone(),
+            format!("{kernel_hex}:{ctx_hex}"),
+        ];
+        for turn in [
+            caller.inv.turn,
+            self.kernel().sidecars().active_turn_id(ctx),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let turn_hex = turn.to_hex();
+            local_keys.push(turn_hex.clone());
+            local_keys.push(format!("{kernel_hex}:{turn_hex}"));
+            local_keys.push(format!("{kernel_hex}:{ctx_hex}:{turn_hex}"));
+        }
+        let open_asks = {
+            let db = self.kernel_db().lock();
+            approval_ledger::ask::list_unresolved_for_context(db.conn_for_ledger(), ctx.as_bytes())
+        };
+        let open_asks = match open_asks {
+            Ok(asks) => asks,
+            Err(e) => {
+                let reason = format!(
+                    "kj session gate-tool: could not inspect open asks for approval cycle detection: {e}"
+                );
+                return KjResult::ok_with_data(
+                    reason.clone(),
+                    serde_json::json!({
+                        "verdict": "unavailable",
+                        "refusal_kind": kaijutsu_types::RefusalKind::GateUnavailable.as_str(),
+                        "ask_id": null,
+                        "reason": reason,
+                    }),
+                );
+            }
+        };
+        for ask in open_asks {
+            local_keys.push(ask.request_id.clone());
+            local_keys.push(format!("{kernel_hex}:{}", ask.request_id));
+            local_keys.push(format!("{kernel_hex}:{ctx_hex}:{}", ask.request_id));
+        }
+        if let Err(refusal) = cycle_inv.check_approval_cycle(&local_keys) {
+            return KjResult::ok_with_data(
+                format!("denied: {}", refusal.reason),
+                serde_json::json!({
+                    "verdict": "denied",
+                    "refusal_kind": refusal.kind.as_str(),
+                    "ask_id": null,
+                    "reason": refusal.reason,
+                    "cycle_subject": refusal.subject,
+                }),
+            );
+        }
         let parsed_args: serde_json::Value = match serde_json::from_str(args_json) {
             Ok(val) => val,
             Err(e) => return KjResult::Err(format!("kj session gate-tool: invalid --args-json: {e}")),
@@ -662,8 +748,9 @@ impl KjDispatcher {
         // A sidecar may connect under the owning person's SSH key rather than
         // the performer's own key. Attribute the gated ask to the context's
         // performer (`actor_id`) while keeping `principal_id` as the requesting
-        // connection so `--remember session`/`character` and reviewer resolution
-        // match the context that actually executes the tool.
+        // connection and carrying the merged cross-kernel cycle ancestry so
+        // `--remember session`/`character`, reviewer resolution, and downstream
+        // hooks see the complete chain.
         let gate_caller = {
             let performer = self
                 .kernel_db()
@@ -672,15 +759,16 @@ impl KjDispatcher {
                 .ok()
                 .flatten()
                 .and_then(|row| row.performer);
-            match performer {
-                Some(actor_id) if actor_id != caller.inv.actor_id => KjCaller {
-                    inv: crate::invocation::Invocation {
-                        actor_id,
-                        ..caller.inv.clone()
-                    },
-                    ..caller.clone()
+            let inv = match performer {
+                Some(actor_id) if actor_id != cycle_inv.actor_id => crate::invocation::Invocation {
+                    actor_id,
+                    ..cycle_inv
                 },
-                _ => caller.clone(),
+                _ => cycle_inv,
+            };
+            KjCaller {
+                inv,
+                ..caller.clone()
             }
         };
         let gate_config = super::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await;
@@ -3418,6 +3506,99 @@ mod tests {
         assert_eq!(claude_row.instance.as_deref(), Some("claude"));
         assert_eq!(claude_row.hook_id.as_deref(), Some("claude-acp"));
         assert_eq!(claude_row.authorized_label.as_deref(), Some("claude.Bash"));
+    }
+
+    #[tokio::test]
+    async fn gate_tool_refuses_cross_kernel_approval_cycle_without_parking_ask() {
+        let d = test_dispatcher().await;
+        let (ctx, _ann, sidecar, _seed) = setup_sidecar(&d, "cycle-gate").await;
+        let kernel_ctx_key = format!("{}:{}", d.kernel().id().to_hex(), ctx.to_hex());
+
+        // 1. Incoming --visited-turn naming this kernel:context refuses immediately.
+        let by_turn = data(
+            &d.dispatch(
+                &argv(&[
+                    "session", "gate-tool",
+                    "--tool", "run_command",
+                    "--args-json", r#"{"cmd":"echo hi"}"#,
+                    "--description", "cyclic peer ask",
+                    "--visited-turn", &kernel_ctx_key,
+                ]),
+                &sidecar,
+            )
+            .await,
+        );
+        assert_eq!(by_turn["verdict"], "denied", "{by_turn}");
+        assert_eq!(by_turn["refusal_kind"], "denied", "{by_turn}");
+        assert!(by_turn["ask_id"].is_null(), "must not park an ask on a cycle: {by_turn}");
+        assert!(
+            by_turn["reason"].as_str().unwrap_or("").contains("approval cycle"),
+            "{by_turn}"
+        );
+        let open_after_turn = approval_ledger::ask::list_unresolved_for_context(
+            d.kernel_db().lock().conn_for_ledger(),
+            ctx.as_bytes(),
+        )
+        .unwrap();
+        assert!(open_after_turn.is_empty(), "cycle refusal must open zero asks");
+
+        // 2. Open one legitimate ask, then loop back carrying that ask id in --ask-chain.
+        let first = data(
+            &d.dispatch(
+                &argv(&[
+                    "session", "gate-tool",
+                    "--tool", "run_command",
+                    "--args-json", r#"{"cmd":"first"}"#,
+                    "--description", "legit ask",
+                ]),
+                &sidecar,
+            )
+            .await,
+        );
+        assert_eq!(first["verdict"], "pending");
+        let open_ask_id = first["ask_id"].as_str().unwrap().to_string();
+
+        let by_ask = data(
+            &d.dispatch(
+                &argv(&[
+                    "session", "gate-tool",
+                    "--tool", "run_command",
+                    "--args-json", r#"{"cmd":"second"}"#,
+                    "--description", "mutual ask cycle",
+                    "--ask-chain", &open_ask_id,
+                ]),
+                &sidecar,
+            )
+            .await,
+        );
+        assert_eq!(by_ask["verdict"], "denied", "{by_ask}");
+        assert_eq!(by_ask["refusal_kind"], "denied", "{by_ask}");
+        assert!(by_ask["ask_id"].is_null());
+        assert_eq!(by_ask["cycle_subject"].as_str(), Some(open_ask_id.as_str()));
+        let open_after_cycle = approval_ledger::ask::list_unresolved_for_context(
+            d.kernel_db().lock().conn_for_ledger(),
+            ctx.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(open_after_cycle.len(), 1, "no second ask should be parked on cycle");
+
+        // 3. Cycle carried directly on Invocation::pending_ask_chain also refuses.
+        let mut chained = sidecar.clone();
+        chained.inv.record_pending_ask(ctx.to_hex()).unwrap();
+        let by_inv = data(
+            &d.dispatch(
+                &argv(&[
+                    "session", "gate-tool",
+                    "--tool", "run_command",
+                    "--args-json", r#"{"cmd":"third"}"#,
+                    "--description", "invocation chain cycle",
+                ]),
+                &chained,
+            )
+            .await,
+        );
+        assert_eq!(by_inv["verdict"], "denied", "{by_inv}");
+        assert_eq!(by_inv["refusal_kind"], "denied", "{by_inv}");
     }
 
     #[tokio::test]

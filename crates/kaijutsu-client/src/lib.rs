@@ -76,7 +76,12 @@ pub use sftp::{CasFetch, CasResolver, ResolveSource, SftpClient, SftpError, defa
 pub use share_server::{
     ShareArg, ShareHandler, ShareServerConfig, parse_share_arg, validate_unique_names,
 };
-pub use ssh::{HostKeyPolicy, KeySource, SshClient, SshConfig, SshError};
+pub use ssh::{
+    HostKeyPolicy, HostKeyPolicyError, KeySource, SshClient, SshConfig, SshError,
+    normalize_sha256_fingerprint, resolve_host_key_policy,
+};
+#[cfg(feature = "cli")]
+pub use ssh::HostKeyArgs;
 pub use subscriptions::{
     ConnectionStatus, ServerEvent, TurnCompletedStopReason, TurnOrigin,
     audio_events_client, block_events_channel, editor_events_channel, ledger_events_channel,

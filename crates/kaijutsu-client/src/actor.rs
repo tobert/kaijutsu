@@ -508,12 +508,17 @@ impl ActorHandle {
         T: Send + 'static,
         F: AsyncFnOnce(KernelHandle) -> Result<T, crate::RpcError> + Send + 'static,
     {
+        use tracing::Instrument as _;
+        let caller_span = tracing::Span::current();
         self.send(|reply| {
             RpcCommand::Call(Box::new(move |connection| match connection {
-                Ok((kernel, close_tx)) => Some(Box::pin(async move {
-                    let result = run_rpc_call_with_deadline(f(kernel), &close_tx, deadline).await;
-                    let _ = reply.send(result);
-                }) as RunningCall),
+                Ok((kernel, close_tx)) => Some(Box::pin(
+                    async move {
+                        let result = run_rpc_call_with_deadline(f(kernel), &close_tx, deadline).await;
+                        let _ = reply.send(result);
+                    }
+                    .instrument(caller_span),
+                ) as RunningCall),
                 Err(error) => {
                     let _ = reply.send(Err(error));
                     None
@@ -521,6 +526,15 @@ impl ActorHandle {
             }))
         })
         .await
+    }
+
+    /// The bound kernel id while connected, or `None` before the first
+    /// handshake completes (or while disconnected).
+    pub fn bound_kernel_id(&self) -> Option<KernelId> {
+        match self.current_status() {
+            ConnectionStatus::Connected { kernel_id, .. } => Some(kernel_id),
+            _ => None,
+        }
     }
 
     // ── Subscriptions ────────────────────────────────────────────────────
@@ -898,8 +912,23 @@ impl ActorHandle {
         context_id: ContextId,
         user_initiated: bool,
     ) -> Result<crate::rpc::ShellSubmission, CallError> {
+        self.shell_submit_with_causal(code, context_id, user_initiated, None)
+            .await
+    }
+
+    pub async fn shell_submit_with_causal(
+        &self,
+        code: &str,
+        context_id: ContextId,
+        user_initiated: bool,
+        causal_json: Option<String>,
+    ) -> Result<crate::rpc::ShellSubmission, CallError> {
         let code = code.to_string();
-        self.call(async move |k| k.shell_submit(&code, context_id, user_initiated).await).await
+        self.call(async move |k| {
+            k.shell_submit_with_causal(&code, context_id, user_initiated, causal_json.as_deref())
+                .await
+        })
+        .await
     }
 
     #[tracing::instrument(skip(self))]

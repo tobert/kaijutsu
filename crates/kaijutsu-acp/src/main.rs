@@ -21,7 +21,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt};
 use kaijutsu_acp::bridge::KernelBridge;
 use kaijutsu_acp::sidecar::{SidecarArgs, run_sidecar};
 use kaijutsu_acp::{AcpBridge, serve_stdio};
-use kaijutsu_client::{KeyArgs, KeySource, SshConfig};
+use kaijutsu_client::{HostKeyArgs, KeyArgs, KeySource, SshConfig};
 
 #[derive(Parser, Debug)]
 #[command(name = "kaijutsu-acp")]
@@ -58,9 +58,8 @@ struct BridgeArgs {
     #[arg(long)]
     user: Option<String>,
 
-    /// Skip known_hosts verification (testing only).
-    #[arg(long)]
-    insecure: bool,
+    #[command(flatten)]
+    host_key: HostKeyArgs,
 
     #[command(flatten)]
     key: KeyArgs,
@@ -201,6 +200,7 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     let key_source = cli.key.key_source()?;
+    let host_key_policy = cli.host_key.host_key_policy()?;
     // stderr, never stdout: stdout is the ACP wire.
     if let Some(warning) = personal_key_warning(&key_source, ssh_dir().as_deref()) {
         tracing::warn!("{warning}");
@@ -211,7 +211,7 @@ async fn run(cli: Cli) -> Result<()> {
         port: cli.port,
         username: cli.user.clone().unwrap_or_else(whoami::username),
         key_source,
-        host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(cli.insecure),
+        host_key_policy,
     };
 
     tracing::info!(
@@ -274,5 +274,79 @@ mod tests {
     fn key_file_warning_is_silent_when_the_ssh_dir_is_unknown() {
         let source = KeySource::from_file("/home/ann/.ssh/id_ed25519");
         assert!(personal_key_warning(&source, None).is_none());
+    }
+
+    #[test]
+    fn host_key_pin_and_known_hosts_parse_and_refuse_conflicts_on_bridge_and_sidecar() {
+        const VALID_PIN: &str = "SHA256:36I3B8xOMk3u4OY0+2bdYqwm420ECJ54esl4ZN79f/I";
+        const LOWER_PIN: &str = "sha256:36I3B8xOMk3u4OY0+2bdYqwm420ECJ54esl4ZN79f/I";
+
+        let bridge_pin = Cli::try_parse_from([
+            "kaijutsu-acp",
+            "--connect",
+            "--pin-host-key",
+            LOWER_PIN,
+        ])
+        .expect("bridge --pin-host-key parses");
+        assert_eq!(
+            bridge_pin.bridge.host_key.host_key_policy().unwrap(),
+            kaijutsu_client::HostKeyPolicy::PinnedFingerprint(VALID_PIN.into())
+        );
+
+        let bridge_kh = Cli::try_parse_from([
+            "kaijutsu-acp",
+            "--connect",
+            "--known-hosts",
+            "/work/known_hosts",
+        ])
+        .expect("bridge --known-hosts parses");
+        assert_eq!(
+            bridge_kh.bridge.host_key.host_key_policy().unwrap(),
+            kaijutsu_client::HostKeyPolicy::KnownHostsFile(PathBuf::from("/work/known_hosts"))
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "kaijutsu-acp",
+                "--connect",
+                "--insecure",
+                "--pin-host-key",
+                VALID_PIN,
+            ])
+            .is_err(),
+            "conflicting bridge host-key flags must be refused"
+        );
+
+        let sidecar_pin = Cli::try_parse_from([
+            "kaijutsu-acp",
+            "sidecar",
+            "--connect",
+            "--pin-host-key",
+            VALID_PIN,
+        ])
+        .expect("sidecar --pin-host-key parses");
+        match sidecar_pin.command {
+            Some(Command::Sidecar(s)) => {
+                assert_eq!(
+                    s.host_key.host_key_policy().unwrap(),
+                    kaijutsu_client::HostKeyPolicy::PinnedFingerprint(VALID_PIN.into())
+                );
+            }
+            other => panic!("expected Sidecar command, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "kaijutsu-acp",
+                "sidecar",
+                "--connect",
+                "--pin-host-key",
+                VALID_PIN,
+                "--known-hosts",
+                "/work/kh",
+            ])
+            .is_err(),
+            "conflicting sidecar host-key flags must be refused"
+        );
     }
 }

@@ -19,7 +19,7 @@ use agent_client_protocol::v1::schema::{
 };
 use kaijutsu_client::{ContextInfo, TurnCompletedStopReason};
 use kaijutsu_types::{
-    BlockId, BlockKind, BlockSnapshot, Role, Status, TaskStatus, ToolKind as KjToolKind,
+    BlockId, BlockKind, BlockSnapshot, KernelId, Role, Status, TaskStatus, ToolKind as KjToolKind,
 };
 
 /// Map a kaijutsu turn outcome onto ACP's `stopReason`.
@@ -122,12 +122,20 @@ pub fn tool_call_id(block: BlockId) -> ToolCallId {
 #[derive(Debug)]
 pub struct UpdateMapper {
     session_id: SessionId,
+    /// Kernel identity stamped onto emitted `ToolCall` / `ToolCallUpdate`
+    /// `_meta` so bidirectional sidecars can distinguish callback shells
+    /// without `--no-mcp`.
+    kernel_id: Option<KernelId>,
     /// High-water mark of emitted content per block (char length + prefix hash).
     /// The hash detects mid-block splices/rewrites at or before the mark so
     /// [`Self::take_delta`] refuses to emit a corrupted suffix.
     emitted: HashMap<BlockId, EmitMark>,
     announced: HashSet<BlockId>,
     tool_status: HashMap<BlockId, ToolCallStatus>,
+    /// Tracks whether an announced ToolCall originated from this kernel's own
+    /// kaijutsu surface (rather than an external/peer MCP server) so follow-up
+    /// ToolResult / Error updates preserve honest `_meta.server` provenance.
+    tool_is_kaijutsu: HashMap<BlockId, bool>,
     /// Blocks authored by this bridge (echo suppressed; sibling writes still stream).
     suppressed: HashSet<BlockId>,
     /// Armed before `submit_input` and disarmed by the next unseen user block,
@@ -172,15 +180,60 @@ impl UpdateMapper {
     pub fn new(session_id: SessionId) -> Self {
         Self {
             session_id,
+            kernel_id: None,
             emitted: HashMap::new(),
             announced: HashSet::new(),
             tool_status: HashMap::new(),
+            tool_is_kaijutsu: HashMap::new(),
             suppressed: HashSet::new(),
             armed: false,
             task_marks: HashMap::new(),
             last_plan: None,
             last_usage: None,
         }
+    }
+
+    /// Attach the bound kernel id so every `ToolCall` / `ToolCallUpdate`
+    /// carries `_meta.server = "kaijutsu"` and `_meta.kernel_id`.
+    pub fn with_kernel_id(mut self, kernel_id: KernelId) -> Self {
+        self.kernel_id = Some(kernel_id);
+        self
+    }
+
+    /// True when `block` originates from this kernel's own native shell,
+    /// builtin, or kaijutsu surface — false for external/peer MCP server calls
+    /// (such as `external_peer_b__shell` or `kaibo__consult`).
+    fn is_kaijutsu_origin(block: &BlockSnapshot) -> bool {
+        if let Some(name) = block.tool_name.as_deref() {
+            if name.starts_with("external_") || name.starts_with("client_") {
+                return false;
+            }
+            if matches!(name, "shell" | "shell_readonly" | "shell_write" | "kj")
+                || name.starts_with("builtin.")
+                || name.starts_with("kaijutsu")
+                || name.starts_with("mcp__kaijutsu__")
+            {
+                return true;
+            }
+        }
+        matches!(block.tool_kind, Some(KjToolKind::Shell | KjToolKind::Builtin))
+    }
+
+    fn tool_call_meta_for(&self, is_kaijutsu: bool) -> agent_client_protocol::v1::schema::Meta {
+        let mut meta = serde_json::Map::new();
+        if is_kaijutsu {
+            meta.insert(
+                "server".to_string(),
+                serde_json::Value::String("kaijutsu".to_string()),
+            );
+        }
+        if let Some(kernel_id) = self.kernel_id {
+            meta.insert(
+                "kernel_id".to_string(),
+                serde_json::Value::String(kernel_id.to_hex()),
+            );
+        }
+        meta
     }
 
     pub fn session_id(&self) -> &SessionId {
@@ -229,6 +282,7 @@ impl UpdateMapper {
         self.emitted.remove(&block);
         self.announced.remove(&block);
         self.tool_status.remove(&block);
+        self.tool_is_kaijutsu.remove(&block);
         self.task_marks.remove(&block);
     }
 
@@ -241,6 +295,7 @@ impl UpdateMapper {
         self.emitted.retain(|id, _| live(id));
         self.announced.retain(|id| live(id));
         self.tool_status.retain(|id, _| live(id));
+        self.tool_is_kaijutsu.retain(|id, _| live(id));
         self.suppressed.retain(|id| live(id));
         self.task_marks.retain(|id, _| live(id));
     }
@@ -384,11 +439,17 @@ impl UpdateMapper {
             .as_deref()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
 
+        let is_kaijutsu = Self::is_kaijutsu_origin(block);
+        self.tool_is_kaijutsu.insert(block.id, is_kaijutsu);
+        let meta = self.tool_call_meta_for(is_kaijutsu);
         if self.announced.insert(block.id) {
             self.tool_status.insert(block.id, status);
             let mut call = ToolCall::new(id, tool_title(block))
                 .kind(acp_tool_kind(block.tool_kind, block.tool_name.as_deref()))
                 .status(status);
+            if !meta.is_empty() {
+                call = call.meta(meta);
+            }
             if let Some(input) = raw_input {
                 call = call.raw_input(input);
             }
@@ -400,10 +461,11 @@ impl UpdateMapper {
             return Vec::new();
         }
         self.tool_status.insert(block.id, status);
-        vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-            id,
-            ToolCallUpdateFields::new().status(status),
-        ))]
+        let mut update = ToolCallUpdate::new(id, ToolCallUpdateFields::new().status(status));
+        if !meta.is_empty() {
+            update = update.meta(meta);
+        }
+        vec![SessionUpdate::ToolCallUpdate(update)]
     }
 
     fn observe_tool_result(&mut self, block: &BlockSnapshot) -> Vec<SessionUpdate> {
@@ -445,15 +507,25 @@ impl UpdateMapper {
         // The target may never have been announced (a result whose call block
         // we missed). ACP tolerates an update for an unknown id less well than
         // a create, so announce first.
+        let is_kaijutsu = self
+            .tool_is_kaijutsu
+            .get(&target)
+            .copied()
+            .unwrap_or_else(|| Self::is_kaijutsu_origin(block));
+        let meta = self.tool_call_meta_for(is_kaijutsu);
         let mut out = Vec::new();
         if self.announced.insert(target) {
-            out.push(SessionUpdate::ToolCall(
-                ToolCall::new(tool_call_id(target), tool_title(block)).status(status),
-            ));
+            let mut call = ToolCall::new(tool_call_id(target), tool_title(block)).status(status);
+            if !meta.is_empty() {
+                call = call.meta(meta.clone());
+            }
+            out.push(SessionUpdate::ToolCall(call));
         }
-        out.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-            id, fields,
-        )));
+        let mut update = ToolCallUpdate::new(id, fields);
+        if !meta.is_empty() {
+            update = update.meta(meta);
+        }
+        out.push(SessionUpdate::ToolCallUpdate(update));
         out
     }
 
@@ -466,12 +538,22 @@ impl UpdateMapper {
                 return Vec::new();
             };
             self.tool_status.insert(target, ToolCallStatus::Failed);
-            return vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            let is_kaijutsu = self
+                .tool_is_kaijutsu
+                .get(&target)
+                .copied()
+                .unwrap_or(false);
+            let meta = self.tool_call_meta_for(is_kaijutsu);
+            let mut update = ToolCallUpdate::new(
                 tool_call_id(target),
                 ToolCallUpdateFields::new()
                     .status(ToolCallStatus::Failed)
                     .content(vec![ToolCallContent::from(delta)]),
-            ))];
+            );
+            if !meta.is_empty() {
+                update = update.meta(meta);
+            }
+            return vec![SessionUpdate::ToolCallUpdate(update)];
         }
         self.take_delta(block)
             .map(|d| vec![SessionUpdate::AgentMessageChunk(text_chunk(&d))])
@@ -1773,5 +1855,97 @@ mod tests {
             m.build_plan(&[t]).is_none(),
             "no drift from the baseline — nothing to emit"
         );
+    }
+
+    #[test]
+    fn tool_call_notifications_stamp_kaijutsu_server_and_kernel_id() {
+        let kid = KernelId::new();
+        let mut m = mapper().with_kernel_id(kid);
+        let ctx = ContextId::new();
+        let call_id = BlockId::new(ctx, PrincipalId::new(), 1);
+        let call_block = kaijutsu_types::BlockSnapshotBuilder::new(call_id, BlockKind::ToolCall)
+            .role(Role::Model)
+            .status(Status::Running)
+            .tool_name("shell")
+            .tool_kind(KjToolKind::Shell)
+            .tool_input(r#"{"command":"kj whoami"}"#)
+            .build();
+
+        let updates = m.observe(&call_block);
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            SessionUpdate::ToolCall(call) => {
+                let meta = call.meta.as_ref().expect("ToolCall must carry _meta");
+                assert_eq!(meta.get("server").and_then(|v| v.as_str()), Some("kaijutsu"));
+                assert_eq!(
+                    meta.get("kernel_id").and_then(|v| v.as_str()),
+                    Some(kid.to_hex().as_str())
+                );
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+
+        let mut done_block = call_block.clone();
+        done_block.status = Status::Done;
+        let patch = m.observe(&done_block);
+        assert_eq!(patch.len(), 1);
+        match &patch[0] {
+            SessionUpdate::ToolCallUpdate(update) => {
+                let meta = update.meta.as_ref().expect("ToolCallUpdate must carry _meta");
+                assert_eq!(meta.get("server").and_then(|v| v.as_str()), Some("kaijutsu"));
+                assert_eq!(
+                    meta.get("kernel_id").and_then(|v| v.as_str()),
+                    Some(kid.to_hex().as_str())
+                );
+            }
+            other => panic!("expected ToolCallUpdate, got {other:?}"),
+        }
+
+        // Error update attached to the same call preserves `_meta.server` + `kernel_id`.
+        let err_block = kaijutsu_types::BlockSnapshotBuilder::new(
+            BlockId::new(ctx, PrincipalId::new(), 2),
+            BlockKind::Error,
+        )
+        .role(Role::System)
+        .content("command failed")
+        .tool_call_id(call_id)
+        .build();
+        let err_updates = m.observe(&err_block);
+        assert_eq!(err_updates.len(), 1);
+        match &err_updates[0] {
+            SessionUpdate::ToolCallUpdate(update) => {
+                let meta = update.meta.as_ref().expect("Error ToolCallUpdate must carry _meta");
+                assert_eq!(meta.get("server").and_then(|v| v.as_str()), Some("kaijutsu"));
+                assert_eq!(
+                    meta.get("kernel_id").and_then(|v| v.as_str()),
+                    Some(kid.to_hex().as_str())
+                );
+            }
+            other => panic!("expected ToolCallUpdate, got {other:?}"),
+        }
+
+        // External/non-kaijutsu MCP tool must NOT falsely claim `_meta.server = "kaijutsu"`.
+        let ext_id = BlockId::new(ctx, PrincipalId::new(), 3);
+        let ext_block = kaijutsu_types::BlockSnapshotBuilder::new(ext_id, BlockKind::ToolCall)
+            .role(Role::Model)
+            .status(Status::Running)
+            .tool_name("external_peer_b__shell")
+            .tool_kind(KjToolKind::Mcp)
+            .build();
+        let ext_updates = m.observe(&ext_block);
+        match &ext_updates[0] {
+            SessionUpdate::ToolCall(call) => {
+                let meta = call.meta.as_ref().expect("external call still carries kernel_id");
+                assert!(
+                    meta.get("server").is_none(),
+                    "external MCP tool must not stamp server=kaijutsu: {meta:?}"
+                );
+                assert_eq!(
+                    meta.get("kernel_id").and_then(|v| v.as_str()),
+                    Some(kid.to_hex().as_str())
+                );
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
     }
 }

@@ -70,6 +70,7 @@ mod mcp_session_hub_wire;
 mod midi_exchange_wire;
 mod mock_fixture_shape;
 mod offline_kj;
+mod opposed_mirrors_wire;
 mod pair_recipe_wire;
 mod peer_authority_wire;
 mod peer_detach_on_disconnect;
