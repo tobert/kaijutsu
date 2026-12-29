@@ -4274,27 +4274,27 @@ impl Broker {
         let instance_for_task = instance.clone();
         let uri_for_task = uri.clone();
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(window).await;
-            if let Some(count) = broker.coalescer.flush(
-                &instance_for_task,
-                kind,
-                uri_for_task.as_deref(),
-            ) {
-                let payload = NotificationPayload {
-                    instance: instance_for_task.as_str().to_string(),
-                    kind: kaijutsu_types::NotificationKind::Coalesced,
-                    level: None,
-                    tools: Vec::new(),
-                    count: Some(count),
-                    detail: Some(notif_kind_label(kind).to_string()),
-                };
-                broker.emit_for_bindings(&instance_for_task, payload).await;
+            loop {
+                tokio::time::sleep(window).await;
+                if let Some(count) = broker.coalescer.flush(
+                    &instance_for_task,
+                    kind,
+                    uri_for_task.as_deref(),
+                ) {
+                    let payload = NotificationPayload {
+                        instance: instance_for_task.as_str().to_string(),
+                        kind: kaijutsu_types::NotificationKind::Coalesced,
+                        level: None,
+                        tools: Vec::new(),
+                        count: Some(count),
+                        detail: Some(notif_kind_label(kind).to_string()),
+                    };
+                    broker.emit_for_bindings(&instance_for_task, payload).await;
+                }
+                if broker.retire_flush_timer(&instance_for_task, kind, uri_for_task.as_deref()).await {
+                    return;
+                }
             }
-            broker
-                .flush_timers
-                .lock()
-                .await
-                .remove(&(instance_for_task, kind, uri_for_task));
         });
         timers.insert(key, handle);
     }
@@ -4319,20 +4319,33 @@ impl Broker {
         let instance_for_task = instance.clone();
         let uri_for_task = uri.clone();
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(window).await;
-            let _ = broker.coalescer.flush(
-                &instance_for_task,
-                NotifKind::ResourceUpdated,
-                Some(uri_for_task.as_str()),
-            );
-            handle_resource_flush(&broker, &instance_for_task, &uri_for_task).await;
-            broker.flush_timers.lock().await.remove(&(
-                instance_for_task,
-                NotifKind::ResourceUpdated,
-                Some(uri_for_task),
-            ));
+            loop {
+                tokio::time::sleep(window).await;
+                let _ = broker.coalescer.flush(
+                    &instance_for_task,
+                    NotifKind::ResourceUpdated,
+                    Some(uri_for_task.as_str()),
+                );
+                handle_resource_flush(&broker, &instance_for_task, &uri_for_task).await;
+                if broker.retire_flush_timer(&instance_for_task, NotifKind::ResourceUpdated, Some(&uri_for_task)).await {
+                    return;
+                }
+            }
         });
         timers.insert(key, handle);
+    }
+
+    /// Remove a flush task's registration, unless events were folded while it
+    /// was emitting; then the task goes round again. Holds the timer lock over
+    /// both steps, so a producer either finds the task still running or
+    /// schedules its own.
+    async fn retire_flush_timer(&self, instance: &InstanceId, kind: NotifKind, uri: Option<&str>) -> bool {
+        let mut timers = self.flush_timers.lock().await;
+        if self.coalescer.has_pending(instance, kind, uri) {
+            return false;
+        }
+        timers.remove(&(instance.clone(), kind, uri.map(str::to_string)));
+        true
     }
 }
 

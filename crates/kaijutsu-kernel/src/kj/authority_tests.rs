@@ -2123,6 +2123,29 @@ async fn a_scoped_revocation_stops_notifications_and_resource_updates_for_that_c
     assert_eq!(received(&rig, theirs.ctx).logs, 2, "the sibling kept its notifications");
 }
 
+/// An update that lands while the previous one is still being read is not
+/// covered by that read, so it needs one of its own.
+#[test]
+fn an_update_during_a_re_read_is_read_too() {
+    crate::on_rc_thread(an_update_during_a_re_read_is_read_too_body);
+}
+
+async fn an_update_during_a_re_read_is_read_too_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let held = hold_scoped_feed(&rig, "c1").await;
+    let gate = Gate::new();
+    *held.feed.read_gate.lock().unwrap() = Some(gate.clone());
+    held.feed.updated();
+    gate.entered.notified().await;
+    held.feed.updated();
+    // The log line follows the update through the same pump, so the update has
+    // been observed once the line is written.
+    held.feed.log("after the update");
+    wait_for(&rig, held.ctx, "the pump to pass the second update", |r| r.logs == 1).await;
+    gate.release.notify_one();
+    wait_for(&rig, held.ctx, "a re-read for each update", |r| r.updates == 2).await;
+}
+
 /// Falsified by an existing subscription that outlives the effective
 /// permission: a facade revocation keeps the stored `builtin.shell` row (the
 /// facade projects it), so the stream kept delivering.

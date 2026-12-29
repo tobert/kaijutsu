@@ -194,6 +194,14 @@ impl NotificationCoalescer {
         }
     }
 
+    /// Whether events have been folded for `(instance, kind, uri)` since its
+    /// last flush. A flush task asks before it retires: an event folded while
+    /// it was emitting found its timer still registered and set no other.
+    pub fn has_pending(&self, instance: &InstanceId, kind: NotifKind, uri: Option<&str>) -> bool {
+        let key = CoalesceKey { instance: instance.clone(), kind, uri: uri.map(str::to_string) };
+        self.windows.read().get(&key).is_some_and(|window| window.coalesced > 0)
+    }
+
     pub fn policy(&self) -> &CoalescePolicy {
         &self.default_policy
     }
