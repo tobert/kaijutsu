@@ -195,8 +195,8 @@ cannot silently drift from CLI structs or runtime authorization outcomes:
 
 ## Character specialization without Rust edits
 
-Once `authority.toml` is universal ([`rings.md`](rings.md#1a-universal-authoritytoml))
-and `VERB_MATRIX` drives dispatch, adding a specialized character requires only
+With universal `authority.toml` ([`rings.md`](rings.md#universal-authoritytoml))
+and `VERB_MATRIX` driving dispatch, adding a specialized character requires only
 data files under `/config`: host-only `rc/<character>/authority.toml`
 (default templates shipped in `assets/defaults/authority/<character>.toml`,
 outside `assets/defaults/rc/` so `kaijutsu-server rc reseed` never embeds or

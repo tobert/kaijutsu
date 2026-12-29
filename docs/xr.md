@@ -1,7 +1,6 @@
 # Kaijutsu XR
 
-A VR-first spatial client replacing the removed Bevy desktop app (empty
-`crates/kaijutsu-app/` dir removed). Built on `beyondsky`'s seated 3DoF model
+A VR-first spatial client. Built on `beyondsky`'s seated 3DoF model
 (`ash` + `openxr` + `gilrs` + `vt100`) with `kaijutsu-abc`, `kaijutsu-audio`,
 `kaijutsu-client`, and `kaijutsu-present`.
 
@@ -12,42 +11,41 @@ A VR-first spatial client replacing the removed Bevy desktop app (empty
 - **XR (`kaijutsu-xr`):** spatial music stand and ensemble room (Bigscreen
   Beyond 2 via Monado/OpenXR or SteamVR; keyboard + gamepad via `gilrs`).
 
-## Built today vs. stubbed
+## Built and unbuilt
 
-- **Built:** Live kernel attach (`live.rs`: `watch_contexts([score_ctx])`,
-  `subscribe_context`, `list_tracks`, `clock.now_ns()`, `BeatRef::disposition`,
-  `Ensemble`, `abc_title_whisper`), off-thread `resvg` rasterization
-  (`spawn_raster_worker`), `LocalBeat` cursor synced to `lay_out`, `.y4m`
-  capture (`record.rs`), `avatar.rs`/`bubbles.rs`, 1–9 distance scale
-  (`distance.rs`, step 5 = 4.0 m, CLI `--dist` default 6 = 6.8 m), 2 s
-  `AgentGate` (`calm`/`resume`), yaw + gaze `recenter`, spherical `canopy.rs`,
-  and a minimal `xr.capnp` read-only loopback probe stub.
-- **Stubbed / unbuilt:** Dictation/ASR backend (`voice.rs` only flips
-  `LocalDraft` state — no mic capture or nagaya `lfm3-omni` wiring yet; rename
-  candidate → `dictation.rs`), mirrored `term_slot.rs` (exported but unused),
-  `kj xr` headset consumption (`xr_cmd.rs` unused; `XR_CMD_VERSION = 1`
-  duplicated outside `kaijutsu-types`), `xr-helper` rc dir, mipmaps/anisotropy/
-  `CompositionLayerQuad`, and FFT ribbon ([issues.md](issues.md)).
+- **Built:** Live kernel attach (`live.rs`: watched context, tracks, beat
+  clock, latest ABC block, `Ensemble`), off-thread `resvg` rasterization, a
+  `LocalBeat` cursor, `.y4m` capture (`record.rs`), avatars and bubbles, the 1–9
+  distance scale (`distance.rs`, step 5 = 4.0 m, CLI `--dist` default
+  6 = 6.8 m), the 2 s `AgentGate` (`calm`/`resume`), yaw and gaze `recenter`,
+  the spherical canopy, and the typed `kaijutsu-xr` control channel: `kj xr`
+  reaches the headset's `HeadsetCommandGate`, which answers each command with
+  its outcome and `SceneState` (`xr.capnp`, `xr_cmd.rs`).
+- **Unbuilt:** Dictation (`voice.rs` only changes `LocalDraft` state; no mic
+  capture or `lfm3-omni` wiring), reporting a picked `choices` option back
+  (`reportChoiceSelected` exists on the wire; the headset never calls it), a
+  mirrored terminal (`term_slot.rs` is unused), the `xr-helper` context,
+  mipmaps, anisotropy, `CompositionLayerQuad`, and the FFT ribbon
+  ([issues.md](issues.md)).
 
 ## Authority model (no `user` key in XR)
 
 Never load an unlocked `user` key into `kaijutsu-xr` (it links vendor OpenXR C
-runtimes, Vulkan drivers, and audio stacks):
+runtimes, Vulkan drivers, and audio stacks). Give it an enrolled `device` key,
+which may open `kaijutsu-ui` and `kaijutsu-xr` but not `kaijutsu-console`:
 
 - **Reads:** `list_contexts`, `list_tracks`, `watch_contexts([score_ctx])`,
   `subscribe_context`, and `/v/cas` need only `Reader::may_read` / `reads_cas`.
-  (`getBlocks` replaced retired `get_context_history`.) Note `kj transport
-  list|work` is a `HOUSE_VERB`, not in `QUIET_READS`.
-- **Target intermediary (`xr-helper`, unbuilt):** Client-placed context
+- **Commands:** `kj xr` reaches only a headset its caller is authorized for.
+  There is no remote microphone-open command (only the person opens it at the
+  headset), local `B`/`Esc` always wins, and each command gets one explicit
+  outcome; `outcomeUnknown` is never retried.
+- **Intermediary (`xr-helper`, unbuilt):** A client-placed context
   (`[sessions] placement = "client"`, minimal `[client]` `authority.toml` with
-  `facade:shell` + `drift` only, no `drive`/`supervise`/`operator`/`transport`).
-  Outward dictation pushes via `kj drift push 'banto'`, which guardians mark
-  `trusted: false` because `xr-helper` is not the actor's supervisor. Asks and
-  break-glass admin stay on the TUI or Android.
-- **Control safety:** Remote commands never open the microphone (only the
-  person opens it at the headset), local `B`/`Esc` always wins, and an `id`
-  executes at most once. Open choice: `xr-helper` drifts vs. `kaijutsu-xr` SSH
-  subsystem (`xr.capnp`; see [ssh-subsystems.md](ssh-subsystems.md)).
+  `facade:shell` and `drift` only) that pushes dictation with
+  `kj drift push 'banto'`. Guardians would mark it `trusted: false` because
+  `xr-helper` is not the actor's supervisor. Asks and break-glass
+  administration stay on the TUI or Android.
 
 ## Music-view comfort rules
 

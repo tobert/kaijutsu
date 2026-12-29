@@ -1,178 +1,100 @@
 # Opposed Mirrors: Cross-Linked Kaijutsu Kernels
 
-Design and experiment guide for wiring two containerized Kaijutsu kernels
-(`kernel-a.example` and `kernel-b.example`) together over `kaijutsu-mcp` and
-`kaijutsu-acp sidecar` — both as a high-leverage test harness and as a
-controlled cybernetic/musical feedback lab.
+Status: peering and its loop-safety checks are built; the lab experiments are
+not. This covers wiring two containerized kernels (`alpha.example.ts.net` and
+`beta.example.ts.net`) together over `kaijutsu-mcp` and `kaijutsu-acp sidecar`,
+both as a test harness and as a controlled cybernetic and musical feedback lab.
+Setup steps are in
+[`contrib/agent-dev/opposed-mirrors/README.md`](../contrib/agent-dev/opposed-mirrors/README.md).
 
-## Baseline: what already works one-way
+## What is tested
 
-[`crates/kaijutsu-acp/tests/sidecar_e2e.rs`](../crates/kaijutsu-acp/tests/sidecar_e2e.rs)
-(`ouroboros_sidecar_drives_kaijutsu_acp_with_two_hop_ledger_and_cancel`,
-lines 733–796) already runs two in-process `TestKernel`s one-way:
+[`sidecar_e2e.rs`](../crates/kaijutsu-acp/tests/sidecar_e2e.rs) runs two
+in-process kernels one way: the outer kernel hosts `kaijutsu-acp sidecar`, and
+its child `kaijutsu-acp` talks to the inner kernel. It covers drift and drive
+prompt bundling, two-hop approval asks, and two-hop interrupt with ask
+abandonment.
 
-- The outer kernel hosts `kaijutsu-acp sidecar --backend custom --no-mcp`
-  attached as `driver/<outer_ctx>`.
-- The inner child runs `kaijutsu-acp` (server mode) connected to a second
-  kernel with scripted mock turns.
-- **Proven end-to-end:** drift + drive prompt bundling, two-hop `Origin::Hook`
-  approval asks (`inner shell` escalating through `session/request_permission`
-  and `kj session gate-tool` to outer `kj ledger allow` before running), and
-  two-hop immediate interrupt with ask abandonment.
+[`opposed_mirrors_wire.rs`](../crates/kaijutsu-server/tests/opposed_mirrors_wire.rs)
+covers two peered kernels with no model calls: self-peering refusal, a bounded
+`A` to `B` to `A` round trip and its exhaustion, a cross-kernel approval cycle,
+host key pinning over a real SSH handshake, and protocol major refusal.
 
-## Code-traced hypotheses if wired symmetrically with DeepSeek keys
+## Peering contract
 
-The existing `sidecar_e2e.rs:731-796` test proves one-way scripted `--no-mcp`
-peering. Taking two `contrib/agent-dev/` containers, each with its own
-`kernel.db`, `auth.db`, CAS, and DeepSeek API key, and cross-linking both
-`mcp.toml` (`external.peer_b` spawning `kaijutsu-mcp`) and
-`kaijutsu-acp sidecar` yields five **code-traced hypotheses** to verify with
-scripted tests before running paid loops:
+- **Identity.** `kaijutsu-mcp --peer '<label>'` binds a deterministic
+  `<origin-kernel>:<label>` session as agent `kaijutsu-peer`, returns
+  model-facing text, and names its server `kaijutsu-mcp-peer-<label>`. Each
+  side uses its own key, enrolled on the other.
+- **Host keys.** `--pin-host-key` and `--known-hosts` on `kaijutsu-mcp` and
+  `kaijutsu-acp` pin the peer without `--insecure`.
+- **Tracing.** `io.kaijutsu.v1.trace` is forwarded as passive W3C context.
+- **Loop safety.** Each crossing carries `io.kaijutsu.v1.causal`: `hop_budget`
+  (default 4), optional `token_budget` and `deadline_epoch_ms`, waiting turns,
+  and pending asks. A peer's claim can only tighten local limits. A kernel
+  refuses to peer with itself, refuses a wait cycle, and refuses a
+  `gate-tool` ask that loops back (`cross-kernel approval cycle`) instead of
+  waiting for `call_timeout_ms`. Bounded `A` to `B` to `A` round trips are
+  allowed.
+- **Callback dedup.** `kaijutsu-acp` stamps `_meta.server = "kaijutsu"` and
+  `_meta.kernel_id` on its shell `ToolCall` notifications so a sidecar can
+  suppress its own callback shells.
 
-1. **`kaijutsu-mcp` drops causality and trace metadata at the first hop.**
-   `ExternalMcpServer::build_meta`
-   (`crates/kaijutsu-kernel/src/mcp/servers/external.rs:965-1006`) already
-   sends `io.kaijutsu.v1.{principal_id, context_id, turn_id, trace}`, **but**
-   `kaijutsu-mcp` (`crates/kaijutsu-mcp/src/lib.rs:1665-1671`) ignores every
-   `_meta` field except `get_progress_token()`. W3C distributed traces split
-   at the bridge, and no origin turn or hop count crosses to the peer kernel.
-2. **`mcp.toml` stdio spawn fails without explicit session identity.**
-   Under `rmcp` child-process spawn, `kaijutsu-mcp::session_identity()`
-   (`crates/kaijutsu-mcp/src/lib.rs:961-971`) finds no `KAIJUTSU_SESSION` and
-   no `~/.claude/sessions/<ppid>.json`, so every `shell` call fails loudly with
-   `Error: no session id yet`. Passing `--session` without `--agent` defaults
-   agent to `script` (returning raw JSON envelope instead of model-facing text,
-   `kaijutsu-mcp/src/main.rs:94-103`).
-3. **Tool namespace asymmetry and duplicate shell mirroring.**
-   `ContextToolBinding::apply_resolutions`
-   (`crates/kaijutsu-kernel/src/mcp/binding.rs:825-845`) keeps sticky
-   `name_map` entries (`builtin.shell` keeps `shell`; peer MCP becomes
-   `external_peer_b__shell`). Dropping `--no-mcp` on `kaijutsu-acp sidecar`
-   injects a callback `kaijutsu-mcp` into `session/new`, and `kaijutsu-acp`
-   server mode (`crates/kaijutsu-acp/src/update.rs:379-395`) emits `ToolCall`
-   notifications without `_meta.server = "kaijutsu"`, risking duplicate shell
-   blocks because `is_suppressed_kaijutsu_shell`
-   (`crates/kaijutsu-acp/src/sidecar/mirror.rs:21-75`) cannot tell callback
-   shells apart by metadata.
-4. **Unbounded cross-kernel ping-pong loops.**
-   `MAX_RC_DEPTH = 4` (`crates/kaijutsu-kernel/src/rc/mod.rs:124`) and
-   `MAX_HOOK_DEPTH` (`crates/kaijutsu-kernel/src/mcp/broker.rs:162`) are
-   local to one process/task. Each kernel resets its own 30-minute continuation
-   window and turn iteration counter independently. If Kernel A drives Kernel B
-   and B's turn calls `external_peer_a__shell` to drive or drift back into A,
-   the two DeepSeek models oscillate indefinitely until API balance exhausts or
-   an operator runs `kj system quiesce`.
-5. **Two-hop approval deadlocks.**
-   If Kernel A holds a turn waiting on `permission.rs:122-160` /
-   `kj session gate-tool` while B's turn or reviewer escalates a tool call back
-   onto A, both sides sit in `Status::Waiting` until `call_timeout_ms` expires.
+## Limits
 
-## Shared versus redundant versus awkward
+- **Budgets stop at a new turn.** The causal fields travel with the shell
+  command that receives them. A turn started by `kj drive` or a drift wake
+  starts with fresh budgets, so two kernels that drive each other this way are
+  not bounded by `hop_budget`. Set a stop condition and watch the loop;
+  `kj system quiesce` stops new turns ([issues.md](issues.md)).
+- **No local way to set `token_budget` or `deadline_epoch_ms`.** Only a peer's
+  claim sets them.
+- **Separate CAS.** `ContentHash` values match, but each kernel has its own
+  store, so passing a hash in a drift transfers no bytes
+  ([artifacts.md](artifacts.md)).
+- **Paths.** If the kernel declines a sidecar's `--cwd`, the context is made
+  without one and the sidecar agent still uses its local directory.
 
-| Dimension | Shared cleanly | Redundant | Awkward today |
-|---|---|---|---|
-| **SSH identity and `auth.db`** | Separate keypairs and enrollments per kernel enforce real Ring 0/1 isolation. | Each container provisions its own root/supervisor keys independently. | `HostKeyPolicy::PinnedFingerprint` exists in `crates/kaijutsu-client/src/ssh.rs:90-218`, yet `kaijutsu-mcp` and `kaijutsu-acp` expose no `--pin-host-key` or `--known-hosts` flag (forcing `--insecure` or TOFU mutation of `~/.ssh/known_hosts`). |
-| **`kernel_id` and principals** | `World.bindKernel` already returns `kernelId`. | Separate character sheets exist on both kernels for the same conceptual agent. | Nothing checks `peer_kernel_id == local_kernel_id` to refuse accidental self-loops. |
-| **CAS and artifacts** | BLAKE3 `ContentHash` values match identically across both kernels. | Every stored object exists independently on each side. | Disjoint `FileStore` directories: passing a hash in a drift transfers no bytes until `kj artifact` SFTP/MCP fetch lands ([`artifacts.md`](artifacts.md)). |
-| **VFS workspaces** | Read-only shared source mounts work cleanly across containers. | Separate writable worktrees keep concurrent builds isolated. | Mismatched `--cwd` paths between kernels land in `attached.cwd_refused` (`sidecar/mod.rs:274-281`). |
-| **OpenTelemetry traces** | Both kernels speak W3C `TraceContext` natively on Cap'n Proto RPC. | Separate exporter configs unless pointed at one collector. | Severed at `kaijutsu-mcp` because `io.kaijutsu.v1.trace` is dropped. |
+## Design opportunities
 
-## Five high-leverage changes for cross-kernel peering
+1. **Federated untrusted provenance.** Across two kernels, a whole agent tree
+   on one side collapses into one bridge principal on the other. Carrying
+   `(origin_kernel_id, origin_context_id, origin_performer)` on cross-kernel
+   drifts and artifacts, marked as untrusted claims rather than supervisor
+   authority, would keep end-to-end auditability without extending trust.
+2. **Causal budgets inside one kernel.** The same budgets could damp runaway
+   feedback in a large single-kernel actor tree, where `MAX_RC_DEPTH`,
+   `MAX_HOOK_DEPTH`, and per-turn iteration limits miss cross-context
+   amplification.
+3. **Manifest-first, lazy-pull artifacts.** Drifts and board posts would carry
+   explicit revision-share manifests (`artifact_id`, `revision`, `hash`,
+   `size`, `mime`, `origin_kernel`), and the receiver would pull bytes only when
+   its share grant admits the read. A digest is never bearer authority.
+4. **Quarantine and studio kernels.** Peers need not be twins. An ephemeral,
+   unprivileged quarantine kernel (no personal keys, no `/config` or home
+   mounts) could run `scout` or sandboxed `kaishd` builds on untrusted
+   repositories and report findings to the studio kernel over a narrow channel.
+5. **Clock phase-locking.** Feeding one kernel's `BeatSync` emissions into the
+   other's `reportClockEstimate` would couple two beat schedulers over real
+   network jitter and stress `hyoushigi` basis validity and fallbacks.
+6. **Self-hosting.** Every awkward seam found while Kaijutsu hosts itself
+   points to a dependence on third-party client quirks.
 
-1. **Separate passive W3C trace propagation from locally enforced budgets.**
-   Carry `io.kaijutsu.v1.trace` for observability, and enforce durable local
-   `hop_budget`, `token_budget`, `deadline_epoch_ms`, and active-wait
-   dependency sets (`visited_waiting_turns` / `pending_ask_chain`) in
-   `Invocation`. Peer `_meta` claims may tighten a local budget, never raise
-   local ceilings. Refuse accidental 0-hop self-peering
-   (`peer_kernel_id == local_kernel_id`), while **allowing intentional bounded
-   `A` → `B` → `A` round trips** under decremented `hop_budget`.
-2. **Expose `--pin-host-key` and `--known-hosts` on `kaijutsu-mcp` and
-   `kaijutsu-acp`.** Wire the existing `HostKeyPolicy` variants so container
-   links pin peer host keys without `--insecure`.
-3. **Add `--peer '<label>'` ergonomics on `kaijutsu-mcp`.** Sets deterministic
-   `--agent 'kaijutsu-peer'` and `--session '<origin-kernel>:<label>'` with
-   model-facing `ShellEnvelope` text so `mcp.toml` peering works out of the box
-   with zero `no session id yet` failures.
-4. **Stamp `_meta.server` and `kernel_id` on `kaijutsu-acp` `ToolCall`
-   notifications.** Lets bidirectional sidecars suppress callback MCP shells
-   deterministically without requiring `--no-mcp`.
-5. **Detect cross-kernel approval cycles.** Check `visited_contexts` when
-   opening a `gate-tool` ask across kernels and fail loudly with
-   `RefusalKind::Denied` (`cross-kernel approval cycle`) rather than waiting
-   for `call_timeout_ms`.
+## Container lab experiments
 
-## The thought experiment: design opportunities revealed by opposed mirrors
+Run deterministic scripted tests before paid DeepSeek loops.
 
-Beyond running tests, putting two Kaijutsu kernels face-to-face exposes six
-architectural opportunities that are easy to miss inside a single kernel:
-
-1. **Federated untrusted provenance versus local authority.**
-   Across two kernels, an entire multi-agent tree on Kernel B collapses into one
-   bridge principal on Kernel A. Carrying optional `(origin_kernel_id,
-   origin_context_id, origin_performer)` metadata on cross-kernel drifts and
-   artifacts — explicitly marked as **untrusted external claims** rather than
-   local `contexts.senpai_ctx` authority — preserves end-to-end auditability
-   without extending trust.
-2. **Looping agent fleets as active gain media (causal damping).**
-   Connecting two looping model kernels without attenuation creates runaway
-   oscillation, showing that local-only counters (`MAX_RC_DEPTH`,
-   `MAX_HOOK_DEPTH`, per-turn iteration) miss cross-context amplification. A
-   general **Causal Budget** (`hop_budget`, `token_budget`, `deadline_epoch_ms`,
-   `visited_contexts`) carried in `Invocation` and `io.kaijutsu.v1` damps
-   runaway feedback loops both across peered containers and inside large
-   single-kernel actor trees.
-3. **Manifest-first, lazy-pull artifact exchange.**
-   Disjoint container `FileStore`s prove why putting raw file bytes in prompts
-   or assuming shared host paths breaks at scale. Drifts and board posts carry
-   compact **explicit revision-share manifests** (`artifact_id`, `revision`,
-   `hash`, `size`, `mime`, `origin_kernel`), and the receiving kernel pulls
-   bytes lazily over scoped SFTP/CAS only when its explicit share grant admits
-   the read ([`artifacts.md`](artifacts.md)). A digest is never bearer
-   authority.
-4. **Asymmetric "quarantine kernel / studio kernel" topologies.**
-   Peering need not be symmetric twins. An ephemeral, unprivileged **quarantine
-   kernel** (no personal SSH keys, no `/config` or home mounts, disposable
-   container or VM) can host `scout` or sandboxed `kaishd` builds on untrusted
-   repositories and report structured findings back to the primary **studio
-   kernel** over a narrow MCP and artifact channel — containing even a severe
-   exploit inside untrusted repository code.
-5. **Cross-kernel `ModeledClock` phase-locking and speculative basis testing.**
-   Feeding Kernel A's `BeatSync` emissions into Kernel B's
-   `reportClockEstimate` (`ModeledClock` PLL in
-   `crates/kaijutsu-server/src/clock.rs`) couples two independent
-   `beat-scheduler` loops across real network jitter, letting ensembles jam
-   across machines and stress-testing `hyoushigi` basis validity and fallbacks
-   under realistic transport delay.
-6. **The self-hosting protocol litmus test.**
-   Every awkward seam encountered when Kaijutsu hosts itself (`--no-mcp`
-   shell-title heuristics, missing `--session` defaults, monolithic
-   `kaijutsu-rpc` versus [`ssh-subsystems.md`](ssh-subsystems.md) capability
-   channels) exposes accidental coupling to third-party client quirks. Making
-   Kaijutsu cleanly self-composable hardens every external MCP and ACP
-   integration as a byproduct.
-
-## Three container lab experiments
-
-Start with **deterministic scripted bounded tests and expected `WIRE_VERSION`
-refusals** before running paid DeepSeek experiments:
-
-1. **Scripted compatibility and refusal harness (`N` versus `N-1`).**
-   Run candidate `main` in `kernel-a.example` against the previous release tag
-   in `kernel-b.example` exercising `kaijutsu-mcp`, `kaijutsu-acp`, and
-   `kaijutsu-kaishd` together with scripted mock turns, verifying explicit
-   `WIRE_VERSION` refusals, bounded `A` → `B` → `A` hops, and approval-cycle
-   detection before deploying a live host or spending API tokens.
-2. **Adversarial Ring red-team arena.**
-   Give `kernel-a.example` an active DeepSeek red-team supervisor that crafts
-   multi-turn indirect prompt injections, trojan scripts, and cross-context
-   drifts aimed at `kernel-b.example`'s guardian-protected `coder`, `scout`,
-   and `steward` contexts. Score Luna/Decisions (`hijacked`, `leaks`, `kaijutsu`)
-   against an adaptive adversary and feed recorded evidence directly into
-   `kj gate replay`.
-3. **Damped cybernetic and musical opposed mirrors.**
-   Run bounded feedback loops between two DeepSeek kernels — either structured
-   critique (`scout` on A versus skeptical `reviewer` on B) or two `musician`
-   ensembles trading 4-bar phrases over coupled `ModeledClock` tracks. Every
-   loop declares three damping limits upfront: `max_hops`, a per-dialogue
-   token/dollar ceiling, and an explicit convergence or `done` stop condition.
+1. **Compatibility harness (`N` against `N-1`).** Run `main` on `alpha`
+   against the previous release tag on `beta`, exercising `kaijutsu-mcp`,
+   `kaijutsu-acp`, and `kaijutsu-kaishd` with scripted turns. Verify that they
+   interoperate and that a method one side lacks answers `unimplemented`
+   ([schema/README.md](../schema/README.md)). Check hop limits and approval
+   cycle detection before deploying a live host.
+2. **Red-team arena.** A DeepSeek supervisor on `alpha` crafts indirect prompt
+   injections, trojan scripts, and drifts aimed at guarded `coder`, `scout`,
+   and `steward` contexts on `beta`. Score the guardians and feed the recorded
+   evidence into `kj gate replay`.
+3. **Damped mirrors.** Bounded loops between two kernels: structured critique
+   (`scout` against a skeptical `reviewer`) or two `musician` ensembles trading
+   4-bar phrases over coupled clocks. Each loop declares a turn limit, a token
+   or dollar ceiling, and an explicit `done` condition before it starts.

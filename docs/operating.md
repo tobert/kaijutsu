@@ -29,7 +29,8 @@ disagreements record in `file_buffer_divergences` and log errors.
 
 CLI admin subcommands (`kaijutsu-server`): `bootstrap`, `consolidate-console`,
 `init`, `add-key`, `set-key-role`, `enroll-agent-key`, `revoke-agent-key`,
-`remove-key`, `list-keys`, `list-characters`, `pair-qr`, `rc`, `skills`, `kj`.
+`remove-key`, `list-keys`, `list-characters`, `pair-qr`, `authority`, `rc`,
+`skills`, `cleanup-storage`, `kj`.
 
 To retire a legacy non-root `console_ctx` offline (after upgrading and backing
 up with the server stopped):
@@ -92,11 +93,12 @@ row conversion matches, then run `contrib/check-schema-floor.sh`.
 `auth.db` directly as the service user (no RPC; `init` also writes `kernel.db`
 so run it stopped).
 
-- **Roles:** `user` (types into the person's contexts, uses REPL, approves
-  console assist), `specialized-mcp`, `unknown`. (`KeyRole::Kaishd` is used
-  for execution providers.)
+- **Roles:** `user` (types into the person's contexts, opens
+  `kaijutsu-console`), `agent` (bridges), `kaishd` (execution providers),
+  `device` (headsets and control surfaces), `audio`, `video`, `unknown`.
+  [ssh-subsystems.md](ssh-subsystems.md) says which subsystems each may open.
 - **`add-key '<file>' --as '<name>'`:** non-root characters default to
-  `unknown`. Root characters require `--role user|specialized-mcp|unknown`
+  `unknown`. Root characters require an explicit `--role`
   (also with `--rebind`). `--role user` requires `--fingerprint 'SHA256:...'`.
 - **`set-key-role 'SHA256:...' user --as '<name>'`:** requires matching `--as`.
 - **`remove-key 'SHA256:...'`:** exact fingerprint only; deletes its agent
@@ -109,8 +111,8 @@ so run it stopped).
 Typing into a context (edit, submit, prompt, `authorBlock`) and REPL RPCs
 (`replAttach`, `replExec`, `replInterrupt`, `replReset`) require a live root
 person's `user` key (re-read from `auth.db` per call). REPL statements meet
-`PreCall` hooks and gate tiers (no `PostCall` or `shell` facade check; asks
-resume in the context's shell, not the REPL). `shell_execute` accepts that key
+the `shell` facade check, `PreCall`, `PostCall`, and `OnError` hooks, and gate
+tiers (asks resume in the context's shell, not the REPL). `shell_execute` accepts that key
 or the context's own live non-console performer. `kj help` and quiet
 `kj cas get|info|list|log` reads need neither.
 
@@ -157,8 +159,8 @@ reads. `cas_reads` rows are never pruned.
 ## Block rows and offline cleanup
 
 Conversations and `File` documents persist directly in `blocks`, `block_chunks`,
-and `block_payloads` (`oplog` and `doc_snapshots` were abandoned, not dropped,
-in Wave 1E; see [storage.md](storage.md)). `block_row_divergences` records
+and `block_payloads` (older databases may still hold unused `oplog` and
+`doc_snapshots` rows; see [storage.md](storage.md)). `block_row_divergences` records
 unreadable rows or tombstone faults found on load (lengths only, never text).
 
 With the server stopped, inspect or reclaim unreferenced legacy `File`

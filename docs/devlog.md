@@ -1902,3 +1902,21 @@ Merged 5-wave `main` (`ff35d2507`) verified green: `kaijutsu-wire` 17/17,
   (11,682 passed, 0 failed, 46 ignored, including 630/630 in
   `kaijutsu-server --test it` and 6/6 in `rpc_connection_fd_leak`), folded all
   enduring contracts into owning docs, and retired the completed multi-wave plan.
+
+## Settling into the subsystem split (December 29)
+
+- **Schemas moved to `schema/`,** with `schema/README.md` as the owner of how
+  they change.
+- **One protocol major, held at `0`.** The six per-subsystem version constants
+  and kaishd's own became `PROTOCOL_MAJOR`, checked once at bind. Schemas grow
+  the Cap'n Proto way, and a schema change does not raise the number. Amy wants
+  this simple while she is the only user. `serverTimeMs` and the fallbacks for
+  peers from before the split were removed in the same step.
+- **Audio has its own client types.** `AudioClient`, `AudioHandle` and
+  `AudioActorHandle` replace a UI handle that carried an optional audio
+  capability. The split showed that several audio admission tests had called
+  audio methods on a UI connection, so they passed on the subsystem refusal and
+  never reached the check they named. They now use a real audio key.
+- **Only an `audio` key opens `kaijutsu-audio`.** The handshake had an exception
+  that let a `user` key bound to an audio character in beside the role table.
+- **The retired `xr-cmd/1` JSON parser and the ordinal compactor are gone.**

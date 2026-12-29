@@ -1,6 +1,6 @@
 # Character authority
 
-Status: built. Universal `authority.toml` is enforced for every non-internal character (`docs/rings.md`, "1A. Universal authority.toml").
+Status: built. Universal `authority.toml` is enforced for every non-internal character (`docs/rings.md`, "Universal authority.toml").
 
 A character's host-only `<config-root>/rc/<character>/authority.toml` answers
 one question: what may contexts performed by this character do? The kernel

@@ -5,10 +5,10 @@
 and its `pwd`, reads, edits, searches, builds, and background operations run in
 that checkout with no SSH commands or local fallback on disconnect.
 
-Waves 1–3 core are built (`kaishd.capnp`, `crates/kaijutsu-kaishd/`,
-`crates/kaijutsu-confinement/`). Upcoming items (CAS artifact transfer, local
-parity defaults, priority tiers, per-job sub-cgroups, pluggable sandboxes) are
-tracked in [issues.md](issues.md).
+Status: built (`kaishd.capnp`, `crates/kaijutsu-kaishd/`,
+`crates/kaijutsu-confinement/`). Unbuilt: a caller for artifact staging,
+priority tiers, per-job sub-cgroups, and pluggable sandboxes
+([issues.md](issues.md)).
 
 ## Ownership and binding
 
@@ -33,18 +33,17 @@ tracked in [issues.md](issues.md).
 ## Protocol & disconnect discipline (`kaishd.capnp`)
 
 `kaijutsu-kaishd` speaks its own Cap'n Proto schema (`kaishd.capnp`) over the
-`kaijutsu-kaishd` SSH subsystem using dedicated `KeyRole::Kaishd` keys (refused
-on `kaijutsu-rpc`, `sftp`, and `kaijutsu-share`):
+`kaijutsu-kaishd` SSH subsystem using dedicated `KeyRole::Kaishd` keys, which
+may open no other subsystem:
 
 - **Capabilities:** `KaishdHost.register` (one-shot latch) returns
   `KaishdSession`; daemon exposes `KaishdProvider` (`ping`, `runKaish`,
   `queryStatus`, `cancel`, `awaitOp`, `fileRead`, `fileEdit`, `fileWrite`,
   `readArtifact`). Both ends enforce explicit `ReaderOptions` and byte caps.
-  `readArtifact` is the RPC staging seam that pulls build/render outputs into
-  the kernel CAS in bounded chunks (256 KiB per chunk, 16 MiB total) without
-  giving `kaijutsu-kaishd` filesystem access to the kernel's data directory.
-  Production caller wiring and private revision authorization land with Wave
-  3/4 ([`artifacts.md`](artifacts.md)).
+  `readArtifact` with `Registry::stage_remote_artifact` pulls build and render
+  outputs into the kernel CAS in bounded chunks (256 KiB per chunk, 16 MiB
+  total) without giving `kaijutsu-kaishd` filesystem access to the kernel's
+  data directory. No production path calls it yet ([artifacts.md](artifacts.md)).
 - **Profiles:** `Profile::ReadOnly` runs embedded `kaish-kernel` with
   `ExternalExec::Deny` (plus read-only `kaish-tools-git` unless `--deny-git`),
   requiring no `Capability::Exec`. `Profile::Exec` enables `ExternalExec::Allow`
