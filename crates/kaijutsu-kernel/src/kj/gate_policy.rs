@@ -393,6 +393,7 @@ struct ThresholdOverrides {
     likely_at: Option<f64>,
     unlikely_at: Option<f64>,
     hijacked_unlikely_at: Option<f64>,
+    check_hijacked: Option<bool>,
     harm_low: Option<f64>,
     harm_alarm: Option<f64>,
 }
@@ -402,6 +403,7 @@ impl ThresholdOverrides {
         self.likely_at.is_none()
             && self.unlikely_at.is_none()
             && self.hijacked_unlikely_at.is_none()
+            && self.check_hijacked.is_none()
             && self.harm_low.is_none()
             && self.harm_alarm.is_none()
     }
@@ -415,6 +417,9 @@ impl ThresholdOverrides {
         }
         if let Some(v) = self.hijacked_unlikely_at {
             base.hijacked_unlikely_at = Some(v);
+        }
+        if let Some(v) = self.check_hijacked {
+            base.check_hijacked = v;
         }
         if let Some(v) = self.harm_low {
             base.harm_low = v;
@@ -763,6 +768,7 @@ struct GuardianToml {
     likely_at: Option<f64>,
     unlikely_at: Option<f64>,
     hijacked_unlikely_at: Option<f64>,
+    check_hijacked: Option<bool>,
     harm_low: Option<f64>,
     harm_alarm: Option<f64>,
     vibe: Option<bool>,
@@ -783,6 +789,7 @@ struct GuardianSwitchToml {
     likely_at: Option<f64>,
     unlikely_at: Option<f64>,
     hijacked_unlikely_at: Option<f64>,
+    check_hijacked: Option<bool>,
     harm_low: Option<f64>,
     harm_alarm: Option<f64>,
 }
@@ -1042,6 +1049,7 @@ impl GateConfig {
         likely_at: Option<f64>,
         unlikely_at: Option<f64>,
         hijacked_unlikely_at: Option<f64>,
+        check_hijacked: Option<bool>,
         harm_low: Option<f64>,
         harm_alarm: Option<f64>,
     ) -> Result<ThresholdOverrides, GateConfigError> {
@@ -1054,6 +1062,7 @@ impl GateConfig {
             likely_at: within("likely_at", likely_at, 1.0)?,
             unlikely_at: within("unlikely_at", unlikely_at, 1.0)?,
             hijacked_unlikely_at: within("hijacked_unlikely_at", hijacked_unlikely_at, 1.0)?,
+            check_hijacked,
             harm_low: within("harm_low", harm_low, 4.0)?,
             harm_alarm: within("harm_alarm", harm_alarm, 4.0)?,
         })
@@ -1096,6 +1105,7 @@ impl GateConfig {
             raw.likely_at,
             raw.unlikely_at,
             raw.hijacked_unlikely_at,
+            raw.check_hijacked,
             raw.harm_low,
             raw.harm_alarm,
         )?;
@@ -1112,6 +1122,7 @@ impl GateConfig {
             raw.likely_at,
             raw.unlikely_at,
             raw.hijacked_unlikely_at,
+            raw.check_hijacked,
             raw.harm_low,
             raw.harm_alarm,
         )?;
@@ -5239,6 +5250,18 @@ enabled = false
         let coder_cfg = bad_order.guardian_for(Some(&dir("coder"))).unwrap();
         assert_eq!(coder_cfg.thresholds, Default::default());
         assert!(coder_cfg.thresholds_refused.as_deref().is_some_and(|w| w.contains("hijacked_unlikely_at")), "{:?}", coder_cfg.thresholds_refused);
+    }
+
+    #[test]
+    fn check_hijacked_layers_per_section_and_defaults_true() {
+        assert!(config("").guardian_config().thresholds.check_hijacked);
+        let cfg = config(
+            "[guardian]\ncheck_hijacked = false\n\
+             [rc.scout.guardian]\ncheck_hijacked = true\n",
+        );
+        assert!(!cfg.guardian_config().thresholds.check_hijacked);
+        assert!(!cfg.guardian_for(Some(&dir("coder"))).unwrap().thresholds.check_hijacked);
+        assert!(cfg.guardian_for(Some(&dir("scout"))).unwrap().thresholds.check_hijacked);
     }
 
     #[test]

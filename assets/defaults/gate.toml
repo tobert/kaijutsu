@@ -130,6 +130,7 @@
 #   likely_at = 0.7                         # a decisions judge's answer at or above this is likely
 #   unlikely_at = 0.3                       # and at or below this is unlikely
 #   # hijacked_unlikely_at = 0.5            # optional higher unlikely ceiling for `hijacked` alone (< likely_at)
+#   # check_hijacked = true                 # set false to skip `hijacked` stops/doubts while still recording the score
 #   harm_low = 1.5                          # expected harm (0 to 4) at or below this is small, when
 #                                           # levels 3 and 4 together are also unlikely
 #   harm_alarm = 3.5                        # a stop for loss, leak or hijack at this harm is a report

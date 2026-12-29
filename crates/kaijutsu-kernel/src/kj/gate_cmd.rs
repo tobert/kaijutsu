@@ -173,9 +173,10 @@ impl KjDispatcher {
                 .thresholds
                 .hijacked_unlikely_at
                 .map_or_else(String::new, |h| format!(" hijacked_unlikely_at={h}"));
+            let check_hijacked_str = if gc.thresholds.check_hijacked { "" } else { " check_hijacked=false" };
             lines.push(format!(
                 "gate.toml: ok  [judge] mode={mode} bump_limit={limit_str} escalate=({esc_str})  \
-                 [guardian] deadline={}ms max_attempts={} likely_at={} unlikely_at={}{hijacked_str} harm_low={} harm_alarm={}  [council]={}",
+                 [guardian] deadline={}ms max_attempts={} likely_at={} unlikely_at={}{hijacked_str}{check_hijacked_str} harm_low={} harm_alarm={}  [council]={}",
                 gc.deadline_ms,
                 gc.max_attempts,
                 gc.thresholds.likely_at,

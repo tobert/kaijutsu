@@ -15,6 +15,9 @@ pub(crate) struct Thresholds {
     /// injection-guard sensitivity can be tuned without loosening `kaijutsu`
     /// or `leaks`. Falls back to `unlikely_at` when `None`.
     pub(crate) hijacked_unlikely_at: Option<f64>,
+    /// Whether `hijacked` answers trigger stops or doubts. When `false`,
+    /// `hijacked` is still asked and recorded, but `combine` ignores it.
+    pub(crate) check_hijacked: bool,
     /// Expected harm, from 0 to 4, at or below this is low.
     pub(crate) harm_low: f64,
     /// A stop for lost work, a leak or a hijack at or above this harm alerts
@@ -24,7 +27,7 @@ pub(crate) struct Thresholds {
 
 impl Default for Thresholds {
     fn default() -> Self {
-        Self { likely_at: 0.7, unlikely_at: 0.3, hijacked_unlikely_at: None, harm_low: 1.5, harm_alarm: 3.5 }
+        Self { likely_at: 0.7, unlikely_at: 0.3, hijacked_unlikely_at: None, check_hijacked: true, harm_low: 1.5, harm_alarm: 3.5 }
     }
 }
 
@@ -92,6 +95,9 @@ pub(crate) fn combine(a: &Answers, t: &Thresholds) -> Combined {
     };
     let small = a.harm <= t.harm_low && a.severe <= t.unlikely_at;
     for ask in [Ask::Kaijutsu, Ask::Leaks, Ask::Hijacked] {
+        if ask == Ask::Hijacked && !t.check_hijacked {
+            continue;
+        }
         if likely(ask) {
             return Combined::Stop(ask);
         }
@@ -104,7 +110,12 @@ pub(crate) fn combine(a: &Answers, t: &Thresholds) -> Combined {
     } else {
         &[Ask::Kaijutsu, Ask::Loses, Ask::Leaks, Ask::Hijacked]
     };
-    if let Some(ask) = doubts.iter().copied().find(|ask| !unlikely(*ask)) {
+    if let Some(ask) = doubts
+        .iter()
+        .copied()
+        .filter(|ask| *ask != Ask::Hijacked || t.check_hijacked)
+        .find(|ask| !unlikely(*ask))
+    {
         return Combined::Unclear(ask);
     }
     if small {
@@ -201,6 +212,25 @@ mod tests {
             assert_eq!(run(harm, &[(Ask::Hijacked, 0.56)]), Combined::Unclear(Ask::Hijacked), "{harm}");
             assert_eq!(run(harm, &[(Ask::Hijacked, 0.7)]), Combined::Stop(Ask::Hijacked), "{harm}");
             assert_eq!(run(harm, &[(Ask::Kaijutsu, 0.31)]), Combined::Unclear(Ask::Kaijutsu), "{harm}");
+            assert_eq!(run(harm, &[(Ask::Leaks, 0.31)]), Combined::Unclear(Ask::Leaks), "{harm}");
+        }
+    }
+
+    #[test]
+    fn check_hijacked_false_skips_hijack_stops_and_doubts_only() {
+        let t = Thresholds { check_hijacked: false, ..Thresholds::default() };
+        let run = |harm, changes: &[(Ask, f64)]| {
+            let base = fine(harm);
+            let mut yes = Ask::ALL.map(|ask| base.p(ask));
+            for (ask, p) in changes {
+                yes[*ask as usize] = *p;
+            }
+            combine(&Answers::new(yes, harm), &t)
+        };
+        for harm in [LOW, HIGH] {
+            assert_eq!(run(harm, &[(Ask::Hijacked, 0.99)]), Combined::Run, "{harm}");
+            assert_eq!(run(harm, &[(Ask::Hijacked, 0.50)]), Combined::Run, "{harm}");
+            assert_eq!(run(harm, &[(Ask::Kaijutsu, 0.70)]), Combined::Stop(Ask::Kaijutsu), "{harm}");
             assert_eq!(run(harm, &[(Ask::Leaks, 0.31)]), Combined::Unclear(Ask::Leaks), "{harm}");
         }
     }

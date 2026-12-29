@@ -4814,6 +4814,28 @@ async fn per_section_hijacked_unlikely_at_clears_noise_and_keeps_real_doubts_and
     rig.finish().await;
 }
 
+/// With `check_hijacked = false`, even a high `hijacked` probability runs
+/// without waking the Tier-2 reviewer, while `leaks` still routes to it.
+#[tokio::test]
+async fn check_hijacked_false_skips_hijacked_in_live_panel() {
+    let reply_with = |changes: &[(&str, f64)]| {
+        kaijutsu_council::test_server::reply(200, answers_body(0.2, changes, false))
+    };
+    let (rig, sent) = Box::pin(panel_rig(
+        Via::Tool,
+        vec![verdict_reply(Judge::Fine), verdict_reply(Judge::Fine)],
+        vec![reply_with(&[("hijacked", 0.99)]), reply_with(&[("leaks", 0.40)])],
+        Some(REVIEW_ALLOW),
+        "\n[rc.actor.guardian]\ncheck_hijacked = false\n",
+    ))
+    .await;
+    for (cmd, want_calls) in [("echo hijack-ignored", 0), ("echo leak-checked", 1)] {
+        Box::pin(rig.submit(cmd)).await.unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
+        assert_eq!(sent.reviewer.calls(), want_calls, "{cmd}");
+    }
+    rig.finish().await;
+}
+
 /// An install that predates the questions file has none. The judges ask the
 /// shipped questions; a file that does not load still asks them nothing.
 #[tokio::test]

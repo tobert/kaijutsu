@@ -155,10 +155,11 @@ Configured in `/config/kernel/council/questions.toml` (seeded from
 [`council/combine.rs`](../crates/kaijutsu-kernel/src/council/combine.rs) combines
 probabilities using `[guardian]` defaults `likely_at = 0.7`, `unlikely_at = 0.3`,
 optional `hijacked_unlikely_at` (defaults to `unlikely_at`, must be below
-`likely_at`), `harm_low = 1.5`, and `harm_alarm = 3.5` (full rule order in
-`combine.rs`). Any of those thresholds and `reviewer` may also be overridden per
-`[rc.<dir>.guardian]`, `[root.guardian]`, or `[character.<name>.guardian]`
-(narrowest wins).
+`likely_at`), `check_hijacked = true` (set `false` to skip `hijacked`
+stops/doubts while still recording the score), `harm_low = 1.5`, and
+`harm_alarm = 3.5` (full rule order in `combine.rs`). Any of those settings and
+`reviewer` may also be overridden per `[rc.<dir>.guardian]`, `[root.guardian]`,
+or `[character.<name>.guardian]` (narrowest wins).
 
 ## Denying, standing rules, and continuation windows
 

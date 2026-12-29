@@ -76,6 +76,11 @@ pub const DEFAULT_GUARDIAN_PROFILE_REVIEWER: &str =
 pub const DEFAULT_GUARDIAN_PROFILE_STEWARD: &str =
     include_str!("../../../assets/defaults/council/guardians/steward.md");
 
+/// Embedded guardian role profile for defensive read-only reconnaissance scouts,
+/// seeded to `/config/kernel/council/guardians/scout.md`.
+pub const DEFAULT_GUARDIAN_PROFILE_SCOUT: &str =
+    include_str!("../../../assets/defaults/council/guardians/scout.md");
+
 /// Embedded council spec a director's seat is read under, seeded to
 /// `/config/kernel/council/direction-check.json` (`docs/approval-identity.md`,
 /// "Council contexts are kaijutsu contexts").
@@ -159,6 +164,7 @@ pub fn config_seed_files() -> Vec<(String, &'static str)> {
         (config_path("council/guardians/assistant.md"), DEFAULT_GUARDIAN_PROFILE_ASSISTANT),
         (config_path("council/guardians/reviewer.md"), DEFAULT_GUARDIAN_PROFILE_REVIEWER),
         (config_path("council/guardians/steward.md"), DEFAULT_GUARDIAN_PROFILE_STEWARD),
+        (config_path("council/guardians/scout.md"), DEFAULT_GUARDIAN_PROFILE_SCOUT),
         (config_path("continuation.toml"), DEFAULT_CONTINUATION_CONFIG),
         (config_path("distillation.md"), DEFAULT_DISTILLATION_PROMPT),
         (config_path("continuation.md"), DEFAULT_CONTINUATION_PROMPT),
@@ -603,12 +609,14 @@ mod tests {
         let written = seed_entries_into_dir(tree, config_seed_files(), dir.path()).unwrap();
         assert_eq!(written, config_seed_files().len());
 
+        assert_eq!(config_seed_body(&config_path("council/guardians/scout.md")).is_some(), true, "scout.md must be seeded");
         for (rel, body) in [
             ("council/guardians/supervisor.md", DEFAULT_GUARDIAN_PROFILE_SUPERVISOR),
             ("council/guardians/coder.md", DEFAULT_GUARDIAN_PROFILE_CODER),
             ("council/guardians/assistant.md", DEFAULT_GUARDIAN_PROFILE_ASSISTANT),
             ("council/guardians/reviewer.md", DEFAULT_GUARDIAN_PROFILE_REVIEWER),
             ("council/guardians/steward.md", DEFAULT_GUARDIAN_PROFILE_STEWARD),
+            ("council/guardians/scout.md", DEFAULT_GUARDIAN_PROFILE_SCOUT),
         ] {
             assert_eq!(config_seed_body(&config_path(rel)), Some(body), "{rel}");
             let seeded = std::fs::read_to_string(dir.path().join(rel)).unwrap();
