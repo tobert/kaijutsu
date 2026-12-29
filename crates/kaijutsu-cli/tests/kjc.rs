@@ -8,6 +8,15 @@ use kaijutsu_server::{SshServer, SshServerConfig};
 /// A kernel serving on a loopback port for the life of the test process.
 fn start_kernel(key_path: &Path) -> u16 {
     let config = SshServerConfig::ephemeral(0);
+    let rc = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+    for (name, body) in [
+        ("kjc", include_str!("../../../assets/defaults/authority/mcp.toml")),
+        ("worker", include_str!("../../../assets/defaults/authority/coder.toml")),
+    ] {
+        let dir = rc.join(name);
+        std::fs::create_dir_all(&dir).expect("create test authority dir");
+        std::fs::write(dir.join("authority.toml"), body).expect("seed test authority.toml");
+    }
     config.root_key().write_openssh_file(key_path, Default::default()).expect("write the root key");
     let (port_tx, port_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

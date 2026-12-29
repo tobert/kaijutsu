@@ -328,17 +328,14 @@ fn an_unknown_or_specialized_key_on_the_owners_principal_is_refused_everywhere()
         let before = rig.footprint(assist, &[&ask]);
         for who in ["unknown", "mcp"] {
             let handle = rig.session(who).await;
-            let console_refused = |err: AssistCallError, op: &str| match err {
-                AssistCallError::Rpc(e) => assert!(
-                    e.to_string().contains("kaijutsu-console"),
-                    "{who}: {op}: expected kaijutsu-console handshake refusal, got {e:?}"
-                ),
-                other => panic!("{who}: {op}: expected kaijutsu-console refusal, got {other:?}"),
-            };
-            console_refused(handle.console_assist_status(rig.console).await.unwrap_err(), "status");
-            console_refused(handle.console_assist_submit(rig.console, "make a helper").await.unwrap_err(), "submit");
-            console_refused(handle.console_assist_decide(&ask, true).await.unwrap_err(), "decide");
-            console_refused(handle.console_assist_stop(rig.console).await.unwrap_err(), "stop");
+            assert_eq!(
+                handle.console_assist_status(rig.console).await.unwrap(),
+                AssistState::Unavailable(Refusal::NotUserKey),
+                "{who}: status"
+            );
+            assert_eq!(refused(handle.console_assist_submit(rig.console, "make a helper").await), Refusal::NotUserKey);
+            assert_eq!(refused(handle.console_assist_decide(&ask, true).await), Refusal::NotUserKey);
+            assert_eq!(refused(handle.console_assist_stop(rig.console).await), Refusal::NotUserKey);
         }
         rig.settle(assist).await;
         assert_eq!(rig.footprint(assist, &[&ask]), before, "a refused call touched the assist");
@@ -356,17 +353,14 @@ fn a_user_key_on_another_principal_is_not_the_owner() {
         let ask = rig.proposal(assist, "scribe").await;
         let before = rig.footprint(assist, &[&ask]);
         let bob = rig.session("bob").await;
-        let console_refused = |err: AssistCallError, op: &str| match err {
-            AssistCallError::Rpc(e) => assert!(
-                e.to_string().contains("kaijutsu-console"),
-                "bob: {op}: expected kaijutsu-console handshake refusal, got {e:?}"
-            ),
-            other => panic!("bob: {op}: expected kaijutsu-console refusal, got {other:?}"),
-        };
-        console_refused(bob.console_assist_status(rig.console).await.unwrap_err(), "status");
-        console_refused(bob.console_assist_submit(rig.console, "hi").await.unwrap_err(), "submit");
-        console_refused(bob.console_assist_decide(&ask, true).await.unwrap_err(), "decide");
-        console_refused(bob.console_assist_stop(rig.console).await.unwrap_err(), "stop");
+        assert_eq!(
+            bob.console_assist_status(rig.console).await.unwrap(),
+            AssistState::Unavailable(Refusal::NotUserKey),
+            "bob: status"
+        );
+        assert_eq!(refused(bob.console_assist_submit(rig.console, "hi").await), Refusal::NotUserKey);
+        assert_eq!(refused(bob.console_assist_decide(&ask, true).await), Refusal::NotUserKey);
+        assert_eq!(refused(bob.console_assist_stop(rig.console).await), Refusal::NotUserKey);
         assert_eq!(rig.footprint(assist, &[&ask]), before);
         assert_eq!(rig.live_contexts_labeled("scribe"), 0);
     });
@@ -2863,10 +2857,12 @@ mod input_authority {
                     let path = entry.unwrap().path();
                     if path.is_dir() {
                         mentions(&path, found);
-                    } else if path.extension().is_some_and(|ext| ext == "rs")
-                        && std::fs::read_to_string(&path).unwrap().contains("register_host_admin_session(")
-                    {
-                        found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                    } else if path.extension().is_some_and(|ext| ext == "rs") {
+                        let body = std::fs::read_to_string(&path).unwrap();
+                        let prod = body.split("\n#[cfg(test)]").next().unwrap_or(&body);
+                        if prod.contains("register_host_admin_session(") {
+                            found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                        }
                     }
                 }
             }

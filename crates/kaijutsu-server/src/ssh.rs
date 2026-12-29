@@ -1310,9 +1310,19 @@ async fn verify_live_subsystem_access(
             }
             let db = auth_db.clone();
             let fp = fingerprint.to_owned();
-            tokio::task::spawn_blocking(move || db.lock().enrolled_owner(&fp, principal))
+            let enrolled = tokio::task::spawn_blocking(move || db.lock().enrolled_owner(&fp, principal))
                 .await
-                .is_ok_and(|res| matches!(res, Ok(Some(_))))
+                .is_ok_and(|res| matches!(res, Ok(Some(_))));
+            if enrolled {
+                return true;
+            }
+            if role == KeyRole::Device {
+                let kdb = kernel_db.clone();
+                return tokio::task::spawn_blocking(move || kdb.lock().is_live_person(principal))
+                    .await
+                    .is_ok_and(|res| matches!(res, Ok(true)));
+            }
+            false
         }
         SSH_AUDIO_SUBSYSTEM => {
             if !matches!(role, KeyRole::Audio | KeyRole::User) {

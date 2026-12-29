@@ -2243,9 +2243,11 @@ mod lifetime_tests {
         use super::super::completion_notice::{self, Source};
         for mode in ["live-retry", "live-message-retry", "restart-before-pair"] {
             let dispatcher = Arc::new(test_dispatcher_persistent().await);
-            dispatcher.set_self_arc();
             let kernel = dispatcher.kernel();
-            if mode.starts_with("live-") { kernel.broker().set_kj_dispatcher(&dispatcher).await; }
+            if mode.starts_with("live-") {
+                dispatcher.set_self_arc();
+                kernel.broker().set_kj_dispatcher(&dispatcher).await;
+            }
             let dir = tempfile::tempdir().unwrap();
             kernel.mount("/notice-probe", crate::vfs::LocalBackend::new(dir.path())).await;
             let source = "echo once >> /notice-probe/count; cat /notice-probe/count";
@@ -3684,9 +3686,9 @@ mod resumed_outcome_log_tests {
         use approval_ledger::{ask::create_ask, decide::{Answerer, DecideInput, decide}, types::{NewAsk, Origin}};
 
         let dispatcher = Arc::new(test_dispatcher_persistent().await);
-        dispatcher.set_self_arc();
         let kernel = dispatcher.kernel();
         if wire_shell {
+            dispatcher.set_self_arc();
             kernel.broker().set_kj_dispatcher(&dispatcher).await;
         } else {
             assert!(kernel.broker().kj_dispatcher().await.is_none());

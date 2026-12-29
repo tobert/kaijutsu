@@ -194,6 +194,37 @@ fn a_database_without_dismissal_records_gains_an_empty_table_and_a_drift_lookup_
     }
 }
 
+#[test]
+fn a_database_without_wave_tables_gains_them_empty_and_preserves_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    load(&path, FLOOR);
+    let raw = Connection::open(&path).unwrap();
+    let expected = kept(&raw);
+    raw.execute_batch(
+        "DROP TABLE isolated_contexts;
+         DROP TABLE artifact_origins;
+         DROP TABLE artifact_grants;
+         DROP TABLE artifact_pins;
+         DROP TABLE artifact_revisions;
+         DROP TABLE artifacts;
+         DROP TABLE artifact_collection_grants;
+         DROP TABLE cas_reads_hourly;
+         DROP TABLE agent_session_lru;
+         DROP TABLE approval_admissions;
+         DROP INDEX idx_cas_reads_read_at;",
+    )
+    .unwrap();
+    drop(raw);
+    drop(KernelDb::open(&path).unwrap());
+    let after = Connection::open(&path).unwrap();
+    assert_eq!(kept(&after), expected);
+    for t in ["isolated_contexts", "artifacts", "artifact_revisions", "cas_reads_hourly"] {
+        let count: i64 = after.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "{t} should start empty");
+    }
+}
+
 /// Changes to `floor.sql` that put it below the floor, and why each is.
 const BELOW: &[(&str, &str)] = &[
     (include_str!("below/missing_marker.sql"), "the floor marker schema-floor-v1 is missing"),

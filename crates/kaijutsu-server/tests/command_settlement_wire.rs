@@ -149,6 +149,8 @@ fn a_human_shell_command_is_performed_by_the_connected_human_not_the_context_per
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = kaijutsu_server::SshServerConfig::ephemeral(addr.port());
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        seed_authority_in(&rc_root, "distinct-performer", "actor");
         register_root_key(addr, config.root_key());
         let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
         let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();

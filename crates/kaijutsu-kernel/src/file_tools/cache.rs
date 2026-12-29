@@ -1960,7 +1960,7 @@ mod tests {
             .expect_err("a document with no blocks cannot be served");
         let msg = err.to_string();
         assert!(
-            msg.contains("holds no content") && msg.contains("Restarting the kernel"),
+            msg.contains("holds no content") && msg.contains("kaijutsu-server cleanup-storage"),
             "must name what clears it, got: {msg}"
         );
 

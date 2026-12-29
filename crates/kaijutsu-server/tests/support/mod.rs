@@ -14,3 +14,13 @@ pub fn init_root(data_dir: &std::path::Path, name: &str) -> kaijutsu_types::Prin
     }).unwrap();
     principal_id
 }
+
+/// Seed host-only `rc/<name>/authority.toml` from the shipped `person` template.
+#[allow(dead_code)] // Shared helper: not every test binary that compiles `support` uses it.
+pub fn seed_root_authority(mounts: &kaijutsu_server::config_mounts::ConfigMounts, name: &str) {
+    let rc_root = mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+    let person = kaijutsu_kernel::authority_seed::authority_template("person")
+        .expect("shipped person authority template");
+    kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, person)
+        .expect("seed root authority.toml");
+}

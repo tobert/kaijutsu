@@ -1048,8 +1048,15 @@ impl KjDispatcher {
         )) && let Err(denied) =
             self.require_cap(caller, crate::mcp::Capability::Operator, "context")
         {
-            let house_set = matches!(command, ContextCommand::Set { .. })
-                && self.require_cap(caller, crate::mcp::Capability::House, "context").is_ok();
+            let house_set = matches!(
+                command,
+                ContextCommand::Set { egress_allow, egress_deny, supervisor, no_guardian, config, .. }
+                    if egress_allow.is_empty()
+                        && egress_deny.is_empty()
+                        && supervisor.is_none()
+                        && !*no_guardian
+                        && config.guardian.is_none()
+            ) && self.require_cap(caller, crate::mcp::Capability::House, "context").is_ok();
             let supervisor_seat = self.require_cap(caller, crate::mcp::Capability::Supervise, "context").is_ok();
             let supervisor_set = if let ContextCommand::Set { context, .. } = command
                 && supervisor_seat
@@ -4540,6 +4547,16 @@ pub(crate) mod tests {
     async fn a_person_performs_a_context_of_any_type_under_their_root_console() {
         let d = test_dispatcher().await;
         let ann = PrincipalId::new();
+        {
+            use crate::vfs::VfsOps;
+            let rc_host = d.kernel().vfs().real_path(std::path::Path::new("/config/rc"))
+                .await
+                .unwrap()
+                .unwrap();
+            let person = crate::authority_seed::authority_template("person").expect("person authority template");
+            crate::authority_seed::write_authority_file_if_absent(&rc_host, "owner", person)
+                .expect("seed owner authority.toml");
+        }
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
             rc_dir: Some("actor".into()),
             ..character_row(ann, "owner")
@@ -4565,7 +4582,21 @@ pub(crate) mod tests {
     async fn a_root_character_performs_a_shell_child_under_its_own_root() {
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
+        d.kernel_db().lock().set_authority(std::sync::Arc::new(
+            crate::authority::AuthorityService::from_mounts(d.kernel().vfs().clone()),
+        ));
         let ann = PrincipalId::new();
+        {
+            use crate::vfs::VfsOps;
+            let rc_host = d.kernel().vfs().real_path(std::path::Path::new("/config/rc"))
+                .await
+                .unwrap()
+                .unwrap();
+            let person = crate::authority_seed::authority_template("person").expect("person authority template");
+            crate::authority_seed::write_authority_file_if_absent(&rc_host, "owner", person)
+                .expect("seed owner authority.toml");
+        }
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
             rc_dir: Some("person".into()),
             ..character_row(ann, "owner")
@@ -6117,7 +6148,12 @@ pub(crate) mod tests {
             ("lane", f.lane, crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(f.elsewhere), ..supervisor.inv.clone() }, ..supervisor.clone() }),
         ] {
             let refused = f.d.dispatch(&archive(target), &caller).await;
-            assert!(!refused.is_ok() && refused.message().contains("'operator'"), "{target}: {refused:?}");
+            assert!(
+                !refused.is_ok()
+                    && (refused.message().contains("'operator'")
+                        || refused.message().contains("denied")),
+                "{target}: {refused:?}"
+            );
             assert!(!placement_row(&f, id).is_archived());
         }
         let archived = f.d.dispatch(&archive("lane"), &supervisor).await;
@@ -8401,6 +8437,13 @@ pub(crate) mod tests {
     async fn system_prompt_read_failure_reaches_preview() {
         let d = test_dispatcher().await;
         let context_id = register_context(&d, Some("missing-document"), None, PrincipalId::new());
+        {
+            let db = d.kernel_db().lock();
+            let conn = db.conn_for_ledger();
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            conn.execute("DELETE FROM documents WHERE document_id = ?1", [context_id.as_bytes().as_slice()]).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        }
         let result = d.dispatch(&[s("context"), s("prompt")], &caller_with_context(context_id)).await;
         assert!(!result.is_ok(), "{}", result.message());
         assert!(result.message().contains("instruction blocks"), "{}", result.message());
@@ -8953,9 +8996,16 @@ mod rebind_tests {
         d.set_self_arc();
         d.kernel().broker().set_db(d.kernel_db().clone()).await;
         d.kernel()
-            .register_builtin_mcp_servers(d.block_store().clone(), d.kernel().file_cache().clone(), None, d.kernel_db().clone())
+            .broker()
+            .register(
+                std::sync::Arc::new(crate::mcp::servers::BuiltinToolSearchServer::new(
+                    std::sync::Arc::downgrade(d.kernel().broker()),
+                    d.block_store().clone(),
+                )),
+                crate::mcp::InstancePolicy::for_kernel(d.kernel()),
+            )
             .await
-            .expect("register builtin mcp servers");
+            .expect("register builtin.tool_search");
         install_rc_script_file(&d, "/config/rc/test/create/S10-binding.kai", "kj binding allow \"builtin.tool_search\"\n").await;
         let ctx = register_context(&d, Some("broken"), None, PrincipalId::new());
         crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "test");

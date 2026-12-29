@@ -219,8 +219,17 @@ pub async fn run_pump(
             incoming = feed_rx.recv() => match incoming {
                 Some(FeedEvent::Changed(delivery)) => {
                     for change in delivery.changes() {
-                        if let ContextChange::BlockDeleted { block_id } = change {
-                            text_poll.note_block_deleted(block_id);
+                        match change {
+                            ContextChange::BlockDeleted { block_id } => {
+                                text_poll.note_block_deleted(block_id);
+                            }
+                            ContextChange::TextReplaced { block_id, .. } => {
+                                text_poll.note_text_replaced(block_id);
+                            }
+                            ContextChange::BlockInserted { block, .. } => {
+                                text_poll.note_block_inserted(block);
+                            }
+                            _ => {}
                         }
                     }
                     apply_delivery(&session, &session_id, &cx, &mut mirror, delivery);

@@ -900,7 +900,7 @@ CREATE TABLE council_decisions (
     bump_flavor       TEXT,
     seat_bump         TEXT,
     created_at        INTEGER NOT NULL
-        DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+        DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)), advisory INTEGER NOT NULL DEFAULT 0,
     CHECK ((outcome = 'miss') = (miss_cause IS NOT NULL)),
     CHECK (
         (allow_at IS NULL) = (mass_floor IS NULL)
@@ -1642,8 +1642,8 @@ INSERT INTO council_assessments VALUES(X'01010101010101010101010101010101', 'ver
 INSERT INTO council_assessments VALUES(X'02020202020202020202020202020202', 'verdict-2', 'risk_level-2', 'user_authorization-2', 'rationale-2');
 INSERT INTO council_control_text VALUES(X'01010101010101010101010101010101', 1, 'location-1', 'token-1');
 INSERT INTO council_control_text VALUES(X'02020202020202020202020202020202', 2, 'location-2', 'token-2');
-INSERT INTO council_decisions VALUES(X'01010101010101010101010101010101', 'request_id-1', X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'submission_digest-1', 'spec_id-1', 'spec_name-1', 'server_model-1', 'weight_hash-1', 'tokenizer_hash-1', 'template-1', 'engine-1', 'pool_method-1', 'pool_weights-1', 0.5, 0.5, 1, 1, 'outcome-1', 'miss_cause-1', 1, 0.5, 1, 1, 1, 'house_rules_head-1', 'bump_flavor-1', 'seat_bump-1', 1);
-INSERT INTO council_decisions VALUES(X'02020202020202020202020202020202', 'request_id-2', X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'submission_digest-2', 'spec_id-2', 'spec_name-2', 'server_model-2', 'weight_hash-2', 'tokenizer_hash-2', 'template-2', 'engine-2', 'pool_method-2', 'pool_weights-2', 0.5, 0.5, 2, 2, 'outcome-2', 'miss_cause-2', 2, 0.5, 2, 2, 2, 'house_rules_head-2', 'bump_flavor-2', 'seat_bump-2', 2);
+INSERT INTO council_decisions VALUES(X'01010101010101010101010101010101', 'request_id-1', X'01010101010101010101010101010101', X'01010101010101010101010101010101', 'submission_digest-1', 'spec_id-1', 'spec_name-1', 'server_model-1', 'weight_hash-1', 'tokenizer_hash-1', 'template-1', 'engine-1', 'pool_method-1', 'pool_weights-1', 0.5, 0.5, 1, 1, 'outcome-1', 'miss_cause-1', 1, 0.5, 1, 1, 1, 'house_rules_head-1', 'bump_flavor-1', 'seat_bump-1', 1, 0);
+INSERT INTO council_decisions VALUES(X'02020202020202020202020202020202', 'request_id-2', X'02020202020202020202020202020202', X'02020202020202020202020202020202', 'submission_digest-2', 'spec_id-2', 'spec_name-2', 'server_model-2', 'weight_hash-2', 'tokenizer_hash-2', 'template-2', 'engine-2', 'pool_method-2', 'pool_weights-2', 0.5, 0.5, 2, 2, 'outcome-2', 'miss_cause-2', 2, 0.5, 2, 2, 2, 'house_rules_head-2', 'bump_flavor-2', 'seat_bump-2', 2, 0);
 INSERT INTO council_described VALUES(X'01010101010101010101010101010101', 1, 'question_id-1', 'body-1');
 INSERT INTO council_described VALUES(X'02020202020202020202020202020202', 2, 'question_id-2', 'body-2');
 INSERT INTO council_evidence VALUES(X'01010101010101010101010101010101', 'system_hash-1', 'prompt_hash-1', 'reply_hash-1', 'served_model-1');
@@ -2018,5 +2018,144 @@ CREATE TRIGGER tool_prices_no_delete BEFORE DELETE ON tool_prices
 BEGIN SELECT RAISE(ABORT, 'tool_prices is append-only: insert a later price instead'); END;
 CREATE TRIGGER tool_prices_no_update BEFORE UPDATE ON tool_prices
 BEGIN SELECT RAISE(ABORT, 'tool_prices is append-only: insert a later price instead'); END;
+CREATE TABLE agent_session_lru (
+    enrolled_principal BLOB NOT NULL,
+    owner_id           BLOB NOT NULL,
+    agent              TEXT NOT NULL CHECK (agent != ''),
+    session_key        TEXT NOT NULL CHECK (session_key != ''),
+    context_id         BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
+    created_at         INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    last_used_at       INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (enrolled_principal, owner_id, agent, session_key)
+);
+CREATE TABLE approval_admissions (
+    request_id      TEXT PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,
+    admission_kind  TEXT NOT NULL CHECK (admission_kind IN ('owner_user_key', 'own_context', 'enrolled_key', 'kernel_model')),
+    principal_id    BLOB NOT NULL,
+    performer_id    BLOB,
+    key_fingerprint TEXT,
+    owner_id        BLOB,
+    context_id      BLOB NOT NULL,
+    action_kind     TEXT NOT NULL,
+    provider_id     TEXT NOT NULL DEFAULT '',
+    recorded_at     INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
+);
+CREATE TABLE artifact_collection_grants (
+    collection_name TEXT NOT NULL CHECK (collection_name != ''),
+    principal_id    BLOB NOT NULL,
+    granted_by      BLOB NOT NULL,
+    granted_at      INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (collection_name, principal_id)
+);
+CREATE TABLE artifact_grants (
+    grant_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_id    TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    mode           TEXT NOT NULL CHECK (mode IN ('this_revision', 'follow')),
+    granted_at_rev INTEGER NOT NULL CHECK (granted_at_rev >= 1),
+    scope_preset   TEXT NOT NULL CHECK (scope_preset IN ('context', 'supervisor_tree', 'track', 'collection', 'house')),
+    scope_target   TEXT NOT NULL DEFAULT '',
+    granted_by     BLOB NOT NULL,
+    granted_at     INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    revoked_at     INTEGER,
+    revoked_by     BLOB
+);
+CREATE TABLE artifact_origins (
+    artifact_id   TEXT NOT NULL,
+    rev           INTEGER NOT NULL,
+    actor_id      BLOB NOT NULL,
+    requester_id  BLOB NOT NULL,
+    context_id    BLOB,
+    block_key     TEXT,
+    turn_id       TEXT,
+    tool_call_key TEXT,
+    source_kind   TEXT NOT NULL CHECK (source_kind IN ('put', 'update', 'restore', 'import', 'kaishd')),
+    source_path   TEXT,
+    created_at    INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (artifact_id, rev),
+    FOREIGN KEY (artifact_id, rev) REFERENCES artifact_revisions(artifact_id, rev) ON DELETE CASCADE
+);
+CREATE TABLE artifact_pins (
+    pin_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    rev         INTEGER CHECK (rev IS NULL OR rev >= 1),
+    pin_kind    TEXT NOT NULL CHECK (pin_kind IN ('keep', 'ask', 'evidence')),
+    reason      TEXT,
+    ask_id      TEXT,
+    pinned_by   BLOB NOT NULL,
+    pinned_at   INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    expires_at  INTEGER,
+    released_at INTEGER,
+    released_by BLOB
+);
+CREATE TABLE artifact_revisions (
+    artifact_id       TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE CASCADE,
+    rev               INTEGER NOT NULL CHECK (rev >= 1),
+    content_hash      TEXT NOT NULL CHECK (content_hash != ''),
+    mime_type         TEXT NOT NULL CHECK (mime_type != ''),
+    size_bytes        INTEGER NOT NULL CHECK (size_bytes >= 0),
+    note              TEXT,
+    base_rev          INTEGER CHECK (base_rev IS NULL OR base_rev >= 1),
+    restored_from_rev INTEGER CHECK (restored_from_rev IS NULL OR restored_from_rev >= 1),
+    request_key       TEXT,
+    created_by        BLOB NOT NULL,
+    created_context   BLOB,
+    created_at        INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (artifact_id, rev)
+);
+CREATE TABLE artifacts (
+    artifact_id     TEXT PRIMARY KEY CHECK (artifact_id != ''),
+    subject         TEXT NOT NULL CHECK (subject != ''),
+    filename        TEXT,
+    retention_class TEXT NOT NULL DEFAULT 'session_work'
+                    CHECK (retention_class IN ('ephemeral_spill', 'session_work', 'pinned_evidence', 'library')),
+    owner_principal BLOB NOT NULL,
+    owner_context   BLOB,
+    current_rev     INTEGER NOT NULL DEFAULT 0 CHECK (current_rev >= 0),
+    created_at      INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    updated_at      INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
+);
+CREATE TABLE cas_reads_hourly (
+    hour_start_ms INTEGER NOT NULL,
+    performer     BLOB NOT NULL,
+    route         TEXT NOT NULL CHECK (route != ''),
+    allowed       INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    read_count    INTEGER NOT NULL CHECK (read_count >= 1),
+    PRIMARY KEY (hour_start_ms, performer, route, allowed)
+) WITHOUT ROWID;
+CREATE TABLE isolated_contexts (
+    context_id BLOB PRIMARY KEY REFERENCES contexts(context_id) ON DELETE CASCADE,
+    owner_id   BLOB NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
+);
+CREATE INDEX idx_agent_session_lru_recent
+    ON agent_session_lru(enrolled_principal, owner_id, last_used_at ASC);
+CREATE INDEX idx_artifact_grants_artifact
+    ON artifact_grants(artifact_id) WHERE revoked_at IS NULL;
+CREATE INDEX idx_artifact_grants_scope
+    ON artifact_grants(scope_preset, scope_target) WHERE revoked_at IS NULL;
+CREATE INDEX idx_artifact_pins_active
+    ON artifact_pins(artifact_id) WHERE released_at IS NULL;
+CREATE INDEX idx_artifact_revisions_hash
+    ON artifact_revisions(content_hash);
+CREATE UNIQUE INDEX idx_artifact_revisions_idempotency
+    ON artifact_revisions(artifact_id, created_by, request_key)
+    WHERE request_key IS NOT NULL;
+CREATE INDEX idx_artifacts_owner_context
+    ON artifacts(owner_context) WHERE owner_context IS NOT NULL;
+CREATE INDEX idx_artifacts_owner_principal
+    ON artifacts(owner_principal);
+CREATE INDEX idx_cas_reads_read_at ON cas_reads(read_at);
+CREATE TRIGGER council_decisions_advisory_check_insert
+         BEFORE INSERT ON council_decisions
+         WHEN NEW.advisory NOT IN (0, 1)
+         BEGIN
+             SELECT RAISE(ABORT, 'council_decisions.advisory must be 0 or 1');
+         END;
+CREATE TRIGGER council_decisions_advisory_check_update
+         BEFORE UPDATE OF advisory ON council_decisions
+         WHEN NEW.advisory NOT IN (0, 1)
+         BEGIN
+             SELECT RAISE(ABORT, 'council_decisions.advisory must be 0 or 1');
+         END;
 PRAGMA ignore_check_constraints = OFF;
 PRAGMA foreign_keys = ON;

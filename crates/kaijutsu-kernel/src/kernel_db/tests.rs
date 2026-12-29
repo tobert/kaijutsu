@@ -89,12 +89,26 @@ fn checkpoint_truncates_wal() {
     })
     .unwrap();
 
-    // 200 × 4 KiB ops ≈ 800 KiB — grows the WAL but stays under SQLite's
+    // 200 × 4 KiB blocks ≈ 800 KiB — grows the WAL but stays under SQLite's
     // 1000-page (~4 MiB) auto-checkpoint, so the WAL is non-empty and
     // un-truncated when we reach the manual checkpoint below.
-    let payload = vec![0xABu8; 4096];
-    for seq in 1..=200 {
-        db.append_op(doc, seq, &payload).unwrap();
+    let payload = "x".repeat(4096);
+    let author = PrincipalId::system();
+    for seq in 1..=200i64 {
+        let key = format!("a{seq:04}");
+        db.conn_for_ledger()
+            .execute(
+                "INSERT INTO blocks (document_id, principal_id, seq, order_key, kind, role, status, content_type, created_at, updated_at, char_len, task_status) \
+                 VALUES (?1, ?2, ?3, ?4, 'text', 'user', 2, 'plain', ?5, ?5, ?6, '')",
+                rusqlite::params![doc.as_bytes().as_slice(), author.as_bytes().as_slice(), seq, key, now_millis(), payload.len() as i64],
+            )
+            .unwrap();
+        db.conn_for_ledger()
+            .execute(
+                "INSERT INTO block_chunks (document_id, principal_id, seq, chunk_no, body) VALUES (?1, ?2, ?3, 0, ?4)",
+                rusqlite::params![doc.as_bytes().as_slice(), author.as_bytes().as_slice(), seq, &payload],
+            )
+            .unwrap();
     }
 
     let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);

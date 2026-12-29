@@ -2853,7 +2853,7 @@ async fn music_authorities_from_the_file_are_discovered_in_kj_help_body() {
         let help = rig.d.dispatch(&[s("help")], &caller).await;
         let listed = help_verbs(help.message());
         assert!(!listed.is_empty(), "{label}: no verbs parsed from help:\n{}", help.message());
-        for (verb, visible) in [("audio", true), ("midi", midi), ("play", false), ("transport", false), ("binding", false)] {
+        for (verb, visible) in [("audio", true), ("midi", midi), ("play", false), ("transport", true), ("binding", false)] {
             assert_eq!(listed.iter().any(|v| v == verb), visible, "{label}: {verb} in {listed:?}");
         }
     }
@@ -2985,17 +2985,18 @@ async fn music_broker_shell_matrix_allow_deny_body() {
         assert!(!listed.is_empty(), "{label}: no verbs parsed from shell help:\n{out}");
         assert_eq!(listed.iter().any(|v| v == "audio"), audio, "{label}: audio in {listed:?}");
         assert_eq!(listed.iter().any(|v| v == "midi"), midi, "{label}: midi in {listed:?}");
-        for sibling in ["play", "transport", "binding"] {
+        for sibling in ["play", "binding"] {
             assert!(
                 !listed.iter().any(|v| v == sibling),
                 "{label}: sibling {sibling} leaked into shell help: {listed:?}"
             );
         }
+        assert!(listed.iter().any(|v| v == "transport"), "{label}: read-only transport list/work is open in {listed:?}");
         for (verb, allowed) in [
             ("audio", audio),
             ("midi", midi),
             ("play", false),
-            ("transport", false),
+            ("transport", true),
             ("binding", false),
         ] {
             let (is_error, out) = run_shell_kj(&rig, ctx, actor, &format!("kj {verb} --help")).await;
@@ -3036,12 +3037,12 @@ async fn music_broker_shell_matrix_allow_deny_body() {
     let (is_error, out) = run_shell_kj(&rig, renderer, rig.performer, "kj audio render not-a-hash").await;
     assert!(is_error, "render: invalid hash is refused: {out}");
     assert!(out.contains("invalid hash"), "render: invalid hash reaches the validator: {out}");
-    assert!(!out.contains("lacks the 'render' capability"), "render: capability admitted: {out}");
+    assert!(!out.contains("lacks the 'house or render' capability"), "render: capability admitted: {out}");
 
     // listener render is a missing-grant refusal before validation.
     let (is_error, out) = run_shell_kj(&rig, listener, rig.performer, "kj audio render not-a-hash").await;
     assert!(is_error, "listener render should be refused: {out}");
-    assert!(out.contains("lacks the 'render' capability"), "listener render names the missing grant: {out}");
+    assert!(out.contains("lacks the 'house or render' capability"), "listener render names the missing grant: {out}");
     assert!(!out.contains("invalid hash"), "listener render denied before the validator: {out}");
 
     // Sibling house-only verbs are refused before touching a file or device.

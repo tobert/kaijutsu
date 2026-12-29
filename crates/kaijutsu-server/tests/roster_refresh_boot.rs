@@ -30,10 +30,12 @@ use std::time::Duration;
 async fn boot_refreshes_the_roster_without_a_reader() {
     let tmp = tempfile::tempdir().unwrap();
 
+    let mounts = kaijutsu_server::config_mounts::ConfigMounts::new(tmp.path().join("config"));
     support::init_root(tmp.path(), "tester");
+    support::seed_root_authority(&mounts, "tester");
     let shared = kaijutsu_server::rpc::create_shared_kernel(
         None,
-        &kaijutsu_server::config_mounts::ConfigMounts::new(tmp.path().join("config")),
+        &mounts,
         Some(tmp.path()),
         &[],
         &[],
@@ -69,10 +71,12 @@ async fn boot_refreshes_the_roster_without_a_reader() {
 async fn dropping_the_shared_kernel_cancels_the_refresh_loop() {
     let tmp = tempfile::tempdir().unwrap();
 
+    let mounts = kaijutsu_server::config_mounts::ConfigMounts::new(tmp.path().join("config"));
     support::init_root(tmp.path(), "tester");
+    support::seed_root_authority(&mounts, "tester");
     let shared = kaijutsu_server::rpc::create_shared_kernel(
         None,
-        &kaijutsu_server::config_mounts::ConfigMounts::new(tmp.path().join("config")),
+        &mounts,
         Some(tmp.path()),
         &[],
         &[],

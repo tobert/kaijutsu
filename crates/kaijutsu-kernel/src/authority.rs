@@ -246,7 +246,11 @@ impl AuthorityService {
 
     /// A service resolving the rc root through the kernel's mount table.
     pub fn from_mounts(mounts: Arc<crate::vfs::MountTable>) -> Self {
-        Self::new(move || mounts.resolve_real_path_sync(Path::new(kaijutsu_types::paths::RC_ROOT)))
+        let weak = Arc::downgrade(&mounts);
+        Self::new(move || {
+            weak.upgrade()?
+                .resolve_real_path_sync(Path::new(kaijutsu_types::paths::RC_ROOT))
+        })
     }
 
     fn rc_root(&self) -> Option<&Path> {

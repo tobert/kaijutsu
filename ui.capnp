@@ -689,7 +689,9 @@ enum SubscriptionEndReason {
 # OWN sequence, because a missed beat is missed on purpose and must not look
 # like a hole in the block stream.
 interface BlockEvents {
-  # Next free ordinal: 10. Audio/MIDI callbacks moved to `audio.capnp`.
+  # Next free ordinal: 12. Rig-only MIDI `exchange` lives on `audio.capnp`;
+  # `onRenderCue` / `onBeatSync` stay here as read-only passive timing output
+  # gated on `may_read` without enrolling callers in `MidiExchangeRegistry`.
 
   onBlockInserted @0 (contextId :Data, block :BlockSnapshot, afterId :Common.BlockId, hasAfterId :Bool, subSeq :UInt64);
   onBlockDeleted @1 (contextId :Data, blockId :Common.BlockId, subSeq :UInt64);
@@ -729,6 +731,11 @@ interface BlockEvents {
   # - `capacity` — the queue depth that was exceeded, for the operator.
   onSubscriptionTerminated @9 (reason :SubscriptionEndReason, topic :Text,
                                 delivered :UInt64, capacity :UInt64);
+
+  # Passive read-only musical-time lane (gated on `may_read`; does NOT enroll
+  # callers in `MidiExchangeRegistry` or grant rig authority).
+  onRenderCue @10 (contextId :Data, cue :Common.RenderCue, subSeq :UInt64);
+  onBeatSync @11 (contextId :Data, beatRef :Common.BeatRef, subSeq :UInt64);
 }
 
 # ============================================================================

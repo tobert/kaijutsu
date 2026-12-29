@@ -1465,6 +1465,8 @@ mod tests {
         d.kernel_db().lock().in_transaction(|tx| tx.start_actor_instance(worker)).unwrap();
         // Reserve before the worker's document is resident. No drift can land yet.
         assert!(!d.block_store().contains(worker));
+        // Reject the first target acceptance so the assignment stays queued for retry.
+        d.block_store().arm_accept_fault(1);
         let first = broker.call_tool(call_write("kj drift push worker --assign 'one'"), &cc, CancellationToken::new()).await.unwrap();
         assert!(first.is_error, "{}", body_of(&first));
         let pending = d.kernel_db().lock().actor_assignments(&cc.inv).unwrap().remove(0);
@@ -3340,7 +3342,9 @@ mod tests {
                 let params = if run_in_background { call_async("echo captured") } else { call("echo captured") };
                 let result = broker.call_tool(params, &cc, CancellationToken::new()).await;
                 if !run_in_background {
-                    let Err(McpError::Refused(refusal)) = result else { panic!("failed checkpoint must refuse review") };
+                    let Err(McpError::Refused(refusal)) = result else {
+                        panic!("failed checkpoint must refuse review (table={table}): {result:?}");
+                    };
                     assert!(refusal.reason.contains("injected checkpoint fault"), "{refusal:?}");
                 } else {
                     let id = body_of(&result.unwrap())["operation_id"].as_str().unwrap().to_owned();
@@ -3854,6 +3858,7 @@ mod tests {
         let (broker, d) = wired().await;
         let principal = PrincipalId::new();
         let context = register_context(&d, Some("wait-brief"), None, principal);
+        d.kernel_db().lock().update_performer(context, Some(principal)).unwrap();
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell_readonly".into()));
         broker.set_binding(context, binding).await.unwrap();
@@ -3906,6 +3911,7 @@ mod tests {
         let (broker, d) = wired().await;
         let principal = PrincipalId::new();
         let context = register_context(&d, Some("wait-budget"), None, principal);
+        d.kernel_db().lock().update_performer(context, Some(principal)).unwrap();
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell_readonly".into()));
         broker.set_binding(context, binding).await.unwrap();
@@ -3940,6 +3946,7 @@ mod tests {
         let (broker, d) = wired().await;
         let principal = PrincipalId::new();
         let context = register_context(&d, Some("wait-compound"), None, principal);
+        d.kernel_db().lock().update_performer(context, Some(principal)).unwrap();
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell_readonly".into()));
         broker.set_binding(context, binding).await.unwrap();
@@ -3973,6 +3980,7 @@ mod tests {
         let (broker, d) = wired().await;
         let principal = PrincipalId::new();
         let context = register_context(&d, Some("wait-zero"), None, principal);
+        d.kernel_db().lock().update_performer(context, Some(principal)).unwrap();
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell_readonly".into()));
         broker.set_binding(context, binding).await.unwrap();

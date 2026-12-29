@@ -105,10 +105,18 @@ impl EphemeralServer {
                 let bound = listener.local_addr().expect("read bound addr");
 
                 let config = kaijutsu_server::SshServerConfig::ephemeral(bound.port());
-                // The picker probes fork siblings and change their placement.
+                // The picker probes fork siblings and changes their placement.
                 let rc = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
-                std::fs::write(rc.join("banto/create/S11-picker.kai"),
-                    "set -e\nkj binding allow 'fork'\nkj binding allow 'operator'\n").expect("seed picker controls");
+                for ch in ["performer", "banto"] {
+                    let path = rc.join(ch).join("authority.toml");
+                    let base = std::fs::read_to_string(&path).ok()
+                        .or_else(|| kaijutsu_kernel::authority_seed::authority_template("banto").map(str::to_string))
+                        .expect("authority template");
+                    let mut out = base.replace("\"fork\", ", "").replace(", \"fork\"", "");
+                    out = out.replace("grants = [\n", "grants = [\n    \"fork\",\n    \"operator\",\n");
+                    std::fs::create_dir_all(path.parent().unwrap()).expect("create authority dir");
+                    std::fs::write(&path, out).expect("seed picker authority.toml");
+                }
                 ready_tx.send((bound, config.root_key(), tokio::runtime::Handle::current())).expect("report bound addr + key");
                 let server = kaijutsu_server::SshServer::new(config);
                 tokio::select! {

@@ -709,6 +709,22 @@ impl TextPollState {
         self.cursors.remove(block_id);
     }
 
+    /// Drop cursor state when a full `TextReplaced` arrives so finalized blocks
+    /// do not trigger a redundant post-`TextReplaced` `readText` refetch.
+    pub fn note_text_replaced(&mut self, block_id: &BlockId) {
+        self.cursors.remove(block_id);
+    }
+
+    /// Pre-arm a `(0, 0)` cursor when an open (`Running`/`Waiting`) model block
+    /// is inserted so streaming deltas are polled immediately.
+    pub fn note_block_inserted(&mut self, block: &BlockSnapshot) {
+        if block.role == kaijutsu_types::Role::Model
+            && matches!(block.status, Status::Running | Status::Waiting)
+        {
+            self.cursors.entry(block.id).or_insert((0, 0));
+        }
+    }
+
     /// Clear all cursors (e.g., on rehydrate or context release).
     pub fn clear(&mut self) {
         self.cursors.clear();

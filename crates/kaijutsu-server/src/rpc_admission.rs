@@ -175,7 +175,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "XrHost", ordinal: 1, method: "attachHeadset", tier: RpcTier::T2, returns_capability: Some("XrSession"), callback: Some("Headset"), notes: "registers Headset in Kernel::xr_registry with RAII drop guard" },
     RpcInventoryEntry { interface: "XrSession", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness + live standing re-check" },
     RpcInventoryEntry { interface: "XrSession", ordinal: 1, method: "reportChoiceSelected", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "live standing + issued cue validation + may_read target context" },
-    // Server -> Client callbacks (26 methods across 8 interfaces)
+    // Server -> Client callbacks (28 methods across 8 interfaces)
     RpcInventoryEntry { interface: "ContextObserver", ordinal: 0, method: "onContextChanged", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
     RpcInventoryEntry { interface: "ContextObserver", ordinal: 1, method: "onTerminated", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
     RpcInventoryEntry { interface: "BlockEvents", ordinal: 0, method: "onBlockInserted", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
@@ -188,6 +188,8 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "BlockEvents", ordinal: 7, method: "onBlockMetadataChanged", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
     RpcInventoryEntry { interface: "BlockEvents", ordinal: 8, method: "onBlockOutputChanged", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
     RpcInventoryEntry { interface: "BlockEvents", ordinal: 9, method: "onSubscriptionTerminated", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 10, method: "onRenderCue", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "passive read-only timing cue on kaijutsu-ui (may_read)" },
+    RpcInventoryEntry { interface: "BlockEvents", ordinal: 11, method: "onBeatSync", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "passive read-only beat sync on kaijutsu-ui (may_read)" },
     RpcInventoryEntry { interface: "EditorEvents", ordinal: 0, method: "onEditorState", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
     RpcInventoryEntry { interface: "EditorEvents", ordinal: 1, method: "onEditorClosed", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
     RpcInventoryEntry { interface: "EditorEvents", ordinal: 2, method: "onRegisterWrite", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "server->client callback on kaijutsu-ui" },
@@ -341,13 +343,28 @@ impl RpcGate {
         Ok(())
     }
 
-    /// Re-verify live `kaijutsu-control` standing (`KeyRole::User` or live
-    /// enrolled `KeyRole::Agent` / `KeyRole::Device`, never `KeyRole::Unknown`)
-    /// on an open Control channel.
+    /// Re-verify live `kaijutsu-control` write/decision standing (`KeyRole::User`
+    /// or live enrolled `KeyRole::Agent` / `KeyRole::Device`; never unenrolled
+    /// device keys or `KeyRole::Unknown`) on an open Control channel.
     pub(crate) fn verify_live_control_standing(&self, rpc: &str) -> Result<(), capnp::Error> {
         if !self.reader().has_live_control_standing() {
             return Err(capnp::Error::failed(format!(
                 "{rpc}: kaijutsu-control standing revoked (requires a live user key or enrolled agent/device key)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Re-verify live `kaijutsu-control` read standing (also admits a live root
+    /// person's own unenrolled `KeyRole::Device` key for concealed ask reads,
+    /// without granting `decideAsk`/`escalateAsk` or `bindSession`).
+    pub(crate) fn verify_live_control_read_standing(&self, rpc: &str) -> Result<(), capnp::Error> {
+        let ok = self
+            .reader()
+            .has_live_control_standing_with_db(&self.kernel.kernel_db.lock());
+        if !ok {
+            return Err(capnp::Error::failed(format!(
+                "{rpc}: kaijutsu-control standing revoked (requires a live user key, enrolled agent/device key, or live root person's device key)"
             )));
         }
         Ok(())
@@ -590,19 +607,22 @@ impl RpcGate {
                 shell_policy: None,
             }));
         }
-        let (is_shell_caller, is_bootstrap) = {
+        let (is_shell_caller, is_console_owner, is_bootstrap) = {
             let conn = self.connection.borrow();
             (
                 console_assist_wire::gate_shell(&conn, &self.kernel.kernel, ctx).is_ok(),
+                on_console && console_assist_wire::gate_input(&conn, &self.kernel.kernel, ctx).is_ok(),
                 console_assist_wire::gate_seat_bootstrap(&conn, &self.kernel.kernel, ctx, argv).is_ok(),
             )
         };
         if !is_shell_caller && !is_bootstrap {
             return Err(WireAdmissionError::input_refused());
         }
-        // Enrolled seat bootstrap runs from the owner's root console even if
-        // that console holds no `facade:shell`; kernel checks still run inside `execute_kj`.
-        let shell_policy = if is_shell_caller {
+        // Enrolled seat bootstrap and quiet verified `OwnerUserKey` console calls
+        // (`kaijutsu-console`) run without requiring the target context itself
+        // to grant `facade:shell` (e.g. observer seats like `chomosuke`). Non-quiet
+        // `executeKj` always checks `FacadeReq::Shell`.
+        let shell_policy = if is_shell_caller && !(quiet && is_console_owner) {
             self.check_facade(ctx, FacadeReq::Shell).await?
         } else {
             None

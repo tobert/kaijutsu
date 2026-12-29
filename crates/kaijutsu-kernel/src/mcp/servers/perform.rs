@@ -477,7 +477,7 @@ mod tests {
     }
 
     struct World {
-        d: KjDispatcher,
+        d: Arc<KjDispatcher>,
         ctx: CallContext,
         server: Arc<PerformServer>,
         node: AudioNodeInfo,
@@ -489,12 +489,14 @@ mod tests {
     }
 
     async fn world(capacity: usize) -> World {
-        let d = test_dispatcher().await;
+        let d = Arc::new(test_dispatcher().await);
+        d.set_self_arc();
         let actor = PrincipalId::new();
         let context = register_context_with_model(&d, Some("perform"), None, actor, &[]);
         let ctx = CallContext::new(actor, context, SessionId::new(), d.kernel().id());
         let server = Arc::new(PerformServer::new(d.kernel()));
         let broker = d.kernel().broker();
+        broker.set_kj_dispatcher(&d).await;
         // Without a database the broker keeps bindings only in its cache.
         broker.set_db(d.kernel_db().clone()).await;
         broker.register_silently(server.clone(), InstancePolicy::default()).await.unwrap();

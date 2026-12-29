@@ -52,7 +52,8 @@ fn start_ephemeral_server() -> (std::net::SocketAddr, PrivateKey, PrivateKey, te
             let auth = AuthDb::open(&auth_path_srv).unwrap();
             let fingerprint = auth.add_key(amy_id, &pubkey, Some("notify-test")).unwrap();
             auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::User).unwrap();
-            auth.add_key(amy_id, &daemon_pub, Some("notify-daemon")).unwrap();
+            let daemon_fp = auth.add_key(amy_id, &daemon_pub, Some("notify-daemon")).unwrap();
+            auth.set_key_role(&daemon_fp, kaijutsu_server::KeyRole::Device).unwrap();
             drop(auth);
             config.auth_db_path = Some(auth_path_srv);
 

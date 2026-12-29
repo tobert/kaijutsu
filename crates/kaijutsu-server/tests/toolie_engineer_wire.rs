@@ -39,6 +39,20 @@ async fn tick(server: &kaijutsu_server::SharedKernel, context: ContextId, perfor
 fn engineer_claims_and_reports_once_across_rotation() {
     kaijutsu_kernel::spawn_kaish_thread("engineer-wire", || common::run_local(|| async {
         let (addr, server) = common::start_server_with_mock_llm_kernel_handle().await;
+        let cfg_root = server
+            .kernel
+            .vfs()
+            .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::CONFIG_ROOT))
+            .expect("ephemeral kernel config dir");
+        let shipped = std::fs::read_to_string(cfg_root.join("gate.toml"))
+            .unwrap_or_else(|_| include_str!("../../../assets/defaults/gate.toml").to_string());
+        std::fs::write(
+            cfg_root.join("gate.toml"),
+            format!(
+                "{shipped}\n[global]\nallow = [\"external.rehearsal_desk:rehearsal_status\", \"external.rehearsal_desk:chair_set\", \"external.rehearsal_desk:chair_restore\"]\n"
+            ),
+        )
+        .unwrap();
         let client = common::connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
         let roots = kj.list_contexts().await.unwrap();
@@ -204,6 +218,20 @@ fn engineer_claims_and_reports_once_across_rotation() {
 fn engineer_forwards_only_addressed_native_notes_once_across_rotation() {
     kaijutsu_kernel::spawn_kaish_thread("engineer-notes-wire", || common::run_local(|| async {
         let (addr, server) = common::start_server_with_mock_llm_kernel_handle().await;
+        let cfg_root = server
+            .kernel
+            .vfs()
+            .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::CONFIG_ROOT))
+            .expect("ephemeral kernel config dir");
+        let shipped = std::fs::read_to_string(cfg_root.join("gate.toml"))
+            .unwrap_or_else(|_| include_str!("../../../assets/defaults/gate.toml").to_string());
+        std::fs::write(
+            cfg_root.join("gate.toml"),
+            format!(
+                "{shipped}\n[global]\nallow = [\"external.rehearsal_desk:rehearsal_status\", \"external.rehearsal_desk:chair_set\", \"external.rehearsal_desk:chair_restore\"]\n"
+            ),
+        )
+        .unwrap();
         let client = common::connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
         let roots = kj.list_contexts().await.unwrap();

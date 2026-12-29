@@ -792,6 +792,11 @@ mod tests {
     async fn mcp_dispatch_preserves_complete_invocation_identity() {
         for read_only in [false, true] {
             let d = dispatcher_with_full_broker().await;
+            crate::vfs::VfsOps::write_all(
+                d.kernel().vfs().as_ref(),
+                std::path::Path::new("/config/kernel/gate.toml"),
+                b"[global]\nuncovered = \"allow\"\n",
+            ).await.expect("write isolated test gate");
             let requester = PrincipalId::new();
             let initial = register_context(&d, Some("probe-initial"), None, requester);
             let switched = register_context(&d, Some("probe-switched"), None, requester);
@@ -836,8 +841,8 @@ mod tests {
         let initial = register_context(&d, Some("identity-initial"), None, requester);
         let switched = register_context(&d, Some("identity-switched"), None, requester);
         for context in [initial, switched] {
-            grant_broad_binding(&d, context, false).await;
             d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
+            grant_broad_binding(&d, context, false).await;
         }
         let kaish = EmbeddedKaish::for_context(&d, "mcp-identity", ShellIdentity {
             requester, performer, reviewer: Some(PrincipalId::new()), context: initial, session: SessionId::new(),
@@ -892,8 +897,8 @@ mod tests {
         let d = dispatcher_with_full_broker().await;
         let requester = PrincipalId::new();
         let context = register_context(&d, Some("edit-not-vi"), None, requester);
-        grant_broad_binding(&d, context, false).await;
         d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
+        grant_broad_binding(&d, context, false).await;
         use crate::vfs::VfsOps;
         d.kernel().vfs().write_all(std::path::Path::new("/config/kernel/edit-not-vi.txt"), b"original").await.unwrap();
         let identity = ShellIdentity {
@@ -922,9 +927,25 @@ mod tests {
         use crate::vfs::VfsOps;
         let d = dispatcher_with_full_broker().await;
         let principal = PrincipalId::new();
+        let rc_host = d.kernel().vfs().real_path(std::path::Path::new("/config/rc")).await.unwrap().unwrap();
+        crate::authority_seed::write_authority_file_if_absent(
+            &rc_host,
+            "readonly-performer",
+            "version = 1\n\n[native]\ngrants = [\"*\", \"facade:*\", \"house\", \"fork\", \"drift\", \"drive\", \"transport\", \"operator\", \"config-write\", \"admin\", \"exec\", \"editor\"]\n",
+        )
+        .expect("seed readonly-performer authority.toml");
         let context = register_context(&d, Some("readonly-tools"), None, principal);
-        grant_broad_binding(&d, context, false).await;
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..crate::kj::test_helpers::character_row(principal, "readonly-performer")
+            })
+            .unwrap();
+            db.update_performer(context, Some(principal)).unwrap();
+        }
         d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
+        grant_broad_binding(&d, context, false).await;
         let path = "/config/kernel/readonly-editor.txt";
         d.kernel().vfs().write_all(std::path::Path::new(path), b"original").await.unwrap();
         let opener = crate::editor::EditorOpener { principal, performer: principal, reviewer: None,
@@ -988,10 +1009,10 @@ mod tests {
             let requester = PrincipalId::new();
             let performer = PrincipalId::new();
             let ctx = register_context(&d, Some("draft-isolation"), None, requester);
-            grant_broad_binding(&d, ctx, false).await;
             d.block_store()
                 .create_document(ctx, kaijutsu_types::DocKind::Conversation, None)
                 .unwrap();
+            grant_broad_binding(&d, ctx, false).await;
             let drafts = [(requester, "requester unfinished draft"), (performer, "performer unfinished draft")];
             for (principal, text) in drafts {
                 d.block_store().edit_draft(ctx, principal, 0, text, 0).unwrap();

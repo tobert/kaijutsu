@@ -2716,7 +2716,7 @@ pub(crate) async fn consult(
     spec: &GateSpec,
     config: &GateConfigLoad,
 ) -> Result<Option<JudgeVerdict>, String> {
-    consult_action(kernel, caller, spec, None, config).await
+    Box::pin(consult_action(kernel, caller, spec, None, config)).await
 }
 
 /// Consult the bound judge for a gate ask, optionally carrying a typed

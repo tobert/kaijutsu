@@ -47,17 +47,92 @@ fn stub_spec() -> ContextMcpServerSpec {
     }
 }
 
-/// A kernel and a context with a document, its image server declared.
-async fn context_with_stub() -> (Arc<Kernel>, ContextId, InstanceId) {
+/// Insert a minimal live context row so Wave 3B gate policy can inspect layers.
+fn ensure_context_row(kernel: &Kernel, context: ContextId) {
+    let db = kernel.kernel_db().lock();
+    if db.get_context(context).unwrap().is_some() {
+        return;
+    }
+    let creator = kaijutsu_types::PrincipalId::system();
+    let ws_id = db.get_or_create_default_workspace(creator).unwrap();
+    if db.get_document(context).unwrap().is_none() {
+        db.insert_document(&kaijutsu_kernel::kernel_db::DocumentRow {
+            document_id: context,
+            workspace_id: ws_id,
+            doc_kind: DocKind::Conversation,
+            language: None,
+            path: None,
+            created_at: kaijutsu_types::now_millis() as i64,
+            created_by: creator,
+        })
+        .unwrap();
+    }
+    db.insert_context(&kaijutsu_kernel::kernel_db::ContextRow {
+        context_id: context,
+        label: Some("img-test".into()),
+        system_prompt: None,
+        context_state: kaijutsu_types::ContextState::Live,
+        created_at: kaijutsu_types::now_millis() as i64,
+        created_by: creator,
+        forked_from: None,
+        fork_kind: None,
+        archived_at: None,
+        workspace_id: Some(ws_id),
+        preset_id: None,
+        concluded_at: None,
+        last_activity_at: None,
+        promoted_at: None,
+        pinned_slot: None,
+        demoted_at: None,
+        paused_at: None,
+        origin_host: None,
+        performer: None,
+        supervisor_ctx: None,
+        persona: None,
+        board_id: None,
+    })
+    .unwrap();
+}
+
+/// Wire a `KjDispatcher` and allow `context.*`/`external.*` in `gate.toml` so
+/// external MCP image tests exercise image attachment without a live reviewer.
+async fn setup_kernel_with_gate() -> (Arc<Kernel>, Arc<kaijutsu_kernel::KjDispatcher>, tempfile::TempDir) {
     let kernel = Arc::new(Kernel::new_ephemeral("test").await);
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cfg.path().join("gate.toml"),
+        "[global]\nallow = [\"context.*\", \"external.*\"]\n",
+    )
+    .unwrap();
+    kernel
+        .vfs()
+        .mount(
+            kaijutsu_types::paths::CONFIG_ROOT,
+            kaijutsu_kernel::LocalBackend::new(cfg.path()),
+        )
+        .await;
+    let dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new(
+        kernel.drift().clone(),
+        kernel.blocks().clone(),
+        kernel.kernel_db().clone(),
+        kernel.clone(),
+    ));
+    kernel.broker().set_kj_dispatcher(&dispatcher).await;
+    (kernel, dispatcher, cfg)
+}
+
+/// A kernel and a context with a document, its image server declared.
+async fn context_with_stub() -> (Arc<Kernel>, Arc<kaijutsu_kernel::KjDispatcher>, tempfile::TempDir, ContextId, InstanceId) {
+    let (kernel, dispatcher, cfg) = setup_kernel_with_gate().await;
     let context = ContextId::new();
     kernel.blocks().create_document(context, DocKind::Conversation, None).expect("create the document");
+    ensure_context_row(&kernel, context);
     let ids = kernel
         .context_mcp()
         .declare(&kernel, context, SessionId::new(), vec![stub_spec()])
         .await
         .expect("declare the stub");
-    (kernel, context, ids[0].clone())
+    (kernel, dispatcher, cfg, context, ids[0].clone())
 }
 
 async fn call(kernel: &Kernel, context: ContextId, instance: &InstanceId, tool: &str) -> KernelToolResult {
@@ -113,7 +188,7 @@ fn assert_no_base64(result: &KernelToolResult) {
 
 #[tokio::test]
 async fn a_typed_image_becomes_an_image_block_and_a_short_line() {
-    let (kernel, context, instance) = context_with_stub().await;
+    let (kernel, _dispatcher, _cfg, context, instance) = context_with_stub().await;
     let result = call(&kernel, context, &instance, "screenshot").await;
 
     assert!(!result.is_error, "{}", result_text(&result));
@@ -135,7 +210,7 @@ async fn a_typed_image_becomes_an_image_block_and_a_short_line() {
 
 #[tokio::test]
 async fn two_images_become_two_blocks_in_order() {
-    let (kernel, context, instance) = context_with_stub().await;
+    let (kernel, _dispatcher, _cfg, context, instance) = context_with_stub().await;
     let result = call(&kernel, context, &instance, "two_images").await;
 
     assert_no_base64(&result);
@@ -149,7 +224,7 @@ async fn two_images_become_two_blocks_in_order() {
 
 #[tokio::test]
 async fn an_embedded_image_resource_becomes_an_image_block() {
-    let (kernel, context, instance) = context_with_stub().await;
+    let (kernel, _dispatcher, _cfg, context, instance) = context_with_stub().await;
     let result = call(&kernel, context, &instance, "embedded_png").await;
 
     assert_no_base64(&result);
@@ -161,7 +236,7 @@ async fn an_embedded_image_resource_becomes_an_image_block() {
 /// An embedded blob with no MIME type is an image when its bytes are one.
 #[tokio::test]
 async fn an_untyped_embedded_blob_with_image_bytes_becomes_an_image_block() {
-    let (kernel, context, instance) = context_with_stub().await;
+    let (kernel, _dispatcher, _cfg, context, instance) = context_with_stub().await;
     let result = call(&kernel, context, &instance, "embedded_untyped").await;
 
     assert_no_base64(&result);
@@ -173,7 +248,7 @@ async fn an_untyped_embedded_blob_with_image_bytes_becomes_an_image_block() {
 /// Each refusal leaves no block, no base64, and a reason the model can read.
 #[tokio::test]
 async fn a_refused_image_leaves_a_reason_and_no_block() {
-    let (kernel, context, instance) = context_with_stub().await;
+    let (kernel, _dispatcher, _cfg, context, instance) = context_with_stub().await;
     for (tool, reason) in [("mislabeled", "image/jpeg"), ("not_base64", "base64"), ("svg", "image/svg+xml")] {
         let result = call(&kernel, context, &instance, tool).await;
         assert_no_base64(&result);
@@ -186,7 +261,7 @@ async fn a_refused_image_leaves_a_reason_and_no_block() {
 /// A server from `mcp.toml` attaches images too.
 #[tokio::test]
 async fn a_server_from_the_config_attaches_images() {
-    let kernel = Arc::new(Kernel::new_ephemeral("test").await);
+    let (kernel, _dispatcher, _cfg) = setup_kernel_with_gate().await;
     let stub = env!("CARGO_BIN_EXE_mcp_stub_server");
     let toml = format!(
         r#"
@@ -200,6 +275,7 @@ env = {{ MCP_STUB_IMAGES = "1" }}
 
     let context = ContextId::new();
     kernel.blocks().create_document(context, DocKind::Conversation, None).expect("create the document");
+    ensure_context_row(&kernel, context);
     let mut all = ContextToolBinding::new();
     all.grant(Capability::AllInstances);
     kernel.broker().set_binding(context, all).await.unwrap();

@@ -354,9 +354,40 @@ async fn kernel_with_sleepy_tool(
     name: &str,
     sleep_for: Duration,
     call_timeout: Duration,
-) -> (Arc<Kernel>, crate::mcp::CallContext) {
+) -> (Arc<Kernel>, crate::mcp::CallContext, Arc<crate::kj::KjDispatcher>) {
     let kernel = Arc::new(Kernel::new_ephemeral(name).await);
+    let config_backend = crate::vfs::backends::MemoryBackend::new();
+    kernel.mount(kaijutsu_types::paths::CONFIG_ROOT, config_backend).await;
+    crate::vfs::VfsOps::write_all(
+        kernel.vfs().as_ref(),
+        std::path::Path::new("/config/kernel/gate.toml"),
+        b"[global]\nuncovered = \"allow\"\n",
+    )
+    .await
+    .expect("write isolated test gate");
+    let dispatcher = Arc::new(crate::kj::KjDispatcher::new(
+        kernel.drift().clone(),
+        kernel.blocks().clone(),
+        kernel.kernel_db().clone(),
+        kernel.clone(),
+    ));
+    dispatcher.set_self_arc();
+    kernel.broker().set_kj_dispatcher(&dispatcher).await;
     let ctx = ContextId::new();
+    let principal = PrincipalId::new();
+    {
+        let db = kernel.kernel_db().lock();
+        let ws = db.get_or_create_default_workspace(principal).unwrap();
+        db.insert_context_with_document(&crate::ContextRow {
+            context_id: ctx, label: None, system_prompt: None,
+            context_state: kaijutsu_types::ContextState::Live,
+            created_at: 0, created_by: principal,
+            forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
+            preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
+            demoted_at: None, paused_at: None, origin_host: None,
+            performer: None, supervisor_ctx: None, persona: None, board_id: None,
+        }, ws).unwrap();
+    }
     let server = Arc::new(SleepyServer::new("napper", sleep_for));
     kernel
         .broker()
@@ -378,18 +409,18 @@ async fn kernel_with_sleepy_tool(
         )
         .await.unwrap();
     let tool_ctx = crate::mcp::CallContext::new(
-        PrincipalId::new(),
+        principal,
         ctx,
         SessionId::new(),
         kernel.id(),
     )
     .with_cwd(PathBuf::from("/"));
-    (kernel, tool_ctx)
+    (kernel, tool_ctx, dispatcher)
 }
 
 #[tokio::test(start_paused = true)]
 async fn low_policy_timeout_produces_tool_timeout_result() {
-    let (kernel, tool_ctx) =
+    let (kernel, tool_ctx, _dispatcher) =
         kernel_with_sleepy_tool("timeout-low", Duration::from_secs(5), Duration::from_millis(50))
             .await;
 
@@ -415,7 +446,7 @@ async fn regression_call_exceeding_old_hardcoded_120s_succeeds_when_policy_allow
     // call that runs LONGER than 120s (but under the policy timeout)
     // must still succeed. Paused clock ⇒ this is instant, not a
     // 125-second test.
-    let (kernel, tool_ctx) = kernel_with_sleepy_tool(
+    let (kernel, tool_ctx, _dispatcher) = kernel_with_sleepy_tool(
         "timeout-regress",
         Duration::from_secs(125),
         Duration::from_secs(130),
@@ -444,7 +475,7 @@ async fn update_policy_raising_timeout_above_120s_lets_the_call_through() {
     // the same mutation `kj policy set` performs): a timeout that
     // starts low is raised live, past the old hardcoded 120s ceiling,
     // and the very next call honors the new value.
-    let (kernel, tool_ctx) = kernel_with_sleepy_tool(
+    let (kernel, tool_ctx, _dispatcher) = kernel_with_sleepy_tool(
         "timeout-update",
         Duration::from_secs(125),
         Duration::from_millis(50), // would fail outright if left as-is

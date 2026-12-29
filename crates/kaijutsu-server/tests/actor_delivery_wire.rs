@@ -117,6 +117,7 @@ fn assignments_reply_to_the_assigning_sender_not_the_supervisor() {
             ("reviewer-char", "gateway/reviewer-model"),
             ("supervisor-char", "gateway/sender-model"),
         ] {
+            seed_character_authority(&server, name, "actor");
             command(&kj, root, &["character", "create", name, "--rc", "actor"]).await;
             command(&kj, root, &["character", "model", "set", name, model, "--max-tokens", "2048"]).await;
         }

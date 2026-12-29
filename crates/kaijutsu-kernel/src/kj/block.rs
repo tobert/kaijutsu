@@ -3356,7 +3356,7 @@ mod tests {
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let midi_bytes = b"MThd fake midi bytes".to_vec();
         let (bid, hash) = insert_cas_asset_block(&d, ctx, &midi_bytes, "audio/midi", None);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let dir = tempfile::tempdir().expect("tmpdir");
         let out_path = dir.path().join("out.mid");
@@ -3397,7 +3397,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let bid = insert_text_block(&d, ctx, "payload");
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let data_dir = d.kernel().vfs().kernel_state().first().expect("the kernel records its data dir").clone();
         let config = d.kernel().vfs().real_path(std::path::Path::new("/config/kernel")).await.unwrap().unwrap();
         for (out, refusal) in [(data_dir.join("out.txt"), "kernel's own state"), (config.join("out.toml"), "read-only for")] {
@@ -3504,7 +3504,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         // A deliberately non-BlockId-sorted chain: `insert_block_ordered`
         // threads `after` explicitly so document/timeline order matches
@@ -5425,7 +5425,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_projected_block(&d, ctx, ANSI_ORIGINAL, None);
 
         let path = std::env::temp_dir()
@@ -5459,7 +5459,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_projected_block(&d, ctx, ANSI_ORIGINAL, None);
 
         let result = d
@@ -5507,7 +5507,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_projected_block(&d, ctx, ANSI_ORIGINAL, None);
 
         let result = d
@@ -5634,7 +5634,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let bid = insert_projected_block(&d, ctx, ANSI_ORIGINAL, None);
 
         let result = d

@@ -43,6 +43,7 @@ fn suspend_wake_rebinds_to_the_rotated_supervisor_and_keeps_the_board() {
             "--base-url", &format!("{base}/v1"), "--key-optional"]).await;
         command(&kj, root, &["backend", "model", "set", "gateway", "wake-model", "--context-window", "128000"]).await;
         for name in ["reviewer-char", "supervisor-char"] {
+            seed_character_authority(&server, name, "actor");
             command(&kj, root, &["character", "create", name, "--rc", "actor"]).await;
             command(&kj, root, &["character", "model", "set", name, "gateway/wake-model", "--max-tokens", "2048"]).await;
         }

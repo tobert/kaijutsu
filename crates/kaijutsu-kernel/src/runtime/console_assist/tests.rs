@@ -5,7 +5,7 @@ use kaijutsu_types::{BlockKind, ContextId, PrincipalId, Role, SessionId, Status}
 
 use super::*;
 use crate::kernel_db::{CharacterModelRow, CharacterRow};
-use crate::kj::test_helpers::{caller_with_context, register_context, register_root_context, test_dispatcher, test_reviewer_principal};
+use crate::kj::test_helpers::{caller_with_context, performer_caller, register_context, register_root_context, test_dispatcher, test_reviewer_principal};
 use crate::kj::{KjCaller, KjDispatcher, KjResult};
 use crate::llm::{MockClient, Provider, StreamEvent};
 use crate::llm::stream::{StreamError, StreamErrorKind};
@@ -2171,7 +2171,7 @@ mod held_privacy {
         plant(&rig);
         let stranger = register_context(&rig.d, Some("stranger"), None, PrincipalId::new());
         let target = rig.console.to_hex();
-        for (who, caller) in [("owner", caller_with_context(rig.console)), ("stranger", caller_with_context(stranger))] {
+        for (who, caller) in [("owner", performer_caller(&rig.d, rig.console)), ("stranger", performer_caller(&rig.d, stranger))] {
             let result = rig.d.dispatch(&[s("wait"), target.clone(), s("--include"), s("all"), s("--timeout"), s("0")], &caller).await;
             let text = said(&result);
             assert!(!text.contains(PENDING) && !text.contains(REJECTED), "{who}: {text}");
@@ -2186,7 +2186,7 @@ mod held_privacy {
     async fn kj_wait_ask_states_no_held_body() {
         let rig = Rig::new(vec![]).await;
         let held = plant(&rig);
-        let owner = caller_with_context(rig.console);
+        let owner = performer_caller(&rig.d, rig.console);
         for (id, body) in [(&held.pending, PENDING), (&held.rejected, REJECTED)] {
             let ask = rig.d.kernel_db().lock().approval_for_drift_block(id).unwrap().unwrap();
             let result = rig.d.dispatch(&[s("wait"), s("--ask"), ask, s("--timeout"), s("0")], &owner).await;
@@ -2209,7 +2209,7 @@ mod held_privacy {
         let blocks = rig.kernel().blocks();
         blocks.create_document(rig.console, crate::DocumentKind::Conversation, None).unwrap();
         let held = blocks.insert_held_drift_block_as(rig.console, None, PENDING, source, None, kaijutsu_types::DriftKind::Push, PrincipalId::new()).unwrap();
-        let owner = caller_with_context(rig.console);
+        let owner = performer_caller(&rig.d, rig.console);
         // The ask names the waiter as its reviewer, as the lane's ask names a director.
         {
             let mut ask = held_ask_for(&rig, &held, source, owner.inv.actor_id);

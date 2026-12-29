@@ -1008,6 +1008,7 @@ fn create_warns_when_the_binding_loaded_nothing() {
 /// The shipped create lifecycle loads its tools, so neither verb complains.
 async fn create_with_the_shipped_loads_does_not_warn_body() {
     let f = rotation_fixture_with_builtins().await;
+    f.d.kernel_db().lock().set_character_rc_dir(f.banto, Some("banto")).unwrap();
     let result = f.d.dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("fresh")], &rotation_caller(f.seat, f.banto)).await;
     assert!(result.is_ok() && !result.message().contains("WARNING"), "{}", result.message());
 }

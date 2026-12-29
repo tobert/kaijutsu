@@ -57,7 +57,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{bootstrap_mock, run_local, shell_exec_wait};
+use common::{bootstrap_mock, run_local};
 use kaijutsu_client::{
     KernelHandle, KeySource, RpcClient, ServerEvent, SshClient, SshConfig, turn_events_channel,
 };
@@ -241,10 +241,15 @@ async fn boot() -> Scenario {
     )
     .expect("write scenario gate.toml");
 
-    let rc_done = config
-        .config_mounts
-        .host_dir(kaijutsu_types::paths::RC_ROOT)
-        .join("actor/done/S10-notify.kai");
+    let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+    let actor_authority = include_str!("../../../assets/defaults/authority/actor.toml");
+    for name in ["coder-a", "coder-b"] {
+        let dir = rc_root.join(name);
+        std::fs::create_dir_all(&dir).expect("create coder authority dir");
+        std::fs::write(dir.join("authority.toml"), actor_authority)
+            .expect("seed coder authority.toml");
+    }
+    let rc_done = rc_root.join("actor/done/S10-notify.kai");
     let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_local(async move {
         if let Err(e) = SshServer::new(config)
@@ -279,16 +284,25 @@ async fn boot() -> Scenario {
 
 impl Scenario {
     /// Run a `kj` command from ann's own context and return its output —
-    /// panics on a non-`Done` status or a refusal, since every command this
-    /// scenario runs from `amy_home` is expected to succeed outright.
+    /// routes through `execute_kj` (so root admin verbs ride
+    /// `kaijutsu-console` as Wave 2 requires).
     async fn kj(&self, code: &str) -> String {
-        let (_id, output, status) = shell_exec_wait(&self.ann, code, self.amy_home).await;
+        let argv: Vec<String> = code
+            .split_whitespace()
+            .skip_while(|t| *t == "kj")
+            .map(str::to_string)
+            .collect();
+        let res = self
+            .ann
+            .execute_kj(self.amy_home, &argv)
+            .await
+            .unwrap_or_else(|e| panic!("kj command {code:?} RPC failed: {e}"));
         assert_eq!(
-            status,
-            Status::Done,
-            "kj command {code:?} did not finish Done: output={output:?}"
+            res.exit_code, 0,
+            "kj command {code:?} exited {}: stdout={:?} stderr={:?}",
+            res.exit_code, res.stdout, res.stderr
         );
-        output
+        res.stdout
     }
 
     async fn prompt(&self, ctx: ContextId) {

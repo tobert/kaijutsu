@@ -507,10 +507,31 @@ mod tests {
         d.block_store().block_snapshots(ctx).unwrap().len()
     }
 
-    /// A caller performing `ctx`, as its model's shell is.
-    fn performer(d: &KjDispatcher, ctx: ContextId) -> KjCaller {
+    /// A caller performing `ctx`, as its model's shell is, with a host-only
+    /// authority ceiling broad enough for the test's bindings.
+    async fn performer(d: &KjDispatcher, ctx: ContextId) -> KjCaller {
+        use crate::vfs::VfsOps;
         let caller = caller_with_context(ctx);
-        d.kernel_db().lock().update_performer(ctx, Some(caller.inv.actor_id)).unwrap();
+        let name = format!("tool-performer-{}", caller.inv.actor_id.short());
+        let rc_host = d.kernel().vfs().real_path(std::path::Path::new("/config/rc"))
+            .await
+            .expect("resolve /config/rc")
+            .expect("/config/rc is host-backed");
+        crate::authority_seed::write_authority_file_if_absent(
+            &rc_host,
+            &name,
+            "version = 1\n\n[native]\ngrants = [\"*\", \"facade:*\", \"builtin.turn\", \"builtin.notes\"]\n",
+        )
+        .expect("seed test performer authority.toml");
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("actor".into()),
+                ..crate::kj::test_helpers::character_row(caller.inv.actor_id, name)
+            })
+            .unwrap();
+            db.update_performer(ctx, Some(caller.inv.actor_id)).unwrap();
+        }
         caller
     }
 
@@ -522,7 +543,7 @@ mod tests {
     async fn a_load_writes_one_block_per_instance() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "worker", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
 
         let r = d.dispatch(&argv(&["tool", "load", "read", "shell", "edit"]), &me).await;
         assert!(r.is_ok(), "{}", r.message());
@@ -544,7 +565,7 @@ mod tests {
     async fn an_unbound_name_fails_and_leaves_the_log_unchanged() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "worker", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         let before = block_count(&d, ctx);
 
         // `notes` is a real builtin, just not bound here.
@@ -559,7 +580,7 @@ mod tests {
     async fn a_repeat_load_writes_nothing_and_says_so() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "worker", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         assert!(d.dispatch(&argv(&["tool", "load", "read"]), &me).await.is_ok());
         let before = block_count(&d, ctx);
 
@@ -577,7 +598,7 @@ mod tests {
             Capability::Tool { instance: file(), tool: "edit".into() },
         ];
         let ctx = bound_context(&d, "reader", &caps).await;
-        let r = d.dispatch(&argv(&["tool", "load", "builtin.file"]), &performer(&d, ctx)).await;
+        let r = d.dispatch(&argv(&["tool", "load", "builtin.file"]), &performer(&d, ctx).await).await;
         assert!(r.is_ok(), "{}", r.message());
         let want: BTreeSet<LoadedTool> = [(file(), "edit".to_string()), (file(), "read".to_string())].into();
         assert_eq!(loaded(&d, ctx), want, "write is not bound, so it is not loaded");
@@ -587,7 +608,7 @@ mod tests {
     async fn list_marks_the_loaded_tools() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "worker", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         assert!(d.dispatch(&argv(&["tool", "load", "read"]), &me).await.is_ok());
 
         let r = d.dispatch(&argv(&["tool", "list", "--loaded"]), &me).await;
@@ -604,8 +625,8 @@ mod tests {
         let supervisor = bound_context(&d, "senpai", &file_and_shell()).await;
         let actor = bound_context(&d, "kohai", &[Capability::Facade("shell".into())]).await;
         let stranger = bound_context(&d, "stranger", &file_and_shell()).await;
-        let supervisor_caller = performer(&d, supervisor);
-        let actor_caller = performer(&d, actor);
+        let supervisor_caller = performer(&d, supervisor).await;
+        let actor_caller = performer(&d, actor).await;
         {
             let db = d.kernel_db().lock();
             db.update_performer(supervisor, Some(supervisor_caller.inv.actor_id)).unwrap();
@@ -640,7 +661,7 @@ mod tests {
     async fn an_excluded_load_no_longer_counts() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "worker", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         assert!(d.dispatch(&argv(&["tool", "load", "read"]), &me).await.is_ok());
         let load = d.block_store().block_snapshots(ctx).unwrap().into_iter()
             .find(crate::mcp::loaded::is_tool_load).unwrap();
@@ -655,7 +676,7 @@ mod tests {
     async fn joining_a_context_does_not_make_its_loads_your_own() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "victim", &file_and_shell()).await;
-        let performer_caller = performer(&d, ctx);
+        let performer_caller = performer(&d, ctx).await;
         let visitor = caller_with_context(ctx);
         assert_ne!(visitor.inv.actor_id, performer_caller.inv.actor_id);
         let before = block_count(&d, ctx);
@@ -668,7 +689,7 @@ mod tests {
     async fn an_archived_context_takes_no_loads() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "gone", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         d.kernel_db().lock().archive_context(ctx).unwrap();
         let r = d.dispatch(&argv(&["tool", "load", "read"]), &me).await;
         assert!(!r.is_ok() && r.message().contains("is archived"), "{}", r.message());
@@ -682,7 +703,7 @@ mod tests {
         let d = dispatcher().await;
         let desk = InstanceId::new("external.desk");
         let ctx = bound_context(&d, "engineer", &[Capability::Tool { instance: desk.clone(), tool: "status".into() }]).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         let r = d.dispatch(&argv(&["tool", "load", "external.desk:status"]), &me).await;
         assert!(r.is_ok(), "{}", r.message());
         assert!(r.message().contains("not running yet"), "{}", r.message());
@@ -695,7 +716,7 @@ mod tests {
     async fn search_prints_the_command_that_loads_its_hits() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "worker", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         assert!(d.dispatch(&argv(&["tool", "load", "edit"]), &me).await.is_ok());
         let before = block_count(&d, ctx);
 
@@ -726,7 +747,7 @@ mod tests {
     async fn search_and_show_reach_only_bound_tools() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "worker", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         // `builtin.notes` is registered in this kernel and not bound here.
         let r = d.dispatch(&argv(&["tool", "search", "notes"]), &me).await;
         assert!(r.is_ok(), "{}", r.message());
@@ -744,7 +765,7 @@ mod tests {
     async fn show_prints_the_schema_and_loads_nothing() {
         let d = dispatcher().await;
         let ctx = bound_context(&d, "worker", &file_and_shell()).await;
-        let me = performer(&d, ctx);
+        let me = performer(&d, ctx).await;
         let before = block_count(&d, ctx);
 
         for name in ["read", "builtin.file:read"] {
@@ -766,7 +787,7 @@ mod tests {
         let d = dispatcher().await;
         let desk = InstanceId::new("external.desk");
         let ctx = bound_context(&d, "engineer", &[Capability::Tool { instance: desk, tool: "status".into() }]).await;
-        let r = d.dispatch(&argv(&["tool", "show", "external.desk:status"]), &performer(&d, ctx)).await;
+        let r = d.dispatch(&argv(&["tool", "show", "external.desk:status"]), &performer(&d, ctx).await).await;
         assert!(!r.is_ok() && r.message().contains("is not running"), "{}", r.message());
     }
 }

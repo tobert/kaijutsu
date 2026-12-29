@@ -234,6 +234,7 @@ impl Drop for SharedKernelState {
         // Cancel background tasks before checkpointing `kernel_db` (tasks hold
         // `Kernel`/`KernelDb` Arcs, not `SharedKernelState`, to avoid a ref cycle).
         self.shutdown.cancel();
+        self.kernel.stop_beat_scheduler();
         self.kernel.stop_runtime_worker();
 
         // Best-effort WAL checkpoint on clean exit (SIGTERM/SIGINT handled in ssh.rs).
@@ -273,6 +274,7 @@ pub fn spawn_editor_reconciler(registry: Arc<ServerRegistry>) {
         .kernel
         .block_flows()
         .subscribe("block.text_replaced");
+    let shutdown = registry.kernel.shutdown.clone();
     let weak_registry = Arc::downgrade(&registry);
     drop(registry);
 
@@ -294,6 +296,11 @@ pub fn spawn_editor_reconciler(registry: Arc<ServerRegistry>) {
             log::info!("Editor reconciler online");
             loop {
                 let (context_id, block_id) = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        log::info!("Editor reconciler: shutdown cancelled, exiting");
+                        break;
+                    }
                     msg = appended_sub.recv() => {
                         let Some(msg) = msg else {
                             log::warn!("Editor reconciler: text_appended flow closed, exiting");
@@ -1437,7 +1444,9 @@ pub async fn create_shared_kernel_with_confinement(
         std::fs::create_dir_all(&host_dir).map_err(|e| {
             capnp::Error::failed(format!("config tree {tree} at {}: {e}", host_dir.display()))
         })?;
-        if dir_is_empty(&host_dir) {
+        let needs_seed = dir_is_empty(&host_dir)
+            || (tree == paths::RC_ROOT && !host_dir.join("lib").exists());
+        if needs_seed {
             let n = seed_config_tree(tree, &host_dir, config_dir).map_err(|e| {
                 capnp::Error::failed(format!("seed {tree} into {}: {e}", host_dir.display()))
             })?;
@@ -4505,7 +4514,7 @@ impl control_capnp::control::Server for ControlImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "list_asks").entered();
-        pry!(self.gate.verify_live_control_standing("listAsks"));
+        pry!(self.gate.verify_live_control_read_standing("listAsks"));
         let filter = pry!(crate::ledger_wire::read_ask_filter(pry!(p.get_filter())));
         let listing = pry!(self.gate.admit_global_read().list_asks(&filter));
         let mut r = results.get();
@@ -4525,7 +4534,7 @@ impl control_capnp::control::Server for ControlImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "get_ask").entered();
-        pry!(self.gate.verify_live_control_standing("getAsk"));
+        pry!(self.gate.verify_live_control_read_standing("getAsk"));
         let request_id = pry!(pry!(p.get_request_id()).to_str()).to_owned();
         if let Some(detail) = pry!(self.gate.admit_global_read().get_ask(&request_id)) {
             crate::ledger_wire::set_ask_detail(results.get().init_ask(), &detail);
@@ -4582,7 +4591,7 @@ impl control_capnp::control::Server for ControlImpl {
     ) -> Promise<(), capnp::Error> {
         let _span = tracing::info_span!("rpc", method = "subscribe_ledger_events").entered();
         let p = pry!(params.get());
-        pry!(self.gate.verify_live_control_standing("subscribeLedgerEvents"));
+        pry!(self.gate.verify_live_control_read_standing("subscribeLedgerEvents"));
         let callback = pry!(p.get_callback());
         let since = p.get_since_generation();
         let guard = self.gate.admit_global_read();
@@ -4604,7 +4613,7 @@ impl control_capnp::control::Server for ControlImpl {
             log::debug!("Started ledger-events subscription for kernel {kernel_id} from generation {since}");
 
             'outer: loop {
-                if !reader.has_live_control_standing() {
+                if !reader.has_live_control_standing_with_db(&kernel_db.lock()) {
                     disconnect.cancel("kaijutsu-control standing revoked");
                     break;
                 }
@@ -5292,7 +5301,7 @@ fn write_repl_snapshot(
 
 /// Fill a Cap'n Proto `RenderCue` builder. `lead` is relative nanos; the sink
 /// re-anchors at `receipt + lead` (`docs/time.md`).
-fn set_render_cue(mut builder: crate::audio_capnp::render_cue::Builder<'_>, cue: &kaijutsu_audio::RenderCue) {
+fn set_render_cue(mut builder: crate::common_capnp::render_cue::Builder<'_>, cue: &kaijutsu_audio::RenderCue) {
     builder.set_mime(&cue.mime);
     builder.set_lead_nanos(u64::try_from(cue.lead.as_nanos()).unwrap_or(u64::MAX));
     builder.set_epoch_ns(cue.epoch_ns);
@@ -5380,7 +5389,7 @@ pub(crate) fn spawn_midi_exchange_bridge(
 }
 
 /// Fill a Cap'n Proto `BeatRef` builder (`epochNs` lets the sink back-date to emission).
-fn set_beat_ref(mut builder: crate::audio_capnp::beat_ref::Builder<'_>, beat_ref: &kaijutsu_audio::BeatRef) {
+fn set_beat_ref(mut builder: crate::common_capnp::beat_ref::Builder<'_>, beat_ref: &kaijutsu_audio::BeatRef) {
     builder.set_beat(beat_ref.beat);
     builder.set_tempo_bps(beat_ref.tempo_bps);
     builder.set_epoch_ns(beat_ref.epoch_ns);
@@ -6000,6 +6009,8 @@ async fn send_block_event(
     payload: &BlockFlow,
     sub_seq: u64,
     kernel_id: impl std::fmt::Display + Copy,
+    unsupported_render_cue: &mut bool,
+    unsupported_beat_sync: &mut bool,
 ) -> bool {
     match payload {
         BlockFlow::Inserted {
@@ -6146,9 +6157,45 @@ async fn send_block_event(
             }
             await_editor_callback(req.send().promise, BLOCK_CALLBACK_TIMEOUT, kernel_id).await
         }
-        BlockFlow::RenderCue { .. } | BlockFlow::BeatSync { .. } => {
-            // Audio/MIDI timing events travel over `kaijutsu-audio` (`audio.capnp`).
-            true
+        BlockFlow::RenderCue { context_id, cue } => {
+            if *unsupported_render_cue {
+                return true;
+            }
+            let mut req = callback.on_render_cue_request();
+            {
+                let mut params = req.get();
+                params.set_context_id(context_id.as_bytes());
+                params.set_sub_seq(sub_seq);
+                set_render_cue(params.reborrow().init_cue(), cue);
+            }
+            await_newer_editor_callback(
+                req.send().promise,
+                BLOCK_CALLBACK_TIMEOUT,
+                kernel_id,
+                "BlockEvents.onRenderCue",
+                unsupported_render_cue,
+            )
+            .await
+        }
+        BlockFlow::BeatSync { context_id, beat_ref } => {
+            if *unsupported_beat_sync {
+                return true;
+            }
+            let mut req = callback.on_beat_sync_request();
+            {
+                let mut params = req.get();
+                params.set_context_id(context_id.as_bytes());
+                params.set_sub_seq(sub_seq);
+                set_beat_ref(params.reborrow().init_beat_ref(), beat_ref);
+            }
+            await_newer_editor_callback(
+                req.send().promise,
+                BLOCK_CALLBACK_TIMEOUT,
+                kernel_id,
+                "BlockEvents.onBeatSync",
+                unsupported_beat_sync,
+            )
+            .await
         }
         // Filtered out at ingress by `bridge_carries`; `BlockEvents` has no method for these.
         BlockFlow::TextAppended { .. }
@@ -6220,6 +6267,8 @@ async fn run_block_bridge(
     let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
     let mut seq = BridgeSeq::default();
     let mut pending: Vec<BridgeItem> = Vec::new();
+    let mut unsupported_render_cue = false;
+    let mut unsupported_beat_sync = false;
 
     /// Drop events that belong on the `ContextObserver` change feed before
     /// allocating a `sub_seq` in the ordered lane.
@@ -6332,7 +6381,15 @@ async fn run_block_bridge(
                     let s = seq.next(msg.topic);
                     // A held console drift's body goes only to its owner's `user` key.
                     let concealed = readers.reader.concealed_flow(&readers.kernel, &msg.payload);
-                    let ok = send_block_event(&callback, concealed.as_ref().unwrap_or(&msg.payload), s, kernel_id).await;
+                    let ok = send_block_event(
+                        &callback,
+                        concealed.as_ref().unwrap_or(&msg.payload),
+                        s,
+                        kernel_id,
+                        &mut unsupported_render_cue,
+                        &mut unsupported_beat_sync,
+                    )
+                    .await;
                     i += 1;
                     ok
                 }
@@ -8754,7 +8811,7 @@ mod handler_shape_tests {
         .await;
 
         let seen = spans.0.lock().unwrap().clone();
-        for (method, least) in [("interrupt_context", 1), ("commit_capture", 2)] {
+        for (method, least) in [("interrupt_context", 1), ("shell_execute", 2)] {
             let of_method: Vec<_> = seen.iter().filter(|s| s.method == method).collect();
             assert_eq!(of_method.len(), 1, "{method}: {seen:?}");
             assert_eq!(of_method[0].parent, Some("rpc.request"), "{method}: {seen:?}");

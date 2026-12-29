@@ -684,6 +684,7 @@ mod tests {
         d.kernel_db().lock().seed_test_root_console().unwrap();
         let mut caller = create_and_play(&d, "hajime").await;
         let context = register_context(&d, Some("work"), None, caller.inv.principal_id);
+        d.kernel_db().lock().update_performer(context, Some(caller.inv.actor_id)).unwrap();
         caller.inv.context_id = Some(context);
         let epoch = d
             .kernel_db()

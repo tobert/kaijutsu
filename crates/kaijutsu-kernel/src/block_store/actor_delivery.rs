@@ -118,6 +118,7 @@ impl BlockStore {
     ) -> BlockStoreResult<Option<BlockId>> {
         let db_handle = self.journaling_db()?.ok_or(BlockStoreError::NoDatabaseConfigured)?;
         let context_id = delivery.target_context;
+        self.ensure_loaded(context_id)?;
         let mut entry = self.get_mut(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
         let db_guard = db_handle.lock();

@@ -694,3 +694,28 @@ pub async fn seed_context_with_rc_dir(server: &kaijutsu_server::SharedKernel, cr
     };
     seed_context_as(server, creator, label, &name).await
 }
+
+/// Seed host-only `rc/<character>/authority.toml` under `rc_root` from a
+/// shipped template (with `"exec"` stripped, matching `SshServerConfig::ephemeral`).
+#[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
+pub fn seed_authority_in(rc_root: &std::path::Path, character: &str, template: &str) {
+    let body = kaijutsu_kernel::authority_seed::authority_template(template)
+        .unwrap_or_else(|| panic!("missing authority template {template:?}"))
+        .replace("    \"exec\",\n", "")
+        .replace("\"exec\", ", "")
+        .replace(", \"exec\"", "")
+        .replace("\"exec\"", "");
+    kaijutsu_kernel::authority_seed::write_authority_file_if_absent(rc_root, character, &body)
+        .unwrap_or_else(|e| panic!("seed rc/{character}/authority.toml: {e}"));
+}
+
+/// Seed host-only `rc/<character>/authority.toml` on a running ephemeral kernel.
+#[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
+pub fn seed_character_authority(server: &kaijutsu_server::SharedKernel, character: &str, template: &str) {
+    let rc_root = server
+        .kernel
+        .vfs()
+        .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+        .expect("ephemeral kernel mounts /config/rc on a host directory");
+    seed_authority_in(&rc_root, character, template);
+}

@@ -865,6 +865,11 @@ mod tests {
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
         d.kernel().broker().set_kj_dispatcher(&d).await;
+        crate::vfs::VfsOps::write_all(
+            d.kernel().vfs().as_ref(),
+            std::path::Path::new("/config/kernel/gate.toml"),
+            b"[global]\nuncovered = \"allow\"\n",
+        ).await.expect("write isolated test gate");
         let [ann, banto, coder, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         {
             let db = d.kernel_db().lock();

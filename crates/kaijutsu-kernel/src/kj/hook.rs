@@ -458,7 +458,13 @@ mod tests {
     /// entering `Broker::call_tool`/`evaluate_phase`.
     #[tokio::test]
     async fn hook_remove_recovers_from_self_lockout() {
+        use crate::vfs::VfsOps;
         let d = dispatcher_with_builtin_servers().await;
+        d.set_self_arc();
+        d.kernel().vfs().write_all(
+            std::path::Path::new("/config/kernel/gate.toml"),
+            b"[global]\nuncovered = \"allow\"\n",
+        ).await.expect("write isolated test gate");
         let caller = test_helpers::test_caller(); // privileged: bypasses require_cap,
         // mirroring the rc lifecycle's trusted control plane — the same
         // bypass `require_cap`'s doc says a recovery path may rely on.

@@ -16,6 +16,9 @@ fn the_pair_recipe_makes_a_supervisor_and_a_actor_that_answers_to_it() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = SshServerConfig::ephemeral(addr.port());
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        seed_authority_in(&rc_root, "lead", "banto");
+        seed_authority_in(&rc_root, "hand", "actor");
         allow_in_shipped_gate(&config, &["pair", "kj context create", "kj character create"]);
         register_root_key(addr, config.root_key());
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -29,9 +32,9 @@ fn the_pair_recipe_makes_a_supervisor_and_a_actor_that_answers_to_it() {
         let root = kaijutsu_client::choose_parent(None, &contexts).unwrap().context_id;
         kernel.join_context(root, "pair-test").await.unwrap();
         for (name, dir) in [("lead", "banto"), ("hand", "actor")] {
-            let (_, out, status) =
-                shell_exec_wait_timeout(&kernel, &format!("kj character create {name} --rc {dir}"), root, 30_000).await;
-            assert_eq!(status, Status::Done, "kj character create {name}: {out}");
+            let argv = ["character", "create", name, "--rc", dir].map(String::from);
+            let res = kernel.execute_kj(root, &argv).await.unwrap();
+            assert_eq!(res.exit_code, 0, "kj character create {name}: {} {}", res.stderr, res.stdout);
         }
 
         let (_, out, status) =

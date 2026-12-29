@@ -145,6 +145,23 @@ impl Reader {
         }
     }
 
+    /// Like [`Self::has_live_control_standing`], and also admits a live root
+    /// person's own `KeyRole::Device` key (e.g. a phone running `kaijutsu-notify`
+    /// that reads concealed asks without `user` decision powers).
+    pub(crate) fn has_live_control_standing_with_db(&self, kernel_db: &kaijutsu_kernel::kernel_db::KernelDb) -> bool {
+        if self.has_live_control_standing() {
+            return true;
+        }
+        let (Some(fingerprint), Some(keyring)) = (self.fingerprint.as_deref(), self.keyring.as_ref()) else {
+            return false;
+        };
+        let is_own_device = matches!(
+            keyring.lock().role_for(fingerprint),
+            Ok(Some((principal, KeyRole::Device))) if principal == self.principal
+        );
+        is_own_device && matches!(kernel_db.is_live_person(self.principal), Ok(true))
+    }
+
     /// Whether this connection's SSH key is still present in `auth.db` and
     /// bound to this connection's principal (any role).
     pub(crate) fn binding_is_current(&self) -> bool {

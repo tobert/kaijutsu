@@ -520,11 +520,22 @@ fn apply_delivery(
             for change in delivery.changes() {
                 // A block the kernel dropped will never render again, so its
                 // wrapped lines go with it.
-                if let kaijutsu_client::ContextChange::BlockDeleted { block_id } = change {
-                    app.wrap.forget(block_id);
-                    if let Some(state) = feeds.text_states.get_mut(&context_id) {
-                        state.note_block_deleted(block_id);
+                match change {
+                    kaijutsu_client::ContextChange::BlockDeleted { block_id } => {
+                        app.wrap.forget(block_id);
+                        if let Some(state) = feeds.text_states.get_mut(&context_id) {
+                            state.note_block_deleted(block_id);
+                        }
                     }
+                    kaijutsu_client::ContextChange::TextReplaced { block_id, .. } => {
+                        if let Some(state) = feeds.text_states.get_mut(&context_id) {
+                            state.note_text_replaced(block_id);
+                        }
+                    }
+                    kaijutsu_client::ContextChange::BlockInserted { block, .. } => {
+                        feeds.text_states.entry(context_id).or_default().note_block_inserted(block);
+                    }
+                    _ => {}
                 }
                 app.apply_collapse_change(context_id, change);
             }
@@ -1211,7 +1222,7 @@ pub(super) mod tests {
         let next = draft_block(id, principal, 10, "x");
         deliver(&mut app, &mut feeds, id, 13, ContextChange::BlockInserted { block: Box::new(next.clone()), after_id: None });
         assert_eq!(app.current_draft().map(|(text, _)| text).as_deref(), Some("x"), "the new draft is ours to read");
-        deliver(&mut app, &mut feeds, id, 14, ContextChange::TextReplaced { block_id: next.id, content: "y".into() });
+        deliver(&mut app, &mut feeds, id, 14, ContextChange::TextReplaced { block_id: next.id, content: "xy".into() });
         assert_eq!(app.compose.text(), "xy", "a sibling's newer edit to the new draft still lands");
     }
 

@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use kaijutsu_kernel::invocation::Invocation;
 use kaijutsu_kernel::llm::{MockClient, Provider, stream::StreamEvent};
 use kaijutsu_kernel::mcp::{
-    CallContext, ContextToolBinding, InstanceId, InstancePolicy, KernelCallParams, KernelTool,
+    CallContext, Capability, ContextToolBinding, InstanceId, InstancePolicy, KernelCallParams, KernelTool,
     KernelToolResult, McpResult, McpServerLike, ServerNotification,
 };
 
@@ -37,6 +37,26 @@ impl McpServerLike for Probe {
 fn authenticated_prompt_and_performing_sender_are_separate_from_supervision() {
     run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
+        let rc_root = server
+            .kernel
+            .vfs()
+            .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::RC_ROOT))
+            .expect("ephemeral kernel mounts /config/rc on a host directory");
+        let auth_path = rc_root.join(PERFORMER).join("authority.toml");
+        let existing = std::fs::read_to_string(&auth_path).unwrap();
+        let updated = existing.replace("\"facade:shell\",", "\"facade:shell\",\n    \"test.request\",");
+        assert_ne!(updated, existing, "expected performer authority.toml to contain facade:shell:\n{existing}");
+        std::fs::write(&auth_path, updated).unwrap();
+        let cfg_root = server
+            .kernel
+            .vfs()
+            .resolve_real_path_sync(std::path::Path::new(kaijutsu_types::paths::CONFIG_ROOT))
+            .expect("ephemeral kernel mounts /config/kernel on a host directory");
+        std::fs::write(
+            cfg_root.join("gate.toml"),
+            "[global]\nallow = [\"test.request\"]\n",
+        )
+        .unwrap();
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
         let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
@@ -57,7 +77,9 @@ fn authenticated_prompt_and_performing_sender_are_separate_from_supervision() {
         let probe = Probe { id: id.clone(), notifications, inspect };
         let broker = server.kernel.broker();
         broker.register(Arc::new(probe), InstancePolicy::for_kernel(&server.kernel)).await.unwrap();
-        broker.set_binding(sender, ContextToolBinding::with_instances(vec![id.clone()])).await.unwrap();
+        let mut binding = ContextToolBinding::with_instances(vec![id.clone()]);
+        binding.grant(Capability::Facade("submit_input".into()));
+        broker.set_binding(sender, binding).await.unwrap();
         let load = kaijutsu_kernel::mcp::loaded::load_payload(&id, vec!["inspect_request".into()]);
         server.kernel.blocks().insert_notification_block_as(sender, None, &load, "load", None).unwrap();
         let done = |reason: &str| StreamEvent::Done { stop_reason: Some(reason.into()), input_tokens: None, output_tokens: None, extra: None };

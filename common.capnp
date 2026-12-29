@@ -100,3 +100,23 @@ enum VfsErrorKind {
   timedOut @13;          # ETIMEDOUT — the session may live; this op did not answer
   io @14;                # EIO, and anything with no better name
 }
+
+# Shared audio/MIDI timing directives carried on `AudioEvents` (`audio.capnp`)
+# and read-only passive UI `BlockEvents` (`ui.capnp`).
+struct RenderCue {
+  mime @0 :Text;          # audio/wav, audio/midi, text/vnd.abc, ...
+  leadNanos @1 :UInt64;   # Relative schedule lead; sink fires at receipt+lead.
+  union {
+    inline @2 :Data;
+    casHash @3 :Text;
+  }
+  epochNs @4 :UInt64;     # Sender wallclock at emission; 0 = unstamped.
+  onsetBeat @5 :Float64;
+  hasOnsetBeat @6 :Bool;
+}
+
+struct BeatRef {
+  beat @0 :Float64;
+  tempoBps @1 :Float64;
+  epochNs @2 :UInt64;     # Sender wallclock at emission; 0 = unstamped.
+}

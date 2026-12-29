@@ -229,6 +229,7 @@ async fn skills_mount_boot_seeds_and_reads_the_default_catalog() {
     let data = tempfile::tempdir().unwrap();
     let mounts = kaijutsu_server::config_mounts::ConfigMounts::new(config_root.path());
     support::init_root(data.path(), "tester");
+    support::seed_root_authority(&mounts, "tester");
     let shared = kaijutsu_server::rpc::create_shared_kernel(None, &mounts, Some(data.path()), &[], &[])
         .await
         .expect("kernel boots with a fresh config root");
@@ -253,6 +254,7 @@ async fn skills_tree_can_be_declared_at_another_host_directory() {
     let mut mounts = kaijutsu_server::config_mounts::ConfigMounts::new(config_root.path());
     mounts.set("/config/skills", elsewhere.path()).unwrap_or_else(|e| panic!("declare /config/skills: {e}"));
     support::init_root(data.path(), "tester");
+    support::seed_root_authority(&mounts, "tester");
     let shared = kaijutsu_server::rpc::create_shared_kernel(None, &mounts, Some(data.path()), &[], &[])
         .await
         .expect("kernel boots with a declared skills tree");

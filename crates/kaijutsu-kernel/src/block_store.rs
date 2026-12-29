@@ -637,15 +637,24 @@ impl BlockStore {
                 "Document language differs from persisted row; not treated as divergence"
             );
         }
-        // Ensure a persisted document's block rows are readable before
-        // reusing its ID.
-        if db.block_rows_available().map_err(|e| BlockStoreError::Db(e.to_string()))?
-            && db.document_has_block_rows(id).map_err(|e| BlockStoreError::Db(e.to_string()))?
-        {
-            db.read_block_rows(id).map_err(|e| BlockStoreError::UnreadableRow {
-                context: id,
-                reason: e.to_string(),
-            })?;
+        // Ensure any persisted block rows for this document ID are readable
+        // before reusing it (even if `rows_written` is still 0).
+        if db.block_rows_available().map_err(|e| BlockStoreError::Db(e.to_string()))? {
+            let has_rows = db.document_has_block_rows(id).map_err(|e| BlockStoreError::Db(e.to_string()))?
+                || db
+                    .conn_for_ledger()
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM blocks WHERE document_id = ?1)",
+                        [id.as_bytes().as_slice()],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(|e| BlockStoreError::Db(e.to_string()))?;
+            if has_rows {
+                db.read_block_rows(id).map_err(|e| BlockStoreError::UnreadableRow {
+                    context: id,
+                    reason: e.to_string(),
+                })?;
+            }
         }
 
         // The routine case: `kj context create` writes the row, then the
@@ -1109,7 +1118,7 @@ impl BlockStore {
         // fork copy while holding the source read guard — WITHOUT touching
         // `self.documents.entry(new_id)` (avoids DashMap self-deadlock on same
         // shard and AB/BA deadlock on concurrent X->Y / Y->X forks).
-        self.flush_context_stream_chunks(source_id, &source_entry, None);
+        self.flush_context_stream_chunks(source_id, &source_entry, None)?;
 
         let principal_id = self.principal_id();
         let forked_store = source_entry.doc.fork(new_id, principal_id);
@@ -1284,6 +1293,7 @@ impl BlockStore {
 
     /// Get the last non-draft block ID in a document (for ordering new blocks at the end).
     pub fn last_block_id(&self, context_id: ContextId) -> Option<BlockId> {
+        let _ = self.ensure_loaded(context_id);
         let entry = self.get(context_id)?;
         // `block_ids_ordered()` + `get_block_header()`, not `blocks_ordered()`:
         // only the id and status are needed, so skip building `BlockSnapshot`s
@@ -1312,6 +1322,7 @@ impl BlockStore {
     /// builds a snapshot only for the candidates it inspects, usually one,
     /// rather than materializing every block's text.
     pub fn log_tail(&self, context_id: ContextId, exclude: &BlockId) -> Option<BlockId> {
+        let _ = self.ensure_loaded(context_id);
         let entry = self.get(context_id)?;
         entry
             .doc
@@ -1343,6 +1354,7 @@ impl BlockStore {
 
     /// Maximum `Tick` over live blocks (used as playhead seed on re-arm).
     pub fn max_tick(&self, context_id: ContextId) -> BlockStoreResult<Option<Tick>> {
+        self.ensure_loaded(context_id)?;
         let entry = self
             .get(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
@@ -1430,7 +1442,10 @@ impl BlockStore {
         entry.foreign_change = None;
         // Drain any unflushed streamed tails into `block_chunks` before a
         // structural mutation updates headers, replaces text, or deletes blocks.
-        self.flush_context_stream_chunks(context_id, entry, db_guard.as_deref());
+        if let Err(error) = self.flush_context_stream_chunks(context_id, entry, db_guard.as_deref()) {
+            entry.poisoned = false;
+            return Err(error);
+        }
         let (payload, events, result) = match mutate(entry) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1468,7 +1483,35 @@ impl BlockStore {
                 _ => {}
             }
         }
-        self.emit_group(entry.kind, anchor_inserts(&entry.doc, events));
+        // Streamed blocks suppress per-token `TextAppended` on the wire; after
+        // the journal commit succeeds, emit one final `TextReplaced` immediately
+        // before any terminal `StatusChanged` so mirrors that did not poll
+        // `readText` mid-turn still receive the text without clearing the
+        // marker before commit or skipping `bump_gen` on real replacements.
+        let mut publish_events = Vec::with_capacity(events.len());
+        for event in events {
+            if let BlockFlow::StatusChanged {
+                block_id,
+                status,
+                version,
+                source,
+                ..
+            } = &event
+                && status.is_terminal()
+                && self.stream_tracker.take_unannounced_stream(block_id)
+                && let Some(after_text) = entry.doc.block_text(block_id)
+            {
+                publish_events.push(BlockFlow::TextReplaced {
+                    context_id,
+                    block_id: *block_id,
+                    content: Arc::from(after_text),
+                    version: *version,
+                    source: *source,
+                });
+            }
+            publish_events.push(event);
+        }
+        self.emit_group(entry.kind, anchor_inserts(&entry.doc, publish_events));
         entry.poisoned = false;
         Ok(result)
     }
@@ -4180,6 +4223,7 @@ impl BlockStore {
         held: bool,
         record_delivery: bool,
     ) -> BlockStoreResult<BlockId> {
+        self.ensure_loaded(context_id)?;
         let mut entry = self.get_mut(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
         self.accept_locked_recorded(context_id, &mut entry, None, |entry| {
             self.prepare_drift_insert(
@@ -4252,6 +4296,7 @@ impl BlockStore {
     /// released drift still `Pending` or a dismissed one included. Refuses
     /// a block that is not a held drift.
     pub fn settle_held_drift(&self, context_id: ContextId, block_id: &BlockId, release: bool) -> BlockStoreResult<()> {
+        self.ensure_loaded(context_id)?;
         let mut entry = self.get_mut(context_id).ok_or(BlockStoreError::DocumentNotFound(context_id))?;
         self.accept_locked_recorded(context_id, &mut entry, None, |entry| {
             let Some(held) = entry.doc.get_block_snapshot(block_id).filter(|b| b.is_held_drift()) else {
@@ -5787,21 +5832,21 @@ mod tests {
             });
             assert!(held, "acceptance guard was released before_publish={before_publish}");
             let changes = drain_text_changes(&mut sub, &block);
-            let mut mirror = String::new();
             let mut versions = Vec::new();
+            let mut last = String::new();
             for change in changes {
                 match change {
-                    SeenChange::Appended { suffix, version } => {
-                        mirror.push_str(&suffix);
+                    SeenChange::Replaced { content, version } => {
+                        last = content;
                         versions.push(version);
                     }
-                    _ => panic!("expected appends"),
+                    _ => panic!("expected TextReplaced for non-streaming append"),
                 }
             }
-            assert_eq!(mirror, "AB");
+            assert_eq!(last, "AB");
             assert_eq!(versions, vec![2, 3]);
-            assert_eq!(store.get_content(ctx).unwrap(), mirror);
-            assert_eq!(replay_rows(&db, ctx).full_text(), mirror);
+            assert_eq!(store.get_content(ctx).unwrap(), last);
+            assert_eq!(replay_rows(&db, ctx).full_text(), last);
         }
     }
 
@@ -7723,8 +7768,8 @@ mod tests {
         db.lock()
             .conn_for_ledger()
             .execute(
-                "INSERT INTO blocks (document_id, principal_id, seq, order_key, kind, role, status, content_type, created_at, char_len) \
-                 VALUES (?1, ?2, 1, 'V0', 'text', 'system', 5, 'plain', 1, 0)",
+                "INSERT INTO blocks (document_id, principal_id, seq, order_key, kind, role, status, content_type, created_at, updated_at, char_len, task_status) \
+                 VALUES (?1, ?2, 1, 'V0', 'text', 'system', 5, 'plain', 1, 1, 0, '')",
                 rusqlite::params![ctx.as_bytes().as_slice(), PrincipalId::system().as_bytes().as_slice()],
             )
             .unwrap();
@@ -7915,15 +7960,15 @@ mod tests {
             store.append_text(ctx, &block_id, chunk).unwrap();
             let seen = drain_text_changes(&mut sub, &block_id);
             let version = store.version(ctx).unwrap();
+            expected.push_str(chunk);
             assert_eq!(
                 seen,
-                vec![SeenChange::Appended {
-                    suffix: chunk.to_string(),
+                vec![SeenChange::Replaced {
+                    content: expected.clone(),
                     version,
                 }],
-                "an append must publish exactly the characters it added"
+                "non-streaming append publishes full post-mutation TextReplaced on the wire"
             );
-            expected.push_str(chunk);
         }
 
         let text = store
@@ -7954,11 +7999,11 @@ mod tests {
 
         assert_eq!(
             drain_text_changes(&mut sub, &block_id),
-            vec![SeenChange::Appended {
-                suffix: "です".to_string(),
+            vec![SeenChange::Replaced {
+                content: "日本語です".to_string(),
                 version: store.version(ctx).unwrap(),
             }],
-            "an edit landing at the character count is an append, whatever tool made it"
+            "non-streaming edit_text publishes full post-mutation TextReplaced on the wire"
         );
     }
 
@@ -8694,8 +8739,35 @@ mod tests {
             )
             .unwrap();
 
+        // Simulate a pre-Wave-1E context whose rows were not yet migrated and
+        // whose legacy `doc_snapshots` table holds a corrupt snapshot.
+        db.lock()
+            .conn_for_ledger()
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS doc_snapshots (
+                    document_id BLOB NOT NULL,
+                    seq INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    state BLOB NOT NULL,
+                    PRIMARY KEY (document_id, seq)
+                );
+                CREATE TABLE IF NOT EXISTS oplog (
+                    document_id BLOB NOT NULL,
+                    seq INTEGER NOT NULL,
+                    payload BLOB NOT NULL,
+                    PRIMARY KEY (document_id, seq)
+                );",
+            )
+            .unwrap();
         db.lock()
             .write_snapshot_and_truncate(ctx, 0, 1, b"not a valid StoreSnapshot")
+            .unwrap();
+        db.lock()
+            .conn_for_ledger()
+            .execute(
+                "UPDATE documents SET rows_written = 0 WHERE document_id = ?1",
+                rusqlite::params![ctx.as_bytes().as_slice()],
+            )
             .unwrap();
         drop(store);
 
@@ -8883,12 +8955,12 @@ mod tests {
         assert_eq!(
             drain_text_changes(&mut sub, &block_id),
             vec![
-                SeenChange::Appended {
-                    suffix: "a".to_string(),
+                SeenChange::Replaced {
+                    content: "a".to_string(),
                     version: after_first,
                 },
-                SeenChange::Appended {
-                    suffix: String::new(),
+                SeenChange::Replaced {
+                    content: "a".to_string(),
                     version: after_empty,
                 },
             ]

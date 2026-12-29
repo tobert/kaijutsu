@@ -179,7 +179,7 @@ mod tests {
         let d = test_dispatcher().await;
         d.kernel().mount("/mnt/w", crate::vfs::LocalBackend::new(dir.path())).await;
         let ctx = register_context(&d, Some("w"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let added = d.dispatch(&argv(&["watch", "add", "/mnt/w/./AGENTS.md"]), &c).await;
         assert!(added.is_ok(), "{added:?}");
@@ -207,7 +207,7 @@ mod tests {
         d.kernel().mount("/tmp", crate::vfs::backends::MemoryBackend::new()).await;
         crate::vfs::VfsOps::write_all(d.kernel().vfs().as_ref(), std::path::Path::new("/tmp/a"), b"x").await.unwrap();
         let ctx = register_context(&d, Some("w"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let refused = d.dispatch(&argv(&["watch", "add", "/tmp/a"]), &c).await;
         assert!(refused.message().contains("no host file behind it"), "{refused:?}");
         assert!(d.kernel_db().lock().list_watches(ctx).unwrap().is_empty());

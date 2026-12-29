@@ -92,6 +92,8 @@ impl Held {
         let addr = listener.local_addr().unwrap();
         let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "ann");
         common::allow_in_shipped_gate(&config, &[]);
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        common::seed_authority_in(&rc_root, "claude", "actor");
         let amy_key = config.root_key();
         let auth_path = config.auth_db_path.clone().unwrap();
         let claude = kaijutsu_types::PrincipalId::new();
@@ -176,6 +178,28 @@ impl Held {
                 if let Some(run) = ops.iter().find(|op| op.receipt.ask_id.as_deref() == Some(self.ask_id.as_str())).filter(|op| op.completed_at.is_some()) {
                     return run.envelope.as_ref().map(|e| e.stderr.clone()).unwrap_or_default();
                 }
+                if ops.iter().all(|op| op.receipt.ask_id.as_deref() != Some(self.ask_id.as_str())) {
+                    let notice: Option<String> = {
+                        let conn = rusqlite::Connection::open(self.auth_path.with_file_name("kernel.db")).unwrap();
+                        let mut stmt = conn
+                            .prepare("SELECT message FROM execution_notifications WHERE kind = 'approval' AND source_id = ?1 AND message IS NOT NULL")
+                            .unwrap();
+                        stmt.query_map([&self.ask_id], |row| row.get(0))
+                            .unwrap()
+                            .next()
+                            .transpose()
+                            .unwrap()
+                    };
+                    if let Some(message) = notice {
+                        return message;
+                    }
+                    if self.kernel.kernel_db.lock().undelivered_answers().unwrap().iter().all(|a| a.request_id != self.ask_id)
+                        && let Some(notice) = self.kernel.documents.block_snapshots(self.parent).unwrap().into_iter()
+                            .find(|b| b.content.contains(&self.ask_id) && b.content.contains("nothing was run"))
+                    {
+                        return notice.content;
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }).await.expect("the approved run settles")
@@ -235,7 +259,10 @@ fn a_held_create_whose_enrollment_ended_before_approval_creates_nothing() {
             let allowed = held.allow().await;
             assert_eq!(allowed.exit_code, 0, "{ending}: the person's answer is recorded: {} {}", allowed.stdout, allowed.stderr);
             let said = held.settled_run().await;
-            assert!(said.contains("denied"), "{ending}: the run says it was refused: {said}");
+            assert!(
+                said.contains("denied") || said.contains("revoked or changed; nothing was run"),
+                "{ending}: the run says it was refused: {said}"
+            );
             assert!(held.made().is_empty(), "{ending}: the approved create made {:?}", held.made());
             assert_eq!(held.claude_actor.resolve_context_label("held").await.unwrap().map(|c| c.id), None, "{ending}");
         });

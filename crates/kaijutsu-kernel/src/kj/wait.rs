@@ -1087,7 +1087,11 @@ mod tests {
         assert_eq!(data_of(&d.dispatch(&drift_wait(None, "0"), &receiver).await)["status"], "timeout");
         assert!(!d.dispatch(&drift_wait(Some(cursor), "0"), &author).await.is_ok());
         let outsider = d.dispatch(&drift_wait(Some(cursor), "0"), &caller_with_context(target)).await;
-        assert_eq!(outsider.message(), "kj wait: --from requires a context you perform or own");
+        assert!(
+            !outsider.is_ok() && outsider.message().contains("not one this caller performs or owns"),
+            "unexpected outsider response: {}",
+            outsider.message()
+        );
         assert!(!d.kernel().turn_in_flight(target));
     }
 
@@ -1500,7 +1504,7 @@ mod tests {
                 (Role::Model, BlockKind::Text, Status::Done, "did it"),
             ],
         );
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let r = d.dispatch(&[s("wait")], &c).await;
         assert!(r.is_ok(), "wait failed: {}", r.message());
@@ -1531,7 +1535,7 @@ mod tests {
                 (Role::System, BlockKind::Trace, Status::Done, "S10 notify [ok]"),
             ],
         );
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -1567,7 +1571,7 @@ mod tests {
                 ),
             ],
         );
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -1597,7 +1601,7 @@ mod tests {
             ],
         );
         let turn_lease = d.kernel().turns().begin(ctx);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let d2 = std::sync::Arc::clone(&d);
         let waiter = tokio::spawn(async move {
@@ -1633,7 +1637,7 @@ mod tests {
             seed(&d, context, principal, &[(Role::User, BlockKind::Text, Status::Done, "go")]);
             let first = d.kernel().turns().begin(context);
             let second = d.kernel().turns().begin(context);
-            let caller = caller_with_context(context);
+            let caller = performer_caller(&d, context);
             let waiting = d.clone();
             let mut waiter = tokio::spawn(async move {
                 waiting.dispatch(&[s("wait"), s("--timeout"), s("30")], &caller).await
@@ -1694,8 +1698,9 @@ mod tests {
         drop(lease);
 
         let waiting = d.clone();
+        let caller = performer_caller(&d, context);
         let waiter = tokio::spawn(async move {
-            waiting.dispatch(&[s("wait"), s("--timeout"), s("30")], &caller_with_context(context)).await
+            waiting.dispatch(&[s("wait"), s("--timeout"), s("30")], &caller).await
         });
         await_subscriber(&d, "turn.completed").await;
         d.kernel().turn_flows().publish(event);
@@ -1722,7 +1727,7 @@ mod tests {
             ],
         );
         let turn_lease = d.kernel().turns().begin(ctx);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let d2 = std::sync::Arc::clone(&d);
         let waiter = tokio::spawn(async move {
@@ -1760,8 +1765,9 @@ mod tests {
         ]);
         let lease = d.kernel().turns().begin(context);
         let waiting = d.clone();
+        let caller = performer_caller(&d, context);
         let waiter = tokio::spawn(async move {
-            waiting.dispatch(&[s("wait"), s("--timeout"), s("2")], &caller_with_context(context)).await
+            waiting.dispatch(&[s("wait"), s("--timeout"), s("2")], &caller).await
         });
         await_subscriber(&d, "turn.completed").await;
         let unrelated = ContextId::new();
@@ -1800,7 +1806,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("lane"), None, principal);
         seed(&d, ctx, principal, &[(Role::User, BlockKind::Text, Status::Done, "do the cleanup")]);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let request_id = pending_ask(&d, ctx, PrincipalId::new(), c.inv.actor_id);
 
         let r = d.dispatch(&[s("wait"), s("--timeout"), s("5")], &c).await;
@@ -1816,7 +1822,7 @@ mod tests {
     async fn ask_wait_names_the_decision_in_text() {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("review"), None, PrincipalId::new());
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let request = pending_ask(&d, ctx, PrincipalId::new(), c.inv.actor_id);
         let args = [s("wait"), s("--ask"), request.clone(), s("--timeout"), s("0")];
         let open = d.dispatch(&args, &c).await;
@@ -1833,7 +1839,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("lane"), None, principal);
         seed(&d, ctx, principal, &[(Role::User, BlockKind::Text, Status::Done, "do the cleanup")]);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         pending_ask(&d, ctx, PrincipalId::new(), PrincipalId::new());
 
         let r = d.dispatch(&[s("wait"), s("--timeout"), s("1")], &c).await;
@@ -1853,7 +1859,7 @@ mod tests {
             principal,
             &[(Role::User, BlockKind::Text, Status::Done, "nobody answers")],
         );
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let r = d
             .dispatch(&[s("wait"), s("--timeout"), s("1")], &c)
@@ -1879,7 +1885,7 @@ mod tests {
                 (Role::Model, BlockKind::Text, Status::Done, "done"),
             ],
         );
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let stranger = kaijutsu_types::BlockId::new(ContextId::new(), PrincipalId::new(), 7);
         let r = d
@@ -1929,7 +1935,7 @@ mod tests {
 
         let result = d.dispatch(&[
             s("wait"), s("--operation"), receipt.operation_id.clone(), s("--timeout"), s("0"),
-        ], &caller_with_context(context)).await;
+        ], &performer_caller(&d, context)).await;
         let data = data_of(&result);
         assert_eq!(data["status"], "running");
         assert_eq!(data["timed_out"], true);
@@ -1954,7 +1960,7 @@ mod tests {
         envelope.exit_code = Some(0);
         d.kernel().shell_operations().complete(&receipt.operation_id, envelope).unwrap();
         let args = [s("wait"), s("--operation"), receipt.operation_id.clone(), s("--timeout"), s("0")];
-        let caller = caller_with_context(context);
+        let caller = performer_caller(&d, context);
 
         let first = data_of(&d.dispatch(&args, &caller).await);
         let second = data_of(&d.dispatch(&args, &caller).await);
@@ -1990,7 +1996,7 @@ mod tests {
         let result = d.dispatch(&[
             s("wait"), s("--operation"), receipt.operation_id.clone(), s("--timeout"), s("0"),
             s("--max-bytes"), s("20"),
-        ], &caller_with_context(context)).await;
+        ], &performer_caller(&d, context)).await;
         let text = result.message();
         assert!(text.contains("error, exit 3"), "names the outcome: {text}");
         assert!(text.contains("verdict: 3 failed"), "keeps the end of stdout, where a run's verdict is: {text}");
@@ -2026,7 +2032,7 @@ mod tests {
         d.kernel().shell_operations().complete(&receipt.operation_id, envelope).unwrap();
         let result = d.dispatch(&[
             s("wait"), s("--operation"), receipt.operation_id, s("--brief"), s("--timeout"), s("0"),
-        ], &caller_with_context(context)).await;
+        ], &performer_caller(&d, context)).await;
         assert!(result.message().contains("error, no exit code"), "{}", result.message());
         assert!(result.message().contains("read the full receipt"));
         let data = data_of(&result);
@@ -2044,7 +2050,7 @@ mod tests {
         let receipt = register_operation(&d, owner_context, principal, "echo private");
         let result = d.dispatch(&[
             s("wait"), s("--operation"), receipt.operation_id, s("--timeout"), s("0"),
-        ], &caller_with_context(other_context)).await;
+        ], &performer_caller(&d, other_context)).await;
         assert!(!result.is_ok(), "an operation receipt must remain context-scoped");
         assert!(result.message().contains("not found in context"), "wrong-context error: {}", result.message());
     }

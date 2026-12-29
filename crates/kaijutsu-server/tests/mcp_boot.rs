@@ -46,10 +46,12 @@ transport = "carrier_pigeon"
     )
     .unwrap();
 
+    let mounts = kaijutsu_server::config_mounts::ConfigMounts::new(config_dir.path().join("config"));
     support::init_root(data_dir.path(), "tester");
+    support::seed_root_authority(&mounts, "tester");
     let shared = kaijutsu_server::rpc::create_shared_kernel(
         Some(config_dir.path()),
-        &kaijutsu_server::config_mounts::ConfigMounts::new(config_dir.path().join("config")),
+        &mounts,
         Some(data_dir.path()),
         &[],
         &[],

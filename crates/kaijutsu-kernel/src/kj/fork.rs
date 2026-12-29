@@ -3321,7 +3321,7 @@ mod tests {
     #[tokio::test]
     async fn fork_compact_help_and_selection_conflicts() {
         let d = test_dispatcher().await;
-        let c = caller_with_context(kaijutsu_types::ContextId::new());
+        let c = test_caller();
         let help = d.dispatch(&[s("fork"), s("--help")], &c).await;
         assert!(help.is_ok());
         println!("{}", help.message());
@@ -3626,7 +3626,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
-        let c = caller_with_context(source);
+        let c = performer_caller(&d, source);
         for flag in [vec![s("--model"), s("m")], vec![s("-m"), s("m")], vec![s("--distill-model"), s("m")]] {
             let mut argv = vec![s("fork"), s("--name"), s("child")];
             argv.extend(flag.clone());

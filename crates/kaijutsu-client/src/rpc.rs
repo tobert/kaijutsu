@@ -755,7 +755,12 @@ impl KernelHandle {
         let chan = ssh
             .open_subsystem(subsystem)
             .await
-            .map_err(|e| RpcError::Other(format!("SSH subsystem {subsystem} refused: {e}")))?;
+            .map_err(|e| match e {
+                crate::ssh::SshError::SubsystemRefused { subsystem } => {
+                    RpcError::SubsystemRefused { subsystem }
+                }
+                other => RpcError::Other(format!("SSH subsystem {subsystem} refused: {other}")),
+            })?;
         Ok(chan)
     }
 
@@ -1809,7 +1814,13 @@ impl KernelHandle {
         console: kaijutsu_types::ContextId,
     ) -> Result<crate::console_assist::AssistState, crate::console_assist::AssistCallError> {
         use crate::console_assist as assist;
-        let console_rpc = self.console_client().await.map_err(assist::AssistCallError::Rpc)?;
+        let console_rpc = match self.console_client().await {
+            Ok(c) => c,
+            Err(RpcError::SubsystemRefused { .. }) => {
+                return Ok(assist::AssistState::Unavailable(assist::Refusal::NotUserKey));
+            }
+            Err(e) => return Err(assist::AssistCallError::Rpc(e)),
+        };
         let mut request = console_rpc.assist_status_request();
         request.get().set_console_ctx(console.as_bytes());
         set_trace(request.get().init_trace());
@@ -1830,7 +1841,13 @@ impl KernelHandle {
         text: &str,
     ) -> Result<crate::console_assist::Answer<crate::console_assist::Submitted>, crate::console_assist::AssistCallError> {
         use crate::console_assist as assist;
-        let console_rpc = self.console_client().await.map_err(assist::AssistCallError::Rpc)?;
+        let console_rpc = match self.console_client().await {
+            Ok(c) => c,
+            Err(RpcError::SubsystemRefused { .. }) => {
+                return Ok(assist::Answer::Refused(assist::Refusal::NotUserKey));
+            }
+            Err(e) => return Err(assist::AssistCallError::Rpc(e)),
+        };
         let mut request = console_rpc.assist_submit_request();
         request.get().set_console_ctx(console.as_bytes());
         request.get().set_text(text);
@@ -1852,7 +1869,13 @@ impl KernelHandle {
         allow: bool,
     ) -> Result<crate::console_assist::Answer<crate::console_assist::Decided>, crate::console_assist::AssistCallError> {
         use crate::console_assist as assist;
-        let console_rpc = self.console_client().await.map_err(assist::AssistCallError::Rpc)?;
+        let console_rpc = match self.console_client().await {
+            Ok(c) => c,
+            Err(RpcError::SubsystemRefused { .. }) => {
+                return Ok(assist::Answer::Refused(assist::Refusal::NotUserKey));
+            }
+            Err(e) => return Err(assist::AssistCallError::Rpc(e)),
+        };
         let mut request = console_rpc.assist_decide_request();
         request.get().set_ask_id(ask_id);
         request.get().set_allow(allow);
@@ -1874,7 +1897,13 @@ impl KernelHandle {
         console: kaijutsu_types::ContextId,
     ) -> Result<crate::console_assist::Answer<crate::console_assist::Stopped>, crate::console_assist::AssistCallError> {
         use crate::console_assist as assist;
-        let console_rpc = self.console_client().await.map_err(assist::AssistCallError::Rpc)?;
+        let console_rpc = match self.console_client().await {
+            Ok(c) => c,
+            Err(RpcError::SubsystemRefused { .. }) => {
+                return Ok(assist::Answer::Refused(assist::Refusal::NotUserKey));
+            }
+            Err(e) => return Err(assist::AssistCallError::Rpc(e)),
+        };
         let mut request = console_rpc.assist_stop_request();
         request.get().set_console_ctx(console.as_bytes());
         set_trace(request.get().init_trace());
@@ -2482,9 +2511,10 @@ impl KernelHandle {
                         data,
                     });
                 }
-                Err(_) => {
+                Err(RpcError::SubsystemRefused { .. }) => {
                     self.mux.borrow_mut().console_unavailable = true;
                 }
+                Err(e) => return Err(e),
             }
         }
         let mut request = self.kernel.execute_kj_request();
@@ -3828,6 +3858,9 @@ pub enum RpcError {
     /// A gate or capability refused the call. Branch on `.kind` rather than parsing the message.
     #[error("{0}")]
     Refused(kaijutsu_types::Refusal),
+    /// The server refused an SSH subsystem channel before any RPC byte was sent.
+    #[error("SSH subsystem {subsystem} refused by server")]
+    SubsystemRefused { subsystem: String },
     #[error("{0}")]
     Other(String),
 }

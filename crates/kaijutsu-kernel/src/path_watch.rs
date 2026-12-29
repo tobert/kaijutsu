@@ -156,7 +156,7 @@ mod tests {
         let d = test_dispatcher().await;
         d.kernel().mount("/mnt/w", crate::vfs::LocalBackend::new(dir)).await;
         let ctx = register_context(&d, Some("w"), None, PrincipalId::new());
-        let added = d.dispatch(&["watch".into(), "add".into(), "/mnt/w/AGENTS.md".into()], &caller_with_context(ctx)).await;
+        let added = d.dispatch(&["watch".into(), "add".into(), "/mnt/w/AGENTS.md".into()], &performer_caller(&d, ctx)).await;
         assert!(added.is_ok(), "{added:?}");
         let host = dunce::canonicalize(dir.join("AGENTS.md")).unwrap();
         (d, ctx, host)

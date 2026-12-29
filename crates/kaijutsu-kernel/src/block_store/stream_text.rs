@@ -36,6 +36,7 @@ struct BlockStreamState {
     last_delta_at: Instant,
     rate_chars_per_sec: f32,
     flushed_byte_len: usize,
+    unannounced_stream: bool,
 }
 
 /// Shared tracker attached to a [`BlockStore`].
@@ -88,6 +89,7 @@ impl StreamTracker {
                 last_delta_at: Instant::now(),
                 rate_chars_per_sec: 0.0,
                 flushed_byte_len: current_byte_len,
+                unannounced_stream: false,
             })
             .generation
     }
@@ -104,6 +106,7 @@ impl StreamTracker {
                 last_delta_at: Instant::now(),
                 rate_chars_per_sec: 0.0,
                 flushed_byte_len,
+                unannounced_stream: false,
             },
         );
         self.notify_context(context_id);
@@ -122,6 +125,7 @@ impl StreamTracker {
                     last_delta_at: Instant::now(),
                     rate_chars_per_sec: 0.0,
                     flushed_byte_len: *byte_len,
+                    unannounced_stream: false,
                 },
             );
         }
@@ -168,7 +172,9 @@ impl StreamTracker {
             last_delta_at: now,
             rate_chars_per_sec: 0.0,
             flushed_byte_len: byte_len_before,
+            unannounced_stream: false,
         });
+        entry.unannounced_stream = true;
         let dt = now.duration_since(entry.last_delta_at).as_secs_f32().max(0.001);
         let inst_rate = delta_chars / dt;
         entry.rate_chars_per_sec = if entry.rate_chars_per_sec == 0.0 {
@@ -204,12 +210,15 @@ impl StreamTracker {
         ids
     }
 
-    pub(crate) fn take_all_dirty(&self) -> Vec<(ContextId, BlockId)> {
-        let keys: Vec<(ContextId, BlockId)> = self.dirty.iter().map(|e| *e.key()).collect();
-        for key in &keys {
-            self.dirty.remove(key);
-        }
-        keys
+    pub(crate) fn dirty_contexts(&self) -> Vec<ContextId> {
+        let mut seen = std::collections::HashSet::new();
+        self.dirty
+            .iter()
+            .filter_map(|e| {
+                let ctx = e.key().0;
+                seen.insert(ctx).then_some(ctx)
+            })
+            .collect()
     }
 
     pub(crate) fn metrics(&self, block_id: &BlockId, current_byte_len: usize) -> (u64, f32, u64) {
@@ -226,6 +235,15 @@ impl StreamTracker {
 
     pub(crate) fn flushed_byte_len(&self, block_id: &BlockId) -> Option<usize> {
         self.blocks.get(block_id).map(|e| e.flushed_byte_len)
+    }
+
+    /// Atomically read and clear whether `block_id` received unannounced
+    /// streamed deltas (`append_stream_text_as`). Keeps `generation` and the
+    /// entry intact so post-`Done` `readText` polls still observe `finished: true`.
+    pub(crate) fn take_unannounced_stream(&self, block_id: &BlockId) -> bool {
+        self.blocks
+            .get_mut(block_id)
+            .is_some_and(|mut e| std::mem::replace(&mut e.unannounced_stream, false))
     }
 
     pub(crate) fn set_flushed_byte_len(&self, block_id: &BlockId, byte_len: usize) {
@@ -346,13 +364,9 @@ impl BlockStore {
         context_id: ContextId,
         entry: &super::DocumentEntry,
         supplied_db: Option<&crate::kernel_db::KernelDb>,
-    ) {
-        let dirty = self.stream_tracker.take_dirty_for_context(context_id);
-        if dirty.is_empty() {
-            return;
-        }
+    ) -> BlockStoreResult<usize> {
         let Some(handle) = self.db.as_ref() else {
-            return;
+            return Ok(0);
         };
         let owned_guard;
         let db = match supplied_db {
@@ -362,6 +376,15 @@ impl BlockStore {
                 &owned_guard
             }
         };
+        // Take dirty keys only after acquiring `db.lock()` (while the caller
+        // holds `documents`) so concurrent flushers never drop or miss tails
+        // ahead of a structural commit.
+        let dirty = self.stream_tracker.take_dirty_for_context(context_id);
+        if dirty.is_empty() {
+            return Ok(0);
+        }
+        let mut flushed_count = 0;
+        let mut first_error: Option<String> = None;
         for block_id in dirty {
             let Some(snap) = entry.doc.get_block_snapshot(&block_id) else {
                 self.stream_tracker.forget_block(context_id, &block_id);
@@ -378,73 +401,43 @@ impl BlockStore {
             let tail = &snap.content[flushed..];
             let char_len = snap.content.chars().count();
             match db.flush_stream_chunk(context_id, &block_id, tail, char_len) {
-                Ok(()) => self
-                    .stream_tracker
-                    .set_flushed_byte_len(&block_id, snap.content.len()),
-                Err(error) => {
-                    tracing::error!(%context_id, block = %block_id.to_key(), %error, "failed to flush streamed chunk");
-                    self.stream_tracker.dirty.insert((context_id, block_id), ());
-                }
-            }
-        }
-    }
-
-    /// Flush all pending streamed chunks across every context without holding
-    /// any `DashMap` guard across blocking SQLite calls. Strict lock order is
-    /// `documents` (released before SQLite) -> `db` -> `stream_tracker.blocks`.
-    /// Two concurrent flushers serialize on `db.lock()` and re-check
-    /// `(expected_gen, flushed_byte_len)` inside it so tails are written once.
-    pub fn flush_all_stream_chunks(&self) -> usize {
-        self.stream_tracker.clear_flush_scheduled();
-        let dirty = self.stream_tracker.take_all_dirty();
-        let mut pending: Vec<(ContextId, BlockId, String, u64)> = Vec::new();
-        for (context_id, block_id) in dirty {
-            let Some(entry) = self.documents.get(&context_id) else {
-                continue;
-            };
-            if entry.poisoned {
-                continue;
-            }
-            let Some(snap) = entry.doc.get_block_snapshot(&block_id) else {
-                drop(entry);
-                self.stream_tracker.forget_block(context_id, &block_id);
-                continue;
-            };
-            let (generation, _, _) = self.stream_tracker.metrics(&block_id, snap.content.len());
-            pending.push((context_id, block_id, snap.content, generation));
-        }
-        let mut flushed_count = 0;
-        let Some(handle) = self.db.as_ref() else {
-            return 0;
-        };
-        for (context_id, block_id, content, expected_gen) in pending {
-            let db = handle.lock();
-            // Re-check generation and flushed offset strictly inside `db.lock()`
-            // so concurrent flushers never double-append and `replace_text`
-            // never lets a stale tail land after it.
-            let current_gen = self.stream_tracker.blocks.get(&block_id).map(|e| e.generation);
-            if current_gen != Some(expected_gen) {
-                continue;
-            }
-            let flushed = self
-                .stream_tracker
-                .flushed_byte_len(&block_id)
-                .unwrap_or(0)
-                .min(content.len());
-            if flushed >= content.len() {
-                continue;
-            }
-            let tail = &content[flushed..];
-            let char_len = content.chars().count();
-            match db.flush_stream_chunk(context_id, &block_id, tail, char_len) {
                 Ok(()) => {
-                    self.stream_tracker.set_flushed_byte_len(&block_id, content.len());
+                    self.stream_tracker
+                        .set_flushed_byte_len(&block_id, snap.content.len());
                     flushed_count += 1;
                 }
                 Err(error) => {
                     tracing::error!(%context_id, block = %block_id.to_key(), %error, "failed to flush streamed chunk");
                     self.stream_tracker.dirty.insert((context_id, block_id), ());
+                    if first_error.is_none() {
+                        first_error = Some(error.to_string());
+                    }
                 }
+            }
+        }
+        match first_error {
+            Some(msg) => Err(BlockStoreError::Db(msg)),
+            None => Ok(flushed_count),
+        }
+    }
+
+    /// Flush all pending streamed chunks across every context while holding
+    /// the document read guard (`try_get`, skipping locked/absent contexts so
+    /// this never deadlocks with `accept_permitted`). Strict lock order is
+    /// `documents` -> `db` -> `dirty` / `stream_tracker.blocks`.
+    pub fn flush_all_stream_chunks(&self) -> usize {
+        self.stream_tracker.clear_flush_scheduled();
+        let mut flushed_count = 0;
+        for context_id in self.stream_tracker.dirty_contexts() {
+            let entry = match self.documents.try_get(&context_id) {
+                dashmap::try_result::TryResult::Present(entry) => entry,
+                dashmap::try_result::TryResult::Locked | dashmap::try_result::TryResult::Absent => continue,
+            };
+            if entry.poisoned {
+                continue;
+            }
+            if let Ok(n) = self.flush_context_stream_chunks(context_id, &entry, None) {
+                flushed_count += n;
             }
         }
         flushed_count

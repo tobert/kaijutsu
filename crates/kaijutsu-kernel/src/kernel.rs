@@ -3542,9 +3542,11 @@ mod tests {
 
     #[tokio::test]
     async fn editor_session_roundtrip_through_kernel() {
-        let (kernel, dir) = kernel_with_rc_dir().await;
-        write_rc_file(&dir, "coder/create/S00.kai", b"hello");
-        let path = "/config/rc/coder/create/S00.kai";
+        let (kernel, _dir) = kernel_with_rc_dir().await;
+        let work_dir = tempfile::tempdir().unwrap();
+        kernel.mount("/work", crate::vfs::LocalBackend::new(work_dir.path())).await;
+        std::fs::write(work_dir.path().join("S00.kai"), b"hello").unwrap();
+        let path = "/work/S00.kai";
 
         // Open → type → state reflects, all through the kernel surface.
         let (id, st) = kernel.editor_open(path).await.unwrap();
@@ -3669,9 +3671,11 @@ mod tests {
         // principal → resume_editor returns that session's current state.
         use kaijutsu_types::{ContextId, PrincipalId};
 
-        let (kernel, dir) = kernel_with_rc_dir().await;
-        write_rc_file(&dir, "coder/create/S00.kai", b"hello");
-        let path = "/config/rc/coder/create/S00.kai";
+        let (kernel, _dir) = kernel_with_rc_dir().await;
+        let work_dir = tempfile::tempdir().unwrap();
+        kernel.mount("/work", crate::vfs::LocalBackend::new(work_dir.path())).await;
+        std::fs::write(work_dir.path().join("S00.kai"), b"hello").unwrap();
+        let path = "/work/S00.kai";
 
         // Nothing open at all → fail loud (no session to foreground).
         let me = PrincipalId::system();
@@ -3732,9 +3736,11 @@ mod tests {
     #[tokio::test]
     async fn only_the_opener_can_type_into_a_session() {
         use kaijutsu_types::PrincipalId;
-        let (kernel, dir) = kernel_with_rc_dir().await;
-        write_rc_file(&dir, "coder/create/S00.kai", b"hello");
-        let path = "/config/rc/coder/create/S00.kai";
+        let (kernel, _dir) = kernel_with_rc_dir().await;
+        let work_dir = tempfile::tempdir().unwrap();
+        kernel.mount("/work", crate::vfs::LocalBackend::new(work_dir.path())).await;
+        std::fs::write(work_dir.path().join("S00.kai"), b"hello").unwrap();
+        let path = "/work/S00.kai";
         let ann = PrincipalId::new();
         let model = PrincipalId::new();
         let (id, _) = kernel.editor_open_as(path, Some(owned_by(ann))).await.unwrap();
@@ -3761,9 +3767,11 @@ mod tests {
     #[tokio::test]
     async fn a_model_that_opened_in_a_persons_context_types_and_strangers_do_not() {
         use kaijutsu_types::PrincipalId;
-        let (kernel, dir) = kernel_with_rc_dir().await;
-        write_rc_file(&dir, "coder/create/S00.kai", b"hello");
-        let path = "/config/rc/coder/create/S00.kai";
+        let (kernel, _dir) = kernel_with_rc_dir().await;
+        let work_dir = tempfile::tempdir().unwrap();
+        kernel.mount("/work", crate::vfs::LocalBackend::new(work_dir.path())).await;
+        std::fs::write(work_dir.path().join("S00.kai"), b"hello").unwrap();
+        let path = "/work/S00.kai";
         let (ann, model, stranger) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
         let opener = crate::editor::EditorOpener { performer: model, ..owned_by(ann) };
         let (id, _) = kernel.editor_open_as(path, Some(opener)).await.unwrap();

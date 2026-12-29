@@ -66,9 +66,24 @@ async fn drive_turn_offering(
 ) -> (SharedBlockStore, ContextId, PrincipalId) {
     let documents = kernel.blocks().clone();
     let ctx = ContextId::new();
+    let player = PrincipalId::new();
     documents
         .create_document(ctx, DocumentKind::Conversation, None)
         .unwrap();
+    {
+        let db = kernel.kernel_db().lock();
+        if db.get_context(ctx).unwrap().is_none() {
+            db.insert_context(&crate::ContextRow {
+                context_id: ctx, label: None, system_prompt: None,
+                context_state: kaijutsu_types::ContextState::Live,
+                created_at: 0, created_by: player,
+                forked_from: None, fork_kind: None, archived_at: None, workspace_id: None,
+                preset_id: None, concluded_at: None, last_activity_at: None, promoted_at: None, pinned_slot: None,
+                demoted_at: None, paused_at: None, origin_host: None,
+                performer: None, supervisor_ctx: None, persona: None, board_id: None,
+            }).unwrap();
+        }
+    }
     if tools.iter().any(|tool| tool.name == DONE_TOOL) {
         // Registered as server boot registers it, and granted as a
         // coder's rc grants it: `*` does not cover `builtin.turn`.
@@ -76,6 +91,28 @@ async fn drive_turn_offering(
             crate::mcp::InstancePolicy::for_kernel(&kernel)).await.unwrap();
         bind.push(crate::mcp::InstanceId::new(crate::mcp::servers::BuiltinTurnServer::INSTANCE));
     }
+    let _dispatcher = if !bind.is_empty() && kernel.broker().kj_dispatcher().await.is_none() {
+        let config_backend = crate::vfs::backends::MemoryBackend::new();
+        kernel.mount(kaijutsu_types::paths::CONFIG_ROOT, config_backend).await;
+        crate::vfs::VfsOps::write_all(
+            kernel.vfs().as_ref(),
+            std::path::Path::new("/config/kernel/gate.toml"),
+            b"[global]\nuncovered = \"allow\"\n",
+        )
+        .await
+        .expect("write isolated test gate");
+        let dispatcher = Arc::new(crate::kj::KjDispatcher::new(
+            kernel.drift().clone(),
+            kernel.blocks().clone(),
+            kernel.kernel_db().clone(),
+            kernel.clone(),
+        ));
+        dispatcher.set_self_arc();
+        kernel.broker().set_kj_dispatcher(&dispatcher).await;
+        Some(dispatcher)
+    } else {
+        None
+    };
     if !bind.is_empty() {
         kernel.broker().set_binding(ctx, crate::mcp::ContextToolBinding::with_instances(bind)).await.unwrap();
         // The turn's roster resolves visible names, as a real turn's does.
@@ -85,7 +122,6 @@ async fn drive_turn_offering(
         }
     }
 
-    let player = PrincipalId::new();
     // The user/seed block the turn anchors after.
     let after = documents
         .insert_block_as(
@@ -265,8 +301,10 @@ async fn rejected_provider_content_writes_fail_the_turn() {
     let local = tokio::task::LocalSet::new();
     local.run_until(async {
         for thinking in [false, true] {
-            // Insert, append, optional thinking signature/summary, final status.
-            for rejected_write in 1..=if thinking { 5 } else { 3 } {
+            // Insert, optional thinking signature/summary, final status
+            // (streamed text deltas append in-memory via `append_stream_text_as`,
+            // bypassing `BlockStore::accept`).
+            for rejected_write in 1..=if thinking { 4 } else { 2 } {
                 let kernel = Arc::new(Kernel::new_ephemeral("content-write-refusal").await);
                 let mut terminal = kernel.turn_flows().subscribe("turn.*");
                 let mut events = if thinking { vec![StreamEvent::ThinkingStart,
@@ -279,7 +317,7 @@ async fn rejected_provider_content_writes_fail_the_turn() {
                     TurnOrigin::Interactive, kernel, provider, |_| {}, rejected_write,
                 ).await;
                 let event = terminal.try_recv().expect("one terminal event").payload;
-                if thinking && rejected_write == 4 {
+                if thinking && rejected_write == 3 {
                     assert!(matches!(event, TurnFlow::Completed { .. }), "display summary is optional: {event:?}");
                 } else {
                     let TurnFlow::Failed { error, .. } = event else {
@@ -296,13 +334,12 @@ async fn rejected_provider_content_writes_fail_the_turn() {
                     assert!(output.is_none(), "refused insert must not appear");
                 } else {
                     let output = output.expect("accepted partial output must remain");
-                    let expected = if rejected_write == 2 { "" }
-                        else if thinking { "reasoning must survive hydration" } else { "required output" };
+                    let expected = if thinking { "reasoning must survive hydration" } else { "required output" };
                     assert_eq!(output.content, expected);
-                    assert_eq!(output.status, if thinking && rejected_write == 4 { Status::Done } else { Status::Error });
+                    assert_eq!(output.status, if thinking && rejected_write == 3 { Status::Done } else { Status::Error });
                     if thinking {
-                        assert_eq!(output.signature.as_deref(), if rejected_write <= 3 { None } else { Some("signed-reasoning") });
-                        assert_eq!(output.summary.is_some(), rejected_write == 5);
+                        assert_eq!(output.signature.as_deref(), if rejected_write == 2 { None } else { Some("signed-reasoning") });
+                        assert_eq!(output.summary.is_some(), rejected_write == 4);
                     }
                 }
             }

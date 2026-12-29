@@ -68,7 +68,7 @@ fn list_contexts_tracks_an_accepted_turn_without_a_running_block() {
 #[test]
 fn list_contexts_reports_effort_copied_into_each_model_slot() {
     run_local(|| async {
-        let addr = start_server_with_mock_llm().await;
+        let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
         let root = choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
@@ -84,6 +84,7 @@ fn list_contexts_reports_effort_copied_into_each_model_slot() {
         let copy = ["character", "create", "--from", PERFORMER, "second-reader"].map(String::from);
         let result = kj.execute_kj_quiet(root, &copy).await.unwrap();
         assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        common::seed_character_authority(&server, "second-reader", "coder");
         let copied = create_context_as(&kj, "copied", "second-reader").await.unwrap();
 
         let contexts = kj.list_contexts().await.unwrap();

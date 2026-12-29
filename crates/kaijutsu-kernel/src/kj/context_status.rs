@@ -1996,9 +1996,7 @@ mod tests {
         let caller = test_caller();
         let lead = register_context(&d, Some("lead"), None, caller.inv.principal_id);
         perform_with_rc_dir(&d, lead, "supervisor");
-        let caller = crate::kj::KjCaller::new(
-            crate::invocation::Invocation::new(caller.inv.principal_id, Some(lead), caller.inv.session_id),
-        );
+        let caller = crate::kj::test_helpers::performer_caller(&d, lead);
 
         let worker = register_context(&d, Some("worker-a"), Some(lead), caller.inv.principal_id);
         perform_with_rc_dir(&d, worker, "actor");

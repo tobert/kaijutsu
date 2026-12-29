@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 struct Fixture {
     kernel: Arc<Kernel>,
+    _dispatcher: Arc<kaijutsu_kernel::KjDispatcher>,
     ctx_id: ContextId,
     exec_ctx: CallContext,
     store: SharedBlockStore,
@@ -84,6 +85,27 @@ async fn setup() -> Fixture {
     let store: SharedBlockStore = shared_block_store_with_db(db.clone(), ws_id, creator);
 
     let kernel = Arc::new(Kernel::new("broker-e2e", tmp.path(), store.clone(), db.clone()).await);
+    let gate_dir = tmp.path().join("config-kernel");
+    std::fs::create_dir_all(&gate_dir).unwrap();
+    std::fs::write(
+        gate_dir.join("gate.toml"),
+        "[global]\nallow = [\"test.mock:fail\"]\n",
+    )
+    .unwrap();
+    kernel
+        .vfs()
+        .mount(
+            kaijutsu_types::paths::CONFIG_ROOT,
+            kaijutsu_kernel::LocalBackend::new(&gate_dir),
+        )
+        .await;
+    let dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new(
+        kernel.drift().clone(),
+        store.clone(),
+        db.clone(),
+        kernel.clone(),
+    ));
+    kernel.broker().set_kj_dispatcher(&dispatcher).await;
 
     let ctx_id = ContextId::new();
     {
@@ -127,6 +149,7 @@ async fn setup() -> Fixture {
 
     Fixture {
         kernel,
+        _dispatcher: dispatcher,
         ctx_id,
         exec_ctx,
         store,
@@ -1395,6 +1418,13 @@ async fn setup_with_db() -> (Fixture, Arc<parking_lot::Mutex<KernelDb>>) {
         shared_block_store_with_db(db.clone(), ws_id, creator);
 
     let kernel = Arc::new(Kernel::new("phase5-m5", tmp.path(), store.clone(), db.clone()).await);
+    let dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new(
+        kernel.drift().clone(),
+        store.clone(),
+        db.clone(),
+        kernel.clone(),
+    ));
+    kernel.broker().set_kj_dispatcher(&dispatcher).await;
 
     let ctx_id = ContextId::new();
     {
@@ -1448,6 +1478,7 @@ async fn setup_with_db() -> (Fixture, Arc<parking_lot::Mutex<KernelDb>>) {
     let exec_ctx = kaijutsu_kernel::mcp::CallContext::new(creator, ctx_id, SessionId::new(), KernelId::new()).with_cwd("/");
     let fx = Fixture {
         kernel,
+        _dispatcher: dispatcher,
         ctx_id,
         exec_ctx,
         store,
@@ -1742,12 +1773,13 @@ async fn hooks_persist_across_kernel_restart() {
         .await.unwrap();
 
     // --- Kernel A: install a PreCall Deny on builtin.block. ---
-    let dispatcher = kaijutsu_kernel::KjDispatcher::new(
+    let dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new(
         kaijutsu_kernel::drift::shared_drift_router(),
         fx.store.clone(),
         db.clone(),
         fx.kernel.clone(),
-    );
+    ));
+    fx.kernel.broker().set_kj_dispatcher(&dispatcher).await;
     let caller = kaijutsu_kernel::KjCaller {
         privileged: true,
         ..kaijutsu_kernel::KjCaller::new(sys.inv.clone())
@@ -1808,6 +1840,13 @@ async fn hooks_persist_across_kernel_restart() {
     let kernel2 = Arc::new(
         Kernel::new("hook-persist-restart", tmp2.path(), store2.clone(), db.clone()).await,
     );
+    let dispatcher2 = Arc::new(kaijutsu_kernel::KjDispatcher::new(
+        kernel2.drift().clone(),
+        store2.clone(),
+        db.clone(),
+        kernel2.clone(),
+    ));
+    kernel2.broker().set_kj_dispatcher(&dispatcher2).await;
     let file_cache2 = kernel2.file_cache().clone();
     kernel2
         .register_builtin_mcp_servers(store2.clone(), file_cache2, None, db.clone())

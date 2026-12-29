@@ -485,9 +485,7 @@ fn spawn_beat_materializer(
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<WorkerJob>(MATERIALIZE_QUEUE_CAPACITY);
     let (done_tx, done_rx) = mpsc::channel::<WorkerCompletion>(MATERIALIZE_QUEUE_CAPACITY);
     let drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let handle = match std::thread::Builder::new()
-        .name("beat-materializer".into())
-        .spawn(move || {
+    let handle = match kaijutsu_kernel::spawn_kaish_thread("beat-materializer", move || {
             let derivers = DeriverRegistry::production();
             let cas = kernel.cas().clone();
             while let Ok(job) = job_rx.recv() {

@@ -593,6 +593,8 @@ mod tests {
         d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::from_mounts(d.kernel().vfs().clone())));
         let rc_host = d.kernel().vfs().real_path(std::path::Path::new("/config/rc")).await.unwrap().unwrap();
         std::fs::create_dir_all(rc_host.join(TEST_PERFORMER)).unwrap();
+        std::fs::write(rc_host.join(TEST_PERFORMER).join("authority.toml"),
+            "version = 1\n\n[native]\ngrants = [\"house\"]\n").unwrap();
         std::fs::write(rc_host.join(TEST_PERFORMER).join("config-writes.toml"),
             "version = 1\nwrite = [\"/config/kernel/theme.toml\"]\n").unwrap();
         let granted = d.dispatch(&[s("config"), s("reset"), s("theme.toml")], &character).await;

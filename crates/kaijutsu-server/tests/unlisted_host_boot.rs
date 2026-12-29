@@ -22,6 +22,7 @@ async fn the_hosts_proc_and_sys_are_unlisted_but_reachable_by_name() {
     let mounts = ConfigMounts::new(root.path());
 
     support::init_root(data.path(), "tester");
+    support::seed_root_authority(&mounts, "tester");
     let shared = kaijutsu_server::rpc::create_shared_kernel(None, &mounts, Some(data.path()), &[], &[])
         .await
         .expect("kernel boots");
@@ -58,6 +59,7 @@ async fn a_named_path_is_unlisted_but_reachable_by_name() {
     let hidden = host.path().join("logs");
 
     support::init_root(data.path(), "tester");
+    support::seed_root_authority(&mounts, "tester");
     let shared = kaijutsu_server::rpc::create_shared_kernel(
         None, &mounts, Some(data.path()), &[], std::slice::from_ref(&hidden),
     )
@@ -79,9 +81,11 @@ async fn an_unusable_unlisted_path_refuses_the_boot() {
     for (path, reason) in [("logs", "not absolute"), ("/", "the whole namespace")] {
         let root = tempfile::tempdir().expect("config root");
         let data = tempfile::tempdir().expect("data dir");
+        let mounts = ConfigMounts::new(root.path());
         support::init_root(data.path(), "tester");
+        support::seed_root_authority(&mounts, "tester");
         let error = match kaijutsu_server::rpc::create_shared_kernel(
-            None, &ConfigMounts::new(root.path()), Some(data.path()), &[], &[std::path::PathBuf::from(path)],
+            None, &mounts, Some(data.path()), &[], &[std::path::PathBuf::from(path)],
         ).await {
             Ok(_) => panic!("unlisting '{path}' must refuse the boot"),
             Err(error) => error.to_string(),

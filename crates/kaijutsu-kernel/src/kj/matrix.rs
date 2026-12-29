@@ -660,9 +660,9 @@ pub(crate) const VERB_MATRIX: &[VerbSpec] = &[
     v!("preset save",   Write,   OwnContext, HOUSE_AND_OPERATOR, Open, GF::None),
     v!("preset show",   Read,    OwnContext, HOUSE,              Open, GF::None),
 
-    // price (house / catalog)
+    // price (house / catalog; live `import` checks `config-write` or `catalog` in handler while `--dry-run` needs only `house`)
     v!("price history",      Read,  OwnContext, HOUSE_OR_CATALOG, Open, GF::None),
-    v!("price import",       FlagRead { flag: "dry_run" }, OwnContext, PRICE_WRITE_CAP, Open, GF::None),
+    v!("price import",       FlagRead { flag: "dry_run" }, OwnContext, HOUSE_OR_CATALOG, Open, GF::None),
     v!("price list",         Read,  OwnContext, HOUSE_OR_CATALOG, Open, GF::None),
     v!("price set",          Write, OwnContext, PRICE_WRITE_CAP,  Open, GF::None),
     v!("price set-tool",     Write, OwnContext, PRICE_WRITE_CAP,  Open, GF::None),

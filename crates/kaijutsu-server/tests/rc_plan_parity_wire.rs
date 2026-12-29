@@ -34,7 +34,6 @@ async fn install(vfs: &impl VfsOps) {
     ] {
         vfs.write_all(Path::new(path), body.as_bytes()).await.unwrap_or_else(|e| panic!("write {path}: {e}"));
     }
-    vfs.symlink(Path::new(CREATE).join("S00-link.kai").as_path(), Path::new(LINK_TARGET)).await.unwrap();
 }
 
 async fn kj(kernel: &KernelHandle, root: ContextId, args: &[&str]) -> Value {
@@ -67,6 +66,16 @@ fn create_plan_matches_native_and_session_create() {
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
         install(server.kernel.vfs().as_ref()).await;
+        let rc_root = server
+            .kernel
+            .vfs()
+            .resolve_real_path_sync(Path::new(kaijutsu_types::paths::RC_ROOT))
+            .expect("ephemeral rc host root");
+        std::os::unix::fs::symlink(
+            "../../lib/create/plan-parity-link.kai",
+            rc_root.join("plan-parity/create/S00-link.kai"),
+        )
+        .unwrap();
         let character = rc_performer(&kernel, DIR).await.unwrap();
         if let Some(rc_root) = server
             .kernel

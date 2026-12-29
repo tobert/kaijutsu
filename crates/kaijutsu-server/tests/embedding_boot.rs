@@ -48,7 +48,9 @@ fn row(dimensions: i64, timeout_ms: i64) -> impl FnOnce(BackendId) -> EmbeddingC
 }
 
 async fn boot(dir: &std::path::Path) -> std::sync::Arc<kaijutsu_server::rpc::SharedKernelState> {
-    create_shared_kernel(None, &ConfigMounts::new(dir.join("config")), Some(dir), &[], &[]).await.unwrap()
+    let mounts = ConfigMounts::new(dir.join("config"));
+    crate::support::seed_root_authority(&mounts, "tester");
+    create_shared_kernel(None, &mounts, Some(dir), &[], &[]).await.unwrap()
 }
 
 #[tokio::test]

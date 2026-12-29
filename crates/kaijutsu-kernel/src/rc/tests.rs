@@ -6,6 +6,28 @@
         d.kernel().admit_context(context).expect("admit rc lifecycle")
     }
 
+    async fn attach_authority(d: &KjDispatcher) {
+        d.kernel_db().lock().set_authority(std::sync::Arc::new(
+            crate::authority::AuthorityService::from_mounts(d.kernel().vfs().clone()),
+        ));
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
+    }
+
+    async fn realize_test_binding(d: &KjDispatcher, ctx: ContextId) {
+        let binding = {
+            let mut db = d.kernel_db().lock();
+            let performer = db.get_context(ctx).unwrap().unwrap().performer.unwrap();
+            let auth = db
+                .placement_authority_for(performer, crate::kernel_db::ContextPlacement::Kernel)
+                .unwrap()
+                .expect("test performer has authority.toml");
+            let binding = auth.grants;
+            db.upsert_context_binding(ctx, &binding).unwrap();
+            binding
+        };
+        d.kernel().broker().set_binding(ctx, binding).await.unwrap();
+    }
+
     fn test_invocation<'a>(verb: &'a str, admission: &'a crate::runtime::admission::ContextAdmission) -> RcInvocation<'a> {
         RcInvocation::new(verb, admission, &tokio_util::sync::CancellationToken::new())
     }
@@ -399,6 +421,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
                 let d = std::sync::Arc::new(test_dispatcher_rc().await);
                 d.set_self_arc();
+                attach_authority(&d).await;
                 let caller = console_caller(&d);
                 let source = caller.inv.context_id.unwrap();
                 let performer = rc_performer(&d, "chomosuke");
@@ -428,7 +451,10 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
                 let read = d.dispatch(&["board".into(), "read".into(), topic], &caller).await;
                 assert!(read.is_ok(), "{}", read.message());
                 assert!(read.message().contains("Observations of context"));
-                d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+                match d.block_store().create_document(source, crate::DocumentKind::Conversation, None) {
+                    Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
+                    Err(e) => panic!("create source document: {e}"),
+                }
                 d.block_store().insert_block_as(source, None, None, Role::User, BlockKind::Text,
                     "a message to observe", Status::Done, ContentType::Plain, Some(caller.inv.actor_id)).unwrap();
                 install_rc_script_file(&d, "/config/rc/chomosuke/lib/observe.kai",
@@ -728,21 +754,11 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
                         assert!(result.is_err(), "{column} fault must stop the lifecycle");
                         assert!(d.kernel().shutdown_runtime_worker().await.is_err(), "unsettled output must make shutdown fail");
                         d.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
-                        let contents = if column == "projected_at" {
-                            assert!(d.kernel().shutdown_runtime_worker().await.is_err(),
-                                "a failed block journal transaction requires document recovery");
-                            let db = d.kernel_db().clone();
-                            let workspace = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
-                            let blocks = crate::block_store::shared_block_store_with_db(db.clone(), workspace, PrincipalId::system());
-                            let recovered = crate::rc::settlement::RcSettlements::new(db, blocks.clone());
-                            recovered.recover().expect("restart projects retained output without execution");
-                            recovered.recover().expect("recovery is idempotent");
-                            blocks.block_snapshots(context).unwrap().into_iter().map(|block| block.content).collect::<Vec<_>>()
-                        } else {
-                            d.kernel().shutdown_runtime_worker().await.expect("repair retries settlement without execution");
-                            d.kernel().shutdown_runtime_worker().await.expect("settlement retry is idempotent");
-                            block_contents_in(&d, context)
-                        };
+                        // Failed block journal writes roll back the in-memory document cleanly so
+                        // settlement retry projects the retained output without re-running source.
+                        d.kernel().shutdown_runtime_worker().await.expect("repair retries settlement without execution");
+                        d.kernel().shutdown_runtime_worker().await.expect("settlement retry is idempotent");
+                        let contents = block_contents_in(&d, context);
                         assert_eq!(contents.iter().filter(|body| *body == "executed-once").count(), 1);
                         assert_eq!(contents.iter().filter(|body| body.contains("retained-after-storage-fault")).count(), 1);
                         assert!(!contents.iter().any(|body| body == "later-must-not-run"));
@@ -3307,6 +3323,14 @@ esac
         let mid = lookup_context_id(&d, "mid");
 
         let performer = rc_performer(&d, "mcp");
+        if grant_done {
+            use crate::vfs::VfsOps as _;
+            let rc_host = d.kernel().vfs().real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("host rc root");
+            let auth_path = rc_host.join(&performer).join(crate::authority::AUTHORITY_FILE);
+            let existing = std::fs::read_to_string(&auth_path).unwrap();
+            let updated = existing.replace("grants = [", "grants = [\n    \"builtin.turn\",");
+            std::fs::write(&auth_path, updated).unwrap();
+        }
         let principal = d.kernel_db().lock().get_character_by_name(&performer).unwrap().unwrap().principal_id;
         d.kernel_db().lock().seed_test_slots(principal, "mock", "mock-model", &["model"]).unwrap();
         install_rc_script_file(
@@ -3803,6 +3827,20 @@ esac
         // rotation's own authority rule can refuse it.
         let outsider_ctx = register_context(&d, Some("outsider"), None, PrincipalId::new());
         let outsider = performer_caller(&d, outsider_ctx);
+        {
+            use crate::vfs::VfsOps as _;
+            let outsider_name = d.kernel_db().lock().get_character(outsider.inv.actor_id).unwrap().unwrap().name;
+            let rc_host = d.kernel().vfs().real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("host rc root");
+            crate::authority_seed::write_authority_file_if_absent(
+                &rc_host,
+                &outsider_name,
+                "version = 1\n[native]\ngrants = [\"operator\"]\n",
+            ).unwrap();
+            let mut binding = crate::mcp::ContextToolBinding::new();
+            binding.grant(crate::mcp::Capability::Operator);
+            d.kernel_db().lock().upsert_context_binding(outsider_ctx, &binding).unwrap();
+            d.kernel().broker().set_binding(outsider_ctx, binding).await.unwrap();
+        }
         let refused = d.dispatch(&argv(&["context", "rotate", &rot.to_hex()]), &outsider).await;
         assert!(!refused.is_ok(), "a caller with no authority may not rotate: {}", refused.message());
         assert!(!refused.message().contains("already has a rotation"),
@@ -5054,6 +5092,7 @@ esac
     async fn actor_with_script(d: &std::sync::Arc<KjDispatcher>, script: Vec<Vec<crate::llm::StreamEvent>>) -> (ContextId, &'static str) {
         use crate::llm::{MockClient, Provider};
         d.set_self_arc();
+        attach_authority(d).await;
         d.kernel().broker().set_kj_dispatcher(d).await;
         let console = console_caller(d);
         let created = |label: &str, dir: &str| -> Vec<String> {
@@ -5206,6 +5245,7 @@ esac
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
+            attach_authority(&d).await;
             let caller = console_caller(&d);
             let args: Vec<String> = ["context", "create", rc_performer(&d, "coder").as_str(), "--name", "loadout"].map(String::from).to_vec();
             let r = d.dispatch(&args, &caller).await;
@@ -5232,8 +5272,9 @@ esac
     #[test]
     fn reviewer_loadout_is_read_only_shell_and_read_tool() {
         crate::on_rc_thread(|| async {
-            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            let d = std::sync::Arc::new(test_dispatcher_rc_with_exec_capability().await);
             d.set_self_arc();
+            attach_authority(&d).await;
             let caller = console_caller(&d);
             let args: Vec<String> = ["context", "create", rc_performer(&d, "reviewer").as_str(), "--name", "loadout"].map(String::from).to_vec();
             let r = d.dispatch(&args, &caller).await;
@@ -5268,6 +5309,7 @@ esac
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
+            attach_authority(&d).await;
             let caller = console_caller(&d);
             let args: Vec<String> = ["context", "create", rc_performer(&d, "council").as_str(), "--name", "council-chat"].map(String::from).to_vec();
             let r = d.dispatch(&args, &caller).await;
@@ -5829,6 +5871,7 @@ esac
     async fn assert_create_loads_stance_and_env(dir: &str) {
         let d = std::sync::Arc::new(test_dispatcher_rc().await);
         d.set_self_arc();
+        attach_authority(&d).await;
         let caller = console_caller(&d);
         let performer = rc_performer(&d, dir);
         let label = format!("{dir}-create-check");
@@ -6009,6 +6052,7 @@ esac
     async fn arrival_card_for(d: &std::sync::Arc<KjDispatcher>, caller: &KjCaller, dir: &str, name: &str, extra: &[&str])
         -> (Vec<kaijutsu_types::BlockSnapshot>, Vec<String>, ContextId)
     {
+        attach_authority(d).await;
         let mut args: Vec<String> = ["context", "create", rc_performer(d, dir).as_str(), "--name", name].map(String::from).to_vec();
         args.extend(extra.iter().map(|s| s.to_string()));
         let r = d.dispatch(&args, caller).await;
@@ -6131,6 +6175,7 @@ esac
             // A root context: no supervisor, no performer-set reviewer.
             let root = register_context(&d, Some("root-console"), None, PrincipalId::new());
             perform_with_rc_dir(&d, root, "supervisor");
+            realize_test_binding(&d, root).await;
             let admission = admit(&d, root);
             crate::rc::run(&d, test_invocation("create", &admission), &caller_with_context(root)).await.unwrap();
             let blocks = d.block_store().block_snapshots(root).unwrap();
@@ -6151,10 +6196,12 @@ esac
         crate::on_rc_thread(|| async {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
+            attach_authority(&d).await;
             let sup = register_context(&d, None, None, PrincipalId::new());
             perform_with_rc_dir(&d, sup, "supervisor");
             let ctx = register_context(&d, None, Some(sup), PrincipalId::new());
             perform_with_rc_dir(&d, ctx, "supervisor");
+            realize_test_binding(&d, ctx).await;
             let admission = admit(&d, ctx);
             crate::rc::run(&d, test_invocation("create", &admission), &caller_with_context(ctx)).await.unwrap();
             let blocks = d.block_store().block_snapshots(ctx).unwrap();
@@ -6236,6 +6283,22 @@ esac
 
         fn banto(&self) -> PrincipalId {
             self.d.kernel_db().lock().get_context(self.main).unwrap().unwrap().performer.unwrap()
+        }
+
+        fn other_caller(&self) -> KjCaller {
+            let seat = register_context(&self.d, None, None, self.other);
+            self.d.kernel_db().lock().update_performer(seat, Some(self.other)).unwrap();
+            let base = console_caller(&self.d);
+            KjCaller {
+                inv: crate::invocation::Invocation {
+                    actor_id: self.other,
+                    principal_id: self.other,
+                    context_id: Some(seat),
+                    ..base.inv.clone()
+                },
+                privileged: false,
+                ..base
+            }
         }
 
         fn now() -> i64 {
@@ -6513,11 +6576,7 @@ esac
         crate::on_rc_thread(|| async {
             let mut f = banto_fixture().await;
             let name = rc_performer(&f.d, "banto");
-            let banto_caller = {
-                let base = console_caller(&f.d);
-                KjCaller { inv: crate::invocation::Invocation { actor_id: f.banto(), principal_id: f.banto(), context_id: Some(f.main), ..base.inv.clone() }, privileged: false, ..base }
-            };
-            let hand = KjCaller { inv: crate::invocation::Invocation { actor_id: f.other, principal_id: f.other, ..banto_caller.inv.clone() }, privileged: false, ..banto_caller.clone() };
+            let hand = f.other_caller();
             for title in ["One", "Two", "Three"] {
                 let r = f.d.dispatch(&argv(&["board", "post", &format!("{name}/{name}"), "--title", title, "body"]), &hand).await;
                 assert!(r.is_ok(), "board post: {}", r.message());
@@ -6541,11 +6600,7 @@ esac
         crate::on_rc_thread(|| async {
             let mut f = banto_fixture().await;
             let name = rc_performer(&f.d, "banto");
-            let banto_caller = {
-                let base = console_caller(&f.d);
-                KjCaller { inv: crate::invocation::Invocation { actor_id: f.banto(), principal_id: f.banto(), context_id: Some(f.main), ..base.inv.clone() }, privileged: false, ..base }
-            };
-            let hand = KjCaller { inv: crate::invocation::Invocation { actor_id: f.other, principal_id: f.other, ..banto_caller.inv.clone() }, privileged: false, ..banto_caller.clone() };
+            let hand = f.other_caller();
             let r = f.d.dispatch(&argv(&["board", "post", &format!("{name}/{name}"), "--title", "Look here", "body"]), &hand).await;
             assert!(r.is_ok(), "board post: {}", r.message());
 

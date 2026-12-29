@@ -56,7 +56,37 @@ async fn fixture_with_timeouts(
     slot_entries: &[(&str, &str, &str)],
     policy: kaijutsu_types::TimeoutPolicy,
 ) -> (Arc<Kernel>, ContextId, BlockId, crate::mcp::CallContext) {
-    let kernel = Arc::new(Kernel::new_ephemeral("turn-lifetime").await.with_timeouts(policy));
+    let root = std::env::temp_dir().join(format!("kj-lifetime-{}", ContextId::new().to_hex()));
+    let kernel_data = root.join("kernel");
+    let rc_dir = root.join("rc");
+    std::fs::create_dir_all(&kernel_data).expect("create test kernel dir");
+    std::fs::create_dir_all(&rc_dir).expect("create test rc dir");
+    for name in ["performer", "reviewer"] {
+        crate::authority_seed::write_authority_file_if_absent(
+            &rc_dir,
+            name,
+            "version = 1\n\n[native]\ngrants = [\"*\", \"facade:*\", \"builtin.turn\", \"fork\", \"drift\", \"drive\", \"exec\", \"editor\"]\n",
+        )
+        .expect("seed fixture authority.toml");
+    }
+    let db = Arc::new(parking_lot::Mutex::new(
+        crate::kernel_db::KernelDb::open(kernel_data.join("kernel.db"))
+            .expect("open lifetime test kernel db"),
+    ));
+    let ws = db
+        .lock()
+        .get_or_create_default_workspace(PrincipalId::system())
+        .expect("default workspace");
+    let blocks = crate::block_store::shared_block_store_with_db(db.clone(), ws, PrincipalId::system());
+    let kernel = Arc::new(
+        Kernel::new("turn-lifetime", &kernel_data, blocks, db)
+            .await
+            .with_timeouts(policy)
+            .with_temp_cleanup(root),
+    );
+    kernel
+        .mount(kaijutsu_types::paths::RC_ROOT, crate::vfs::LocalBackend::new(&rc_dir))
+        .await;
     let context = ContextId::new();
     let actor = PrincipalId::new();
     let reviewer = PrincipalId::new();
@@ -112,6 +142,30 @@ async fn fixture_with_timeouts(
     let call = crate::mcp::CallContext::new(reviewer, context, SessionId::new(), kernel.id())
         .with_cwd(std::path::PathBuf::from("/"));
     (kernel, context, after, call)
+}
+
+/// Wire a `KjDispatcher` with `[global] uncovered = "allow"` for tests that
+/// invoke custom mock `McpServerLike` tools directly through the broker without
+/// testing approval asks. Keep the returned `Arc` alive while tool calls run.
+async fn wire_allow_uncovered_dispatcher(kernel: &Arc<Kernel>) -> Arc<crate::kj::KjDispatcher> {
+    let config_backend = crate::vfs::backends::MemoryBackend::new();
+    kernel.mount(kaijutsu_types::paths::CONFIG_ROOT, config_backend).await;
+    crate::vfs::VfsOps::write_all(
+        kernel.vfs().as_ref(),
+        std::path::Path::new("/config/kernel/gate.toml"),
+        b"[global]\nuncovered = \"allow\"\n",
+    )
+    .await
+    .expect("write isolated test gate");
+    let dispatcher = Arc::new(crate::kj::KjDispatcher::new(
+        kernel.drift().clone(),
+        kernel.blocks().clone(),
+        kernel.kernel_db().clone(),
+        kernel.clone(),
+    ));
+    dispatcher.set_self_arc();
+    kernel.broker().set_kj_dispatcher(&dispatcher).await;
+    dispatcher
 }
 
 /// A live context that has no context character, so nobody
@@ -1056,6 +1110,7 @@ async fn tool_write_refusal_stops_execution_or_provider_continuation() {
         let mock = MockClient::new("").with_scripted_stream(vec![first,
             vec![StreamEvent::TextStart, StreamEvent::TextDelta("continued past lost result".into()), StreamEvent::TextEnd, done()]]);
         let (kernel, context, after, call) = fixture(Some(mock)).await;
+        let _dispatcher = wire_allow_uncovered_dispatcher(&kernel).await;
         let calls = Arc::new(AtomicUsize::new(0));
         let instance = InstanceId::new("count-test");
         kernel.broker().register(Arc::new(CountingTool { id: instance.clone(), calls: calls.clone(),
@@ -1203,6 +1258,7 @@ async fn counting_tool_turn_full(
         Some(policy) => fixture_with_timeouts(Some(mock), &[("model", "mock", "mock-model")], policy).await,
         None => fixture(Some(mock)).await,
     };
+    let _dispatcher = wire_allow_uncovered_dispatcher(&kernel).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let instance = InstanceId::new("count-stream-cut");
     kernel.broker().register(Arc::new(CountingTool { id: instance.clone(), calls: calls.clone() }), InstancePolicy::default()).await.unwrap();
@@ -1421,6 +1477,7 @@ async fn waiting_model_result_requires_its_ask_link_before_publication() {
         }
     }
     let (kernel, context, anchor, call) = fixture(None).await;
+    let _dispatcher = wire_allow_uncovered_dispatcher(&kernel).await;
     let instance = InstanceId::new("pending-test");
     kernel.broker().register(Arc::new(PendingTool { id: instance.clone() }), InstancePolicy::default()).await.unwrap();
     kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
@@ -1466,6 +1523,7 @@ async fn a_model_tool_call_preserves_the_shell_projection() {
         }
     }
     let (kernel, context, after, call) = fixture(None).await;
+    let _dispatcher = wire_allow_uncovered_dispatcher(&kernel).await;
     let instance = InstanceId::new("envelope-test");
     let tool_call = Arc::new(std::sync::Mutex::new(None));
     kernel.broker().register(Arc::new(EnvelopeTool { id: instance.clone(), tool_call: tool_call.clone() }), InstancePolicy::default()).await.unwrap();
@@ -1810,6 +1868,12 @@ async fn external_shell_turn_returning(background: bool, answer: Option<bool>, b
     // The kernel's own shell stays registered, so only the binding decides
     // which server `shell` names.
     let (kernel, context, requester, _, _dispatcher) = shell_turn_fixture(mock, false).await;
+    kernel.mount(kaijutsu_types::paths::CONFIG_ROOT, crate::vfs::backends::MemoryBackend::new()).await;
+    crate::vfs::VfsOps::write_all(
+        kernel.vfs().as_ref(),
+        std::path::Path::new("/config/kernel/gate.toml"),
+        b"[global]\nuncovered = \"allow\"\n",
+    ).await.expect("write isolated test gate");
     let external = InstanceId::new("external");
     let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
     kernel.broker().register(Arc::new(ExternalShell { id: external.clone(), calls: calls.clone(), body }), InstancePolicy::default()).await.unwrap();
@@ -1946,6 +2010,12 @@ async fn allow_held_call(visible: &str, bound: &[&str], background: bool, ask_ev
     ]];
     script.extend((0..4).map(|_| text_reply("noted")));
     let (kernel, context, requester, _, _dispatcher) = shell_turn_fixture(MockClient::new("").with_scripted_stream(script), false).await;
+    kernel.mount(kaijutsu_types::paths::CONFIG_ROOT, crate::vfs::backends::MemoryBackend::new()).await;
+    crate::vfs::VfsOps::write_all(
+        kernel.vfs().as_ref(),
+        std::path::Path::new("/config/kernel/gate.toml"),
+        b"[global]\nuncovered = \"allow\"\n",
+    ).await.expect("write isolated test gate");
     let broker = kernel.broker();
     let ran = Arc::new(parking_lot::Mutex::new(Vec::new()));
     for (id, tool) in [("external", "shell"), ("other", "shell"), ("elsewhere", "note")] {
@@ -2251,6 +2321,7 @@ async fn tool_write_failure_cancels_and_joins_its_sibling_result() {
         StreamEvent::Done { stop_reason: Some("tool_use".into()), input_tokens: None, output_tokens: None, extra: None },
     ];
     let (kernel, context, after, call) = fixture(Some(MockClient::new("").with_scripted_stream(vec![events]))).await;
+    let _dispatcher = wire_allow_uncovered_dispatcher(&kernel).await;
     let instance = InstanceId::new("paired-tools");
     kernel.broker().register(Arc::new(PairedTools { id: instance.clone(), entered: Default::default(),
         documents: kernel.blocks().clone() }), InstancePolicy::default()).await.unwrap();
@@ -2296,6 +2367,7 @@ async fn tool_panic_settles_its_pair_and_cancels_the_call() {
     let events = vec![StreamEvent::ToolUse { id: "call-panic".into(), name: "explode".into(), input: serde_json::json!({}), signature: None },
         StreamEvent::Done { stop_reason: Some("tool_use".into()), input_tokens: None, output_tokens: None, extra: None }];
     let (kernel, context, after, call) = fixture(Some(MockClient::new("").with_scripted_stream(vec![events]))).await;
+    let _dispatcher = wire_allow_uncovered_dispatcher(&kernel).await;
     let cancel = Arc::new(parking_lot::Mutex::new(None));
     let instance = InstanceId::new("panic-test");
     kernel.broker().register(Arc::new(PanickingTool { id: instance.clone(), cancel: cancel.clone() }), InstancePolicy::default()).await.unwrap();
@@ -2469,6 +2541,7 @@ async fn agentic_loop_runs_past_the_old_collaborative_iteration_cap() {
     ]);
     let mock = MockClient::new("").with_scripted_stream(script);
     let (kernel, context, after, call) = fixture(Some(mock)).await;
+    let _dispatcher = wire_allow_uncovered_dispatcher(&kernel).await;
     let instance = InstanceId::new("iteration-cap-probe");
     kernel.broker().register(Arc::new(PokeTool { id: instance.clone() }), InstancePolicy::default()).await.unwrap();
     kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
@@ -3218,6 +3291,7 @@ async fn an_image_a_tool_attaches_joins_the_next_request() {
         &[("model", "mock", "mock-model"), ("image", "mock", "mock-model")],
     )
     .await;
+    let _dispatcher = wire_allow_uncovered_dispatcher(&kernel).await;
     let instance = InstanceId::new("snap-test");
     kernel.broker().register(Arc::new(Snap { id: instance.clone(), images: kernel.image_store() }),
         InstancePolicy::default()).await.unwrap();

@@ -502,6 +502,18 @@ impl Broker {
         *self.kj_dispatcher.write().await = Some(Arc::downgrade(dispatcher));
     }
 
+    /// Synchronous best-effort counterpart for `KjDispatcher::set_self_arc`.
+    pub(crate) fn set_kj_dispatcher_if_unlocked(&self, dispatcher: &Arc<crate::kj::KjDispatcher>) {
+        match self.kj_dispatcher.try_write() {
+            Ok(mut guard) => *guard = Some(Arc::downgrade(dispatcher)),
+            Err(_) => {
+                tracing::warn!(
+                    "set_kj_dispatcher_if_unlocked: broker kj_dispatcher lock contended; skipped"
+                );
+            }
+        }
+    }
+
     /// Detach the database, as a bare broker has none.
     #[cfg(test)]
     pub(crate) async fn detach_db_for_test(&self) {
@@ -5160,7 +5172,7 @@ mod tests {
                 rendered: "kj cc send ${TARGET} ${MESSAGE}".into(), statement_kind: "kj_verb".into(),
                 vars: vec![("MESSAGE".into(), VarBinding::Free)], source_index: None,
             }],
-            exec_source: None, exec_stdin: None, planned: Vec::new(),
+            exec_source: Some("echo hi".into()), exec_stdin: None, planned: Vec::new(),
         }, kernel.ledger_flows(), &config);
         tokio::pin!(gate);
         assert!(futures::poll!(&mut gate).is_pending(), "capture waits after the first context check");
@@ -9961,9 +9973,10 @@ mod tests {
     #[tokio::test]
     async fn kaish_pre_call_hook_allows_and_denies() {
         // Hooks materialize their shell through the `kj` dispatcher, so wire one.
-        let (broker, _kernel, _kj) = wired_kaish_broker("kaish-hook-test").await;
+        let (broker, _kernel, kj) = wired_kaish_broker("kaish-hook-test").await;
+        let ctx = approval_call_context(&kj, "kaish-hook-test");
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("t"));
+        let svc = Arc::new(MockServer::new("builtin.test_svc").with_tool("t"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -9983,8 +9996,8 @@ mod tests {
 
         let result = broker
             .call_tool(
-                params("svc", "t"),
-                &CallContext::test(),
+                params("builtin.test_svc", "t"),
+                &ctx,
                 CancellationToken::new(),
             )
             .await
@@ -10006,8 +10019,8 @@ mod tests {
 
         let err = broker
             .call_tool(
-                params("svc", "t"),
-                &CallContext::test(),
+                params("builtin.test_svc", "t"),
+                &ctx,
                 CancellationToken::new(),
             )
             .await
@@ -10032,7 +10045,7 @@ mod tests {
             kaish_script_id: None,
         });
         let live = CancellationToken::new();
-        let err = broker.call_tool(params("svc", "t"), &CallContext::test(), live.clone())
+        let err = broker.call_tool(params("builtin.test_svc", "t"), &ctx, live.clone())
             .await.expect_err("an explicit exit 130 must veto the call");
         assert!(!live.is_cancelled());
         assert!(err.is_refusal(RefusalKind::Denied), "expected Denied, got {err:?}");
@@ -10043,7 +10056,7 @@ mod tests {
     async fn kaish_hook_exit_3_escalates_and_allow_answer_proceeds() {
         let (broker, _kernel, kj) = wired_kaish_broker("kaish-hook-exit3-allow").await;
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("t"));
+        let svc = Arc::new(MockServer::new("builtin.test_svc").with_tool("t"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -10064,7 +10077,7 @@ mod tests {
 
         let cc = approval_call_context(&kj, "kaish-escalate-allow");
         let pending = broker
-            .call_tool(params("svc", "t"), &cc, CancellationToken::new())
+            .call_tool(params("builtin.test_svc", "t"), &cc, CancellationToken::new())
             .await
             .expect_err("an exit-3 escalation must return immediately with nothing run");
         assert!(
@@ -10075,7 +10088,7 @@ mod tests {
         answer_pending_ask(kj.kernel_db().clone(), true);
 
         let result = broker
-            .call_tool(params("svc", "t"), &cc, CancellationToken::new())
+            .call_tool(params("builtin.test_svc", "t"), &cc, CancellationToken::new())
             .await
             .expect("the answered ask must let the retried call proceed");
         assert!(!result.is_error);
@@ -10135,7 +10148,7 @@ mod tests {
         use crate::vfs::VfsOps as _;
         use crate::vfs::backends::MemoryBackend;
 
-        let (broker, kernel, _kj) = wired_kaish_broker("kaish-path-hot-reload").await;
+        let (broker, kernel, kj) = wired_kaish_broker("kaish-path-hot-reload").await;
         kernel.mount("/mem", MemoryBackend::new()).await;
         let path = "/mem/hook.kai";
         kernel
@@ -10144,7 +10157,7 @@ mod tests {
             .await
             .unwrap();
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("t"));
+        let svc = Arc::new(MockServer::new("builtin.test_svc").with_tool("t"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -10161,9 +10174,9 @@ mod tests {
             kaish_script_id: None,
         });
 
-        let cc = CallContext::test();
+        let cc = approval_call_context(&kj, "kaish-path-hot-reload");
         let ok = broker
-            .call_tool(params("svc", "t"), &cc, CancellationToken::new())
+            .call_tool(params("builtin.test_svc", "t"), &cc, CancellationToken::new())
             .await
             .expect("exit 0 body must let the call proceed");
         assert!(!ok.is_error);
@@ -10177,7 +10190,7 @@ mod tests {
             .unwrap();
 
         let err = broker
-            .call_tool(params("svc", "t"), &cc, CancellationToken::new())
+            .call_tool(params("builtin.test_svc", "t"), &cc, CancellationToken::new())
             .await
             .expect_err("the edited body (now exit 1) must deny the call");
         assert!(
@@ -10492,7 +10505,7 @@ mod tests {
         let (broker, _kernel, kj) = wired_kaish_broker("kaish-hook-plan").await;
         let ctx = approval_call_context(&kj, "kj_tool_plan_projects_the_shell_command");
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -10515,7 +10528,7 @@ mod tests {
             kaish_script_id: None,
         });
 
-        let mut call = params("svc", "shell");
+        let mut call = params("builtin.test_shell", "shell");
         call.arguments =
             serde_json::json!({ "command": "a && b; c | d; for f in x; do delete $f; done" });
 
@@ -10559,7 +10572,7 @@ mod tests {
         for (index, (command, interpreter, raw, raw_path)) in cases.into_iter().enumerate() {
             let (broker, _kernel, kj) = wired_kaish_broker(&format!("kaish-hook-python-{index}")).await;
             let ctx = approval_call_context(&kj, "kj_tool_plan_names_a_python_program");
-            let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+            let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
             broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
             broker.hooks().write().await.pre_call.entries.push(HookEntry {
                 id: hook_id("python-plan"),
@@ -10578,7 +10591,7 @@ mod tests {
                 priority: 0,
                 kaish_script_id: None,
             });
-            let mut call = params("svc", "shell");
+            let mut call = params("builtin.test_shell", "shell");
             call.arguments = serde_json::json!({ "command": command });
             let result = broker
                 .call_tool(call, &ctx, CancellationToken::new())
@@ -10599,7 +10612,7 @@ mod tests {
         let (broker, _kernel, kj) = wired_kaish_broker("kaish-hook-clause").await;
         let ctx = approval_call_context(&kj, "kj_tool_plan_clause_matches_the_shared_r");
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -10633,7 +10646,7 @@ mod tests {
             kaish_script_id: None,
         });
 
-        let mut call = params("svc", "shell");
+        let mut call = params("builtin.test_shell", "shell");
         call.arguments = serde_json::json!({ "command": command });
 
         let result = broker
@@ -10652,7 +10665,7 @@ mod tests {
     async fn kj_tool_plan_carries_the_free_variable_env_snapshot() {
         let (broker, _kernel, kj) = wired_kaish_broker("kaish-hook-plan-env").await;
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -10695,7 +10708,7 @@ mod tests {
             kaish_script_id: None,
         });
 
-        let mut call = params("svc", "shell");
+        let mut call = params("builtin.test_shell", "shell");
         call.arguments = serde_json::json!({ "command": "echo ${FOO} ${BAZ}" });
 
         let result = broker
@@ -10784,9 +10797,10 @@ mod tests {
     /// plan.
     #[tokio::test]
     async fn kj_tool_plan_error_is_set_on_parse_failure() {
-        let (broker, _kernel, _kj) = wired_kaish_broker("kaish-hook-clauses-error").await;
+        let (broker, _kernel, kj) = wired_kaish_broker("kaish-hook-clauses-error").await;
+        let ctx = approval_call_context(&kj, "kaish-hook-clauses-error");
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -10808,11 +10822,11 @@ mod tests {
         });
 
         // An unterminated single-quote never parses.
-        let mut call = params("svc", "shell");
+        let mut call = params("builtin.test_shell", "shell");
         call.arguments = serde_json::json!({ "command": "echo 'unterminated" });
 
         let result = broker
-            .call_tool(call, &CallContext::test(), CancellationToken::new())
+            .call_tool(call, &ctx, CancellationToken::new())
             .await
             .expect("a parse failure must set KJ_TOOL_PLAN_ERROR and leave KJ_TOOL_PLAN unset");
         assert!(!result.is_error);
@@ -10860,7 +10874,7 @@ mod tests {
             )
             .await;
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -10943,7 +10957,7 @@ mod tests {
         // shape that escaped.
         let mut escaped = Vec::new();
         for cmd in denied {
-            let mut call = params("svc", "shell");
+            let mut call = params("builtin.test_shell", "shell");
             call.arguments = serde_json::json!({ "command": cmd });
             match broker
                 .call_tool(call, &ctx, CancellationToken::new())
@@ -10956,7 +10970,7 @@ mod tests {
         assert!(escaped.is_empty(), "the guard did not deny:\n{}", escaped.join("\n"));
 
         // A denial names its fix: write a script file and run the file.
-        let mut call = params("svc", "shell");
+        let mut call = params("builtin.test_shell", "shell");
         call.arguments = serde_json::json!({ "command": "bash -c 'echo hi'" });
         let err = broker.call_tool(call, &ctx, CancellationToken::new()).await
             .expect_err("bash -c is denied");
@@ -10965,7 +10979,7 @@ mod tests {
 
         // A command kaish cannot parse is a syntax error, not a policy
         // denial: say so, carry kaish's message, and name the check.
-        let mut call = params("svc", "shell");
+        let mut call = params("builtin.test_shell", "shell");
         call.arguments = serde_json::json!({ "command": "for x in a b; do echo $x; done | (cat)" });
         let err = broker.call_tool(call, &ctx, CancellationToken::new()).await
             .expect_err("an unparseable command is denied");
@@ -10978,7 +10992,7 @@ mod tests {
         // tail of a hook's stderr. A long command must not push the cause
         // off the front.
         let long = format!("for h in {}; do echo $h; done | (cat)", "abc ".repeat(200));
-        let mut call = params("svc", "shell");
+        let mut call = params("builtin.test_shell", "shell");
         call.arguments = serde_json::json!({ "command": long });
         let err = broker.call_tool(call, &ctx, CancellationToken::new()).await
             .expect_err("an unparseable command is denied");
@@ -11019,7 +11033,7 @@ mod tests {
         ];
         let mut blocked = Vec::new();
         for cmd in benign {
-            let mut call = params("svc", "shell");
+            let mut call = params("builtin.test_shell", "shell");
             call.arguments = serde_json::json!({ "command": cmd });
             let result = broker
                 .call_tool(call, &ctx, CancellationToken::new())
@@ -11035,12 +11049,11 @@ mod tests {
         include_str!("../../../../assets/defaults/rc/lib/create/S46-commit-guard.kai");
 
     /// End-to-end test of the real `S46-commit-guard.kai` + `commit-guard.kai`
-    /// hook: fast-paths non-commits, denies `--no-verify`, credentials, real
-    /// `$HOME` paths, and non-example `*.ts.net` hostnames (while allowing
-    /// `*.example.ts.net` and default author emails), and honors machine-local
-    /// `/config/kernel/commit-guard.kai` private patterns, internal-remote
-    /// scoping, and optional attribution checks over both commit messages and
-    /// real staged git diffs.
+    /// hook under Wave 1B `ExternalExec::Deny`: fast-paths non-commits, denies
+    /// `--no-verify` / `-n` / `-anm` immediately from `KJ_TOOL_PLAN`, and fails
+    /// closed when host `git` inspection (`remote -v`, `config user.email`,
+    /// `diff --cached --no-color -U0`) cannot run in the in-kernel hook shell
+    /// rather than approving unchecked commits.
     #[tokio::test]
     async fn commit_guard_denies_leaks_and_honors_local_kaish_config() {
         let (broker, kernel, kj) = wired_kaish_broker("commit-guard-falsify").await;
@@ -11068,7 +11081,7 @@ mod tests {
             )
             .await;
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
         broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
 
         let principal = PrincipalId::new();
@@ -11138,7 +11151,7 @@ mod tests {
         let run = |cmd: &str| {
             let broker = broker.clone();
             let ctx = ctx.clone();
-            let mut call = params("svc", "shell");
+            let mut call = params("builtin.test_shell", "shell");
             call.arguments = serde_json::json!({ "command": cmd });
             async move { broker.call_tool(call, &ctx, CancellationToken::new()).await }
         };
@@ -11148,15 +11161,7 @@ mod tests {
             assert!(run(ok).await.is_ok(), "non-commit should pass: {ok}");
         }
 
-        // 2. Clean commit with work email and RFC 2606 example host is allowed by default.
-        std::fs::write(repo.path().join("ok.txt"), "http://gateway.example.ts.net\n").unwrap();
-        git_cmd(&["add", "ok.txt"]);
-        assert!(
-            run("git commit -m 'docs: use gateway.example.ts.net'").await.is_ok(),
-            "clean commit with example.ts.net and work email should pass by default"
-        );
-
-        // 3. --no-verify / -n / bundled -anm are denied.
+        // 2. --no-verify / -n / bundled -anm are denied immediately from the plan.
         for bad in [
             "git commit --no-verify -m 'skip'",
             "git commit -n -m 'skip'",
@@ -11166,70 +11171,42 @@ mod tests {
             assert!(err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("--no-verify"), "{bad}: {err}");
         }
 
-        // 4. Built-in zero-config checks catch secrets and non-example *.ts.net in staged diff.
+        // 3. Under Wave 1B `ExternalExec::Deny`, in-kernel hook shells cannot
+        //    run host `git remote -v`, `git config user.email`, or
+        //    `git diff --cached --no-color -U0` (not implemented in
+        //    `kaish-tools-git`), so `commit-guard.kai` must fail closed instead
+        //    of silently approving unchecked commits.
         std::fs::write(repo.path().join("leak.txt"), "url = http://ai.private-corp.ts.net/v1\n").unwrap();
         git_cmd(&["add", "leak.txt"]);
-        let err = run("git commit -m 'add url'").await.expect_err("non-example ts.net must be denied");
-        assert!(format!("{err}").contains("ai.private-corp.ts.net"), "{err}");
+        let err = run("git commit -m 'add url'")
+            .await
+            .expect_err("uninspectable git commit must fail closed");
+        assert!(
+            err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("commit-guard failed to inspect"),
+            "expected fail-closed inspect error, got: {err}"
+        );
 
         let fake_pat = format!("token = {}_{}", "ghp", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
         std::fs::write(repo.path().join("leak.txt"), format!("{fake_pat}\n")).unwrap();
         git_cmd(&["add", "leak.txt"]);
-        let err = run("git commit -m 'add token'").await.expect_err("PAT must be denied");
-        assert!(format!("{err}").contains("GitHub personal access token"), "{err}");
-
-        // 5. Real $HOME path (when under /Users/ or /home/) is denied in staged diff.
-        if let Ok(home) = std::env::var("HOME")
-            && (home.starts_with("/Users/") || home.starts_with("/home/"))
-        {
-            std::fs::write(repo.path().join("leak.txt"), format!("source {home}/notes/brief.kai\n")).unwrap();
-            git_cmd(&["add", "leak.txt"]);
-            let err = run("git commit -m 'add test'").await.expect_err("real HOME path must be denied");
-            assert!(format!("{err}").contains("local home path"), "{err}");
-        }
-
-        // 6. Machine-local `/config/kernel/commit-guard.kai` adds private org patterns,
-        //    internal-remote exemptions, and optional attribution checks.
-        std::fs::write(
-            kernel_cfg.path().join("commit-guard.kai"),
-            r#"
-KJ_COMMIT_INTERNAL_REMOTES="github.com[:/]acme-corp/"
-KJ_COMMIT_PRIVATE_PATTERNS="AcmeInternalDocs"
-KJ_COMMIT_REQUIRE_ATTRIBUTION="true"
-KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer."
-"#,
-        )
-        .unwrap();
-
-        std::fs::write(repo.path().join("leak.txt"), "AcmeInternalDocs_fetch\n").unwrap();
-        git_cmd(&["add", "leak.txt"]);
-        let err = run("git commit -m 'add tool\n\nCo-Authored-By: Gemini <noreply@google.com>'")
+        let err = run("git commit -m 'add token'")
             .await
-            .expect_err("private pattern on public remote must be denied");
-        assert!(format!("{err}").contains("AcmeInternalDocs"), "{err}");
-
-        // On an internal remote, private patterns are allowed (while secrets still fail).
-        git_cmd(&["remote", "set-url", "origin", "git@github.com:acme-corp/internal-tool.git"]);
-        // Missing attribution is still refused when KJ_COMMIT_REQUIRE_ATTRIBUTION="true".
-        let err = run("git commit -m 'internal update'")
-            .await
-            .expect_err("missing attribution must be denied when configured");
-        assert!(format!("{err}").contains("Kaijutsu tagline"), "{err}");
-
+            .expect_err("uninspectable git commit with PAT must fail closed");
         assert!(
-            run("git commit -m 'internal update\n\nCo-Authored-By: Gemini <noreply@google.com>'")
-                .await
-                .is_ok(),
-            "internal remote with attribution should allow org pattern"
+            err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("commit-guard failed to inspect"),
+            "expected fail-closed inspect error, got: {err}"
         );
 
-        // Secrets remain blocked even on an internal remote.
-        std::fs::write(repo.path().join("leak.txt"), format!("{fake_pat}\n")).unwrap();
-        git_cmd(&["add", "leak.txt"]);
-        let err = run("git commit -m 'oops\n\nCo-Authored-By: Gemini <noreply@google.com>'")
+        // Even with a clean message and internal remote, an uninspectable hook
+        // shell refuses to commit unchecked.
+        git_cmd(&["remote", "set-url", "origin", "git@github.com:acme-corp/internal-tool.git"]);
+        let err = run("git commit -m 'internal update\n\nCo-Authored-By: Gemini <noreply@google.com>'")
             .await
-            .expect_err("secrets must stay blocked even on internal remotes");
-        assert!(format!("{err}").contains("GitHub personal access token"), "{err}");
+            .expect_err("internal remote commit must also fail closed when diff cannot be inspected");
+        assert!(
+            err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("commit-guard failed to inspect"),
+            "expected fail-closed inspect error, got: {err}"
+        );
     }
 
     /// `kj` is callable from inside a kaish hook body once
@@ -11270,7 +11247,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         // the unbound CallContext::test() reaches the hook.
         broker.relax_unbound_deny_for_test();
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("t"));
+        let svc = Arc::new(MockServer::new("builtin.test_svc").with_tool("t"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -11279,7 +11256,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         // The hook body invokes `kj` AND inspects the overlay env vars,
         // including the turn of the call it guards. Fails with non-zero exit
         // (and thus a Deny outcome) if a var is missing or `kj` isn't callable.
-        let mut ctx = CallContext::test();
+        let mut ctx = approval_call_context(&kj_dispatcher, "kaish-hook-kj-test");
         let turn = kaijutsu_types::TurnId::new();
         ctx.inv.turn = Some(turn);
         let body = format!(
@@ -11299,7 +11276,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
         let result = broker
             .call_tool(
-                params("svc", "t"),
+                params("builtin.test_svc", "t"),
                 &ctx,
                 CancellationToken::new(),
             )
@@ -12217,7 +12194,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         )
         .await;
         let ctx = approval_call_context(&kj, "kj_tool_plan_carries_the_tier_per_comman");
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
         broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
         broker.hooks().write().await.pre_call.entries.push(HookEntry {
             id: hook_id("tier-check"),
@@ -12234,9 +12211,11 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
             kaish_script_id: None,
         });
 
+        let mut call = params("builtin.test_shell", "shell");
+        call.arguments = serde_json::json!({ "command": "rg x; git push origin; cat y; kj block list" });
         let result = broker
             .call_tool(
-                shell_write_call("rg x; git push origin; cat y; kj block list"),
+                call,
                 &ctx,
                 CancellationToken::new(),
             )
@@ -12337,7 +12316,10 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         let mut ctx = approval_call_context(&kj, name);
         let auth_dir = grant_shell_authority_for_test(&kernel, &broker, &ctx, name).await;
         ctx.publishes_pair = publishes_pair;
-        kernel.blocks().create_document(ctx.inv.context_id.unwrap(), DocumentKind::Conversation, None).unwrap();
+        match kernel.blocks().create_document(ctx.inv.context_id.unwrap(), DocumentKind::Conversation, None) {
+            Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
+            Err(e) => panic!("create document for hook test: {e}"),
+        }
         push_shell_write_hook(&broker, "background-review", HookAction::Ask(AskSpec { description: Some(format!("Review: {command}")) })).await;
         let mut call = params("builtin.shell", "shell");
         call.arguments = json!({"command": command, "run_in_background": true});
@@ -12462,7 +12444,8 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     /// caller's retry, and the kernel's own shell never runs the command.
     #[tokio::test]
     async fn an_approved_external_shell_call_runs_on_its_own_server() {
-        let (broker, kernel, kj) = wired_kaish_broker("external-shell").await;
+        let (broker, kernel, kj, _dir) =
+            wired_kaish_broker_with_gate_toml("external-shell", "[global]\nallow = [\"svc:shell\"]\n").await;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
         let svc = MockServer::new("svc").with_tool("shell").on_call(move |_| {
@@ -12737,11 +12720,16 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     async fn a_context_id_with_no_row_makes_the_gate_unavailable_at_pre_call() {
         let (broker, _kernel, kj, _dir) =
             wired_kaish_broker_with_gate_toml("no-row", "[global]\nallow = [\"rg\"]\n").await;
-        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        let svc = Arc::new(MockServer::new("builtin.test_shell").with_tool("shell"));
         broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
+        let call = |cmd: &str| {
+            let mut p = params("builtin.test_shell", "shell");
+            p.arguments = serde_json::json!({ "command": cmd });
+            p
+        };
 
         let err = broker
-            .call_tool(shell_write_call("rg -n todo src"), &CallContext::test(), CancellationToken::new())
+            .call_tool(call("rg -n todo src"), &CallContext::test(), CancellationToken::new())
             .await
             .expect_err("a context with no row is refused");
         assert!(err.is_refusal(RefusalKind::GateUnavailable), "{err:?}");
@@ -12755,7 +12743,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         // A registered context reads `[global]`.
         let known = approval_call_context(&kj, "no-row-known");
         broker
-            .call_tool(shell_write_call("rg -n todo src"), &known, CancellationToken::new())
+            .call_tool(call("rg -n todo src"), &known, CancellationToken::new())
             .await
             .expect("a known context reads [global]");
     }
@@ -12926,9 +12914,10 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     /// `Denied`, which the assertion would catch.
     #[tokio::test]
     async fn post_call_hook_sees_tool_result_var_for_success() {
-        let (broker, _kernel, _kj) = wired_kaish_broker("post-call-result-success").await;
+        let (broker, _kernel, kj) = wired_kaish_broker("post-call-result-success").await;
+        let ctx = approval_call_context(&kj, "post-call-result-success");
 
-        let svc = Arc::new(MockServer::new("svc").with_tool("t"));
+        let svc = Arc::new(MockServer::new("builtin.test_svc").with_tool("t"));
         broker
             .register_silently(svc, InstancePolicy::default())
             .await
@@ -12948,8 +12937,8 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
         let result = broker
             .call_tool(
-                params("svc", "t"),
-                &CallContext::test(),
+                params("builtin.test_svc", "t"),
+                &ctx,
                 CancellationToken::new(),
             )
             .await
@@ -12964,10 +12953,11 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     /// the broker's outer `Result`.
     #[tokio::test]
     async fn post_call_hook_sees_tool_result_var_for_error_result() {
-        let (broker, _kernel, _kj) = wired_kaish_broker("post-call-result-error").await;
+        let (broker, _kernel, kj) = wired_kaish_broker("post-call-result-error").await;
+        let ctx = approval_call_context(&kj, "post-call-result-error");
 
         let svc = Arc::new(
-            MockServer::new("svc").with_tool("t").on_call(|_p| async {
+            MockServer::new("builtin.test_svc").with_tool("t").on_call(|_p| async {
                 Ok(KernelToolResult::error_text("synthetic tool failure"))
             }),
         );
@@ -12990,8 +12980,8 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
         let result = broker
             .call_tool(
-                params("svc", "t"),
-                &CallContext::test(),
+                params("builtin.test_svc", "t"),
+                &ctx,
                 CancellationToken::new(),
             )
             .await
@@ -13006,10 +12996,11 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     /// vs `Denied(_)` (the failure mode).
     #[tokio::test]
     async fn on_error_hook_sees_tool_error_var() {
-        let (broker, _kernel, _kj) = wired_kaish_broker("on-error-error-var").await;
+        let (broker, _kernel, kj) = wired_kaish_broker("on-error-error-var").await;
+        let ctx = approval_call_context(&kj, "on-error-error-var");
 
         let svc = Arc::new(
-            MockServer::new("svc").with_tool("t").on_call(|_p| async {
+            MockServer::new("builtin.test_svc").with_tool("t").on_call(|_p| async {
                 Err(McpError::Protocol("synthetic broker error".into()))
             }),
         );
@@ -13032,8 +13023,8 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
         let err = broker
             .call_tool(
-                params("svc", "t"),
-                &CallContext::test(),
+                params("builtin.test_svc", "t"),
+                &ctx,
                 CancellationToken::new(),
             )
             .await
@@ -13579,7 +13570,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
     async fn a_hook_ask_answered_allow_lets_the_call_proceed() {
         let (broker, d) =
             wired_hook_ask_broker("ask-allow", kaijutsu_types::TimeoutPolicy::default()).await;
-        let server = Arc::new(MockServer::new("svc").with_tool("t"));
+        let server = Arc::new(MockServer::new("builtin.test_svc").with_tool("t"));
         broker
             .register_silently(server, InstancePolicy::default())
             .await
@@ -13594,7 +13585,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
         let cc = approval_call_context(&d, "ask-allow");
         let pending = broker
-            .call_tool(params("svc", "t"), &cc, CancellationToken::new())
+            .call_tool(params("builtin.test_svc", "t"), &cc, CancellationToken::new())
             .await
             .expect_err("an uncovered ask must escalate and return immediately, nothing run");
         assert!(
@@ -13605,7 +13596,7 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
         answer_pending_ask(d.kernel_db().clone(), true);
 
         let ok = broker
-            .call_tool(params("svc", "t"), &cc, CancellationToken::new())
+            .call_tool(params("builtin.test_svc", "t"), &cc, CancellationToken::new())
             .await
             .expect("the answered ask must let the retried call proceed");
         assert!(!ok.is_error);
@@ -13686,8 +13677,23 @@ KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer.
 
     #[tokio::test]
     async fn a_hook_ask_ledger_row_carries_context_hook_instance_and_tool() {
+        use crate::vfs::VfsOps as _;
         let (broker, d) =
             wired_hook_ask_broker("ask-row", kaijutsu_types::TimeoutPolicy::default()).await;
+        d.kernel()
+            .mount(
+                kaijutsu_types::paths::CONFIG_ROOT,
+                crate::vfs::backends::MemoryBackend::new(),
+            )
+            .await;
+        d.kernel()
+            .vfs()
+            .write_all(
+                std::path::Path::new("/config/kernel/gate.toml"),
+                b"[global]\nallow = [\"svc:t\"]\n",
+            )
+            .await
+            .unwrap();
         let server = Arc::new(MockServer::new("svc").with_tool("t"));
         broker
             .register_silently(server, InstancePolicy::default())

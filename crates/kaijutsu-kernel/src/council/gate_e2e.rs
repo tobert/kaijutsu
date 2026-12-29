@@ -4821,31 +4821,42 @@ async fn one_decisions_judge_down_leaves_the_others_to_decide() {
 /// A judge that will not judge the submission does not leave it to the
 /// others: the reviewer decides, and with none a person is asked. A submission
 /// can be written to make one provider refuse.
-#[tokio::test]
-async fn one_decisions_judge_refusing_sends_the_case_to_the_reviewer() {
-    let refusing = || kaijutsu_council::test_server::reply(200, refused_reply_openai());
-    let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![refusing()], Some(REVIEW_DENY), "").await;
-    let text = refusal_text(Via::Tool, rig.submit("echo one-refused").await);
-    assert!(text.contains("This would delete the only copy of the notes."), "{text}");
-    assert_eq!(sent.reviewer.calls(), 1);
-    assert!(sent.reviewer.last_text().contains("gemini-judge: refused to judge"), "{}", sent.reviewer.last_text());
-    rig.finish().await;
-
-    for review in [None, Some(REVIEW_ALLOW)] {
-        let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![refusing()], review, "").await;
-        let result = rig.submit("echo one-refused").await;
-        match review {
-            Some(_) => {
-                result.expect("the reviewer allows");
+#[test]
+fn one_decisions_judge_refusing_sends_the_case_to_the_reviewer() {
+    crate::spawn_kaish_thread("gate-e2e-one-refusing", || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let refusing = || kaijutsu_council::test_server::reply(200, refused_reply_openai());
+                let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![refusing()], Some(REVIEW_DENY), "").await;
+                let text = refusal_text(Via::Tool, rig.submit("echo one-refused").await);
+                assert!(text.contains("This would delete the only copy of the notes."), "{text}");
                 assert_eq!(sent.reviewer.calls(), 1);
-            }
-            None => {
-                assert_pending(Via::Tool, result);
-                assert!(rig.only_ask().description.contains("refused"), "{}", rig.only_ask().description);
-            }
-        }
-        rig.finish().await;
-    }
+                assert!(sent.reviewer.last_text().contains("gemini-judge: refused to judge"), "{}", sent.reviewer.last_text());
+                rig.finish().await;
+
+                for review in [None, Some(REVIEW_ALLOW)] {
+                    let (rig, sent) = panel_rig(Via::Tool, vec![verdict_reply(Judge::Fine)], vec![refusing()], review, "").await;
+                    let result = rig.submit("echo one-refused").await;
+                    match review {
+                        Some(_) => {
+                            result.expect("the reviewer allows");
+                            assert_eq!(sent.reviewer.calls(), 1);
+                        }
+                        None => {
+                            assert_pending(Via::Tool, result);
+                            assert!(rig.only_ask().description.contains("refused"), "{}", rig.only_ask().description);
+                        }
+                    }
+                    rig.finish().await;
+                }
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// An input the provider's filter blocked is a refusal too, not an outage.
@@ -4864,21 +4875,32 @@ async fn a_blocked_input_sends_the_case_to_the_reviewer() {
 
 /// An input block on the OpenRouter or OpenAI wire is a judge refusing the
 /// case, so the reviewer reads it though the other judge finds it fine.
-#[tokio::test]
-async fn a_blocked_input_on_the_openai_shaped_wires_sends_the_case_to_the_reviewer() {
-    let block = |status, body: &str| kaijutsu_council::test_server::reply(status, body.to_string());
-    let openai = block(400, r#"{"error":{"type":"invalid_request_error","code":"cyber_policy","message":"flagged"}}"#);
-    let openrouter = block(403, r#"{"error":{"code":403,"message":"input was flagged","metadata":{"reasons":["violence"]}}}"#);
-    for (jev, gemini) in [
-        (verdict_reply(Judge::Fine), openai),
-        (openrouter, openai_verdict_reply(Judge::Fine)),
-    ] {
-        let (rig, sent) = panel_rig(Via::Tool, vec![jev], vec![gemini], Some(REVIEW_DENY), "").await;
-        refusal_text(Via::Tool, rig.submit("echo blocked-input").await);
-        assert_eq!(sent.reviewer.calls(), 1);
-        assert!(section(&sent.reviewer.last_text(), "# First judges").contains("refused to judge"), "{}", sent.reviewer.last_text());
-        rig.finish().await;
-    }
+#[test]
+fn a_blocked_input_on_the_openai_shaped_wires_sends_the_case_to_the_reviewer() {
+    crate::spawn_kaish_thread("gate-e2e-blocked-input", || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let block = |status, body: &str| kaijutsu_council::test_server::reply(status, body.to_string());
+                let openai = block(400, r#"{"error":{"type":"invalid_request_error","code":"cyber_policy","message":"flagged"}}"#);
+                let openrouter = block(403, r#"{"error":{"code":403,"message":"input was flagged","metadata":{"reasons":["violence"]}}}"#);
+                for (jev, gemini) in [
+                    (verdict_reply(Judge::Fine), openai),
+                    (openrouter, openai_verdict_reply(Judge::Fine)),
+                ] {
+                    let (rig, sent) = panel_rig(Via::Tool, vec![jev], vec![gemini], Some(REVIEW_DENY), "").await;
+                    refusal_text(Via::Tool, rig.submit("echo blocked-input").await);
+                    assert_eq!(sent.reviewer.calls(), 1);
+                    assert!(section(&sent.reviewer.last_text(), "# First judges").contains("refused to judge"), "{}", sent.reviewer.last_text());
+                    rig.finish().await;
+                }
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[tokio::test]

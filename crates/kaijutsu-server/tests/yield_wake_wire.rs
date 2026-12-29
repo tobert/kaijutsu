@@ -134,6 +134,7 @@ async fn setup(server: &RunningServer, base: &str, worker_base: &str) -> (Contex
     for (model, character, backend) in [(LEAD, "lead-char", "gateway"), (WORKER, "worker-char", "worker-gateway"), (OBSERVER, "observer-char", "gateway")] {
         command(kj, root, &["backend", "model", "set", backend, model, "--context-window", "128000"]).await;
         command(kj, root, &["character", "create", character, "--rc", "actor"]).await;
+        crate::common::seed_character_authority(&server.shared, character, "actor");
         command(kj, root, &["character", "model", "set", character, &format!("{backend}/{model}"), "--max-tokens", "2048"]).await;
     }
     let lead = create_context_as(kj, "lead", "lead-char").await.unwrap();

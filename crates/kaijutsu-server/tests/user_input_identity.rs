@@ -158,6 +158,8 @@ async fn two_connections(mock_llm: bool) -> TwoConnections {
     auth_db.add_key_with_role(a_principal, a_key.public_key(), Some("conn-a"), kaijutsu_server::auth_db::KeyRole::User).unwrap();
     auth_db.add_key(b_principal, b_key.public_key(), Some("conn-b")).unwrap();
     common::allow_in_shipped_gate(&config, &["kj context create"]); // model credentials create their own contexts in setup
+    let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+    common::seed_authority_in(&rc_root, "submit-performer", "coder");
     config.auth_db_path = Some(auth_db_path);
     if mock_llm && let Some(ref data_dir) = config.data_dir {
         seed_mock_backend_with_model(data_dir, "mock-model");
@@ -542,6 +544,21 @@ fn a_model_credential_that_is_neither_actor_nor_reviewer_cannot_answer() {
         let mut config = SshServerConfig::ephemeral(addr.port());
         // `shell_write` gates itself, so the one ask is the tool's.
         common::allow_in_shipped_gate(&config, &["kj context create", "shell"]);
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+        common::seed_authority_in(&rc_root, "worker", "coder");
+        // Override the ephemeral `rc/coder/authority.toml` so `coder` holds
+        // `supervise` and exercises the inner assigned-reviewer refusal.
+        let banto_body = kaijutsu_kernel::authority_seed::authority_template("banto")
+            .expect("shipped banto authority template")
+            .replace("    \"exec\",\n", "")
+            .replace("\"exec\", ", "")
+            .replace(", \"exec\"", "")
+            .replace("\"exec\"", "");
+        std::fs::write(
+            rc_root.join("coder").join(kaijutsu_kernel::authority::AUTHORITY_FILE),
+            banto_body,
+        )
+        .unwrap();
         config.auth_db_path = Some(auth_db_path);
         let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
@@ -554,7 +571,10 @@ fn a_model_credential_that_is_neither_actor_nor_reviewer_cannot_answer() {
         {
             let db = server.kernel_db.lock();
             db.insert_character(&character(worker_principal, "worker")).unwrap();
-            db.insert_character(&character(coder_principal, "coder")).unwrap();
+            db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
+                rc_dir: Some("banto".into()),
+                ..character(coder_principal, "coder")
+            }).unwrap();
             db.insert_character(&character(amy_principal, "ann")).unwrap();
         }
 
@@ -564,7 +584,8 @@ fn a_model_credential_that_is_neither_actor_nor_reviewer_cannot_answer() {
         let (coder_kj, _) = coder_client.bind_kernel().await.unwrap();
 
         let worker_ctx = common::seed_context(&server, worker_principal, "coder-cannot-answer-worker").await.unwrap();
-        let coder_ctx = common::seed_context(&server, coder_principal, "coder-cannot-answer-coder").await.unwrap();
+        let coder_ctx = common::seed_context_as(&server, coder_principal, "coder-cannot-answer-coder", "coder").await.unwrap();
+        common::seed_grant(&server, coder_ctx, "supervise").await;
         server
             .kernel_db
             .lock()

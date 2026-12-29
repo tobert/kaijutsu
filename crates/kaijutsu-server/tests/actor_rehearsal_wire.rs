@@ -127,6 +127,7 @@ fn rehearse(change_hooks: bool) {
             ("sender-a-char", "gateway/sender-model"),
             ("sender-b-char", "gateway/sender-model"),
         ] {
+            seed_character_authority(&server, name, "actor");
             command(&kj, root, &["character", "create", name, "--rc", "actor"]).await;
             command(&kj, root, &["character", "model", "set", name, model, "--max-tokens", "2048"]).await;
         }

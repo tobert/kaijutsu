@@ -15,24 +15,8 @@ struct CommitCaptureOutcome {
 }
 
 # ── Timing, cues, and MIDI presence ────────────────────────────────────────
-
-struct RenderCue {
-  mime @0 :Text;          # audio/wav, audio/midi, text/vnd.abc, ...
-  leadNanos @1 :UInt64;   # Relative schedule lead; sink fires at receipt+lead.
-  union {
-    inline @2 :Data;
-    casHash @3 :Text;
-  }
-  epochNs @4 :UInt64;     # Sender wallclock at emission; 0 = unstamped.
-  onsetBeat @5 :Float64;
-  hasOnsetBeat @6 :Bool;
-}
-
-struct BeatRef {
-  beat @0 :Float64;
-  tempoBps @1 :Float64;
-  epochNs @2 :UInt64;     # Sender wallclock at emission; 0 = unstamped.
-}
+# `RenderCue` and `BeatRef` live in `common.capnp` so `AudioEvents` and passive
+# read-only UI `BlockEvents` share the exact wire structs.
 
 struct MidiPortFact {
   name @0 :Text;
@@ -54,8 +38,8 @@ interface AudioNodeCommands {
 
 interface AudioEvents {
   # Musical-time lane: missed cues are dropped on purpose rather than replayed.
-  onRenderCue @0 (contextId :Data, cue :RenderCue, subSeq :UInt64);
-  onBeatSync @1 (contextId :Data, beatRef :BeatRef, subSeq :UInt64);
+  onRenderCue @0 (contextId :Data, cue :Common.RenderCue, subSeq :UInt64);
+  onBeatSync @1 (contextId :Data, beatRef :Common.BeatRef, subSeq :UInt64);
   # Bounded MIDI request/reply directed to the sink holding `portOrDevice`.
   exchange @2 (portOrDevice :Text, payload :Data, replyMatch :Data, timeoutMs :UInt32)
       -> (reply :Data);

@@ -2661,6 +2661,8 @@ mod tests {
         let _dst = register_context(&d, Some("nodoc"), None, principal);
 
         let c = performer_caller(&d, src);
+        // Reject the target acceptance so the delivery-failure staging path runs.
+        d.block_store().arm_accept_fault(1);
         let result = d
             .dispatch(&[s("drift"), s("push"), s("nodoc"), s("precious")], &c)
             .await;
@@ -2706,6 +2708,8 @@ mod tests {
             "fixture needs a performer distinct from the requester"
         );
 
+        // Reject the target acceptance so the delivery-failure staging path runs.
+        d.block_store().arm_accept_fault(1);
         let result = d
             .dispatch(&[s("drift"), s("push"), s("perf-fail-dst"), s("precious")], &c)
             .await;
@@ -2720,9 +2724,6 @@ mod tests {
             result.message()
         );
 
-        d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
-            .unwrap();
         let flushed = d.dispatch(&[s("drift"), s("flush")], &c).await;
         assert!(flushed.is_ok(), "flush failed: {}", flushed.message());
 
@@ -3344,7 +3345,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("ctx"), None, principal);
 
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let result = d.dispatch(&[s("drift"), s("history")], &c).await;
         assert!(result.is_ok());
         assert!(
@@ -3373,7 +3374,7 @@ mod tests {
                 db.conn_for_ledger().execute_batch("UPDATE context_edges SET metadata = x'ff'").unwrap();
             }
 
-            let result = d.dispatch(&[s("drift"), s("history")], &caller_with_context(ctx)).await;
+            let result = d.dispatch(&[s("drift"), s("history")], &performer_caller(&d, ctx)).await;
 
             assert!(
                 matches!(&result, crate::kj::KjResult::Err(m) if m.starts_with("kj drift history:")),
@@ -4444,7 +4445,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let src = register_context(&d, Some("sender"), None, principal);
-        let dst_no_doc = register_context(&d, Some("nodoc"), None, principal);
+        let _dst_no_doc = register_context(&d, Some("nodoc"), None, principal);
 
         let c = performer_caller(&d, src);
 
@@ -4461,6 +4462,8 @@ mod tests {
         )
         .await;
 
+        // Reject the target acceptance on the first flush so it requeues.
+        d.block_store().arm_accept_fault(1);
         let result = d.dispatch(&[s("drift"), s("flush")], &c).await;
         assert!(result.is_ok(), "flush: {}", result.message());
         assert!(
@@ -4477,10 +4480,7 @@ mod tests {
             result.message()
         );
 
-        // Now create the document and flush successfully
-        d.block_store()
-            .create_document(dst_no_doc, crate::DocumentKind::Conversation, None)
-            .unwrap();
+        // Now flush again without the fault; the persisted document accepts it.
         let result = d.dispatch(&[s("drift"), s("flush")], &c).await;
         assert!(result.is_ok(), "flush2: {}", result.message());
         assert!(

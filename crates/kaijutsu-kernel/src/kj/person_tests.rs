@@ -263,8 +263,10 @@ async fn only_a_persons_user_key_answers_and_one_answer_runs_once() {
     assert!(!rig.hooked().await, "one allow runs one call: {output}");
 }
 
-/// A shell ask a person allowed showed them the command, so the verb does not
-/// ask again. A model's allow of the same ask does not stand in for a person.
+/// Under Wave 1A (`docs/rings.md`, "approval is never delegated identity"),
+/// an answerer's `user` key bit on a `ShellGate` ask never delegates into the
+/// replayed command's `KjVerb` check: both `model_supervisor=false` and `true`
+/// still refuse execution without a direct person action on the verb.
 #[tokio::test]
 async fn a_persons_allow_of_the_command_text_covers_the_verb() {
     for model_supervisor in [false, true] {
@@ -284,9 +286,9 @@ async fn a_persons_allow_of_the_command_text_covers_the_verb() {
                 crate::runtime::approval_resume::await_delivery_pass(rig.d.kernel()).await;
             }
         }).await.expect("the approved command settles");
-        assert_eq!(rig.installed(RC_PATH).await, !model_supervisor, "model_supervisor={model_supervisor}: {:#?}", rig.asks());
+        assert!(!rig.installed(RC_PATH).await, "approval never delegates user key bits (model_supervisor={model_supervisor}): {:#?}", rig.asks());
         let second = rig.asks().iter().filter(|ask| ask.origin == Origin::KjVerb).count();
-        assert_eq!(second, usize::from(model_supervisor), "{:#?}", rig.asks());
+        assert_eq!(second, 1, "replay still requires its own KjVerb decision (model_supervisor={model_supervisor}): {:#?}", rig.asks());
     }
 }
 
@@ -350,6 +352,10 @@ async fn a_written_config_grant_covers_its_paths() {
     rig.d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::from_mounts(vfs.clone())));
     let rc_host = vfs.real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("a host rc tree");
     std::fs::create_dir_all(rc_host.join("worker")).unwrap();
+    std::fs::write(
+        rc_host.join("worker").join(crate::authority::AUTHORITY_FILE),
+        "version = 1\n[native]\ngrants = [\"facade:shell\", \"house\", \"config-write\", \"operator\"]\n",
+    ).unwrap();
     std::fs::write(rc_host.join("worker").join("config-writes.toml"), "version = 1\nwrite = [\"/config/rc/coder\"]\n").unwrap();
 
     let output = rig.shell(&format!("kj rc add {RC_PATH} --content '# granted'")).await;
@@ -570,6 +576,10 @@ async fn house_alone_writes_no_rc_outside_its_grant() {
     rig.d.kernel_db().lock().set_authority(Arc::new(crate::authority::AuthorityService::from_mounts(vfs.clone())));
     let rc_host = vfs.real_path(std::path::Path::new("/config/rc")).await.unwrap().expect("a host rc tree");
     std::fs::create_dir_all(rc_host.join("worker")).unwrap();
+    std::fs::write(
+        rc_host.join("worker").join(crate::authority::AUTHORITY_FILE),
+        "version = 1\n[native]\ngrants = [\"facade:shell\", \"house\", \"config-write\", \"operator\"]\n",
+    ).unwrap();
     std::fs::write(rc_host.join("worker").join("config-writes.toml"), "version = 1\nwrite = [\"/config/rc/coder\"]\n").unwrap();
     let outside = "/config/rc/actor/create/S50-marker.kai";
     let outputs = [
@@ -737,6 +747,9 @@ async fn a_repl_answers_with_the_calling_connections_key() {
     let rig = rig(SHIPPED_GATE, false).await;
     let person = test_reviewer_principal();
     let root = register_root_context(&rig.d);
+    let mut root_binding = ContextToolBinding::new();
+    root_binding.grant(Capability::Facade("shell".into()));
+    rig.bind(root, root_binding).await;
     rig.d.block_store().create_document(root, kaijutsu_types::DocKind::Conversation, None).unwrap();
     let kernel = rig.d.kernel();
     let connect = |user_key: bool| {
@@ -814,6 +827,11 @@ async fn an_allow_holds_for_the_ids_it_named() {
     let root = register_root_context(&rig.d);
     let first = register_context(&rig.d, Some("movable"), Some(root), rig.actor);
     let second = register_context(&rig.d, Some("other"), Some(root), rig.actor);
+    {
+        let db = rig.d.kernel_db().lock();
+        db.assign_test_review(first, Some(rig.actor), Some(rig.reviewer)).unwrap();
+        db.assign_test_review(second, Some(rig.actor), Some(rig.reviewer)).unwrap();
+    }
     let guardian = |context| rig.d.kernel_db().lock().get_context_guardian(context).unwrap();
     let line = "kj context set movable --guardian guard";
 

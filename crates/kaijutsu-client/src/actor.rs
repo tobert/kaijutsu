@@ -2723,7 +2723,8 @@ fn is_attach_refusal(e: &crate::RpcError) -> bool {
         crate::RpcError::Other(_)
         | crate::RpcError::ServerError(_)
         | crate::RpcError::Refused(_)
-        | crate::RpcError::Vfs { .. } => true,
+        | crate::RpcError::Vfs { .. }
+        | crate::RpcError::SubsystemRefused { .. } => true,
         crate::RpcError::NotInSchema(_)
         | crate::RpcError::Utf8(_)
         | crate::RpcError::NotConnected

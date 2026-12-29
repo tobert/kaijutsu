@@ -293,28 +293,47 @@ ${fbody}"
     fidx=$((fidx + 1))
   done
 
+  if [[ "$no_verify" == "true" && "${KJ_COMMIT_ALLOW_NO_VERIFY:-false}" != "true" ]]; then
+    echo "blocked: commit-guard: git commit --no-verify (-n) skips repository hooks; run git commit without --no-verify" >&2
+    exit 1
+  fi
+
   if [[ -n "$repo" ]]; then
     remotes="$(git -C "$repo" remote -v 2>/dev/null)"
+    rem_rc=$?
     author_email="$(git -C "$repo" config user.email 2>/dev/null)"
     diff_text="$(git -C "$repo" diff --cached --no-color -U0 2>/dev/null)"
-    if [[ "$stage_all" == "true" ]]; then
+    diff_rc=$?
+    if [[ "$stage_all" == "true" && "$diff_rc" -eq 0 ]]; then
       unstaged="$(git -C "$repo" diff --no-color -U0 2>/dev/null)"
-      if [[ -n "$unstaged" ]]; then
+      unstaged_rc=$?
+      if [[ "$unstaged_rc" -ne 0 ]]; then
+        diff_rc=$unstaged_rc
+      elif [[ -n "$unstaged" ]]; then
         diff_text="${diff_text}
 ${unstaged}"
       fi
     fi
   else
     remotes="$(git remote -v 2>/dev/null)"
+    rem_rc=$?
     author_email="$(git config user.email 2>/dev/null)"
     diff_text="$(git diff --cached --no-color -U0 2>/dev/null)"
-    if [[ "$stage_all" == "true" ]]; then
+    diff_rc=$?
+    if [[ "$stage_all" == "true" && "$diff_rc" -eq 0 ]]; then
       unstaged="$(git diff --no-color -U0 2>/dev/null)"
-      if [[ -n "$unstaged" ]]; then
+      unstaged_rc=$?
+      if [[ "$unstaged_rc" -ne 0 ]]; then
+        diff_rc=$unstaged_rc
+      elif [[ -n "$unstaged" ]]; then
         diff_text="${diff_text}
 ${unstaged}"
       fi
     fi
+  fi
+  if [[ "$rem_rc" -ne 0 || "$diff_rc" -ne 0 ]]; then
+    echo "blocked: commit-guard failed to inspect this commit (git remote exit $rem_rc, diff exit $diff_rc) — denying rather than committing unchecked" >&2
+    exit 1
   fi
 
   reason="$(jq -rn \

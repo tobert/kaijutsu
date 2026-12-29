@@ -22,6 +22,7 @@ fn advisory_bands_reach_the_request_once_at_the_character_cap() {
         command(&kj, root, &["backend", "set", "gateway", "--kind", "openai-responses",
             "--base-url", &format!("{base}/v1"), "--key-optional"]).await;
         command(&kj, root, &["backend", "model", "set", "gateway", "fixture", "--context-window", "128000"]).await;
+        seed_character_authority(&server, "bounded", "actor");
         command(&kj, root, &["character", "create", "bounded", "--rc", "actor"]).await;
         command(&kj, root, &["character", "model", "set", "bounded", "gateway/fixture",
             "--max-tokens", "1024", "--context-cap", "8192"]).await;
@@ -88,6 +89,7 @@ fn actor_boards_keep_owner_writes_and_shared_read_attribution() {
         command(&kj, root, &["backend", "set", "gateway", "--kind", "openai-responses",
             "--base-url", &format!("{base}/v1"), "--key-optional"]).await;
         command(&kj, root, &["backend", "model", "set", "gateway", "notebook-model", "--context-window", "128000"]).await;
+        seed_character_authority(&server, "actor-char", "actor");
         command(&kj, root, &["character", "create", "actor-char", "--rc", "actor"]).await;
         command(&kj, root, &["character", "model", "set", "actor-char", "gateway/notebook-model", "--max-tokens", "2048"]).await;
 

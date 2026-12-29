@@ -293,7 +293,7 @@ mod tests {
     async fn exclude_and_include_curate_a_live_context() {
         let d = test_dispatcher().await;
         let (ctx, block) = context_with_block(&d, ContextState::Live);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let key = super::super::block::short_key(&block);
 
         let result = d.dispatch(&[s("stage"), s("exclude"), key.clone()], &c).await;
@@ -313,7 +313,7 @@ mod tests {
     async fn excluding_a_read_block_names_its_cost() {
         let d = test_dispatcher().await;
         let (ctx, block) = context_with_block(&d, ContextState::Live);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
         let key = super::super::block::short_key(&block);
         let quiet = d.dispatch(&[s("stage"), s("exclude"), key.clone()], &c).await;
         assert!(quiet.is_ok(), "{}", quiet.message());
@@ -341,7 +341,7 @@ mod tests {
     async fn exclude_curates_a_staging_context() {
         let d = test_dispatcher().await;
         let (ctx, block) = context_with_block(&d, ContextState::Staging);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d.dispatch(&[s("stage"), s("ex"), super::super::block::short_key(&block)], &c).await;
         assert!(result.is_ok(), "exclude on a staging context: {}", result.message());
@@ -352,7 +352,7 @@ mod tests {
     async fn exclude_refuses_a_concluded_context() {
         let d = test_dispatcher().await;
         let (ctx, block) = context_with_block(&d, ContextState::Concluded);
-        let c = caller_with_context(ctx);
+        let c = performer_caller(&d, ctx);
 
         let result = d.dispatch(&[s("stage"), s("exclude"), super::super::block::short_key(&block)], &c).await;
         match &result {

@@ -389,6 +389,7 @@ impl KjDispatcher {
     /// (which needs `Arc<KjDispatcher>`). Call once after `Arc::new`.
     pub fn set_self_arc(self: &Arc<Self>) {
         *self.weak_self.write() = Some(Arc::downgrade(self));
+        self.kernel().broker().set_kj_dispatcher_if_unlocked(self);
         // A turn that ends without settling its deferred rotation reports it
         // here; this is the kernel-owned task that abandons it.
         if tokio::runtime::Handle::try_current().is_err() {
@@ -2076,6 +2077,8 @@ pub(crate) mod test_helpers {
             let text = strip_exec(body);
             crate::authority_seed::write_authority_file_if_absent(rc_root, name, &text)
                 .expect("seed test authority.toml");
+            crate::authority_seed::write_authority_file_if_absent(rc_root, &format!("rc-{name}"), &text)
+                .expect("seed test rc-<dir> authority.toml");
         }
         if let Some(person) = crate::authority_seed::authority_template("person") {
             let text = strip_exec(person);

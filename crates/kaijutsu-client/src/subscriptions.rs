@@ -1258,6 +1258,53 @@ impl block_events::Server for BlockEventsForwarder {
         self.forward(event, "SubscriptionTerminated");
         Promise::ok(())
     }
+
+    fn on_render_cue(
+        self: Rc<Self>,
+        params: block_events::OnRenderCueParams,
+        _results: block_events::OnRenderCueResults,
+    ) -> Promise<(), capnp::Error> {
+        let params = match params.get() {
+            Ok(p) => p,
+            Err(e) => return Promise::err(e),
+        };
+        let context_id = match params.get_context_id().and_then(parse_context_id_data) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(e),
+        };
+        let cue = match params.get_cue().and_then(parse_render_cue) {
+            Ok(c) => c,
+            Err(e) => return Promise::err(e),
+        };
+        self.forward(ServerEvent::RenderCue { context_id, cue }, "RenderCue");
+        Promise::ok(())
+    }
+
+    fn on_beat_sync(
+        self: Rc<Self>,
+        params: block_events::OnBeatSyncParams,
+        _results: block_events::OnBeatSyncResults,
+    ) -> Promise<(), capnp::Error> {
+        let params = match params.get() {
+            Ok(p) => p,
+            Err(e) => return Promise::err(e),
+        };
+        let context_id = match params.get_context_id().and_then(parse_context_id_data) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(e),
+        };
+        let beat_reader = match params.get_beat_ref() {
+            Ok(r) => r,
+            Err(e) => return Promise::err(e),
+        };
+        let beat_ref = kaijutsu_audio::BeatRef {
+            beat: beat_reader.get_beat(),
+            tempo_bps: beat_reader.get_tempo_bps(),
+            epoch_ns: beat_reader.get_epoch_ns(),
+        };
+        self.forward(ServerEvent::BeatSync { context_id, beat_ref }, "BeatSync");
+        Promise::ok(())
+    }
 }
 
 /// Parse a Cap'n Proto `RenderCue` reader into the typed
@@ -1266,17 +1313,17 @@ impl block_events::Server for BlockEventsForwarder {
 /// the cue (house style: crashing beats data corruption). `leadNanos` is a
 /// relative `Duration` the sink re-anchors at `receipt + lead`.
 fn parse_render_cue(
-    reader: crate::audio_capnp::render_cue::Reader<'_>,
+    reader: crate::common_capnp::render_cue::Reader<'_>,
 ) -> Result<kaijutsu_audio::RenderCue, capnp::Error> {
     let mime = reader.get_mime()?.to_str()?.to_string();
     let lead = std::time::Duration::from_nanos(reader.get_lead_nanos());
     let epoch_ns = reader.get_epoch_ns();
     let onset_beat = reader.get_has_onset_beat().then(|| reader.get_onset_beat());
     let payload = match reader.which()? {
-        crate::audio_capnp::render_cue::Inline(bytes) => {
+        crate::common_capnp::render_cue::Inline(bytes) => {
             kaijutsu_audio::CuePayload::Inline(bytes?.to_vec())
         }
-        crate::audio_capnp::render_cue::CasHash(text) => {
+        crate::common_capnp::render_cue::CasHash(text) => {
             let hash_str = text?.to_str()?;
             let hash = kaijutsu_cas::ContentHash::from_str_checked(hash_str)
                 .map_err(|e| capnp::Error::failed(format!("invalid CAS hash in RenderCue: {e}")))?;
