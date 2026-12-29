@@ -33,6 +33,15 @@ pub struct ShellSubmission {
 pub async fn submit(
     kernel: &Arc<Kernel>, identity: ShellIdentity, policy: ShellPolicy, source: ShellSource, user_initiated: bool,
 ) -> Result<(ShellSubmission, mpsc::UnboundedReceiver<ContextSwitch>), String> {
+    submit_scoped(kernel, identity, policy, source, user_initiated, false).await
+}
+
+/// Like [`submit`], with explicit `deny_console_only_verbs` enforcement for
+/// `kaijutsu-ui` shell execution (`UiKernel.shellExecute` / shell draft submit).
+pub async fn submit_scoped(
+    kernel: &Arc<Kernel>, identity: ShellIdentity, policy: ShellPolicy, source: ShellSource,
+    user_initiated: bool, deny_console_only_verbs: bool,
+) -> Result<(ShellSubmission, mpsc::UnboundedReceiver<ContextSwitch>), String> {
     kernel.kernel_db().lock().require_local_execution(identity.context).map_err(|e| e.to_string())?;
     let (switches, receiver) = mpsc::unbounded_channel();
     let (reply, submitted) = oneshot::channel();
@@ -42,7 +51,7 @@ pub async fn submit(
     let depth = crate::mcp::broker::current_hook_depth();
     let read_only = matches!(policy, ShellPolicy::ReadOnly);
     kernel.spawn_context_task(identity.context, move |admission, stop| crate::mcp::broker::inherit_hook_depth(depth, async move {
-        match prepare(&owner, &admission, identity, policy, source, user_initiated, &stop).await {
+        match prepare(&owner, &admission, identity, policy, source, user_initiated, deny_console_only_verbs, &stop).await {
             Err(error) => {
                 if let Err(Err(error)) = reply.send(Err(error)) {
                     tracing::error!("interactive admission failed after its caller departed: {error}");
@@ -80,10 +89,11 @@ type PreparedExecution = (
     crate::council::programs::RunCheck,
 );
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare(
     kernel: &Arc<Kernel>, admission: &super::admission::ContextAdmission,
     identity: ShellIdentity, policy: ShellPolicy, source: ShellSource, user_initiated: bool,
-    stop: &CancellationToken,
+    deny_console_only_verbs: bool, stop: &CancellationToken,
 ) -> Result<(ShellSubmission, Option<PreparedExecution>), String> {
     let context = admission.context();
     debug_assert_eq!(context, identity.context);
@@ -101,8 +111,13 @@ async fn prepare(
         _ = stop.cancelled() => return Err("kernel runtime shut down before interactive execution".into()),
         result = async {
             let dispatcher = kernel.broker().kj_dispatcher().await.ok_or("kj dispatcher is not registered")?;
-            EmbeddedKaish::for_context(&dispatcher, "interactive", identity, policy, ShellCwd::Context,
-                dispatcher.semantic_index(), dispatcher.block_source()).await.map_err(|e| e.to_string())
+            if deny_console_only_verbs {
+                EmbeddedKaish::for_context_ui_restricted(&dispatcher, "interactive", identity, policy, ShellCwd::Context,
+                    dispatcher.semantic_index(), dispatcher.block_source()).await.map_err(|e| e.to_string())
+            } else {
+                EmbeddedKaish::for_context(&dispatcher, "interactive", identity, policy, ShellCwd::Context,
+                    dispatcher.semantic_index(), dispatcher.block_source()).await.map_err(|e| e.to_string())
+            }
         } => result?,
     };
     let documents = kernel.blocks();
@@ -309,7 +324,7 @@ mod tests {
                 ).unwrap();
             }
             let admission = kernel.admit_context(identity.context).unwrap();
-            let result = prepare(kernel, &admission, identity, ShellPolicy::Agent, ShellSource::Code("echo never-run".into()), true, &CancellationToken::new()).await;
+            let result = prepare(kernel, &admission, identity, ShellPolicy::Agent, ShellSource::Code("echo never-run".into()), true, false, &CancellationToken::new()).await;
             let db = kernel.kernel_db().clone();
             let workspace = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
             let restored = crate::block_store::BlockStore::with_db(db, workspace, PrincipalId::system());
@@ -362,7 +377,7 @@ mod tests {
             });
             let admission = kernel.admit_context(context).unwrap();
             let (_, execution) = prepare(kernel, &admission, identity, policy,
-                ShellSource::Code("echo probe > /probe".into()), true, &CancellationToken::new()).await.unwrap();
+                ShellSource::Code("echo probe > /probe".into()), true, false, &CancellationToken::new()).await.unwrap();
             assert!(execution.is_none(), "{tool}: the ask holds the command");
             let row = approval_ledger::ask::list_pending(kernel.kernel_db().lock().conn_for_ledger()).unwrap()
                 .into_iter().find(|row| row.context_id == context.as_bytes()).expect("PreCall must leave its ask");

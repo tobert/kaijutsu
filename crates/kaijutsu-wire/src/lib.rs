@@ -1,13 +1,32 @@
-//! The `kaijutsu.capnp` wire, as both the client and the server see it.
+//! Protocol v2 Cap'n Proto wire modules shared by client and server.
 //!
-//! The schema is compiled here, once. Conversions between the generated types
-//! and `kaijutsu-types` live here too: `set_*` writes a value into a builder
-//! and `parse_*` reads it back.
+//! Each SSH subsystem has its own standalone schema (`ui.capnp`, `console.capnp`,
+//! `control.capnp`, `audio.capnp`, `video.capnp`, `xr.capnp`, `kaishd.capnp`).
+//! Shared pure value types live in `common.capnp` (zero interfaces), so `capnpc`
+//! emits one canonical Rust module in [`common_capnp`].
 
-// Generated Cap'n Proto code. The generator refers to it by this path, so it
-// sits at the crate root.
-pub mod kaijutsu_capnp {
-    include!(concat!(env!("OUT_DIR"), "/kaijutsu_capnp.rs"));
+pub mod common_capnp {
+    include!(concat!(env!("OUT_DIR"), "/common_capnp.rs"));
+}
+
+pub mod ui_capnp {
+    include!(concat!(env!("OUT_DIR"), "/ui_capnp.rs"));
+}
+
+pub mod console_capnp {
+    include!(concat!(env!("OUT_DIR"), "/console_capnp.rs"));
+}
+
+pub mod control_capnp {
+    include!(concat!(env!("OUT_DIR"), "/control_capnp.rs"));
+}
+
+pub mod audio_capnp {
+    include!(concat!(env!("OUT_DIR"), "/audio_capnp.rs"));
+}
+
+pub mod video_capnp {
+    include!(concat!(env!("OUT_DIR"), "/video_capnp.rs"));
 }
 
 pub mod kaishd_capnp {
@@ -18,18 +37,47 @@ pub mod xr_capnp {
     include!(concat!(env!("OUT_DIR"), "/xr_capnp.rs"));
 }
 
-/// XR messages carry only small scalars and capabilities. Limit both ends
-/// to 8 KiB of traversal per message, including the RPC envelope.
-pub fn xr_reader_options() -> capnp::message::ReaderOptions {
+fn reader_options(traversal_limit_in_words: u64, nesting_limit: i32) -> capnp::message::ReaderOptions {
     let mut options = capnp::message::ReaderOptions::new();
-    options.traversal_limit_in_words(Some(1024));
-    options.nesting_limit(16);
+    options.traversal_limit_in_words(Some(traversal_limit_in_words as usize));
+    options.nesting_limit(nesting_limit);
     options
+}
+
+/// `kaijutsu-ui` (`ui.capnp`): 16 MiB traversal, nesting 32.
+pub fn ui_reader_options() -> capnp::message::ReaderOptions {
+    reader_options(2 * 1024 * 1024, 32)
+}
+
+/// `kaijutsu-console` (`console.capnp`): 8 MiB traversal, nesting 32.
+pub fn console_reader_options() -> capnp::message::ReaderOptions {
+    reader_options(1024 * 1024, 32)
+}
+
+/// `kaijutsu-control` (`control.capnp`): 4 MiB traversal, nesting 24.
+pub fn control_reader_options() -> capnp::message::ReaderOptions {
+    reader_options(512 * 1024, 24)
+}
+
+/// `kaijutsu-audio` (`audio.capnp`): 4 MiB traversal, nesting 16.
+pub fn audio_reader_options() -> capnp::message::ReaderOptions {
+    reader_options(512 * 1024, 16)
+}
+
+/// `kaijutsu-video` (`video.capnp`, reserved): 512 KiB traversal, nesting 16.
+pub fn video_reader_options() -> capnp::message::ReaderOptions {
+    reader_options(64 * 1024, 16)
+}
+
+/// `kaijutsu-xr` (`xr.capnp`): 16 KiB traversal, nesting 16.
+pub fn xr_reader_options() -> capnp::message::ReaderOptions {
+    reader_options(2048, 16)
 }
 
 mod block;
 mod enums;
 mod output;
+mod xr;
 
 pub use block::{
     parse_block_id, parse_block_metadata, parse_block_snapshot, parse_provenance,
@@ -37,6 +85,11 @@ pub use block::{
 };
 pub use enums::{parse_block_flow_kind, parse_vfs_error_kind, vfs_error_kind_to_wire};
 pub use output::{parse_output_data, set_output_data};
+pub use xr::{
+    parse_xr_command, parse_xr_command_reply, parse_xr_react_tone, parse_xr_recenter_mode,
+    parse_xr_scene_state, parse_xr_step_dir, set_xr_command, set_xr_command_reply,
+    set_xr_react_tone, set_xr_recenter_mode, set_xr_scene_state, set_xr_step_dir,
+};
 
 /// Why a value could not be read off the wire.
 ///

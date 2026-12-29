@@ -119,6 +119,20 @@ impl headset::Server for Display {
         scene.set_distance_step(distance);
         Ok(())
     }
+
+    async fn apply_command(
+        self: Rc<Self>,
+        params: headset::ApplyCommandParams,
+        mut results: headset::ApplyCommandResults,
+    ) -> capnp::Result<()> {
+        let p = params.get()?;
+        if p.get_wire_version() != XR_WIRE_VERSION {
+            return Err(capnp::Error::failed(format!("expected XR wire version {XR_WIRE_VERSION}")));
+        }
+        let mut out = results.get().init_outcome();
+        out.set_kind(kaijutsu_wire::xr_capnp::XrCommandOutcomeKind::HeldLocal);
+        Ok(())
+    }
 }
 
 async fn refused(config: SshConfig) {
@@ -153,7 +167,15 @@ fn explicit_fixture_opens_xr() {
 fn no_existing_role_or_sibling_key_can_claim_the_fixture() {
     run_local(|| async {
         let fixture = Fixture::start().await;
-        for role in [KeyRole::Unknown, KeyRole::SpecializedMcp, KeyRole::User, KeyRole::Kaishd] {
+        // Unenrolled Device, sibling Unknown, Agent, Audio, Video, Kaishd are all refused on kaijutsu-xr.
+        for role in [
+            KeyRole::Unknown,
+            KeyRole::Device,
+            KeyRole::Agent,
+            KeyRole::Audio,
+            KeyRole::Video,
+            KeyRole::Kaishd,
+        ] {
             let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
             fixture.auth.add_key_with_role(fixture.principal, key.public_key(), Some("headset"), role).unwrap();
             refused(SshConfig {
@@ -180,7 +202,7 @@ fn no_existing_role_or_sibling_key_can_claim_the_fixture() {
 fn a_reclassified_or_rebound_key_cannot_open_xr() {
     run_local(|| async {
         let fixture = Fixture::start().await;
-        assert!(fixture.auth.set_key_role(&fixture.fingerprint, KeyRole::SpecializedMcp).unwrap());
+        assert!(fixture.auth.set_key_role(&fixture.fingerprint, KeyRole::Agent).unwrap());
         refused(fixture.headset.clone()).await;
         let KeySource::InMemory(key) = &fixture.headset.key_source else { unreachable!() };
         fixture.auth.rebind_key(PrincipalId::new(), key.public_key(), None).unwrap();
@@ -249,8 +271,8 @@ fn oversized_message_is_refused_before_reading_its_body() {
     run_local(|| async {
         let fixture = Fixture::start().await;
         let (_ssh, channel) = fixture.open().await;
-        // One segment of 1,025 words. Send only its header and keep stdin open.
-        channel.data_bytes([0u32.to_le_bytes(), 1025u32.to_le_bytes()].concat()).await.unwrap();
+        // One segment of 2,049 words (above xr_reader_options' 2,048-word / 16 KiB limit).
+        channel.data_bytes([0u32.to_le_bytes(), 2049u32.to_le_bytes()].concat()).await.unwrap();
         timeout(Duration::from_secs(3), tokio::io::copy(&mut channel.into_stream(), &mut tokio::io::sink()))
             .await.expect("XR reader waited for the body").unwrap();
         assert!(timeout(WAIT, fixture.report).await.unwrap().is_err());
@@ -284,5 +306,389 @@ fn no_snapshot_for_out_of_range_or_unresponsive_display() {
             assert_eq!(connection.inspections.get(), 1);
             assert!(timeout(WAIT, fixture.report).await.unwrap().is_err());
         }
+    });
+}
+
+struct LiveHeadsetMock {
+    seen: Rc<std::cell::RefCell<Vec<kaijutsu_types::XrCommand>>>,
+    next_outcome: Rc<std::cell::RefCell<kaijutsu_types::XrCommandReply>>,
+}
+
+impl headset::Server for LiveHeadsetMock {
+    async fn inspect(
+        self: Rc<Self>,
+        params: headset::InspectParams,
+        mut results: headset::InspectResults,
+    ) -> capnp::Result<()> {
+        if params.get()?.get_wire_version() != XR_WIRE_VERSION {
+            return Err(capnp::Error::failed(format!(
+                "expected XR wire version {XR_WIRE_VERSION}"
+            )));
+        }
+        kaijutsu_wire::set_xr_scene_state(
+            results.get().init_scene(),
+            &kaijutsu_types::XrSceneState::default(),
+        );
+        Ok(())
+    }
+
+    async fn apply_command(
+        self: Rc<Self>,
+        params: headset::ApplyCommandParams,
+        mut results: headset::ApplyCommandResults,
+    ) -> capnp::Result<()> {
+        let p = params.get()?;
+        if p.get_wire_version() != XR_WIRE_VERSION {
+            return Err(capnp::Error::failed(format!(
+                "expected XR wire version {XR_WIRE_VERSION}"
+            )));
+        }
+        let cmd = kaijutsu_wire::parse_xr_command(p.get_command()?)?;
+        self.seen.borrow_mut().push(cmd);
+        let reply = self.next_outcome.borrow().clone();
+        kaijutsu_wire::set_xr_command_reply(results.get().init_outcome(), &reply);
+        Ok(())
+    }
+}
+
+#[test]
+fn production_xr_admits_enrolled_device_and_user_delivers_kj_xr_and_refuses_others() {
+    use kaijutsu_types::{BlockFilter, BlockKind, XrCommand, XrCommandReply, XrSceneState};
+
+    run_local(|| async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = SshServerConfig::ephemeral(addr.port());
+        let root_key = config.root_key();
+        let auth = AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap();
+        let db = KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db")).unwrap();
+        let root_principal = db
+            .get_character_by_name(SshServerConfig::EPHEMERAL_ROOT)
+            .unwrap()
+            .unwrap()
+            .principal_id;
+        let performer_principal = db
+            .get_character_by_name(SshServerConfig::EPHEMERAL_PERFORMER)
+            .unwrap()
+            .unwrap()
+            .principal_id;
+
+        // Enrolled Device key (belongs to performer, enrolled to root).
+        let enrolled_device_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let enrolled_fp = auth
+            .add_key_with_role(
+                performer_principal,
+                enrolled_device_key.public_key(),
+                Some("bsb2"),
+                KeyRole::Device,
+            )
+            .unwrap();
+        auth.enroll_agent_key(&enrolled_fp, root_principal).unwrap();
+
+        // Refused keys: unenrolled Device, Agent, Audio.
+        let unenrolled_device_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        auth.add_key_with_role(
+            performer_principal,
+            unenrolled_device_key.public_key(),
+            Some("rogue-device"),
+            KeyRole::Device,
+        )
+        .unwrap();
+        let agent_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let agent_fp = auth
+            .add_key_with_role(
+                performer_principal,
+                agent_key.public_key(),
+                Some("agent"),
+                KeyRole::Agent,
+            )
+            .unwrap();
+        auth.enroll_agent_key(&agent_fp, root_principal).unwrap();
+        let audio_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        auth.add_key_with_role(
+            performer_principal,
+            audio_key.public_key(),
+            Some("audio"),
+            KeyRole::Audio,
+        )
+        .unwrap();
+        drop(db);
+
+        let (kernel_tx, kernel_rx) = oneshot::channel();
+        tokio::task::spawn_local(async move {
+            SshServer::new(config)
+                .run_on_listener_with_kernel_sink(listener, kernel_tx)
+                .await
+                .unwrap();
+        });
+        let shared = timeout(WAIT, kernel_rx).await.unwrap().unwrap();
+
+        let make_cfg = |name: &str, key: Arc<PrivateKey>| SshConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            username: name.into(),
+            key_source: KeySource::InMemory(key),
+            host_key_policy: HostKeyPolicy::AcceptAny,
+        };
+
+        // Unenrolled Device, Agent (even enrolled), and Audio are all refused.
+        for (label, key) in [
+            ("unenrolled-device", Arc::new(unenrolled_device_key)),
+            ("agent", Arc::new(agent_key)),
+            ("audio", Arc::new(audio_key)),
+        ] {
+            refused(make_cfg(label, key)).await;
+        }
+
+        // Create a readable context via root so kj xr and reportChoiceSelected have a live context.
+        let root_client = kaijutsu_client::connect_ssh(make_cfg("root", root_key.clone()))
+            .await
+            .unwrap();
+        let (root_handle, _) = root_client.bind_kernel().await.unwrap();
+        let roots = root_handle.list_contexts().await.unwrap();
+        let root_ctx = kaijutsu_client::choose_parent(None, &roots)
+            .unwrap()
+            .context_id;
+
+        // Without any headset attached, `kj xr calm` must fail honestly.
+        let no_headset = root_handle
+            .execute_kj_quiet(root_ctx, &["xr".into(), "calm".into()])
+            .await
+            .unwrap();
+        assert_ne!(no_headset.exit_code, 0, "expected error with no headset: {no_headset:?}");
+        assert!(
+            no_headset.stderr.contains("no authorized headset is attached")
+                || no_headset.stdout.contains("no authorized headset is attached"),
+            "{no_headset:?}"
+        );
+
+        // Enrolled Device connects to production kaijutsu-xr and calls attachHeadset.
+        let mut device_ssh = SshClient::new(make_cfg("bsb2", Arc::new(enrolled_device_key)));
+        let mut chan = device_ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.unwrap();
+        assert!(matches!(timeout(WAIT, chan.wait()).await.unwrap(), Some(ChannelMsg::Success)));
+        let (reader, writer) = chan.into_stream().compat().split();
+        let network = twoparty::VatNetwork::new(reader, writer, Side::Client, xr_reader_options());
+        let mut rpc = RpcSystem::new(Box::new(network), None);
+        let host: xr_host::Client = rpc.bootstrap(Side::Server);
+        let rpc_task = tokio::task::spawn_local(rpc);
+
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let next_outcome = Rc::new(std::cell::RefCell::new(XrCommandReply::applied(Some(
+            XrSceneState::default(),
+        ))));
+        let mut attach_req = host.attach_headset_request();
+        {
+            let mut p = attach_req.get();
+            p.set_wire_version(XR_WIRE_VERSION);
+            p.set_instance("bsb2-unit");
+            p.set_headset(capnp_rpc::new_client(LiveHeadsetMock {
+                seen: seen.clone(),
+                next_outcome: next_outcome.clone(),
+            }));
+        }
+        let attach_resp = timeout(WAIT, attach_req.send().promise)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attach_resp.get().unwrap().get_wire_version(), XR_WIRE_VERSION);
+        let xr_session = attach_resp.get().unwrap().get_session().unwrap();
+        assert_eq!(shared.kernel.xr_registry().read().count(), 1);
+
+        // 1. Applied outcome
+        let applied = root_handle
+            .execute_kj_quiet(
+                root_ctx,
+                &[
+                    "xr".into(),
+                    "whisper".into(),
+                    "--target".into(),
+                    "astra".into(),
+                    "bar".into(),
+                    "8".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.exit_code, 0, "applied failed: {applied:?}");
+        assert!(applied.stdout.contains("applied"), "{applied:?}");
+
+        // 2. GatedLocal outcome
+        *next_outcome.borrow_mut() = XrCommandReply::gated_local("2 s AgentGate", None);
+        let gated = root_handle
+            .execute_kj_quiet(root_ctx, &["xr".into(), "dist".into(), "7".into()])
+            .await
+            .unwrap();
+        assert_eq!(gated.exit_code, 0, "gated failed: {gated:?}");
+        assert!(gated.stdout.contains("gated_local"), "{gated:?}");
+
+        // 3. HeldLocal outcome
+        *next_outcome.borrow_mut() = XrCommandReply::held_local("B/Esc calm hold", None);
+        let held = root_handle
+            .execute_kj_quiet(root_ctx, &["xr".into(), "resume".into()])
+            .await
+            .unwrap();
+        assert_eq!(held.exit_code, 0, "held failed: {held:?}");
+        assert!(held.stdout.contains("held_local"), "{held:?}");
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[
+                XrCommand::Whisper {
+                    target: "astra".into(),
+                    text: "bar 8".into(),
+                },
+                XrCommand::Dist { step: 7 },
+                XrCommand::Resume,
+            ]
+        );
+
+        // Drop device session -> RAII guard unregisters headset cleanly.
+        drop(xr_session);
+        drop(host);
+        rpc_task.abort();
+        drop(device_ssh);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while shared.kernel.xr_registry().read().count() > 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            shared.kernel.xr_registry().read().count(),
+            0,
+            "disconnect must unregister headset via RAII guard"
+        );
+
+        // KeyRole::User also connects to production kaijutsu-xr and records choice selection.
+        let mut user_ssh = SshClient::new(make_cfg("root", root_key));
+        let mut user_chan = user_ssh.connect_subsystem(SSH_XR_SUBSYSTEM).await.unwrap();
+        assert!(matches!(
+            timeout(WAIT, user_chan.wait()).await.unwrap(),
+            Some(ChannelMsg::Success)
+        ));
+        let (r, w) = user_chan.into_stream().compat().split();
+        let net = twoparty::VatNetwork::new(r, w, Side::Client, xr_reader_options());
+        let mut user_rpc = RpcSystem::new(Box::new(net), None);
+        let user_host: xr_host::Client = user_rpc.bootstrap(Side::Server);
+        let user_rpc_task = tokio::task::spawn_local(user_rpc);
+
+        let mut req = user_host.attach_headset_request();
+        {
+            let mut p = req.get();
+            p.set_wire_version(XR_WIRE_VERSION);
+            p.set_instance("user-headset");
+            p.set_headset(capnp_rpc::new_client(LiveHeadsetMock {
+                seen: Rc::new(std::cell::RefCell::new(Vec::new())),
+                next_outcome: Rc::new(std::cell::RefCell::new(XrCommandReply::applied(None))),
+            }));
+        }
+        let user_session = timeout(WAIT, req.send().promise)
+            .await
+            .unwrap()
+            .unwrap()
+            .get()
+            .unwrap()
+            .get_session()
+            .unwrap();
+
+        // A second attachHeadset while the first is live on the same channel is refused.
+        let mut second_attach = user_host.attach_headset_request();
+        {
+            let mut p = second_attach.get();
+            p.set_wire_version(XR_WIRE_VERSION);
+            p.set_instance("second-headset");
+            p.set_headset(capnp_rpc::new_client(LiveHeadsetMock {
+                seen: Rc::new(std::cell::RefCell::new(Vec::new())),
+                next_outcome: Rc::new(std::cell::RefCell::new(XrCommandReply::applied(None))),
+            }));
+        }
+        assert!(
+            timeout(WAIT, second_attach.send().promise)
+                .await
+                .unwrap()
+                .is_err(),
+            "second active attachHeadset on same channel must be refused"
+        );
+
+        // Forged cueId that was never issued on this attachment is refused.
+        let mut forged = user_session.report_choice_selected_request();
+        forged.get().set_cue_id("forged-cue");
+        forged.get().set_option_index(0);
+        forged.get().set_option_label("Build");
+        assert!(
+            timeout(WAIT, forged.send().promise).await.unwrap().is_err(),
+            "forged choice cue must be refused"
+        );
+
+        // Issue a real `kj xr choices` command so the attachment tracks its cueId + options.
+        let issued = root_handle
+            .execute_kj_quiet(
+                root_ctx,
+                &[
+                    "xr".into(),
+                    "choices".into(),
+                    "--target".into(),
+                    "astra".into(),
+                    "--prompt".into(),
+                    "Next?".into(),
+                    "--option".into(),
+                    "Stay".into(),
+                    "--option".into(),
+                    "Build".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(issued.exit_code, 0, "choices failed: {issued:?}");
+        let cue_id = issued
+            .stdout
+            .split('(')
+            .nth(1)
+            .and_then(|s| s.split(')').next())
+            .expect("stdout includes cue_id in parens")
+            .to_string();
+
+        // Mismatched label and out-of-range index are refused without consuming the cue.
+        let mut wrong_label = user_session.report_choice_selected_request();
+        wrong_label.get().set_cue_id(&cue_id);
+        wrong_label.get().set_option_index(1);
+        wrong_label.get().set_option_label("Wrong");
+        assert!(timeout(WAIT, wrong_label.send().promise).await.unwrap().is_err());
+
+        let mut bad_index = user_session.report_choice_selected_request();
+        bad_index.get().set_cue_id(&cue_id);
+        bad_index.get().set_option_index(9);
+        bad_index.get().set_option_label("Build");
+        assert!(timeout(WAIT, bad_index.send().promise).await.unwrap().is_err());
+
+        // Matching issued cue + index + label succeeds and records Notification in source ctx.
+        let mut choice = user_session.report_choice_selected_request();
+        choice.get().set_cue_id(&cue_id);
+        choice.get().set_option_index(1);
+        choice.get().set_option_label("Build");
+        timeout(WAIT, choice.send().promise).await.unwrap().unwrap();
+
+        // Replaying the consumed cue is refused.
+        let mut replay = user_session.report_choice_selected_request();
+        replay.get().set_cue_id(&cue_id);
+        replay.get().set_option_index(1);
+        replay.get().set_option_label("Build");
+        assert!(
+            timeout(WAIT, replay.send().promise).await.unwrap().is_err(),
+            "replayed XR choice cue must be refused"
+        );
+
+        let blocks = shared
+            .documents
+            .query_blocks(root_ctx, &BlockFilter::default())
+            .unwrap();
+        assert!(
+            blocks.iter().any(|b| b.kind == BlockKind::Notification
+                && b.content.contains(&cue_id)
+                && b.content.contains("Build")),
+            "expected connection-stamped Notification block for XR choice: {blocks:?}"
+        );
+
+        user_rpc_task.abort();
     });
 }

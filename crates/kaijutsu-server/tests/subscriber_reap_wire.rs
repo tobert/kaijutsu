@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use capnp::capability::Promise;
-use kaijutsu_client::kaijutsu_capnp::{block_events, turn_events};
+use kaijutsu_client::ui_capnp::{block_events, turn_events};
 use kaijutsu_client::{ServerEvent, turn_events_channel};
 use kaijutsu_types::{BlockEventFilter, ContextId, PrincipalId, Role};
 

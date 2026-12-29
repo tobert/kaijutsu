@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use capnp::capability::Promise;
-use kaijutsu_client::kaijutsu_capnp::editor_events;
+use kaijutsu_client::ui_capnp::editor_events;
 
 use tokio::sync::broadcast::Receiver;
 

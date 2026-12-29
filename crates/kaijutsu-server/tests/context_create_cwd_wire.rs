@@ -222,7 +222,7 @@ fn a_held_create_whose_enrollment_ended_before_approval_creates_nothing() {
     use kaijutsu_server::auth_db::KeyRole;
     let endings: [(&str, fn(&Held)); 3] = [
         ("revoked", |held| assert!(held.keyring().revoke_agent_key(&held.fingerprint).unwrap())),
-        ("role changed", |held| assert!(held.keyring().set_key_role(&held.fingerprint, KeyRole::SpecializedMcp).unwrap())),
+        ("role changed", |held| assert!(held.keyring().set_key_role(&held.fingerprint, KeyRole::Agent).unwrap())),
         // The same key, bound to another character: an enrollment is not inherited.
         ("rebound", |held| {
             held.keyring().rebind_key(kaijutsu_types::PrincipalId::new(), &held.public_key, Some("moved")).unwrap();

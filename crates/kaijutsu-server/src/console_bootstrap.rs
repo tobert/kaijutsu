@@ -14,9 +14,9 @@ pub const SYNTHETIC_IDENTITY: &str = "SHA256:synthetic-console-key";
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct Request { pub root: String, pub observed_host_pin: Option<String>, pub identity: Option<DedicatedIdentity>, pub model: ModelChoice }
 /// Host-side public references only. No private material or MCP keys live here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)] pub struct Profile { pub host_pin: Option<String>, pub identity: Option<DedicatedIdentity> }
-/// Only User is sufficient for the root console; SpecializedMcp stays separate,
+/// Only User is sufficient for the root console; Agent stays separate,
 /// and pre-existing Unknown keys never promote, overwrite, or assist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum KeyRole { User, SpecializedMcp, Kaishd, Unknown }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum KeyRole { User, Agent, Kaishd, Device, Audio, Video, Unknown }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct KeyBinding { pub fingerprint: String, pub principal: String, pub role: KeyRole }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct Character { pub name: String, pub principal: String, pub root: bool, pub retired: bool, pub seat: bool }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct Backend { pub name: String, pub kind: String, pub model: String, pub credential: Option<String> }
@@ -133,7 +133,7 @@ pub fn inspect(profile: &Profile, request: &Request, facts: &Facts) -> Status {
             blockers.push(Blocker::KeyBoundElsewhere(key_owner(facts, b))); root_state = StepState::Blocked;
         }
     }
-    if !facts.keys.iter().any(|k| k.role == KeyRole::SpecializedMcp) {
+    if !facts.keys.iter().any(|k| k.role == KeyRole::Agent) {
         notes.push("user key is sufficient for the console; separate MCP keys are recommended".into());
     }
     let mut extras: Vec<String> = facts.characters.iter().filter(|c| c.name != request.root).map(|c| c.name.clone()).collect();
@@ -513,7 +513,7 @@ mod tests {
         let facts = Facts {
             characters: vec![Character { name: "console".into(), principal: "principal:console".into(), root: true, retired: false, seat: false }],
             keys: vec![
-                KeyBinding { fingerprint: "SHA256:separate-mcp-key".into(), principal: "principal:console".into(), role: KeyRole::SpecializedMcp },
+                KeyBinding { fingerprint: "SHA256:separate-mcp-key".into(), principal: "principal:console".into(), role: KeyRole::Agent },
                 KeyBinding { fingerprint: "SHA256:legacy-unknown-key".into(), principal: "principal:console".into(), role: KeyRole::Unknown },
             ],
             pending_setup: Some(PendingSetup { root: "console".into(), principal: "principal:console".into(), key_fingerprint: SYNTHETIC_IDENTITY.into() }),
@@ -532,7 +532,7 @@ mod tests {
         assert_eq!((status.readiness, status.root), (Readiness::ReadyNoModel, Some(("console".into(), SYNTHETIC_IDENTITY.into()))));
         assert_eq!((state.facts.characters.len(), state.facts.keys.len()), (1, 3));
         let roles: Vec<KeyRole> = state.facts.keys.iter().map(|k| k.role).collect();
-        assert!(roles.contains(&KeyRole::User) && roles.contains(&KeyRole::SpecializedMcp) && roles.contains(&KeyRole::Unknown));
+        assert!(roles.contains(&KeyRole::User) && roles.contains(&KeyRole::Agent) && roles.contains(&KeyRole::Unknown));
         let user = state.facts.keys.iter().find(|k| k.role == KeyRole::User).unwrap();
         assert_eq!((user.fingerprint.as_str(), user.principal.as_str()), (SYNTHETIC_IDENTITY, "principal:console"));
         assert_eq!(snapshot(&home), before);

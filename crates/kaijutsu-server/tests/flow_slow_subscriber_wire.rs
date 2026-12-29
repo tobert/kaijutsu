@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use capnp::capability::Promise;
 use common::{connect_client, run_local, start_server};
-use kaijutsu_client::kaijutsu_capnp::block_events;
+use kaijutsu_client::ui_capnp::block_events;
 
 /// Shrunk so a modest burst can overflow it. The production default is 8192
 /// (see `kaijutsu_kernel::flows::DEFAULT_ORDERED_QUEUE_DEPTH`).
@@ -92,10 +92,10 @@ impl block_events::Server for WedgedClient {
             Err(e) => return Promise::err(e),
         };
         let reason = match p.get_reason() {
-            Ok(kaijutsu_client::kaijutsu_capnp::SubscriptionEndReason::SlowSubscriber) => "slowSubscriber",
-            Ok(kaijutsu_client::kaijutsu_capnp::SubscriptionEndReason::ServerShutdown) => "serverShutdown",
-            Ok(kaijutsu_client::kaijutsu_capnp::SubscriptionEndReason::Superseded) => "superseded",
-            Ok(kaijutsu_client::kaijutsu_capnp::SubscriptionEndReason::InternalFault) => {
+            Ok(kaijutsu_client::ui_capnp::SubscriptionEndReason::SlowSubscriber) => "slowSubscriber",
+            Ok(kaijutsu_client::ui_capnp::SubscriptionEndReason::ServerShutdown) => "serverShutdown",
+            Ok(kaijutsu_client::ui_capnp::SubscriptionEndReason::Superseded) => "superseded",
+            Ok(kaijutsu_client::ui_capnp::SubscriptionEndReason::InternalFault) => {
                 "internalFault"
             }
             Err(_) => "unknown",

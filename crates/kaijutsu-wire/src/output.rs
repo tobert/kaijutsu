@@ -2,7 +2,7 @@
 
 use kaijutsu_types::{OutputData, OutputEntryType, OutputNode};
 
-use crate::kaijutsu_capnp as wire;
+use crate::ui_capnp as wire;
 
 // The domain type is `non_exhaustive`, so this direction needs a fallback arm.
 fn entry_type_to_wire(et: OutputEntryType) -> wire::EntryType {

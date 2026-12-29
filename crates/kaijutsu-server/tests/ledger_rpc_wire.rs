@@ -72,9 +72,12 @@ impl Rig {
         // Amy is the person: her key is a user key, which runs `kj` in her console.
         let amy_fingerprint = auth.add_key(ann, keys[0].public_key(), Some("ann")).unwrap();
         auth.set_key_role(&amy_fingerprint, kaijutsu_server::auth_db::KeyRole::User).unwrap();
-        auth.add_key(coder, keys[1].public_key(), Some("coder")).unwrap();
-        auth.add_key(lead, keys[2].public_key(), Some("lead")).unwrap();
-        auth.add_key(ann, keys[3].public_key(), Some("ann-agent")).unwrap();
+        let coder_fp = auth.add_key_with_role(coder, keys[1].public_key(), Some("coder"), kaijutsu_server::auth_db::KeyRole::Agent).unwrap();
+        auth.enroll_agent_key(&coder_fp, ann).unwrap();
+        let lead_fp = auth.add_key_with_role(lead, keys[2].public_key(), Some("lead"), kaijutsu_server::auth_db::KeyRole::Agent).unwrap();
+        auth.enroll_agent_key(&lead_fp, ann).unwrap();
+        let amy_agent_fp = auth.add_key_with_role(ann, keys[3].public_key(), Some("ann-agent"), kaijutsu_server::auth_db::KeyRole::Agent).unwrap();
+        auth.enroll_agent_key(&amy_agent_fp, ann).unwrap();
         drop(auth);
         config.auth_db_path = Some(auth_path);
         let (tx, rx) = tokio::sync::oneshot::channel();

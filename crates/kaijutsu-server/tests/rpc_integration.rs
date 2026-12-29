@@ -158,14 +158,14 @@ async fn bind_kernel_at_ordinal_expect_refused(
         Default::default(),
     ));
     let mut rpc_system = capnp_rpc::RpcSystem::new(rpc_network, None);
-    let world: kaijutsu_client::kaijutsu_capnp::world::Client =
+    let world: kaijutsu_client::ui_capnp::ui_world::Client =
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
     tokio::task::spawn_local(rpc_system);
 
     let mut request = match ordinal {
-        None => world.bind_kernel_request(),
+        None => world.bind_ui_request(),
         Some(ordinal) => world.client.new_call(
-            <kaijutsu_client::kaijutsu_capnp::world::Client as capnp::traits::HasTypeId>::TYPE_ID,
+            <kaijutsu_client::ui_capnp::ui_world::Client as capnp::traits::HasTypeId>::TYPE_ID,
             ordinal,
             None,
         ),
@@ -245,18 +245,15 @@ fn test_bind_kernel_rejects_stale_kernel() {
 fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
     run_local(|| async {
         let addr = start_server().await;
-        assert_eq!(kaijutsu_types::WIRE_VERSION, 7);
-
-        let msg = bind_kernel_raw_expect_refused(addr, 6).await;
-        assert!(msg.contains("client wire version 6") && msg.contains("kernel wire version 7"), "{msg}");
-        assert!(msg.contains("client is stale"), "{msg}");
-
-        let msg = bind_kernel_raw_expect_refused(addr, 8).await;
-        assert!(msg.contains("client wire version 8") && msg.contains("kernel wire version 7"), "{msg}");
-        assert!(msg.contains("kernel is stale"), "{msg}");
+        assert_eq!(kaijutsu_types::UI_WIRE_VERSION, 1);
 
         let msg = bind_kernel_raw_expect_refused(addr, 0).await;
-        assert!(msg.contains("client wire version 0") && msg.contains("client is stale"), "{msg}");
+        assert!(msg.contains("client wire version 0") && msg.contains("kernel wire version 1"), "{msg}");
+        assert!(msg.contains("client is stale"), "{msg}");
+
+        let msg = bind_kernel_raw_expect_refused(addr, 2).await;
+        assert!(msg.contains("client wire version 2") && msg.contains("kernel wire version 1"), "{msg}");
+        assert!(msg.contains("kernel is stale"), "{msg}");
 
         let client = connect_client(addr).await;
         client.bind_kernel().await.expect("the current version binds");
@@ -270,8 +267,8 @@ fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
 fn an_old_clients_bind_kernel_ordinal_still_reaches_the_version_check() {
     run_local(|| async {
         let addr = start_server().await;
-        let msg = bind_kernel_at_ordinal_expect_refused(addr, 5, Some(2)).await;
-        assert!(msg.contains("client wire version 5") && msg.contains("client is stale"), "{msg}");
+        let msg = bind_kernel_at_ordinal_expect_refused(addr, 0, Some(1)).await;
+        assert!(msg.contains("client wire version 0") && msg.contains("client is stale"), "{msg}");
     });
 }
 

@@ -15,9 +15,9 @@ use kaijutsu_types::{ContextId, KernelId};
 use kaijutsu_types::{BlockId, BlockSnapshot};
 use tokio::sync::broadcast;
 
-use crate::kaijutsu_capnp::{
-    block_events, editor_events, ledger_events, turn_events,
-};
+use crate::audio_capnp::audio_events;
+use crate::control_capnp::ledger_events;
+use crate::ui_capnp::{block_events, editor_events, turn_events};
 use kaijutsu_wire::{parse_block_id, parse_block_snapshot};
 use crate::rpc::{
     EditorState, parse_editor_state,
@@ -277,11 +277,7 @@ pub enum ConnectionStatus {
 pub(crate) struct BlockEventsForwarder {
     pub event_tx: broadcast::Sender<ServerEvent>,
     /// Last `subSeq` on the ordered (content) lane; gaps indicate a bug since the bus is lossless-or-terminated.
-    /// Gaps on the timing lane are expected (missed beats are dropped on purpose).
     pub last_ordered_seq: std::sync::atomic::AtomicU64,
-    pub last_timing_seq: std::sync::atomic::AtomicU64,
-    /// Shared hardware exchange worker slot; empty on clients without MIDI hardware.
-    pub midi_exchange: std::sync::Arc<crate::midi_exchange::MidiExchangeSlot>,
     /// Set once [`Self::forward`] sees `event_tx` with no receivers.
     /// Suppresses per-event warnings while `receiver_count() == 0`; if a new
     /// receiver later attaches via `ActorHandle::subscribe_events`, `forward`
@@ -293,29 +289,22 @@ pub(crate) struct BlockEventsForwarder {
     pub dropped_since_closed: std::sync::atomic::AtomicU64,
 }
 
-/// Build a `BlockEvents` callback client plus the receiver its pushes land
-/// on, with an explicit MIDI exchange seat.
+/// Build a `BlockEvents` callback client plus the receiver its pushes land on.
 ///
-/// The app builds its forwarder inside the actor (which owns the seat and
-/// re-seats it across reconnects); this is the same wiring for callers that
-/// drive the subscription themselves — the headless e2e tests, and any future
-/// non-Bevy sink. Pass [`MidiExchangeSlot::new()`](crate::MidiExchangeSlot) and
-/// leave it empty for a client that holds no MIDI hardware: an empty seat
-/// refuses an exchange loudly rather than looking like a silent device.
+/// The `_midi_exchange` parameter is retained for caller compatibility; MIDI
+/// exchanges travel on `kaijutsu-audio` (`audio_events_client`).
 pub fn block_events_channel(
     capacity: usize,
-    midi_exchange: std::sync::Arc<crate::midi_exchange::MidiExchangeSlot>,
+    _midi_exchange: std::sync::Arc<crate::midi_exchange::MidiExchangeSlot>,
 ) -> (
-    crate::kaijutsu_capnp::block_events::Client,
+    crate::ui_capnp::block_events::Client,
     broadcast::Receiver<ServerEvent>,
 ) {
     let (tx, rx) = broadcast::channel(capacity);
-    let client: crate::kaijutsu_capnp::block_events::Client = capnp_rpc::new_client(
+    let client: crate::ui_capnp::block_events::Client = capnp_rpc::new_client(
         BlockEventsForwarder {
             event_tx: tx,
-            midi_exchange,
             last_ordered_seq: std::sync::atomic::AtomicU64::new(0),
-            last_timing_seq: std::sync::atomic::AtomicU64::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
             dropped_since_closed: std::sync::atomic::AtomicU64::new(0),
         },
@@ -365,11 +354,11 @@ pub(crate) struct EditorEventsForwarder {
 pub fn editor_events_channel(
     capacity: usize,
 ) -> (
-    crate::kaijutsu_capnp::editor_events::Client,
+    crate::ui_capnp::editor_events::Client,
     broadcast::Receiver<ServerEvent>,
 ) {
     let (tx, rx) = broadcast::channel(capacity);
-    let client: crate::kaijutsu_capnp::editor_events::Client =
+    let client: crate::ui_capnp::editor_events::Client =
         capnp_rpc::new_client(EditorEventsForwarder { event_tx: tx });
     (client, rx)
 }
@@ -494,11 +483,11 @@ pub(crate) struct TurnEventsForwarder {
 pub fn turn_events_channel(
     capacity: usize,
 ) -> (
-    crate::kaijutsu_capnp::turn_events::Client,
+    crate::ui_capnp::turn_events::Client,
     broadcast::Receiver<ServerEvent>,
 ) {
     let (tx, rx) = broadcast::channel(capacity);
-    let client: crate::kaijutsu_capnp::turn_events::Client =
+    let client: crate::ui_capnp::turn_events::Client =
         capnp_rpc::new_client(TurnEventsForwarder { event_tx: tx });
     (client, rx)
 }
@@ -508,9 +497,9 @@ pub fn turn_events_channel(
 /// an unknown ending as a clean end-of-turn is precisely the lie this event
 /// exists to prevent.
 fn parse_stop_reason(
-    wire: crate::kaijutsu_capnp::TurnStopReason,
+    wire: crate::ui_capnp::TurnStopReason,
 ) -> TurnCompletedStopReason {
-    use crate::kaijutsu_capnp::TurnStopReason as W;
+    use crate::ui_capnp::TurnStopReason as W;
     match wire {
         W::EndTurn => TurnCompletedStopReason::EndTurn,
         W::CancelledSoft => TurnCompletedStopReason::CancelledSoft,
@@ -521,10 +510,10 @@ fn parse_stop_reason(
 }
 
 /// Decode the wire turn origin.
-fn parse_turn_origin(wire: crate::kaijutsu_capnp::TurnOrigin) -> TurnOrigin {
+fn parse_turn_origin(wire: crate::ui_capnp::TurnOrigin) -> TurnOrigin {
     match wire {
-        crate::kaijutsu_capnp::TurnOrigin::Interactive => TurnOrigin::Interactive,
-        crate::kaijutsu_capnp::TurnOrigin::Autonomous => TurnOrigin::Autonomous,
+        crate::ui_capnp::TurnOrigin::Interactive => TurnOrigin::Interactive,
+        crate::ui_capnp::TurnOrigin::Autonomous => TurnOrigin::Autonomous,
     }
 }
 
@@ -755,9 +744,9 @@ pub(crate) struct LedgerEventsForwarder {
 /// the open asks current across reconnects.
 pub fn ledger_events_channel(
     capacity: usize,
-) -> (crate::kaijutsu_capnp::ledger_events::Client, broadcast::Receiver<crate::ledger::LedgerPush>) {
+) -> (crate::control_capnp::ledger_events::Client, broadcast::Receiver<crate::ledger::LedgerPush>) {
     let (tx, rx) = broadcast::channel(capacity);
-    let client: crate::kaijutsu_capnp::ledger_events::Client = capnp_rpc::new_client(LedgerEventsForwarder {
+    let client: crate::control_capnp::ledger_events::Client = capnp_rpc::new_client(LedgerEventsForwarder {
         on_push: Box::new(move |push| {
             if tx.send(push).is_err() {
                 tracing::debug!("ledger push dropped: no subscribers");
@@ -814,23 +803,6 @@ impl BlockEventsForwarder {
             "block-event subscription seq GAP without a termination — the kernel \
              bus promises lossless-or-terminated, so this is a bug, not backpressure"
         );
-    }
-
-    /// Note a musical-time lane delivery. A gap here is the honest report that
-    /// beats were missed, which that lane promises; log it at debug so a sink
-    /// can be diagnosed without treating it as an error.
-    fn note_timing_seq(&self, sub_seq: u64) {
-        use std::sync::atomic::Ordering;
-        if sub_seq == 0 {
-            return;
-        }
-        let prev = self.last_timing_seq.swap(sub_seq, Ordering::Relaxed);
-        if prev != 0 && sub_seq > prev + 1 {
-            tracing::debug!(
-                missed = sub_seq - prev - 1,
-                "missed beats/cues while behind — by design, never replayed"
-            );
-        }
     }
 
     /// Forward `event` on the shared channel, or note that it was dropped.
@@ -1224,117 +1196,6 @@ impl block_events::Server for BlockEventsForwarder {
         Promise::ok(())
     }
 
-    fn on_render_cue(
-        self: Rc<Self>,
-        params: block_events::OnRenderCueParams,
-        _results: block_events::OnRenderCueResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-        self.note_timing_seq(params.get_sub_seq());
-
-        let context_id = match params.get_context_id() {
-            Ok(s) => match parse_context_id_data(s) {
-                Ok(id) => id,
-                Err(e) => return Promise::err(e),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        let cue_reader = match params.get_cue() {
-            Ok(r) => r,
-            Err(e) => return Promise::err(e),
-        };
-        let cue = match parse_render_cue(cue_reader) {
-            Ok(c) => c,
-            Err(e) => return Promise::err(e),
-        };
-
-        let event = ServerEvent::RenderCue { context_id, cue };
-        self.forward(event, "RenderCue");
-        Promise::ok(())
-    }
-
-    fn on_beat_sync(
-        self: Rc<Self>,
-        params: block_events::OnBeatSyncParams,
-        _results: block_events::OnBeatSyncResults,
-    ) -> Promise<(), capnp::Error> {
-        let params = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-        self.note_timing_seq(params.get_sub_seq());
-
-        let context_id = match params.get_context_id() {
-            Ok(s) => match parse_context_id_data(s) {
-                Ok(id) => id,
-                Err(e) => return Promise::err(e),
-            },
-            Err(e) => return Promise::err(e),
-        };
-
-        let beat_reader = match params.get_beat_ref() {
-            Ok(r) => r,
-            Err(e) => return Promise::err(e),
-        };
-        let beat_ref = kaijutsu_audio::BeatRef {
-            beat: beat_reader.get_beat(),
-            tempo_bps: beat_reader.get_tempo_bps(),
-            epoch_ns: beat_reader.get_epoch_ns(),
-        };
-
-        let event = ServerEvent::BeatSync { context_id, beat_ref };
-        self.forward(event, "BeatSync");
-        Promise::ok(())
-    }
-
-    /// Bounded MIDI request/reply on this client's hardware.
-    fn exchange(
-        self: Rc<Self>,
-        params: block_events::ExchangeParams,
-        mut results: block_events::ExchangeResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = match params.get() {
-            Ok(p) => p,
-            Err(e) => return Promise::err(e),
-        };
-        let port_or_device = match p.get_port_or_device().and_then(read_text) {
-            Ok(v) => v,
-            Err(e) => return Promise::err(e),
-        };
-        let payload = match p.get_payload() {
-            Ok(b) => b.to_vec(),
-            Err(e) => return Promise::err(e),
-        };
-        let reply_match = match p.get_reply_match() {
-            Ok(b) => b.to_vec(),
-            Err(e) => return Promise::err(e),
-        };
-        // 0 would mean "wait forever" to a worker reading it literally, which
-        // is the one thing a bounded call may not do. Refuse at the boundary
-        // rather than substituting a default the caller never asked for.
-        let timeout_ms = p.get_timeout_ms();
-        if timeout_ms == 0 {
-            return Promise::err(capnp::Error::failed(
-                "exchange: timeoutMs must be > 0 — an exchange is a BOUNDED call".into(),
-            ));
-        }
-        let timeout = std::time::Duration::from_millis(u64::from(timeout_ms));
-        let slot = self.midi_exchange.clone();
-        Promise::from_future(async move {
-            match slot.run(port_or_device, payload, reply_match, timeout).await {
-                Ok(reply) => {
-                    results.get().set_reply(&reply[..]);
-                    Ok(())
-                }
-                Err(e) => Err(capnp::Error::failed(e)),
-            }
-        })
-    }
-
     /// THE LAG KICK. The kernel cut this subscription because we could not
     /// drain it — our view of the log is incomplete as of `delivered`.
     ///
@@ -1352,16 +1213,16 @@ impl block_events::Server for BlockEventsForwarder {
             Err(e) => return Promise::err(e),
         };
         let reason = match params.get_reason() {
-            Ok(crate::kaijutsu_capnp::SubscriptionEndReason::SlowSubscriber) => {
+            Ok(crate::ui_capnp::SubscriptionEndReason::SlowSubscriber) => {
                 SubscriptionEndReason::SlowSubscriber
             }
-            Ok(crate::kaijutsu_capnp::SubscriptionEndReason::ServerShutdown) => {
+            Ok(crate::ui_capnp::SubscriptionEndReason::ServerShutdown) => {
                 SubscriptionEndReason::ServerShutdown
             }
-            Ok(crate::kaijutsu_capnp::SubscriptionEndReason::Superseded) => {
+            Ok(crate::ui_capnp::SubscriptionEndReason::Superseded) => {
                 SubscriptionEndReason::Superseded
             }
-            Ok(crate::kaijutsu_capnp::SubscriptionEndReason::InternalFault) => {
+            Ok(crate::ui_capnp::SubscriptionEndReason::InternalFault) => {
                 SubscriptionEndReason::InternalFault
             }
             Err(_) => SubscriptionEndReason::Unknown,
@@ -1387,8 +1248,6 @@ impl block_events::Server for BlockEventsForwarder {
         // Reset continuity: the next subscription counts from 1.
         self.last_ordered_seq
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.last_timing_seq
-            .store(0, std::sync::atomic::Ordering::Relaxed);
 
         let event = ServerEvent::SubscriptionTerminated {
             reason,
@@ -1407,17 +1266,17 @@ impl block_events::Server for BlockEventsForwarder {
 /// the cue (house style: crashing beats data corruption). `leadNanos` is a
 /// relative `Duration` the sink re-anchors at `receipt + lead`.
 fn parse_render_cue(
-    reader: crate::kaijutsu_capnp::render_cue::Reader<'_>,
+    reader: crate::audio_capnp::render_cue::Reader<'_>,
 ) -> Result<kaijutsu_audio::RenderCue, capnp::Error> {
     let mime = reader.get_mime()?.to_str()?.to_string();
     let lead = std::time::Duration::from_nanos(reader.get_lead_nanos());
     let epoch_ns = reader.get_epoch_ns();
     let onset_beat = reader.get_has_onset_beat().then(|| reader.get_onset_beat());
     let payload = match reader.which()? {
-        crate::kaijutsu_capnp::render_cue::Inline(bytes) => {
+        crate::audio_capnp::render_cue::Inline(bytes) => {
             kaijutsu_audio::CuePayload::Inline(bytes?.to_vec())
         }
-        crate::kaijutsu_capnp::render_cue::CasHash(text) => {
+        crate::audio_capnp::render_cue::CasHash(text) => {
             let hash_str = text?.to_str()?;
             let hash = kaijutsu_cas::ContentHash::from_str_checked(hash_str)
                 .map_err(|e| capnp::Error::failed(format!("invalid CAS hash in RenderCue: {e}")))?;
@@ -1425,6 +1284,102 @@ fn parse_render_cue(
         }
     };
     Ok(kaijutsu_audio::RenderCue { mime, payload, lead, epoch_ns, onset_beat })
+}
+
+/// Forward `kaijutsu-audio` (`audio.capnp:AudioEvents`) callbacks onto the
+/// shared `ServerEvent` broadcast channel and `MidiExchangeSlot`.
+struct AudioEventsForwarder {
+    tx: broadcast::Sender<ServerEvent>,
+    midi_exchange: std::sync::Arc<crate::midi_exchange::MidiExchangeSlot>,
+    last_timing_seq: std::sync::atomic::AtomicU64,
+}
+
+impl AudioEventsForwarder {
+    /// Note a musical-time lane delivery. A gap here is the honest report that
+    /// beats or cues were dropped while behind; log it at debug.
+    fn note_timing_seq(&self, sub_seq: u64) {
+        use std::sync::atomic::Ordering;
+        if sub_seq == 0 {
+            return;
+        }
+        let prev = self.last_timing_seq.swap(sub_seq, Ordering::Relaxed);
+        if prev != 0 && sub_seq > prev + 1 {
+            tracing::debug!(
+                missed = sub_seq - prev - 1,
+                "missed beats/cues while behind — by design, never replayed"
+            );
+        }
+    }
+}
+
+impl audio_events::Server for AudioEventsForwarder {
+    async fn on_render_cue(
+        self: Rc<Self>,
+        params: audio_events::OnRenderCueParams,
+        _results: audio_events::OnRenderCueResults,
+    ) -> capnp::Result<()> {
+        let params = params.get()?;
+        self.note_timing_seq(params.get_sub_seq());
+        let context_id = parse_context_id_data(params.get_context_id()?)?;
+        let cue = parse_render_cue(params.get_cue()?)?;
+        let _ = self.tx.send(ServerEvent::RenderCue { context_id, cue });
+        Ok(())
+    }
+
+    async fn on_beat_sync(
+        self: Rc<Self>,
+        params: audio_events::OnBeatSyncParams,
+        _results: audio_events::OnBeatSyncResults,
+    ) -> capnp::Result<()> {
+        let params = params.get()?;
+        self.note_timing_seq(params.get_sub_seq());
+        let context_id = parse_context_id_data(params.get_context_id()?)?;
+        let beat_reader = params.get_beat_ref()?;
+        let beat_ref = kaijutsu_audio::BeatRef {
+            beat: beat_reader.get_beat(),
+            tempo_bps: beat_reader.get_tempo_bps(),
+            epoch_ns: beat_reader.get_epoch_ns(),
+        };
+        let _ = self.tx.send(ServerEvent::BeatSync { context_id, beat_ref });
+        Ok(())
+    }
+
+    async fn exchange(
+        self: Rc<Self>,
+        params: audio_events::ExchangeParams,
+        mut results: audio_events::ExchangeResults,
+    ) -> capnp::Result<()> {
+        let p = params.get()?;
+        let port_or_device = read_text(p.get_port_or_device()?)?;
+        let payload = p.get_payload()?.to_vec();
+        let reply_match = p.get_reply_match()?.to_vec();
+        let timeout_ms = p.get_timeout_ms();
+        if timeout_ms == 0 {
+            return Err(capnp::Error::failed(
+                "exchange: timeoutMs must be > 0 — an exchange is a BOUNDED call".into(),
+            ));
+        }
+        let timeout = std::time::Duration::from_millis(u64::from(timeout_ms));
+        let reply = self
+            .midi_exchange
+            .run(port_or_device, payload, reply_match, timeout)
+            .await
+            .map_err(capnp::Error::failed)?;
+        results.get().set_reply(&reply[..]);
+        Ok(())
+    }
+}
+
+/// Build an `AudioEvents` client forwarding cues, beat sync, and MIDI exchanges.
+pub fn audio_events_client(
+    tx: broadcast::Sender<ServerEvent>,
+    midi_exchange: std::sync::Arc<crate::midi_exchange::MidiExchangeSlot>,
+) -> audio_events::Client {
+    capnp_rpc::new_client(AudioEventsForwarder {
+        tx,
+        midi_exchange,
+        last_timing_seq: std::sync::atomic::AtomicU64::new(0),
+    })
 }
 
 // ============================================================================
@@ -1507,8 +1462,8 @@ mod turn_events_tests {
                 let mut p = req.get();
                 p.set_context_id(ctx.as_bytes());
                 p.set_principal_id(principal.as_bytes());
-                p.set_stop_reason(crate::kaijutsu_capnp::TurnStopReason::MaxTokens);
-                p.set_origin(crate::kaijutsu_capnp::TurnOrigin::Interactive);
+                p.set_stop_reason(crate::ui_capnp::TurnStopReason::MaxTokens);
+                p.set_origin(crate::ui_capnp::TurnOrigin::Interactive);
                 p.set_has_output_block(true);
                 let mut b = p.init_output_block_id();
                 b.set_context_id(output.context_id.as_bytes());
@@ -1555,8 +1510,8 @@ mod turn_events_tests {
                 let mut p = req.get();
                 p.set_context_id(ctx.as_bytes());
                 p.set_principal_id(principal.as_bytes());
-                p.set_stop_reason(crate::kaijutsu_capnp::TurnStopReason::EndTurn);
-                p.set_origin(crate::kaijutsu_capnp::TurnOrigin::Autonomous);
+                p.set_stop_reason(crate::ui_capnp::TurnStopReason::EndTurn);
+                p.set_origin(crate::ui_capnp::TurnOrigin::Autonomous);
                 p.set_has_output_block(false);
             }
             req.send().promise.await.expect("callback delivered");
@@ -1581,7 +1536,7 @@ mod turn_events_tests {
     #[test]
     fn every_stop_reason_maps_distinctly() {
         run_local(async {
-            use crate::kaijutsu_capnp::TurnStopReason as W;
+            use crate::ui_capnp::TurnStopReason as W;
             let cases = [
                 (W::EndTurn, TurnCompletedStopReason::EndTurn),
                 (W::CancelledSoft, TurnCompletedStopReason::CancelledSoft),
@@ -1605,7 +1560,7 @@ mod turn_events_tests {
                     p.set_context_id(ctx.as_bytes());
                     p.set_principal_id(principal.as_bytes());
                     p.set_stop_reason(wire);
-                    p.set_origin(crate::kaijutsu_capnp::TurnOrigin::Autonomous);
+                    p.set_origin(crate::ui_capnp::TurnOrigin::Autonomous);
                     p.set_has_output_block(false);
                 }
                 req.send().promise.await.expect("callback delivered");
@@ -1643,7 +1598,7 @@ mod turn_events_tests {
                 p.set_context_id(ctx.as_bytes());
                 p.set_principal_id(principal.as_bytes());
                 p.set_error("hydration failed: could not read conversation history");
-                p.set_origin(crate::kaijutsu_capnp::TurnOrigin::Interactive);
+                p.set_origin(crate::ui_capnp::TurnOrigin::Interactive);
             }
             req.send().promise.await.expect("callback delivered");
 
@@ -1762,8 +1717,8 @@ mod turn_events_tests {
                 let mut p = req.get();
                 p.set_context_id(&[0u8; 3]); // not 16 bytes
                 p.set_principal_id(PrincipalId::new().as_bytes());
-                p.set_stop_reason(crate::kaijutsu_capnp::TurnStopReason::EndTurn);
-                p.set_origin(crate::kaijutsu_capnp::TurnOrigin::Autonomous);
+                p.set_stop_reason(crate::ui_capnp::TurnStopReason::EndTurn);
+                p.set_origin(crate::ui_capnp::TurnOrigin::Autonomous);
                 p.set_has_output_block(false);
             }
             let err = match req.send().promise.await {
@@ -1808,9 +1763,7 @@ mod block_forwarder_closed_channel_tests {
         drop(rx); // no receivers, from the start — the condition under test
         let fwd = std::rc::Rc::new(BlockEventsForwarder {
             event_tx: tx,
-            midi_exchange: crate::MidiExchangeSlot::new(),
             last_ordered_seq: std::sync::atomic::AtomicU64::new(0),
-            last_timing_seq: std::sync::atomic::AtomicU64::new(0),
             closed: AtomicBool::new(false),
             dropped_since_closed: AtomicU64::new(0),
         });
@@ -1874,9 +1827,7 @@ mod block_forwarder_closed_channel_tests {
             let (tx, mut rx) = broadcast::channel::<ServerEvent>(16);
             let fwd = std::rc::Rc::new(BlockEventsForwarder {
                 event_tx: tx,
-                midi_exchange: crate::MidiExchangeSlot::new(),
                 last_ordered_seq: std::sync::atomic::AtomicU64::new(0),
-                last_timing_seq: std::sync::atomic::AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 dropped_since_closed: AtomicU64::new(0),
             });

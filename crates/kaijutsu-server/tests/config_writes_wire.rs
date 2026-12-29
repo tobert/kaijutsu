@@ -42,7 +42,7 @@ impl Rig {
         let auth = AuthDb::open(&auth_path).unwrap();
         for (name, principal, role) in [
             ("user", ann, KeyRole::User),
-            ("mcp", ann, KeyRole::SpecializedMcp),
+            ("mcp", ann, KeyRole::Agent),
             ("agent", performer, KeyRole::Unknown),
         ] {
             let key = Arc::new(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
@@ -174,7 +174,7 @@ fn live_config_reach_revokes_open_vfs_and_sftp_sessions_after_demotion() {
         f.shutdown().await.unwrap();
 
         // Demote the key in auth.db while both channels remain open.
-        AuthDb::open(&auth_path).unwrap().set_key_role(&fp, KeyRole::SpecializedMcp).unwrap();
+        AuthDb::open(&auth_path).unwrap().set_key_role(&fp, KeyRole::Agent).unwrap();
 
         assert!(handle.vfs_create("/config/kernel/after-demote-rpc.txt", 0o644).await.is_err(),
             "open Vfs capability must refuse create after key demotion");

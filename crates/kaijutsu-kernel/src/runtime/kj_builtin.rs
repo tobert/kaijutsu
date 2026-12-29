@@ -55,6 +55,9 @@ pub struct KjBuiltin {
     /// wait` clamps its own deadline below it so it returns its status instead
     /// of being killed.
     shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
+    /// True for interactive shells started from `kaijutsu-ui` (`UiKernel.shellExecute`
+    /// / shell draft submit), where console-only `kj` verbs are refused.
+    deny_console_only_verbs: bool,
 }
 
 /// The `kj` statements an approval confirms: each planned `kj` command of the
@@ -129,7 +132,14 @@ impl KjBuiltin {
             dispatcher, session_contexts, identity, semantic_index, block_source, privileged, read_only, approved,
             shell_origin: None,
             shell_deadline: None,
+            deny_console_only_verbs: false,
         }
+    }
+
+    /// Mark whether `kj` invocations in this shell must refuse console-only verbs.
+    pub(crate) fn with_deny_console_only_verbs(mut self, deny: bool) -> Self {
+        self.deny_console_only_verbs = deny;
+        self
     }
 
     /// Attach the kernel-owned origin captured by the model shell builder.
@@ -627,7 +637,8 @@ impl Tool for KjBuiltin {
         };
         let shell_deadline = self.shell_deadline.as_ref().and_then(|cell| cell.get().copied());
         let inv = inv.with_shell_origin(self.shell_origin.clone())
-            .with_shell_deadline(shell_deadline);
+            .with_shell_deadline(shell_deadline)
+            .with_deny_console_only_verbs(self.deny_console_only_verbs);
         let caller = KjCaller { inv, confirmed, privileged: self.privileged, cancel: ctx.cancel.child_token() };
 
         // Synthesis uses this invocation's explicit index and block source;

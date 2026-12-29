@@ -18,7 +18,7 @@ use kaijutsu_kernel::vfs::ConfigWrites;
 use kaijutsu_types::{ContextId, PrincipalId};
 
 use crate::auth_db::KeyRole;
-use crate::kaijutsu_capnp::{
+use crate::console_capnp::{
     ConsoleAssistRefusal as Refusal, ConsoleProposalOutcome, console_assist_decide_result, console_assist_state,
     console_assist_stop_result, console_assist_submit_result,
 };
@@ -111,9 +111,38 @@ impl Reader {
         self.verified_user().is_ok()
     }
 
+    /// Whether this connection's key currently holds `KeyRole::Audio` in `auth.db`.
+    pub(crate) fn is_audio_key(&self) -> bool {
+        let (Some(fingerprint), Some(keyring)) = (self.fingerprint.as_deref(), self.keyring.as_ref()) else {
+            return false;
+        };
+        matches!(
+            keyring.lock().role_for(fingerprint),
+            Ok(Some((principal, KeyRole::Audio))) if principal == self.principal
+        )
+    }
+
     /// The connection's authenticated principal ID.
     pub(crate) fn principal(&self) -> PrincipalId {
         self.principal
+    }
+
+    /// Whether this connection's SSH key currently satisfies `kaijutsu-control`
+    /// live standing: a live `KeyRole::User` key bound to `self.principal`, or
+    /// a live `KeyRole::Agent` / `KeyRole::Device` key bound to `self.principal`
+    /// with a live enrollment in `agent_enrollments`. Never admits `KeyRole::Unknown`.
+    pub(crate) fn has_live_control_standing(&self) -> bool {
+        let (Some(fingerprint), Some(keyring)) = (self.fingerprint.as_deref(), self.keyring.as_ref()) else {
+            return false;
+        };
+        let db = keyring.lock();
+        match db.role_for(fingerprint) {
+            Ok(Some((principal, KeyRole::User))) if principal == self.principal => true,
+            Ok(Some((principal, KeyRole::Agent | KeyRole::Device))) if principal == self.principal => {
+                matches!(db.enrolled_owner(fingerprint, self.principal), Ok(Some(_)))
+            }
+            _ => false,
+        }
     }
 
     /// Whether this connection's SSH key is still present in `auth.db` and
@@ -132,12 +161,24 @@ impl Reader {
         }
     }
 
+    /// Like [`Self::binding_is_current`], but allows synthetic in-process
+    /// test connections that carry neither a keyring nor a key fingerprint.
+    pub(crate) fn binding_is_current_if_keyring(&self) -> bool {
+        if self.keyring.is_none() && self.fingerprint.is_none() {
+            return true;
+        }
+        self.binding_is_current()
+    }
+
     /// May this connection read `ctx` now? Every read RPC and every feed
-    /// delivery asks this. A context that is not private never reaches the
-    /// keyring; a private one reads only for its owner's `user` key, which
-    /// is re-read here, so a demotion, a rebind or a removal takes effect on
-    /// the next question.
+    /// delivery asks this. A revoked or rebound key is refused even on
+    /// non-private contexts; a private one reads only for its owner's `user`
+    /// key, which is re-read here so a demotion, rebind, or removal takes
+    /// effect on the next question.
     pub(crate) fn may_read(&self, kernel: &Kernel, ctx: ContextId) -> Result<(), ReadRefusal> {
+        if !self.binding_is_current_if_keyring() {
+            return Err(ReadRefusal);
+        }
         if kernel.may_read_context(ctx, &ReadAs::Other).is_ok() {
             return Ok(());
         }
@@ -300,6 +341,9 @@ pub(crate) fn gate_input(conn: &ConnectionState, kernel: &Kernel, ctx: ContextId
 /// editing, submitting, prompting and authoring never accept it. The shell's
 /// own capability, gate and approval checks still run after this.
 pub(crate) fn gate_shell(conn: &ConnectionState, kernel: &Kernel, ctx: ContextId) -> Result<(), InputRefusal> {
+    if !Reader::of(conn).binding_is_current_if_keyring() {
+        return Err(InputRefusal);
+    }
     gate_input(conn, kernel, ctx).or_else(|_| kernel.own_seat(ctx, conn.principal).map(|_| ()))
 }
 
@@ -574,7 +618,7 @@ mod tests {
         let conn = connection(principal, Some(fingerprint.clone()), Some(keyring.clone()));
         assert_eq!(verified_user(&conn), Ok(principal));
         // The role is read each time: a demotion shows on the same connection.
-        keyring.lock().set_key_role(&fingerprint, KeyRole::SpecializedMcp).unwrap();
+        keyring.lock().set_key_role(&fingerprint, KeyRole::Agent).unwrap();
         assert_eq!(verified_user(&conn), Err(Refusal::NotUserKey));
         keyring.lock().set_key_role(&fingerprint, KeyRole::User).unwrap();
         assert_eq!(verified_user(&conn), Ok(principal));

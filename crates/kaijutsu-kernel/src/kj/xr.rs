@@ -1,32 +1,43 @@
-//! `kj xr` subcommand — typed, gateable control surface for `kaijutsu-xr`.
+//! `kj xr` subcommand — typed control surface for `kaijutsu-xr`.
 //!
-//! Emits canonical `xr-cmd/1` JSON envelopes as durable blocks in the caller's
-//! context (or `--xr-context <label-or-id>`) so agents never hand-roll raw JSON
-//! and `kaijutsu.capnp` stays free of VR-specific RPC methods. Policy and nuance
-//! live in `gate.toml`, `authority.toml`, and the character's system prompt.
+//! Dispatches typed [`XrCommand`] payloads over the kernel's [`XrRegistry`] to
+//! a connected headset on the dedicated `kaijutsu-xr` SSH subsystem (`xr.capnp`,
+//! `XR_WIRE_VERSION = 2`) without stuffing `xr-cmd/1` JSON into block logs.
+//!
+//! Headset safety stays enforced locally on the headset:
+//! - 2 s `AgentGate` coalesces automated commands (`GatedLocal`).
+//! - Local `B` / `Esc` calm hold always overrides remote commands (`HeldLocal`).
+//! - No remote microphone-open command exists on `kj xr` or `xr.capnp`.
+
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use kaijutsu_types::{BlockKind, ContentType, Role, Status};
-use serde_json::{Value, json};
+use kaijutsu_types::{
+    ContentType, XrCommand, XrCommandOutcome, XrCommandReply, XrReactTone, XrRecenterMode,
+    XrStepDir,
+};
+use serde_json::json;
+use tokio::sync::oneshot;
+
+use crate::xr_registry::XrCommandRequest;
 
 use super::effect::{Classify, Effect};
-use super::refs;
 use super::{KjCaller, KjDispatcher, KjResult};
 
-/// Supported `xr-cmd` wire version tag (kept in sync with `kaijutsu-xr::xr_cmd`).
-pub const XR_CMD_VERSION: u32 = 1;
+/// Wire version matching `kaijutsu_types::XR_WIRE_VERSION` (`xr.capnp`).
+pub const XR_WIRE_VERSION: u32 = kaijutsu_types::XR_WIRE_VERSION;
+
+/// Maximum time `kj xr` waits for a headset `applyCommand` round-trip.
+const XR_DISPATCH_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Parser, Debug)]
 #[command(
     name = "xr",
-    about = "Send typed xr-cmd/1 cues to a connected kaijutsu-xr headset session.",
+    about = "Send typed xr.capnp scene commands to a connected kaijutsu-xr headset session.",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
 pub(crate) struct XrArgs {
-    /// Target context label or id to receive the xr-cmd/1 block (defaults to `.`).
-    #[arg(long, global = true)]
-    xr_context: Option<String>,
     #[command(subcommand)]
     cmd: XrSubcmd,
 }
@@ -37,11 +48,11 @@ pub(crate) enum StepDirArg {
     Next,
 }
 
-impl StepDirArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            StepDirArg::Prev => "prev",
-            StepDirArg::Next => "next",
+impl From<StepDirArg> for XrStepDir {
+    fn from(dir: StepDirArg) -> Self {
+        match dir {
+            StepDirArg::Prev => Self::Prev,
+            StepDirArg::Next => Self::Next,
         }
     }
 }
@@ -53,12 +64,12 @@ pub(crate) enum ReactToneArg {
     Bad,
 }
 
-impl ReactToneArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            ReactToneArg::Good => "good",
-            ReactToneArg::Neutral => "neutral",
-            ReactToneArg::Bad => "bad",
+impl From<ReactToneArg> for XrReactTone {
+    fn from(tone: ReactToneArg) -> Self {
+        match tone {
+            ReactToneArg::Good => Self::Good,
+            ReactToneArg::Neutral => Self::Neutral,
+            ReactToneArg::Bad => Self::Bad,
         }
     }
 }
@@ -130,67 +141,62 @@ pub(crate) enum XrSubcmd {
         /// Tone of the reaction ring.
         kind: ReactToneArg,
     },
-    /// Toggle push-to-talk microphone state.
-    Mic,
     /// Request clean shutdown of the headset session.
     Quit,
 }
 
 impl XrSubcmd {
-    fn to_payload(&self) -> Result<Value, String> {
-        match self {
+    fn to_command(&self) -> Result<XrCommand, String> {
+        let cmd = match self {
             XrSubcmd::Whisper { target, text } => {
-                let target = target.trim();
+                let target = target.trim().to_string();
                 let joined = text.join(" ").trim().to_string();
-                if target.is_empty() || joined.is_empty() {
-                    return Err("whisper requires non-empty --target and text".into());
+                XrCommand::Whisper {
+                    target,
+                    text: joined,
                 }
-                Ok(json!({ "cmd": "whisper", "target": target, "text": joined }))
             }
             XrSubcmd::Choices {
                 target,
                 prompt,
                 options,
             } => {
-                let target = target.trim();
-                let prompt = prompt.trim();
-                let clean: Vec<&str> = options
+                let target = target.trim().to_string();
+                let prompt = prompt.trim().to_string();
+                let clean: Vec<String> = options
                     .iter()
                     .map(|o| o.trim())
                     .filter(|o| !o.is_empty())
+                    .map(str::to_string)
                     .collect();
-                if target.is_empty() || clean.is_empty() {
-                    return Err("choices requires non-empty --target and at least one --option".into());
+                XrCommand::Choices {
+                    target,
+                    prompt,
+                    options: clean,
                 }
-                Ok(json!({
-                    "cmd": "choices",
-                    "target": target,
-                    "prompt": prompt,
-                    "options": clean,
-                }))
             }
-            XrSubcmd::Calm => Ok(json!({ "cmd": "calm" })),
-            XrSubcmd::Resume => Ok(json!({ "cmd": "resume" })),
-            XrSubcmd::ToggleCalm => Ok(json!({ "cmd": "toggle_calm" })),
-            XrSubcmd::Rec { seconds } => {
-                if let Some(s) = seconds {
-                    Ok(json!({ "cmd": "rec", "seconds": s }))
+            XrSubcmd::Calm => XrCommand::Calm,
+            XrSubcmd::Resume => XrCommand::Resume,
+            XrSubcmd::ToggleCalm => XrCommand::ToggleCalm,
+            XrSubcmd::Rec { seconds } => XrCommand::Rec { seconds: *seconds },
+            XrSubcmd::Dist { step } => XrCommand::Dist { step: *step },
+            XrSubcmd::Bpm { bpm } => XrCommand::Bpm { value: *bpm },
+            XrSubcmd::Bar { dir } => XrCommand::Bar { dir: (*dir).into() },
+            XrSubcmd::Part { dir } => XrCommand::Part { dir: (*dir).into() },
+            XrSubcmd::Recenter { gaze } => XrCommand::Recenter {
+                mode: if *gaze {
+                    XrRecenterMode::Gaze
                 } else {
-                    Ok(json!({ "cmd": "rec" }))
-                }
-            }
-            XrSubcmd::Dist { step } => Ok(json!({ "cmd": "dist", "step": step })),
-            XrSubcmd::Bpm { bpm } => Ok(json!({ "cmd": "bpm", "value": bpm })),
-            XrSubcmd::Bar { dir } => Ok(json!({ "cmd": "bar", "dir": dir.as_str() })),
-            XrSubcmd::Part { dir } => Ok(json!({ "cmd": "part", "dir": dir.as_str() })),
-            XrSubcmd::Recenter { gaze } => {
-                let mode = if *gaze { "gaze" } else { "yaw" };
-                Ok(json!({ "cmd": "recenter", "mode": mode }))
-            }
-            XrSubcmd::React { kind } => Ok(json!({ "cmd": "react", "kind": kind.as_str() })),
-            XrSubcmd::Mic => Ok(json!({ "cmd": "mic" })),
-            XrSubcmd::Quit => Ok(json!({ "cmd": "quit" })),
-        }
+                    XrRecenterMode::Yaw
+                },
+            },
+            XrSubcmd::React { kind } => XrCommand::React {
+                tone: (*kind).into(),
+            },
+            XrSubcmd::Quit => XrCommand::Quit,
+        };
+        cmd.validate()?;
+        Ok(cmd)
     }
 }
 
@@ -216,52 +222,140 @@ impl KjDispatcher {
             }
         };
 
-        let mut env = match parsed.cmd.to_payload() {
-            Ok(v) => v,
+        let command = match parsed.cmd.to_command() {
+            Ok(cmd) => cmd,
             Err(e) => return KjResult::Err(format!("kj xr: {e}")),
         };
 
-        let target_ctx = {
-            let db = self.kernel_db().lock();
-            match refs::resolve_context_arg(parsed.xr_context.as_deref(), caller, &db) {
-                Ok(id) => id,
-                Err(e) => return KjResult::Err(format!("kj xr: {e}")),
-            }
+        let source_ctx = caller.inv.context_id;
+        let caller_principal = caller.inv.principal_id;
+        let source_owner = source_ctx.and_then(|ctx| {
+            self.kernel_db()
+                .lock()
+                .live_lineage_root(ctx)
+                .ok()
+                .flatten()
+        });
+        let source_is_public = source_ctx.is_some_and(|ctx| {
+            self.kernel()
+                .may_read_context(ctx, &crate::runtime::console_assist::ReadAs::Other)
+                .is_ok()
+        });
+
+        let Some((session, sender)) = self
+            .kernel()
+            .xr_registry()
+            .read()
+            .authorized_sender(source_ctx, caller_principal, source_owner, source_is_public)
+        else {
+            return KjResult::Err(
+                "kj xr: no authorized headset is attached on kaijutsu-xr for this context; connect kaijutsu-xr first"
+                    .into(),
+            );
         };
 
         let cue_id = format!("xr-{}", kaijutsu_types::now_millis());
-        if let Some(obj) = env.as_object_mut() {
-            obj.insert("v".into(), json!(XR_CMD_VERSION));
-            obj.insert("id".into(), json!(cue_id));
-        }
-        let body = match serde_json::to_string(&env) {
-            Ok(s) => s,
-            Err(e) => return KjResult::Err(format!("kj xr: failed to encode envelope: {e}")),
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let req = XrCommandRequest::Apply {
+            cue_id: cue_id.clone(),
+            command: command.clone(),
+            source_context: source_ctx,
+            caller_principal,
+            reply: reply_tx,
         };
 
-        let block_id = match self.block_store().insert_block(
-            target_ctx,
-            None,
-            None,
-            Role::System,
-            BlockKind::Text,
-            &body,
-            Status::Done,
-            ContentType::Plain,
-        ) {
-            Ok(id) => id,
-            Err(e) => return KjResult::Err(format!("kj xr: failed to emit cue block: {e}")),
+        let dispatch_res = tokio::time::timeout(XR_DISPATCH_TIMEOUT, async {
+            if sender.send(req).await.is_err() {
+                return Err(format!(
+                    "kj xr: outcome_unknown — headset session '{}' disconnected before accepting command ({cue_id})",
+                    session.instance
+                ));
+            }
+            Ok(match reply_rx.await {
+                Ok(reply) => reply,
+                Err(_) => XrCommandReply::outcome_unknown(
+                    "headset session closed before confirming outcome; do not auto-retry",
+                ),
+            })
+        })
+        .await;
+
+        let reply = match dispatch_res {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(msg)) => return KjResult::Err(msg),
+            Err(_) => XrCommandReply::outcome_unknown(format!(
+                "headset did not confirm within {XR_DISPATCH_TIMEOUT:?}; do not auto-retry"
+            )),
         };
 
-        KjResult::Ok {
-            message: format!("queued xr-cmd/1 ({cue_id}) in '{}'", target_ctx.short()),
-            content_type: ContentType::Plain,
-            ephemeral: false,
-            data: Some(json!({
-                "context_id": target_ctx.to_hex(),
-                "block_id": block_id.to_key(),
-                "envelope": env,
-            })),
+        let payload_data = json!({
+            "transport": kaijutsu_types::SSH_XR_SUBSYSTEM,
+            "wire_version": XR_WIRE_VERSION,
+            "cue_id": cue_id,
+            "instance": session.instance,
+            "outcome": reply.outcome.as_str(),
+            "detail": reply.detail,
+            "scene": reply.scene,
+            "command": command,
+        });
+
+        match &reply.outcome {
+            XrCommandOutcome::Applied => KjResult::Ok {
+                message: format!(
+                    "xr applied ({cue_id}) on '{}'{}",
+                    session.instance,
+                    if reply.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", reply.detail)
+                    }
+                ),
+                content_type: ContentType::Plain,
+                ephemeral: true,
+                data: Some(payload_data),
+            },
+            XrCommandOutcome::HeldLocal => KjResult::Ok {
+                message: format!(
+                    "xr held_local ({cue_id}) on '{}': {}",
+                    session.instance,
+                    if reply.detail.is_empty() {
+                        "local calm hold kept the scene unchanged"
+                    } else {
+                        &reply.detail
+                    }
+                ),
+                content_type: ContentType::Plain,
+                ephemeral: true,
+                data: Some(payload_data),
+            },
+            XrCommandOutcome::GatedLocal => KjResult::Ok {
+                message: format!(
+                    "xr gated_local ({cue_id}) on '{}': {}",
+                    session.instance,
+                    if reply.detail.is_empty() {
+                        "local 2 s AgentGate deferred the command"
+                    } else {
+                        &reply.detail
+                    }
+                ),
+                content_type: ContentType::Plain,
+                ephemeral: true,
+                data: Some(payload_data),
+            },
+            XrCommandOutcome::Rejected { reason } => KjResult::Err(format!(
+                "kj xr: rejected ({cue_id}) on '{}': {}",
+                session.instance,
+                if reason.is_empty() { &reply.detail } else { reason }
+            )),
+            XrCommandOutcome::OutcomeUnknown => KjResult::Err(format!(
+                "kj xr: outcome_unknown ({cue_id}) on '{}': {}",
+                session.instance,
+                if reply.detail.is_empty() {
+                    "channel lost before confirmation"
+                } else {
+                    &reply.detail
+                }
+            )),
         }
     }
 }
@@ -269,14 +363,18 @@ impl KjDispatcher {
 #[cfg(test)]
 mod tests {
     use crate::kj::test_helpers::*;
-    use kaijutsu_types::{BlockFilter, PrincipalId};
+    use crate::xr_registry::XrCommandRequest;
+    use kaijutsu_types::{
+        BlockFilter, PrincipalId, SessionId, XrCommand, XrCommandReply, XrSceneState,
+    };
+    use tokio::sync::mpsc;
 
     fn s(v: &str) -> String {
         v.to_string()
     }
 
     #[tokio::test]
-    async fn xr_whisper_and_choices_emit_canonical_envelope() {
+    async fn xr_errors_honestly_when_no_headset_is_attached() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("astra"), None, principal);
@@ -284,6 +382,90 @@ mod tests {
             .create_document(ctx, crate::DocumentKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, ctx);
+
+        let res = d.dispatch(&[s("xr"), s("calm")], &c).await;
+        assert!(!res.is_ok(), "must fail when no headset is attached");
+        assert!(
+            res.message().contains("no authorized headset is attached"),
+            "expected honest unattached error, got: {}",
+            res.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn xr_does_not_route_to_unrelated_principals_headset() {
+        let d = test_dispatcher().await;
+        let caller_owner = PrincipalId::new();
+        let foreign_principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("astra"), None, caller_owner);
+        let foreign_ctx = register_context(&d, Some("foreign"), None, foreign_principal);
+        d.block_store()
+            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .unwrap();
+        let c = performer_caller(&d, ctx);
+
+        let (tx, mut rx) = mpsc::channel::<XrCommandRequest>(4);
+        let attached = d.kernel().xr_registry().write().attach(
+            SessionId::new(),
+            foreign_principal,
+            Some(foreign_principal),
+            "foreign-headset",
+            Some(foreign_ctx),
+            tx,
+        );
+        let res = d.dispatch(&[s("xr"), s("calm")], &c).await;
+        assert!(!res.is_ok(), "must refuse routing to an unrelated principal's headset");
+        assert!(rx.try_recv().is_err(), "foreign headset must receive nothing");
+        assert!(d.kernel().xr_registry().write().detach(attached.attach_id));
+    }
+
+    #[tokio::test]
+    async fn xr_dispatches_typed_commands_over_registry_and_reports_outcomes_without_block_stuffing() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("astra"), None, principal);
+        d.block_store()
+            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .unwrap();
+        let c = performer_caller(&d, ctx);
+
+        let (tx, mut rx) = mpsc::channel::<XrCommandRequest>(8);
+        let attached = d.kernel().xr_registry().write().attach(
+            SessionId::new(),
+            principal,
+            Some(principal),
+            "bsb2-test",
+            Some(ctx),
+            tx,
+        );
+        let headset_task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(req) = rx.recv().await {
+                if let XrCommandRequest::Apply { command, reply, .. } = req {
+                    seen.push(command.clone());
+                    let resp = match command {
+                        XrCommand::Whisper { .. } => {
+                            XrCommandReply::applied(Some(XrSceneState::default()))
+                        }
+                        XrCommand::Choices { .. } => {
+                            XrCommandReply::gated_local("2 s AgentGate active", None)
+                        }
+                        XrCommand::Calm => XrCommandReply::held_local(
+                            "local B/Esc hold active",
+                            Some(XrSceneState {
+                                calm: true,
+                                local_hold_active: true,
+                                ..XrSceneState::default()
+                            }),
+                        ),
+                        XrCommand::Dist { .. } => XrCommandReply::rejected("stand locked", None),
+                        _ => XrCommandReply::outcome_unknown("dropped"),
+                    };
+                    let _ = reply.send(resp);
+                }
+            }
+            seen
+        });
 
         let res = d
             .dispatch(
@@ -300,6 +482,7 @@ mod tests {
             )
             .await;
         assert!(res.is_ok(), "whisper failed: {}", res.message());
+        assert!(res.message().contains("applied"), "{}", res.message());
 
         let res = d
             .dispatch(
@@ -319,22 +502,32 @@ mod tests {
             )
             .await;
         assert!(res.is_ok(), "choices failed: {}", res.message());
+        assert!(res.message().contains("gated_local"), "{}", res.message());
 
-        let blocks = d.block_store().query_blocks(ctx, &BlockFilter::default()).unwrap();
-        assert_eq!(blocks.len(), 2);
-        let first: serde_json::Value = serde_json::from_str(&blocks[0].content).unwrap();
-        assert_eq!(first["v"], 1);
-        assert_eq!(first["cmd"], "whisper");
-        assert_eq!(first["target"], "astra");
-        assert_eq!(first["text"], "bar 12 ready");
+        let res = d.dispatch(&[s("xr"), s("calm")], &c).await;
+        assert!(res.is_ok(), "calm failed: {}", res.message());
+        assert!(res.message().contains("held_local"), "{}", res.message());
 
-        let second: serde_json::Value = serde_json::from_str(&blocks[1].content).unwrap();
-        assert_eq!(second["cmd"], "choices");
-        assert_eq!(second["options"], serde_json::json!(["Build", "Drop"]));
+        let res = d.dispatch(&[s("xr"), s("dist"), s("7")], &c).await;
+        assert!(!res.is_ok(), "rejected command must return Err");
+        assert!(res.message().contains("rejected"), "{}", res.message());
+
+        assert!(d.kernel().xr_registry().write().detach(attached.attach_id));
+        let seen = headset_task.await.unwrap();
+        assert_eq!(seen.len(), 4);
+
+        let blocks = d
+            .block_store()
+            .query_blocks(ctx, &BlockFilter::default())
+            .unwrap();
+        assert!(
+            blocks.is_empty(),
+            "protocol v2 must not stuff xr-cmd/1 JSON envelopes into the block log"
+        );
     }
 
     #[tokio::test]
-    async fn xr_validates_dist_and_bpm_bounds() {
+    async fn xr_rejects_remote_mic_and_out_of_range_bounds() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("astra"), None, principal);
@@ -343,10 +536,11 @@ mod tests {
             .unwrap();
         let c = performer_caller(&d, ctx);
 
+        assert!(
+            !d.dispatch(&[s("xr"), s("mic")], &c).await.is_ok(),
+            "remote mic open must be absent"
+        );
         assert!(!d.dispatch(&[s("xr"), s("dist"), s("0")], &c).await.is_ok());
         assert!(!d.dispatch(&[s("xr"), s("bpm"), s("10")], &c).await.is_ok());
-        assert!(d.dispatch(&[s("xr"), s("dist"), s("7")], &c).await.is_ok());
-        assert!(d.dispatch(&[s("xr"), s("calm")], &c).await.is_ok());
-        assert!(d.dispatch(&[s("xr"), s("resume")], &c).await.is_ok());
     }
 }

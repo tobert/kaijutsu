@@ -27,7 +27,7 @@ pub enum ConsolePhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyRole {
     User,
-    SpecializedMcp,
+    Agent,
     Kaishd,
     #[default]
     Unknown,
@@ -37,7 +37,7 @@ impl KeyRole {
     pub fn label(self) -> &'static str {
         match self {
             Self::User => "User",
-            Self::SpecializedMcp => "SpecializedMcp",
+            Self::Agent => "Agent",
             Self::Kaishd => "Kaishd",
             Self::Unknown => "Unknown",
         }

@@ -96,7 +96,7 @@ pub mod vfs;
 pub mod wait;
 pub(crate) mod yield_intent;
 pub mod workspace;
-pub(crate) mod person;
+pub mod person;
 #[cfg(test)]
 mod matrix_tests;
 #[cfg(test)]
@@ -808,6 +808,18 @@ impl KjDispatcher {
 
         if cmd == "help" || cmd == "--help" || cmd == "-h" {
             return KjResult::ok_ephemeral(self.help_for(caller), ContentType::Markdown);
+        }
+
+        // Non-console wire shell paths (`UiKernel.shellExecute` / `submitInput`
+        // shell mode) cannot invoke person- or console-admin-only `kj` verbs.
+        if caller.inv.deny_console_only_verbs
+            && !caller.privileged
+            && !effect::is_help_request(argv)
+            && let Some(leaf) = person::requires_console_subsystem(argv)
+        {
+            return KjResult::Err(format!(
+                "kj {leaf} requires the kaijutsu-console subsystem and cannot run on kaijutsu-ui"
+            ));
         }
 
         if effect::is_help_request(argv)

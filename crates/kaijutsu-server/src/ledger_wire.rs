@@ -3,7 +3,7 @@
 //! filter and a remember request. Every match is total, so a new variant
 //! fails to compile here instead of arriving as a neighbouring one.
 
-use crate::kaijutsu_capnp::{ask_answer_outcome, ask_detail, ask_filter, ask_summary, principal_ref, remember};
+use crate::control_capnp::{ask_answer_outcome, ask_detail, ask_filter, ask_summary, principal_ref, remember};
 
 fn set_principal(mut builder: principal_ref::Builder<'_>, principal: &kaijutsu_types::PrincipalRef) {
     builder.set_id(principal.id.as_bytes());

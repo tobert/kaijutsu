@@ -217,9 +217,9 @@ fn add_key_role_and_set_key_role_classify_a_key_offline() {
     assert_eq!(listed_role(&fx, &user_fp), "user");
     assert_eq!(listed_role(&fx, &plain_fp), "unknown");
 
-    let out = fx.run(&["set-key-role", &plain_fp, "specialized-mcp"]);
+    let out = fx.run(&["set-key-role", &plain_fp, "agent"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(listed_role(&fx, &plain_fp), "specialized_mcp");
+    assert_eq!(listed_role(&fx, &plain_fp), "agent");
     assert_eq!(listed_role(&fx, &user_fp), "user", "set-key-role changed another key");
 
     let out = fx.run(&["add-key", user_path.to_str().unwrap(), "--as", "hajime", "--rebind"]);
@@ -230,7 +230,7 @@ fn add_key_role_and_set_key_role_classify_a_key_offline() {
     assert!(!out.status.success(), "set-key-role on an unbound fingerprint must fail");
     let out = fx.run(&["set-key-role", &plain_fp, "admin"]);
     assert!(!out.status.success(), "an unknown role must be refused");
-    assert_eq!(listed_role(&fx, &plain_fp), "specialized_mcp");
+    assert_eq!(listed_role(&fx, &plain_fp), "agent");
 }
 
 /// `--rebind --role` moves the key and sets its role in one command; a plain
@@ -312,7 +312,7 @@ fn add_key_to_a_root_without_a_role_refuses_and_lists_the_choices() {
     let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "ann"]);
     assert!(!out.status.success(), "a root target without --role must refuse");
     let message = stderr_of(&out);
-    for choice in ["user", "specialized-mcp", "unknown"] {
+    for choice in ["user", "agent", "device", "audio", "video", "unknown"] {
         assert!(message.contains(choice), "the refusal must list {choice}: {message}");
     }
     assert!(!message.contains("kaijutsu-server add-key"), "no runnable command may be printed: {message}");
@@ -331,7 +331,7 @@ fn rebind_to_a_root_without_a_role_refuses_and_changes_nothing() {
     let out = fx.run(&["add-key", path.to_str().unwrap(), "--as", "ann", "--rebind"]);
     assert!(!out.status.success(), "a rebind to a root without --role must refuse");
     let message = stderr_of(&out);
-    assert!(message.contains("specialized-mcp") && !message.contains("kaijutsu-server add-key"), "{message}");
+    assert!(message.contains("agent") && !message.contains("kaijutsu-server add-key"), "{message}");
     let line = fx.key_line(&fp).expect("the key stays bound");
     assert!(line.starts_with("hajime"), "the key must stay with hajime: {line}");
 }
@@ -456,9 +456,9 @@ fn rights_output_states_the_true_rights() {
     assert!(!text.contains("full key for this root"), "{text}");
     assert!(fx.key_line(&fp3).unwrap().contains("non-root; no assist"));
 
-    let out = fx.run(&["set-key-role", &fp3, "specialized-mcp"]);
+    let out = fx.run(&["set-key-role", &fp3, "agent"]);
     let text = stdout_of(&out);
-    assert!(text.contains("specialized-mcp") && text.contains("adds no authority") && text.contains("not a root character"), "{text}");
+    assert!(text.contains("agent") && text.contains("not a root character"), "{text}");
 
     let out = fx.run(&["set-key-role", &fp3, "user", "--as", "hajime"]);
     let text = stdout_of(&out);

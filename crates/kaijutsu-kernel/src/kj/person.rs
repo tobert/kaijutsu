@@ -99,6 +99,72 @@ fn gated(argv: &[String]) -> Result<Option<Gated>, clap::Error> {
     Ok(covered.then_some(gated))
 }
 
+/// Root-console administration verbs refused on `UiKernel.executeKj`
+/// (must ride `kaijutsu-console`'s `Console.executeKj` instead), in addition
+/// to every verb gated by [`PersonRule`] as requiring a person.
+fn is_console_admin_leaf(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "system quiesce"
+            | "system resume"
+            | "binding allow"
+            | "binding revoke"
+            | "binding refresh"
+            | "mcp reload"
+            | "mcp restart"
+            | "backend set"
+            | "backend remove"
+    ) || leaf == "db"
+        || leaf.starts_with("db ")
+        || leaf == "hook"
+        || leaf.starts_with("hook ")
+        || leaf == "alias"
+        || leaf.starts_with("alias ")
+}
+
+/// Returns `Some(leaf)` when `argv` requires the `kaijutsu-console` subsystem
+/// (either a `kj::person` verb or a root-console administration verb).
+/// Help requests and ordinary reads/writes return `None`.
+pub fn requires_console_subsystem(argv: &[String]) -> Option<String> {
+    if effect::is_help_request(argv) {
+        return None;
+    }
+    match gated(argv) {
+        Ok(Some(g)) => return Some(g.leaf),
+        Err(_) => {
+            let expanded = effect::parser_argv(argv);
+            let verb = expanded
+                .first()
+                .map(|w| matrix::canonical_top_verb(w))
+                .unwrap_or_default();
+            return Some(verb.to_string());
+        }
+        Ok(None) => {}
+    }
+    let expanded = effect::parser_argv(argv);
+    let matches = match effect::cached_kj_args_command().try_get_matches_from(&expanded) {
+        Ok(m) => m,
+        Err(_) => {
+            let verb = expanded
+                .first()
+                .map(|w| matrix::canonical_top_verb(w))
+                .unwrap_or_default();
+            if matches!(verb, "db" | "hook" | "alias") {
+                return Some(verb.to_string());
+            }
+            return None;
+        }
+    };
+    let mut path = Vec::new();
+    let mut leaf = &matches;
+    while let Some((name, below)) = leaf.subcommand() {
+        path.push(name.to_string());
+        leaf = below;
+    }
+    let leaf = path.join(" ");
+    is_console_admin_leaf(&leaf).then_some(leaf)
+}
+
 /// Whether `source` plans a `kj` command this rule covers. Words the plan
 /// cannot read are not guessed at; the check at run time sees them.
 pub(crate) fn plans_a_gated_verb(source: &str) -> bool {

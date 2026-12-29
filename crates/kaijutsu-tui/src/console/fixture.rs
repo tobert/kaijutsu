@@ -619,7 +619,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
             ),
             FixtureScenario::NotUserKey => (
                 AssistCapability::Unavailable(GuidanceReason::NotUserKey {
-                    key_role: "SpecializedMcp".to_string(),
+                    key_role: "Agent".to_string(),
                 }),
                 ConsolePhase::ConnectedUnassisted,
                 Some("Connected to console (unassisted: non-User key). Press Ctrl-Z for human shell.".to_string()),
@@ -732,7 +732,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
 
         if self.scenario == FixtureScenario::NotUserKey {
             return Err(DecideError::NotUserKey {
-                key_role: "SpecializedMcp".to_string(),
+                key_role: "Agent".to_string(),
             });
         }
 

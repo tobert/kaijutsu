@@ -518,9 +518,11 @@ pub async fn connect_client(addr: SocketAddr) -> RpcClient {
 
     let mut ssh_client = kaijutsu_client::SshClient::new(config);
     let rpc_channel = ssh_client.connect().await.expect("SSH connect failed");
-    RpcClient::new(rpc_channel.into_stream())
+    let mut client = RpcClient::new(rpc_channel.into_stream())
         .await
-        .expect("RPC client init failed")
+        .expect("RPC client init failed");
+    client.retain_ssh_session(ssh_client);
+    client
 }
 
 /// The live, non-root character `create_context` assigns: the ephemeral

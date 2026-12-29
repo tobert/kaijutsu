@@ -78,11 +78,13 @@ impl Rig {
         // ephemeral rc tree strips the exec grant from `kohai/create/S10-binding.kai`,
         // so without this the pin check refuses it. In-kernel host exec stays off.
         let config = SshServerConfig::ephemeral_with_root(addr.port(), "ann").with_exec_capability();
-        // `scout` uses the `actor` rc directory with a different character name,
-        // so seed its host-only authority.toml directly.
+        // Characters using the `actor` rc directory under other names need their
+        // host-only authority.toml seeded directly in the ephemeral tree.
         if let Some(actor_tmpl) = kaijutsu_kernel::authority_seed::authority_template("actor") {
             let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
-            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, "scout", actor_tmpl).unwrap();
+            for name in ["scout", "bob", TEMPLATE] {
+                kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, name, actor_tmpl).unwrap();
+            }
         }
         // An agent's own shell asks at PreCall for a command the shipped gate does not cover.
         common::allow_in_shipped_gate(&config, &["echo", "kj context archive"]);
@@ -103,7 +105,7 @@ impl Rig {
         for (name, principal, role) in [
             ("user", ann, KeyRole::User),
             ("unknown", ann, KeyRole::Unknown),
-            ("mcp", ann, KeyRole::SpecializedMcp),
+            ("mcp", ann, KeyRole::Agent),
             ("bob", bob, KeyRole::User),
             ("agent", performer, KeyRole::Unknown),
             // A second key on the agent's character, for rotation.
@@ -326,11 +328,17 @@ fn an_unknown_or_specialized_key_on_the_owners_principal_is_refused_everywhere()
         let before = rig.footprint(assist, &[&ask]);
         for who in ["unknown", "mcp"] {
             let handle = rig.session(who).await;
-            let state = handle.console_assist_status(rig.console).await.unwrap();
-            assert_eq!(state, AssistState::Unavailable(Refusal::NotUserKey), "{who}: status");
-            assert_eq!(refused(handle.console_assist_submit(rig.console, "make a helper").await), Refusal::NotUserKey, "{who}: submit");
-            assert_eq!(refused(handle.console_assist_decide(&ask, true).await), Refusal::NotUserKey, "{who}: decide");
-            assert_eq!(refused(handle.console_assist_stop(rig.console).await), Refusal::NotUserKey, "{who}: stop");
+            let console_refused = |err: AssistCallError, op: &str| match err {
+                AssistCallError::Rpc(e) => assert!(
+                    e.to_string().contains("kaijutsu-console"),
+                    "{who}: {op}: expected kaijutsu-console handshake refusal, got {e:?}"
+                ),
+                other => panic!("{who}: {op}: expected kaijutsu-console refusal, got {other:?}"),
+            };
+            console_refused(handle.console_assist_status(rig.console).await.unwrap_err(), "status");
+            console_refused(handle.console_assist_submit(rig.console, "make a helper").await.unwrap_err(), "submit");
+            console_refused(handle.console_assist_decide(&ask, true).await.unwrap_err(), "decide");
+            console_refused(handle.console_assist_stop(rig.console).await.unwrap_err(), "stop");
         }
         rig.settle(assist).await;
         assert_eq!(rig.footprint(assist, &[&ask]), before, "a refused call touched the assist");
@@ -348,10 +356,17 @@ fn a_user_key_on_another_principal_is_not_the_owner() {
         let ask = rig.proposal(assist, "scribe").await;
         let before = rig.footprint(assist, &[&ask]);
         let bob = rig.session("bob").await;
-        assert_eq!(bob.console_assist_status(rig.console).await.unwrap(), AssistState::Unavailable(Refusal::NotOwner));
-        assert_eq!(refused(bob.console_assist_submit(rig.console, "hi").await), Refusal::NotOwner);
-        assert_eq!(refused(bob.console_assist_decide(&ask, true).await), Refusal::NotOwner);
-        assert_eq!(refused(bob.console_assist_stop(rig.console).await), Refusal::NotOwner);
+        let console_refused = |err: AssistCallError, op: &str| match err {
+            AssistCallError::Rpc(e) => assert!(
+                e.to_string().contains("kaijutsu-console"),
+                "bob: {op}: expected kaijutsu-console handshake refusal, got {e:?}"
+            ),
+            other => panic!("bob: {op}: expected kaijutsu-console refusal, got {other:?}"),
+        };
+        console_refused(bob.console_assist_status(rig.console).await.unwrap_err(), "status");
+        console_refused(bob.console_assist_submit(rig.console, "hi").await.unwrap_err(), "submit");
+        console_refused(bob.console_assist_decide(&ask, true).await.unwrap_err(), "decide");
+        console_refused(bob.console_assist_stop(rig.console).await.unwrap_err(), "stop");
         assert_eq!(rig.footprint(assist, &[&ask]), before);
         assert_eq!(rig.live_contexts_labeled("scribe"), 0);
     });
@@ -832,11 +847,11 @@ mod read_gate {
     }
 
     #[allow(refining_impl_trait)]
-    impl kaijutsu_client::kaijutsu_capnp::context_observer::Server for HeldObserver {
+    impl kaijutsu_client::ui_capnp::context_observer::Server for HeldObserver {
         fn on_context_changed(
             self: std::rc::Rc<Self>,
-            _: kaijutsu_client::kaijutsu_capnp::context_observer::OnContextChangedParams,
-            _: kaijutsu_client::kaijutsu_capnp::context_observer::OnContextChangedResults,
+            _: kaijutsu_client::ui_capnp::context_observer::OnContextChangedParams,
+            _: kaijutsu_client::ui_capnp::context_observer::OnContextChangedResults,
         ) -> capnp::capability::Promise<(), capnp::Error> {
             let _ = self.calls.send(Call::Changed);
             let held = self.release.borrow_mut().take();
@@ -850,8 +865,8 @@ mod read_gate {
 
         fn on_terminated(
             self: std::rc::Rc<Self>,
-            _: kaijutsu_client::kaijutsu_capnp::context_observer::OnTerminatedParams,
-            _: kaijutsu_client::kaijutsu_capnp::context_observer::OnTerminatedResults,
+            _: kaijutsu_client::ui_capnp::context_observer::OnTerminatedParams,
+            _: kaijutsu_client::ui_capnp::context_observer::OnTerminatedResults,
         ) -> capnp::capability::Promise<(), capnp::Error> {
             let _ = self.calls.send(Call::Terminated);
             capnp::capability::Promise::ok(())
@@ -1034,13 +1049,23 @@ mod read_gate {
             let ask = rig.proposal(assist, "scribe").await;
             for who in ["user", "bob", "unknown", "mcp"] {
                 let handle = rig.session(who).await;
-                let listing = handle.list_asks(&AskFilter::default()).await.unwrap();
-                assert!(listing.asks.iter().all(|a| a.request_id != ask), "{who}: listAsks");
-                assert!(handle.get_ask(&ask).await.unwrap().is_none(), "{who}: getAsk");
-                let (cb, mut pushes) = kaijutsu_client::ledger_events_channel(16);
-                handle.subscribe_ledger_events(cb, 0).await.unwrap();
-                while let Ok(Ok(push)) = tokio::time::timeout(QUIET, pushes.recv()).await {
-                    assert!(push.asks.iter().all(|a| a.request_id != ask), "{who}: ledger push");
+                if matches!(who, "user" | "bob") {
+                    let listing = handle.list_asks(&AskFilter::default()).await.unwrap();
+                    assert!(listing.asks.iter().all(|a| a.request_id != ask), "{who}: listAsks");
+                    assert!(handle.get_ask(&ask).await.unwrap().is_none(), "{who}: getAsk");
+                    let (cb, mut pushes) = kaijutsu_client::ledger_events_channel(16);
+                    handle.subscribe_ledger_events(cb, 0).await.unwrap();
+                    while let Ok(Ok(push)) = tokio::time::timeout(QUIET, pushes.recv()).await {
+                        assert!(push.asks.iter().all(|a| a.request_id != ask), "{who}: ledger push");
+                    }
+                } else {
+                    let err = handle.list_asks(&AskFilter::default()).await.unwrap_err();
+                    assert!(err.to_string().contains("kaijutsu-control"), "{who}: listAsks: {err:?}");
+                    let err = handle.get_ask(&ask).await.unwrap_err();
+                    assert!(err.to_string().contains("kaijutsu-control"), "{who}: getAsk: {err:?}");
+                    let (cb, _pushes) = kaijutsu_client::ledger_events_channel(16);
+                    let err = handle.subscribe_ledger_events(cb, 0).await.unwrap_err();
+                    assert!(err.to_string().contains("kaijutsu-control"), "{who}: subscribe: {err:?}");
                 }
             }
         });
@@ -1092,6 +1117,14 @@ const COLLABORATOR_TEMPLATE: &str = "collab-template";
 
 impl Rig {
     fn install_collaborator_template(&self) {
+        if let Some(collab_tmpl) = kaijutsu_kernel::authority_seed::authority_template("collaborator") {
+            let rc_root = self.config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(
+                &rc_root,
+                COLLABORATOR_TEMPLATE,
+                collab_tmpl,
+            ).unwrap();
+        }
         let principal = PrincipalId::new();
         let db = self.kernel.kernel_db.lock();
         db.insert_character(&CharacterRow {
@@ -1372,7 +1405,10 @@ mod input_authority {
                     let said = said(shell(&rig, who, ctx).await);
                     assert!(said.contains("context not found"), "{who}: shell: {said}");
                     let refused = repl(&rig, who, ctx).await;
-                    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{who}: repl: {refused:?}");
+                    assert!(
+                        refused.as_ref().is_err_and(|e| e.to_string().contains("kaijutsu-console")),
+                        "{who}: repl: {refused:?}"
+                    );
                 }
                 assert_eq!(rig.state_of(ctx), before);
             });
@@ -1403,7 +1439,10 @@ mod input_authority {
                 assert_eq!(status, Status::Done, "the agent's own seat runs a shell command: {output}");
                 let before = rig.state_of(ctx);
                 let refused = repl(&rig, "agent", ctx).await;
-                assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "repl: {refused:?}");
+                assert!(
+                    refused.as_ref().is_err_and(|e| e.to_string().contains("kaijutsu-console")),
+                    "repl: {refused:?}"
+                );
                 assert_eq!(rig.state_of(ctx), before);
             });
         }
@@ -1426,13 +1465,14 @@ mod input_authority {
                 for who in ["unknown", "mcp"] {
                     let key = rig.session(who).await;
                     let attach = key.repl_attach(ctx, who).await;
-                    assert!(attach.as_ref().is_err_and(|e| e.to_string().contains("context not found")),
+                    assert!(attach.as_ref().is_err_and(|e| e.to_string().contains("kaijutsu-console")),
                         "{who}: attach: {:?}", attach.map(|snapshot| snapshot.history));
                     let run = key.repl_exec(attached.repl_id, "export REPL_KEPT=no").await;
-                    assert!(run.as_ref().is_err_and(|e| e.to_string().contains("context not found")), "{who}: exec: {run:?}");
-                    assert!(!key.repl_interrupt(attached.repl_id).await.unwrap(), "{who}: stopped the owner's command");
+                    assert!(run.as_ref().is_err_and(|e| e.to_string().contains("kaijutsu-console")), "{who}: exec: {run:?}");
+                    let stop = key.repl_interrupt(attached.repl_id).await;
+                    assert!(stop.as_ref().is_err_and(|e| e.to_string().contains("kaijutsu-console")), "{who}: interrupt: {stop:?}");
                     let reset = key.repl_reset(attached.repl_id).await;
-                    assert!(reset.as_ref().is_err_and(|e| e.to_string().contains("context not found")),
+                    assert!(reset.as_ref().is_err_and(|e| e.to_string().contains("kaijutsu-console")),
                         "{who}: reset: {:?}", reset.map(|snapshot| snapshot.repl_id));
                 }
                 let slept = slow.await.unwrap().expect("the owner's command ran");
@@ -1756,9 +1796,14 @@ mod input_authority {
     /// A character that performs some other context, for "another character's context".
     fn other_character(rig: &Rig) -> PrincipalId {
         let other = PrincipalId::new();
+        let name = format!("other-{}", other.short());
+        if let Some(actor_tmpl) = kaijutsu_kernel::authority_seed::authority_template("actor") {
+            let rc_root = rig.config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, &name, actor_tmpl).unwrap();
+        }
         rig.kernel.kernel_db.lock().insert_character(&CharacterRow {
             rc_dir: Some("actor".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: other, name: format!("other-{}", other.short()), created_at: 0, retired_at: None,
+            principal_id: other, name, created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         other
@@ -2598,7 +2643,7 @@ mod input_authority {
                 let rig = Rig::new(vec![]).await;
                 let agent = rig.session("agent").await;
                 let show = argv(&["character", "show", common::PERFORMER]);
-                for role in [KeyRole::User, KeyRole::SpecializedMcp] {
+                for role in [KeyRole::User, KeyRole::Agent] {
                     rig.enroll("agent", rig.ann);
                     assert_eq!(agent.execute_kj_quiet(rig.console, &show).await.expect("enrolled").exit_code, 0);
                     rig.set_role("agent", role);
@@ -2662,14 +2707,18 @@ mod input_authority {
         /// `n` held drifts from an agent's own seat into ann's console, and the
         /// context ann's principal performs, from which her keys run `kj`.
         async fn held(rig: &Rig, owner: &KernelHandle, n: usize) -> (Vec<String>, ContextId) {
+            // Create the sender and ann-performed contexts before recasting
+            // `rig.console` to `rootbot` (which has actor, not operator, authority).
+            let sender = rig.ordinary(owner, "sender").await;
+            let hers = rig.ordinary(owner, "performed-by-ann").await;
             // A drift is held for the person when a model plays the console she answers for.
             let rootbot = other_character(rig);
             {
                 let db = rig.kernel.kernel_db.lock();
                 db.set_character_console_ctx(rig.ann, Some(rig.console)).unwrap();
                 db.assign_test_review_recasting(rig.console, Some(rootbot), Some(rig.ann)).unwrap();
+                db.assign_test_review_recasting(hers, Some(rig.ann), None).unwrap();
             }
-            let sender = rig.ordinary(owner, "sender").await;
             let agent = rig.session("agent").await;
             for i in 0..n {
                 let pushed = agent.execute_kj(sender, &argv(&["drift", "push", &rig.console.to_hex(), &format!("HELD-{i}")])).await
@@ -2680,8 +2729,6 @@ mod input_authority {
                 .filter(|ask| ask.origin == AskOrigin::Drift && ask.context_id == Some(rig.console))
                 .map(|ask| ask.request_id).collect();
             assert_eq!(asks.len(), n, "one held drift per push");
-            let hers = rig.ordinary(owner, "performed-by-ann").await;
-            rig.kernel.kernel_db.lock().assign_test_review_recasting(hers, Some(rig.ann), None).unwrap();
             (asks, hers)
         }
 
@@ -2743,7 +2790,7 @@ mod input_authority {
                 for who in ["unknown", "mcp"] {
                     let key = rig.session(who).await;
                     let attach = key.repl_attach(hers, who).await;
-                    assert!(attach.as_ref().is_err_and(|e| e.to_string().contains("context not found")),
+                    assert!(attach.as_ref().is_err_and(|e| e.to_string().contains("kaijutsu-console")),
                         "{who}: attach must be refused: {:?}", attach.map(|snapshot| snapshot.repl_id));
                 }
                 assert_eq!(status(&rig, &asks[0]), "pending");
@@ -3056,9 +3103,15 @@ mod wake_combined {
                 let seen = drain_firehose(rx).await;
                 assert!(!seen.iter().any(|(c, _)| *c == assist || *c == copy), "{who}: the firehose carried the assist or its copy: {seen:?}");
                 assert!(!seen.iter().any(|(_, t)| t.contains(AMBER)), "{who}: the firehose carried assist text");
-                let asks = handle.list_asks(&AskFilter::default()).await.unwrap().asks;
-                assert!(asks.iter().all(|a| !a.description.contains(AMBER) && !(a.origin == AskOrigin::Drift && (a.context_id == Some(assist) || a.context_id == Some(copy)))),
-                    "{who}: an ask exposes the assist or a held drift into it: {asks:?}");
+                match handle.list_asks(&AskFilter::default()).await {
+                    Ok(listing) => {
+                        assert!(listing.asks.iter().all(|a| !a.description.contains(AMBER) && !(a.origin == AskOrigin::Drift && (a.context_id == Some(assist) || a.context_id == Some(copy)))),
+                            "{who}: an ask exposes the assist or a held drift into it: {:?}", listing.asks);
+                    }
+                    Err(e) => {
+                        assert!(e.to_string().contains("kaijutsu-control"), "{who}: unexpected list_asks error: {e:?}");
+                    }
+                }
             }
             // Control: the owner's user key reads all of it and it sees the live feed.
             let blocks = owner.get_blocks(assist, &BlockQuery::All).await.unwrap();
@@ -3400,9 +3453,16 @@ mod wake_combined {
                 out += &seen(&handle.get_ask(ask).await);
             }
             let (cb, mut pushes) = kaijutsu_client::ledger_events_channel(64);
-            handle.subscribe_ledger_events(cb, 0).await.unwrap();
-            while let Ok(Ok(push)) = tokio::time::timeout(QUIET, pushes.recv()).await {
-                out += &seen(&push);
+            match handle.subscribe_ledger_events(cb, 0).await {
+                Ok(()) => {
+                    while let Ok(Ok(push)) = tokio::time::timeout(QUIET, pushes.recv()).await {
+                        out += &seen(&push);
+                    }
+                }
+                Err(e) => {
+                    assert!(e.to_string().contains("kaijutsu-control"), "{who}: subscribe_ledger_events: {e:?}");
+                    out += &seen(&e);
+                }
             }
             let console_hex = console.to_hex();
             let (pending, rejected) = (w.pending.to_key(), w.rejected.to_key());
@@ -3775,10 +3835,17 @@ mod wake_combined {
                     let blocks = handle.get_blocks(w.rig.console, &BlockQuery::All).await.unwrap();
                     assert_eq!(blocks.iter().filter(|b| b.content == PENDING).count(), 1, "{who}: the released body is ordinary, once");
                     assert!(!seen(&blocks).contains(REJECTED), "{who}: the rejected body stays private");
-                    let asks = handle.get_ask(&w.pending_ask).await.unwrap().expect("the ask");
-                    assert!(asks.summary.description.contains(PENDING), "{who}: the released drift's ask is ordinary: {asks:?}");
-                    let ask = handle.get_ask(&w.rejected_ask).await.unwrap().expect("the ask");
-                    assert!(!ask.summary.description.contains(REJECTED), "{who}: {ask:?}");
+                    if who == "bob" {
+                        let asks = handle.get_ask(&w.pending_ask).await.unwrap().expect("the ask");
+                        assert!(asks.summary.description.contains(PENDING), "{who}: the released drift's ask is ordinary: {asks:?}");
+                        let ask = handle.get_ask(&w.rejected_ask).await.unwrap().expect("the ask");
+                        assert!(!ask.summary.description.contains(REJECTED), "{who}: {ask:?}");
+                    } else {
+                        let err = handle.get_ask(&w.pending_ask).await.unwrap_err();
+                        assert!(err.to_string().contains("kaijutsu-control"), "{who}: pending ask: {err:?}");
+                        let err = handle.get_ask(&w.rejected_ask).await.unwrap_err();
+                        assert!(err.to_string().contains("kaijutsu-control"), "{who}: rejected ask: {err:?}");
+                    }
                 }
 
                 // A second answer changes nothing.

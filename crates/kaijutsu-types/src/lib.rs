@@ -67,20 +67,37 @@ pub mod tick;
 pub mod timeout;
 pub mod track;
 pub mod vibe;
+pub mod xr;
 
 pub use vibe::ContextHud;
 
 // Re-export kaish output types for structured tool results.
 pub use kaish_types::output::{EntryType as OutputEntryType, OutputData, OutputNode};
 
-/// SSH subsystem name the client requests to bind a session channel to the
-/// Cap'n Proto RPC handler. One source of truth for both `kaijutsu-client`
-/// (which requests it) and `kaijutsu-server` (which dispatches on it). Siblings
-/// like SFTP and a debug shell will join this namespace.
+/// SSH subsystem name for the interactive UI surface (`ui.capnp`).
+pub const SSH_UI_SUBSYSTEM: &str = "kaijutsu-ui";
+
+/// SSH subsystem name for root-person console administration (`console.capnp`).
+/// Handshake-gated strictly to verified live `KeyRole::User` keys belonging to
+/// a live root person (`characters.root = true`, not retired).
+pub const SSH_CONSOLE_SUBSYSTEM: &str = "kaijutsu-console";
+
+/// SSH subsystem name for approval-ledger control, automatic `mcp-<owner>`
+/// session binding, and control-surface devices (`control.capnp`).
+pub const SSH_CONTROL_SUBSYSTEM: &str = "kaijutsu-control";
+
+/// SSH subsystem name for live audio/MIDI rig daemons (`audio.capnp`).
+pub const SSH_AUDIO_SUBSYSTEM: &str = "kaijutsu-audio";
+
+/// Reserved SSH subsystem name for video capture/display rigs (`video.capnp`).
+pub const SSH_VIDEO_SUBSYSTEM: &str = "kaijutsu-video";
+
+/// Legacy monolithic RPC subsystem retired in protocol v2. Kept only so tests
+/// can verify the server rejects it with no privilege-restoring alias.
 pub const SSH_RPC_SUBSYSTEM: &str = "kaijutsu-rpc";
 
 /// SSH subsystem name for the SFTP file-transfer channel — the sibling of
-/// [`SSH_RPC_SUBSYSTEM`]. The server binds it to the `russh_sftp` adapter over
+/// [`SSH_UI_SUBSYSTEM`]. The server binds it to the `russh_sftp` adapter over
 /// the kernel VFS (`kaijutsu-server/src/sftp.rs`); the client requests it on a
 /// second session channel to read objects (`/v/cas/<hash>`) and browse `/v`.
 /// Standard SSH name so off-the-shelf clients (`sftp`, `sshfs`) work too.
@@ -90,18 +107,23 @@ pub const SSH_SFTP_SUBSYSTEM: &str = "sftp";
 /// opens the channel, then serves local directories while the kernel acts as client).
 pub const SSH_SHARE_SUBSYSTEM: &str = "kaijutsu-share";
 
-/// Read-only headset probe over its own `xr.capnp` channel.
+/// Typed headset scene-control and inspection channel (`xr.capnp`).
 pub const SSH_XR_SUBSYSTEM: &str = "kaijutsu-xr";
 
-/// Both the XR probe and its inspection callback require this exact version.
-pub const XR_WIRE_VERSION: u32 = 1;
+/// Protocol v2 wire versions — one independent version per subsystem schema.
+/// `0` is always reserved for pre-versioned clients.
+pub const UI_WIRE_VERSION: u32 = 1;
+pub const CONSOLE_WIRE_VERSION: u32 = 1;
+pub const CONTROL_WIRE_VERSION: u32 = 1;
+pub const AUDIO_WIRE_VERSION: u32 = 1;
+pub const VIDEO_WIRE_VERSION: u32 = 1;
 
-/// Wire protocol version exchanged in `bindKernel` (`kaijutsu.capnp`).
-///
-/// Bump on any breaking change (retiring a method, changing method/field
-/// semantics). Additive fields/methods do not require a bump. `0` is reserved
-/// for pre-versioned clients.
-pub const WIRE_VERSION: u32 = 7;
+/// XR wire version (bumped to 2 when typed scene commands replaced the
+/// read-only rehearsal probe).
+pub const XR_WIRE_VERSION: u32 = 2;
+
+/// Primary interactive wire version alias ([`UI_WIRE_VERSION`]).
+pub const WIRE_VERSION: u32 = UI_WIRE_VERSION;
 
 /// Human-facing diagnosis for a `bindKernel` [`WIRE_VERSION`] mismatch
 /// (caller must ensure `client_version != kernel_version`).
@@ -166,6 +188,10 @@ pub use session::Session;
 pub use tick::{Span, Tick, TickDelta};
 pub use timeout::TimeoutPolicy;
 pub use track::{TrackId, TrackIdError};
+pub use xr::{
+    XrCommand, XrCommandOutcome, XrCommandReply, XrReactTone, XrRecenterMode, XrSceneState,
+    XrStepDir,
+};
 
 /// Current time as Unix milliseconds. Canonical source — used by constructors
 /// throughout the crate and by downstream crates (drift, kernel_db, rpc).

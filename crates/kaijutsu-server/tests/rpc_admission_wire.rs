@@ -33,6 +33,8 @@ struct Rig {
     server: SharedKernel,
     auth_path: PathBuf,
     db_path: PathBuf,
+    midi_root: PathBuf,
+    rc_root: PathBuf,
     root: Arc<PrivateKey>,
     owner: PrincipalId,
     performer: PrincipalId,
@@ -47,6 +49,8 @@ impl Rig {
         let config = SshServerConfig::ephemeral(addr.port());
         let auth_path = config.auth_db_path.clone().expect("ephemeral auth db");
         let db_path = config.data_dir.as_ref().expect("ephemeral data_dir").join("kernel.db");
+        let midi_root = config.config_mounts.host_dir(kaijutsu_types::paths::MIDI_ROOT);
+        let rc_root = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
         let root = config.root_key();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
@@ -106,6 +110,8 @@ impl Rig {
             server,
             auth_path,
             db_path,
+            midi_root,
+            rc_root,
             root,
             owner,
             performer,
@@ -743,8 +749,12 @@ fn t3_repl_exec_refuses_shell_readonly_only_context() {
 
         let res = owner_handle.repl_exec(attached.repl_id, "echo should-not-run").await;
         assert!(
-            res.is_err(),
-            "replExec ran on a shell_readonly-only context: {res:?}"
+            matches!(
+                res,
+                Err(kaijutsu_client::RpcError::Refused(ref r))
+                    if r.kind == kaijutsu_types::RefusalKind::FacadeDenied
+            ),
+            "replExec on a shell_readonly-only context must return typed FacadeDenied refusal, got: {res:?}"
         );
     });
 }
@@ -815,7 +825,11 @@ fn t1_isolated_get_ask_redacts_detail_fields() {
         let rig = Rig::new().await;
         let isolated = rig.seed_ctx("isolated-ask-test").await;
         let other = rig.character("ask-observer");
-        let (other_key, _) = rig.key(other, KeyRole::Unknown);
+        let (other_key, fp) = rig.key(other, KeyRole::Agent);
+        AuthDb::open(&rig.auth_path)
+            .unwrap()
+            .enroll_agent_key(&fp, rig.owner)
+            .unwrap();
         let other_handle = rig.session(other_key).await;
 
         let ask_id = {
@@ -950,5 +964,485 @@ fn t2_enrolled_seat_bootstrap_works_without_shell_facade() {
             .await
             .expect("seat bootstrap without facade:shell should reach kj");
         assert_eq!(reply.exit_code, 0, "{}{}", reply.stdout, reply.stderr);
+    });
+}
+
+/// Wave 2 B2 + B3: `KeyRole::Audio` is barred from `kaijutsu-ui`, connects
+/// directly over `kaijutsu-audio`, reads audio-allowed config (refusing
+/// `/config/rc/**`), and reaches `Audio.commitCapture` on a readable context
+/// with `facade:commit_capture` without being that context's model performer.
+#[test]
+fn w2_audio_rig_reads_config_without_ui_and_commits_capture() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let ctx = rig.seed_ctx("audio-score").await;
+        let mut binding = ContextToolBinding::default();
+        binding.grant(Capability::Facade("commit_capture".into()));
+        rig.set_binding(ctx, binding).await;
+
+        let audio_principal = rig.character("audio/studio");
+        let (audio_key, _) = rig.key(audio_principal, KeyRole::Audio);
+        let cfg = SshConfig {
+            host: rig.addr.ip().to_string(),
+            port: rig.addr.port(),
+            username: "audio".into(),
+            key_source: KeySource::InMemory(audio_key),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+
+        // KeyRole::Audio must stay strictly barred from kaijutsu-ui.
+        let mut ui_ssh = SshClient::new(cfg.clone());
+        let mut ui_chan = ui_ssh
+            .connect_subsystem(kaijutsu_types::SSH_UI_SUBSYSTEM)
+            .await
+            .unwrap();
+        let decision = tokio::time::timeout(Duration::from_secs(5), ui_chan.wait())
+            .await
+            .unwrap();
+        assert!(
+            matches!(decision, Some(russh::ChannelMsg::Failure)),
+            "KeyRole::Audio must be refused on kaijutsu-ui: {decision:?}"
+        );
+
+        // Connect directly over kaijutsu-audio.
+        let audio_client = kaijutsu_client::connect_ssh_audio(cfg).await.unwrap();
+        let (audio_handle, _) = audio_client.bind_audio().await.unwrap();
+
+        // listMidiProfiles works over kaijutsu-audio.
+        let _profiles = audio_handle.list_midi_profiles().await.unwrap();
+
+        // readAudioConfig refuses paths outside audio allowlist.
+        let denied = audio_handle
+            .read_audio_config("/config/rc/person/authority.toml")
+            .await;
+        assert!(
+            matches!(
+                denied,
+                Err(kaijutsu_client::RpcError::Vfs {
+                    kind: kaijutsu_types::VfsErrorKind::PermissionDenied,
+                    ..
+                })
+            ),
+            "readAudioConfig must deny /config/rc/**: {denied:?}"
+        );
+
+        // B3: commitCapture reaches the beat scheduler (not refused at admission!)
+        // even though `audio/studio` is NOT `ctx`'s model performer (`performer`).
+        let res = audio_handle
+            .commit_capture(ctx, kaijutsu_audio::MIDI_CAPTURE_MIME, &[])
+            .await;
+        let err = res
+            .expect_err("empty capture batch fails at beat scheduler, not admission")
+            .to_string();
+        assert!(
+            !err.contains("permission") && !err.contains("user key") && !err.contains("refused"),
+            "audio rig was blocked at admission instead of reaching beat scheduler: {err}"
+        );
+
+        // Removing `facade:commit_capture` returns a typed Refused(FacadeDenied).
+        rig.set_binding(ctx, ContextToolBinding::default()).await;
+        let no_facade = audio_handle
+            .commit_capture(ctx, kaijutsu_audio::MIDI_CAPTURE_MIME, &[])
+            .await;
+        assert!(
+            matches!(
+                no_facade,
+                Err(kaijutsu_client::RpcError::Refused(ref r))
+                    if r.kind == kaijutsu_types::RefusalKind::FacadeDenied
+            ),
+            "expected FacadeDenied without facade:commit_capture, got: {no_facade:?}"
+        );
+    });
+}
+
+/// Wave 2 B4: `UiKernel.executeKj` refuses `kj::person` and root-console admin
+/// verbs with `RefusalKind::Denied` naming `kaijutsu-console`, while
+/// `Console.executeKj` admits them for the root `User` key.
+#[test]
+fn w2_ui_execute_kj_refuses_person_and_console_admin_verbs() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let cfg = SshConfig {
+            host: rig.addr.ip().to_string(),
+            port: rig.addr.port(),
+            username: "root".into(),
+            key_source: KeySource::InMemory(rig.root.clone()),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        let mut ssh = SshClient::new(cfg);
+        let chan = ssh.connect().await.unwrap();
+        let compat = tokio_util::compat::TokioAsyncReadCompatExt::compat(chan.into_stream());
+        let (r, w) = futures::AsyncReadExt::split(compat);
+        let net = Box::new(capnp_rpc::twoparty::VatNetwork::new(
+            futures::io::BufReader::new(r),
+            futures::io::BufWriter::new(w),
+            capnp_rpc::rpc_twoparty_capnp::Side::Client,
+            kaijutsu_wire::ui_reader_options(),
+        ));
+        let mut rpc = capnp_rpc::RpcSystem::new(net, None);
+        let world: kaijutsu_client::ui_capnp::ui_world::Client =
+            rpc.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
+        let _rpc_task = tokio::task::spawn_local(rpc);
+        let mut bind = world.bind_ui_request();
+        bind.get().set_wire_version(kaijutsu_types::UI_WIRE_VERSION);
+        let ui_kernel = bind.send().promise.await.unwrap().get().unwrap().get_kernel().unwrap();
+
+        for argv in [
+            vec!["system", "quiesce"],
+            vec!["db", "checkpoint"],
+            vec!["binding", "refresh"],
+            vec!["alias", "set", "x", "y"],
+            vec!["backend", "remove", "missing"],
+            vec!["mcp", "reload"],
+            vec!["hook", "list"],
+        ] {
+            let mut req = ui_kernel.execute_kj_request();
+            req.get().set_context_id(rig.console.as_bytes());
+            req.get().set_quiet(true);
+            {
+                let mut a = req.get().init_argv(argv.len() as u32);
+                for (i, w) in argv.iter().enumerate() {
+                    a.set(i as u32, w);
+                }
+            }
+            let resp = req.send().promise.await.unwrap();
+            match resp.get().unwrap().get_outcome().unwrap().which().unwrap() {
+                kaijutsu_client::ui_capnp::execute_kj_outcome::Refused(r) => {
+                    let r = r.unwrap();
+                    assert_eq!(
+                        r.get_kind().unwrap(),
+                        kaijutsu_client::common_capnp::RefusalKind::Denied,
+                        "argv {argv:?} must return Denied"
+                    );
+                    let reason = r.get_reason().unwrap().to_str().unwrap();
+                    assert!(
+                        reason.contains("kaijutsu-console"),
+                        "refusal for {argv:?} must name kaijutsu-console: {reason}"
+                    );
+                }
+                kaijutsu_client::ui_capnp::execute_kj_outcome::Ok(_) => {
+                    panic!("UiKernel.executeKj must refuse {argv:?}");
+                }
+            }
+        }
+
+        // Meanwhile `KernelHandle::execute_kj_quiet` for root routes over `Console.executeKj`
+        // and runs `db checkpoint` cleanly.
+        let owner_handle = rig.session(rig.root.clone()).await;
+        let res = owner_handle
+            .execute_kj_quiet(rig.console, &["db".into(), "checkpoint".into()])
+            .await
+            .expect("Console.executeKj should admit db checkpoint for root");
+        assert_eq!(res.exit_code, 0, "{}{}", res.stdout, res.stderr);
+    });
+}
+
+/// Wave 2 H1: `Control.bindSession` passes `--type` (not `--subagent-type`),
+/// rejects flag-leading strings, enforces live non-root agent + live root owner,
+/// and propagates real `created` boolean.
+#[test]
+fn w2_control_bind_session_validates_flags_and_reports_created() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let (agent_key, fp) = rig.key(rig.performer, KeyRole::Agent);
+        AuthDb::open(&rig.auth_path)
+            .unwrap()
+            .enroll_agent_key(&fp, rig.owner)
+            .unwrap();
+        let cfg = SshConfig {
+            host: rig.addr.ip().to_string(),
+            port: rig.addr.port(),
+            username: "agent".into(),
+            key_source: KeySource::InMemory(agent_key),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        let mut ssh = SshClient::new(cfg);
+        let chan = ssh
+            .connect_subsystem(kaijutsu_types::SSH_CONTROL_SUBSYSTEM)
+            .await
+            .unwrap();
+        let compat = tokio_util::compat::TokioAsyncReadCompatExt::compat(chan.into_stream());
+        let (r, w) = futures::AsyncReadExt::split(compat);
+        let net = Box::new(capnp_rpc::twoparty::VatNetwork::new(
+            futures::io::BufReader::new(r),
+            futures::io::BufWriter::new(w),
+            capnp_rpc::rpc_twoparty_capnp::Side::Client,
+            kaijutsu_wire::control_reader_options(),
+        ));
+        let mut rpc = capnp_rpc::RpcSystem::new(net, None);
+        let world: kaijutsu_client::control_capnp::control_world::Client =
+            rpc.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
+        let _rpc_task = tokio::task::spawn_local(rpc);
+        let mut bind = world.bind_control_request();
+        bind.get().set_wire_version(kaijutsu_types::CONTROL_WIRE_VERSION);
+        let control = bind.send().promise.await.unwrap().get().unwrap().get_control().unwrap();
+
+        // Flag-leading string must be refused before reaching `kj session attach`.
+        let mut bad = control.bind_session_request();
+        {
+            let mut b = bad.get().init_request();
+            b.set_agent("-injected");
+            b.set_session_key("sess-1");
+        }
+        let resp = bad.send().promise.await.unwrap();
+        assert!(matches!(
+            resp.get().unwrap().get_outcome().unwrap().which().unwrap(),
+            kaijutsu_client::control_capnp::bind_session_outcome::Refused(_)
+        ));
+
+        // First attach creates a fresh context (`created == true`).
+        let mut first = control.bind_session_request();
+        {
+            let mut b = first.get().init_request();
+            b.set_agent("claude-code");
+            b.set_session_key("sess-w2");
+            b.set_origin_host("workstation.example");
+        }
+        let resp1 = first.send().promise.await.unwrap();
+        let ctx1 = match resp1.get().unwrap().get_outcome().unwrap().which().unwrap() {
+            kaijutsu_client::control_capnp::bind_session_outcome::Bound(b) => {
+                let b = b.unwrap();
+                assert!(b.get_created(), "first bindSession must report created=true");
+                ContextId::try_from_slice(b.get_context_id().unwrap()).unwrap()
+            }
+            kaijutsu_client::control_capnp::bind_session_outcome::Refused(e) => {
+                panic!("first bindSession refused: {}", e.unwrap().to_str().unwrap());
+            }
+        };
+
+        // Second attach with same key reuses it (`created == false`) and subagent `--type` works.
+        let mut second = control.bind_session_request();
+        {
+            let mut b = second.get().init_request();
+            b.set_agent("claude-code");
+            b.set_session_key("sess-w2");
+        }
+        let resp2 = second.send().promise.await.unwrap();
+        match resp2.get().unwrap().get_outcome().unwrap().which().unwrap() {
+            kaijutsu_client::control_capnp::bind_session_outcome::Bound(b) => {
+                let b = b.unwrap();
+                assert!(!b.get_created(), "repeat bindSession must report created=false");
+                assert_eq!(ContextId::try_from_slice(b.get_context_id().unwrap()).unwrap(), ctx1);
+            }
+            kaijutsu_client::control_capnp::bind_session_outcome::Refused(e) => {
+                panic!("repeat bindSession refused: {}", e.unwrap().to_str().unwrap());
+            }
+        }
+
+        // Subagent attach with `--type Explore` via live root User key on kaijutsu-control.
+        let root_cfg = SshConfig {
+            host: rig.addr.ip().to_string(),
+            port: rig.addr.port(),
+            username: "root".into(),
+            key_source: KeySource::InMemory(rig.root.clone()),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        let mut root_ssh = SshClient::new(root_cfg);
+        let root_chan = root_ssh
+            .connect_subsystem(kaijutsu_types::SSH_CONTROL_SUBSYSTEM)
+            .await
+            .unwrap();
+        let compat = tokio_util::compat::TokioAsyncReadCompatExt::compat(root_chan.into_stream());
+        let (r, w) = futures::AsyncReadExt::split(compat);
+        let net = Box::new(capnp_rpc::twoparty::VatNetwork::new(
+            futures::io::BufReader::new(r),
+            futures::io::BufWriter::new(w),
+            capnp_rpc::rpc_twoparty_capnp::Side::Client,
+            kaijutsu_wire::control_reader_options(),
+        ));
+        let mut root_rpc = capnp_rpc::RpcSystem::new(net, None);
+        let root_world: kaijutsu_client::control_capnp::control_world::Client =
+            root_rpc.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
+        let _root_rpc_task = tokio::task::spawn_local(root_rpc);
+        let mut bind_root = root_world.bind_control_request();
+        bind_root.get().set_wire_version(kaijutsu_types::CONTROL_WIRE_VERSION);
+        let root_control = bind_root
+            .send()
+            .promise
+            .await
+            .unwrap()
+            .get()
+            .unwrap()
+            .get_control()
+            .unwrap();
+
+        let mut sub = root_control.bind_session_request();
+        {
+            let mut b = sub.get().init_request();
+            b.set_agent("claude-code");
+            b.set_session_key("sess-w2");
+            b.set_subagent_id("sub-1");
+            b.set_subagent_type("Explore");
+        }
+        let resp3 = sub.send().promise.await.unwrap();
+        match resp3.get().unwrap().get_outcome().unwrap().which().unwrap() {
+            kaijutsu_client::control_capnp::bind_session_outcome::Bound(b) => {
+                let b = b.unwrap();
+                assert!(b.get_created(), "subagent bindSession must report created=true");
+                let label = b.get_label().unwrap().to_str().unwrap();
+                assert!(label.contains("Explore"), "subagent label must include --type: {label}");
+            }
+            kaijutsu_client::control_capnp::bind_session_outcome::Refused(e) => {
+                panic!("subagent bindSession with --type refused: {}", e.unwrap().to_str().unwrap());
+            }
+        }
+
+        // Revoking an enrolled Agent key's role to Unknown on an already-open
+        // Control channel must immediately fail subsequent listAsks and bindSession (#4/#12).
+        let auth = AuthDb::open(&rig.auth_path).unwrap();
+        assert!(auth.set_key_role(&fp, KeyRole::Unknown).unwrap());
+        drop(auth);
+
+        let mut after_demote = control.list_asks_request();
+        after_demote.get().init_filter();
+        assert!(
+            after_demote.send().promise.await.is_err(),
+            "open Control channel must refuse listAsks after key is reclassified to Unknown"
+        );
+        let mut bind_after = control.bind_session_request();
+        {
+            let mut b = bind_after.get().init_request();
+            b.set_agent("claude-code");
+            b.set_session_key("sess-after-demote");
+        }
+        let resp4 = bind_after.send().promise.await.unwrap();
+        assert!(
+            matches!(
+                resp4.get().unwrap().get_outcome().unwrap().which().unwrap(),
+                kaijutsu_client::control_capnp::bind_session_outcome::Refused(_)
+            ),
+            "open Control channel must refuse bindSession after key is reclassified to Unknown"
+        );
+    });
+}
+
+#[test]
+fn w2_ui_shell_execute_refuses_console_only_verbs_static_and_dynamic() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let root = rig.session(rig.root.clone()).await;
+        let root_ctx = rig.console;
+
+        // 1. Static planned `kj system quiesce` over UiKernel.shellExecute is refused
+        //    immediately with RefusalKind::Denied naming kaijutsu-console.
+        let err = root
+            .shell_execute("kj system quiesce", root_ctx, true)
+            .await
+            .expect_err("UiKernel.shellExecute must refuse kj system quiesce");
+        match err {
+            kaijutsu_client::RpcError::Refused(r) => {
+                assert_eq!(
+                    r.kind,
+                    kaijutsu_types::RefusalKind::Denied,
+                    "expected Denied, got {r:?}"
+                );
+                assert!(
+                    r.reason.contains("kaijutsu-console"),
+                    "expected kaijutsu-console in refusal: {r:?}"
+                );
+            }
+            other => panic!("expected typed Denied refusal, got {other:?}"),
+        }
+
+        // 2. Dynamic variable expansion (`CMD=quiesce; kj system $CMD`) over
+        //    UiKernel.shellExecute never executes `kj system quiesce` (held by
+        //    PreCall gate on the wire), and even inside a UI-restricted
+        //    `EmbeddedKaish` (past any PreCall gate) `Invocation.deny_console_only_verbs`
+        //    blocks it at runtime inside `KjDispatcher::dispatch`.
+        let wire_dyn = root
+            .shell_execute("CMD=quiesce; kj system $CMD", root_ctx, true)
+            .await;
+        assert!(
+            wire_dyn.is_err(),
+            "dynamic console-only verb over UiKernel.shellExecute must not run: {wire_dyn:?}"
+        );
+        let identity = kaijutsu_kernel::runtime::context_shell::ShellIdentity {
+            requester: rig.owner,
+            performer: rig.owner,
+            reviewer: None,
+            context: root_ctx,
+            session: kaijutsu_types::SessionId::new(),
+        };
+        let ui_shell = kaijutsu_kernel::runtime::embedded_kaish::EmbeddedKaish::for_context_ui_restricted(
+            &rig.server.kj_dispatcher,
+            "ui-restricted-test",
+            identity,
+            kaijutsu_kernel::runtime::context_shell::ShellPolicy::Internal,
+            kaijutsu_kernel::runtime::context_shell::ShellCwd::Context,
+            rig.server.kj_dispatcher.semantic_index(),
+            rig.server.kj_dispatcher.block_source(),
+        )
+        .await
+        .expect("build UI-restricted shell");
+        let exec = ui_shell
+            .execute_with_options("CMD=quiesce; kj system $CMD", Default::default())
+            .await
+            .expect("kaish runs script");
+        assert_ne!(
+            exec.code, 0,
+            "dynamic kj system quiesce inside UI-restricted shell must fail: {exec:?}"
+        );
+        assert!(
+            exec.err.contains("kaijutsu-console"),
+            "expected kaijutsu-console refusal in stderr, got: {:?}",
+            exec.err
+        );
+    });
+}
+
+#[test]
+fn w2_audio_read_config_refuses_symlinks() {
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let audio_principal = PrincipalId::new();
+        {
+            let db = rig.server.kernel_db.lock();
+            db.insert_character(&CharacterRow {
+                rc_dir: Some("musician".into()),
+                console_ctx: None,
+                mcp_hub_ctx: None,
+                principal_id: audio_principal,
+                name: "audio/symlink-rig".into(),
+                created_at: 0,
+                retired_at: None,
+                handoff_ctx: None,
+                root_ctx: None,
+                root: false,
+            })
+            .unwrap();
+        }
+        let (audio_key, _) = rig.key(audio_principal, KeyRole::Audio);
+        // Plant a symlink at an allowlisted audio path pointing at a non-audio file.
+        let midi_dir = rig.midi_root.join("devices");
+        std::fs::create_dir_all(&midi_dir).unwrap();
+        let rc_secret = rig.rc_root.join("secret.toml");
+        std::fs::create_dir_all(rc_secret.parent().unwrap()).unwrap();
+        std::fs::write(&rc_secret, "secret = true\n").unwrap();
+        std::os::unix::fs::symlink(&rc_secret, midi_dir.join("escape.toml")).unwrap();
+
+        let cfg = SshConfig {
+            host: rig.addr.ip().to_string(),
+            port: rig.addr.port(),
+            username: "audio-symlink".into(),
+            key_source: KeySource::InMemory(audio_key),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        };
+        let audio_client = kaijutsu_client::connect_ssh_audio(cfg).await.unwrap();
+        let (audio_handle, _) = audio_client.bind_audio().await.unwrap();
+
+        let err = audio_handle
+            .read_audio_config("/config/midi/devices/escape.toml")
+            .await
+            .expect_err("symlinked file at allowlisted audio config path must be refused");
+        assert!(
+            matches!(
+                err,
+                kaijutsu_client::RpcError::Vfs {
+                    kind: kaijutsu_types::VfsErrorKind::PermissionDenied,
+                    ..
+                }
+            ),
+            "expected PermissionDenied for symlink escape, got {err:?}"
+        );
     });
 }

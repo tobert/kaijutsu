@@ -25,14 +25,19 @@ use tokio::net::TcpListener;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 use kaijutsu_kernel::KernelMode;
-use kaijutsu_types::{PrincipalId, SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM};
+use kaijutsu_types::{
+    PrincipalId, SSH_AUDIO_SUBSYSTEM, SSH_CONSOLE_SUBSYSTEM, SSH_CONTROL_SUBSYSTEM,
+    SSH_KAISHD_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM,
+    SSH_UI_SUBSYSTEM, SSH_VIDEO_SUBSYSTEM, SSH_XR_SUBSYSTEM,
+};
+#[cfg(test)]
+use kaijutsu_types::SSH_RPC_SUBSYSTEM;
 
 use crate::auth_db::{AuthDb, KeyRole};
-use kaijutsu_types::SSH_KAISHD_SUBSYSTEM;
-use crate::kaijutsu_capnp;
-use crate::rpc::{ConnectionState, ServerRegistry, WorldImpl};
+// `SSH_KAISHD_SUBSYSTEM` imported above.
+use crate::{audio_capnp, console_capnp, control_capnp, ui_capnp, video_capnp};
+use crate::rpc::{ConnectionState, ServerRegistry};
 
-#[cfg(test)]
 mod xr;
 
 /// Source for the SSH host key.
@@ -514,6 +519,7 @@ fn spawn_signal_shutdown(kernel: std::sync::Weak<crate::rpc::SharedKernelState>)
         let Some(kernel) = kernel.upgrade() else { return; };
         log::info!("{name} received; settling accepted shell commands before exit");
         kernel.shutdown.cancel();
+        kernel.kernel.stop_beat_scheduler();
         let exit_code = match kernel.kernel.shutdown_runtime_worker().await {
             Ok(()) => 0,
             Err(error) => {
@@ -860,27 +866,71 @@ impl ConnectionHandler {
             counted: false,
         }
     }
+}
 
-    /// Spawn the Cap'n Proto RPC handler on a dedicated OS thread (capnp-rpc requires
-    /// a current-thread runtime + `LocalSet`). Returns `true` if spawned.
-    ///
-    /// `JoinHandle` is dropped because a wedged `current_thread` runtime cannot be
-    /// killed safely; panics are caught inside the thread so damage stays per-connection.
-    fn spawn_rpc_thread(&self, channel: Channel<Msg>, principal: PrincipalId) -> bool {
+/// Protocol v2 Cap'n Proto SSH subsystems dispatched on dedicated `LocalSet` threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcSubsystem {
+    Ui,
+    Console,
+    Control,
+    Audio,
+    Video,
+}
+
+impl RpcSubsystem {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ui => SSH_UI_SUBSYSTEM,
+            Self::Console => SSH_CONSOLE_SUBSYSTEM,
+            Self::Control => SSH_CONTROL_SUBSYSTEM,
+            Self::Audio => SSH_AUDIO_SUBSYSTEM,
+            Self::Video => SSH_VIDEO_SUBSYSTEM,
+        }
+    }
+
+    fn reader_options(self) -> capnp::message::ReaderOptions {
+        match self {
+            Self::Ui => kaijutsu_wire::ui_reader_options(),
+            Self::Console => kaijutsu_wire::console_reader_options(),
+            Self::Control => kaijutsu_wire::control_reader_options(),
+            Self::Audio => kaijutsu_wire::audio_reader_options(),
+            Self::Video => kaijutsu_wire::video_reader_options(),
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            SSH_UI_SUBSYSTEM => Some(Self::Ui),
+            SSH_CONSOLE_SUBSYSTEM => Some(Self::Console),
+            SSH_CONTROL_SUBSYSTEM => Some(Self::Control),
+            SSH_AUDIO_SUBSYSTEM => Some(Self::Audio),
+            SSH_VIDEO_SUBSYSTEM => Some(Self::Video),
+            _ => None,
+        }
+    }
+}
+
+impl ConnectionHandler {
+    /// Spawn a subsystem's Cap'n Proto RPC handler on a dedicated OS thread
+    /// (capnp-rpc requires a current-thread runtime + `LocalSet`).
+    fn spawn_subsystem_thread(
+        &self,
+        channel: Channel<Msg>,
+        principal: PrincipalId,
+        subsystem: RpcSubsystem,
+    ) -> bool {
         let stream = channel.into_stream();
         let registry = self.registry.clone();
         let key_fingerprint = self.key_fingerprint.clone();
         let short_id_for_thread = principal.short();
         let session_label = format!(
-            "kjutsu-rpc-{}-{:?}",
+            "kj-{}-{}-{:?}",
+            subsystem.as_str(),
             principal.short(),
             self.peer_addr.as_ref().map(|a| a.port()).unwrap_or(0),
         );
 
-        // rc lifecycles (context create/fork, etc.) run on this session thread
-        // and re-enter kaish deeply; the default 2 MiB stack is too small for
-        // that nesting. Reserve a generous (virtual, commit-on-use) stack — see
-        // `spawn_kaish_thread` and the beat-scheduler thread.
         if let Err(e) = kaijutsu_kernel::spawn_kaish_thread(session_label.clone(), move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -888,25 +938,18 @@ impl ConnectionHandler {
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    // Almost always fd exhaustion (EMFILE). A server that
-                    // cannot build a new connection's runtime refuses every
-                    // later client too, so exit and let the service manager
-                    // restart it with a clean fd table.
                     log::error!(
-                        "Failed to build tokio runtime for {}: {} — exiting so the \
-                         service manager restarts us with a clean file descriptor table",
-                        short_id_for_thread, e,
+                        "Failed to build tokio runtime for {} ({}): {} — exiting",
+                        short_id_for_thread, subsystem.as_str(), e,
                     );
                     std::process::exit(1);
                 }
             };
-            // Channel and task destructors may spawn cleanup work during unwind.
-            // Keep the runtime entered until the LocalSet has dropped.
             let _entered = rt.enter();
             let local = tokio::task::LocalSet::new();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 local.block_on(&rt, async move {
-                    run_rpc(stream, principal, key_fingerprint, registry).await;
+                    run_subsystem(stream, principal, key_fingerprint, registry, subsystem).await;
                 });
             }));
             if let Err(panic) = result {
@@ -914,7 +957,8 @@ impl ConnectionHandler {
                     .or_else(|| panic.downcast_ref::<String>().map(|s| s.as_str()))
                     .unwrap_or("<non-string panic payload>");
                 log::error!(
-                    "RPC thread for {} panicked: {}",
+                    "RPC thread ({}) for {} panicked: {}",
+                    subsystem.as_str(),
                     short_id_for_thread,
                     msg,
                 );
@@ -969,23 +1013,18 @@ pub const RPC_READER_TRAVERSAL_LIMIT_WORDS: usize =
 /// matching `kaijutsu-kaishd`.
 pub const RPC_READER_NESTING_LIMIT: i32 = kaijutsu_types::kaishd::READER_NESTING_LIMIT;
 
-/// Explicit Cap'n Proto `ReaderOptions` used by `kaijutsu-rpc`.
+/// Explicit Cap'n Proto `ReaderOptions` used by `kaijutsu-ui`.
 pub fn rpc_reader_options() -> capnp::message::ReaderOptions {
-    let mut opts = capnp::message::ReaderOptions::new();
-    opts.traversal_limit_in_words(Some(RPC_READER_TRAVERSAL_LIMIT_WORDS));
-    opts.nesting_limit(RPC_READER_NESTING_LIMIT);
-    opts
+    kaijutsu_wire::ui_reader_options()
 }
 
-async fn run_rpc(
+async fn run_subsystem(
     stream: russh::ChannelStream<Msg>,
     principal: PrincipalId,
     key_fingerprint: Option<String>,
     registry: Arc<ServerRegistry>,
+    subsystem: RpcSubsystem,
 ) {
-    // Stamp a liveness timestamp on every byte that moves in either
-    // direction, so the watchdog can tell a healthy long-lived session
-    // (traffic flowing) from a genuinely stalled one (open but silent).
     let last_activity = Rc::new(Cell::new(Instant::now()));
     let stream = ActivityStream::new(stream.compat(), last_activity.clone());
     let (reader, writer) = futures::AsyncReadExt::split(stream);
@@ -999,29 +1038,53 @@ async fn run_rpc(
     )));
     connection.borrow_mut().keyring = Some(registry.auth_db.clone());
     let session_id = connection.borrow().session_id;
-    // The kernel asks this session's key role when a held drift is answered, so
-    // a `kj ledger` run through any door here needs the user key as `decideAsk` does.
     let key_reader = crate::console_assist_wire::Reader::of(&connection.borrow());
     registry.kernel.kernel.register_session_user_key(session_id, Arc::new(move || key_reader.is_user_key()));
     if let Some(fp) = fingerprint_for_kernel {
         registry.kernel.kernel.register_session_key_fingerprint(session_id, fp);
     }
     let _forget = ForgetSessionKey { kernel: registry.kernel.kernel.clone(), session: session_id };
-    // Fired on slow-subscriber overflow so the client hits reconnect + full resync.
     let disconnect = connection.borrow().disconnect_token();
-    let world = WorldImpl::new(registry, connection);
-    let client: kaijutsu_capnp::world::Client = capnp_rpc::new_client(world);
+
+    let bootstrap_cap: capnp::capability::Client = match subsystem {
+        RpcSubsystem::Ui => {
+            let client: ui_capnp::ui_world::Client =
+                capnp_rpc::new_client(crate::rpc::UiWorldImpl::new(registry, connection));
+            client.client
+        }
+        RpcSubsystem::Console => {
+            let client: console_capnp::console_world::Client =
+                capnp_rpc::new_client(crate::rpc::ConsoleWorldImpl::new(registry, connection));
+            client.client
+        }
+        RpcSubsystem::Control => {
+            let client: control_capnp::control_world::Client =
+                capnp_rpc::new_client(crate::rpc::ControlWorldImpl::new(registry, connection));
+            client.client
+        }
+        RpcSubsystem::Audio => {
+            let client: audio_capnp::audio_world::Client =
+                capnp_rpc::new_client(crate::rpc::AudioWorldImpl::new(registry, connection));
+            client.client
+        }
+        RpcSubsystem::Video => {
+            let client: video_capnp::video_world::Client =
+                capnp_rpc::new_client(crate::rpc::VideoWorldImpl::new(registry, connection));
+            client.client
+        }
+    };
 
     let network = twoparty::VatNetwork::new(
         reader,
         writer,
         rpc_twoparty_capnp::Side::Server,
-        rpc_reader_options(),
+        subsystem.reader_options(),
     );
-    let rpc_system = RpcSystem::new(Box::new(network), Some(client.clone().client));
+    let rpc_system = RpcSystem::new(Box::new(network), Some(bootstrap_cap));
 
     log::info!(
-        "RPC session started for {} session={}",
+        "RPC session ({}) started for {} session={}",
+        subsystem.as_str(),
         principal.short(),
         session_id.short(),
     );
@@ -1190,12 +1253,90 @@ async fn binding_is_current(
     matches!(binding, Ok(Ok(Some(current))) if current == (principal, role))
 }
 
+/// Pure role-level subsystem check. Live identity checks (`is_live_person`,
+/// enrollment lookup, `audio/<host>`) run additionally in `subsystem_request`.
 fn admits_subsystem(role: KeyRole, name: &str) -> bool {
-    match role {
-        KeyRole::Kaishd => name == SSH_KAISHD_SUBSYSTEM,
-        KeyRole::User | KeyRole::SpecializedMcp | KeyRole::Unknown => {
-            matches!(name, SSH_RPC_SUBSYSTEM | SSH_SFTP_SUBSYSTEM | SSH_SHARE_SUBSYSTEM)
+    match name {
+        SSH_KAISHD_SUBSYSTEM => role == KeyRole::Kaishd,
+        SSH_CONSOLE_SUBSYSTEM => role == KeyRole::User,
+        SSH_CONTROL_SUBSYSTEM => matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Device),
+        SSH_AUDIO_SUBSYSTEM => role == KeyRole::Audio,
+        SSH_VIDEO_SUBSYSTEM => matches!(role, KeyRole::Video | KeyRole::User),
+        SSH_XR_SUBSYSTEM => matches!(role, KeyRole::Device | KeyRole::User),
+        SSH_UI_SUBSYSTEM => matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Device | KeyRole::Unknown),
+        SSH_SFTP_SUBSYSTEM | SSH_SHARE_SUBSYSTEM => matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Unknown),
+        // Legacy `kaijutsu-rpc` and all unknown/exec names are refused outright.
+        _ => false,
+    }
+}
+
+/// Live `auth.db` + `kernel.db` handshake gate run on every `subsystem_request`
+/// before any Cap'n Proto bytes are parsed.
+async fn verify_live_subsystem_access(
+    auth_db: &Arc<Mutex<AuthDb>>,
+    kernel_db: &Arc<Mutex<kaijutsu_kernel::kernel_db::KernelDb>>,
+    fingerprint: &str,
+    principal: PrincipalId,
+    role: KeyRole,
+    name: &str,
+) -> bool {
+    if !binding_is_current(auth_db, fingerprint, principal, role).await {
+        return false;
+    }
+    match name {
+        SSH_CONSOLE_SUBSYSTEM => {
+            if role != KeyRole::User {
+                return false;
+            }
+            let db = kernel_db.clone();
+            tokio::task::spawn_blocking(move || db.lock().is_live_person(principal))
+                .await
+                .is_ok_and(|res| matches!(res, Ok(true)))
         }
+        SSH_CONTROL_SUBSYSTEM => {
+            if role == KeyRole::User {
+                return true;
+            }
+            if !matches!(role, KeyRole::Agent | KeyRole::Device) {
+                return false;
+            }
+            let db = auth_db.clone();
+            let fp = fingerprint.to_owned();
+            tokio::task::spawn_blocking(move || db.lock().enrolled_owner(&fp, principal))
+                .await
+                .is_ok_and(|res| matches!(res, Ok(Some(_))))
+        }
+        SSH_AUDIO_SUBSYSTEM => {
+            if !matches!(role, KeyRole::Audio | KeyRole::User) {
+                return false;
+            }
+            let db = kernel_db.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::rpc_admission::is_live_audio_node_principal(&db, principal)
+            })
+            .await
+            .unwrap_or(false)
+        }
+        SSH_VIDEO_SUBSYSTEM => matches!(role, KeyRole::Video | KeyRole::User),
+        SSH_XR_SUBSYSTEM => {
+            if role == KeyRole::User {
+                return true;
+            }
+            if role != KeyRole::Device {
+                return false;
+            }
+            let db = auth_db.clone();
+            let fp = fingerprint.to_owned();
+            tokio::task::spawn_blocking(move || db.lock().enrolled_owner(&fp, principal))
+                .await
+                .is_ok_and(|res| matches!(res, Ok(Some(_))))
+        }
+        SSH_UI_SUBSYSTEM => matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Device | KeyRole::Unknown),
+        SSH_KAISHD_SUBSYSTEM => role == KeyRole::Kaishd,
+        SSH_SFTP_SUBSYSTEM | SSH_SHARE_SUBSYSTEM => {
+            matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Unknown)
+        }
+        _ => false,
     }
 }
 
@@ -1284,9 +1425,14 @@ impl server::Handler for ConnectionHandler {
         // Every exit path must ack with channel_success or channel_failure:
         // the client requests with want_reply, so a silent return hangs it.
         let (principal, role, fingerprint) = match (self.identity, self.key_fingerprint.clone()) {
-            (Some((id, role)), Some(fp)) if admits_subsystem(role, name) => (id, role, fp),
+            (Some((id, role)), Some(fp))
+                if admits_subsystem(role, name)
+                    || (name == SSH_AUDIO_SUBSYSTEM && role == KeyRole::User) =>
+            {
+                (id, role, fp)
+            }
             #[cfg(test)]
-            (Some((id, role)), Some(fp)) if name == kaijutsu_types::SSH_XR_SUBSYSTEM
+            (Some((id, role)), Some(fp)) if name == SSH_XR_SUBSYSTEM
                 && self.xr.as_ref().is_some_and(|xr| xr.matches(id, role, &fp)) => (id, role, fp),
             _ => {
                 log::warn!(
@@ -1314,21 +1460,54 @@ impl server::Handler for ConnectionHandler {
             }
         };
 
-        // A revoked or reclassified key must reconnect before opening new services.
-        if !binding_is_current(&self.auth_db, &fingerprint, principal, role).await {
-            log::warn!("Refusing subsystem {name}: could not confirm binding for {fingerprint}");
+        // Re-read auth.db (and kernel.db for live root person / live audio/<host>)
+        // on every subsystem request before parsing any Cap'n Proto message.
+        #[cfg(test)]
+        let xr_rehearsal_match = name == SSH_XR_SUBSYSTEM
+            && self.xr.as_ref().is_some_and(|xr| xr.matches(principal, role, &fingerprint));
+        #[cfg(not(test))]
+        let xr_rehearsal_match = false;
+        let allowed = if xr_rehearsal_match {
+            binding_is_current(&self.auth_db, &fingerprint, principal, role).await
+        } else {
+            verify_live_subsystem_access(
+                &self.auth_db,
+                &self.registry.kernel.kernel_db,
+                &fingerprint,
+                principal,
+                role,
+                name,
+            )
+            .await
+        };
+        if !allowed {
+            log::warn!("Refusing subsystem {name} for {} ({role:?}): live admission failed", principal.short());
             session.channel_failure(channel)?;
             return session.close(channel);
         }
 
         match name {
-            #[cfg(test)]
-            kaijutsu_types::SSH_XR_SUBSYSTEM => {
-                if self.xr.as_ref().is_some_and(|xr| xr.accept(chan, self.auth_db.clone())) {
-                    return session.channel_success(channel);
+            SSH_XR_SUBSYSTEM => {
+                #[cfg(test)]
+                if xr_rehearsal_match {
+                    if self.xr.as_ref().is_some_and(|xr| xr.accept(chan, self.auth_db.clone())) {
+                        return session.channel_success(channel);
+                    }
+                    session.channel_failure(channel)?;
+                    return session.close(channel);
                 }
-                session.channel_failure(channel)?;
-                session.close(channel)
+                if xr::spawn_xr_session_thread(
+                    chan,
+                    principal,
+                    role,
+                    fingerprint,
+                    self.registry.clone(),
+                ) {
+                    session.channel_success(channel)?;
+                } else {
+                    session.channel_failure(channel)?;
+                }
+                Ok(())
             }
             SSH_KAISHD_SUBSYSTEM => {
                 if crate::kaishd::spawn_session_thread(
@@ -1344,17 +1523,17 @@ impl server::Handler for ConnectionHandler {
                 }
                 Ok(())
             }
-            SSH_RPC_SUBSYSTEM => {
+            subsystem_name if RpcSubsystem::from_name(subsystem_name).is_some() => {
+                let subsystem = RpcSubsystem::from_name(subsystem_name).unwrap();
                 log::debug!(
                     "Binding channel {} to {} for {}",
                     channel,
-                    SSH_RPC_SUBSYSTEM,
+                    subsystem.as_str(),
                     principal.short(),
                 );
-                if self.spawn_rpc_thread(chan, principal) {
+                if self.spawn_subsystem_thread(chan, principal, subsystem) {
                     session.channel_success(channel)?;
                 } else {
-                    // Spawn failed; `chan` was consumed, drop closes it.
                     session.channel_failure(channel)?;
                 }
                 Ok(())
@@ -1535,15 +1714,171 @@ mod tests {
 
     #[test]
     fn kaishd_subsystem_is_exclusive_in_both_directions() {
-        for role in [KeyRole::User, KeyRole::SpecializedMcp, KeyRole::Unknown, KeyRole::Kaishd] {
+        for role in [
+            KeyRole::User,
+            KeyRole::Agent,
+            KeyRole::Device,
+            KeyRole::Audio,
+            KeyRole::Video,
+            KeyRole::Unknown,
+            KeyRole::Kaishd,
+        ] {
             assert_eq!(admits_subsystem(role, SSH_KAISHD_SUBSYSTEM), role == KeyRole::Kaishd);
-            for name in [SSH_RPC_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM] {
-                assert_eq!(admits_subsystem(role, name), role != KeyRole::Kaishd, "{role:?}: {name}");
-            }
-            assert!(!admits_subsystem(role, kaijutsu_types::SSH_XR_SUBSYSTEM));
+            assert!(!admits_subsystem(role, SSH_RPC_SUBSYSTEM));
             assert!(!admits_subsystem(role, "exec"));
             assert!(!admits_subsystem(role, "kaijutsu-kaishd-extra"));
         }
+    }
+
+    /// Wave 2 SSH handshake subsystem gating contract across all 7 roles.
+    #[test]
+    fn wave2_subsystem_handshake_gating() {
+        for role in [
+            KeyRole::User,
+            KeyRole::Agent,
+            KeyRole::Device,
+            KeyRole::Audio,
+            KeyRole::Video,
+            KeyRole::Unknown,
+            KeyRole::Kaishd,
+        ] {
+            assert_eq!(
+                admits_subsystem(role, SSH_CONSOLE_SUBSYSTEM),
+                role == KeyRole::User,
+                "kaijutsu-console for {role:?}"
+            );
+            assert_eq!(
+                admits_subsystem(role, SSH_CONTROL_SUBSYSTEM),
+                matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Device),
+                "kaijutsu-control for {role:?}"
+            );
+            assert_eq!(
+                admits_subsystem(role, SSH_AUDIO_SUBSYSTEM),
+                role == KeyRole::Audio,
+                "kaijutsu-audio pure role for {role:?}"
+            );
+            assert_eq!(
+                admits_subsystem(role, SSH_VIDEO_SUBSYSTEM),
+                matches!(role, KeyRole::Video | KeyRole::User),
+                "kaijutsu-video for {role:?}"
+            );
+            assert_eq!(
+                admits_subsystem(role, SSH_XR_SUBSYSTEM),
+                matches!(role, KeyRole::Device | KeyRole::User),
+                "kaijutsu-xr for {role:?}"
+            );
+            assert_eq!(
+                admits_subsystem(role, SSH_UI_SUBSYSTEM),
+                matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Device | KeyRole::Unknown),
+                "kaijutsu-ui for {role:?}"
+            );
+            assert!(
+                !admits_subsystem(role, SSH_RPC_SUBSYSTEM),
+                "legacy kaijutsu-rpc must be refused for {role:?}"
+            );
+        }
+    }
+
+    /// Wave 2 live handshake checks reading real `auth.db` and `kernel.db`.
+    #[tokio::test]
+    async fn wave2_live_subsystem_handshake_reads_auth_and_kernel_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(Mutex::new(AuthDb::temporary().unwrap()));
+        let kdb = Arc::new(Mutex::new(
+            kaijutsu_kernel::kernel_db::KernelDb::open(dir.path().join("kernel.db")).unwrap(),
+        ));
+        let make_key = || {
+            PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone()
+        };
+        let fp = |k: &russh::keys::PublicKey| k.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+
+        let person = PrincipalId::new();
+        let non_root_user = PrincipalId::new();
+        let enrolled_agent = PrincipalId::new();
+        let unenrolled_agent = PrincipalId::new();
+        let enrolled_device = PrincipalId::new();
+        let unenrolled_device = PrincipalId::new();
+        let audio_rig = PrincipalId::new();
+        let audio_user_host = PrincipalId::new();
+        let video_rig = PrincipalId::new();
+
+        {
+            let db = kdb.lock();
+            for (pid, name, root) in [
+                (person, "amy", true),
+                (non_root_user, "helper", false),
+                (audio_rig, "audio/rig", false),
+                (audio_user_host, "audio/studio", false),
+            ] {
+                db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
+                    principal_id: pid,
+                    name: name.to_string(),
+                    rc_dir: None,
+                    root_ctx: None,
+                    console_ctx: None,
+                    mcp_hub_ctx: None,
+                    handoff_ctx: None,
+                    created_at: 0,
+                    retired_at: None,
+                    root,
+                })
+                .unwrap();
+            }
+        }
+
+        let [k_person, k_non_root, k_ea, k_ua, k_ed, k_ud, k_audio, k_audio_user, k_video] =
+            std::array::from_fn(|_| make_key());
+        {
+            let a = auth.lock();
+            a.add_key_with_role(person, &k_person, None, KeyRole::User).unwrap();
+            a.add_key_with_role(non_root_user, &k_non_root, None, KeyRole::User).unwrap();
+            a.add_key_with_role(enrolled_agent, &k_ea, None, KeyRole::Agent).unwrap();
+            a.enroll_agent_key(&fp(&k_ea), person).unwrap();
+            a.add_key_with_role(unenrolled_agent, &k_ua, None, KeyRole::Agent).unwrap();
+            a.add_key_with_role(enrolled_device, &k_ed, None, KeyRole::Device).unwrap();
+            a.enroll_agent_key(&fp(&k_ed), person).unwrap();
+            a.add_key_with_role(unenrolled_device, &k_ud, None, KeyRole::Device).unwrap();
+            a.add_key_with_role(audio_rig, &k_audio, None, KeyRole::Audio).unwrap();
+            a.add_key_with_role(audio_user_host, &k_audio_user, None, KeyRole::User).unwrap();
+            a.add_key_with_role(video_rig, &k_video, None, KeyRole::Video).unwrap();
+        }
+
+        // kaijutsu-console: live User AND live root person only.
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_person), person, KeyRole::User, SSH_CONSOLE_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_non_root), non_root_user, KeyRole::User, SSH_CONSOLE_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ea), enrolled_agent, KeyRole::Agent, SSH_CONSOLE_SUBSYSTEM).await);
+
+        // kaijutsu-control: live User, enrolled Agent, or enrolled Device.
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_person), person, KeyRole::User, SSH_CONTROL_SUBSYSTEM).await);
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_ea), enrolled_agent, KeyRole::Agent, SSH_CONTROL_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ua), unenrolled_agent, KeyRole::Agent, SSH_CONTROL_SUBSYSTEM).await);
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_ed), enrolled_device, KeyRole::Device, SSH_CONTROL_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ud), unenrolled_device, KeyRole::Device, SSH_CONTROL_SUBSYSTEM).await);
+
+        // kaijutsu-audio: live Audio OR User matching live audio/<host>.
+        let non_audio_rig = PrincipalId::new();
+        let k_bad_audio = make_key();
+        auth.lock()
+            .add_key_with_role(non_audio_rig, &k_bad_audio, None, KeyRole::Audio)
+            .unwrap();
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_audio), audio_rig, KeyRole::Audio, SSH_AUDIO_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_bad_audio), non_audio_rig, KeyRole::Audio, SSH_AUDIO_SUBSYSTEM).await);
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_audio_user), audio_user_host, KeyRole::User, SSH_AUDIO_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_person), person, KeyRole::User, SSH_AUDIO_SUBSYSTEM).await);
+
+        // kaijutsu-video: Video or User.
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_video), video_rig, KeyRole::Video, SSH_VIDEO_SUBSYSTEM).await);
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_person), person, KeyRole::User, SSH_VIDEO_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ea), enrolled_agent, KeyRole::Agent, SSH_VIDEO_SUBSYSTEM).await);
+
+        // kaijutsu-xr: enrolled Device or User (unenrolled Device refused).
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_ed), enrolled_device, KeyRole::Device, SSH_XR_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ud), unenrolled_device, KeyRole::Device, SSH_XR_SUBSYSTEM).await);
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_person), person, KeyRole::User, SSH_XR_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ea), enrolled_agent, KeyRole::Agent, SSH_XR_SUBSYSTEM).await);
     }
 
     #[test]

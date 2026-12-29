@@ -108,6 +108,10 @@ pub enum CaptureError {
     /// Window bounds are inverted.
     #[error("capture window is inverted: start {start} > end {end}")]
     InvertedWindow { start: u64, end: u64 },
+    /// A nanosecond timestamp exceeds signed 64-bit range and cannot be
+    /// converted safely into timeline deltas.
+    #[error("capture timestamp '{field}' ({value} ns) exceeds i64::MAX")]
+    TimestampOutOfRange { field: &'static str, value: u64 },
 }
 
 impl CaptureBatch {
@@ -121,6 +125,26 @@ impl CaptureBatch {
         let batch: CaptureBatch = serde_json::from_slice(bytes)?;
         if batch.v != MIDI_CAPTURE_VERSION {
             return Err(CaptureError::UnknownVersion(batch.v));
+        }
+        if i64::try_from(batch.window_start_ns).is_err() {
+            return Err(CaptureError::TimestampOutOfRange {
+                field: "window_start_ns",
+                value: batch.window_start_ns,
+            });
+        }
+        if i64::try_from(batch.window_end_ns).is_err() {
+            return Err(CaptureError::TimestampOutOfRange {
+                field: "window_end_ns",
+                value: batch.window_end_ns,
+            });
+        }
+        for ev in &batch.events {
+            if i64::try_from(ev.epoch_ns).is_err() {
+                return Err(CaptureError::TimestampOutOfRange {
+                    field: "event.epoch_ns",
+                    value: ev.epoch_ns,
+                });
+            }
         }
         if batch.window_start_ns > batch.window_end_ns {
             return Err(CaptureError::InvertedWindow {
@@ -600,6 +624,41 @@ mod tests {
         assert!(matches!(
             CaptureBatch::parse(&bytes),
             Err(CaptureError::InvertedWindow { .. })
+        ));
+
+        // Timestamps exceeding i64::MAX are rejected so signed delta math cannot overflow.
+        let mut huge_start = batch.clone();
+        huge_start.window_start_ns = (i64::MAX as u64) + 1;
+        huge_start.window_end_ns = (i64::MAX as u64) + 2;
+        let bytes = huge_start.to_json_bytes().expect("serialize");
+        assert!(matches!(
+            CaptureBatch::parse(&bytes),
+            Err(CaptureError::TimestampOutOfRange {
+                field: "window_start_ns",
+                ..
+            })
+        ));
+
+        let mut huge_end = batch.clone();
+        huge_end.window_end_ns = (i64::MAX as u64) + 1;
+        let bytes = huge_end.to_json_bytes().expect("serialize");
+        assert!(matches!(
+            CaptureBatch::parse(&bytes),
+            Err(CaptureError::TimestampOutOfRange {
+                field: "window_end_ns",
+                ..
+            })
+        ));
+
+        let mut huge_event = batch.clone();
+        huge_event.events[0].epoch_ns = u64::MAX;
+        let bytes = huge_event.to_json_bytes().expect("serialize");
+        assert!(matches!(
+            CaptureBatch::parse(&bytes),
+            Err(CaptureError::TimestampOutOfRange {
+                field: "event.epoch_ns",
+                ..
+            })
         ));
     }
 

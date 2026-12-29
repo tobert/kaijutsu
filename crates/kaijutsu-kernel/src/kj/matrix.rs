@@ -770,7 +770,6 @@ pub(crate) const VERB_MATRIX: &[VerbSpec] = &[
     v!("xr calm",        Write, OwnContext, OPEN, Open, GF::None),
     v!("xr choices",     Write, OwnContext, OPEN, Open, GF::None),
     v!("xr dist",        Write, OwnContext, OPEN, Open, GF::None),
-    v!("xr mic",         Write, OwnContext, OPEN, Open, GF::None),
     v!("xr part",        Write, OwnContext, OPEN, Open, GF::None),
     v!("xr quit",        Write, OwnContext, OPEN, Open, GF::None),
     v!("xr react",       Write, OwnContext, OPEN, Open, GF::None),

@@ -25,12 +25,18 @@ pub struct AuthDb {
 /// `kj` verb, so a session cannot promote its own key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRole {
-    /// A person's own key; may drive console assist.
+    /// A person's own key; may drive console assist and open `kaijutsu-console`.
     User,
-    /// A key handed to a bridge or tool (an MCP seat) for one purpose.
-    SpecializedMcp,
-    /// Execution provider. May open only the kaijutsu-kaishd subsystem.
+    /// A key handed to an agent bridge or MCP seat (replaces `specialized_mcp`).
+    Agent,
+    /// Execution provider. May open only the `kaijutsu-kaishd` subsystem.
     Kaishd,
+    /// Enrolled headset or control-surface device key (`kaijutsu-xr` / `kaijutsu-control`).
+    Device,
+    /// Audio rig daemon key (`kaijutsu-audio`).
+    Audio,
+    /// Video rig daemon key (`kaijutsu-video`, reserved).
+    Video,
     /// Not classified. Every key bound without a role, and every key after a
     /// rebind, is this.
     Unknown,
@@ -40,18 +46,25 @@ impl KeyRole {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
+            Self::Agent => "agent",
             Self::Kaishd => "kaishd",
-            Self::SpecializedMcp => "specialized_mcp",
+            Self::Device => "device",
+            Self::Audio => "audio",
+            Self::Video => "video",
             Self::Unknown => "unknown",
         }
     }
 
-    /// Parses the stored spelling and the CLI's `specialized-mcp`.
+    /// Parses the stored Wave 2 role spelling. Legacy `specialized_mcp` is
+    /// migrated in place by [`AuthDb::open`] and rejected here.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "user" => Some(Self::User),
+            "agent" => Some(Self::Agent),
             "kaishd" => Some(Self::Kaishd),
-            "specialized_mcp" | "specialized-mcp" => Some(Self::SpecializedMcp),
+            "device" => Some(Self::Device),
+            "audio" => Some(Self::Audio),
+            "video" => Some(Self::Video),
             "unknown" => Some(Self::Unknown),
             _ => None,
         }
@@ -79,6 +92,8 @@ pub enum EnrollRefusal {
     /// A `user` key is a person's own; it has no use for an agent enrollment.
     UserKey,
     KaishdKey,
+    /// An `audio` or `video` rig key cannot be enrolled as an agent or device.
+    RigKey(KeyRole),
     /// The key is already enrolled, for this owner or another. Revoke first.
     AlreadyEnrolled(PrincipalId),
 }
@@ -88,7 +103,8 @@ impl std::fmt::Display for EnrollRefusal {
         match self {
             Self::NoSuchKey => f.write_str("no key has that fingerprint"),
             Self::KaishdKey => f.write_str("a kaishd key can register an execution provider only"),
-            Self::UserKey => f.write_str("the key has role user, a person's own key; an agent enrollment is for an agent's key"),
+            Self::UserKey => f.write_str("the key has role user, a person's own key; an agent enrollment is for an agent or device key"),
+            Self::RigKey(role) => write!(f, "a {} key cannot be enrolled as an agent or device", role.as_str()),
             Self::AlreadyEnrolled(owner) => write!(f, "the key is already enrolled to {}; revoke it first", owner.short()),
         }
     }
@@ -122,7 +138,7 @@ CREATE TABLE IF NOT EXISTS credentials (
     comment TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     last_used_at INTEGER,
-    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))
+    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'agent', 'kaishd', 'device', 'audio', 'video', 'unknown'))
 );
 
 -- An agent key an operator has deliberately tied to the person it works for.
@@ -197,6 +213,109 @@ impl AuthDb {
         )))
     }
 
+    /// Migrate a pre-Wave-2 `auth.db` in place: `specialized_mcp` -> `agent`
+    /// and expand `credentials.role` CHECK to Wave 2 roles.
+    ///
+    /// `PRAGMA foreign_keys = OFF` MUST run outside a transaction in SQLite;
+    /// otherwise `DROP TABLE credentials` triggers `ON DELETE CASCADE` and
+    /// wipes `agent_enrollments`. After commit we re-enable foreign keys and
+    /// assert `PRAGMA foreign_key_check` is clean.
+    fn migrate_wave2_if_needed(conn: &Connection, path: &Path) -> Result<(), OpenError> {
+        let Some(sql) = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'credentials'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let needs_migration = sql.contains("'specialized_mcp'")
+            || !sql.contains("'agent'")
+            || !sql.contains("'device'")
+            || !sql.contains("'audio'")
+            || !sql.contains("'video'");
+        if !needs_migration {
+            return Ok(());
+        }
+
+        // Disable foreign keys OUTSIDE any transaction so DROP TABLE does not
+        // cascade-delete `agent_enrollments`.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let fk_state: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        if fk_state != 0 {
+            return Err(OpenError::OldShape(format!(
+                "refusing Wave 2 auth.db migration on {}: could not disable foreign_keys outside transaction",
+                path.display()
+            )));
+        }
+
+        let migration_result = (|| -> Result<(), OpenError> {
+            let has_enrollments: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_enrollments')",
+                [],
+                |r| r.get(0),
+            )?;
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let step = (|| -> Result<(), OpenError> {
+                conn.execute_batch(
+                    "CREATE TABLE credentials_v2 (
+                        fingerprint TEXT NOT NULL PRIMARY KEY,
+                        principal_id BLOB NOT NULL,
+                        kind TEXT NOT NULL DEFAULT 'ssh_key',
+                        key_type TEXT NOT NULL,
+                        key_blob BLOB NOT NULL,
+                        comment TEXT,
+                        created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                        last_used_at INTEGER,
+                        role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'agent', 'kaishd', 'device', 'audio', 'video', 'unknown'))
+                    );
+                    INSERT INTO credentials_v2 (fingerprint, principal_id, kind, key_type, key_blob, comment, created_at, last_used_at, role)
+                    SELECT fingerprint, principal_id, kind, key_type, key_blob, comment, created_at, last_used_at,
+                           CASE WHEN role = 'specialized_mcp' THEN 'agent' ELSE role END
+                    FROM credentials;
+                    DROP TABLE credentials;
+                    ALTER TABLE credentials_v2 RENAME TO credentials;",
+                )?;
+                if has_enrollments {
+                    conn.execute_batch(
+                        "UPDATE agent_enrollments SET enrolled_role = 'agent' WHERE enrolled_role = 'specialized_mcp';",
+                    )?;
+                }
+                // Validate foreign-key integrity BEFORE committing so any
+                // orphan row rolls back cleanly instead of persisting.
+                let fk_violations: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_foreign_key_check",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if fk_violations != 0 {
+                    return Err(OpenError::OldShape(format!(
+                        "Wave 2 auth.db migration on {} found {fk_violations} foreign key violation(s); rolled back",
+                        path.display()
+                    )));
+                }
+                Ok(())
+            })();
+            if let Err(err) = step {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+            if let Err(err) = conn.execute_batch("COMMIT;") {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err.into());
+            }
+            Ok(())
+        })();
+
+        // Always restore foreign_keys enforcement regardless of outcome.
+        let restore_fk = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        migration_result?;
+        restore_fk?;
+        Ok(())
+    }
+
     /// Open or create an auth database at the given path.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, OpenError> {
         if let Some(parent) = path.as_ref().parent() {
@@ -210,6 +329,7 @@ impl AuthDb {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         Self::refuse_old_shape(&conn, path)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+        Self::migrate_wave2_if_needed(&conn, path)?;
         Self::init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
@@ -515,6 +635,9 @@ impl AuthDb {
         if role == KeyRole::Kaishd {
             return Err(EnrollRefusal::KaishdKey.into());
         }
+        if matches!(role, KeyRole::Audio | KeyRole::Video) {
+            return Err(EnrollRefusal::RigKey(role).into());
+        }
         if let Some(existing) = self.agent_enrollment(fingerprint)? {
             return Err(EnrollRefusal::AlreadyEnrolled(existing.owner_principal).into());
         }
@@ -553,7 +676,7 @@ impl AuthDb {
     /// `None` for every other case.
     pub fn enrolled_owner(&self, fingerprint: &str, principal: PrincipalId) -> SqliteResult<Option<PrincipalId>> {
         let mut stmt = self.conn.prepare(
-            "SELECT e.owner_principal, e.agent_principal, c.principal_id, e.enrolled_role = c.role AND c.role IN ('unknown', 'specialized_mcp')
+            "SELECT e.owner_principal, e.agent_principal, c.principal_id, e.enrolled_role = c.role AND c.role IN ('unknown', 'agent', 'device')
              FROM agent_enrollments e JOIN credentials c ON c.fingerprint = e.fingerprint
              WHERE e.fingerprint = ?1",
         )?;
@@ -575,7 +698,7 @@ impl AuthDb {
             "SELECT EXISTS (
                  SELECT 1 FROM agent_enrollments e JOIN credentials c ON c.fingerprint = e.fingerprint
                  WHERE e.agent_principal = ?1 AND e.owner_principal = ?2 AND c.principal_id = ?1
-                   AND e.enrolled_role = c.role AND c.role IN ('unknown', 'specialized_mcp'))",
+                   AND e.enrolled_role = c.role AND c.role IN ('unknown', 'agent', 'device'))",
             params![agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
             |row| row.get(0),
         )
@@ -799,7 +922,7 @@ mod tests {
         SCHEMA.replace(part, "")
     }
 
-    const ROLE_COLUMN: &str = ",\n    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))";
+    const ROLE_COLUMN: &str = ",\n    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'agent', 'kaishd', 'device', 'audio', 'video', 'unknown'))";
     const ENROLLED_ROLE_COLUMN: &str = ",\n    enrolled_role TEXT NOT NULL DEFAULT ''";
 
     #[test]
@@ -862,7 +985,7 @@ mod tests {
             "{}{}; {};",
             without(ROLE_COLUMN).replace(ENROLLED_ROLE_COLUMN, ""),
             "ALTER TABLE credentials ADD COLUMN role TEXT NOT NULL DEFAULT 'unknown' \
-             CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))",
+             CHECK (role IN ('user', 'agent', 'kaishd', 'device', 'audio', 'video', 'unknown'))",
             "ALTER TABLE agent_enrollments ADD COLUMN enrolled_role TEXT NOT NULL DEFAULT ''",
         );
         for schema in [SCHEMA.to_string(), added] {
@@ -874,7 +997,7 @@ mod tests {
             {
                 let db = AuthDb::open(&path).unwrap();
                 db.add_key_with_role(amy, &user, Some("amy@host"), KeyRole::User).unwrap();
-                db.add_key_with_role(model, &agent, None, KeyRole::SpecializedMcp).unwrap();
+                db.add_key_with_role(model, &agent, None, KeyRole::Agent).unwrap();
                 db.add_key_with_role(host, &daemon, None, KeyRole::Kaishd).unwrap();
                 db.enroll_agent_key(&fp(&agent), amy).unwrap();
                 db.update_last_used(&fp(&user)).unwrap();
@@ -882,7 +1005,7 @@ mod tests {
             let before = rows(&path);
             let db = AuthDb::open(&path).unwrap();
             for (key, principal, role) in
-                [(&user, amy, KeyRole::User), (&agent, model, KeyRole::SpecializedMcp), (&daemon, host, KeyRole::Kaishd)]
+                [(&user, amy, KeyRole::User), (&agent, model, KeyRole::Agent), (&daemon, host, KeyRole::Kaishd)]
             {
                 assert_eq!(db.authenticate_with_role(&fp(key)).unwrap(), Some((principal, role)));
             }
@@ -981,7 +1104,7 @@ mod tests {
         // The same role again changes nothing.
         db.set_key_role(&fp(&key), KeyRole::Unknown).unwrap();
         assert_eq!(live(&db), (Some(owner), true));
-        for role in [KeyRole::SpecializedMcp, KeyRole::User, KeyRole::Unknown] {
+        for role in [KeyRole::Agent, KeyRole::Device, KeyRole::User, KeyRole::Unknown] {
             db.set_key_role(&fp(&key), role).unwrap();
             assert_eq!(live(&db), (None, false), "a change to {role:?} left the enrollment live");
             assert_eq!(db.agent_enrollment(&fp(&key)).unwrap(), None, "the row stays after a change to {role:?}");
@@ -992,7 +1115,7 @@ mod tests {
             }
         }
         // An older binary changes the role without knowing the enrollment row.
-        for role in ["user", "specialized_mcp"] {
+        for role in ["user", "agent"] {
             db.conn.execute("UPDATE credentials SET role = ?2 WHERE fingerprint = ?1", params![fp(&key), role]).unwrap();
             assert_eq!(live(&db), (None, false), "an older binary's change to {role} left the row live");
         }
@@ -1014,8 +1137,8 @@ mod tests {
         assert!(db.set_key_role(&fp(&a), KeyRole::User).unwrap());
         assert_eq!(db.role_for(&fp(&a)).unwrap(), Some((principal, KeyRole::User)));
         assert_eq!(db.role_for(&fp(&b)).unwrap(), Some((principal, KeyRole::Unknown)));
-        assert!(db.set_key_role(&fp(&a), KeyRole::SpecializedMcp).unwrap());
-        assert_eq!(db.role_for(&fp(&a)).unwrap(), Some((principal, KeyRole::SpecializedMcp)));
+        assert!(db.set_key_role(&fp(&a), KeyRole::Agent).unwrap());
+        assert_eq!(db.role_for(&fp(&a)).unwrap(), Some((principal, KeyRole::Agent)));
         assert!(!db.set_key_role("SHA256:nobody", KeyRole::User).unwrap(), "an unbound key has no role to set");
         assert_eq!(db.role_for("SHA256:nobody").unwrap(), None);
         // `authenticate` keeps answering with the principal alone.
@@ -1120,8 +1243,8 @@ mod tests {
         let db = AuthDb::temporary().unwrap();
         let (key, first, second) = (make_test_key(), PrincipalId::new(), PrincipalId::new());
         db.add_key_with_role(first, &key, None, KeyRole::User).unwrap();
-        db.rebind_key_with_role(second, &key, None, KeyRole::SpecializedMcp).unwrap();
-        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((second, KeyRole::SpecializedMcp)));
+        db.rebind_key_with_role(second, &key, None, KeyRole::Agent).unwrap();
+        assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((second, KeyRole::Agent)));
         // Without a role the rebind resets it, as `rebind_key` always has.
         db.rebind_key(first, &key, None).unwrap();
         assert_eq!(db.role_for(&fp(&key)).unwrap(), Some((first, KeyRole::Unknown)));
@@ -1161,10 +1284,11 @@ mod tests {
 
     #[test]
     fn key_role_spellings_round_trip() {
-        for role in [KeyRole::SpecializedMcp, KeyRole::User, KeyRole::Kaishd, KeyRole::Unknown] {
+        for role in [KeyRole::Agent, KeyRole::Device, KeyRole::Audio, KeyRole::Video, KeyRole::User, KeyRole::Kaishd, KeyRole::Unknown] {
             assert_eq!(KeyRole::parse(role.as_str()), Some(role));
         }
-        assert_eq!(KeyRole::parse("specialized-mcp"), Some(KeyRole::SpecializedMcp));
+        assert_eq!(KeyRole::parse("specialized_mcp"), None);
+        assert_eq!(KeyRole::parse("specialized-mcp"), None);
         assert_eq!(KeyRole::parse("admin"), None);
     }
 
@@ -1176,5 +1300,143 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    /// Gate 1 (Wave 2): a pre-Wave-2 SQLite `auth.db` must migrate in place so
+    /// `specialized_mcp` becomes `agent`, new roles (`device`, `audio`, `video`)
+    /// are allowed by `credentials`'s CHECK constraint, and existing
+    /// `agent_enrollments` rows survive intact instead of being wiped by
+    /// `ON DELETE CASCADE` during the table rebuild.
+    #[test]
+    fn pre_wave2_auth_db_migrates_specialized_mcp_to_agent_without_wiping_enrollments() {
+        let pre_wave2_schema = r#"
+CREATE TABLE principals (
+    id BLOB NOT NULL PRIMARY KEY,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE credentials (
+    fingerprint TEXT NOT NULL PRIMARY KEY,
+    principal_id BLOB NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'ssh_key',
+    key_type TEXT NOT NULL,
+    key_blob BLOB NOT NULL,
+    comment TEXT,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    last_used_at INTEGER,
+    role TEXT NOT NULL DEFAULT 'unknown' CHECK (role IN ('user', 'specialized_mcp', 'kaishd', 'unknown'))
+);
+CREATE TABLE agent_enrollments (
+    fingerprint TEXT NOT NULL PRIMARY KEY REFERENCES credentials(fingerprint) ON DELETE CASCADE,
+    agent_principal BLOB NOT NULL,
+    owner_principal BLOB NOT NULL,
+    enrolled_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    enrolled_role TEXT NOT NULL DEFAULT ''
+);
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.db");
+        let [owner, mcp_agent, plain_agent, host] =
+            [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
+        let [user_key, mcp_key, unknown_key, kaishd_key] =
+            [make_test_key(), make_test_key(), make_test_key(), make_test_key()];
+        let [user_fp, mcp_fp, unknown_fp, kaishd_fp] =
+            [fp(&user_key), fp(&mcp_key), fp(&unknown_key), fp(&kaishd_key)];
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;").unwrap();
+            conn.execute_batch(pre_wave2_schema).unwrap();
+            for p in [owner, mcp_agent, plain_agent, host] {
+                conn.execute("INSERT INTO principals (id) VALUES (?1)", params![p.as_bytes().as_slice()]).unwrap();
+            }
+            for (f, p, k, r) in [
+                (&user_fp, owner, &user_key, "user"),
+                (&mcp_fp, mcp_agent, &mcp_key, "specialized_mcp"),
+                (&unknown_fp, plain_agent, &unknown_key, "unknown"),
+                (&kaishd_fp, host, &kaishd_key, "kaishd"),
+            ] {
+                conn.execute(
+                    "INSERT INTO credentials (fingerprint, principal_id, kind, key_type, key_blob, role)
+                     VALUES (?1, ?2, 'ssh_key', ?3, ?4, ?5)",
+                    params![f, p.as_bytes().as_slice(), k.algorithm().to_string(), k.to_bytes().unwrap(), r],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO agent_enrollments (fingerprint, agent_principal, owner_principal, enrolled_role)
+                 VALUES (?1, ?2, ?3, 'specialized_mcp')",
+                params![&mcp_fp, mcp_agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO agent_enrollments (fingerprint, agent_principal, owner_principal, enrolled_role)
+                 VALUES (?1, ?2, ?3, 'unknown')",
+                params![&unknown_fp, plain_agent.as_bytes().as_slice(), owner.as_bytes().as_slice()],
+            )
+            .unwrap();
+        }
+
+        let db = AuthDb::open(&path).expect("pre-Wave-2 auth.db must migrate in place");
+
+        let migrated_role: String = db
+            .conn
+            .query_row("SELECT role FROM credentials WHERE fingerprint = ?1", params![&mcp_fp], |r| r.get(0))
+            .unwrap();
+        assert_eq!(migrated_role, "agent", "specialized_mcp must migrate to agent");
+
+        let enrollment_count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_enrollments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(enrollment_count, 2, "agent_enrollments must survive table rebuild without ON DELETE CASCADE wipe");
+
+        let mcp_enrolled_role: String = db
+            .conn
+            .query_row("SELECT enrolled_role FROM agent_enrollments WHERE fingerprint = ?1", params![&mcp_fp], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mcp_enrolled_role, "agent", "enrolled_role must follow specialized_mcp -> agent");
+
+        let unknown_enrolled_role: String = db
+            .conn
+            .query_row("SELECT enrolled_role FROM agent_enrollments WHERE fingerprint = ?1", params![&unknown_fp], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unknown_enrolled_role, "unknown");
+
+        // CHECK constraint must allow the new Wave 2 roles and reject legacy specialized_mcp.
+        for new_role in ["agent", "device", "audio", "video"] {
+            let probe_key = make_test_key();
+            db.conn
+                .execute(
+                    "INSERT INTO credentials (fingerprint, principal_id, kind, key_type, key_blob, role)
+                     VALUES (?1, ?2, 'ssh_key', ?3, ?4, ?5)",
+                    params![fp(&probe_key), host.as_bytes().as_slice(), probe_key.algorithm().to_string(), probe_key.to_bytes().unwrap(), new_role],
+                )
+                .unwrap_or_else(|e| panic!("CHECK constraint rejected Wave 2 role '{new_role}': {e}"));
+        }
+        let legacy_key = make_test_key();
+        assert!(
+            db.conn
+                .execute(
+                    "INSERT INTO credentials (fingerprint, principal_id, kind, key_type, key_blob, role)
+                     VALUES (?1, ?2, 'ssh_key', ?3, ?4, 'specialized_mcp')",
+                    params![fp(&legacy_key), host.as_bytes().as_slice(), legacy_key.algorithm().to_string(), legacy_key.to_bytes().unwrap()],
+                )
+                .is_err(),
+            "legacy 'specialized_mcp' must be rejected after Wave 2 migration"
+        );
+
+        let fk_violations: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_violations, 0, "PRAGMA foreign_key_check must be clean after migration");
+
+        // FK cascade must still work after the rebuild.
+        assert!(db.remove_key(&mcp_fp).unwrap());
+        let remaining: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_enrollments WHERE fingerprint = ?1", params![&mcp_fp], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0, "deleting a credential must still cascade to agent_enrollments");
     }
 }
