@@ -5192,7 +5192,7 @@ mod tests {
         let dispatcher = crate::kj::test_helpers::test_dispatcher_persistent().await;
         let kernel = dispatcher.kernel().clone();
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("dropped-admitted-tool"), None, PrincipalId::system());
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let releases = crate::kj::test_helpers::park_runtime_pool(&kernel).await;
         let kaish = EmbeddedKaish::new("dropped-admitted-tool", kernel.blocks().clone(), kernel.clone(), None).unwrap();
         kaish.set_context_id(context);
@@ -5237,7 +5237,7 @@ mod tests {
         let dispatcher = crate::kj::test_helpers::test_dispatcher_persistent().await;
         let kernel = dispatcher.kernel().clone();
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("cancelled-tool-admission"), None, PrincipalId::system());
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let broker = kernel.broker().clone();
         let held = broker.policies.write().await;
         let kaish = EmbeddedKaish::new("cancelled-tool-admission", kernel.blocks().clone(), kernel.clone(), None).unwrap();
@@ -6381,7 +6381,7 @@ mod tests {
     use crate::block_store::{SharedBlockStore, shared_block_store};
     use crate::mcp::binding::ContextToolBinding;
     use crate::mcp::coalescer::{CoalescePolicy, NotificationCoalescer};
-    use crate::DocumentKind;
+    use crate::DocKind;
     use kaijutsu_types::{BlockFilter, ContextId, PrincipalId};
     use tokio::time::sleep;
 
@@ -6392,7 +6392,7 @@ mod tests {
         let store = shared_block_store(PrincipalId::system());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx, DocKind::File, Some("rust".into()))
             .unwrap();
         broker.set_documents(store.clone()).await;
         (broker, store, ctx)
@@ -6656,7 +6656,7 @@ mod tests {
         let store = shared_block_store(PrincipalId::system());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx, DocKind::File, Some("rust".into()))
             .unwrap();
         broker.set_documents(store.clone()).await;
 
@@ -6993,7 +6993,7 @@ mod tests {
         let store = shared_block_store(PrincipalId::system());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx, DocKind::File, Some("rust".into()))
             .unwrap();
         broker.set_documents(store.clone()).await;
         bind(&broker, ctx, "chatty").await;
@@ -7798,7 +7798,7 @@ mod tests {
     async fn an_in_flight_subscribe_keeps_the_stream_alive() {
         let (broker, store, ctx_a) = wired_broker().await;
         let ctx_c = ContextId::new();
-        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        store.create_document(ctx_c, DocKind::File, Some("rust".into())).unwrap();
         bind(&broker, ctx_a, "res").await;
         bind(&broker, ctx_c, "res").await;
         let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
@@ -7841,7 +7841,7 @@ mod tests {
     async fn a_cancelled_subscribe_does_not_keep_the_stream_alive() {
         let (broker, store, ctx_a) = wired_broker().await;
         let ctx_c = ContextId::new();
-        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        store.create_document(ctx_c, DocKind::File, Some("rust".into())).unwrap();
         bind(&broker, ctx_a, "res").await;
         bind(&broker, ctx_c, "res").await;
         let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
@@ -7887,7 +7887,7 @@ mod tests {
     async fn a_rollback_beside_a_failing_sibling_still_stops_the_stream() {
         let (broker, store, ctx_a) = wired_broker().await;
         let ctx_b = ContextId::new();
-        store.create_document(ctx_b, DocumentKind::File, Some("rust".into())).unwrap();
+        store.create_document(ctx_b, DocKind::File, Some("rust".into())).unwrap();
         bind(&broker, ctx_a, "res").await;
         bind(&broker, ctx_b, "res").await;
         let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
@@ -7922,7 +7922,7 @@ mod tests {
     async fn clear_binding_leaves_a_stream_an_in_flight_subscribe_joined() {
         let (broker, store, ctx_a) = wired_broker().await;
         let ctx_c = ContextId::new();
-        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        store.create_document(ctx_c, DocKind::File, Some("rust".into())).unwrap();
         bind(&broker, ctx_a, "res").await;
         bind(&broker, ctx_c, "res").await;
         let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
@@ -7958,7 +7958,7 @@ mod tests {
     async fn an_unsubscribe_does_not_stop_a_stream_a_subscribe_joins() {
         let (broker, store, ctx_a) = wired_broker().await;
         let ctx_c = ContextId::new();
-        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        store.create_document(ctx_c, DocKind::File, Some("rust".into())).unwrap();
         bind(&broker, ctx_a, "res").await;
         bind(&broker, ctx_c, "res").await;
         let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
@@ -8104,7 +8104,7 @@ mod tests {
     async fn unsubscribe_keeps_the_upstream_stream_while_a_sibling_watches() {
         let (broker, store, ctx_a) = wired_broker().await;
         let ctx_b = ContextId::new();
-        store.create_document(ctx_b, DocumentKind::File, Some("rust".into())).unwrap();
+        store.create_document(ctx_b, DocKind::File, Some("rust".into())).unwrap();
         bind(&broker, ctx_a, "res").await;
         bind(&broker, ctx_b, "res").await;
         let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
@@ -8138,7 +8138,7 @@ mod tests {
             PrincipalId::system(),
         );
         let store = broker.documents.read().await.clone().unwrap();
-        store.create_document(ctx, DocumentKind::File, Some("rust".into())).unwrap();
+        store.create_document(ctx, DocKind::File, Some("rust".into())).unwrap();
         bind(&broker, ctx, "res").await;
         let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
         broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
@@ -8395,7 +8395,7 @@ mod tests {
         let (broker, store, ctx) = wired_broker().await;
         let sibling = ContextId::new();
         store
-            .create_document(sibling, DocumentKind::File, Some("rust".into()))
+            .create_document(sibling, DocKind::File, Some("rust".into()))
             .unwrap();
         bind(&broker, ctx, "res").await;
         bind(&broker, sibling, "res").await;
@@ -8635,10 +8635,10 @@ mod tests {
         let ctx_a = ContextId::new();
         let ctx_b = ContextId::new();
         store
-            .create_document(ctx_a, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx_a, DocKind::File, Some("rust".into()))
             .unwrap();
         store
-            .create_document(ctx_b, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx_b, DocKind::File, Some("rust".into()))
             .unwrap();
         broker.set_documents(store.clone()).await;
         for ctx in [ctx_a, ctx_b] {
@@ -9606,7 +9606,7 @@ mod tests {
         let store = shared_block_store(PrincipalId::system());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx, DocKind::File, Some("rust".into()))
             .unwrap();
         broker.set_documents(store.clone()).await;
         let (_kernel, _dispatcher) =
@@ -10396,7 +10396,7 @@ mod tests {
         let kernel = kj.kernel().clone();
         let ctx = approval_call_context(&kj, "hook-owner-cancel");
         kernel.blocks().create_document(
-            ctx.inv.context_id.unwrap(), crate::DocumentKind::Conversation, None,
+            ctx.inv.context_id.unwrap(), crate::DocKind::Conversation, None,
         ).unwrap();
 
         let server_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -11049,7 +11049,7 @@ mod tests {
         include_str!("../../../../assets/defaults/rc/lib/create/S46-commit-guard.kai");
 
     /// End-to-end test of the real `S46-commit-guard.kai` + `commit-guard.kai`
-    /// hook under Wave 1B `ExternalExec::Deny`: fast-paths non-commits, denies
+    /// hook under `ExternalExec::Deny`: fast-paths non-commits, denies
     /// `--no-verify` / `-n` / `-anm` immediately from `KJ_TOOL_PLAN`, and fails
     /// closed when host `git` inspection (`remote -v`, `config user.email`,
     /// `diff --cached --no-color -U0`) cannot run in the in-kernel hook shell
@@ -11171,7 +11171,7 @@ mod tests {
             assert!(err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("--no-verify"), "{bad}: {err}");
         }
 
-        // 3. Under Wave 1B `ExternalExec::Deny`, in-kernel hook shells cannot
+        // 3. Under `ExternalExec::Deny`, in-kernel hook shells cannot
         //    run host `git remote -v`, `git config user.email`, or
         //    `git diff --cached --no-color -U0` (not implemented in
         //    `kaish-tools-git`), so `commit-guard.kai` must fail closed instead
@@ -12316,7 +12316,7 @@ mod tests {
         let mut ctx = approval_call_context(&kj, name);
         let auth_dir = grant_shell_authority_for_test(&kernel, &broker, &ctx, name).await;
         ctx.publishes_pair = publishes_pair;
-        match kernel.blocks().create_document(ctx.inv.context_id.unwrap(), DocumentKind::Conversation, None) {
+        match kernel.blocks().create_document(ctx.inv.context_id.unwrap(), DocKind::Conversation, None) {
             Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
             Err(e) => panic!("create document for hook test: {e}"),
         }

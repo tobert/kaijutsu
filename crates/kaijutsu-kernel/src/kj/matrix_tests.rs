@@ -232,12 +232,11 @@ async fn catalog_refuses_council_judges_even_without_a_guardian_binding() {
 }
 
 // ---------------------------------------------------------------------------
-// Wave 3A Gate 2 adversarial-review negative tests (Blockers 1-3, Highs 4-7,
-// Mediums 8-11, Lows 13-15).
+// Negative tests for authority refusals.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn blocker1_subagent_own_session_requires_same_live_client_ctx_and_performer() {
+async fn subagent_own_session_requires_same_live_client_ctx_and_performer() {
     use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
 
     let d = test_dispatcher().await;
@@ -352,7 +351,7 @@ async fn blocker1_subagent_own_session_requires_same_live_client_ctx_and_perform
 }
 
 #[tokio::test]
-async fn blocker2_session_show_returns_uniform_error_for_hidden_and_missing_targets() {
+async fn session_show_returns_uniform_error_for_hidden_and_missing_targets() {
     use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
 
     let d = test_dispatcher().await;
@@ -419,7 +418,7 @@ async fn blocker2_session_show_returns_uniform_error_for_hidden_and_missing_targ
 }
 
 #[tokio::test]
-async fn blocker3_db_fault_fails_closed_in_session_and_context_list() {
+async fn db_fault_fails_closed_in_session_and_context_list() {
     use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
 
     let d = test_dispatcher().await;
@@ -492,7 +491,7 @@ async fn blocker3_db_fault_fails_closed_in_session_and_context_list() {
 }
 
 #[tokio::test]
-async fn high4_live_root_with_non_user_key_cannot_bypass_gates_or_session_scope() {
+async fn live_root_with_non_user_key_cannot_bypass_gates_or_session_scope() {
     use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
 
     let d = test_dispatcher().await;
@@ -542,7 +541,7 @@ async fn high4_live_root_with_non_user_key_cannot_bypass_gates_or_session_scope(
 }
 
 #[tokio::test]
-async fn high5_supervise_and_house_session_scopes_exclude_private_and_isolated() {
+async fn supervise_and_house_session_scopes_exclude_private_and_isolated() {
     use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
 
     let d = test_dispatcher().await;
@@ -642,7 +641,7 @@ async fn high5_supervise_and_house_session_scopes_exclude_private_and_isolated()
 }
 
 #[tokio::test]
-async fn high6_workspace_reads_are_open_and_writes_require_operator_not_house() {
+async fn workspace_reads_are_open_and_writes_require_operator_not_house() {
     let d = test_dispatcher().await;
     let plain_ctx = register_context(&d, Some("plain-ws"), None, PrincipalId::new());
     let house_ctx = register_context(&d, Some("house-ws"), None, PrincipalId::new());
@@ -685,7 +684,7 @@ async fn high6_workspace_reads_are_open_and_writes_require_operator_not_house() 
 }
 
 #[tokio::test]
-async fn high7_cas_put_context_set_drive_and_interrupt_match_matrix_and_handlers() {
+async fn cas_put_context_set_drive_and_interrupt_match_matrix_and_handlers() {
     use crate::kj::test_helpers::register_root_context;
 
     let d = test_dispatcher().await;
@@ -764,7 +763,7 @@ async fn high7_cas_put_context_set_drive_and_interrupt_match_matrix_and_handlers
 }
 
 #[tokio::test]
-async fn medium10_11_low13_14_15_catalog_context_slots_person_direct_system_and_errors() {
+async fn catalog_context_slots_person_direct_system_and_errors() {
     let (d, caller) = catalog().await;
 
     // Medium 8: `--clear context-window` rejected under CatalogInertOnly.
@@ -824,7 +823,7 @@ async fn medium10_11_low13_14_15_catalog_context_slots_person_direct_system_and_
 }
 
 #[tokio::test]
-async fn low15_enrolled_or_own_preserves_db_fault_message() {
+async fn enrolled_or_own_preserves_db_fault_message() {
     let d = test_dispatcher().await;
     let ctx = register_context(&d, Some("fault-ctx"), None, PrincipalId::new());
     let caller = performer_caller(&d, ctx);
@@ -844,11 +843,11 @@ async fn low15_enrolled_or_own_preserves_db_fault_message() {
 }
 
 // ---------------------------------------------------------------------------
-// Wave 3A Gate 3 adversarial-review regression tests (Highs 1-2, Mediums 5-8).
+// Lineage scope, person-direct and target-check regression tests.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn gate3_high1_context_set_env_and_cwd_refuse_foreign_lineage_for_house_and_operator() {
+async fn context_set_env_and_cwd_refuse_foreign_lineage_for_house_and_operator() {
     use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
 
     let d = test_dispatcher().await;
@@ -916,7 +915,7 @@ async fn gate3_high1_context_set_env_and_cwd_refuse_foreign_lineage_for_house_an
 }
 
 #[tokio::test]
-async fn gate3_high2_live_root_session_scope_is_lineage_wide_not_kernel_wide() {
+async fn live_root_session_scope_is_lineage_wide_not_kernel_wide() {
     use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
 
     let d = test_dispatcher().await;
@@ -994,7 +993,7 @@ async fn gate3_high2_live_root_session_scope_is_lineage_wide_not_kernel_wide() {
 }
 
 #[tokio::test]
-async fn gate3_medium5_house_config_write_not_blocked_by_unreadable_gate_toml() {
+async fn house_config_write_not_blocked_by_unreadable_gate_toml() {
     let (d, _) = catalog().await;
     // Corrupt `/config/kernel/gate.toml`.
     install_rc_script_file(&d, "/config/kernel/gate.toml", "[").await;
@@ -1021,7 +1020,7 @@ async fn gate3_medium5_house_config_write_not_blocked_by_unreadable_gate_toml() 
 }
 
 #[tokio::test]
-async fn gate3_medium7_person_direct_rejects_delegated_turn_and_rc_invocations() {
+async fn person_direct_rejects_delegated_turn_and_rc_invocations() {
     use crate::kj::test_helpers::{register_root_context, test_reviewer_principal};
 
     let d = test_dispatcher().await;
@@ -1062,7 +1061,7 @@ async fn gate3_medium7_person_direct_rejects_delegated_turn_and_rc_invocations()
 }
 
 #[tokio::test]
-async fn gate3_medium8_context_switch_no_stranding_and_pause_rebind_check_target() {
+async fn context_switch_no_stranding_and_pause_rebind_check_target() {
     use crate::kj::test_helpers::register_root_context;
 
     let d = test_dispatcher().await;

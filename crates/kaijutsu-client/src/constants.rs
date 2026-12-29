@@ -92,8 +92,6 @@ pub const BACKOFF_MAX: Duration = TRANSPORT.backoff_max;
 /// server and kernel hops (see `kaijutsu_types::timeout::audio_node`).
 pub const AUDIO_NODE_REQUEST_TIMEOUT: Duration = TRANSPORT.audio_node_dispatch;
 
-// ── Legacy alias (deprecated) ───────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;

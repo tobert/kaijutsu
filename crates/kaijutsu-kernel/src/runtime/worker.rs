@@ -722,23 +722,6 @@ impl RuntimePool {
         self.reserve_burst()?.spawn(work)
     }
 
-    /// Reserve and spend a slot in `class` in one call.
-    #[allow(dead_code)]
-    pub(crate) fn submit_class<F, W>(&self, class: PoolClass, work: W) -> Result<(), String>
-    where F: Future<Output = ()> + 'static, W: FnOnce(CancellationToken) -> F + Send + 'static {
-        match class {
-            PoolClass::Turn => self.reserve_turn(),
-            PoolClass::Burst => self.reserve_burst(),
-            PoolClass::Background => self.reserve_background(),
-        }?.spawn(work)
-    }
-
-    /// Reserve and spend a `Background` slot in one call.
-    pub(crate) fn spawn_background<F, W>(&self, work: W) -> Result<(), String>
-    where F: Future<Output = ()> + 'static, W: FnOnce(CancellationToken) -> F + Send + 'static {
-        self.reserve_background()?.spawn(work)
-    }
-
     pub(crate) fn stop(&self) { self.shutdown.cancel(); }
 
     pub(crate) async fn join(&self) -> Result<(), String> {
@@ -1061,7 +1044,7 @@ mod tests {
         assert!(kernel.spawn_runtime_task(|_| async {}).is_err(), "shutdown must forbid new admission");
     }
 
-    /// Wave 4A: saturating ALL `Turn` reservations (and blocking the general
+    /// Saturating ALL `Turn` reservations (and blocking the general
     /// `Turn` worker thread) must NOT refuse or stall `Burst` tasks, and a
     /// parent awaiting a child on the same saturated `Burst` class must not
     /// deadlock.

@@ -893,7 +893,7 @@ mod remote_tests {
     async fn a_bound_context_states_its_remote_bounds_and_reads_nothing_here() {
         let d = test_dispatcher_rc().await;
         let ctx = register_context(&d, Some("bound-judged"), None, kaijutsu_types::PrincipalId::new());
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
         d.kernel().vfs().write_all(std::path::Path::new("/work/fix.py"), b"KERNEL-HOST-TEXT\n").await.unwrap();
         let (info, jobs) = d.kernel().execution().register("key".into(), Hello {

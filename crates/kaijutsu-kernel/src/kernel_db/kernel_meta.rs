@@ -66,28 +66,6 @@ impl KernelDb {
         Ok(rows > 0)
     }
 
-    /// Read any legacy `rc_scripts` rows from a pre-files DB, as
-    /// `(canonical_path, content)` pairs. Used once at boot to migrate a
-    /// user's customizations onto the `/config/rc` file tree. New DBs never
-    /// create the table, so a missing table yields an empty vec (not an
-    /// error) — the migration simply no-ops.
-    pub fn legacy_rc_scripts(&self) -> Vec<(String, String)> {
-        let mut stmt = match self
-            .conn
-            .prepare("SELECT path, content FROM rc_scripts")
-        {
-            Ok(s) => s,
-            Err(_) => return Vec::new(), // table absent on new DBs
-        };
-        let rows = match stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        rows.filter_map(|r| r.ok()).collect()
-    }
-
     /// Create the singleton kernel row on first open. Subsequent opens
     /// are no-ops because the row's `singleton` value is fixed at 1 and
     /// `INSERT OR IGNORE` short-circuits on the PK conflict.

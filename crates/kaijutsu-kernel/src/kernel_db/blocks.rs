@@ -1,10 +1,6 @@
 //! Block rows: a document's blocks as `blocks`, `block_chunks` and
-//! `block_payloads` rows, written in the transaction that journals each
-//! mutation and read back to be compared with the journal's replay.
-//!
-//! The rows follow the same [`SyncPayload`] the journal stores, applied in the
-//! order `BlockDocument::apply_ops` applies it, so a document replayed from
-//! the journal and a document read from the rows are the same document.
+//! `block_payloads` rows. Each mutation writes what its [`SyncPayload`] says
+//! changed, in one transaction, and a load reads the rows back.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -61,13 +57,6 @@ impl std::fmt::Display for ReadRowsError {
             Self::Unreadable { detail, .. } => f.write_str(detail),
             Self::Db(e) => e.fmt(f),
         }
-    }
-}
-
-impl BlockRows {
-    #[cfg(test)]
-    pub(crate) fn to_store_snapshot(&self, context_id: ContextId) -> crate::blocks::StoreSnapshot {
-        crate::blocks::StoreSnapshot { context_id, blocks: self.live.clone(), deleted_blocks: self.tombstones.clone() }
     }
 }
 
@@ -370,7 +359,7 @@ fn replace_block(conn: &Connection, document: &ContextId, snapshot: &BlockSnapsh
     replace_chunks(conn, document, &snapshot.id, flat.content)
 }
 
-/// Mirror `BlockDocument::apply_ops` onto the rows. `doc` is the document
+/// Write one mutation's payload to the rows. `doc` is the document
 /// after the mutation, for what the payload does not say: a new block's key
 /// when its snapshot has none, and the text after an edit that is not an append.
 fn apply_payload(conn: &Connection, document: &ContextId, payload: &SyncPayload, doc: &BlockDocument) -> KernelDbResult<()> {
@@ -417,7 +406,7 @@ fn apply_payload(conn: &Connection, document: &ContextId, payload: &SyncPayload,
     }
 
     for snapshot in &payload.updated_snapshots {
-        // A snapshot with no key leaves the block where it is, as replay does.
+        // A snapshot with no key leaves the block where it is.
         let order_key = match &snapshot.order_key {
             Some(key) => key.clone(),
             None => {
@@ -471,7 +460,7 @@ fn apply_payload(conn: &Connection, document: &ContextId, payload: &SyncPayload,
         let changed = conn
             .prepare_cached("UPDATE blocks SET deleted_at = ?4, updated_at = ?4, char_len = 0 WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3 AND deleted_at IS NULL")?
             .execute(rusqlite::params![d.clone(), p.clone(), s.clone(), now])?;
-        // Replay skips a block that is already deleted.
+        // A block that is already deleted is left as it is.
         if changed == 1 {
             conn.prepare_cached("DELETE FROM block_chunks WHERE document_id = ?1 AND principal_id = ?2 AND seq = ?3")?
                 .execute(rusqlite::params![d, p, s])?;
@@ -677,7 +666,7 @@ impl KernelDb {
     /// Record that `divergence` was found at load. A difference already
     /// recorded for the same document, block and field is not recorded again:
     /// its `last_seen_at` and `seen_count` move. Its own statement, so the
-    /// record stands even when the rebuild that follows it fails.
+    /// record stands even though the load then refuses the document.
     pub(crate) fn record_block_row_divergence(&self, divergence: &RowDivergence) -> KernelDbResult<()> {
         let (principal, seq) = match &divergence.block {
             Some(id) => (blob(id.principal_id.as_bytes()), Value::Integer(int(id, "seq", id.seq)?)),
@@ -1078,12 +1067,12 @@ impl TextField for Option<String> {
 }
 
 #[cfg(test)]
-fn describe_text(name: &str, rows: Option<&str>, journal: Option<&str>) -> String {
+fn describe_text(name: &str, rows: Option<&str>, doc: Option<&str>) -> String {
     let show = |text: Option<&str>| match text {
         None => "absent".to_string(),
         Some(text) => format!("{} chars, hash {}", text.chars().count(), digest(text)),
     };
-    format!("{name}: rows {}, journal replay {}", show(rows), show(journal))
+    format!("{name}: rows {}, document {}", show(rows), show(doc))
 }
 
 /// The first field on which two snapshots of one block differ. Every
@@ -1092,17 +1081,17 @@ fn describe_text(name: &str, rows: Option<&str>, journal: Option<&str>) -> Strin
 /// `scalar` fields print both values, `text` fields their length and hash,
 /// `opaque` fields only that they differ.
 #[cfg(test)]
-fn first_field_difference(rows: &BlockSnapshot, journal: &BlockSnapshot) -> Option<(&'static str, String)> {
+fn first_field_difference(rows: &BlockSnapshot, doc: &BlockSnapshot) -> Option<(&'static str, String)> {
     macro_rules! fields {
         (scalar [$($s:ident),*]; text [$($t:ident),*]; opaque [$($o:ident),*]) => {{
             let BlockSnapshot { $($s: _,)* $($t: _,)* $($o: _,)* } = rows;
-            $( if rows.$s != journal.$s {
-                return Some((stringify!($s), format!("{}: rows {:?}, journal replay {:?}", stringify!($s), rows.$s, journal.$s)));
+            $( if rows.$s != doc.$s {
+                return Some((stringify!($s), format!("{}: rows {:?}, document {:?}", stringify!($s), rows.$s, doc.$s)));
             } )*
-            $( if rows.$t != journal.$t {
-                return Some((stringify!($t), describe_text(stringify!($t), rows.$t.text_field(), journal.$t.text_field())));
+            $( if rows.$t != doc.$t {
+                return Some((stringify!($t), describe_text(stringify!($t), rows.$t.text_field(), doc.$t.text_field())));
             } )*
-            $( if rows.$o != journal.$o {
+            $( if rows.$o != doc.$o {
                 return Some((stringify!($o), format!("{}: differs", stringify!($o))));
             } )*
         }};
@@ -1123,7 +1112,7 @@ fn first_field_difference(rows: &BlockSnapshot, journal: &BlockSnapshot) -> Opti
     None
 }
 
-/// The first difference between a document's rows and its journal replay:
+/// The first difference between a document's rows and its document:
 /// the block it concerns when there is one, the field (or kind of difference)
 /// and a description of both sides that never holds block text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1156,7 +1145,7 @@ pub(crate) fn compare_block_rows(
 ) -> Result<(), RowDivergence> {
     let diverged = |block: Option<BlockId>, field: &str, detail: String| Err(RowDivergence::new(document_id, block, field, detail));
     if rows.version != version {
-        return diverged(None, "version", format!("version: rows {}, journal replay {version}", rows.version));
+        return diverged(None, "version", format!("version: rows {}, document {version}", rows.version));
     }
 
     let expected = doc.block_ids_ordered();
@@ -1166,7 +1155,7 @@ pub(crate) fn compare_block_rows(
         if !in_rows.contains(id) {
             return if rows.tombstones.contains(id) {
                 diverged(Some(*id), "live_block_tombstoned_in_rows",
-                    format!("block {}: tombstone in the rows, live in the journal replay", id.to_key()))
+                    format!("block {}: tombstone in the rows, live in the document", id.to_key()))
             } else {
                 diverged(Some(*id), "live_block_missing_from_rows", format!("block {}: missing from the rows", id.to_key()))
             };
@@ -1174,19 +1163,19 @@ pub(crate) fn compare_block_rows(
     }
     for block in &rows.live {
         if !in_doc.contains(&block.id) {
-            return diverged(Some(block.id), "block_absent_from_journal",
-                format!("block {}: in the rows, absent from the journal replay", block.id.to_key()));
+            return diverged(Some(block.id), "block_absent_from_document",
+                format!("block {}: in the rows, absent from the document", block.id.to_key()));
         }
     }
     if let Some(position) = (0..expected.len()).find(|n| rows.live[*n].id != expected[*n]) {
         return diverged(Some(expected[position]), "document_order", format!(
-            "document order, position {position}: rows have block {}, journal replay has block {}",
+            "document order, position {position}: rows have block {}, document has block {}",
             rows.live[position].id.to_key(), expected[position].to_key(),
         ));
     }
     for block in &rows.live {
-        let replayed = doc.get_block_snapshot(&block.id).expect("listed in document order");
-        if let Some((field, difference)) = first_field_difference(block, &replayed) {
+        let held = doc.get_block_snapshot(&block.id).expect("listed in document order");
+        if let Some((field, difference)) = first_field_difference(block, &held) {
             return diverged(Some(block.id), field, format!("block {}, {difference}", block.id.to_key()));
         }
     }
@@ -1194,12 +1183,12 @@ pub(crate) fn compare_block_rows(
     let tombstones: std::collections::BTreeSet<BlockId> = doc.tombstone_snapshots().into_iter().map(|b| b.id).collect();
     let row_tombstones: std::collections::BTreeSet<BlockId> = rows.tombstones.iter().copied().collect();
     if let Some(id) = row_tombstones.difference(&tombstones).next() {
-        return diverged(Some(*id), "tombstone_not_in_journal",
-            format!("block {}: tombstone in the rows, not in the journal replay", id.to_key()));
+        return diverged(Some(*id), "tombstone_not_in_document",
+            format!("block {}: tombstone in the rows, not in the document", id.to_key()));
     }
     if let Some(id) = tombstones.difference(&row_tombstones).next() {
         return diverged(Some(*id), "tombstone_missing_from_rows",
-            format!("block {}: tombstone in the journal replay, not in the rows", id.to_key()));
+            format!("block {}: tombstone in the document, not in the rows", id.to_key()));
     }
 
     if let Some((id, fault)) = rows.tombstone_faults.iter().next() {
@@ -1210,7 +1199,7 @@ pub(crate) fn compare_block_rows(
     if rows.lanes != lanes {
         let principal = lanes.keys().chain(rows.lanes.keys()).find(|p| rows.lanes.get(p) != lanes.get(p)).expect("the maps differ");
         return diverged(None, "next_seq", format!(
-            "next seq for principal {principal}: rows {:?}, journal replay {:?}",
+            "next seq for principal {principal}: rows {:?}, document {:?}",
             rows.lanes.get(principal), lanes.get(principal),
         ));
     }

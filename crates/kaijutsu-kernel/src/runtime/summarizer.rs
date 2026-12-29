@@ -631,7 +631,7 @@ mod tests {
     use super::*;
     use kaijutsu_types::{BackendId, ContextState, ToolKind};
 
-    use crate::block_store::DocumentKind;
+    use crate::DocKind;
     use crate::kernel_db::{BackendRow, CharacterRow, CharacterSlotRow, ContextRow, NewModelPrice};
     use crate::llm::stream::{SpentUsage, StreamError, StreamErrorKind, StreamEvent};
     use crate::llm::MockClient;
@@ -693,11 +693,11 @@ mod tests {
         // `create_document` writes the `documents` rows that `contexts` references.
         kernel
             .blocks()
-            .create_document(supervisor.context_id, DocumentKind::Conversation, None)
+            .create_document(supervisor.context_id, DocKind::Conversation, None)
             .unwrap();
         kernel
             .blocks()
-            .create_document(ctx_id, DocumentKind::Conversation, None)
+            .create_document(ctx_id, DocKind::Conversation, None)
             .unwrap();
 
         let performer = {

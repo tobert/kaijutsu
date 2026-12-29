@@ -250,7 +250,7 @@ impl KjDispatcher {
         let store = self.block_store();
         if store.get(successor).is_none() {
             store
-                .create_document(successor, crate::block_store::DocumentKind::Conversation, None)
+                .create_document(successor, crate::DocKind::Conversation, None)
                 .map_err(|e| e.to_string())?;
         }
         let body = format!(

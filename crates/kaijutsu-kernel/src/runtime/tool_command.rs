@@ -265,7 +265,7 @@ mod setup_tests {
         let blocks = Arc::new(crate::block_store::BlockStore::with_db_and_flows(db.clone(), workspace, PrincipalId::system(), flows.clone()));
         let kernel = crate::Kernel::with_flows(kaijutsu_types::KernelId::new(), "operation-setup", flows, dir.path(), blocks, db).await;
         let context = ContextId::new();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         (dir, kernel, context)
     }
 

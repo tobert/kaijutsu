@@ -1719,7 +1719,7 @@ mod tests {
         assert_eq!(kernel.turns_in_flight().len(), 0);
     }
 
-    /// End-to-end Linux delegated-scope verification for Wave 1 confinement.
+    /// End-to-end Linux delegated-scope verification for cgroup confinement.
     /// Run inside a fresh exclusive delegated scope:
     ///   systemd-run --user --scope -p Delegate=yes -- <test-bin> delegated_cgroup_routes --ignored --test-threads=1
     #[cfg(target_os = "linux")]

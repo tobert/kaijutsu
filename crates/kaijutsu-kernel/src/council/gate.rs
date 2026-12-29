@@ -1826,6 +1826,7 @@ pub(crate) fn spec_lacks_rubric(spec: &Spec) -> Option<String> {
 /// Whether a gate ask is one the council may decide: the shell gate, or the
 /// gate-policy ask on `shell_write` that the RPC shell paths open. Another
 /// hook's ask, a result review, and a `kj` verb are never the council's.
+#[cfg(test)]
 pub(crate) fn eligible(spec: &GateSpec) -> bool {
     eligible_action(spec, None)
 }

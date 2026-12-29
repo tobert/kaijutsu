@@ -529,7 +529,7 @@ mod tests {
         principal: PrincipalId,
     ) {
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block_as(

@@ -1,5 +1,6 @@
 use super::*;
-use crate::{BlockStoreError, DocumentKind, shared_block_store};
+use crate::{BlockStoreError, shared_block_store};
+use crate::DocKind;
 
 /// When the block-log read fails during mailbox catch-up, the turn must
 /// fail loudly: a `BlockKind::Error` block lands in the conversation and the
@@ -11,7 +12,7 @@ fn hydration_read_failure_surfaces_error_block_and_no_messages() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
 
     // Anchor block: the user's just-inserted prompt.
@@ -74,7 +75,7 @@ fn hydration_read_success_returns_snapshot() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let mut user_block_id = documents
         .insert_block_as(
@@ -109,7 +110,7 @@ fn windowed_policy_hydrates_prefix_and_tail_skips_middle() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let p = PrincipalId::new();
     let insert = |role, content: &str| {
@@ -162,7 +163,7 @@ fn hydration_advances_after_block_id_past_rc_trace_blocks_but_not_drafts() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let p = PrincipalId::new();
     let user_block = documents
@@ -222,7 +223,7 @@ fn hydration_keeps_write_point_before_a_draft_followed_by_a_trace() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let p = PrincipalId::new();
     let user_block = documents

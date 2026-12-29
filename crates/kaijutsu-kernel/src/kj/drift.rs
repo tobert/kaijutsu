@@ -1602,7 +1602,7 @@ mod tests {
         let src = register_context(&d, Some("src"), None, principal);
         let dst = register_context(&d, Some("dst"), None, principal);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, src);
@@ -1643,7 +1643,7 @@ mod tests {
         let principal = PrincipalId::new();
         let src = register_context(&d, Some("src"), None, principal);
         let dst = register_context(&d, Some("dst"), None, principal);
-        d.block_store().create_document(dst, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(dst, crate::DocKind::Conversation, None).unwrap();
         let turns = d.kernel().turns();
         let lease = turns.begin(dst);
         turns.open_ingress(dst, lease.id(), lease.interrupt());
@@ -1703,7 +1703,7 @@ mod tests {
             db.set_character_console_ctx(ann, Some(console)).unwrap();
         }
         for context in [root, console, lane] {
-            d.block_store().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            d.block_store().create_document(context, crate::DocKind::Conversation, None).unwrap();
         }
         RootHouse { d, ann, rootbot, coder, root, console, lane }
     }
@@ -2310,7 +2310,7 @@ mod tests {
     async fn a_held_pull_or_merge_shows_no_preview() {
         let h = root_house().await;
         let child = register_context_with_model(&h.d, Some("child"), Some(h.console), h.coder, &["distill"]);
-        h.d.block_store().create_document(child, crate::DocumentKind::Conversation, None).unwrap();
+        h.d.block_store().create_document(child, crate::DocKind::Conversation, None).unwrap();
         for context in [h.lane, child, h.console] {
             h.d.block_store().insert_block(context, None, None, kaijutsu_types::Role::User, kaijutsu_types::BlockKind::Text,
                 "material", kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain).unwrap();
@@ -2417,7 +2417,7 @@ mod tests {
         let src = register_context(&d, Some("src"), None, owner);
         let dst = register_context(&d, Some("dst"), None, owner);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let sender = performer_caller(&d, src);
@@ -2455,7 +2455,7 @@ mod tests {
         let src = register_context(&d, Some("perf-src"), None, owner);
         let dst = register_context(&d, Some("perf-dst"), None, owner);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let performer = PrincipalId::new();
@@ -2502,7 +2502,7 @@ mod tests {
         let src = register_context(&d, Some("src"), None, owner);
         let dst = register_context(&d, Some("dst"), None, owner);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         // Two principals sharing one context: one stages, the other flushes.
@@ -2556,7 +2556,7 @@ mod tests {
         let src = register_context(&d, Some("perf-stage-src"), None, owner);
         let dst = register_context(&d, Some("perf-stage-dst"), None, owner);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let performer = PrincipalId::new();
@@ -2611,7 +2611,7 @@ mod tests {
         let src = register_context(&d, Some("src"), None, principal);
         let dst = register_context(&d, Some("dst"), None, principal);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, src);
@@ -2754,7 +2754,7 @@ mod tests {
         let parent = register_context(&d, Some("parent"), None, principal);
         let child = register_context(&d, Some("child"), Some(parent), principal);
         d.block_store()
-            .create_document(parent, crate::DocumentKind::Conversation, None)
+            .create_document(parent, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, child);
@@ -2782,7 +2782,7 @@ mod tests {
         let principal = PrincipalId::new();
         let me = register_context(&d, Some("me"), None, principal);
         d.block_store()
-            .create_document(me, crate::DocumentKind::Conversation, None)
+            .create_document(me, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, me);
@@ -2803,7 +2803,7 @@ mod tests {
         let source = register_context(&d, Some("cancelled-drift-source"), None, principal);
         let target = register_context(&d, Some("cancelled-drift-target"), None, principal);
         d.block_store()
-            .create_document(target, crate::DocumentKind::Conversation, None)
+            .create_document(target, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, source);
         c.cancel.cancel();
@@ -2834,7 +2834,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("rc-fault-drift-source"), None, principal);
         let target = register_context(&d, Some("rc-fault-drift-target"), None, principal);
-        d.block_store().create_document(target, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(target, crate::DocKind::Conversation, None).unwrap();
         let c = performer_caller(&d, source);
         d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
             AuthAction::Insert { table_name: "rc_runs" } => Authorization::Deny,
@@ -2901,7 +2901,7 @@ mod tests {
         let target = register_context(&d, Some("target"), None, principal);
         let pusher = register_context(&d, Some("pusher"), None, principal);
         d.block_store()
-            .create_document(target, crate::DocumentKind::Conversation, None)
+            .create_document(target, crate::DocKind::Conversation, None)
             .unwrap();
         d.kernel_db().lock().archive_context(target).unwrap();
 
@@ -2936,7 +2936,7 @@ mod tests {
         let target = register_context(&d, Some("target"), None, principal);
         let pusher = register_context(&d, Some("pusher"), None, principal);
         d.block_store()
-            .create_document(target, crate::DocumentKind::Conversation, None)
+            .create_document(target, crate::DocKind::Conversation, None)
             .unwrap();
         d.kernel_db().lock().conclude_context(target).unwrap();
 
@@ -2969,7 +2969,7 @@ mod tests {
         let target = register_context(&d, Some("target"), None, principal);
         let pusher = register_context(&d, Some("pusher"), None, principal);
         d.block_store()
-            .create_document(target, crate::DocumentKind::Conversation, None)
+            .create_document(target, crate::DocKind::Conversation, None)
             .unwrap();
         d.kernel_db().lock().archive_context(target).unwrap();
 
@@ -3003,7 +3003,7 @@ mod tests {
         let target = register_context(&d, Some("target"), None, principal);
         let pusher = register_context(&d, Some("pusher"), None, principal);
         d.block_store()
-            .create_document(target, crate::DocumentKind::Conversation, None)
+            .create_document(target, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, pusher);
@@ -3074,7 +3074,7 @@ mod tests {
 
         // Create target document so flush can insert
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, src);
@@ -3103,7 +3103,7 @@ mod tests {
         let principal = PrincipalId::new();
         let src = register_context(&d, Some("sender"), None, principal);
         let dst = register_context(&d, Some("receiver"), None, principal);
-        d.block_store().create_document(dst, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(dst, crate::DocKind::Conversation, None).unwrap();
         let c = performer_caller(&d, src);
         d.dispatch(&[s("drift"), s("push"), s("--stage"), s("receiver"), s("staged finding")], &c).await;
         let turns = d.kernel().turns();
@@ -3128,7 +3128,7 @@ mod tests {
         let dst = register_context(&d, Some("cancel-flush-target"), None, principal);
         crate::kj::test_helpers::perform_with_rc_dir(&d, dst, "cancel-flush");
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
         install_rc_script_file(
             &d,
@@ -3187,7 +3187,7 @@ mod tests {
         let principal = PrincipalId::new();
         let src = register_context(&d, Some("rc-fault-flush-source"), None, principal);
         let dst = register_context(&d, Some("rc-fault-flush-target"), None, principal);
-        d.block_store().create_document(dst, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(dst, crate::DocKind::Conversation, None).unwrap();
         let caller = performer_caller(&d, src);
         for content in ["first-delivery", "unattempted-delivery"] {
             let staged = d.dispatch(
@@ -3227,7 +3227,7 @@ mod tests {
         let src = register_context(&d, Some("src"), None, principal);
         let dst = register_context(&d, Some("dst"), None, principal);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         // Force a dead letter: stage a victim, then cycle drain→requeue past
@@ -3287,7 +3287,7 @@ mod tests {
         let src = register_context(&d, Some("src"), None, principal);
         let dst = register_context(&d, Some("dst"), None, principal);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         {
@@ -3400,7 +3400,7 @@ mod tests {
 
         // Target document must exist for the flush to land.
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, src);
@@ -3461,7 +3461,7 @@ mod tests {
         let src = register_context(&d, Some("src"), None, principal);
         let dst = register_context(&d, Some("dst"), None, principal);
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, src);
@@ -3574,10 +3574,10 @@ mod tests {
 
         // Create empty documents
         d.block_store()
-            .create_document(src, crate::DocumentKind::Conversation, None)
+            .create_document(src, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, dst);
@@ -3620,10 +3620,10 @@ mod tests {
         let source = register_context(&d, Some("source"), None, principal);
         let dest = register_context_with_model(&d, Some("dest"), None, principal, &["distill"]);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
-            .create_document(dest, crate::DocumentKind::Conversation, None)
+            .create_document(dest, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block(
@@ -3677,10 +3677,10 @@ mod tests {
         let source = register_context(&d, Some("perf-pull-source"), None, owner);
         let dest = register_context_with_model(&d, Some("perf-pull-dest"), None, owner, &["distill"]);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
-            .create_document(dest, crate::DocumentKind::Conversation, None)
+            .create_document(dest, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block(
@@ -3746,7 +3746,7 @@ mod tests {
         let source = register_context_with_models(&d, Some("source"), None, other, &[("distill", "expensive", "opus-5")]);
         let dest = register_context_with_models(&d, Some("dest"), None, principal, &[("distill", "cheap", "flash")]);
         for ctx in [source, dest] {
-            d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+            d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         }
         d.block_store()
             .insert_block(
@@ -3784,7 +3784,7 @@ mod tests {
         let source = register_context_with_model(&d, Some("source"), None, PrincipalId::new(), &["distill"]);
         let dest = register_context_with_model(&d, Some("dest"), None, principal, &[]);
         for ctx in [source, dest] {
-            d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+            d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         }
         d.block_store()
             .insert_block(
@@ -3824,7 +3824,7 @@ mod tests {
             &d, Some("source"), None, principal,
             &[("model", "chatbackend", "chat-model"), ("distill", "distillbackend", "distill-model")],
         );
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         d.block_store()
             .insert_block(
                 source, None, None,
@@ -3854,7 +3854,7 @@ mod tests {
         let ctx = register_context_with_models(
             d, Some("payer"), None, PrincipalId::new(), &[("distill", "deepseek", "deepseek-flash")],
         );
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         d.block_store()
             .insert_block(
                 ctx, None, None,
@@ -3980,7 +3980,7 @@ mod tests {
         let dest = register_context_with_models(
             &d, Some("dest"), None, PrincipalId::new(), &[("distill", "deepseek", "deepseek-flash")],
         );
-        d.block_store().create_document(dest, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(dest, crate::DocKind::Conversation, None).unwrap();
 
         let c = performer_caller(&d, dest);
         let result = d.dispatch(&[s("drift"), s("pull"), s("payer")], &c).await;
@@ -4040,7 +4040,7 @@ mod tests {
         assert!(set.is_ok(), "{}", set.message());
         let tuned = register_context(&d, Some("tuned"), None, character);
         d.kernel_db().lock().assign_stand_in_character(tuned, character).unwrap();
-        d.block_store().create_document(tuned, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(tuned, crate::DocKind::Conversation, None).unwrap();
         d.block_store()
             .insert_block(
                 tuned, None, None,
@@ -4108,10 +4108,10 @@ mod tests {
 
         // Create empty documents
         d.block_store()
-            .create_document(parent, crate::DocumentKind::Conversation, None)
+            .create_document(parent, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
-            .create_document(child, crate::DocumentKind::Conversation, None)
+            .create_document(child, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, child);
@@ -4133,8 +4133,8 @@ mod tests {
         let principal = PrincipalId::new();
         let parent = register_context(&d, Some("parent"), None, principal);
         let child = register_context(&d, Some("child"), Some(parent), principal);
-        d.block_store().create_document(parent, crate::DocumentKind::Conversation, None).unwrap();
-        d.block_store().create_document(child, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(parent, crate::DocKind::Conversation, None).unwrap();
+        d.block_store().create_document(child, crate::DocKind::Conversation, None).unwrap();
         d.kernel_db().lock().archive_context(parent).unwrap();
 
         let result = d.dispatch(&[s("drift"), s("merge")], &performer_caller(&d, child)).await;
@@ -4210,7 +4210,7 @@ mod tests {
         let source = register_context(&d, Some("order-source"), None, principal);
         let dest = register_context_with_model(&d, Some("order-dest"), None, principal, &["distill"]);
         for ctx in [source, dest] {
-            d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+            d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         }
         d.block_store()
             .insert_block(
@@ -4233,7 +4233,7 @@ mod tests {
         let parent = register_context(&d, Some("order-parent"), None, principal);
         let child = register_context_with_model(&d, Some("order-child"), Some(parent), principal, &["distill"]);
         for ctx in [parent, child] {
-            d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+            d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         }
         d.block_store()
             .insert_block(
@@ -4255,7 +4255,7 @@ mod tests {
         let principal = PrincipalId::new();
         let src = register_context(&d, Some("order-sender"), None, principal);
         let dst = register_context(&d, Some("order-receiver"), None, principal);
-        d.block_store().create_document(dst, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(dst, crate::DocKind::Conversation, None).unwrap();
         let caller = performer_caller(&d, src);
         let staged = d.dispatch(&[s("drift"), s("push"), s("--stage"), s("order-receiver"), s("staged")], &caller).await;
         assert!(staged.is_ok(), "stage failed: {}", staged.message());
@@ -4279,10 +4279,10 @@ mod tests {
         let parent = register_context(&d, Some("parent"), None, principal);
         let child = register_context_with_model(&d, Some("child"), Some(parent), principal, &["distill"]);
         d.block_store()
-            .create_document(parent, crate::DocumentKind::Conversation, None)
+            .create_document(parent, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
-            .create_document(child, crate::DocumentKind::Conversation, None)
+            .create_document(child, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block(
@@ -4334,10 +4334,10 @@ mod tests {
         let parent = register_context(&d, Some("perf-merge-parent"), None, owner);
         let child = register_context_with_model(&d, Some("perf-merge-child"), Some(parent), owner, &["distill"]);
         d.block_store()
-            .create_document(parent, crate::DocumentKind::Conversation, None)
+            .create_document(parent, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
-            .create_document(child, crate::DocumentKind::Conversation, None)
+            .create_document(child, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block(
@@ -4424,7 +4424,7 @@ mod tests {
 
         // Create empty document for source
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, ctx);

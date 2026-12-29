@@ -568,7 +568,7 @@ pub fn spawn_stream_flusher(store: SharedBlockStore) -> tokio::task::JoinHandle<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_store::DocumentKind;
+    use crate::DocKind;
     use crate::kernel_db::KernelDb;
     use kaijutsu_types::{BlockKind, ContentType, Role, Status};
 
@@ -579,7 +579,7 @@ mod tests {
         let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
         let store = BlockStore::with_db(db.clone(), ws, creator);
         let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let block = store
             .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "a", Status::Running, ContentType::Plain)
             .unwrap();
@@ -714,7 +714,7 @@ mod tests {
         let mut sub = bus.subscribe("block.>");
         let store = BlockStore::with_db_and_flows(db, ws, creator, bus);
         let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let block = store
             .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "", Status::Running, ContentType::Plain)
             .unwrap();

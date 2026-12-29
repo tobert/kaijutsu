@@ -29,7 +29,7 @@ async fn start_fixture_turn(
 use super::*;
 use crate::llm::MockClient;
 use kaijutsu_types::{BlockId, ContextState, SessionId};
-use crate::DocumentKind;
+use crate::DocKind;
 use std::time::Duration;
 
 async fn fixture(mock: Option<MockClient>) -> (Arc<Kernel>, ContextId, BlockId, crate::mcp::CallContext) {
@@ -90,7 +90,7 @@ async fn fixture_with_timeouts(
     let context = ContextId::new();
     let actor = PrincipalId::new();
     let reviewer = PrincipalId::new();
-    kernel.blocks().create_document(context, DocumentKind::Conversation, None).unwrap();
+    kernel.blocks().create_document(context, DocKind::Conversation, None).unwrap();
     {
         let db = kernel.kernel_db().lock();
         for (id, name) in [(actor, "performer"), (reviewer, "reviewer")] {
@@ -172,7 +172,7 @@ async fn wire_allow_uncovered_dispatcher(kernel: &Arc<Kernel>) -> Arc<crate::kj:
 /// performs it.
 fn bare_context(kernel: &Kernel, creator: PrincipalId) -> ContextId {
     let context = ContextId::new();
-    kernel.blocks().create_document(context, DocumentKind::Conversation, None).unwrap();
+    kernel.blocks().create_document(context, DocKind::Conversation, None).unwrap();
     let db = kernel.kernel_db().lock();
     let ws = db.get_or_create_default_workspace(creator).unwrap();
     db.insert_context_with_document(&crate::ContextRow {
@@ -938,7 +938,7 @@ async fn a_turn_whose_context_has_no_model_slot_refuses_naming_the_fix() {
     let (kernel, context, _after, call) = fixture(None).await;
     kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(MockClient::new("unused"))));
     let successor = ContextId::new();
-    kernel.blocks().create_document(successor, DocumentKind::Conversation, None).unwrap();
+    kernel.blocks().create_document(successor, DocKind::Conversation, None).unwrap();
     {
         let db = kernel.kernel_db().lock();
         let performer = db.get_context(context).unwrap().unwrap().performer.unwrap();
@@ -3406,7 +3406,7 @@ async fn media_with_different_slot_substitutes_cached_rendition_description() {
         }, ws).unwrap();
         db.mark_shadow(shadow, crate::kernel_db::DESCRIBE_SHADOW).unwrap();
         drop(db);
-        kernel.blocks().create_document(shadow, DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(shadow, DocKind::Conversation, None).unwrap();
         let source_block = kernel.blocks().non_draft_snapshots(context).unwrap()
             .into_iter().find(|b| b.content_type == ContentType::Media).unwrap().id;
         let key = crate::kernel_db::IndexKey::new(

@@ -3061,7 +3061,8 @@ mod tests {
         ResolverCtx, ResolverId, Span, Tick, TickClock, TickDelta,
     };
     use kaijutsu_kernel::Kernel;
-    use kaijutsu_kernel::block_store::{BlockStore, DocumentKind, SharedBlockStore};
+    use kaijutsu_kernel::block_store::{BlockStore, SharedBlockStore};
+    use kaijutsu_kernel::DocKind;
     use kaijutsu_kernel::flows::{BlockFlow, FlowBus, SharedBlockFlowBus};
     use kaijutsu_kernel::kernel_db::{PersistedAttachment, PersistedTrack};
     use kaijutsu_kernel::hyoushigi::{Attachment, BeatPolicy, Cadence, ClockKind};
@@ -3257,8 +3258,8 @@ mod tests {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let a = ContextId::new();
         let b = ContextId::new();
-        documents.create_document(a, DocumentKind::Conversation, None).unwrap();
-        documents.create_document(b, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(a, DocKind::Conversation, None).unwrap();
+        documents.create_document(b, DocKind::Conversation, None).unwrap();
         let (pa, pb) = (PrincipalId::new(), PrincipalId::new());
         let track = TrackId::solo();
         let policy = BeatPolicy::musician_default(); // 500 ms/beat
@@ -3329,7 +3330,7 @@ mod tests {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let context_of = |performer: Option<PrincipalId>| {
             let context = ContextId::new();
-            documents.create_document(context, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(context, DocKind::Conversation, None).unwrap();
             let db = kernel.kernel_db().lock();
             let creator = performer.unwrap_or_else(PrincipalId::new);
             let workspace = db.get_or_create_default_workspace(creator).unwrap();
@@ -3562,7 +3563,7 @@ mod tests {
     async fn snapshot_tracks_reports_live_in_memory_state() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         assert!(sched.snapshot_tracks().is_empty(), "no tracks yet");
@@ -3575,7 +3576,7 @@ mod tests {
         arm_track_with_markers(&kernel, &bass, 3);
         sched.attach(zither.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
         let ctx2 = ContextId::new();
-        documents.create_document(ctx2, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx2, DocKind::Conversation, None).unwrap();
         sched.attach(bass.clone(), ctx2, slow_attachment(), slow_policy()).unwrap();
 
         let snap = sched.snapshot_tracks();
@@ -3627,7 +3628,7 @@ mod tests {
     async fn commit_capture_lands_annotated_block_in_score_context() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track_id = TrackId::new("ear").unwrap();
         arm_track_with_markers(&kernel, &track_id, 3);
@@ -3672,7 +3673,7 @@ mod tests {
     async fn commit_capture_quantizes_against_the_rolling_anchor() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track_id = TrackId::new("ear").unwrap();
         arm_track_with_markers(&kernel, &track_id, 3);
@@ -3712,7 +3713,7 @@ mod tests {
     async fn commit_capture_refuses_unattached_and_malformed() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let played_by = PrincipalId::new();
 
@@ -3740,7 +3741,7 @@ mod tests {
     async fn commit_capture_follows_a_reattach_move() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let a = TrackId::new("ear-a").unwrap();
         let b = TrackId::new("ear-b").unwrap();
@@ -3774,7 +3775,7 @@ mod tests {
     async fn set_clock_switches_driver_and_estimates_slave_it() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track_id = TrackId::new("slaved").unwrap();
         arm_track_with_markers(&kernel, &track_id, 3);
@@ -3814,7 +3815,7 @@ mod tests {
     async fn clock_estimates_from_strangers_and_the_past_are_dropped() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
 
         // Unattached sender: nothing to resolve, no panic.
@@ -3838,7 +3839,7 @@ mod tests {
         let mut slaved = Vec::new();
         for name in ["one", "two"] {
             let ctx = ContextId::new();
-            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(ctx, DocKind::Conversation, None).unwrap();
             let track = TrackId::new(name).unwrap();
             arm_track_with_markers(&kernel, &track, 3);
             sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
@@ -3862,7 +3863,7 @@ mod tests {
     async fn modeled_clock_play_and_rearm_land_on_the_masters_grid() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::solo();
         arm_track_with_markers(&kernel, &track, 5);
@@ -3911,7 +3912,7 @@ mod tests {
     async fn play_produces_ticked_blocks_in_order_arm_is_stopped() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -3950,7 +3951,7 @@ mod tests {
     async fn grid_rearm_anchors_on_scheduled_not_actual_wakeup() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::solo();
         arm_track_with_markers(&kernel, &track, 5);
@@ -3976,7 +3977,7 @@ mod tests {
     async fn moderate_lateness_catches_up_within_cap_in_one_call() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::solo();
         arm_track_with_markers(&kernel, &track, 5);
@@ -4005,7 +4006,7 @@ mod tests {
     async fn stalled_wakeup_reseeds_grid_and_fires_once() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::solo();
         arm_track_with_markers(&kernel, &track, 5);
@@ -4038,7 +4039,7 @@ mod tests {
     async fn beat_epoch_is_backdated_to_the_scheduled_instant() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::solo();
         arm_track_with_markers(&kernel, &track, 2);
@@ -4086,7 +4087,7 @@ mod tests {
     async fn a_cell_committed_ahead_is_cued_with_its_lead() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let track = TrackId::solo();
         let tl = kernel.arm_track_timeline(
             track.clone(),
@@ -4138,7 +4139,7 @@ mod tests {
     async fn crossing_an_abc_cell_publishes_a_render_cue() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let track = TrackId::solo();
         // Arm the track with a DEFERRED cell + a resolver that commits valid ABC;
@@ -4228,7 +4229,7 @@ mod tests {
     async fn a_phrase_without_a_tempo_plays_at_the_tracks_tempo() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let track = TrackId::solo();
         let timeline = kernel.arm_track_timeline(
             track.clone(),
@@ -4339,7 +4340,7 @@ mod tests {
     async fn crossing_a_clip_cell_publishes_a_render_cue() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let track = TrackId::solo();
         let tl = kernel.arm_track_timeline(
@@ -4407,7 +4408,7 @@ mod tests {
     async fn stop_publishes_a_render_flush_cue() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::solo();
@@ -4436,7 +4437,7 @@ mod tests {
     async fn a_rolling_clock_emits_beat_sync_references() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::solo();
@@ -4488,7 +4489,7 @@ mod tests {
     async fn no_subscriber_no_beat_sync() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::solo();
@@ -4515,7 +4516,7 @@ mod tests {
     async fn set_tempo_reslaves_the_track_timeline_clock() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track_id = TrackId::solo();
@@ -4635,7 +4636,7 @@ mod tests {
             .unwrap();
         let keys = TrackId::new("keys").unwrap();
         let ctx2 = ContextId::new();
-        documents.create_document(ctx2, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx2, DocKind::Conversation, None).unwrap();
         let err = sched
             .attach(keys.clone(), ctx2, slow_attachment(), slow_policy())
             .expect_err("an unknown clock_kind must fail loud");
@@ -4655,7 +4656,7 @@ mod tests {
     async fn pause_freezes_and_resume_continues_at_plus_one() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -4696,8 +4697,8 @@ mod tests {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let a = ContextId::new();
         let b = ContextId::new();
-        documents.create_document(a, DocumentKind::Conversation, None).unwrap();
-        documents.create_document(b, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(a, DocKind::Conversation, None).unwrap();
+        documents.create_document(b, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -4739,7 +4740,7 @@ mod tests {
     async fn ooda_cadence_fires_every_n_beats_when_armed() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         kernel.arm_timeline(
             ctx,
             TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(0) },
@@ -4789,7 +4790,7 @@ mod tests {
     async fn phrase_boundaries_reported_every_beats_per_phrase() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         kernel.arm_timeline(
             ctx,
             TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(0) },
@@ -4834,7 +4835,7 @@ mod tests {
     async fn rotate_horizon_retires_parent_synchronously() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         kernel.arm_timeline(
             ctx,
             TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(0) },
@@ -4894,7 +4895,7 @@ mod tests {
     async fn rotate_cadence_gates_on_the_modulus() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         kernel.arm_timeline(
             ctx,
             TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(0) },
@@ -4931,7 +4932,7 @@ mod tests {
     async fn no_rotate_when_cadence_unset() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         kernel.arm_timeline(
             ctx,
             TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(0) },
@@ -4985,7 +4986,7 @@ mod tests {
 
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         // Pre-insert blocks carrying ticks up to T = 7 (the persisted musical
         // high-water: what a restart would load before re-arm).
@@ -5100,7 +5101,7 @@ mod tests {
         };
         let documents = shared_block_store_with_db(db.clone(), ws_id, principal);
         documents
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         (kernel, documents, db, ctx)
     }
@@ -5163,7 +5164,7 @@ mod tests {
             }).unwrap();
             db.update_performer(ctx, Some(performer)).unwrap();
         }
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let rc = MemoryBackend::new();
         rc.mkdir(Path::new(&format!("/{dir}")), 0o755).await.unwrap();
         rc.mkdir(Path::new(&format!("/{dir}/{verb}")), 0o755).await.unwrap();
@@ -5515,7 +5516,7 @@ mod tests {
         // prior session's materialized score) plus a non-ABC sibling that must be
         // ignored. The persisted `tracks` row points the track at it (restart state).
         let score = ContextId::new();
-        documents.create_document(score, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(score, DocKind::Conversation, None).unwrap();
         let player = PrincipalId::new();
         let seq = documents.reserve_block_id(score, player).unwrap().seq;
         let abc = BlockSnapshotBuilder::new(BlockId::new(score, player, seq), BlockKind::Text)
@@ -5698,7 +5699,7 @@ mod tests {
     async fn rotate_horizon_detaches_context_but_track_keeps_beating() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         preseed_markers(&kernel, ctx, 6);
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
@@ -5749,7 +5750,7 @@ mod tests {
     async fn an_attach_never_rewinds_the_pulse() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
         let track_id = TrackId::solo();
@@ -5776,7 +5777,7 @@ mod tests {
     async fn a_rotate_lifecycle_that_cannot_start_attaches_the_context_again() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
         let track_id = TrackId::solo();
@@ -5807,7 +5808,7 @@ mod tests {
         for _ in 0..24 {
             let (kernel, documents) = fresh_kernel_and_docs().await;
             let ctx = ContextId::new();
-            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(ctx, DocKind::Conversation, None).unwrap();
             let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
             let (a, b) = (TrackId::new("alpha").unwrap(), TrackId::new("beta").unwrap());
             sched.attach(a.clone(), ctx, attachment, policy).unwrap();
@@ -6048,7 +6049,7 @@ mod tests {
 
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         // Arm the track timeline with a marker (commit-margin-0), then attach to learn
         // the SCORE context — the score lives there now, so its beat() seq lane is what
@@ -6128,7 +6129,7 @@ mod tests {
 
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         // An anchor block so the Error blocks (which parent to the document tail)
         // have something to attach to.
         let player = PrincipalId::new();
@@ -6189,7 +6190,7 @@ mod tests {
         }
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let attached = ContextId::new();
-        documents.create_document(attached, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(attached, DocKind::Conversation, None).unwrap();
         insert_player_abc(&documents, attached, PrincipalId::new(), "X:1\nK:C\nCDEF|\n");
         let source = BlockId::new(ContextId::new(), PrincipalId::new(), 0);
         let track = TrackId::solo();
@@ -6208,7 +6209,7 @@ mod tests {
         assert_eq!(scheduler.tracks[&track].failure_water, 0, "failed insert retains feedback");
         assert!(!documents.block_snapshots(attached).unwrap().iter().any(|b| b.kind == BlockKind::Error),
             "an unavailable origin must not retarget feedback to an attached sibling");
-        documents.create_document(source.context_id, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(source.context_id, DocKind::Conversation, None).unwrap();
         documents.insert_from_snapshot_as(source.context_id, BlockSnapshotBuilder::new(source, BlockKind::Text)
             .role(BlockRole::User).content("original seed").build(), None, Some(source.principal_id)).unwrap();
         for beat in 2..=6 {
@@ -6226,7 +6227,7 @@ mod tests {
     async fn failure_feedback_waits_for_an_anchor_then_delivers_once() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let context = ContextId::new();
-        documents.create_document(context, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(context, DocKind::Conversation, None).unwrap();
         preseed_failing_cells(&kernel, context, 1);
         let track = TrackId::solo();
         let mut scheduler = BeatScheduler::new(kernel, documents.clone());
@@ -6264,7 +6265,7 @@ mod tests {
         }
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let attached = ContextId::new();
-        documents.create_document(attached, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(attached, DocKind::Conversation, None).unwrap();
         let anchor = insert_player_abc(&documents, attached, PrincipalId::new(), "X:1\nK:C\nCDEF|\n");
         let missing = BlockId::new(ContextId::new(), PrincipalId::new(), 0);
         let track = TrackId::solo();
@@ -6329,8 +6330,8 @@ mod tests {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let a = ContextId::new();
         let b = ContextId::new();
-        documents.create_document(a, DocumentKind::Conversation, None).unwrap();
-        documents.create_document(b, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(a, DocKind::Conversation, None).unwrap();
+        documents.create_document(b, DocKind::Conversation, None).unwrap();
         // Each producer plays under its own principal; anchor blocks give the Error
         // blocks a document tail to attach to.
         let pa = PrincipalId::new();
@@ -6435,7 +6436,7 @@ mod tests {
 
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let player = PrincipalId::new();
         insert_player_abc(&documents, ctx, player, "X:1\nK:C\nCDEF|\n");
 
@@ -6532,8 +6533,8 @@ mod tests {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let a = ContextId::new();
         let b = ContextId::new();
-        documents.create_document(a, DocumentKind::Conversation, None).unwrap();
-        documents.create_document(b, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(a, DocKind::Conversation, None).unwrap();
+        documents.create_document(b, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -6569,8 +6570,8 @@ mod tests {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let probe = ContextId::new();
         let musician = ContextId::new();
-        documents.create_document(probe, DocumentKind::Conversation, None).unwrap();
-        documents.create_document(musician, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(probe, DocKind::Conversation, None).unwrap();
+        documents.create_document(musician, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -6599,7 +6600,7 @@ mod tests {
     async fn fresh_context_attaches_at_track_playhead_no_catchup() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let a = ContextId::new();
-        documents.create_document(a, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(a, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -6613,7 +6614,7 @@ mod tests {
 
         // A FRESH context b (no pre-existing timeline) attaches to the running track.
         let b = ContextId::new();
-        documents.create_document(b, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(b, DocKind::Conversation, None).unwrap();
         sched.attach(track_id.clone(), b, slow_attachment(), slow_policy()).unwrap();
         assert_eq!(
             sched.track_playhead(&track_id).unwrap(),
@@ -6637,8 +6638,8 @@ mod tests {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let a = ContextId::new();
         let b = ContextId::new();
-        documents.create_document(a, DocumentKind::Conversation, None).unwrap();
-        documents.create_document(b, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(a, DocKind::Conversation, None).unwrap();
+        documents.create_document(b, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -6674,7 +6675,7 @@ mod tests {
     async fn stop_is_clock_only_does_not_disarm_ooda() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -6702,7 +6703,7 @@ mod tests {
     async fn stop_then_play_within_one_period_beats_once() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -6732,7 +6733,7 @@ mod tests {
         use kaijutsu_types::{BlockId, BlockKind, BlockSnapshotBuilder};
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let thin = ContextId::new();
-        documents.create_document(thin, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(thin, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
@@ -6747,7 +6748,7 @@ mod tests {
 
         // A thick context with committed history up to tick 20 attaches.
         let thick = ContextId::new();
-        documents.create_document(thick, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(thick, DocKind::Conversation, None).unwrap();
         let player = PrincipalId::new();
         let seq = documents.reserve_block_id(thick, player).unwrap().seq;
         let snap = BlockSnapshotBuilder::new(BlockId::new(thick, player, seq), BlockKind::Text)
@@ -6825,7 +6826,7 @@ mod tests {
     async fn delete_tears_down_the_live_track_and_timeline() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::new("bass").unwrap();
         arm_track_with_markers(&kernel, &track, 3);
@@ -6886,7 +6887,7 @@ mod tests {
             )
             .unwrap();
         }
-        documents.create_document(ctx_b, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx_b, DocKind::Conversation, None).unwrap();
 
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let track = TrackId::new("bass").unwrap();
@@ -7024,7 +7025,7 @@ mod tests {
                 preset_id: None, origin_host: None, performer: None,
                 supervisor_ctx: None, persona: None, board_id: None,
             }, ws).unwrap();
-            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         }
         let watch = TrackId::new("banto-watch").unwrap();
         let stopped_watch = TrackId::new("paused-watch").unwrap();
@@ -7248,7 +7249,7 @@ mod tests {
     async fn materialize_track_recovers_from_lagging_past_retention_and_surfaces_error() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let track = TrackId::new("gap-recover").unwrap();
 
         let clock = TickClock {
@@ -7326,7 +7327,7 @@ mod tests {
     async fn same_beat_heard_sees_newly_committed_abc_before_worker_flush() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let track = TrackId::new("same-beat-heard").unwrap();
         let clock = TickClock {
             ticks_per_sec: 1.0,
@@ -7549,7 +7550,7 @@ mod tests {
     async fn explicit_detach_invalidates_inflight_rotate_fallback_reattach() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sched = BeatScheduler::new(kernel, documents);
         let track = TrackId::new("detach-gen").unwrap();
         let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 1 };
@@ -7587,7 +7588,7 @@ mod tests {
     async fn play_gen_blocks_stale_lookahead_cues_after_pause() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut sub = kernel.block_flows().subscribe("block.render_cue");
         let mut sched = BeatScheduler::new(kernel.clone(), documents);
         let track = TrackId::new("play-gen").unwrap();
@@ -7677,7 +7678,7 @@ mod tests {
     async fn same_beat_heard_updates_even_while_prior_materialization_is_in_flight() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let track = TrackId::new("inflight-heard").unwrap();
         let clock = TickClock {
             ticks_per_sec: 1.0,

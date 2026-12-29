@@ -3765,7 +3765,7 @@ pub(crate) mod tests {
         // `register_context` writes the rows only; a resident document is
         // what carries a version.
         d.blocks
-            .create_document(ctx_id, crate::block_store::DocumentKind::Conversation, None)
+            .create_document(ctx_id, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = caller_with_context(ctx_id);
@@ -5337,7 +5337,7 @@ pub(crate) mod tests {
         let ctx = register_context(&d, Some("hydra"), None, principal);
         // Seed a block so the default prefix marker (current tail) resolves.
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         let tail = d
             .block_store()
@@ -5393,7 +5393,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("hydra-w0"), None, principal);
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block_as(
@@ -5430,7 +5430,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("hydra-mark"), None, principal);
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block_as(
@@ -7669,7 +7669,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let early = register_context_with_model(&d, Some("early-ctx"), None, principal, &[]);
-        d.block_store().create_document(early, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(early, crate::DocKind::Conversation, None).unwrap();
         d.block_store()
             .insert_block(
                 early, None, None, kaijutsu_types::Role::User, kaijutsu_types::BlockKind::Text, "material",
@@ -7699,7 +7699,7 @@ pub(crate) mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let source = register_context_with_model(&d, Some("council-distill"), None, principal, &[]);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         d.block_store()
             .insert_block(
                 source, None, None, kaijutsu_types::Role::User, kaijutsu_types::BlockKind::Text, "material",
@@ -8658,7 +8658,7 @@ pub(crate) mod tests {
             d.kernel_db().lock().update_performer(ctx, Some(who)).unwrap();
         }
         for ctx in [root, seat, lane] {
-            let _ = d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None);
+            let _ = d.block_store().create_document(ctx, crate::DocKind::Conversation, None);
         }
         let situation = |ctx: ContextId| {
             let d = &d;
@@ -8760,7 +8760,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("promptctx"), None, principal);
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block_as(
@@ -8830,7 +8830,7 @@ pub(crate) mod tests {
 
         for (ctx, marker) in [(current, "current marker"), (other, "other marker")] {
             d.block_store()
-                .create_document(ctx, crate::DocumentKind::Conversation, None)
+                .create_document(ctx, crate::DocKind::Conversation, None)
                 .unwrap();
             d.block_store()
                 .insert_block_as(
@@ -8873,7 +8873,7 @@ pub(crate) mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("stagingctx"), None, principal);
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         {
             let mut drift = d.drift_router().write();

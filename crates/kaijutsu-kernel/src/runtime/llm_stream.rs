@@ -3882,7 +3882,7 @@ mod closing_completion_tests {
             let actor = PrincipalId::new();
             let context = register_context(&dispatcher, Some("terminal-yield"), None, actor);
             kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let now = kaijutsu_types::now_millis() as i64;
             let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
             let mut call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
@@ -3997,7 +3997,7 @@ mod closing_completion_tests {
             let actor = PrincipalId::new();
             let context = register_context(&dispatcher, Some("leaving"), None, actor);
             kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let now = kaijutsu_types::now_millis() as i64;
             let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
             assert!(kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap());
@@ -4066,7 +4066,7 @@ mod closing_completion_tests {
         let actor = PrincipalId::new();
         let context = register_context(&dispatcher, Some("closing-completion"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let now = kaijutsu_types::now_millis() as i64;
         let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
         kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap();

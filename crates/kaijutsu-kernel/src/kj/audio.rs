@@ -1913,7 +1913,7 @@ mod tests {
         use kaijutsu_types::{ContextId, PrincipalId, TrackId};
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let score = ContextId::new();
-        d.block_store().create_document(score, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(score, crate::DocKind::Conversation, None).unwrap();
         let abc = one_note_abc("C");
         let writer = PrincipalId::new();
         let mut after = None;
@@ -1925,7 +1925,7 @@ mod tests {
         let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let hush_score = ContextId::new();
-        d.block_store().create_document(hush_score, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(hush_score, crate::DocKind::Conversation, None).unwrap();
         let snapshot = |id: &str, score_context| TrackSnapshot {
             id: TrackId::new(id).unwrap(),
             score_context,
@@ -2102,7 +2102,7 @@ mod tests {
     }
 
     fn seed_abc_score(d: &crate::kj::KjDispatcher, score: ContextId, abc: &str) {
-        d.block_store().create_document(score, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(score, crate::DocKind::Conversation, None).unwrap();
         let writer = PrincipalId::new();
         let mut block = abc_block(1, 32, abc);
         block.id = kaijutsu_types::BlockId::new(score, writer, 1);
@@ -2413,7 +2413,7 @@ mod tests {
         let cas = d.kernel().cas();
         let midi_hash = cas.store(&tiny_midi(), MIDI_MIME).unwrap().to_string();
         let score = ContextId::new();
-        d.block_store().create_document(score, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(score, crate::DocKind::Conversation, None).unwrap();
         let writer = PrincipalId::new();
         let mut cell = abc_block(1, 32, &one_note_abc("C"));
         cell.id = kaijutsu_types::BlockId::new(score, writer, 1);

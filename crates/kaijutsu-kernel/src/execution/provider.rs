@@ -169,7 +169,7 @@ impl Default for RegistryInner {
 }
 
 /// Callback invoked when a provider reconnects (same `boot_id` or new `boot_id`)
-/// so higher-level coordinators (Wave 3 `ShellOperationRegistry`) can reconcile
+/// so higher-level coordinators (`ShellOperationRegistry`) can reconcile
 /// durable background operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReconcileNotice {

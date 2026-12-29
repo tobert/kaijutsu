@@ -134,7 +134,6 @@ pub use peers::{
     PeerConfig, PeerError, PeerInfo, PeerRegistry,
     SharedPeerRegistry, peer_key, shared_peer_registry,
 };
-pub use block_store::DocumentKind;
 pub use block_store::{
     BlockStore, BlockStoreError, BlockStoreResult, DbHandle, SharedBlockStore, shared_block_store,
 };
@@ -222,7 +221,7 @@ pub use flows::{
     shared_weather_flow_bus,
 };
 pub use kernel_db::{
-    ContextEdgeRow, ContextEnvRow, ContextRow, ContextShellRow, ContextUsageRow, DocSnapshotRow,
+    ContextEdgeRow, ContextEnvRow, ContextRow, ContextShellRow, ContextUsageRow,
     DocumentRow, KernelDb, KernelDbError, KernelDbResult, PresetRow, RawUsage, TurnRow, TurnStart,
     TurnTotals, WorkspacePathRow, WorkspaceRow, context_used_pct,
 };

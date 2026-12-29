@@ -1920,7 +1920,7 @@ mod tests {
                     &crate::config_mounts::ConfigMounts::new(dir.join("config")), Some(&dir), &[], &[]).await.unwrap();
                 let context = shared.kernel_db.lock().get_character(principal).unwrap().unwrap().root_ctx.unwrap();
                 if !shared.kernel.blocks().contains(context) {
-                    shared.kernel.blocks().create_document(context, kaijutsu_kernel::DocumentKind::Conversation, None).unwrap();
+                    shared.kernel.blocks().create_document(context, kaijutsu_kernel::DocKind::Conversation, None).unwrap();
                 }
                 let mut binding = ContextToolBinding::new();
                 binding.grant(Capability::Facade("shell_readonly".into()));

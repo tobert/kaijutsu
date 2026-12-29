@@ -1061,7 +1061,7 @@ mod tests {
         let d = Arc::new(test_dispatcher_rc().await);
         let principal = person(&d).await;
         let ctx = make_context(&d, "receipts", principal);
-        d.kernel().blocks().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.kernel().blocks().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         let repl = open_repl(&d, ctx, principal, "test").await;
 
         // Allowed run writes a durable receipt and zero conversation blocks.

@@ -27,7 +27,7 @@ struct Rig {
 
 fn seed_conversation(d: &KjDispatcher, context: ContextId, principal: PrincipalId, text: &str) {
     d.block_store()
-        .create_document(context, crate::DocumentKind::Conversation, None)
+        .create_document(context, crate::DocKind::Conversation, None)
         .unwrap();
     d.block_store()
         .insert_block_as(

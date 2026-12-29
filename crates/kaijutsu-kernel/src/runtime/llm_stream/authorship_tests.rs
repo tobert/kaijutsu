@@ -1,6 +1,6 @@
 //! Verifies provider-output vs kernel-output block authorship.
 use super::*;
-use crate::block_store::DocumentKind;
+use crate::DocKind;
 use crate::llm::{MockClient, Provider};
 
 
@@ -14,7 +14,7 @@ async fn drive_turn_with_tool_call(kernel: Arc<Kernel>) -> (SharedBlockStore, Co
     let documents = kernel.blocks().clone();
     let ctx = ContextId::new();
     documents
-        .create_document(ctx, DocumentKind::Conversation, None)
+        .create_document(ctx, DocKind::Conversation, None)
         .unwrap();
 
     let player = PrincipalId::new();

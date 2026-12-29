@@ -195,7 +195,7 @@ fn a_database_without_dismissal_records_gains_an_empty_table_and_a_drift_lookup_
 }
 
 #[test]
-fn a_database_without_wave_tables_gains_them_empty_and_preserves_rows() {
+fn a_database_without_newer_tables_gains_them_empty_and_preserves_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kernel.db");
     load(&path, FLOOR);

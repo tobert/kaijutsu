@@ -1,6 +1,6 @@
 //! Verifies document ordering when a failed tool call inserts an error child block.
 use super::*;
-use crate::block_store::DocumentKind;
+use crate::DocKind;
 use crate::llm::{MockClient, Provider};
 
 
@@ -11,7 +11,7 @@ async fn drive_turn_with(provider: Provider, kernel: Arc<Kernel>) -> (SharedBloc
     let documents = kernel.blocks().clone();
     let ctx = ContextId::new();
     documents
-        .create_document(ctx, DocumentKind::Conversation, None)
+        .create_document(ctx, DocKind::Conversation, None)
         .unwrap();
 
     let player = PrincipalId::new();

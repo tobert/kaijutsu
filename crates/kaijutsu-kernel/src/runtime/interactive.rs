@@ -239,7 +239,7 @@ mod tests {
         let performer = crate::kj::test_helpers::root_character(&dispatcher);
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("interactive-owner"), None, requester);
         dispatcher.kernel_db().lock().update_performer(context, Some(performer)).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         (dispatcher, ShellIdentity { requester, performer, reviewer: None,
             context, session: kaijutsu_types::SessionId::new() })
     }
@@ -436,7 +436,7 @@ mod tests {
                 context_id: identity.context, cwd: Some("/scratch".into()), updated_at: 0,
             }).unwrap();
             let target = crate::kj::test_helpers::register_context(&dispatcher, Some("switch-target"), None, identity.performer);
-            kernel.blocks().create_document(target, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(target, crate::DocKind::Conversation, None).unwrap();
             let (submission, mut switches) = submit(kernel, identity, ShellPolicy::Agent,
                 ShellSource::Code(format!("kj context switch {target}")), true).await.unwrap();
             let switch = tokio::time::timeout(std::time::Duration::from_secs(3), switches.recv()).await.unwrap().unwrap();

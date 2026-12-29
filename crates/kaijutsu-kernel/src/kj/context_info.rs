@@ -1353,7 +1353,7 @@ mod tests {
         let performer = d.kernel_db().lock().context_character(caller_ctx).unwrap().unwrap().principal_id;
         let log = register_context(&d, Some("noter-handoff"), None, performer);
         d.kernel_db().lock().set_character_handoff_ctx(performer, Some(log)).unwrap();
-        d.block_store().create_document(log, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(log, crate::DocKind::Conversation, None).unwrap();
         let note = kaijutsu_types::BlockSnapshot::text(
             kaijutsu_types::BlockId::new(log, performer, 0), None, kaijutsu_types::Role::User, "remember the migration",
         );

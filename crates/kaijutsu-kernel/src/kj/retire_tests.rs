@@ -188,7 +188,7 @@ async fn a_retirement_that_cannot_archive_one_context_changes_nothing() {
 async fn a_held_drift_refuses_the_retirement_before_anything_changes() {
     let h = house().await;
     for context in [h.console, h.lane] {
-        h.d.block_store().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        h.d.block_store().create_document(context, crate::DocKind::Conversation, None).unwrap();
     }
     let pushed = h.d.dispatch(&[s("drift"), s("push"), s("console"), s("hold")], &caller(h.lane, h.coder)).await;
     assert!(pushed.is_ok(), "{}", pushed.message());

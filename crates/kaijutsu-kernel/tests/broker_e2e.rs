@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use kaijutsu_kernel::block_store::{DocumentKind, SharedBlockStore, shared_block_store_with_db};
+use kaijutsu_kernel::block_store::{SharedBlockStore, shared_block_store_with_db};
+use kaijutsu_kernel::DocKind;
 use kaijutsu_kernel::kernel_db::{ContextRow, DocumentRow, KernelDb};
 use kaijutsu_kernel::llm::hydrate_from_blocks;
 use kaijutsu_kernel::mcp::{
@@ -113,7 +114,7 @@ async fn setup() -> Fixture {
         g.insert_document(&DocumentRow {
             document_id: ctx_id,
                         workspace_id: ws_id,
-            doc_kind: DocumentKind::File,
+            doc_kind: DocKind::File,
             language: None,
             path: None,
             created_at: now_millis() as i64,
@@ -122,7 +123,7 @@ async fn setup() -> Fixture {
         .unwrap();
         insert_context_row(&g, ctx_id, ws_id, creator);
     }
-    store.create_document(ctx_id, DocumentKind::File, None).unwrap();
+    store.create_document(ctx_id, DocKind::File, None).unwrap();
 
     let file_cache = kernel.file_cache().clone();
     kernel
@@ -1432,7 +1433,7 @@ async fn setup_with_db() -> (Fixture, Arc<parking_lot::Mutex<KernelDb>>) {
         g.insert_document(&DocumentRow {
             document_id: ctx_id,
                         workspace_id: ws_id,
-            doc_kind: DocumentKind::File,
+            doc_kind: DocKind::File,
             language: None,
             path: None,
             created_at: now_millis() as i64,
@@ -1464,7 +1465,7 @@ async fn setup_with_db() -> (Fixture, Arc<parking_lot::Mutex<KernelDb>>) {
         })
         .unwrap();
     }
-    store.create_document(ctx_id, DocumentKind::File, None).unwrap();
+    store.create_document(ctx_id, DocKind::File, None).unwrap();
 
     let file_cache = kernel.file_cache().clone();
     kernel
@@ -1748,7 +1749,7 @@ async fn hooks_persist_across_kernel_restart() {
         g.insert_document(&DocumentRow {
             document_id: sys.inv.context_id.unwrap(),
             workspace_id: ws_id,
-            doc_kind: DocumentKind::File,
+            doc_kind: DocKind::File,
             language: None,
             path: None,
             created_at: now_millis() as i64,

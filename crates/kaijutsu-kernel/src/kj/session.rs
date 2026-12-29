@@ -2206,7 +2206,7 @@ mod tests {
     /// One block in `ctx`, so a turn has an anchor.
     fn seed_block(d: &KjDispatcher, ctx: ContextId, author: PrincipalId) {
         // The rc lifecycle may have made the document already.
-        let _ = d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None);
+        let _ = d.block_store().create_document(ctx, crate::DocKind::Conversation, None);
         d.block_store().insert_block_as(ctx, None, d.block_store().last_block_id(ctx).as_ref(), kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "seed", kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain,
             Some(author)).unwrap();
@@ -3177,7 +3177,7 @@ mod tests {
             db.write_context_character_client(ctx, agent, Some(root_ctx)).unwrap();
         }
         let blocks = d.block_store();
-        blocks.create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         let seed = blocks
             .insert_block_as(
                 ctx,

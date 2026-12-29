@@ -236,7 +236,7 @@
         d.set_self_arc();
         let ctx = register_context(&d, Some("md-data"), None, PrincipalId::new());
         perform_with_rc_dir(&d, ctx, "mddata");
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         for name in ["S00-former.md", "README.md"] {
             install_rc_script_file(&d, &format!("/config/rc/mddata/create/{name}"), "data only").await;
         }
@@ -451,7 +451,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
                 let read = d.dispatch(&["board".into(), "read".into(), topic], &caller).await;
                 assert!(read.is_ok(), "{}", read.message());
                 assert!(read.message().contains("Observations of context"));
-                match d.block_store().create_document(source, crate::DocumentKind::Conversation, None) {
+                match d.block_store().create_document(source, crate::DocKind::Conversation, None) {
                     Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
                     Err(e) => panic!("create source document: {e}"),
                 }
@@ -1119,7 +1119,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         let name = rc_performer(&d, "musician");
         let performer = d.kernel_db().lock().get_character_by_name(&name).unwrap().unwrap().principal_id;
         let ctx = register_context_with_model(&d, Some("player"), Some(root), performer, &["model"]);
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         d.block_store().insert_block_as(ctx, None, None, Role::System, BlockKind::Text,
             "Play the next phrase.", Status::Done, ContentType::Plain, Some(performer)).unwrap();
         let (mock, sent) = MockClient::new("X:1\nK:C\nCDEF|\n").recording_sent_messages();
@@ -1458,7 +1458,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         perform_with_rc_dir(&d, child, "test");
         // The child needs a block for the default prefix marker to resolve.
         d.block_store()
-            .create_document(child, crate::DocumentKind::Conversation, None)
+            .create_document(child, crate::DocKind::Conversation, None)
             .unwrap();
         d.block_store()
             .insert_block_as(
@@ -2122,7 +2122,7 @@ esac
         perform_with_rc_dir(&d, dst, "test");
         // Flush requires a BlockStore document for the destination.
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let caller = performer_caller(&d, src);
@@ -2164,7 +2164,7 @@ esac
         let dst = register_context(&d, Some("dst"), None, principal);
         perform_with_rc_dir(&d, dst, "test");
         d.block_store()
-            .create_document(dst, crate::DocumentKind::Conversation, None)
+            .create_document(dst, crate::DocKind::Conversation, None)
             .unwrap();
 
         let caller = performer_caller(&d, src);
@@ -2217,7 +2217,7 @@ esac
         // The no-op `create` script above already made `rc::run` seed the
         // BlockStore document before it ran — tolerate that here rather
         // than requiring this call to be the one that creates it.
-        match d.block_store().create_document(parent_id, crate::DocumentKind::Conversation, None) {
+        match d.block_store().create_document(parent_id, crate::DocKind::Conversation, None) {
             Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
             Err(e) => panic!("could not seed the parent document: {e}"),
         }
@@ -2317,7 +2317,7 @@ esac
         // The no-op `create` script above already made `rc::run` seed the
         // BlockStore document before it ran — tolerate that here rather
         // than requiring this call to be the one that creates it.
-        match d.block_store().create_document(parent_id, crate::DocumentKind::Conversation, None) {
+        match d.block_store().create_document(parent_id, crate::DocKind::Conversation, None) {
             Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
             Err(e) => panic!("could not seed the parent document: {e}"),
         }
@@ -4841,7 +4841,7 @@ esac
                 let parent = register_context(&d, Some("wired-parent"), None, principal);
                 perform_with_rc_dir(&d, parent, "test");
                 d.block_store()
-                    .create_document(parent, crate::DocumentKind::Conversation, None)
+                    .create_document(parent, crate::DocKind::Conversation, None)
                     .unwrap();
                 let caller = KjCaller { privileged: true, ..caller_with_context(parent) };
                 let r = d.dispatch(&argv(&["fork", "--name", "wired-child"]), &caller).await;
@@ -4860,7 +4860,7 @@ esac
                 let dst = register_context(&d, Some("wired-dst"), None, principal);
                 perform_with_rc_dir(&d, dst, "test");
                 d.block_store()
-                    .create_document(dst, crate::DocumentKind::Conversation, None)
+                    .create_document(dst, crate::DocKind::Conversation, None)
                     .unwrap();
                 let caller = performer_caller(&d, src);
                 let r = d
@@ -4874,7 +4874,7 @@ esac
             VERB_SUBMIT => {
                 let ctx = register_context(&d, Some("wired-submit"), None, principal);
                 d.block_store()
-                    .create_document(ctx, crate::DocumentKind::Conversation, None)
+                    .create_document(ctx, crate::DocKind::Conversation, None)
                     .unwrap();
                 d.block_store().edit_draft(ctx, principal, 0, "hello", 0).unwrap();
                 // A submit with no performer is refused before it commits,
@@ -4911,7 +4911,7 @@ esac
                 let ctx = crate::kj::test_helpers::register_rooted_context(&d, Some("wired-archive"), principal);
                 perform_with_rc_dir(&d, ctx, "test");
                 d.block_store()
-                    .create_document(ctx, crate::DocumentKind::Conversation, None)
+                    .create_document(ctx, crate::DocKind::Conversation, None)
                     .unwrap();
                 let caller = root_archiver(&d);
                 let r = d.dispatch(&argv(&["context", "archive", "wired-archive"]), &caller).await;
@@ -4923,7 +4923,7 @@ esac
                 // failed, and its end fires `done`; only the run row is under test.
                 let ctx = crate::kj::test_helpers::register_context_with_model(&d, Some("wired-done"), None, principal, &["model"]);
                 perform_with_rc_dir(&d, ctx, "test");
-                d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+                d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
                 d.block_store().insert_block_as(ctx, None, None, Role::User, BlockKind::Text, "go".to_string(),
                     Status::Done, ContentType::Plain, Some(principal)).unwrap();
                 let caller = KjCaller { privileged: true, ..caller_with_context(ctx) };
@@ -5658,7 +5658,7 @@ esac
         let ctx = register_context(d, Some(label), Some(supervisor), character);
         d.kernel_db().lock().update_performer(ctx, Some(character)).unwrap();
         perform_with_rc_dir(d, ctx, dir);
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         ctx
     }
 
@@ -6842,14 +6842,14 @@ esac
         });
     }
 
-    /// Gate 1 red test (Wave 4B): nested RC invocations (`rc_depth >= 1`) must
+    /// Nested RC invocations (`rc_depth >= 1`) must
     /// trampoline onto a fresh top-level `Burst` task instead of recursing
     /// inline inside the parent's `LocalSet` future, preserving the invoking
     /// `KjCaller` identity, `rc_depth`, cancellation propagation, and the
     /// `MAX_RC_DEPTH` recursion guard.
     #[test]
     fn nested_rc_chain_executes_flat_preserving_caller_depth_cancel_and_guard() {
-        crate::spawn_kaish_thread("rc-trampoline-red", || {
+        crate::spawn_kaish_thread("rc-trampoline", || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -6972,7 +6972,7 @@ esac
                     assert_eq!(hop1.caller_trace.tracestate, trace.tracestate);
                     assert_eq!(hop1.caller_tool_call, Some(tool_call));
 
-                    // Core Wave 4B assertion: every nested hop (rc_depth >= 1) must NOT inherit
+                    // Core assertion: every nested hop (rc_depth >= 1) must NOT inherit
                     // the parent's `RC_TASK_DEPTH` task-local (i.e. it trampolined onto a fresh
                     // top-level task instead of recursing inline on the parent future stack).
                     for nested in probes.iter().filter(|p| p.caller_rc_depth >= 1) {
@@ -6998,12 +6998,12 @@ esac
                     d.kernel().shutdown_runtime_worker().await.unwrap();
                 });
         })
-        .expect("spawn rc-trampoline-red thread")
+        .expect("spawn rc-trampoline thread")
         .join()
-        .expect("rc-trampoline-red thread panicked");
+        .expect("rc-trampoline thread panicked");
     }
 
-    /// Wave 4B: canceling the parent token mid-run cancels the trampolined
+    /// Canceling the parent token mid-run cancels the trampolined
     /// child `Burst` RC task and settles its `rc_runs` row; dropping the parent
     /// waiter future mid-await cancels the child via the drop guard with no
     /// orphan execution or unfinished `rc_runs` row.

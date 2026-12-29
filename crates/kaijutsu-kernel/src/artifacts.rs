@@ -577,7 +577,7 @@ mod tests {
         let db_path = dir.path().join("kernel.db");
         {
             let db = KernelDb::open(&db_path).unwrap();
-            // Simulate a pre-Wave-4D database by dropping the new tables.
+            // Simulate a database from before these tables by dropping them.
             db.conn_for_ledger()
                 .execute_batch(
                     "DROP TABLE artifact_collection_grants;

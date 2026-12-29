@@ -1,6 +1,7 @@
 //! End-to-end tests of `process_llm_stream` terminal `TurnFlow` publication.
 use super::*;
-use crate::block_store::{BlockStore, DocumentKind};
+use crate::block_store::BlockStore;
+use crate::DocKind;
 use crate::flows::{FlowBus, SharedBlockFlowBus};
 use crate::kernel_db::KernelDb;
 use crate::llm::{MockClient, Provider};
@@ -68,7 +69,7 @@ async fn drive_turn_offering(
     let ctx = ContextId::new();
     let player = PrincipalId::new();
     documents
-        .create_document(ctx, DocumentKind::Conversation, None)
+        .create_document(ctx, DocKind::Conversation, None)
         .unwrap();
     {
         let db = kernel.kernel_db().lock();
@@ -1194,7 +1195,7 @@ async fn yield_turn_with_evidence(
     install_rc_script_file(&dispatcher, "/config/rc/yield-test/done/00-record.kai",
         r#"kj block create --role system --kind text --content-type text/markdown --content "report:$KJ_DONE_STATUS:$KJ_DONE_FEEDBACK""#).await;
     let documents = kernel.blocks().clone();
-    documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+    documents.create_document(ctx, DocKind::Conversation, None).unwrap();
     let mut binding = ContextToolBinding::new();
     binding.grant(Capability::Facade("shell".into()));
     if gate == YieldGate::AskDrive { binding.grant(Capability::Drive); }

@@ -254,7 +254,7 @@ mod tests {
             // A root character, so every path runs the uncovered `echo`.
             let principal = crate::kj::test_helpers::root_character(&dispatcher);
             let context = register_context(&dispatcher, Some("admitted-before-archive"), None, principal);
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let identity = ShellIdentity { requester: principal, performer: principal, reviewer: None,
                 context, session: SessionId::new() };
             let releases = crate::kj::test_helpers::park_runtime_pool(kernel).await;

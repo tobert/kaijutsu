@@ -746,7 +746,7 @@ impl BlockContent {
         }
     }
 
-    /// Replace header during sequential oplog replay.
+    /// Replace the whole header.
     pub fn replace_header(&mut self, header: BlockHeader) {
         self.header = header;
         self.refresh_draft_revision();

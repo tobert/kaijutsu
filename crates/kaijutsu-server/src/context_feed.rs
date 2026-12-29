@@ -577,7 +577,8 @@ mod tests {
     async fn draft_submission_stays_complete_at_the_delivery_limit() {
         use capnp::capability::FromClientHook;
         use kaijutsu_client::{ContextChange, ContextMirror, FeedEvent, context_feed_channel};
-        use kaijutsu_kernel::{BlockStore, block_store::DocumentKind};
+        use kaijutsu_kernel::BlockStore;
+        use kaijutsu_kernel::DocKind;
         use kaijutsu_kernel::flows::FlowBus;
         use std::sync::Arc;
 
@@ -586,7 +587,7 @@ mod tests {
             let me = PrincipalId::new();
             let bus = Arc::new(FlowBus::new(FEED_BATCH_MAX * 4));
             let store = BlockStore::with_flows(me, bus.clone());
-            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            store.create_document(ctx, DocKind::Conversation, None).unwrap();
             let id = store.edit_draft(ctx, me, 0, "hello", 0).unwrap();
             let sub = bus.subscribe("block.>");
             let mut mirror = ContextMirror::new(ctx);

@@ -304,7 +304,7 @@ mod tests {
         let kernel = crate::Kernel::new_ephemeral("score-delivery").await;
         let context = ContextId::new();
         let performer = PrincipalId::new();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         for case in ["normal", "soft", "hard", "interactive", "no-output", "ephemeral", "excluded",
             "track", "wrong-author", "beat", "wrong-role", "wrong-kind", "unfinished"] {
             let author = match case {

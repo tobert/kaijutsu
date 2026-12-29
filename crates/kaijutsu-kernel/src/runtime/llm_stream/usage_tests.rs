@@ -1,6 +1,6 @@
 //! Token-usage gauge coverage (`ContextUsageRow`).
 use super::*;
-use crate::block_store::DocumentKind;
+use crate::DocKind;
 use crate::kernel_db::KernelDb;
 use crate::llm::{
     ClaudeUsageExtra, MockClient, OpenAiCompatUsageExtra, Provider, UsageExtra,
@@ -65,7 +65,7 @@ pub(super) async fn drive_turn_seeded(
     let documents = kernel.blocks().clone();
     let ctx = ContextId::new();
     documents
-        .create_document(ctx, DocumentKind::Conversation, None)
+        .create_document(ctx, DocKind::Conversation, None)
         .unwrap();
 
     let player = PrincipalId::new();

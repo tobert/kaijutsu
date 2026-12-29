@@ -171,17 +171,6 @@ pub(crate) struct ToolCallInput {
     pub(crate) sidecar_read_only: bool,
 }
 
-/// Exact sensitive repo control paths that force synchronous guardian review
-/// on `builtin.file:{edit,write}` before touching disk.
-pub(crate) const SENSITIVE_CONTROL_FILES: &[&str] = &[
-    ".mcp.json",
-    ".cargo/config.toml",
-    ".cargo/config",
-    ".git/config",
-    ".gitmodules",
-    "AGENTS.md",
-];
-
 /// Max bytes kept in a pre-edit diff or write content preview.
 const MAX_EDIT_PREVIEW_BYTES: usize = 8 * 1024;
 /// Maximum symlink hops resolved while walking VFS ancestors (matches `LocalBackend::MAX_LINK_HOPS`).

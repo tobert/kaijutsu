@@ -32,7 +32,7 @@ impl Rig {
         let root = register_root_context(&dispatcher);
         let lead = register_context_with_model(&dispatcher, Some("lead"), Some(root), player, &[crate::model_resolution::MODEL]);
         perform_with_rc_dir(&dispatcher, lead, "reply-wake-test");
-        kernel.blocks().create_document(lead, DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(lead, DocKind::Conversation, None).unwrap();
         let seed = kernel.blocks().insert_block_as(lead, None, None, Role::User, BlockKind::Text,
             "Review the replies", Status::Done, ContentType::Plain, Some(player)).unwrap();
         let mut binding = ContextToolBinding::new();
@@ -66,7 +66,7 @@ impl Rig {
         let actor = PrincipalId::new();
         let worker = register_context_with_model(&self.dispatcher, Some("worker"), Some(self.lead), actor, &[]);
         let kernel = self.kernel();
-        kernel.blocks().create_document(worker, DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(worker, DocKind::Conversation, None).unwrap();
         let (lead_call, worker_call) = {
             let db = kernel.kernel_db().lock();
             if db.actor_instance(worker).unwrap().is_none() { db.start_actor_instance(worker).unwrap(); }

@@ -844,17 +844,9 @@ impl Kernel {
     }
 
     /// Admit a long-lived `Turn` task to the worker pool.
-    #[allow(dead_code)]
     pub(crate) fn spawn_turn_task<F, W>(&self, work: W) -> Result<(), String>
     where F: std::future::Future<Output = ()> + 'static, W: FnOnce(tokio_util::sync::CancellationToken) -> F + Send + 'static {
         self.reserve_turn_slot()?.spawn(work)
-    }
-
-    /// Admit a sheddable `Background` task to the worker pool.
-    #[allow(dead_code)]
-    pub(crate) fn spawn_background_task<F, W>(&self, work: W) -> Result<(), String>
-    where F: std::future::Future<Output = ()> + 'static, W: FnOnce(tokio_util::sync::CancellationToken) -> F + Send + 'static {
-        self.runtime_pool.as_ref().map_err(Clone::clone)?.spawn_background(work)
     }
 
     /// Reserve a default (`Burst`) slot in the worker pool before writing

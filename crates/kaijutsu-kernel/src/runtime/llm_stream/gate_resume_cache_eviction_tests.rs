@@ -1,6 +1,7 @@
 //! Regression for `ConversationCache::evict` after in-place gate-resume edits.
 use super::*;
-use crate::block_store::{BlockStore, DocumentKind};
+use crate::block_store::BlockStore;
+use crate::DocKind;
 use crate::flows::{FlowBus, SharedBlockFlowBus};
 use crate::kernel_db::KernelDb;
 use crate::llm::{MockClient, Provider};
@@ -50,7 +51,7 @@ fn seed_waiting_pair() -> (SharedBlockStore, ContextId, PrincipalId, BlockId, Bl
         Arc::new(BlockStore::with_flows(PrincipalId::new(), bus));
     let ctx = ContextId::new();
     documents
-        .create_document(ctx, DocumentKind::Conversation, None)
+        .create_document(ctx, DocKind::Conversation, None)
         .unwrap();
     let player = PrincipalId::new();
 

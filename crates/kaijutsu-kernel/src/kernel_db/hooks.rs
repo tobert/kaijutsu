@@ -233,25 +233,6 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Replace a stored script for a test. Returns `Ok(false)` if no row
-    /// has this `script_id`.
-    #[cfg(test)]
-    pub(crate) fn update_hook_script(
-        &self,
-        script_id: &str,
-        body: &str,
-        description: Option<&str>,
-    ) -> KernelDbResult<bool> {
-        let now = kaijutsu_types::now_millis() as i64;
-        let rows = self.conn.execute(
-            "UPDATE hook_scripts
-             SET body = ?2, description = ?3, updated_at = ?4
-             WHERE script_id = ?1",
-            params![script_id, body, description, now],
-        )?;
-        Ok(rows > 0)
-    }
-
     /// Look up a single script by id.
     pub fn get_hook_script(&self, script_id: &str) -> KernelDbResult<Option<HookScriptRow>> {
         let mut stmt = self.conn.prepare(

@@ -408,8 +408,8 @@ CREATE TABLE IF NOT EXISTS kernel_migrations (
     applied_at INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
 
--- `oplog` and `doc_snapshots` are abandoned, not dropped, as of Wave 1E
--- (`docs/storage.md`, Step 9): documents load and commit directly through
+-- `oplog` and `doc_snapshots` are abandoned, not dropped
+-- (`docs/storage.md`): documents load and commit directly through
 -- `blocks`, `block_chunks`, and `block_payloads`. Neither has a
 -- `PRAGMA user_version` gate — existing databases keep their old rows intact
 -- as rollback; fresh databases never create either table.
@@ -427,10 +427,8 @@ CREATE TABLE IF NOT EXISTS drift_deliveries (
 -- ── Ingest Provenance (crates/kaijutsu-ansi/) ─────────────────
 -- The byte-for-byte original an ingest transform consumed to produce a
 -- block's content (today: 'ansi-strip'). Kernel-side only — never rides the
--- oplog, snapshots, or the change feed; fetched on demand (`kj block
--- original`) and replayed by `kj block reproject`. Keyed on the BlockId
--- components, NEVER oplog seq: compaction truncates the oplog and would
--- orphan seq-keyed rows, while block ids survive it.
+-- change feed; fetched on demand (`kj block original`) and replayed by
+-- `kj block reproject`. Keyed on the BlockId components.
 CREATE TABLE IF NOT EXISTS block_provenance (
     context_id    BLOB    NOT NULL,
     principal_id  BLOB    NOT NULL,
@@ -442,8 +440,6 @@ CREATE TABLE IF NOT EXISTS block_provenance (
     PRIMARY KEY (context_id, principal_id, block_seq, transform),
     FOREIGN KEY (context_id) REFERENCES documents(document_id) ON DELETE CASCADE
 ) WITHOUT ROWID;
-
--- (`doc_snapshots` retired with `oplog`; see note above.)
 
 -- ── Block rows ─────────────────────────────────────────────────
 -- One row per block id ever issued in a document. A block's identity is
@@ -950,8 +946,7 @@ CREATE TABLE IF NOT EXISTS hook_scripts (
 
 -- rc lifecycle scripts are no longer table rows: they live as files under
 -- /config/rc (~/.config/kaijutsu/config/rc), seeded to disk at boot. See
--- crate::seed_scripts and rc/mod.rs. A legacy `rc_scripts` table may
--- still exist in pre-files DBs; KernelDb::legacy_rc_scripts migrates it.
+-- crate::seed_scripts and rc/mod.rs.
 
 -- ── Claude cache breakpoints (per-context policy) ───────────────
 -- Populated by rc lifecycle scripts (create/fork/drift) via the

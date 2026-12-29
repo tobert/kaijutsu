@@ -1,4 +1,4 @@
-//! Block-based document store backed by `crate::blocks` and SQLite oplog journaling.
+//! Block-based document store backed by `crate::blocks` and SQLite block rows.
 //!
 //! Each document wraps a [`BlockDocument`] with DashMap per-document access,
 //! `parking_lot` locks, and `FlowBus` real-time updates.
@@ -11,8 +11,7 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 
 use crate::kernel_db::BlockChange;
-use crate::blocks::{BlockDocument, ForkBlockFilter, StoreSnapshot, SyncPayload, TextEdit};
-use kaijutsu_types::codec;
+use crate::blocks::{BlockDocument, ForkBlockFilter, SyncPayload, TextEdit};
 use kaijutsu_types::{BlockFilter, BlockQuery};
 use kaijutsu_types::{
     BlockId, BlockKind, BlockSnapshot, ContentType, ContextId, DocKind, InputEdge, PrincipalId,
@@ -21,9 +20,6 @@ use kaijutsu_types::{
 
 use crate::flows::{BlockFlow, OpSource, SharedBlockFlowBus};
 use crate::kernel_db::{DocumentRow, KernelDb, KernelDbError};
-
-/// Backward-compatible alias during migration.
-pub type DocumentKind = DocKind;
 
 // ============================================================================
 // Error types
@@ -53,9 +49,6 @@ pub enum BlockStoreError {
     #[error("database error: {0}")]
     Db(String),
 
-    #[error("serialization error: {0}")]
-    Serialization(String),
-
     #[error("no database configured")]
     NoDatabaseConfigured,
 
@@ -66,22 +59,10 @@ pub enum BlockStoreError {
     #[error("document {id} diverged from its persisted row: {detail}")]
     DocumentDiverged { id: ContextId, detail: String },
 
-    /// Compaction snapshot could not be decoded or restored; context refused intact.
-    #[error("context {context} not loaded: snapshot is corrupt ({reason})")]
-    CorruptSnapshot { context: ContextId, reason: String },
-
-    /// A stored snapshot or oplog row holds a value that cannot be read as what
+    /// A stored row holds a value that cannot be read as what
     /// its column holds; context refused intact.
     #[error("context {context} not loaded: a stored row is unreadable ({reason})")]
     UnreadableRow { context: ContextId, reason: String },
-
-    /// Persisted oplog entry at `seq` could not be decoded or replayed; context refused intact.
-    #[error("context {context} not loaded: oplog entry {seq} is corrupt ({reason})")]
-    CorruptOplog {
-        context: ContextId,
-        seq: i64,
-        reason: String,
-    },
 }
 
 /// Result type alias for BlockStore operations.
@@ -203,39 +184,14 @@ impl DocumentEntry {
         }
     }
 
-    /// Create a document entry from a store snapshot.
-    fn from_store_snapshot(
-        snapshot: StoreSnapshot,
-        kind: DocKind,
-        language: Option<String>,
-        principal_id: PrincipalId,
-        _journal_seq: u64,
-        _uncompacted_count: u64,
-        _uncompacted_bytes: u64,
-    ) -> BlockStoreResult<Self> {
-        let store = BlockDocument::from_snapshot(snapshot, principal_id)?;
-        let version = store.version();
-        Ok(Self {
-            doc: store,
-            poisoned: false,
-            kind,
-            language,
-            version: AtomicU64::new(version),
-            last_agent: RwLock::new(principal_id),
-            foreign_change: None,
-            sync_generation: AtomicU64::new(0),
-            activity_stamped_at: AtomicI64::new(0),
-        })
-    }
-
     /// Get the current version.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::SeqCst)
     }
 
-    /// Oplog position for the mutation held under this document's write guard.
+    /// Position of the mutation held under this document's write guard, for
+    /// `drift_deliveries` ordering.
     fn next_accepted_seq(&self) -> u64 {
-        // Next monotonic version number for drift_deliveries ordering.
         self.version.load(Ordering::SeqCst)
     }
 
@@ -312,10 +268,6 @@ pub struct BlockStore {
     before_publish: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_compose_selection: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test only: journal ops without writing block rows, as a binary from
-    /// before block rows does.
-    #[cfg(test)]
-    skip_block_rows: std::sync::atomic::AtomicBool,
 }
 
 /// Name the block each inserted event follows.
@@ -366,8 +318,6 @@ impl BlockStore {
             before_publish: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_compose_selection: parking_lot::Mutex::new(None),
-            #[cfg(test)]
-            skip_block_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -396,8 +346,6 @@ impl BlockStore {
             before_publish: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_compose_selection: parking_lot::Mutex::new(None),
-            #[cfg(test)]
-            skip_block_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -430,8 +378,6 @@ impl BlockStore {
             before_publish: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_compose_selection: parking_lot::Mutex::new(None),
-            #[cfg(test)]
-            skip_block_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -465,8 +411,6 @@ impl BlockStore {
             before_publish: parking_lot::Mutex::new(None),
             #[cfg(test)]
             after_compose_selection: parking_lot::Mutex::new(None),
-            #[cfg(test)]
-            skip_block_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -735,11 +679,10 @@ impl BlockStore {
     /// Hydration uses its loader principal; authored content uses its input actor.
     ///
     /// `create_document` then `insert_block` commit in two transactions: the
-    /// documents row lands first, the op second. A failure between them — or
-    /// anything that later drops the op — leaves a row with no snapshot and no
-    /// oplog, which loads as an empty document and answers every read with
-    /// "exists but has no blocks". Here the row and the op share one SQLite
-    /// transaction, so the document either exists with its first block or does
+    /// documents row lands first, the block second. A failure between them
+    /// leaves a row with no block rows, which loads as an empty document and
+    /// answers every read with "exists but has no blocks". Here the document
+    /// row and the block rows share one SQLite transaction, so the document either exists with its first block or does
     /// not exist at all.
     ///
     /// A row already persisted at this id is classified the way
@@ -928,31 +871,6 @@ impl BlockStore {
         }
     }
 
-    /// Create a document from a serialized store snapshot (for sync from server).
-    ///
-    /// Reconstructs the document from a CBOR-encoded `StoreSnapshot`.
-    /// Used for initial sync when connecting to a kaijutsu-server.
-    pub fn create_document_from_snapshot(
-        &self,
-        context_id: ContextId,
-        kind: DocKind,
-        language: Option<String>,
-        snapshot_bytes: &[u8],
-    ) -> BlockStoreResult<()> {
-        if self.documents.contains_key(&context_id) {
-            return Err(BlockStoreError::DocumentAlreadyExists(context_id));
-        }
-
-        let snapshot: StoreSnapshot = codec::decode(snapshot_bytes)
-            .map_err(|e| BlockStoreError::Serialization(e.to_string()))?;
-
-        let principal_id = self.principal_id();
-        let entry = DocumentEntry::from_store_snapshot(snapshot, kind, language, principal_id, 0, 0, 0)?;
-        self.documents.insert(context_id, entry);
-
-        Ok(())
-    }
-
     /// Get a document for reading.
     pub fn get(
         &self,
@@ -1085,8 +1003,6 @@ impl BlockStore {
     /// Fork a document, creating a copy with a new document ID.
     ///
     /// All blocks and their content are copied to the new document.
-    /// The new document gets a fresh oplog.
-    ///
     /// # Arguments
     ///
     /// * `source_id` - ID of the document to fork
@@ -1400,7 +1316,7 @@ impl BlockStore {
 
     /// Record related kernel state in the same transaction as the block journal.
     /// A caller may retain the database guard from its precondition check;
-    /// release it after journaling and compaction, before publishing events.
+    /// release it after journaling, before publishing events.
     fn accept_locked_recorded<T>(
         &self, context_id: ContextId, entry: &mut DocumentEntry,
         db_guard: Option<parking_lot::MutexGuard<'_, KernelDb>>,
@@ -1598,9 +1514,7 @@ impl BlockStore {
             if let Some((block, by, change)) = entry.foreign_change {
                 db.record_block_change(&block, by, change)?;
             }
-            if self.block_rows_wanted() {
-                db.apply_block_rows(context_id, &payload, &entry.doc, entry.version())?;
-            }
+            db.apply_block_rows(context_id, &payload, &entry.doc, entry.version())?;
             record(db)?;
             if stamp { db.touch_context_activity(context_id, now)?; }
             Ok(())
@@ -2895,9 +2809,8 @@ impl BlockStore {
             entry.touch(self.principal_id());
             let version = entry.version();
             // `order_key` lives on `BlockSnapshot`, not `BlockHeader` — a
-            // header-only payload can't carry it through oplog replay
-            // before the next compaction. Journal the full post-move
-            // snapshot instead so `apply_ops` can recover it.
+            // header-only payload can't carry it to the rows. Journal the
+            // full post-move snapshot instead.
             let snapshot = entry.doc.get_block_snapshot(block_id).expect(
                 "block must exist: the mutation against it just succeeded under this same guard",
             );
@@ -3127,9 +3040,8 @@ impl BlockStore {
             entry.touch(self.principal_id());
             let version = entry.version();
             // `stderr` is a write-once snapshot field, not part of
-            // `BlockHeader` — a header-only payload can't carry it through
-            // oplog replay before the next compaction. Journal the full
-            // post-mutation snapshot instead so `apply_ops` can recover it.
+            // `BlockHeader` — a header-only payload can't carry it to the
+            // rows. Journal the full post-mutation snapshot instead.
             let snapshot = entry.doc.get_block_snapshot(block_id).expect(
                 "block must exist: the mutation against it just succeeded under this same guard",
             );
@@ -3498,7 +3410,7 @@ impl BlockStore {
             // `BlockHeader`, but `order_key` and `edge_block`/`edge_shown` do not,
             // so the full post-mutation snapshot is journaled (mirrors
             // `move_block`/`set_summary`/`set_stderr`): a header-only payload
-            // cannot carry them through oplog replay. The events follow: `Moved`
+            // cannot carry them to the rows. The events follow: `Moved`
             // (when blocks landed after the draft while typing), `StatusChanged`,
             // then `MetadataChanged`, batched into one change-feed delivery.
             entry.doc.set_ephemeral(&draft_id, false)?;
@@ -3581,7 +3493,7 @@ impl BlockStore {
             entry.note_foreign_change(block_id, principal_id, BlockChange::Edited);
             entry.touch(effective_agent);
             let version = entry.version();
-            // Journaled for the oplog with `pos: None` so appends defer length resolution to replay.
+            // `pos: None` marks an append, which adds a chunk instead of rewriting the text.
             let ops = SyncPayload::from_text_edit(
                 *block_id,
                 TextEdit { pos: None, insert: text.to_string(), delete: 0 },
@@ -3897,7 +3809,7 @@ impl BlockStore {
     pub fn get_document_state(
         &self,
         context_id: ContextId,
-    ) -> BlockStoreResult<(DocumentKind, Option<String>, Vec<BlockSnapshot>, u64)> {
+    ) -> BlockStoreResult<(DocKind, Option<String>, Vec<BlockSnapshot>, u64)> {
         let entry = self
             .get(context_id)
             .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
@@ -3912,16 +3824,6 @@ impl BlockStore {
     // =========================================================================
     // Persistence
     // =========================================================================
-
-    /// Whether ops write block rows: always, outside tests that stand in for
-    /// a binary from before block rows.
-    fn block_rows_wanted(&self) -> bool {
-        #[cfg(test)]
-        if self.skip_block_rows.load(Ordering::SeqCst) {
-            return false;
-        }
-        true
-    }
 
     /// Load a document directly from `blocks`, `block_chunks`, and
     /// `block_payloads` (`ORDER BY order_key, principal_id, seq`). Returns
@@ -3960,7 +3862,7 @@ impl BlockStore {
                         return Err(BlockStoreError::UnreadableRow {
                             context: row.document_id,
                             reason: format!(
-                                "rows_written=0 but legacy table {table} still holds {count} row(s); restore or migrate with a pre-Wave-1E binary before loading"
+                                "rows_written=0 but legacy table {table} still holds {count} row(s); load them once with a build of commit c9c876c96, the last that reads those tables"
                             ),
                         });
                     }
@@ -4936,7 +4838,7 @@ mod tests {
     fn with_blocks_after_visits_tail_in_order_and_stops() {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let mut ids = Vec::new();
         for text in ["a", "b", "c", "d"] {
             let after = ids.last().copied();
@@ -4975,7 +4877,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         // This test never calls block_snapshots itself — live_status must be
@@ -5000,7 +4902,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let block_id = store
@@ -5030,7 +4932,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let first = store
@@ -5070,7 +4972,7 @@ mod tests {
             let store1 = BlockStore::with_db(db.clone(), ws_id, creator);
             let ctx = ContextId::new();
             store1
-                .create_document(ctx, DocumentKind::Conversation, None)
+                .create_document(ctx, DocKind::Conversation, None)
                 .unwrap();
             store1
                 .insert_block(
@@ -5120,7 +5022,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let v0 = store.version(ctx).unwrap();
         store
@@ -5164,7 +5066,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         // A foreign principal (e.g. a player on a chair) — reserve claims and
@@ -5211,7 +5113,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let a = store
             .insert_block(
@@ -5275,7 +5177,7 @@ mod tests {
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx, DocKind::File, Some("rust".into()))
             .unwrap();
 
         // Insert a text block using new API
@@ -5308,7 +5210,7 @@ mod tests {
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         // Insert thinking block
@@ -5360,7 +5262,7 @@ mod tests {
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx, DocKind::File, Some("rust".into()))
             .unwrap();
 
         store
@@ -5389,7 +5291,7 @@ mod tests {
         use crate::blocks::BlockDocumentError;
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let id = store
             .insert_block(ctx, None, None, Role::User, BlockKind::Text, "gone", Status::Done, ContentType::Plain)
             .unwrap();
@@ -5421,33 +5323,33 @@ mod tests {
         let config = ContextId::new();
 
         store
-            .create_document(conv1, DocumentKind::Conversation, None)
+            .create_document(conv1, DocKind::Conversation, None)
             .unwrap();
         store
-            .create_document(conv2, DocumentKind::Conversation, None)
+            .create_document(conv2, DocKind::Conversation, None)
             .unwrap();
         store
-            .create_document(source, DocumentKind::File, Some("rust".into()))
+            .create_document(source, DocKind::File, Some("rust".into()))
             .unwrap();
         store
-            .create_document(config, DocumentKind::File, None)
+            .create_document(config, DocKind::File, None)
             .unwrap();
 
         assert_eq!(store.list_ids().len(), 4);
 
-        let convs = store.list_ids_by_kind(DocumentKind::Conversation);
+        let convs = store.list_ids_by_kind(DocKind::Conversation);
         assert_eq!(convs.len(), 2);
         assert!(convs.contains(&conv1));
         assert!(convs.contains(&conv2));
 
         // A rust source file and a config file are both `File` — the
         // `language` field carries the difference, so the filter returns both.
-        let files = store.list_ids_by_kind(DocumentKind::File);
+        let files = store.list_ids_by_kind(DocKind::File);
         assert_eq!(files.len(), 2);
         assert!(files.contains(&source));
         assert!(files.contains(&config));
 
-        assert!(store.list_ids_by_kind(DocumentKind::Symlink).is_empty());
+        assert!(store.list_ids_by_kind(DocKind::Symlink).is_empty());
     }
 
     #[test]
@@ -5456,7 +5358,7 @@ mod tests {
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let thinking_id = store
@@ -5515,7 +5417,7 @@ mod tests {
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let block_id = store
@@ -5559,7 +5461,7 @@ mod tests {
         for round in 0..200 {
             let (store, _bus) = store_with_flows();
             let ctx = ContextId::new();
-            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            store.create_document(ctx, DocKind::Conversation, None).unwrap();
             let (player, performer) = (PrincipalId::new(), PrincipalId::new());
             let text = |after: Option<&BlockId>, body: &str| store.insert_block_as(ctx, None, after,
                 Role::User, BlockKind::Text, body, Status::Done, ContentType::Plain, Some(player)).unwrap();
@@ -5585,9 +5487,8 @@ mod tests {
     }
 
     /// A store that journals to a real `KernelDb`, plus its FlowBus and the
-    /// `KernelDb` handle. Replay tests need the DB — flow events carry no
-    /// operation bytes, so the durable oplog is the only place a journaled
-    /// `SyncPayload` can be read back.
+    /// `KernelDb` handle. Persistence tests need the DB — flow events carry no
+    /// operation bytes, so the block rows are where a mutation is read back.
     ///
     /// The returned `TempDir` owns the database file; drop it last.
     #[allow(clippy::type_complexity)]
@@ -5607,7 +5508,7 @@ mod tests {
         (store, bus, db, dir)
     }
 
-    fn replay_rows(db: &Arc<parking_lot::Mutex<KernelDb>>, ctx: ContextId) -> BlockDocument {
+    fn load_rows(db: &Arc<parking_lot::Mutex<KernelDb>>, ctx: ContextId) -> BlockDocument {
         let rows = db
             .lock()
             .read_block_rows(ctx)
@@ -5623,8 +5524,8 @@ mod tests {
         .unwrap()
     }
 
-    /// One journaled mutation: the block it works on, the call, the oplog
-    /// rows it adds, and what its effect looks like on a replayed document.
+    /// One journaled mutation: the block it works on, the call, how far it
+    /// bumps the version, and what its effect looks like on a reloaded document.
     struct Journaled {
         name: &'static str,
         setup: fn(&BlockStore, ContextId) -> BlockId,
@@ -5671,7 +5572,7 @@ mod tests {
     }
 
     #[test]
-    fn every_journaled_mutation_survives_oplog_replay() {
+    fn every_journaled_mutation_survives_reload() {
         use kaijutsu_types::{OutputData, OutputNode};
 
         let text: fn(&BlockStore, ContextId) -> BlockId =
@@ -5780,7 +5681,7 @@ mod tests {
         for case in cases {
             let (store, _bus, db, _dir) = store_with_db_and_flows();
             let ctx = ContextId::new();
-            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            store.create_document(ctx, DocKind::Conversation, None).unwrap();
             let rows = || db.lock().read_block_rows(ctx).map(|r| r.version).unwrap_or(0);
 
             let base = (case.setup)(&store, ctx);
@@ -5789,14 +5690,14 @@ mod tests {
             assert_eq!(rows() - before, case.rows as u64, "{}: version bumped", case.name);
 
             let live = store.get_block_snapshot(ctx, &id).unwrap().unwrap();
-            let replayed = replay_rows(&db, ctx)
+            let reloaded = load_rows(&db, ctx)
                 .get_block_snapshot(&id)
                 .unwrap_or_else(|| panic!("{}: block missing after reload", case.name));
             (case.check)(&live);
-            (case.check)(&replayed);
-            assert_eq!(replayed.order_key, live.order_key, "{}: order", case.name);
-            assert_eq!(replayed.edge_block, live.edge_block, "{}: edge", case.name);
-            assert!(live.content_eq(&replayed), "{}: live {live:#?} != replay {replayed:#?}", case.name);
+            (case.check)(&reloaded);
+            assert_eq!(reloaded.order_key, live.order_key, "{}: order", case.name);
+            assert_eq!(reloaded.edge_block, live.edge_block, "{}: edge", case.name);
+            assert!(live.content_eq(&reloaded), "{}: live {live:#?} != reloaded {reloaded:#?}", case.name);
         }
     }
 
@@ -5805,7 +5706,7 @@ mod tests {
         for before_publish in [false, true] {
             let (store, bus, db, _dir) = store_with_db_and_flows();
             let ctx = ContextId::new();
-            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            store.create_document(ctx, DocKind::Conversation, None).unwrap();
             let block = store.insert_block(ctx, None, None, Role::User, BlockKind::Text,
                 "", Status::Done, ContentType::Plain).unwrap();
             let mut sub = bus.subscribe("block.>");
@@ -5846,7 +5747,7 @@ mod tests {
             assert_eq!(last, "AB");
             assert_eq!(versions, vec![2, 3]);
             assert_eq!(store.get_content(ctx).unwrap(), last);
-            assert_eq!(replay_rows(&db, ctx).full_text(), last);
+            assert_eq!(load_rows(&db, ctx).full_text(), last);
         }
     }
 
@@ -5854,7 +5755,7 @@ mod tests {
     fn fork_failure_does_not_publish_a_document_without_its_snapshot() {
         let (store, _bus, db, _dir) = store_with_db_and_flows();
         let source = ContextId::new();
-        store.create_document(source, DocumentKind::Conversation, None).unwrap();
+        store.create_document(source, DocKind::Conversation, None).unwrap();
         store.insert_block(source, None, None, Role::User, BlockKind::Text,
             "source", Status::Done, ContentType::Plain).unwrap();
         db.lock().conn_for_ledger().execute_batch(
@@ -5871,14 +5772,14 @@ mod tests {
     fn acceptance_failure_publishes_nothing_and_refuses_uncommitted_state() {
         let (store, bus, db, _dir) = store_with_db_and_flows();
         let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let block = store.insert_block(ctx, None, None, Role::User, BlockKind::Text,
             "accepted", Status::Done, ContentType::Plain).unwrap();
         let mut sub = bus.subscribe("block.>");
         db.lock().set_query_only_for_test(true).unwrap();
         assert!(store.append_text(ctx, &block, "uncommitted").is_err());
         assert!(drain_text_changes(&mut sub, &block).is_empty());
-        assert_eq!(replay_rows(&db, ctx).full_text(), "accepted");
+        assert_eq!(load_rows(&db, ctx).full_text(), "accepted");
         assert_eq!(store.get_content(ctx).unwrap(), "accepted", "failed persistence must roll back memory to committed rows");
         db.lock().set_query_only_for_test(false).unwrap();
         store.append_text(ctx, &block, " after").unwrap();
@@ -5894,7 +5795,7 @@ mod tests {
         let (store, bus) = store_with_flows();
         let mut sub = bus.subscribe("block.>");
         let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let first = store
             .insert_block(ctx, None, None, Role::User, BlockKind::Text, "hello", Status::Done, ContentType::Plain)
             .unwrap();
@@ -5934,7 +5835,7 @@ mod tests {
         let mut sub = bus.subscribe("block.>");
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let block_id = store
@@ -5982,7 +5883,7 @@ mod tests {
         let mut sub = bus.subscribe("block.>");
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let block_id = store
@@ -6042,16 +5943,16 @@ mod tests {
         assert_eq!(snapshot.content, "hello", "styling never edits the text");
     }
 
-    /// `insert_block` journals a `SyncPayload` that replays into a fresh
-    /// document — the restart path, not a client sync path.
+    /// `insert_block` persists a block a fresh document loads — the restart
+    /// path, not a client sync path.
     #[tokio::test]
-    async fn test_insert_block_journals_replayable_payload() {
+    async fn test_insert_block_persists_the_block() {
         let (store, bus, db, _dir) = store_with_db_and_flows();
         let mut sub = bus.subscribe("block.>");
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let block_id = store
@@ -6070,25 +5971,20 @@ mod tests {
         let msg = sub.try_recv().expect("should receive BlockInserted event");
         assert!(matches!(msg.payload, BlockFlow::Inserted { .. }));
 
-        let replayed = replay_rows(&db, ctx);
-        assert_eq!(replayed.block_count(), 1);
-        let snapshot = replayed
+        let reloaded = load_rows(&db, ctx);
+        assert_eq!(reloaded.block_count(), 1);
+        let snapshot = reloaded
             .get_block_snapshot(&block_id)
-            .expect("block should exist after replay");
+            .expect("block should exist after reload");
         assert_eq!(snapshot.content, "Hello from server");
     }
 
-    /// e2e: a coder turn gets monotonic per-context timeline ticks that survive a
-    /// persistence (snapshot → reload) roundtrip — the recovery path the kernel
-    /// runs on restart. Exercises tick assignment → BlockSnapshot → CBOR
-    /// StoreSnapshot → from_snapshot (+ normalize).
+    /// e2e: a coder turn gets monotonic per-context timeline ticks that survive
+    /// a restart — assigned on insert, written to block rows, read back.
     #[test]
     fn test_coder_turn_ticks_survive_persistence_roundtrip() {
-        let store = BlockStore::new(test_agent());
-        let ctx = ContextId::new();
-        store
-            .create_document(ctx, DocumentKind::Conversation, None)
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store, ctx, ws) = fresh_db_store(dir.path());
 
         // A coder turn: user prompt, model reply, then two streamed model lines —
         // each appended after the previous (the streaming hot path).
@@ -6118,27 +6014,24 @@ mod tests {
         assert_eq!(ticks, vec![0, 1, 2, 3], "coder turn gets monotonic ticks");
 
         // Persist → reload, exactly as the kernel recovers a context on restart.
-        let snapshot = store.get(ctx).unwrap().doc.snapshot();
-        let bytes = codec::encode(&snapshot).unwrap();
-        let restored: StoreSnapshot = codec::decode(&bytes).unwrap();
-        let reloaded = BlockDocument::from_snapshot(restored, test_agent()).unwrap();
+        drop(store);
+        let reloaded = drop_and_reload(db, ws);
 
-        let rblocks = reloaded.blocks_ordered();
+        let rblocks = reloaded.block_snapshots(ctx).unwrap();
         let rticks: Vec<i64> = rblocks.iter().map(|b| b.tick.unwrap().get()).collect();
         assert_eq!(rticks, vec![0, 1, 2, 3], "ticks survive the persistence roundtrip");
         let rtexts: Vec<String> = rblocks.iter().map(|b| b.content.clone()).collect();
         assert_eq!(rtexts, turn.to_vec(), "order preserved across reload");
     }
 
-    /// `insert_tool_call` journals a payload that replays with the tool
-    /// fields intact.
+    /// `insert_tool_call` persists the tool fields.
     #[tokio::test]
-    async fn test_insert_tool_call_journals_replayable_payload() {
+    async fn test_insert_tool_call_persists_tool_fields() {
         let (store, _bus, db, _dir) = store_with_db_and_flows();
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let block_id = store
@@ -6152,21 +6045,21 @@ mod tests {
             )
             .unwrap();
 
-        let replayed = replay_rows(&db, ctx);
-        let snapshot = replayed.get_block_snapshot(&block_id).unwrap();
+        let reloaded = load_rows(&db, ctx);
+        let snapshot = reloaded.get_block_snapshot(&block_id).unwrap();
         assert_eq!(snapshot.kind, BlockKind::ToolCall);
         assert_eq!(snapshot.tool_name.as_deref(), Some("bash"));
     }
 
-    /// Five sequential inserts journal five payloads, and replaying them all
-    /// reproduces the store's block order and text.
+    /// Five sequential inserts load back in the store's block order with
+    /// their text.
     #[tokio::test]
-    async fn test_multiple_inserts_replay_in_order() {
+    async fn test_multiple_inserts_reload_in_order() {
         let (store, _bus, db, _dir) = store_with_db_and_flows();
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         for i in 0..5 {
@@ -6184,25 +6077,25 @@ mod tests {
                 .unwrap();
         }
 
-        let replayed = replay_rows(&db, ctx);
-        assert_eq!(replayed.block_count(), 5);
+        let reloaded = load_rows(&db, ctx);
+        assert_eq!(reloaded.block_count(), 5);
 
         let server_blocks = store.block_snapshots(ctx).unwrap();
-        let replayed_blocks = replayed.blocks_ordered();
-        assert_eq!(server_blocks.len(), replayed_blocks.len());
-        for (sb, cb) in server_blocks.iter().zip(replayed_blocks.iter()) {
+        let reloaded_blocks = reloaded.blocks_ordered();
+        assert_eq!(server_blocks.len(), reloaded_blocks.len());
+        for (sb, cb) in server_blocks.iter().zip(reloaded_blocks.iter()) {
             assert_eq!(sb.content, cb.content);
         }
     }
 
     #[test]
-    fn text_mutations_replay_with_live_style_and_provenance() {
+    fn text_mutations_reload_with_live_style_and_provenance() {
         use kaijutsu_types::{ProvenanceTag, StyleAttrs, StyleSpan};
 
         for (append, text) in [(true, " 語"), (true, ""), (false, " 語")] {
             let (store, _bus, db, _dir) = store_with_db_and_flows();
             let ctx = ContextId::new();
-            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            store.create_document(ctx, DocKind::Conversation, None).unwrap();
             let id = store.insert_block(
                 ctx, None, None, Role::Tool, BlockKind::ToolResult,
                 "日本", Status::Done, ContentType::Plain,
@@ -6223,12 +6116,12 @@ mod tests {
             let live = store.get_block_snapshot(ctx, &id).unwrap().unwrap();
             assert_eq!(live.style_spans, if append { spans } else { Vec::new() });
             assert!(live.edited_since_ingest);
-            let replayed = replay_rows(&db, ctx).get_block_snapshot(&id).unwrap();
-            assert_eq!(replayed.style_spans, live.style_spans, "append={append}, text={text:?}");
-            assert_eq!(replayed.provenance, live.provenance);
-            assert_eq!(replayed.edited_since_ingest, live.edited_since_ingest);
-            assert!(live.content_eq(&replayed),
-                "append={append}, text={text:?}: live {live:#?} != replay {replayed:#?}");
+            let reloaded = load_rows(&db, ctx).get_block_snapshot(&id).unwrap();
+            assert_eq!(reloaded.style_spans, live.style_spans, "append={append}, text={text:?}");
+            assert_eq!(reloaded.provenance, live.provenance);
+            assert_eq!(reloaded.edited_since_ingest, live.edited_since_ingest);
+            assert!(live.content_eq(&reloaded),
+                "append={append}, text={text:?}: live {live:#?} != reloaded {reloaded:#?}");
         }
     }
 
@@ -6239,7 +6132,7 @@ mod tests {
         let (store, _bus, _db, _dir) = store_with_db_and_flows();
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let older = store
             .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "older", Status::Done, ContentType::Plain)
@@ -6263,7 +6156,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let draft = store.edit_draft(ctx, me, 0, "héllo wörld ✨", 0).unwrap();
         let text = |s: &BlockStore| s.get_block_snapshot(ctx, &draft).unwrap().unwrap().content;
@@ -6286,14 +6179,12 @@ mod tests {
 
     /// Streaming append (`append_text`) does two independent things per
     /// chunk: publish the classified `TextAppended` flow event (the live
-    /// path), and journal a `TextEdit` to the oplog (the durable-recovery
+    /// path), and write the chunk to the block rows (the durable-recovery
     /// path — `test_drop_reload_after_append_chain` covers many-chunk
     /// correctness of that path end to end via `load_from_db`). This test
     /// checks both from one streaming run: the events carry the right
-    /// suffixes, and replaying the REAL journaled oplog rows (not a
-    /// hand-built payload) into a fresh store reconstructs the same
-    /// content — the property that used to be named "mergeable
-    /// SyncPayload".
+    /// suffixes, and a fresh store loading the rows reconstructs the same
+    /// content.
     #[tokio::test]
     async fn test_text_streaming_sync_payload() {
         let dir = tempfile::tempdir().unwrap();
@@ -6307,7 +6198,7 @@ mod tests {
         let ctx = ContextId::new();
 
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let block_id = store
@@ -6359,7 +6250,7 @@ mod tests {
         let (store, _bus) = store_with_flows();
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let block_id = store
@@ -6408,7 +6299,7 @@ mod tests {
         let store = BlockStore::with_db(db.clone(), ws_id, creator);
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         // Context row, created safely in the past so `t0` (below) can't tie
@@ -6512,7 +6403,7 @@ mod tests {
         // succeeds even db-less; it sets the doc up so insert_block reaches
         // journal_op.
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .expect("create_document is metadata-only; no journaling write");
 
         let err = store
@@ -6526,8 +6417,6 @@ mod tests {
             "expected NoDatabaseConfigured, got {err:?}",
         );
     }
-
-    // Historical oplog-seq reads retired in Wave 1E (docs/storage.md, Step 9).
 
     /// Durability across an *unclean* kill: a live store commits via the real
     /// insert/append paths, then both the store and its SQLite connection are
@@ -6554,7 +6443,7 @@ mod tests {
                 .expect("create workspace");
             let store = BlockStore::with_db(db.clone(), ws_id, creator);
             store
-                .create_document(ctx, DocumentKind::Conversation, None)
+                .create_document(ctx, DocKind::Conversation, None)
                 .expect("create document");
             let block_id = store
                 .insert_block(
@@ -6589,7 +6478,7 @@ mod tests {
     }
 
     // ========================================================================
-    // OPLOG PERSISTENCE TESTS — drop-and-reload, per-mutation journal, compaction
+    // PERSISTENCE TESTS — drop-and-reload, per-mutation writes
     // ========================================================================
 
     /// Helper: unique KernelId for test isolation.
@@ -6614,7 +6503,7 @@ mod tests {
         let store = BlockStore::with_db(db.clone(), ws_id, creator);
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .expect("create document");
 
         (db, store, ctx, ws_id)
@@ -6779,7 +6668,7 @@ mod tests {
     fn turn_cleanup_refuses_missing_journal_before_changing_status() {
         let mut store = BlockStore::new(PrincipalId::system());
         let context = ContextId::new();
-        store.create_document(context, DocumentKind::Conversation, None).unwrap();
+        store.create_document(context, DocKind::Conversation, None).unwrap();
         let id = store.insert_block(context, None, None, Role::Model, BlockKind::Text,
             "still streaming", Status::Running, ContentType::Plain).unwrap();
         store.persistent = true;
@@ -6837,7 +6726,7 @@ mod tests {
     }
 
     #[test]
-    fn test_drop_reload_after_compaction() {
+    fn test_drop_reload_after_many_appends() {
         let dir = tempfile::tempdir().unwrap();
         let (db, store, ctx, ws) = fresh_db_store(dir.path());
 
@@ -6855,7 +6744,7 @@ mod tests {
         }
         assert!(db.lock().read_block_rows(ctx).is_ok());
 
-        // Do 50 more appends after compaction
+        // Do 50 more appends
         for i in 0..50 {
             let ch = (b'A' + (i % 26) as u8) as char;
             store.append_text(ctx, &block_id, &ch.to_string()).unwrap();
@@ -6870,15 +6759,12 @@ mod tests {
         let content_after = store2.get_content(ctx).unwrap();
         assert_eq!(
             content_after, content_before,
-            "all 550 chars should survive compaction + drop + reload"
+            "all 550 chars should survive drop + reload"
         );
     }
 
-    /// Header metadata — not just text — survives a kernel restart. A
-    /// `set_status`/`set_collapsed` journal entry replays through
-    /// `apply_ops`'s header-apply path (`BlockDocument::replace_header`) on
-    /// reload; this pins that the replayed header lands, not just that the
-    /// oplog decodes.
+    /// Header metadata — not just text — survives a kernel restart:
+    /// `set_status` and `set_collapsed` write it to the block row.
     #[test]
     fn test_status_and_collapsed_survive_drop_reload() {
         let dir = tempfile::tempdir().unwrap();
@@ -6910,8 +6796,7 @@ mod tests {
         // Two writers a document, so writers meet both within one document and
         // across documents.
         const WRITERS: usize = 2 * DOCUMENTS;
-        // Each writer makes two writes a round, so every document passes
-        // `COMPACTION_OP_THRESHOLD` while others are still writing.
+        // Each writer makes two writes a round.
         const ROUNDS: usize = 140;
 
         let dir = tempfile::tempdir().unwrap();
@@ -6919,7 +6804,7 @@ mod tests {
         let mut documents = vec![first];
         for _ in 1..DOCUMENTS {
             let ctx = ContextId::new();
-            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            store.create_document(ctx, DocKind::Conversation, None).unwrap();
             documents.push(ctx);
         }
         let shared: Vec<BlockId> = documents
@@ -7003,7 +6888,7 @@ mod tests {
     }
 
     // ====================================================================
-    // 3. Compaction
+    // 3. Long append chains
     // ====================================================================
 
     #[test]
@@ -7030,7 +6915,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compaction_preserves_state() {
+    fn test_long_append_chain_preserves_state() {
         let dir = tempfile::tempdir().unwrap();
         let (db, store, ctx, ws) = fresh_db_store(dir.path());
 
@@ -7041,7 +6926,7 @@ mod tests {
             )
             .unwrap();
 
-        // 600 appends — triggers compaction (601 total > 500 threshold)
+        // 600 appends
         let expected: String = (0..600).map(|i| (b'a' + (i % 26) as u8) as char).collect();
         for ch in expected.chars() {
             store.append_text(ctx, &block_id, &ch.to_string()).unwrap();
@@ -7056,7 +6941,7 @@ mod tests {
         let content_after = store2.get_content(ctx).unwrap();
         assert_eq!(
             content_after, expected,
-            "compacted + post-compaction ops should all survive reload"
+            "every append should survive reload"
         );
     }
 
@@ -7168,11 +7053,10 @@ mod tests {
     }
 
     /// T8 (design §8 Phase 3) — the locked ordering+tick regression, exercised
-    /// through the REAL restore path (load_from_db → from_snapshot → apply_ops
-    /// per oplog row). `test_block_order_preserved` never appends after reload —
+    /// through the REAL restore path (load_from_db → from_block_rows). `test_block_order_preserved` never appends after reload —
     /// the exact gap this pins. A fresh append after reload must (a) sort LAST in
     /// the ordered log (successor-derived order key beats any stale next_tick) and
-    /// (b) stamp a tick strictly greater than every pre-reload tick (apply_ops
+    /// (b) stamp a tick strictly greater than every pre-reload tick (the load
     /// restores the tick high-water, §2.3). Both fail under the old tick-driven
     /// calc_order_key + stale-counter behavior.
     #[test]
@@ -7202,14 +7086,13 @@ mod tests {
         }
         assert!(db.lock().read_block_rows(ctx).is_ok());
 
-        // More STRUCTURAL inserts AFTER compaction — these live in the oplog past
-        // the snapshot, so the reload path must replay them via apply_ops (the
-        // arm that restores next_tick, §2.3).
+        // More STRUCTURAL inserts after the appends, so the highest tick is on
+        // a block written last.
         for i in 0..3 {
             let bid = store
                 .insert_block(
                     ctx, None, prev.as_ref(), Role::User, BlockKind::Text,
-                    format!("post-compact-{}", i), Status::Done, ContentType::Plain,
+                    format!("late-{}", i), Status::Done, ContentType::Plain,
                 )
                 .unwrap();
             prev = Some(bid);
@@ -7261,7 +7144,7 @@ mod tests {
         );
 
         // (b) The fresh append's tick strictly exceeds every pre-reload tick —
-        //     apply_ops restored the tick high-water across the snapshot boundary.
+        //     the load restored the tick high-water.
         let appended_tick = snaps_after
             .iter()
             .find(|s| s.id == appended)
@@ -7324,7 +7207,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let block = store
             .insert_block(
@@ -7398,7 +7281,7 @@ mod tests {
     fn a_refused_error_block_fails_validation() {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let block = store
             .insert_block(ctx, None, None, Role::Tool, BlockKind::Text, "not a diff\n", Status::Done, ContentType::Diff)
             .unwrap();
@@ -7417,7 +7300,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let block = store
             .insert_block(
@@ -7449,8 +7332,7 @@ mod tests {
 
     /// 5. A matching row already in the DB (same id, kind, path=None) is the
     ///    genuine benign-recovery case: `create_document` must still return
-    ///    `Ok` and the in-memory entry must exist. `test_apply_ops_persists_to_db`
-    ///    already depends on this staying `Ok` — this test pins it directly.
+    ///    `Ok` and the in-memory entry must exist.
     #[test]
     fn create_document_recovers_when_db_row_matches() {
         use crate::kernel_db::{DocumentRow, KernelDb};
@@ -7470,7 +7352,7 @@ mod tests {
                 .insert_document(&DocumentRow {
                     document_id: ctx,
                     workspace_id: ws_id,
-                    doc_kind: DocumentKind::Conversation,
+                    doc_kind: DocKind::Conversation,
                     language: None,
                     path: None,
                     created_at: now_millis() as i64,
@@ -7481,7 +7363,7 @@ mod tests {
 
         let store = BlockStore::with_db(db.clone(), ws_id, creator);
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .expect("matching DB row must recover, not error");
         assert!(store.get(ctx).is_some(), "recovered document must be resident in memory");
     }
@@ -7508,7 +7390,7 @@ mod tests {
                 .insert_document(&DocumentRow {
                     document_id: ctx,
                     workspace_id: ws_id,
-                    doc_kind: DocumentKind::File, // diverges from Conversation below
+                    doc_kind: DocKind::File, // diverges from Conversation below
                     language: None,
                     path: None,
                     created_at: now_millis() as i64,
@@ -7519,7 +7401,7 @@ mod tests {
 
         let store = BlockStore::with_db(db.clone(), ws_id, creator);
         let err = store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap_err();
         assert!(
             matches!(err, BlockStoreError::DocumentDiverged { id, .. } if id == ctx),
@@ -7561,7 +7443,7 @@ mod tests {
             .create_document_with_block(
                 ctx,
                 PrincipalId::system(),
-                DocumentKind::File,
+                DocKind::File,
                 None,
                 Role::System,
                 BlockKind::Text,
@@ -7592,12 +7474,12 @@ mod tests {
         );
     }
 
-    /// Write a `documents` row with no snapshot and no oplog — the shape a
-    /// dropped first op leaves behind.
+    /// Write a `documents` row with no block rows — the shape a dropped first
+    /// block leaves behind.
     fn insert_contentless_doc(
         db: &Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
         ws_id: WorkspaceId,
-        kind: DocumentKind,
+        kind: DocKind,
     ) -> ContextId {
         use crate::kernel_db::DocumentRow;
         use kaijutsu_types::now_millis;
@@ -7626,7 +7508,7 @@ mod tests {
             .create_document_with_block(
                 ctx,
                 PrincipalId::system(),
-                DocumentKind::File,
+                DocKind::File,
                 Some("rust".to_string()),
                 Role::System,
                 BlockKind::Text,
@@ -7636,7 +7518,7 @@ mod tests {
             )
             .unwrap();
 
-        // The op is on disk, not merely in memory: a cold store replays it.
+        // The block is on disk, not merely in memory: a cold store loads it.
         let reloaded = BlockStore::with_db(db.clone(), ws_id, PrincipalId::system());
         reloaded.load_from_db().unwrap();
         let blocks = reloaded.block_snapshots(ctx).unwrap();
@@ -7653,7 +7535,7 @@ mod tests {
             store.create_document_with_block(
                 ctx,
                 PrincipalId::system(),
-                DocumentKind::File,
+                DocKind::File,
                 None,
                 Role::System,
                 BlockKind::Text,
@@ -7680,14 +7562,14 @@ mod tests {
     #[test]
     fn create_document_with_block_journals_onto_a_persisted_row() {
         let (db, ws_id, _store) = store_with_db();
-        let ctx = insert_contentless_doc(&db, ws_id, DocumentKind::File);
+        let ctx = insert_contentless_doc(&db, ws_id, DocKind::File);
 
         let store = BlockStore::with_db(db.clone(), ws_id, PrincipalId::system());
         store
             .create_document_with_block(
                 ctx,
                 PrincipalId::system(),
-                DocumentKind::File,
+                DocKind::File,
                 None,
                 Role::System,
                 BlockKind::Text,
@@ -7710,7 +7592,7 @@ mod tests {
     #[test]
     fn load_from_db_deletes_a_contentless_file_document() {
         let (db, ws_id, _store) = store_with_db();
-        let ctx = insert_contentless_doc(&db, ws_id, DocumentKind::File);
+        let ctx = insert_contentless_doc(&db, ws_id, DocKind::File);
 
         let store = BlockStore::with_db(db.clone(), ws_id, PrincipalId::system());
         store.load_from_db().unwrap();
@@ -7739,7 +7621,7 @@ mod tests {
                 .insert_document(&DocumentRow {
                     document_id: ctx,
                     workspace_id: ws_id,
-                    doc_kind: DocumentKind::File,
+                    doc_kind: DocKind::File,
                     language: None,
                     path: None,
                     created_at: now_millis() as i64,
@@ -7764,7 +7646,7 @@ mod tests {
     #[test]
     fn create_document_with_block_refuses_a_persisted_row_with_unreadable_blocks() {
         let (db, ws_id, _store) = store_with_db();
-        let ctx = insert_contentless_doc(&db, ws_id, DocumentKind::File);
+        let ctx = insert_contentless_doc(&db, ws_id, DocKind::File);
         db.lock()
             .conn_for_ledger()
             .execute(
@@ -7779,7 +7661,7 @@ mod tests {
             .create_document_with_block(
                 ctx,
                 PrincipalId::system(),
-                DocumentKind::File,
+                DocKind::File,
                 None,
                 Role::System,
                 BlockKind::Text,
@@ -7804,7 +7686,7 @@ mod tests {
         use kaijutsu_types::{ContextState, now_millis};
 
         let (db, ws_id, _store) = store_with_db();
-        let ctx = insert_contentless_doc(&db, ws_id, DocumentKind::File);
+        let ctx = insert_contentless_doc(&db, ws_id, DocKind::File);
         db.lock()
             .insert_context(&ContextRow {
                 context_id: ctx,
@@ -7847,7 +7729,7 @@ mod tests {
     #[test]
     fn load_from_db_leaves_a_blockless_conversation_document_alone() {
         let (db, ws_id, _store) = store_with_db();
-        let ctx = insert_contentless_doc(&db, ws_id, DocumentKind::Conversation);
+        let ctx = insert_contentless_doc(&db, ws_id, DocKind::Conversation);
 
         let store = BlockStore::with_db(db.clone(), ws_id, PrincipalId::system());
         store.load_from_db().unwrap();
@@ -7913,7 +7795,7 @@ mod tests {
         let mut sub = bus.subscribe("block.>");
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let block_id = store
             .insert_block(
@@ -8141,7 +8023,7 @@ mod tests {
         let store = Arc::new(store);
         let ctx = ContextId::new();
         let me = PrincipalId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         if action != "create" {
             store.edit_draft(ctx, me, 0, "hello", 0).unwrap();
         }
@@ -8179,7 +8061,7 @@ mod tests {
         assert!(held, "{action} released the document after selecting its draft");
         let live = store.block_snapshots(ctx).unwrap();
         assert_eq!(live.len(), if matches!(action, "clear" | "consume") { 0 } else { 1 });
-        let replayed = replay_rows(&db, ctx).blocks_ordered();
+        let replayed = load_rows(&db, ctx).blocks_ordered();
         assert_eq!(live.len(), replayed.len());
         for (a, b) in live.iter().zip(&replayed) { assert!(a.content_eq(b)); }
     }
@@ -8190,7 +8072,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         let other = PrincipalId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let id = store.edit_draft(ctx, me, 0, "echo hi", 0).unwrap();
         let draft = store.draft_for_submission(ctx, me).unwrap().unwrap();
         store.edit_draft(ctx, other, 0, "other input", 0).unwrap();
@@ -8204,7 +8086,7 @@ mod tests {
         assert_eq!(store.version(ctx).unwrap(), version);
         assert!(sub.try_recv().is_none(), "a stale token publishes no mutation");
         assert_eq!(store.draft_block(ctx, other).unwrap().unwrap().content, "other input");
-        assert!(replay_rows(&db, ctx).get_block_snapshot(&id).is_none());
+        assert!(load_rows(&db, ctx).get_block_snapshot(&id).is_none());
     }
 
     #[test]
@@ -8213,7 +8095,7 @@ mod tests {
             let (store, _bus, db, _dir) = store_with_db_and_flows();
             let ctx = ContextId::new();
             let me = PrincipalId::new();
-            store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            store.create_document(ctx, DocKind::Conversation, None).unwrap();
             let id = store.edit_draft(ctx, me, 0, "echo hi", 0).unwrap();
             let draft = store.draft_for_submission(ctx, me).unwrap().unwrap();
             match action {
@@ -8230,7 +8112,7 @@ mod tests {
             assert!(!store.consume_draft(&draft).unwrap(), "{action} invalidates the captured revision");
             assert_eq!(store.version(ctx).unwrap(), version);
             assert!(store.get_block_snapshot(ctx, &id).unwrap().is_some());
-            assert!(replay_rows(&db, ctx).get_block_snapshot(&id).is_some());
+            assert!(load_rows(&db, ctx).get_block_snapshot(&id).is_some());
         }
     }
 
@@ -8246,7 +8128,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let drafted = store.edit_draft(ctx, me, 0, "hello world", 0).unwrap();
@@ -8273,7 +8155,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let edge_target = store
@@ -8306,7 +8188,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         store.edit_draft(ctx, me, 0, "no edge here", 0).unwrap();
@@ -8327,7 +8209,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let nowhere = BlockId::new(ContextId::new(), PrincipalId::new(), 999);
@@ -8350,7 +8232,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let id = store.edit_draft(ctx, me, 0, "unsent thought", 0).unwrap();
@@ -8367,7 +8249,7 @@ mod tests {
         let ctx = ContextId::new();
         let me = PrincipalId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let id = store.edit_draft(ctx, me, 0, "   \n  ", 0).unwrap();
@@ -8391,7 +8273,7 @@ mod tests {
         let ann = PrincipalId::new();
         let model = PrincipalId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         store.edit_draft(ctx, ann, 0, "mine", 0).unwrap();
@@ -8483,16 +8365,16 @@ mod tests {
             "another player's unsent draft stays after the newly committed message"
         );
 
-        // Oplog replay across a restart preserves the post-submit order.
+        // A restart preserves the post-submit order.
         drop(store);
         let store2 = drop_and_reload(db, ws);
-        let replayed_ids: Vec<BlockId> = store2
+        let reloaded_ids: Vec<BlockId> = store2
             .non_draft_snapshots(ctx)
             .unwrap()
             .into_iter()
             .map(|b| b.id)
             .collect();
-        assert_eq!(replayed_ids, vec![b0, b1, submitted]);
+        assert_eq!(reloaded_ids, vec![b0, b1, submitted]);
     }
 
     /// A draft sits at the END of the document, which is exactly where a naive
@@ -8556,22 +8438,11 @@ mod tests {
         );
     }
 
-    // Version durability across restarts and compaction
+    // Version durability across restarts
 
-    /// The context version RESUMES across a restart.
-    ///
-    /// It used to restart: the loader seeded it from the number of replayed
-    /// oplog rows, so a long-lived context came back at a small number and
-    /// every client's recovery anchor silently rewound. A version that goes
+    /// The context version RESUMES across a restart. A version that goes
     /// backwards makes "discard deliveries at or below the snapshot version"
     /// mean the opposite of what it says.
-    ///
-    /// **This test agrees with the old, wrong formula by construction** — with
-    /// no snapshot, replaying from zero counts exactly the mutations that
-    /// happened. It pins the property; the test with teeth is
-    /// `version_resumes_across_a_restart_after_compaction`, which is the only
-    /// one of these four that fails against the old code (verified by
-    /// reverting it).
     #[test]
     fn version_resumes_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -8599,13 +8470,10 @@ mod tests {
         );
     }
 
-    /// The same, across a compaction — the case the old code got closest to
-    /// getting right, since compaction is what persists the version at all.
-    /// After compaction the oplog is truncated, so a loader that counts rows
-    /// sees almost none and reports a version near zero for a context that had
-    /// taken hundreds of mutations.
+    /// The same, after hundreds of mutations to one block: the version is the
+    /// stored one, not a count of rows.
     #[test]
-    fn version_resumes_across_a_restart_after_compaction() {
+    fn version_resumes_across_a_restart_after_many_appends() {
         let dir = tempfile::tempdir().unwrap();
         let (db, store, ctx, ws) = fresh_db_store(dir.path());
 
@@ -8615,7 +8483,6 @@ mod tests {
                 "", Status::Done, ContentType::Plain,
             )
             .unwrap();
-        // Version continues cleanly across drop/reload directly from block rows.
         for i in 0..520u64 {
             store
                 .append_text(ctx, &block_id, &(i % 10).to_string())
@@ -8630,8 +8497,7 @@ mod tests {
         assert_eq!(
             store2.version(ctx).unwrap(),
             before,
-            "a compacted context must resume at its real version, not at the \
-             number of oplog rows that survived truncation"
+            "a context must resume at its real version, not at its row count"
         );
     }
 
@@ -8714,75 +8580,64 @@ mod tests {
         assert_eq!(lazy.live_status(ctx), Status::Error);
     }
 
-    /// A snapshot row that fails to decode must refuse the context loudly
-    /// (docs/issues.md, "Turn execution and shell settlement") instead of
-    /// reporting `Ok(false)`, the same result an absent document gives. The
-    /// row is untouched, the context stays out of the in-memory store, and a
-    /// second, healthy context in the same database is unaffected.
+    /// A document with no block rows but rows in `oplog` or `doc_snapshots`
+    /// is refused, never loaded as empty. The legacy rows are untouched, and a
+    /// healthy context in the same database still loads.
     #[test]
-    fn load_one_from_db_refuses_a_context_with_an_undecodable_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, store, ctx, ws) = fresh_db_store(dir.path());
-        store
-            .insert_block(
-                ctx, None, None, Role::User, BlockKind::Text,
-                "hello", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
+    fn load_one_from_db_refuses_a_context_whose_rows_are_in_legacy_tables() {
+        for (table, create, insert) in [
+            (
+                "oplog",
+                "CREATE TABLE oplog (document_id BLOB NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL)",
+                "INSERT INTO oplog (document_id, seq, payload) VALUES (?1, 1, x'00')",
+            ),
+            (
+                "doc_snapshots",
+                "CREATE TABLE doc_snapshots (document_id BLOB NOT NULL, seq INTEGER NOT NULL, \
+                 version INTEGER NOT NULL, state BLOB NOT NULL)",
+                "INSERT INTO doc_snapshots (document_id, seq, version, state) VALUES (?1, 0, 1, x'00')",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, store, healthy, ws) = fresh_db_store(dir.path());
+            store
+                .insert_block(
+                    healthy, None, None, Role::User, BlockKind::Text,
+                    "fine", Status::Done, ContentType::Plain,
+                )
+                .unwrap();
 
-        let healthy = ContextId::new();
-        store.create_document(healthy, DocumentKind::Conversation, None).unwrap();
-        store
-            .insert_block(
-                healthy, None, None, Role::User, BlockKind::Text,
-                "fine", Status::Done, ContentType::Plain,
-            )
-            .unwrap();
+            // A document whose history is only in the legacy table.
+            let ctx = ContextId::new();
+            store.create_document(ctx, DocKind::Conversation, None).unwrap();
+            {
+                let guard = db.lock();
+                let conn = guard.conn_for_ledger();
+                conn.execute_batch(create).unwrap();
+                conn.execute(insert, rusqlite::params![ctx.as_bytes().as_slice()]).unwrap();
+            }
+            drop(store);
 
-        // Simulate a pre-Wave-1E context whose rows were not yet migrated and
-        // whose legacy `doc_snapshots` table holds a corrupt snapshot.
-        db.lock()
-            .conn_for_ledger()
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS doc_snapshots (
-                    document_id BLOB NOT NULL,
-                    seq INTEGER NOT NULL,
-                    version INTEGER NOT NULL,
-                    state BLOB NOT NULL,
-                    PRIMARY KEY (document_id, seq)
-                );
-                CREATE TABLE IF NOT EXISTS oplog (
-                    document_id BLOB NOT NULL,
-                    seq INTEGER NOT NULL,
-                    payload BLOB NOT NULL,
-                    PRIMARY KEY (document_id, seq)
-                );",
-            )
-            .unwrap();
-        db.lock()
-            .write_snapshot_and_truncate(ctx, 0, 1, b"not a valid StoreSnapshot")
-            .unwrap();
-        db.lock()
-            .conn_for_ledger()
-            .execute(
-                "UPDATE documents SET rows_written = 0 WHERE document_id = ?1",
-                rusqlite::params![ctx.as_bytes().as_slice()],
-            )
-            .unwrap();
-        drop(store);
+            let reloaded = BlockStore::with_db(db.clone(), ws, PrincipalId::system());
+            let err = reloaded.load_one_from_db(ctx).unwrap_err();
+            assert!(
+                matches!(&err, BlockStoreError::UnreadableRow { context, reason }
+                    if *context == ctx && reason.contains(table)),
+                "{table}: unexpected error: {err:?}"
+            );
+            assert!(!reloaded.contains(ctx), "{table}: a refused context must not enter the in-memory store");
+            let kept: i64 = db
+                .lock()
+                .conn_for_ledger()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(kept, 1, "{table}: the legacy row stays");
 
-        let reloaded = BlockStore::with_db(db.clone(), ws, PrincipalId::system());
-        let err = reloaded.load_one_from_db(ctx).unwrap_err();
-        assert!(
-            matches!(&err, BlockStoreError::UnreadableRow { context, .. } if *context == ctx),
-            "unexpected error: {err:?}"
-        );
-        assert!(!reloaded.contains(ctx), "a refused context must not enter the in-memory store");
-
-        assert!(
-            reloaded.load_one_from_db(healthy).unwrap(),
-            "a healthy context in the same database must still load"
-        );
+            assert!(
+                reloaded.load_one_from_db(healthy).unwrap(),
+                "{table}: a healthy context in the same database must still load"
+            );
+        }
     }
 
     /// A corrupt block row refuses the context cleanly rather than loading
@@ -8799,7 +8654,7 @@ mod tests {
             .unwrap();
 
         let healthy = ContextId::new();
-        store.create_document(healthy, DocumentKind::Conversation, None).unwrap();
+        store.create_document(healthy, DocKind::Conversation, None).unwrap();
         store
             .insert_block(
                 healthy, None, None, Role::User, BlockKind::Text,
@@ -8837,7 +8692,7 @@ mod tests {
     ) -> (DbHandle, WorkspaceId, ContextId, ContextId) {
         let (db, store, ctx, ws) = fresh_db_store(dir);
         let healthy = ContextId::new();
-        store.create_document(healthy, DocumentKind::Conversation, None).unwrap();
+        store.create_document(healthy, DocKind::Conversation, None).unwrap();
         let block = store
             .insert_block(ctx, None, None, Role::User, BlockKind::Text, "hi", Status::Done, ContentType::Plain)
             .unwrap();
@@ -8913,7 +8768,7 @@ mod tests {
         let path = "/tmp/notes.md";
         let ctx = file_context_id(path);
         store
-            .create_document_with_block(ctx, PrincipalId::system(), DocumentKind::File, None,
+            .create_document_with_block(ctx, PrincipalId::system(), DocKind::File, None,
                 Role::System, BlockKind::Text, "years of notes", Status::Done, ContentType::Plain)
             .unwrap();
         db.lock()
@@ -8930,7 +8785,7 @@ mod tests {
 
         let err = cache.create_or_replace(path, "new text", PrincipalId::system()).await.unwrap_err();
         assert!(err.contains(&ctx.to_string()), "the refusal names the document: {err}");
-        let err = reloaded.create_document(ctx, DocumentKind::File, None).unwrap_err();
+        let err = reloaded.create_document(ctx, DocKind::File, None).unwrap_err();
         assert!(matches!(err, BlockStoreError::UnreadableRow { .. }), "{err}");
 
         assert!(!reloaded.contains(ctx));
@@ -9019,7 +8874,7 @@ mod tests {
         let mut sub = bus.subscribe("block.>");
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let mut last_version = 0u64;
@@ -9095,7 +8950,7 @@ mod tests {
         let mut sub = bus.subscribe("block.>");
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let text = "Hmm. Let me think about this problem a little more carefully.";
@@ -9161,7 +9016,7 @@ mod tests {
     fn orphan_recovery_commits_statuses_and_explanation_in_one_acceptance() {
         let (store, flows, db, _dir) = store_with_db_and_flows();
         let context = ContextId::new();
-        store.create_document(context, DocumentKind::Conversation, None).unwrap();
+        store.create_document(context, DocKind::Conversation, None).unwrap();
         let call = store.insert_tool_call(context, None, None, "shell", serde_json::json!({}), None).unwrap();
         let text = "observed stdout";
         let result = store.insert_tool_result(context, &call, Some(&call), text, false, None, None).unwrap();
@@ -9196,7 +9051,7 @@ mod tests {
     fn orphan_recovery_preserves_recorded_output_and_is_idempotent() {
         let (db, workspace, store) = store_with_db();
         let context = ContextId::new();
-        store.create_document(context, DocumentKind::Conversation, None).unwrap();
+        store.create_document(context, DocKind::Conversation, None).unwrap();
         let call = store.insert_tool_call(context, None, None, "shell", serde_json::json!({}), None).unwrap();
         let result = store.insert_tool_result(context, &call, Some(&call), "observed stdout", false, None, None).unwrap();
         store.set_status(context, &result, Status::Waiting).unwrap();
@@ -9230,7 +9085,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let running = store
             .insert_block(
@@ -9281,7 +9136,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let call = store
             .insert_tool_call(ctx, None, None, "shell", serde_json::json!({"command": "ls"}), None)
@@ -9339,7 +9194,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let done = store
             .insert_block(
@@ -9402,7 +9257,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let pending = store
             .insert_block(
@@ -9452,7 +9307,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let tool_call = store
             .insert_tool_call(
@@ -9490,7 +9345,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let waiting = store
             .insert_block(
@@ -9537,10 +9392,10 @@ mod tests {
         let ctx_a = ContextId::new();
         let ctx_b = ContextId::new();
         store
-            .create_document(ctx_a, DocumentKind::Conversation, None)
+            .create_document(ctx_a, DocKind::Conversation, None)
             .unwrap();
         store
-            .create_document(ctx_b, DocumentKind::Conversation, None)
+            .create_document(ctx_b, DocKind::Conversation, None)
             .unwrap();
         let a = store
             .insert_block(
@@ -9585,7 +9440,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let call = store
             .insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None)
@@ -9614,7 +9469,7 @@ mod tests {
         let store = BlockStore::with_flows(test_agent(), bus.clone());
         let mut sub = bus.subscribe("block.>");
         let ctx = ContextId::new();
-        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        store.create_document(ctx, DocKind::Conversation, None).unwrap();
         let block = store
             .insert_block(ctx, None, None, Role::Model, BlockKind::Text, "héllo\nwörld\n", Status::Done, ContentType::Plain)
             .unwrap();
@@ -9638,7 +9493,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let call = store
             .insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None)
@@ -9663,7 +9518,7 @@ mod tests {
         let store = BlockStore::new(test_agent());
         let ctx = ContextId::new();
         store
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let call = store

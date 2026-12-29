@@ -1459,7 +1459,7 @@ mod tests {
         blocks: &[(Role, BlockKind, Status, &str)],
     ) {
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         for (role, kind, status, content) in blocks {
             d.block_store()
@@ -1906,7 +1906,7 @@ mod tests {
         source: &str,
     ) -> crate::shell_operations::ShellOperationReceipt {
         d.block_store()
-            .create_document(context, crate::DocumentKind::Conversation, None)
+            .create_document(context, crate::DocKind::Conversation, None)
             .unwrap();
         let command = d.block_store().insert_block_as(
             context, None, None, Role::Tool, BlockKind::ToolCall, source.to_string(),

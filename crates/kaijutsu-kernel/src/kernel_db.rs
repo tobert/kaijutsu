@@ -108,7 +108,7 @@ pub use usage::{ContextUsageRow, TurnStart, RawUsage, TurnRow, TurnTotals, conte
 pub use context_env::{ContextShellRow, ContextEnvRow};
 pub use cache_hydration::DEFAULT_HYDRATION_WINDOW;
 pub use tracks::{PersistedTrack, PersistedAttachment};
-pub use documents::{DocumentRow, DocSnapshotRow};
+pub use documents::DocumentRow;
 pub(crate) use documents::BlockChange;
 pub use lineage::ContextEdgeRow;
 pub use llm_backends::{BackendRow, BackendModelRow, ModelTunablesRow, ModelAliasRow, EmbeddingConfigRow, embedding_refusal};
@@ -873,7 +873,6 @@ impl KernelDb {
     /// behind committed history — the mechanism behind the 2026-06-11
     /// journaling-forensics misread (no data was lost; the main file was
     /// simply stale while ~4 MB of newer ops sat only in `kernel.db-wal`).
-    /// Compaction calls this so the main file tracks the oplog.
     ///
     /// Returns `(busy, log_frames, checkpointed_frames)` as SQLite reports
     /// them. `busy == 1` means a concurrent reader/writer on another

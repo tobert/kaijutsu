@@ -164,7 +164,7 @@ async fn setup_guardian_context(
     let root_ctx = register_context(d, Some(&format!("{label}-root")), None, ann);
     let ctx = register_context(d, Some(label), Some(root_ctx), coder);
     d.block_store()
-        .create_document(ctx, crate::DocumentKind::Conversation, None)
+        .create_document(ctx, crate::DocKind::Conversation, None)
         .unwrap();
 
     {
@@ -542,7 +542,7 @@ async fn isolated_context_advisory_alarm_conceals_details_from_supervisor() {
     let (ctx, ann, coder) = setup_guardian_context(&d, "iso-advisory", GUARDIAN_CRITICAL_DENY).await;
     let sup_ctx = register_context(&d, Some("iso-sup"), None, ann);
     d.block_store()
-        .create_document(sup_ctx, crate::DocumentKind::Conversation, None)
+        .create_document(sup_ctx, crate::DocKind::Conversation, None)
         .unwrap();
     {
         let db = d.kernel_db().lock();

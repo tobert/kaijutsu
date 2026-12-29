@@ -183,7 +183,7 @@ mod tests {
         let requester = crate::kj::test_helpers::root_character(&dispatcher);
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("structured-lifetime"), None, requester);
         dispatcher.kernel_db().lock().update_performer(context, Some(requester)).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         (dispatcher, ShellIdentity { requester, performer: requester, reviewer: None,
             context, session: kaijutsu_types::SessionId::new() })
     }
@@ -327,7 +327,7 @@ mod tests {
         let performer = PrincipalId::new();
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("structured"), None, requester);
         dispatcher.kernel_db().lock().update_performer(context, Some(performer)).unwrap();
-        kernel.blocks().create_document(context, crate::block_store::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         allow_block_create(kernel).await;
         let content = "literal $(echo unexpected); $HOME `echo unexpected` \"quotes\" \\ end";
         let argv: Vec<String> = ["block", "create", "--role", "user", "--kind", "text", "--content", content]
@@ -371,7 +371,7 @@ mod tests {
         let who = crate::kj::test_helpers::root_character(&dispatcher);
         let context = crate::kj::test_helpers::register_context(&dispatcher, Some("here"), None, who);
         let target = crate::kj::test_helpers::register_context(&dispatcher, Some("there"), None, who);
-        kernel.blocks().create_document(context, crate::block_store::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         // The switch saves the source's cwd, which must exist in this VFS.
         kernel.kernel_db().lock().upsert_context_shell(&crate::kernel_db::ContextShellRow {
             context_id: context, cwd: Some("/".into()), updated_at: 0 }).unwrap();

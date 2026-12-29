@@ -1,4 +1,4 @@
-//! Documents, oplog, block provenance, and snapshots.
+//! Documents and block provenance.
 
 use super::*;
 
@@ -39,21 +39,6 @@ pub struct DocumentRow {
     pub path: Option<String>,
     pub created_at: i64,
     pub created_by: PrincipalId,
-}
-
-/// A doc_snapshots row — compaction checkpoint.
-///
-/// `state` is the whole document, so there is no separate text column: the
-/// text is what decoding `state` produces. A reader that wants only the text
-/// still decodes, which is the cost of having one copy instead of two that
-/// can disagree.
-#[derive(Debug, Clone)]
-pub struct DocSnapshotRow {
-    pub document_id: ContextId,
-    pub seq: i64,
-    pub version: i64,
-    pub state: Vec<u8>,
-    pub created_at: i64,
 }
 
 impl KernelDb {
@@ -103,7 +88,7 @@ impl KernelDb {
 
     /// Insert a document row against `conn` (a `&Connection` or a
     /// `&Transaction` via deref). Shared by `insert_document` and the
-    /// transactional `insert_document_with_op`. Returns the raw SQLite error
+    /// transactional `insert_document_with_then`. Returns the raw SQLite error
     /// so the caller can classify a constraint violation by reading the
     /// database back. Does NOT commit.
     pub(super) fn write_document(conn: &Connection, row: &DocumentRow) -> SqliteResult<()> {
@@ -127,6 +112,11 @@ impl KernelDb {
 
     /// Insert a document row and run `then` (its initial block rows and any
     /// companion rows) in ONE transaction: all commit or none do.
+    ///
+    /// A document row that commits without its first block is a document with
+    /// no blocks, which `BlockStore::load_from_db`'s boot repair sweeps for
+    /// files. `BlockStore::create_document_with_block` comes here so the two
+    /// cannot be separated.
     pub(crate) fn insert_document_with_then(
         &mut self,
         row: &DocumentRow,
@@ -147,59 +137,6 @@ impl KernelDb {
             (Some(e), _) => Err(self.classify_document_insert_error(e, row)),
             (None, Some(e)) => Err(e),
             (None, None) => unreachable!("one of the two writes failed"),
-        }
-    }
-
-    /// Insert a document row and its first op in ONE transaction: both commit
-    /// or neither does.
-    ///
-    /// A document row that commits without its first op is unreadable. The
-    /// boot replay finds no snapshot and no oplog, builds an empty document,
-    /// and every read of it answers "exists but has no blocks" — the shape
-    /// `BlockStore::load_from_db`'s boot repair now sweeps. Writing the two
-    /// rows in separate transactions is what leaves that gap;
-    /// `BlockStore::create_document_with_block` closes it by coming here.
-    ///
-    /// `seq` is the op's oplog sequence, 1 for a document's first op.
-    pub fn insert_document_with_op(
-        &mut self,
-        row: &DocumentRow,
-        seq: i64,
-        payload: &[u8],
-    ) -> KernelDbResult<()> {
-        self.insert_document_with_op_then(row, seq, payload, |_| Ok(()))
-    }
-
-    /// [`Self::insert_document_with_op`], with `then` run in the same
-    /// transaction after the op: the first block's rows. An error from `then`
-    /// rolls back the row and the op like a failed op write.
-    pub(crate) fn insert_document_with_op_then(
-        &mut self,
-        row: &DocumentRow,
-        seq: i64,
-        payload: &[u8],
-        then: impl FnOnce(&Self) -> KernelDbResult<()>,
-    ) -> KernelDbResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        let doc_err = Self::write_document(&tx, row).err();
-        let op_err = match doc_err {
-            None => Self::write_op(&tx, row.document_id, seq, payload).err(),
-            Some(_) => None,
-        };
-        let then_err = match (&doc_err, &op_err) {
-            (None, None) => then(self).err(),
-            _ => None,
-        };
-        if doc_err.is_none() && op_err.is_none() && then_err.is_none() {
-            tx.commit()?;
-            return Ok(());
-        }
-        tx.rollback()?;
-        match (doc_err, op_err, then_err) {
-            (Some(e), _, _) => Err(self.classify_document_insert_error(e, row)),
-            (None, Some(e), _) => Err(e.into()),
-            (None, None, Some(e)) => Err(e),
-            (None, None, None) => unreachable!("one of the three writes failed"),
         }
     }
 
@@ -319,33 +256,6 @@ impl KernelDb {
         )?;
         tx.commit()?;
         Ok(deleted > 0)
-    }
-
-    /// Append an op to the journal for a document.
-    pub fn append_op(
-        &self,
-        document_id: ContextId,
-        seq: i64,
-        payload: &[u8],
-    ) -> KernelDbResult<()> {
-        Self::write_op(&self.conn, document_id, seq, payload)?;
-        Ok(())
-    }
-
-    /// Append an op row against `conn` (a `&Connection` or a `&Transaction`
-    /// via deref). Shared by `append_op` and the transactional
-    /// `insert_document_with_op`. Does NOT commit.
-    pub(super) fn write_op(
-        conn: &Connection,
-        document_id: ContextId,
-        seq: i64,
-        payload: &[u8],
-    ) -> SqliteResult<()> {
-        conn.execute(
-            "INSERT INTO oplog (document_id, seq, payload) VALUES (?1, ?2, ?3)",
-            params![blob_param(document_id.as_bytes()), seq, payload],
-        )?;
-        Ok(())
     }
 
     /// Store the byte-exact original an ingest transform consumed for this
@@ -504,89 +414,6 @@ impl KernelDb {
             )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
-    }
-
-    /// Load oplog entries after a given seq (for replay after snapshot restore).
-    pub fn load_oplog_since(
-        &self,
-        document_id: ContextId,
-        after_seq: i64,
-    ) -> KernelDbResult<Vec<(i64, Vec<u8>)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, payload FROM oplog
-             WHERE document_id = ?1 AND seq > ?2
-             ORDER BY seq",
-        )?;
-        let rows = stmt.query_map(
-            params![blob_param(document_id.as_bytes()), after_seq],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
-    }
-
-    /// Load the latest compaction snapshot for a document.
-    pub fn load_latest_snapshot(
-        &self,
-        document_id: ContextId,
-    ) -> KernelDbResult<Option<DocSnapshotRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT document_id, seq, version, state, created_at
-             FROM doc_snapshots WHERE document_id = ?1",
-        )?;
-        let mut rows = stmt.query(params![blob_param(document_id.as_bytes())])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(DocSnapshotRow {
-                document_id: read_context_id(row, 0)?,
-                seq: row.get(1)?,
-                version: row.get(2)?,
-                state: row.get(3)?,
-                created_at: row.get(4)?,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Write a compaction snapshot and truncate the oplog up to that seq.
-    /// Joins an existing transaction, or commits both writes in its own.
-    pub fn write_snapshot_and_truncate(
-        &self,
-        document_id: ContextId,
-        seq: i64,
-        version: i64,
-        state: &[u8],
-    ) -> KernelDbResult<()> {
-        if self.conn.is_autocommit() {
-            return self.in_transaction(|db| db.write_snapshot_and_truncate(document_id, seq, version, state));
-        }
-        self.conn.execute(
-            "INSERT OR REPLACE INTO doc_snapshots (document_id, seq, version, state)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![blob_param(document_id.as_bytes()), seq, version, state],
-        )?;
-        self.conn.execute(
-            "DELETE FROM oplog WHERE document_id = ?1 AND seq <= ?2",
-            params![blob_param(document_id.as_bytes()), seq],
-        )?;
-        Ok(())
-    }
-
-    /// Delete one oplog row, simulating the two states `block_content_at_seq`
-    /// must refuse to paper over: a journal write that has claimed its seq but
-    /// not yet committed (the TOCTOU window in `journal_op`), and a row lost
-    /// to a failed `append_op`. There is no public API that produces a gapped
-    /// oplog on purpose — that's the point. Never compiled outside test builds.
-    #[cfg(test)]
-    pub(crate) fn delete_oplog_row_for_test(
-        &self,
-        document_id: ContextId,
-        seq: i64,
-    ) -> KernelDbResult<()> {
-        self.conn.execute(
-            "DELETE FROM oplog WHERE document_id = ?1 AND seq = ?2",
-            params![blob_param(document_id.as_bytes()), seq],
-        )?;
-        Ok(())
     }
 }
 

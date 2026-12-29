@@ -263,8 +263,7 @@ async fn only_a_persons_user_key_answers_and_one_answer_runs_once() {
     assert!(!rig.hooked().await, "one allow runs one call: {output}");
 }
 
-/// Under Wave 1A (`docs/rings.md`, "approval is never delegated identity"),
-/// an answerer's `user` key bit on a `ShellGate` ask never delegates into the
+/// Approval is never delegated identity (`docs/rings.md`): an answerer's `user` key bit on a `ShellGate` ask never delegates into the
 /// replayed command's `KjVerb` check: both `model_supervisor=false` and `true`
 /// still refuse execution without a direct person action on the verb.
 #[tokio::test]

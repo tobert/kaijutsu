@@ -63,9 +63,8 @@ fn init_connection_sets_journal_size_limit() {
 // ── WAL checkpoint ──────────────────────────────────────────────────
 
 /// `checkpoint()` (TRUNCATE) must flush committed frames into the main
-/// file and shrink the `-wal` file back to zero. Guards the proactive
-/// checkpoint that compaction relies on so a bare-file read of the main
-/// `.db` stops lagging committed history (2026-06-11 forensics). On-disk
+/// file and shrink the `-wal` file back to zero, so a bare-file read of the
+/// main `.db` does not lag committed history. On-disk
 /// db required — a `:memory:` connection has no WAL file.
 #[test]
 fn checkpoint_truncates_wal() {
@@ -455,12 +454,6 @@ fn temporary_writes_a_real_file_and_removes_it_on_drop() {
         "the temp directory must be removed once the KernelDb handle drops"
     );
 }
-
-// ========================================================================
-// insert_document_with_op — the row and the first op commit together or
-// not at all. A row that commits alone is a document with no snapshot and
-// no oplog: it loads empty and every read of it fails.
-// ========================================================================
 
 // ========================================================================
 // `context_state` and `archived_at` are written together. Before this,

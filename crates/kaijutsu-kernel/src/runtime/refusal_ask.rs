@@ -237,7 +237,7 @@ mod tests {
             db.set_character_root_ctx(ann, Some(root)).unwrap();
         }
         for context in [banto_seat, lane] {
-            d.block_store().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            d.block_store().create_document(context, crate::DocKind::Conversation, None).unwrap();
             d.block_store().insert_block_as(context, None, None, kaijutsu_types::Role::User, kaijutsu_types::BlockKind::Text,
                 "work", kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain, Some(ann)).unwrap();
         }

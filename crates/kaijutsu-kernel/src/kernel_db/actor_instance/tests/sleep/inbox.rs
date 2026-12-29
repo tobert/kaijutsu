@@ -40,7 +40,7 @@ fn two_same_performer_actors_deliver_atomically_on_wake_with_distinct_cursors() 
     );
     let next = ContextId::new();
     store
-        .create_document(next, crate::block_store::DocumentKind::Conversation, None)
+        .create_document(next, crate::DocKind::Conversation, None)
         .unwrap();
     let entries: Vec<_> = letters.iter().cloned().map(|l| (l, None)).collect();
     let woke = store
@@ -112,7 +112,7 @@ fn revoked_sender_grant_rolls_back_wake_and_leaves_inbox_and_checkpoint_intact()
     );
     let next = ContextId::new();
     store
-        .create_document(next, crate::block_store::DocumentKind::Conversation, None)
+        .create_document(next, crate::DocKind::Conversation, None)
         .unwrap();
     let entries: Vec<_> = letters.iter().cloned().map(|l| (l, None)).collect();
     let err = store
@@ -163,7 +163,7 @@ fn cancel_unsticks_dormant_actor_with_revoked_inbox_letter_for_wake_and_retire()
     );
     let blocked_next = ContextId::new();
     store
-        .create_document(blocked_next, crate::block_store::DocumentKind::Conversation, None)
+        .create_document(blocked_next, crate::DocKind::Conversation, None)
         .unwrap();
     let entries: Vec<_> = letters.iter().cloned().map(|l| (l, None)).collect();
     assert!(

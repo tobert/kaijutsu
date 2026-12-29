@@ -386,7 +386,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Wave 3A Gate 1 red tests for the five unified VERB_MATRIX invariants.
+    // Tests for the five unified VERB_MATRIX invariants.
     // See `docs/verb-matrix.md`, "Five verification invariants".
     // -------------------------------------------------------------------------
 

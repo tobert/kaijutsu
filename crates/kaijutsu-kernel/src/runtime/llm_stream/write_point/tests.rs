@@ -1,6 +1,7 @@
 use super::*;
 use kaijutsu_types::{BlockKind, ContentType, PrincipalId, Role};
-use crate::{DocumentKind, shared_block_store};
+use crate::shared_block_store;
+use crate::DocKind;
 
 /// Traces and other non-history blocks after the anchor are all skipped,
 /// up to the first history-eligible block.
@@ -9,7 +10,7 @@ fn advance_past_non_history_blocks_advances_over_trace_run() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let p = PrincipalId::new();
     let model_block = documents
@@ -41,7 +42,7 @@ fn advance_past_non_history_blocks_skips_mid_turn_traces_without_skipping_live_i
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let p = PrincipalId::new();
     let model_block = documents

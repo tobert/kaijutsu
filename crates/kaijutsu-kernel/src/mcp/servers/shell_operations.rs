@@ -252,7 +252,7 @@ mod tests {
         let context_a = register_context(&d, Some("shell-ops-a"), None, principal);
         let context_b = register_context(&d, Some("shell-ops-b"), None, principal);
         kernel.kernel_db().lock().assign_test_review(context_a, Some(principal), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context_a, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context_a, crate::DocKind::Conversation, None).unwrap();
 
         let call_a = CallContext::new(principal, context_a, SessionId::new(), d.kernel_id());
         let receipt = crate::runtime::tool_command::create_operation(kernel, &call_a, "echo real", None)

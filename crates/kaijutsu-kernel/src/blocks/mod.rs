@@ -7,7 +7,7 @@ mod error;
 pub mod selection;
 pub mod slim;
 
-pub use block_store::{BlockDocument, ForkBlockFilter, StoreSnapshot, SyncPayload, TextEdit};
+pub use block_store::{BlockDocument, ForkBlockFilter, SyncPayload, TextEdit};
 pub use content::BlockContent;
 pub use slim::{DropReport, DropSpec};
 pub use error::BlockDocumentError;

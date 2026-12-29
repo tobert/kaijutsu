@@ -1378,7 +1378,8 @@ fn normalizes_to_filesystem_root(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_store::{shared_block_store, shared_block_store_with_db, DocumentKind};
+    use crate::block_store::{shared_block_store, shared_block_store_with_db};
+    use crate::DocKind;
     use crate::file_tools::FileDocumentCache;
     use crate::kernel_db::KernelDb;
     use crate::mcp::{Broker, InstancePolicy, ToolContent};
@@ -1437,7 +1438,7 @@ mod tests {
             g.insert_document(&crate::kernel_db::DocumentRow {
                 document_id: context,
                 workspace_id,
-                doc_kind: DocumentKind::Conversation,
+                doc_kind: DocKind::Conversation,
                 language: None,
                 path: None,
                 created_at: 0,
@@ -2792,7 +2793,7 @@ mod tests {
     ) -> (Arc<Broker>, CallContext, crate::block_store::SharedBlockStore) {
         let blocks = shared_block_store(PrincipalId::system());
         let ctx = default_ctx();
-        blocks.create_document(ctx.inv.context_id.unwrap(), DocumentKind::File, None).unwrap();
+        blocks.create_document(ctx.inv.context_id.unwrap(), DocKind::File, None).unwrap();
         let vfs = Arc::new(MountTable::new());
         vfs.mount("/tmp", MemoryBackend::new()).await;
         vfs.write_all(std::path::Path::new(path), bytes).await.unwrap();

@@ -374,7 +374,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("astra"), None, principal);
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, ctx);
 
@@ -395,7 +395,7 @@ mod tests {
         let ctx = register_context(&d, Some("astra"), None, caller_owner);
         let foreign_ctx = register_context(&d, Some("foreign"), None, foreign_principal);
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, ctx);
 
@@ -420,7 +420,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("astra"), None, principal);
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, ctx);
 
@@ -527,7 +527,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("astra"), None, principal);
         d.block_store()
-            .create_document(ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ctx, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, ctx);
 

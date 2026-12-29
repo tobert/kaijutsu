@@ -635,7 +635,7 @@ mod tests {
             db.write_context_character_client(ctx, agent, Some(root_ctx)).unwrap();
         }
         let blocks = d.block_store();
-        blocks.create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         let seed = blocks
             .insert_block_as(
                 ctx,

@@ -464,7 +464,7 @@ fn a_fork_of_a_converted_context_stays_inside_source_and_file() {
 async fn a_fork_of_a_converted_context_stays_inside_source_and_file_body() {
     let rig = Rig::new(Some(FILE)).await;
     let src = rig.create("c1").await;
-    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    rig.d.block_store().create_document(src, crate::DocKind::Conversation, None).ok();
     assert!(rig.run(&["binding", "revoke", "drift"], &privileged(src)).await.is_ok());
     assert!(rig.run(&["binding", "allow", "exec", &src.to_hex()], &live_root(&rig.d, src)).await.is_ok());
 
@@ -608,7 +608,7 @@ fn a_fork_is_refused_when_the_child_has_no_table() {
 async fn a_fork_is_refused_when_the_child_has_no_table_body() {
     let rig = Rig::new(Some(FILE)).await;
     let src = rig.create("c1").await;
-    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    rig.d.block_store().create_document(src, crate::DocKind::Conversation, None).ok();
     rig.write("version = 1\n[client]\ngrants = [\"cc\"]\n");
     let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
     assert!(matches!(r, KjResult::Err(_)), "{r:?}");
@@ -628,7 +628,7 @@ fn a_fork_does_not_carry_an_activated_optional_entry() {
 async fn a_fork_does_not_carry_an_activated_optional_entry_body() {
     let rig = Rig::new(Some(FILE)).await;
     let src = rig.create("c1").await;
-    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    rig.d.block_store().create_document(src, crate::DocKind::Conversation, None).ok();
     assert!(rig.run(&["binding", "allow", "exec", &src.to_hex()], &live_root(&rig.d, src)).await.is_ok());
     assert!(rig.effective(src).await.allows(&Capability::Exec));
     let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
@@ -880,7 +880,7 @@ fn a_fork_does_not_copy_activations() {
 async fn a_fork_does_not_copy_activations_body() {
     let rig = Rig::new(Some(FILE)).await;
     let src = rig.create("c1").await;
-    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    rig.d.block_store().create_document(src, crate::DocKind::Conversation, None).ok();
     assert!(rig.run(&["binding", "allow", "exec", &src.to_hex()], &live_root(&rig.d, src)).await.is_ok());
     let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
     assert!(r.is_ok(), "{}", r.message());
@@ -1316,7 +1316,7 @@ fn the_companion_fork_script_works_on_a_converted_context() {
 async fn the_companion_fork_script_works_on_a_converted_context_body() {
     let rig = Rig::new(Some(COMPANION_FILE)).await;
     let src = rig.create("c1").await;
-    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    rig.d.block_store().create_document(src, crate::DocKind::Conversation, None).ok();
     let script = companion_fork_script();
     assert_eq!(script.len(), 2, "the shipped script is a reset and an allow: {script:?}");
     let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
@@ -1600,7 +1600,7 @@ fn a_fork_child_cannot_use_the_parents_scoped_server() {
 async fn a_fork_child_cannot_use_the_parents_scoped_server_body() {
     let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
     let src = rig.create("c1").await;
-    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    rig.d.block_store().create_document(src, crate::DocKind::Conversation, None).ok();
     let mine = scoped_id(src, "srv");
     rig.d.kernel().broker().bind(src, mine.clone()).await.unwrap();
     assert!(rig.effective(src).await.is_allowed(&mine));
@@ -2390,7 +2390,7 @@ async fn an_unbound_context_keeps_its_resource_access_body() {
     let broker = rig.d.kernel().broker().clone();
     broker.set_documents(rig.d.block_store().clone()).await;
     let ctx = ContextId::new();
-    rig.d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+    rig.d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
     let id = InstanceId::new("ext.plain");
     let feed = Feed::new(id.clone());
     broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
@@ -2962,7 +2962,7 @@ async fn music_broker_shell_matrix_allow_deny_body() {
     rig.d.kernel().broker().set_binding(plain, plain_binding).await.unwrap();
 
     for ctx in [listener, renderer, revoked, plain] {
-        let _ = rig.d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None);
+        let _ = rig.d.block_store().create_document(ctx, crate::DocKind::Conversation, None);
     }
 
     let presence_before = rig.d.kernel().midi_presence().snapshot();

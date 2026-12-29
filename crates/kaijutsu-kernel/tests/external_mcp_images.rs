@@ -47,7 +47,7 @@ fn stub_spec() -> ContextMcpServerSpec {
     }
 }
 
-/// Insert a minimal live context row so Wave 3B gate policy can inspect layers.
+/// Insert a minimal live context row so gate policy can inspect layers.
 fn ensure_context_row(kernel: &Kernel, context: ContextId) {
     let db = kernel.kernel_db().lock();
     if db.get_context(context).unwrap().is_some() {

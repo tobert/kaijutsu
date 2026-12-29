@@ -95,8 +95,8 @@ pub(crate) enum DiffSource {
     /// The live kernel document that owns a path's text, through the
     /// file-doc cache.
     Document(String),
-    /// A path's owning document as of oplog sequence `seq`, reconstructed by
-    /// replaying its journal.
+    /// A path's owning document as of sequence `seq`. No document history is
+    /// stored, so resolving this is an error.
     DocumentAt { path: String, seq: i64 },
 }
 

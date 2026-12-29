@@ -699,14 +699,14 @@ async fn apply_result_hooks(
 mod fill_tests {
     use super::*;
     use crate::Kernel;
-    use crate::block_store::DocumentKind;
+    use crate::DocKind;
 
     #[tokio::test]
     async fn a_foreground_model_shell_write_finishes_its_diff_without_an_operation_receipt() {
         let kernel = Arc::new(Kernel::new_ephemeral("model-write-diff").await);
         let context = ContextId::new();
         let documents = kernel.blocks();
-        documents.create_document(context, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(context, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(context, None, None, "shell_write",
             serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result_as(context, &command, Some(&command), "",
@@ -765,7 +765,7 @@ mod fill_tests {
             let kernel = Arc::new(Kernel::new_ephemeral("panic-settlement").await);
             let ctx = ContextId::new();
             let documents = kernel.blocks();
-            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(ctx, DocKind::Conversation, None).unwrap();
             let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
             let output = documents.insert_tool_result(ctx, &command, Some(&command), "", false, None, None).unwrap();
             let code = if during_hook { "echo captured" } else { "echo observed; panic-test" };
@@ -812,7 +812,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("panic-after-capture").await);
         let ctx = ContextId::new();
         let documents = kernel.blocks();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(ctx, PrincipalId::system(), PrincipalId::system(), command, output, "echo captured", None).unwrap();
@@ -851,7 +851,7 @@ mod fill_tests {
         assert!(outcome.envelope().is_error());
         assert!(kaish.get_var("SHOULD_NOT_RUN").await.is_none());
 
-        kernel.blocks().create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = kernel.blocks().insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = kernel.blocks().insert_tool_result(ctx, &command, Some(&command), "", false, None, None).unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -871,7 +871,7 @@ mod fill_tests {
             let kernel = Arc::new(Kernel::new_ephemeral("execution-setup-fault").await);
             let context = ContextId::new();
             let documents = kernel.blocks();
-            documents.create_document(context, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(context, DocKind::Conversation, None).unwrap();
             let source = "export SHOULD_NOT_RUN=yes";
             let receipt = documents.start_shell_operation(crate::shell_operations::ShellOperationStart {
                 notify: false, issuing_epoch: None, context, principal: PrincipalId::system(), actor: PrincipalId::system(), source,
@@ -916,7 +916,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("request-timeout").await.with_timeouts(policy));
         let ctx = ContextId::new();
         let documents = kernel.blocks();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(ctx, PrincipalId::system(), PrincipalId::system(), command, output, "sleep 30", None).unwrap();
@@ -945,7 +945,7 @@ mod fill_tests {
         assert!(kernel.mount("/workbench-test", crate::vfs::LocalBackend::new(dir.path()).workspace()).await);
         let ctx = ContextId::new();
         let documents = kernel.blocks();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "", false, None, None).unwrap();
         let code = "echo saved > /workbench-test/example.txt; echo started; sleep 30; echo never";
@@ -1020,7 +1020,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::with_flows(kaijutsu_types::KernelId::new(), "paused-terminal", flows, dir.path(), blocks, db).await);
         let documents = kernel.blocks().clone();
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let source = "echo captured";
         let receipt = documents.start_shell_operation(crate::shell_operations::ShellOperationStart {
             notify: true, issuing_epoch: None, context: ctx, principal: PrincipalId::system(), actor: PrincipalId::system(), source,
@@ -1089,7 +1089,7 @@ mod fill_tests {
             let kernel = Arc::new(Kernel::new_ephemeral("wait-for-result-hooks").await);
             let documents = kernel.blocks().clone();
             let ctx = ContextId::new();
-            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(ctx, DocKind::Conversation, None).unwrap();
             let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
             let output = documents.insert_tool_result(ctx, &command, Some(&command), "waiting", false, None, None).unwrap();
             let receipt = kernel.shell_operations().register(ctx, PrincipalId::system(), PrincipalId::system(),
@@ -1156,7 +1156,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("result-cleanup").await);
         let context = ContextId::new();
         let blocks = kernel.blocks();
-        blocks.create_document(context, DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, DocKind::Conversation, None).unwrap();
         let command = blocks.insert_tool_call(context, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = blocks.insert_tool_result(context, &command, Some(&command), "", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(context, PrincipalId::system(), PrincipalId::system(),
@@ -1218,7 +1218,7 @@ mod fill_tests {
     async fn shutdown_refuses_to_discard_a_non_durable_outcome() {
         let kernel = Arc::new(Kernel::new_ephemeral("retention-shutdown").await);
         let context = ContextId::new();
-        kernel.blocks().create_document(context, DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, DocKind::Conversation, None).unwrap();
         let command = kernel.blocks().insert_tool_call(context, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = kernel.blocks().insert_tool_result(context, &command, Some(&command), "", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(context, PrincipalId::system(), PrincipalId::system(), command, output,
@@ -1240,7 +1240,7 @@ mod fill_tests {
     async fn retention_retry_preserves_durable_recovery_when_the_document_is_poisoned() {
         let kernel = Arc::new(Kernel::new_ephemeral("retention-poison").await);
         let context = ContextId::new();
-        kernel.blocks().create_document(context, DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, DocKind::Conversation, None).unwrap();
         let command = kernel.blocks().insert_tool_call(context, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = kernel.blocks().insert_tool_result(context, &command, Some(&command), "", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(context, PrincipalId::system(), PrincipalId::system(), command, output,
@@ -1299,7 +1299,7 @@ mod fill_tests {
             let kernel = Arc::new(Kernel::new_ephemeral("interrupted-storage").await);
             let context = ContextId::new();
             let documents = kernel.blocks();
-            documents.create_document(context, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(context, DocKind::Conversation, None).unwrap();
             let command = documents.insert_tool_call(context, None, None, "shell_write", serde_json::json!({}), None).unwrap();
             let output = documents.insert_tool_result(context, &command, Some(&command), "", false, None, None).unwrap();
             let receipt = kernel.shell_operations().register(context, PrincipalId::system(), PrincipalId::system(), command, output,
@@ -1350,7 +1350,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("retention-retry").await);
         let context = ContextId::new();
         let documents = kernel.blocks();
-        documents.create_document(context, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(context, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(context, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(context, &command, Some(&command), "", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(context, PrincipalId::system(), PrincipalId::system(), command, output,
@@ -1392,7 +1392,7 @@ mod fill_tests {
             let kernel = Arc::new(Kernel::new_ephemeral("job-projection-fault").await);
             let documents = kernel.blocks().clone();
             let context = ContextId::new();
-            documents.create_document(context, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(context, DocKind::Conversation, None).unwrap();
             let command = documents.insert_tool_call(context, None, None, "shell_write", serde_json::json!({}), None).unwrap();
             let output = documents.insert_tool_result(context, &command, Some(&command), "", false, None, None).unwrap();
             let captured = if fault == "compaction" { "x".repeat(1_048_576) } else { "observed".into() };
@@ -1444,7 +1444,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("replacement-projections").await);
         let documents = kernel.blocks().clone();
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "waiting", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(ctx, PrincipalId::system(), PrincipalId::system(),
@@ -1495,7 +1495,7 @@ mod fill_tests {
             let kernel = Arc::new(Kernel::new_ephemeral("real-exit").await);
             let documents = kernel.blocks().clone();
             let ctx = ContextId::new();
-            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            documents.create_document(ctx, DocKind::Conversation, None).unwrap();
             let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
             let output = documents.insert_tool_result(ctx, &command, Some(&command), "waiting", false, None, None).unwrap();
             let code = format!("exit {exit}");
@@ -1520,7 +1520,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("receipt-commit-failure").await);
         let documents = kernel.blocks();
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "waiting", false, None, None).unwrap();
         for block in [&command, &output] { documents.set_status(ctx, block, Status::Running).unwrap(); }
@@ -1562,7 +1562,7 @@ mod fill_tests {
             let kernel = Kernel::with_flows(kaijutsu_types::KernelId::new(), "atomic-shell-projection", flows, dir.path(), blocks, db).await;
             let context = ContextId::new();
             let blocks = kernel.blocks();
-            blocks.create_document(context, DocumentKind::Conversation, None).unwrap();
+            blocks.create_document(context, DocKind::Conversation, None).unwrap();
             let command = blocks.insert_tool_call(context, None, None, "shell", serde_json::json!({}), None).unwrap();
             let output = blocks.insert_tool_result(context, &command, Some(&command), "old", false, Some(17), None).unwrap();
             for id in [&command, &output] { blocks.set_status(context, id, Status::Running).unwrap(); }
@@ -1632,7 +1632,7 @@ mod fill_tests {
         let kernel = Kernel::new_ephemeral("unfinished-pair").await;
         let context = ContextId::new();
         let blocks = kernel.blocks();
-        blocks.create_document(context, DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, DocKind::Conversation, None).unwrap();
         let command = blocks.insert_tool_call(context, None, None, "shell", serde_json::json!({}), None).unwrap();
         let output = blocks.insert_tool_result(context, &command, Some(&command), "observed output", false, None, None).unwrap();
         for id in [&command, &output] { blocks.set_status(context, id, status).unwrap(); }
@@ -1717,7 +1717,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("settlement-recovery").await);
         let documents = kernel.blocks();
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "waiting", false, None, None).unwrap();
         for block in [&command, &output] { documents.set_status(ctx, block, Status::Running).unwrap(); }
@@ -1775,7 +1775,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("unprojected-outcome").await);
         let documents = kernel.blocks();
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "old placeholder", false, None, None).unwrap();
         assert_eq!(documents.get_block_snapshot(ctx, &output).unwrap().unwrap().status, Status::Done);
@@ -1794,7 +1794,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("edited-after-settlement").await);
         let documents = kernel.blocks();
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "waiting", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(ctx, PrincipalId::system(), PrincipalId::system(),
@@ -1820,7 +1820,7 @@ mod fill_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("rejected-command").await);
         let documents = kernel.blocks().clone();
         let ctx = ContextId::new();
-        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        documents.create_document(ctx, DocKind::Conversation, None).unwrap();
         let command = documents.insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None).unwrap();
         let output = documents.insert_tool_result(ctx, &command, Some(&command), "waiting placeholder", false, None, None).unwrap();
         let receipt = kernel.shell_operations().register(ctx, PrincipalId::system(), PrincipalId::system(),
@@ -1851,7 +1851,7 @@ mod fill_tests {
         let documents = kernel.blocks().clone();
         let ctx = ContextId::new();
         documents
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         let call = documents
             .insert_tool_call(ctx, None, None, "shell_write", serde_json::json!({}), None)

@@ -1420,7 +1420,7 @@ mod tests {
         let _ = ContextId::new();
     }
 
-    /// Gate 2/3 regressions:
+    /// Private-artifact access regressions:
     /// - B1: non-user root key with `privileged: true` denied audit
     /// - H2: isolated context `share` refused; `origin_context` cannot share/revoke;
     ///       `this_revision` head recipient cannot pin `rev = NULL`

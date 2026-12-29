@@ -1,11 +1,12 @@
 use super::*;
-use crate::{DocumentKind, shared_block_store};
+use crate::shared_block_store;
+use crate::DocKind;
 use crate::llm::prefix::Divergence;
 
 fn conversation() -> (SharedBlockStore, ContextId, kaijutsu_types::BlockId) {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
-    documents.create_document(context_id, DocumentKind::Conversation, None).expect("create document");
+    documents.create_document(context_id, DocKind::Conversation, None).expect("create document");
     let input = documents
         .insert_block_as(context_id, None, None, Role::User, BlockKind::Text, "hello", Status::Done,
             ContentType::Plain, Some(PrincipalId::new()))

@@ -826,7 +826,8 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::{DeriverRegistry, MaterializeCursor, SharedTimeline, materialize_committed};
-    use crate::block_store::{BlockStore, DocumentKind};
+    use crate::block_store::BlockStore;
+    use crate::DocKind;
     use crate::flows::{BlockFlow, FlowBus, SharedBlockFlowBus};
     use crate::kernel::Kernel;
 
@@ -951,7 +952,7 @@ mod tests {
             Arc::new(BlockStore::new(kaijutsu_types::PrincipalId::new()));
         let ctx = ContextId::new();
         blocks
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
         (blocks, cas, ctx, dir)
     }
@@ -966,7 +967,7 @@ mod tests {
         let mut sub = bus.subscribe("block.>");
 
         let ctx = ContextId::new();
-        blocks.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let tl = timeline_with_one_committed("audio/midi", b"MThd-test-bytes");
         let mut cursor = MaterializeCursor::default();
@@ -1044,7 +1045,7 @@ mod tests {
             g.insert_document(&DocumentRow {
                 document_id: ctx,
                 workspace_id: ws_id,
-                doc_kind: DocumentKind::Conversation,
+                doc_kind: DocKind::Conversation,
                 language: None,
                 path: None,
                 created_at: now_millis() as i64,
@@ -1055,7 +1056,7 @@ mod tests {
 
         let blocks: SharedBlockStore = Arc::new(BlockStore::with_db(db.clone(), ws_id, creator));
         blocks
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         // First materialization (pre-restart). The shim Cell plays under beat().
@@ -1336,7 +1337,7 @@ mod tests {
             g.insert_document(&DocumentRow {
                 document_id: ctx,
                 workspace_id: ws_id,
-                doc_kind: DocumentKind::Conversation,
+                doc_kind: DocKind::Conversation,
                 language: None,
                 path: None,
                 created_at: now_millis() as i64,
@@ -1346,7 +1347,7 @@ mod tests {
         }
 
         let blocks: SharedBlockStore = Arc::new(BlockStore::with_db(db.clone(), ws_id, creator));
-        blocks.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let derivers = DeriverRegistry::production();
 
@@ -1671,7 +1672,7 @@ mod tests {
             Arc::new(BlockStore::new(kaijutsu_types::PrincipalId::new()));
         let ctx = ContextId::new();
         blocks
-            .create_document(ctx, DocumentKind::Conversation, None)
+            .create_document(ctx, DocKind::Conversation, None)
             .unwrap();
 
         let tl = timeline_with_committed_abc(&cas, VAMP_ABC).await;
@@ -2102,7 +2103,7 @@ mod tests {
         // A fresh, DB-less block store + context to materialize into.
         let blocks: SharedBlockStore = Arc::new(BlockStore::new(PrincipalId::new()));
         let ctx = ContextId::new();
-        blocks.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(ctx, DocKind::Conversation, None).unwrap();
 
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::production(); // no clip deriver — pass-through (§9)

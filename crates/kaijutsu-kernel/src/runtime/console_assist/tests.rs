@@ -1807,7 +1807,7 @@ mod held_privacy {
         let source = register_context(&rig.d, Some("sender"), Some(rig.console), PrincipalId::new());
         let blocks = rig.kernel().blocks();
         if !blocks.contains(rig.console) {
-            blocks.create_document(rig.console, crate::DocumentKind::Conversation, None).unwrap();
+            blocks.create_document(rig.console, crate::DocKind::Conversation, None).unwrap();
         }
         let sender = PrincipalId::new();
         let held = |text: &str| {
@@ -1914,7 +1914,7 @@ mod held_privacy {
                 principal_id: model, name: "legacy-model".into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false }).unwrap();
         }
-        rig.kernel().blocks().create_document(legacy, crate::DocumentKind::Conversation, None).unwrap();
+        rig.kernel().blocks().create_document(legacy, crate::DocKind::Conversation, None).unwrap();
         let id = rig.kernel().blocks().insert_held_drift_block_as(legacy, None, PENDING, rig.console, None, DriftKind::Push, model).unwrap();
         let block = snapshot(&rig, &id);
         let db = rig.d.kernel_db().lock();
@@ -1929,7 +1929,7 @@ mod held_privacy {
         let rig = Rig::new(vec![]).await;
         let held = plant(&rig);
         let plain = register_context(&rig.d, Some("plain"), Some(rig.console), PrincipalId::new());
-        rig.kernel().blocks().create_document(plain, crate::DocumentKind::Conversation, None).unwrap();
+        rig.kernel().blocks().create_document(plain, crate::DocKind::Conversation, None).unwrap();
         let id = rig.kernel().blocks().insert_drift_block_as(plain, None, None, "curated away", held.source, None, DriftKind::Push, None).unwrap();
         rig.kernel().blocks().set_excluded(plain, &id, true).unwrap();
         let block = snapshot(&rig, &id);
@@ -2207,7 +2207,7 @@ mod held_privacy {
         let rig = Rig::new(vec![]).await;
         let source = register_context(&rig.d, Some("sender"), Some(rig.console), PrincipalId::new());
         let blocks = rig.kernel().blocks();
-        blocks.create_document(rig.console, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(rig.console, crate::DocKind::Conversation, None).unwrap();
         let held = blocks.insert_held_drift_block_as(rig.console, None, PENDING, source, None, kaijutsu_types::DriftKind::Push, PrincipalId::new()).unwrap();
         let owner = performer_caller(&rig.d, rig.console);
         // The ask names the waiter as its reviewer, as the lane's ask names a director.

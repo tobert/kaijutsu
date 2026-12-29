@@ -2439,7 +2439,7 @@ mod tests {
         let d = Arc::new(test_dispatcher_persistent().await);
         let (lead, _worker, caller) = fixture(&d);
         d.block_store()
-            .create_document(lead, crate::DocumentKind::Conversation, None)
+            .create_document(lead, crate::DocKind::Conversation, None)
             .unwrap();
         let baseline = d
             .dispatch(&[s("context"), s("status"), s("--supervisor"), s("."), s("--delta")], &caller)

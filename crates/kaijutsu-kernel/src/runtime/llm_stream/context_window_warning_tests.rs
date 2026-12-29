@@ -1,5 +1,6 @@
 use super::*;
-use crate::{DocumentKind, shared_block_store};
+use crate::shared_block_store;
+use crate::DocKind;
 
 /// When the estimated turn size is at/above `CONTEXT_WARNING_THRESHOLD`
 /// of a *known* model window, a visible `BlockKind::Trace` block lands in
@@ -12,7 +13,7 @@ fn over_threshold_with_known_window_inserts_trace_and_does_not_block_turn() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let user_block_id = documents
         .insert_block_as(
@@ -89,7 +90,7 @@ fn under_threshold_with_known_window_inserts_no_trace() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let user_block_id = documents
         .insert_block_as(
@@ -137,7 +138,7 @@ fn unknown_window_inserts_no_trace_even_for_huge_input() {
     let documents = shared_block_store(PrincipalId::new());
     let context_id = ContextId::new();
     documents
-        .create_document(context_id, DocumentKind::Conversation, None)
+        .create_document(context_id, DocKind::Conversation, None)
         .expect("create document");
     let user_block_id = documents
         .insert_block_as(

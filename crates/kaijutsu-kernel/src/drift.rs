@@ -1125,7 +1125,7 @@ pub fn ensure_lost_found_context(
     let system = PrincipalId::system();
 
     blocks
-        .create_document(id, crate::DocumentKind::Conversation, None)
+        .create_document(id, crate::DocKind::Conversation, None)
         .map_err(|e| {
             DriftError::DocumentError(format!("failed to create lost+found document: {e}"))
         })?;
@@ -1246,7 +1246,7 @@ pub fn ensure_drift_queue_context(
     let system = PrincipalId::system();
 
     blocks
-        .create_document(id, crate::DocumentKind::Conversation, None)
+        .create_document(id, crate::DocKind::Conversation, None)
         .map_err(|e| {
             DriftError::DocumentError(format!("failed to create drift-queue document: {e}"))
         })?;
@@ -3089,7 +3089,7 @@ mod tests {
         ) -> (DriftRouter, ContextId, ContextId, ContextId) {
             let queue_ctx = ContextId::new();
             blocks
-                .create_document(queue_ctx, crate::DocumentKind::Conversation, None)
+                .create_document(queue_ctx, crate::DocKind::Conversation, None)
                 .expect("create drift-queue document");
             let mut router = DriftRouter::new();
             router.attach_persistence(blocks.clone(), queue_ctx);
@@ -3189,7 +3189,7 @@ mod tests {
                 let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
                 let blocks = shared_block_store_with_db(db.clone(), ws, creator);
                 blocks
-                    .create_document(queue_ctx, crate::DocumentKind::Conversation, None)
+                    .create_document(queue_ctx, crate::DocKind::Conversation, None)
                     .unwrap();
 
                 let mut router = DriftRouter::new();
@@ -3255,7 +3255,7 @@ mod tests {
                 let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
                 let blocks = shared_block_store_with_db(db.clone(), ws, creator);
                 blocks
-                    .create_document(queue_ctx, crate::DocumentKind::Conversation, None)
+                    .create_document(queue_ctx, crate::DocKind::Conversation, None)
                     .unwrap();
 
                 let mut router = DriftRouter::new();
@@ -3376,7 +3376,7 @@ mod tests {
                 let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
                 let blocks = shared_block_store_with_db(db.clone(), ws, creator);
                 blocks
-                    .create_document(queue_ctx, crate::DocumentKind::Conversation, None)
+                    .create_document(queue_ctx, crate::DocKind::Conversation, None)
                     .unwrap();
 
                 let mut router = DriftRouter::new();
@@ -3440,7 +3440,7 @@ mod tests {
                 let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
                 let blocks = shared_block_store_with_db(db.clone(), ws, creator);
                 blocks
-                    .create_document(queue_ctx, crate::DocumentKind::Conversation, None)
+                    .create_document(queue_ctx, crate::DocKind::Conversation, None)
                     .unwrap();
 
                 let mut router = DriftRouter::new();
@@ -3524,7 +3524,7 @@ mod tests {
                 let ws = db.lock().get_or_create_default_workspace(creator).unwrap();
                 let blocks = shared_block_store_with_db(db.clone(), ws, creator);
                 blocks
-                    .create_document(queue_ctx, crate::DocumentKind::Conversation, None)
+                    .create_document(queue_ctx, crate::DocKind::Conversation, None)
                     .unwrap();
 
                 let mut router = DriftRouter::new();

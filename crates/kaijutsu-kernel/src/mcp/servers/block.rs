@@ -1081,7 +1081,8 @@ impl BlockToolsServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_store::{shared_block_store_with_db, DocumentKind};
+    use crate::block_store::shared_block_store_with_db;
+    use crate::DocKind;
     use crate::kernel_db::{DocumentRow, KernelDb};
     use crate::mcp::{Broker, InstancePolicy, ToolContent};
     use crate::vfs::{MountTable, VfsOps};
@@ -1105,7 +1106,7 @@ mod tests {
             g.insert_document(&DocumentRow {
                 document_id: ctx.inv.context_id.unwrap(),
                 workspace_id: ws_id,
-                doc_kind: DocumentKind::File,
+                doc_kind: DocKind::File,
                 language: None,
                 path: None,
                 created_at: now_millis() as i64,
@@ -1114,7 +1115,7 @@ mod tests {
             .unwrap();
         }
         store
-            .create_document(ctx.inv.context_id.unwrap(), DocumentKind::File, None)
+            .create_document(ctx.inv.context_id.unwrap(), DocKind::File, None)
             .unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
@@ -2044,7 +2045,7 @@ mod tests {
         // Create blocks in different documents
         let ctx2 = ContextId::new();
         store
-            .create_document(ctx2, DocumentKind::File, Some("rust".into()))
+            .create_document(ctx2, DocKind::File, Some("rust".into()))
             .unwrap();
 
         store

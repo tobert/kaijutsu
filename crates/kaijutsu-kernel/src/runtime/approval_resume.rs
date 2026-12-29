@@ -2027,7 +2027,7 @@ mod lifetime_tests {
         let reviewer = PrincipalId::new();
         let context = register_context(&dispatcher, Some("read-only-ask"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let db = kernel.kernel_db().clone();
         let request = create_ask(db.lock().conn_for_ledger(), &NewAsk {
             context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
@@ -2076,7 +2076,7 @@ mod lifetime_tests {
         let reviewer = PrincipalId::new();
         let context = register_context(&dispatcher, Some("ask-provenance"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let named = |(origin, instance, tool): &(Origin, Option<&str>, Option<&str>)| format!("echo '{origin:?} {instance:?} {tool:?}'");
         let allow = |db: &crate::KernelDb, row: &(Origin, Option<&str>, Option<&str>)| {
             let (origin, instance, tool) = *row;
@@ -2175,7 +2175,7 @@ mod lifetime_tests {
         let context = crate::kj::test_helpers::register_root_context(dispatcher);
         let ann = crate::kj::test_helpers::test_reviewer_principal();
         let reviewer = PrincipalId::new();
-        let _ = kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None);
+        let _ = kernel.blocks().create_document(context, crate::DocKind::Conversation, None);
         let db = kernel.kernel_db().clone();
         let request = create_ask(db.lock().conn_for_ledger(), &NewAsk {
             context_id: context.as_bytes().to_vec(), actor_id: ann.as_bytes().to_vec(),
@@ -2255,7 +2255,7 @@ mod lifetime_tests {
             let reviewer = PrincipalId::new();
             let context = register_context(&dispatcher, Some("claimed-notice"), None, actor);
             kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let db = kernel.kernel_db().clone();
             let request = create_ask(db.lock().conn_for_ledger(), &NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
@@ -2359,7 +2359,7 @@ mod lifetime_tests {
             let kernel = dispatcher.kernel();
             let actor = PrincipalId::new();
             let context = register_context(&dispatcher, Some("orphaned-publication"), None, actor);
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let db = kernel.kernel_db().clone();
             let request = db.lock().create_approval_ask(&NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
@@ -2383,7 +2383,7 @@ mod lifetime_tests {
                 let command_actor = if mode == "model-wrong-actor" { PrincipalId::new() } else { actor };
                 let command_context = if mode == "model-wrong-context" {
                     let other = ContextId::new();
-                    kernel.blocks().create_document(other, crate::DocumentKind::Conversation, None).unwrap();
+                    kernel.blocks().create_document(other, crate::DocKind::Conversation, None).unwrap();
                     other
                 } else { context };
                 if mode == "model-wrong-pair" {
@@ -2437,7 +2437,7 @@ mod lifetime_tests {
             let reviewer = PrincipalId::new();
             let context = register_context(&dispatcher, Some("pair-handoff"), None, actor);
             kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let source = "echo approved-once";
             let request = kernel.kernel_db().lock().create_approval_ask(&NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
@@ -2551,7 +2551,7 @@ mod lifetime_tests {
             // case is a context performed by someone other than the ask's actor.
             let performer = if changed_performer { PrincipalId::new() } else { actor };
             kernel.kernel_db().lock().assign_test_review(context, Some(performer), Some(reviewer)).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let source = "echo approved-once";
             let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
@@ -2606,7 +2606,7 @@ mod lifetime_tests {
             let reviewer = PrincipalId::new();
             let context = register_context(&dispatcher, Some("unlinked-approval"), None, requester);
             kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
                 context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
                 reviewer_id: reviewer.as_bytes().to_vec(), principal_id: requester.as_bytes().to_vec(),
@@ -2723,7 +2723,7 @@ mod lifetime_tests {
             let actor = PrincipalId::new();
             let reviewer = PrincipalId::new();
             let context = register_context(&dispatcher, Some("denial-write"), None, actor);
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let (command, output) = test_pair(kernel, context, actor, "echo must-not-run");
             for block in [&command, &output] { kernel.blocks().set_status(context, block, Status::Waiting).unwrap(); }
             let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
@@ -2770,7 +2770,7 @@ mod lifetime_tests {
         let actor = PrincipalId::new();
         let reviewer = PrincipalId::new();
         let context = register_context(dispatcher, Some(label), None, actor);
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let (command, output) = test_pair(kernel, context, actor, "echo must-not-run");
         for block in [&command, &output] { kernel.blocks().set_status(context, block, Status::Waiting).unwrap(); }
         let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
@@ -2846,7 +2846,7 @@ mod lifetime_tests {
         for cancelled in [false, true] {
             let kernel = Kernel::new_ephemeral("refusal-notification").await;
             let context = ContextId::new();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let actor = PrincipalId::new();
             let reviewer = PrincipalId::new();
             let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
@@ -2903,7 +2903,7 @@ mod lifetime_tests {
             let reviewer = PrincipalId::new();
             let context = register_context(&dispatcher, Some("approval-fault"), None, actor);
             kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let pair = owner.map(|owner| {
                 let (command, output) = test_pair(&kernel, context, actor, "echo approved-once");
                 (command, output, owner)
@@ -2990,7 +2990,7 @@ mod lifetime_tests {
         let actor = PrincipalId::new();
         let reviewer = PrincipalId::new();
         let context = register_context(&dispatcher, Some("wake-admission"), None, actor);
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let request_id = {
             let db = kernel.kernel_db().lock();
             let now = kaijutsu_types::now_millis() as i64;
@@ -3069,7 +3069,7 @@ mod lifetime_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("approval-preparation-panic").await);
         let context = ContextId::new();
         let actor = PrincipalId::new();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let owned = test_pair(&kernel, context, actor, "echo approved");
         let receipt = kernel.shell_operations().get_by_output(&owned.1, context).unwrap().unwrap().receipt;
         let other = test_pair(&kernel, context, actor, "echo unrelated");
@@ -3096,7 +3096,7 @@ mod lifetime_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("approval-unlinked-panic").await);
         let context = ContextId::new();
         let actor = PrincipalId::new();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _preparation = ApprovalPreparation {
                 kernel: &kernel, context, actor, receipt: None, armed: true,
@@ -3115,7 +3115,7 @@ mod lifetime_tests {
         let kernel = Arc::new(Kernel::new_ephemeral("approval-capture-owner").await);
         let context = ContextId::new();
         let actor = PrincipalId::new();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let pair = test_pair(&kernel, context, actor, "echo captured");
         let receipt = kernel.shell_operations().get_by_output(&pair.1, context).unwrap().unwrap().receipt;
         kernel.blocks().set_status(context, &pair.1, Status::Done).unwrap();
@@ -3303,7 +3303,7 @@ mod resumed_outcome_log_tests {
         let reviewer = PrincipalId::new();
         let context = register_context(&dispatcher, Some("settled-error-log"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
 
         let source = "echo boom >&2; false";
         let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
@@ -3399,7 +3399,7 @@ mod resumed_outcome_log_tests {
         let reviewer = PrincipalId::new();
         let context = register_context(&dispatcher, Some("detached-refusal"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let source = "echo command-canary";
         let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
             context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
@@ -3498,7 +3498,7 @@ mod resumed_outcome_log_tests {
         let kernel = dispatcher.kernel();
         let id = crate::kj::test_helpers::register_context(dispatcher, Some(label), None, actor);
         kernel.kernel_db().lock().assign_test_review(id, Some(actor), Some(reviewer)).unwrap();
-        kernel.blocks().create_document(id, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(id, crate::DocKind::Conversation, None).unwrap();
         id
     }
 
@@ -3697,7 +3697,7 @@ mod resumed_outcome_log_tests {
         let reviewer = PrincipalId::new();
         let context = register_context(&dispatcher, Some("approval-wake"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let source = "echo approval-canary";
         let request = create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
             context_id: context.as_bytes().to_vec(), actor_id: actor.as_bytes().to_vec(),
@@ -4009,7 +4009,7 @@ mod resumed_outcome_log_tests {
         let reviewer = owner;
         let ctx = crate::kj::test_helpers::register_rooted_context(&d, Some("defer-ctx"), owner);
         d.kernel_db().lock().assign_test_review(ctx, Some(owner), Some(reviewer)).unwrap();
-        kernel.blocks().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
 
         struct BusyKeyring;
         impl crate::KeyAdmissionCheck for BusyKeyring {
@@ -4094,7 +4094,7 @@ mod resumed_outcome_log_tests {
         let reviewer = PrincipalId::new();
         let ctx = register_context(&d, Some("hook-action-kind"), None, actor);
         d.kernel_db().lock().assign_test_review(ctx, Some(actor), Some(reviewer)).unwrap();
-        kernel.blocks().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
 
         let req = {
             let db = d.kernel_db().lock();
@@ -4148,7 +4148,7 @@ mod resumed_outcome_log_tests {
         );
     }
 
-    /// Wave 4A: `approval_resume::run_delivery` is a process-lifetime daemon
+    /// `approval_resume::run_delivery` is a process-lifetime daemon
     /// loop and runs on its own dedicated supervised task, holding zero
     /// `RuntimePool` permits across all three classes.
     #[tokio::test]

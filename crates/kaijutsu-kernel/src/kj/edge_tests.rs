@@ -400,7 +400,7 @@ async fn drift_push_supervisor_drifts_the_text_to_the_supervisor_and_needs_no_id
     let d = test_dispatcher().await;
     let h = house(&d);
     for ctx in [h.root, h.seat, h.lane] {
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
     }
     let drifts = |ctx: ContextId| -> Vec<kaijutsu_types::BlockSnapshot> {
         d.block_store().block_snapshots(ctx).unwrap().into_iter()
@@ -455,10 +455,10 @@ async fn the_edge_verbs_read_the_edge_of_the_context_they_name() {
     let d = test_dispatcher().await;
     let h = house(&d);
     for ctx in [h.root, h.seat, h.judge_seat, h.lane] {
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
     }
     let fork = register_context(&d, Some("lane-fork"), Some(h.lane), h.ann);
-    d.block_store().create_document(fork, crate::DocumentKind::Conversation, None).unwrap();
+    d.block_store().create_document(fork, crate::DocKind::Conversation, None).unwrap();
     d.kernel_db().lock().copy_context_character(h.lane, fork).unwrap().expect("the lane has a context character");
     let drifts = |ctx: ContextId| -> usize {
         d.block_store().block_snapshots(ctx).unwrap().into_iter()
@@ -492,7 +492,7 @@ async fn an_archived_supervisor_refuses_pushes_and_sets_until_promoted() {
     let d = test_dispatcher().await;
     let h = house(&d);
     for ctx in [h.root, h.seat, h.lane, h.other] {
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
     }
     let drifts = |ctx: ContextId| -> usize {
         d.block_store().block_snapshots(ctx).unwrap().into_iter()

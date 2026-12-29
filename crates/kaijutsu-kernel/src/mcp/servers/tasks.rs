@@ -471,7 +471,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::block_store::{DocumentKind, shared_block_store_with_db};
+    use crate::block_store::shared_block_store_with_db;
+    use crate::DocKind;
     use crate::kernel_db::{DocumentRow, KernelDb};
     use crate::mcp::{Broker, InstancePolicy, ToolContent};
     use kaijutsu_types::{PrincipalId, now_millis};
@@ -492,7 +493,7 @@ mod tests {
             g.insert_document(&DocumentRow {
                 document_id: ctx.inv.context_id.unwrap(),
                 workspace_id: ws_id,
-                doc_kind: DocumentKind::File,
+                doc_kind: DocKind::File,
                 language: None,
                 path: None,
                 created_at: now_millis() as i64,
@@ -501,7 +502,7 @@ mod tests {
             .unwrap();
         }
         store
-            .create_document(ctx.inv.context_id.unwrap(), DocumentKind::File, None)
+            .create_document(ctx.inv.context_id.unwrap(), DocKind::File, None)
             .unwrap();
 
         let server = Arc::new(BuiltinTasksServer::new(store.clone()));
@@ -967,7 +968,7 @@ mod tests {
         let mut ctx = CallContext::test();
         ctx.inv.principal_id = principal;
         store
-            .create_document(ctx.inv.context_id.unwrap(), DocumentKind::File, None)
+            .create_document(ctx.inv.context_id.unwrap(), DocKind::File, None)
             .unwrap();
 
         let server = Arc::new(BuiltinTasksServer::new(store.clone()));

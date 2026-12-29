@@ -661,7 +661,7 @@ mod tests {
         let owner = PrincipalId::new();
         let stranger = PrincipalId::new();
         let iso = ContextId::new();
-        kernel.blocks().create_document(iso, kaijutsu_kernel::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(iso, kaijutsu_kernel::DocKind::Conversation, None).unwrap();
         {
             let db = kernel.kernel_db().lock();
             let ws = db.get_or_create_default_workspace(PrincipalId::system()).unwrap();

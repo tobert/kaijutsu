@@ -130,7 +130,7 @@ async fn rotate_migrate_carries_the_conversation_without_the_bulk_body() {
     use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContentType, Role, Status, ToolKind};
     let f = rotation_fixture().await;
     let store = f.d.block_store();
-    store.create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    store.create_document(f.seat, crate::DocKind::Conversation, None).unwrap();
     let system = PrincipalId::system();
     let put = |snap: BlockSnapshot| {
         let principal = snap.id.principal_id;
@@ -224,7 +224,7 @@ async fn rotate_migrate_carries_the_conversation_without_the_bulk_body() {
 fn seed_bulk(f: &RotationFixture) -> kaijutsu_types::BlockId {
     use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContentType, Role, ToolKind};
     let store = f.d.block_store();
-    store.create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    store.create_document(f.seat, crate::DocKind::Conversation, None).unwrap();
     let put = |snap: BlockSnapshot| {
         let principal = snap.id.principal_id;
         let after = store.last_block_id(f.seat);
@@ -302,7 +302,7 @@ fn rotate_migrate_drop_none_keeps_everything() {
 fn create_repeats_handoff_notes_except_on_migration() {
     crate::on_rc_thread(|| async {
         let f = rotation_fixture().await;
-        f.d.block_store().create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+        f.d.block_store().create_document(f.seat, crate::DocKind::Conversation, None).unwrap();
         let noted = f.d.dispatch(&[s("handoff"), s("note"), s("Check the next sample")], &rotation_caller(f.seat, f.banto)).await;
         assert!(noted.is_ok(), "{}", noted.message());
         let notes_in = |context| f.d.block_store().block_snapshots(context).unwrap().into_iter()
@@ -330,7 +330,7 @@ fn create_repeats_handoff_notes_except_on_migration() {
 /// successor does not inherit `ROTATED_MIGRATED` with the env.
 async fn a_plain_rotation_after_a_migration_is_not_marked_migrated_body() {
     let f = rotation_fixture().await;
-    f.d.block_store().create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    f.d.block_store().create_document(f.seat, crate::DocKind::Conversation, None).unwrap();
     let env_of = |ctx| -> std::collections::HashMap<String, String> {
         f.d.kernel_db().lock().get_context_env(ctx).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
     };
@@ -444,7 +444,7 @@ async fn rotate_dry_run_counts_only_history_payload() {
     use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, Role};
     let f = rotation_fixture().await;
     let store = f.d.block_store();
-    store.create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    store.create_document(f.seat, crate::DocKind::Conversation, None).unwrap();
     let put = |seq, kind, text, ephemeral, excluded| {
         let mut block = BlockSnapshot::text(BlockId::new(f.seat, f.banto, seq), None, Role::Model, text);
         block.kind = kind;
@@ -534,7 +534,7 @@ fn rotate_migrate_carries_the_conversation_without_the_bulk() {
 fn seed_story(f: &RotationFixture, turns: usize) {
     use kaijutsu_types::{BlockId, BlockSnapshot, BlockKind, Role, ToolKind};
     let store = f.d.block_store();
-    store.create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    store.create_document(f.seat, crate::DocKind::Conversation, None).unwrap();
     let put = |snap: BlockSnapshot| {
         let principal = snap.id.principal_id;
         let after = store.last_block_id(f.seat);
@@ -2290,7 +2290,7 @@ async fn held_drifts_stay_out_of_a_migration_and_a_compact_fork_body() {
         let db = f.d.kernel_db().lock();
         db.set_character_root_ctx(f.ann, Some(f.root)).unwrap();
     }
-    store.create_document(f.root, crate::DocumentKind::Conversation, None).unwrap();
+    store.create_document(f.root, crate::DocKind::Conversation, None).unwrap();
     store.insert_from_snapshot_as(f.root, BlockSnapshot::text(BlockId::new(f.root, f.ann, 0), None, Role::User, "hello"), None, Some(f.ann)).unwrap();
     let held = store.insert_held_drift_block_as(f.root, store.last_block_id(f.root).as_ref(), DISMISSED, source, None, DriftKind::Push, f.coder).unwrap();
     // The ask a real delivery records with its held block, answered "dismiss".

@@ -1180,7 +1180,7 @@ mod tests {
 
         // Create a document for the source context
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, source);
@@ -1235,7 +1235,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         insert_text(&d, source, principal, "keep1");
         let drop_id = insert_text(&d, source, principal, "DROPME");
@@ -1331,7 +1331,7 @@ mod tests {
         let human = PrincipalId::new();
         let model = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, human);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
 
         insert_text(&d, source, human, "read the big file");
         let mut thinking = BlockSnapshot::text(BlockId::new(source, model, 100), None, Role::Model, "THOUGHTS");
@@ -1424,7 +1424,7 @@ mod tests {
         let human = PrincipalId::new();
         let model = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, human);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         let thinking = |seq, text: &str| {
             let mut snap = BlockSnapshot::text(BlockId::new(source, model, seq), None, Role::Model, text);
             snap.kind = BlockKind::Thinking;
@@ -1461,7 +1461,7 @@ mod tests {
         let human = PrincipalId::new();
         let model = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, human);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         let mut binding = crate::mcp::ContextToolBinding::new();
         binding.grant(crate::mcp::Capability::AllInstances);
         binding.authorities.insert("fork".to_string());
@@ -1511,7 +1511,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         insert_text(&d, source, principal, "real");
         let phantom = kaijutsu_types::BlockId::new(source, PrincipalId::new(), 9999).to_key();
@@ -1563,7 +1563,7 @@ mod tests {
     ) -> (kaijutsu_types::ContextId, Vec<String>) {
         let source = register_context(d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         for body in ["alpha", "bravo", "charlie", "delta", "echo"] {
             insert_text(d, source, principal, body);
@@ -1717,7 +1717,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("interrupted-source"), None, principal);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         let call = d.block_store().insert_tool_call(source, None, None, "shell", serde_json::json!({}), None).unwrap();
         d.block_store().arm_accept_fault(1);
         let result = d.dispatch(&[s("fork"), s("--name"), s("failed-child")], &performer_caller(&d, source)).await;
@@ -1734,7 +1734,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("mid-turn"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         use kaijutsu_types::{BlockKind, Role, Status};
         insert_role_text(&d, source, principal, Role::User, "u0");
@@ -1778,7 +1778,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         use kaijutsu_types::{BlockKind, Role};
 
@@ -1845,7 +1845,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         use kaijutsu_types::Role;
 
@@ -1881,7 +1881,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         use kaijutsu_types::Role;
 
@@ -2306,7 +2306,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("src"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, source);
@@ -2321,7 +2321,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("src"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, source);
@@ -2354,7 +2354,7 @@ mod tests {
         let requester = PrincipalId::new();
         let source = register_context(&d, Some("dir-fork-src"), None, requester);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         let performer = PrincipalId::new();
         let c = performer_caller_as(&d, source, performer).with_actor(performer, None);
@@ -2384,7 +2384,7 @@ mod tests {
             db.assign_stand_in_character(source, PrincipalId::new()).unwrap();
             db.set_context_supervisor(source, Some(top)).unwrap();
         }
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         let c = performer_caller(&d, source);
 
         let result = d.dispatch(&[s("fork"), s("--name"), s("senpai-fork-child")], &c).await;
@@ -2408,7 +2408,7 @@ mod tests {
     async fn a_root_console_is_not_forked() {
         let d = test_dispatcher().await;
         let root = register_root_context(&d);
-        d.block_store().create_document(root, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(root, crate::DocKind::Conversation, None).unwrap();
         let before = d.kernel_db().lock().list_all_contexts().unwrap().len();
         for argv in [vec![s("fork"), s("--name"), s("root-fork")], vec![s("fork"), s("--compact"), s("--name"), s("root-compact")]] {
             let result = d.dispatch(&argv, &performer_caller(&d, root)).await;
@@ -2433,7 +2433,7 @@ mod tests {
             db.seed_test_slots(performer, "mock", "mock-model", &["model", "distill"]).unwrap();
             db.assign_stand_in_character(source, performer).unwrap();
         }
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         setup_compact_source(&d, source, principal).await;
         let result = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("senpai-compact-child")], &performer_caller(&d, source)).await;
         assert!(result.is_ok(), "{}", result.message());
@@ -2450,7 +2450,7 @@ mod tests {
         let requester = PrincipalId::new();
         let source = register_context(&d, Some("perf-fork-src"), None, requester);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let performer = PrincipalId::new();
@@ -2509,7 +2509,7 @@ mod tests {
 
         // Create empty document
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, source);
@@ -2539,7 +2539,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("src"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         // Set shell config and env on source
@@ -2590,7 +2590,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("src"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         // Set cwd on source
@@ -2636,7 +2636,7 @@ mod tests {
         d.set_self_arc();
         let source = register_context(&d, Some("src"), None, PrincipalId::new());
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, source);
         let before = d.kernel_db().lock().list_active_contexts().unwrap().len();
@@ -2662,7 +2662,7 @@ mod tests {
         d.kernel().vfs().mkdir(std::path::Path::new("/scratch/work"), 0o755).await.unwrap();
         let source = register_context(&d, Some("src"), None, PrincipalId::new());
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, source);
         let mut source_cwd_is_root = false;
@@ -2706,7 +2706,7 @@ mod tests {
         }
         let source = register_context(&d, Some("src"), None, PrincipalId::new());
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         d.kernel_db().lock().upsert_context_shell(&crate::kernel_db::ContextShellRow {
             context_id: source, cwd: Some("/scratch/gone".into()), updated_at: 0,
@@ -2740,7 +2740,7 @@ mod tests {
         d.kernel().mount("/scratch", crate::vfs::MemoryBackend::new()).await;
         let source = register_context(&d, Some("src"), None, PrincipalId::new());
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         d.kernel_db().lock().conn_for_ledger().execute_batch(
             "CREATE TRIGGER fail_child_cwd BEFORE INSERT ON context_shell
@@ -2758,7 +2758,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, source);
@@ -2784,7 +2784,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, source);
@@ -2806,7 +2806,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
@@ -2849,7 +2849,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("cancelled-parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, source);
         c.cancel.cancel();
@@ -2885,7 +2885,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("rc-fault-parent"), None, principal);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
         d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
@@ -2911,7 +2911,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
@@ -2930,7 +2930,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         let c = performer_caller(&d, source);
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
@@ -2967,7 +2967,7 @@ mod tests {
         let ann = test_reviewer_principal();
         let lane = register_context(&d, Some("ann-lane"), Some(root), ann);
         d.kernel_db().lock().assign_test_review(lane, Some(ann), None).unwrap();
-        d.block_store().create_document(lane, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(lane, crate::DocKind::Conversation, None).unwrap();
         let c = { let base = caller_with_context(lane); crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: ann, ..base.inv.clone() }, ..base } };
         let before = d.kernel_db().lock().list_all_contexts().unwrap().len();
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
@@ -2996,7 +2996,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("src"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         // Bind a workspace to source
@@ -3040,7 +3040,7 @@ mod tests {
         let character_id = PrincipalId::new();
         let source = register_context(&d, Some("src"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         d.kernel_db().lock().update_performer(source, Some(character_id)).unwrap();
         let c = performer_caller(&d, source);
@@ -3062,7 +3062,7 @@ mod tests {
         let principal = PrincipalId::new();
         let character_id = PrincipalId::new();
         let source = register_context(&d, Some("first"), None, principal);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         {
             let db = d.kernel_db().lock();
             db.insert_character(&crate::kernel_db::CharacterRow {
@@ -3109,7 +3109,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("src"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         // Nobody performs the source, so no caller performs it: the control plane forks it.
         let c = crate::kj::KjCaller { privileged: true, ..caller_with_context(source) };
@@ -3177,7 +3177,7 @@ mod tests {
     async fn compact_ready(d: &super::super::KjDispatcher, label: &str) -> (kaijutsu_types::ContextId, PrincipalId) {
         let principal = PrincipalId::new();
         let source = register_context(d, Some(label), None, principal);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         setup_compact_source(d, source, principal).await;
         (source, principal)
     }
@@ -3239,7 +3239,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         setup_compact_source(&d, source, principal).await;
         d.kernel_db().lock().set_context_env(source, "KJ_CONTINUATION_WORD_TARGET", "1800").unwrap();
         d.kernel_db().lock().set_context_env(source, "KJ_DRIFT_WORD_TARGET", "not-a-briefing").unwrap();
@@ -3302,7 +3302,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         setup_compact_source(&d, source, principal).await;
         d.kernel().llm().write().await.register("mock", std::sync::Arc::new(
             Provider::Mock(MockClient::new("stale summary").with_delay(std::time::Duration::from_secs(1)))));
@@ -3340,7 +3340,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         setup_compact_source(&d, source, principal).await;
         let c = performer_caller(&d, source);
@@ -3378,7 +3378,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         setup_compact_source(&d, source, principal).await;
         let c = performer_caller(&d, source);
@@ -3402,7 +3402,7 @@ mod tests {
         let requester = PrincipalId::new();
         let source = register_context(&d, Some("perf-compact-src"), None, requester);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         setup_compact_source(&d, source, requester).await;
 
@@ -3461,7 +3461,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("parent"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         setup_compact_source(&d, source, principal).await;
         let c = performer_caller(&d, source);
@@ -3491,7 +3491,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         // A working distill provider + a source block, so that WITHOUT the fix
         // the distill succeeds and the fork gets all the way to the failing
@@ -3530,7 +3530,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         insert_text(&d, source, principal, "some content"); // non-empty source
         register_context(&d, Some("taken"), None, principal);
@@ -3575,7 +3575,7 @@ mod tests {
             &d, Some("source"), None, principal,
             &[("model", "chatbackend", "chat-model"), ("distill", "distillbackend", "distill-model")],
         );
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         insert_text(&d, source, principal, "material to distill");
         {
             let mut reg = d.kernel().llm().write().await;
@@ -3604,7 +3604,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let source = register_context_with_model(&d, Some("source"), None, principal, &[]);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         insert_text(&d, source, principal, "material to distill");
         d.kernel().llm().write().await.register("mock", Arc::new(Provider::Mock(MockClient::new("MUST-NOT-RUN"))));
 
@@ -3625,7 +3625,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
-        d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(source, crate::DocKind::Conversation, None).unwrap();
         let c = performer_caller(&d, source);
         for flag in [vec![s("--model"), s("m")], vec![s("-m"), s("m")], vec![s("--distill-model"), s("m")]] {
             let mut argv = vec![s("fork"), s("--name"), s("child")];
@@ -3647,7 +3647,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, source);
@@ -3681,7 +3681,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context(&d, Some("source"), None, principal);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
 
         let c = performer_caller(&d, source);
@@ -3724,7 +3724,7 @@ mod tests {
         let principal = PrincipalId::new();
         let source = register_context_with_model(&d, Some("source"), None, principal, &["distill"]);
         d.block_store()
-            .create_document(source, crate::DocumentKind::Conversation, None)
+            .create_document(source, crate::DocKind::Conversation, None)
             .unwrap();
         insert_text(&d, source, principal, "material to distill");
 

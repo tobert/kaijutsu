@@ -1480,11 +1480,11 @@ mod tests {
         // is seeded at 0 before the baseline sample).
         kernel
             .blocks()
-            .create_document(public_ctx, crate::DocumentKind::Conversation, None)
+            .create_document(public_ctx, crate::DocKind::Conversation, None)
             .unwrap();
         kernel
             .blocks()
-            .create_document(file_doc, crate::DocumentKind::File, None)
+            .create_document(file_doc, crate::DocKind::File, None)
             .unwrap();
 
         let mut weather_sub = kernel.weather_flows().subscribe("weather.updated");
@@ -1505,7 +1505,7 @@ mod tests {
         for hidden_ctx in [isolated_prefixed, isolated_explicit, private_prefixed, assist_ctx] {
             kernel
                 .blocks()
-                .create_document(hidden_ctx, crate::DocumentKind::Conversation, None)
+                .create_document(hidden_ctx, crate::DocKind::Conversation, None)
                 .unwrap();
             for seq in 1..=3u64 {
                 let block = BlockSnapshot::text(
@@ -1551,7 +1551,7 @@ mod tests {
         // Commit inside the rotated isolated successor too — still hidden!
         kernel
             .blocks()
-            .create_document(isolated_explicit_succ, crate::DocumentKind::Conversation, None)
+            .create_document(isolated_explicit_succ, crate::DocKind::Conversation, None)
             .unwrap();
         let succ_block = BlockSnapshot::text(
             BlockId::new(isolated_explicit_succ, owner, 1),
@@ -1646,7 +1646,7 @@ mod tests {
         let mem_blocks = crate::BlockStore::new(owner);
         let ephemeral_ctx = ContextId::new();
         mem_blocks
-            .create_document(ephemeral_ctx, crate::DocumentKind::Conversation, None)
+            .create_document(ephemeral_ctx, crate::DocKind::Conversation, None)
             .unwrap();
         assert!(mem_blocks.commit_counts_snapshot().iter().any(|(c, _)| *c == ephemeral_ctx));
         mem_blocks.delete_document(ephemeral_ctx).unwrap();

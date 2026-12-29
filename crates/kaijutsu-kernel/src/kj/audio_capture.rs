@@ -146,13 +146,10 @@ fn expected_mime(job: &Job) -> Result<&'static str, String> {
     }
 }
 
-/// Legacy wire5 daemons omit `mime` on MIDI keeps; accept that omission
-/// there only. No legacy daemon can produce a PCM take, so a WAV keep must
-/// declare its MIME. Any explicit field must match the server-owned expected
-/// MIME, and malformed fields are refused.
+/// Every keep reply declares its MIME type, and it must match the
+/// server-owned expected MIME. Missing or malformed fields are refused.
 fn validate_mime(value: &Value, expected: &str) -> Result<(), String> {
     match value.get("mime") {
-        None if expected == kaijutsu_audio::MIDI_HISTORY_MIME => Ok(()),
         None => Err(format!("audio keep reply omits its MIME type; expected '{expected}'")),
         Some(Value::String(mime)) if mime == expected => Ok(()),
         Some(Value::String(mime)) => Err(format!(
@@ -1232,8 +1229,7 @@ mod tests {
         let midi = kaijutsu_audio::MIDI_HISTORY_MIME;
         assert!(validate_reply(&json!({"id":Uuid::new_v4(),"bytes":1,"mime":midi}), id, midi).is_err());
         assert!(validate_reply(&json!({"id":id,"bytes":MAX_BYTES+1,"mime":midi}), id, midi).is_err());
-        // Legacy d898 wire5 daemon omits mime: accepted as server-owned MIDI.
-        assert_eq!(validate_reply(&json!({"id":id,"bytes":3}), id, midi).unwrap(), 3);
+        assert!(validate_reply(&json!({"id":id,"bytes":3}), id, midi).is_err(), "a MIDI reply must declare its MIME");
         assert_eq!(validate_reply(&json!({"id":id,"bytes":3,"mime":midi}), id, midi).unwrap(), 3);
         assert!(validate_reply(&json!({"id":id,"bytes":3,"mime":kaijutsu_audio::PCM_WAV_MIME}), id, midi).is_err());
         assert!(validate_reply(&json!({"id":id,"bytes":3,"mime":"text/html"}), id, midi).is_err());
@@ -1333,7 +1329,7 @@ mod tests {
         let daemon = tokio::spawn(async move {
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_cancel");
-            request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":"cancelled"})).unwrap())).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":"cancelled","mime":kaijutsu_audio::MIDI_HISTORY_MIME})).unwrap())).unwrap();
         });
         let cancelled = d.dispatch_audio(&argv(&["keep-cancel", &id.to_string()]), &house_caller_as(&d, person, person)).await;
         assert!(cancelled.is_ok(), "{cancelled:?}");
@@ -1807,9 +1803,8 @@ mod tests {
     fn pcm_sources_get_a_server_owned_wav_mime() {
         assert_eq!(mime_for_source("pcm:bluebox:0"), kaijutsu_audio::PCM_WAV_MIME);
         assert_eq!(mime_for_source("24:0"), kaijutsu_audio::MIDI_HISTORY_MIME);
-        // A WAV keep must declare its MIME; only legacy MIDI may omit it.
         assert!(validate_mime(&json!({}), kaijutsu_audio::PCM_WAV_MIME).is_err());
-        assert!(validate_mime(&json!({}), kaijutsu_audio::MIDI_HISTORY_MIME).is_ok());
+        assert!(validate_mime(&json!({}), kaijutsu_audio::MIDI_HISTORY_MIME).is_err());
         assert!(validate_mime(&json!({"mime": kaijutsu_audio::MIDI_HISTORY_MIME}), kaijutsu_audio::PCM_WAV_MIME).is_err());
         assert!(validate_mime(&json!({"mime": kaijutsu_audio::PCM_WAV_MIME}), kaijutsu_audio::PCM_WAV_MIME).is_ok());
     }
@@ -1852,12 +1847,12 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn legacy_midi_ack_retry_and_status_without_mime_publish_and_release() {
+    async fn midi_ack_retry_and_status_publish_and_release() {
         use kaijutsu_cas::ContentStore;
         let payload = b"{\"v\":1,\"kind\":\"midi-history\"}".to_vec();
         let hash = kaijutsu_cas::ContentHash::from_data(&payload);
 
-        // Legacy wire5 MIDI keep: ack and uploaded status omit `mime`.
+        // Keep: ack, uploaded status, release.
         let d = crate::kj::test_helpers::test_dispatcher().await;
         d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(8);
@@ -1872,6 +1867,7 @@ mod tests {
             let upload_path = params["upload_path"].as_str().unwrap().to_string();
             request.reply.send(Ok(serde_json::to_vec(&json!({
                 "id": id, "state": "uploading", "bytes": daemon_payload.len(),
+                "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
             })).unwrap())).unwrap();
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_status");
@@ -1879,6 +1875,7 @@ mod tests {
             request.reply.send(Ok(serde_json::to_vec(&json!({
                 "id": id, "state": "uploaded", "bytes": daemon_payload.len(),
                 "hash": daemon_hash, "upload_path": upload_path,
+                "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
             })).unwrap())).unwrap();
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_release");
@@ -1891,7 +1888,7 @@ mod tests {
             daemon.abort();
             let jobs = d.audio_keeps.0.lock();
             for job in jobs.values() { let _ = cleanup(&job.path.lock()); }
-            panic!("legacy MIME-less ack must be accepted: {kept:?}");
+            panic!("the keep ack must be accepted: {kept:?}");
         }
         let id: Uuid = match &kept { KjResult::Ok { data: Some(view), .. } => view["id"].as_str().unwrap().parse().unwrap(), _ => unreachable!() };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1899,7 +1896,7 @@ mod tests {
             let status = d.audio_keep_status(id, &caller);
             let value: Value = serde_json::from_str(status.message()).unwrap();
             if value["state"] == "complete" { break; }
-            assert!(std::time::Instant::now() < deadline, "legacy keep did not complete: {value}");
+            assert!(std::time::Instant::now() < deadline, "keep did not complete: {value}");
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         daemon.await.unwrap();
@@ -1907,7 +1904,7 @@ mod tests {
         assert_eq!(d.kernel().cas().inspect(&hash).unwrap().unwrap().mime_type, kaijutsu_audio::MIDI_HISTORY_MIME);
         assert_eq!(d.kernel().cas().retrieve(&hash).unwrap().unwrap(), payload);
 
-        // Legacy wire5 retry with MIME-less retry ack and MIME-less uploaded status.
+        // Retry of a failed job: retry ack, uploaded status, release.
         let root = tempfile::tempdir().unwrap();
         let job = failed_job(vec![person], root.path());
         let id = job.id;
@@ -1923,6 +1920,7 @@ mod tests {
             let upload_path = params["upload_path"].as_str().unwrap().to_string();
             request.reply.send(Ok(serde_json::to_vec(&json!({
                 "id": params["id"], "state": "uploading", "bytes": daemon_payload.len(),
+                "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
             })).unwrap())).unwrap();
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_status");
@@ -1930,6 +1928,7 @@ mod tests {
             request.reply.send(Ok(serde_json::to_vec(&json!({
                 "id": params["id"], "state": "uploaded", "bytes": daemon_payload.len(),
                 "hash": daemon_hash, "upload_path": upload_path,
+                "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
             })).unwrap())).unwrap();
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_release");
@@ -1939,13 +1938,51 @@ mod tests {
         if !retried.is_ok() || serde_json::from_str::<Value>(retried.message()).unwrap()["state"] != "uploading" {
             daemon.abort();
             let _ = cleanup_job(&job);
-            panic!("legacy MIME-less retry must reach uploading: {retried:?}");
+            panic!("the retry must reach uploading: {retried:?}");
         }
         advance(d.kernel(), &job).await.unwrap();
         daemon.await.unwrap();
         assert_eq!(job.state.lock().phase, "complete");
         assert_eq!(job.state.lock().error, None);
         assert_eq!(d.kernel().cas().retrieve(&hash).unwrap().unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn midi_reply_without_mime_is_refused_before_publication() {
+        use kaijutsu_cas::ContentStore;
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(4);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep");
+            let params: Value = serde_json::from_slice(&request.params).unwrap();
+            let upload_path = params["upload_path"].as_str().unwrap().to_string();
+            std::fs::write(&upload_path, b"take").unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({
+                "id": params["id"], "state": "uploading", "bytes": 4, "upload_path": upload_path,
+            })).unwrap())).unwrap();
+            let _ = receiver.recv().await;
+        });
+        let person = PrincipalId::new();
+        let caller = caller_as(person, person);
+        let kept = d.audio_keep("audio/test".into(), "24:0".into(), Uuid::new_v4(), 1, &caller).await;
+        let job = d.audio_keeps.0.lock().values().next().cloned().unwrap();
+        let path = job.path.lock().clone();
+        daemon.abort();
+        let _ = daemon.await;
+        let (phase, protocol_error, error) = {
+            let state = job.state.lock();
+            (state.phase, state.protocol_error, state.error.clone())
+        };
+        assert!(path.parent().unwrap().is_dir(), "ambiguous staging must be preserved");
+        cleanup(&path).unwrap();
+        assert!(!kept.is_ok(), "a MIME-less MIDI reply must be refused: {kept:?}");
+        assert_eq!(phase, "reserving");
+        assert!(protocol_error);
+        assert!(error.as_deref().is_some_and(|error| error.contains("MIME")), "{error:?}");
+        assert!(!d.kernel().cas().exists(&kaijutsu_cas::ContentHash::from_data(b"take")));
     }
 
     #[tokio::test]
@@ -2099,14 +2136,14 @@ mod tests {
                     "keep_cancel" => {
                         let params: Value = serde_json::from_slice(&request.params).unwrap();
                         request.reply.send(Ok(serde_json::to_vec(&json!({
-                            "id": params["id"], "state": "cancelling", "bytes": 4,
+                            "id": params["id"], "state": "cancelling", "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                             "upload_path": upload_path,
                         })).unwrap())).unwrap();
                     }
                     "keep_status" => {
                         let params: Value = serde_json::from_slice(&request.params).unwrap();
                         request.reply.send(Ok(serde_json::to_vec(&json!({
-                            "id": params["id"], "state": "cancelled", "bytes": 4,
+                            "id": params["id"], "state": "cancelled", "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                             "upload_path": upload_path,
                         })).unwrap())).unwrap();
                     }
@@ -2197,7 +2234,7 @@ mod tests {
                         "keep_cancel" => {
                             let params: Value = serde_json::from_slice(&request.params).unwrap();
                             request.reply.send(Ok(serde_json::to_vec(&json!({
-                                "id": params["id"], "state": "cancelling", "bytes": 4,
+                                "id": params["id"], "state": "cancelling", "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                                 "upload_path": upload_path,
                             })).unwrap())).unwrap();
                         }
@@ -2212,7 +2249,7 @@ mod tests {
                                         Uuid::new_v4().to_string()
                                     };
                                     request.reply.send(Ok(serde_json::to_vec(&json!({
-                                        "id": id, "state": state, "bytes": 4,
+                                        "id": id, "state": state, "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                                         "upload_path": upload_path,
                                     })).unwrap())).unwrap();
                                 }
@@ -2292,7 +2329,7 @@ mod tests {
                     "keep_cancel" => {
                         let params: Value = serde_json::from_slice(&request.params).unwrap();
                         request.reply.send(Ok(serde_json::to_vec(&json!({
-                            "id": params["id"], "state": "cancelling", "bytes": 4,
+                            "id": params["id"], "state": "cancelling", "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                             "upload_path": upload_path,
                         })).unwrap())).unwrap();
                     }
@@ -2303,7 +2340,7 @@ mod tests {
                             drop(request);
                         } else {
                             request.reply.send(Ok(serde_json::to_vec(&json!({
-                                "id": params["id"], "state": "cancelled", "bytes": 4,
+                                "id": params["id"], "state": "cancelled", "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                                 "upload_path": upload_path,
                             })).unwrap())).unwrap();
                         }
@@ -2392,7 +2429,7 @@ mod tests {
                     "keep_cancel" => {
                         let params: Value = serde_json::from_slice(&request.params).unwrap();
                         request.reply.send(Ok(serde_json::to_vec(&json!({
-                            "id": params["id"], "state": "cancelling", "bytes": 4,
+                            "id": params["id"], "state": "cancelling", "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                             "upload_path": upload_path,
                         })).unwrap())).unwrap();
                     }
@@ -2401,7 +2438,7 @@ mod tests {
                         let params: Value = serde_json::from_slice(&request.params).unwrap();
                         let state = if status_calls == 1 { "cancelling" } else { "cancelled" };
                         request.reply.send(Ok(serde_json::to_vec(&json!({
-                            "id": params["id"], "state": state, "bytes": 4,
+                            "id": params["id"], "state": state, "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                             "upload_path": upload_path,
                         })).unwrap())).unwrap();
                     }
@@ -2474,7 +2511,7 @@ mod tests {
                     "keep_cancel" => {
                         let params: Value = serde_json::from_slice(&request.params).unwrap();
                         request.reply.send(Ok(serde_json::to_vec(&json!({
-                            "id": params["id"], "state": "cancelling", "bytes": 4,
+                            "id": params["id"], "state": "cancelling", "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                             "upload_path": upload_path,
                         })).unwrap())).unwrap();
                     }
@@ -2483,7 +2520,7 @@ mod tests {
                         let params: Value = serde_json::from_slice(&request.params).unwrap();
                         let state = if finish_daemon.load(Ordering::SeqCst) { "cancelled" } else { "cancelling" };
                         request.reply.send(Ok(serde_json::to_vec(&json!({
-                            "id": params["id"], "state": state, "bytes": 4,
+                            "id": params["id"], "state": state, "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                             "upload_path": upload_path,
                         })).unwrap())).unwrap();
                     }
@@ -2571,7 +2608,7 @@ mod tests {
                         let params: Value = serde_json::from_slice(&request.params).unwrap();
                         let state = if status_calls == 1 { "cancelling" } else { "cancelled" };
                         request.reply.send(Ok(serde_json::to_vec(&json!({
-                            "id": params["id"], "state": state, "bytes": 4,
+                            "id": params["id"], "state": state, "bytes": 4, "mime": kaijutsu_audio::MIDI_HISTORY_MIME,
                             "upload_path": upload_path,
                         })).unwrap())).unwrap();
                     }

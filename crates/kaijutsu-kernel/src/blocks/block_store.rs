@@ -88,11 +88,6 @@ impl BlockDocument {
         self.version
     }
 
-    /// Override version after `from_snapshot()` so downstream dirty checks detect sync changes.
-    pub fn set_version(&mut self, v: u64) {
-        self.version = v;
-    }
-
     pub fn block_count(&self) -> usize {
         self.blocks.values().filter(|b| !b.is_deleted()).count()
     }
@@ -173,8 +168,8 @@ impl BlockDocument {
             .map(|b| b.order_key().to_string())
     }
 
-    /// Tombstoned blocks, in `BlockId` order. A tombstone restored from a
-    /// compaction snapshot keeps only its id; the rest is a placeholder.
+    /// Tombstoned blocks, in `BlockId` order. A tombstone loaded from rows
+    /// keeps only its id; the rest is a placeholder.
     pub fn tombstone_snapshots(&self) -> Vec<BlockSnapshot> {
         self.blocks
             .values()
@@ -344,7 +339,7 @@ impl BlockDocument {
             .collect()
     }
 
-    /// Fixed-width base62 key for empty-store seed and `normalize_timeline` re-keying.
+    /// Fixed-width base62 key for the first block of an empty document.
     fn order_key_for_tick(&self, tick: i64) -> String {
         format!("V{}{}", base62_encode_padded(tick, 11), self.agent_order_suffix())
     }
@@ -358,7 +353,7 @@ impl BlockDocument {
 
     /// Compute an `order_key` after `after`. Appends with `tick = Some` derive from
     /// the predecessor's key via `order_key_successor`; `tick = None` is used for
-    /// `move_block` and legacy prepend-at-front.
+    /// `move_block`.
     fn calc_order_key(&self, after: Option<&BlockId>, tick: Option<i64>) -> String {
         let ordered = self.block_ids_ordered();
         let suffix = self.agent_order_suffix();
@@ -426,43 +421,6 @@ impl BlockDocument {
         };
 
         format!("{base}{suffix}")
-    }
-
-    /// Normalize legacy ordering: assign timeline ticks to any blocks created
-    /// before the tick coordinate existed, re-keying them into the tick scheme
-    /// in their current visual order. Idempotent — a no-op once every live block
-    /// has a tick. Also seeds `next_tick` so subsequent inserts stay monotonic.
-    fn normalize_timeline(&mut self) {
-        let live_missing_tick = self
-            .blocks
-            .values()
-            .any(|b| !b.is_deleted() && b.tick().is_none());
-
-        if live_missing_tick {
-            // Re-key every live block in its established order, eliminating the
-            // legacy `order_key`s entirely.
-            let ordered = self.block_ids_ordered();
-            for (i, id) in ordered.iter().enumerate() {
-                let t = i as i64;
-                let key = self.order_key_for_tick(t);
-                if let Some(block) = self.blocks.get_mut(id) {
-                    block.set_order_key(key);
-                    block.set_tick(Tick::new(t));
-                }
-            }
-            self.next_tick = ordered.len() as i64;
-        } else {
-            // Already ticked — resume the counter past the maximum.
-            self.next_tick = self
-                .blocks
-                .values()
-                .filter(|b| !b.is_deleted())
-                .filter_map(|b| b.tick())
-                .map(|t| t.get())
-                .max()
-                .map(|m| m + 1)
-                .unwrap_or(0);
-        }
     }
 
     // =========================================================================
@@ -1212,96 +1170,6 @@ impl BlockDocument {
         Ok(())
     }
 
-    // Sync Operations
-
-    /// Replay a sequential oplog entry onto this document.
-    pub fn apply_ops(&mut self, payload: SyncPayload) -> Result<()> {
-        let mut max_tick: Option<i64> = None;
-
-        for snap in &payload.new_blocks {
-            if !self.blocks.contains_key(&snap.id) {
-                // Only pay the O(n) tail scan for legacy snapshots missing `order_key`.
-                let fallback_key = if snap.order_key.is_some() {
-                    String::new()
-                } else {
-                    match self.block_ids_ordered().last() {
-                        Some(last) => {
-                            let last_key = self.blocks[last].order_key().to_string();
-                            order_key_successor(&last_key, &self.agent_order_suffix())
-                        }
-                        None => self.order_key_for_tick(self.next_tick),
-                    }
-                };
-                let block = BlockContent::from_snapshot(snap, self.principal_id, fallback_key);
-                if let Some(t) = snap.tick {
-                    max_tick = Some(max_tick.map_or(t.get(), |m| m.max(t.get())));
-                }
-                self.blocks.insert(snap.id, block);
-                self.observe_seq(snap.id.principal_id, snap.id.seq);
-            }
-        }
-
-        if let Some(t) = max_tick {
-            self.next_tick = self.next_tick.max(t + 1);
-        }
-
-        for header in &payload.updated_headers {
-            if let Some(block) = self.blocks.get_mut(&header.id) {
-                block.replace_header(*header);
-            }
-        }
-
-        // Replay snapshot-only field updates (stderr, signature, summary, output, tool_use_id, order_key).
-        for snap in &payload.updated_snapshots {
-            if let Some(block) = self.blocks.get_mut(&snap.id) {
-                let fallback_order_key = block.order_key().to_string();
-                *block = BlockContent::from_snapshot(snap, self.principal_id, fallback_order_key);
-            } else {
-                tracing::warn!(
-                    "sync payload has an updated snapshot for unknown block {}, skipping",
-                    snap.id
-                );
-            }
-        }
-
-        // Replay text edits; `pos == None` appends at the block's current length.
-        for (id, edit) in payload.block_ops {
-            let Some(block) = self.blocks.get_mut(&id) else {
-                tracing::warn!("sync payload has a text edit for unknown block {id}, skipping");
-                continue;
-            };
-            let len = block.content_len();
-            let pos = edit.pos.unwrap_or(len);
-            // Journaled and peer payloads are untrusted input: an overflowing
-            // sum is out of bounds, like any other range past the end.
-            if pos.checked_add(edit.delete).is_none_or(|end| end > len) {
-                return Err(BlockDocumentError::PositionOutOfBounds {
-                    pos: pos.saturating_add(edit.delete),
-                    len,
-                });
-            }
-            if edit.pos.is_none() {
-                // Appends preserve earlier spans, including on replay. An
-                // explicit edit at the end still follows edit invalidation.
-                block.append_text(&edit.insert);
-            } else {
-                block.edit_text(pos, &edit.insert, edit.delete);
-            }
-        }
-
-        // Apply tombstone deletions
-        for id in &payload.deleted_blocks {
-            if let Some(block) = self.blocks.get_mut(id)
-                && !block.is_deleted()
-            {
-                block.mark_deleted();
-            }
-        }
-
-        self.version += 1;
-        Ok(())
-    }
-
     // Fork
 
     fn remap_edge(
@@ -1512,70 +1380,7 @@ impl BlockDocument {
         (forked, report)
     }
 
-    // Snapshot / Restore
-
-    pub fn snapshot(&self) -> StoreSnapshot {
-        let ids = self.block_ids_ordered();
-        let mut blocks = Vec::with_capacity(ids.len());
-
-        for id in ids {
-            if let Some(block) = self.blocks.get(&id) {
-                blocks.push(block.snapshot());
-            }
-        }
-
-        // Preserve tombstones so deletions propagate to peers after compaction.
-        let deleted_blocks: Vec<BlockId> = self
-            .blocks
-            .iter()
-            .filter(|(_, b)| b.is_deleted())
-            .map(|(id, _)| *id)
-            .collect();
-
-        StoreSnapshot {
-            context_id: self.context_id,
-            blocks,
-            deleted_blocks,
-        }
-    }
-
-    pub fn from_snapshot(snapshot: StoreSnapshot, principal_id: PrincipalId) -> Result<Self> {
-        let mut store = Self::new(snapshot.context_id, principal_id);
-
-        for block_snap in &snapshot.blocks {
-            store.observe_seq(block_snap.id.principal_id, block_snap.id.seq);
-
-            let fallback_key = if block_snap.order_key.is_some() {
-                String::new()
-            } else {
-                match store.block_ids_ordered().last() {
-                    Some(last) => {
-                        let last_key = store.blocks[last].order_key().to_string();
-                        order_key_successor(&last_key, &store.agent_order_suffix())
-                    }
-                    None => store.order_key_for_tick(store.next_tick),
-                }
-            };
-
-            let content = BlockContent::from_snapshot(block_snap, principal_id, fallback_key);
-            store.blocks.insert(block_snap.id, content);
-        }
-
-        for id in &snapshot.deleted_blocks {
-            store.observe_seq(id.principal_id, id.seq);
-            if !store.blocks.contains_key(id) {
-                let snap = BlockSnapshotBuilder::new(*id, BlockKind::Text)
-                    .build();
-                let mut block = BlockContent::from_snapshot(&snap, principal_id, "Z".to_string());
-                block.mark_deleted();
-                store.blocks.insert(*id, block);
-            }
-        }
-
-        store.normalize_timeline();
-
-        Ok(store)
-    }
+    // Restore
 
     /// Build a document directly from normalized SQL rows (`blocks`,
     /// `block_chunks`, `block_payloads`), preserving each row's exact
@@ -1631,30 +1436,22 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct StoreSnapshot {
-    pub context_id: ContextId,
-    pub blocks: Vec<BlockSnapshot>,
-    #[serde(default)]
-    pub deleted_blocks: Vec<BlockId>,
-}
-
 /// Character-indexed text edit (`pos: None` means append at current block length).
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct TextEdit {
     pub pos: Option<usize>,
     pub insert: String,
     pub delete: usize,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+/// What one mutation changed, so its block rows can be written.
+#[derive(Clone, Debug)]
 pub struct SyncPayload {
     pub block_ops: Vec<(BlockId, TextEdit)>,
     pub new_blocks: Vec<BlockSnapshot>,
     pub updated_headers: Vec<BlockHeader>,
     pub deleted_blocks: Vec<BlockId>,
-    /// Full post-mutation snapshots for fields not on `BlockHeader` (keep `#[serde(default)]` for old oplog rows).
-    #[serde(default)]
+    /// Full post-mutation snapshots for fields not on `BlockHeader`.
     pub updated_snapshots: Vec<BlockSnapshot>,
 }
 
@@ -1695,7 +1492,7 @@ impl SyncPayload {
     /// snapshot — for a mutation (`set_stderr`, `set_signature`,
     /// `set_summary`, `set_output`, `set_tool_use_id`, `move_block`) that
     /// changed a field living on `BlockSnapshot` but not `BlockHeader`, so
-    /// `from_updated_header` alone can't carry it through replay. See the
+    /// `from_updated_header` alone can't carry it to the rows. See the
     /// doc on `updated_snapshots`.
     pub fn from_updated_snapshot(snapshot: BlockSnapshot) -> Self {
         Self {
@@ -1758,154 +1555,6 @@ mod tests {
         assert_eq!(doc.get_block_snapshot(&id).unwrap().content, "héllo ✨");
         doc.edit_text(&id, 0, "H", 1).unwrap();
         assert_eq!(doc.get_block_snapshot(&id).unwrap().content, "Héllo ✨");
-    }
-
-    #[test]
-    fn apply_ops_overflowing_edit_is_out_of_bounds_error() {
-        let mut doc = test_store();
-        let id = doc
-            .insert_block(None, None, Role::User, BlockKind::Text, "héllo ✨", Status::Done, ContentType::Plain)
-            .unwrap();
-        for (pos, delete) in [(Some(1), usize::MAX), (Some(usize::MAX), 1), (Some(usize::MAX), usize::MAX)] {
-            let payload = SyncPayload::from_text_edit(
-                id,
-                TextEdit { pos, insert: "x".into(), delete },
-            );
-            let err = doc.apply_ops(payload).expect_err("must refuse");
-            assert!(matches!(err, BlockDocumentError::PositionOutOfBounds { .. }), "{err:?}");
-        }
-        assert_eq!(doc.get_block_snapshot(&id).unwrap().content, "héllo ✨");
-    }
-
-    /// Compatibility test for legacy CBOR rows containing `block_history`.
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct OldStoreSnapshotMimic {
-        context_id: ContextId,
-        blocks: Vec<BlockSnapshot>,
-        block_history: Vec<Vec<u8>>,
-        deleted_blocks: Vec<BlockId>,
-    }
-
-    #[test]
-    fn old_shape_store_snapshot_with_block_history_still_decodes() {
-        let ctx = ContextId::new();
-        let id = BlockId::new(ctx, PrincipalId::new(), 0);
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .content("hello")
-            .build();
-        let old = OldStoreSnapshotMimic {
-            context_id: ctx,
-            blocks: vec![snap],
-            // Arbitrary non-empty bytes standing in for a real per-block DTE
-            // oplog — decode only needs the KEY present and the VALUE
-            // well-formed CBOR; the bytes themselves are never interpreted.
-            block_history: vec![vec![1, 2, 3, 4]],
-            deleted_blocks: Vec::new(),
-        };
-        let bytes = kaijutsu_types::codec::encode(&old).expect("encode old-shape mimic");
-        let restored: StoreSnapshot =
-            kaijutsu_types::codec::decode(&bytes).expect("old-shape row must still decode");
-        assert_eq!(restored.context_id, ctx);
-        assert_eq!(restored.blocks.len(), 1);
-        assert_eq!(restored.blocks[0].content, "hello");
-    }
-
-    /// Compatibility test for legacy CBOR `SyncPayload` rows without `updated_snapshots`.
-    #[derive(serde::Serialize)]
-    struct OldSyncPayloadMimic {
-        block_ops: Vec<(BlockId, TextEdit)>,
-        new_blocks: Vec<BlockSnapshot>,
-        updated_headers: Vec<BlockHeader>,
-        deleted_blocks: Vec<BlockId>,
-    }
-
-    #[test]
-    fn old_shape_sync_payload_without_updated_snapshots_still_decodes() {
-        let ctx = ContextId::new();
-        let id = BlockId::new(ctx, PrincipalId::new(), 0);
-        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
-            .content("hello")
-            .build();
-        let old = OldSyncPayloadMimic {
-            block_ops: Vec::new(),
-            new_blocks: vec![snap],
-            updated_headers: Vec::new(),
-            deleted_blocks: Vec::new(),
-        };
-        let bytes = kaijutsu_types::codec::encode(&old).expect("encode old-shape mimic");
-        let restored: SyncPayload =
-            kaijutsu_types::codec::decode(&bytes).expect("old-shape row must still decode");
-        assert_eq!(restored.new_blocks.len(), 1);
-        assert_eq!(restored.new_blocks[0].content, "hello");
-        assert!(
-            restored.updated_snapshots.is_empty(),
-            "a missing key must default, never fabricate data"
-        );
-
-        // And the whole point: replaying an old-shape row into a fresh
-        // document must still work end to end, not just decode.
-        let mut doc = test_store();
-        doc.apply_ops(restored).expect("replay old-shape payload");
-        assert_eq!(doc.get_block_snapshot(&id).map(|s| s.content), Some("hello".to_string()));
-    }
-
-    /// Compatibility test for legacy CBOR `SyncPayload` rows without `style_spans`/`provenance`.
-    #[derive(serde::Serialize)]
-    struct OldBlockSnapshotMimic {
-        id: BlockId,
-        role: kaijutsu_types::Role,
-        status: kaijutsu_types::Status,
-        kind: BlockKind,
-        content: String,
-        created_at: u64,
-        tick: Option<kaijutsu_types::Tick>,
-    }
-
-    #[derive(serde::Serialize)]
-    struct OldSpansSyncPayloadMimic {
-        block_ops: Vec<(BlockId, TextEdit)>,
-        new_blocks: Vec<OldBlockSnapshotMimic>,
-        updated_headers: Vec<BlockHeader>,
-        deleted_blocks: Vec<BlockId>,
-        updated_snapshots: Vec<OldBlockSnapshotMimic>,
-    }
-
-    #[test]
-    fn old_shape_sync_payload_without_spans_fields_still_decodes() {
-        let ctx = ContextId::new();
-        let id = BlockId::new(ctx, PrincipalId::new(), 0);
-        let old_snap = OldBlockSnapshotMimic {
-            id,
-            role: kaijutsu_types::Role::Model,
-            status: kaijutsu_types::Status::Done,
-            kind: BlockKind::Text,
-            content: "hello".to_string(),
-            created_at: 0,
-            tick: None,
-        };
-        let old = OldSpansSyncPayloadMimic {
-            block_ops: Vec::new(),
-            new_blocks: vec![old_snap],
-            updated_headers: Vec::new(),
-            deleted_blocks: Vec::new(),
-            updated_snapshots: Vec::new(),
-        };
-        let bytes = kaijutsu_types::codec::encode(&old).expect("encode old-shape mimic");
-        let restored: SyncPayload =
-            kaijutsu_types::codec::decode(&bytes).expect("old-shape row must still decode");
-        assert_eq!(restored.new_blocks.len(), 1);
-        assert_eq!(restored.new_blocks[0].content, "hello");
-        assert!(
-            restored.new_blocks[0].style_spans.is_empty(),
-            "a missing key must default, never fabricate data"
-        );
-        assert_eq!(restored.new_blocks[0].provenance, None);
-
-        // And the whole point: replaying an old-shape row into a fresh
-        // document must still work end to end, not just decode.
-        let mut doc = test_store();
-        doc.apply_ops(restored).expect("replay old-shape payload");
-        assert_eq!(doc.get_block_snapshot(&id).map(|s| s.content), Some("hello".to_string()));
     }
 
     /// Measure the block-insert hot path at coder scale (append-only, the way a
@@ -2122,8 +1771,8 @@ mod tests {
         // `after = None` must APPEND to the end of the timeline — not prepend to
         // the top. Every production caller that omits `after` (kj block create,
         // search results, doc/beat/drive inserts) wants append. Move-to-front is
-        // reserved for the legacy `tick == None` path (move_block, snapshot
-        // restore), which is unaffected by this contract.
+        // reserved for the `tick == None` path (move_block), which is
+        // unaffected by this contract.
         let mut store = test_store();
 
         let id1 = store
@@ -2271,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn test_set_stderr_roundtrips_through_snapshot() {
+    fn test_set_stderr_is_separate_from_content() {
         let mut store = test_store();
         let call_id = store
             .insert_tool_call(None, None, "sh", serde_json::json!({"cmd": "x"}), None, None)
@@ -2293,18 +1942,6 @@ mod tests {
             snap.stderr.as_deref(),
             Some("warning: deprecated\n"),
             "stderr persisted separately"
-        );
-
-        // Survives a StoreSnapshot round-trip (the sync/persistence path).
-        let bytes = kaijutsu_types::codec::encode(&store.snapshot()).unwrap();
-        let restored = BlockDocument::from_snapshot(
-            kaijutsu_types::codec::decode(&bytes).unwrap(),
-            store.principal_id(),
-        )
-        .unwrap();
-        assert_eq!(
-            restored.get_block_snapshot(&result_id).unwrap().stderr.as_deref(),
-            Some("warning: deprecated\n"),
         );
     }
 
@@ -2485,72 +2122,6 @@ mod tests {
 
         assert_eq!(store.get_depth(&parent), 0);
         assert_eq!(store.get_depth(&child1), 1);
-    }
-
-    #[test]
-    fn test_snapshot_roundtrip() {
-        let mut store = test_store();
-
-        store
-            .insert_block(
-                None,
-                None,
-                Role::Model,
-                BlockKind::Thinking,
-                "Thinking...",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        store
-            .insert_block(
-                None,
-                None,
-                Role::Model,
-                BlockKind::Text,
-                "Response",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let snapshot = store.snapshot();
-        let restored = BlockDocument::from_snapshot(snapshot.clone(), PrincipalId::new()).unwrap();
-
-        assert_eq!(restored.block_count(), store.block_count());
-        assert_eq!(restored.full_text(), store.full_text());
-    }
-
-    #[test]
-    fn test_tool_use_id_snapshot_roundtrip() {
-        let mut store = test_store();
-
-        // Insert a tool call and set tool_use_id
-        let tc_id = store
-            .insert_tool_call(
-                None,
-                None,
-                "shell",
-                serde_json::json!({"cmd": "ls"}),
-                None,
-                None,
-            )
-            .unwrap();
-        store
-            .set_tool_use_id(&tc_id, Some("toolu_01ABC".to_string()))
-            .unwrap();
-
-        // Verify it's on the snapshot
-        let snap = store.get_block_snapshot(&tc_id).unwrap();
-        assert_eq!(snap.tool_use_id, Some("toolu_01ABC".to_string()));
-
-        // Round-trip through StoreSnapshot
-        let store_snapshot = store.snapshot();
-        let restored = BlockDocument::from_snapshot(store_snapshot, PrincipalId::new()).unwrap();
-
-        let restored_snap = restored.get_block_snapshot(&tc_id).unwrap();
-        assert_eq!(restored_snap.tool_use_id, Some("toolu_01ABC".to_string()));
-        assert_eq!(restored_snap.tool_name, Some("shell".to_string()));
     }
 
     #[test]
@@ -2816,52 +2387,6 @@ mod tests {
 
     // ── Sync: deletion propagation ────────────────────────────────────
 
-    /// A deletion is journaled as `SyncPayload::from_deletion(id)` (see
-    /// `delete_block`, `block_store.rs`, kernel crate); oplog replay applies
-    /// the tombstone via `apply_ops`.
-    #[test]
-    fn apply_ops_replays_a_deletion_tombstone() {
-        let ctx = ContextId::new();
-        let mut store = BlockDocument::new(ctx, PrincipalId::new());
-
-        let id1 = store
-            .insert_block(
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "Keep",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let id2 = store
-            .insert_block(
-                None,
-                Some(&id1),
-                Role::User,
-                BlockKind::Text,
-                "Delete me",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        assert_eq!(store.block_count(), 2);
-
-        store.apply_ops(SyncPayload::from_deletion(id2)).unwrap();
-
-        assert_eq!(
-            store.block_count(),
-            1,
-            "deletion tombstone must remove the block on replay"
-        );
-        assert!(store.get_block_snapshot(&id2).is_none());
-        assert!(
-            store.get_block_snapshot(&id1).is_some(),
-            "unrelated block must survive replay"
-        );
-    }
-
     // ── Order key: agent suffix ───────────────────────────────────────
 
     #[test]
@@ -2962,224 +2487,6 @@ mod tests {
             .map(|b| b.order_key.as_ref().unwrap().len())
             .collect();
         assert_eq!(lens.len(), 1, "all tick-derived order_keys share one bounded length");
-    }
-
-    #[test]
-    fn test_normalize_rekeys_legacy_blocks() {
-        // Simulate a pre-tick store: blocks with legacy order_keys and no tick.
-        let mut store = test_store();
-        for (key, text) in [("V", "first"), ("VV", "second"), ("VVV", "third")] {
-            let id = store.new_block_id();
-            let header = BlockHeader {
-                id,
-                parent_id: None,
-                role: Role::User,
-                kind: BlockKind::Text,
-                status: Status::Done,
-                collapsed: false,
-                ephemeral: false,
-                excluded: false,
-                created_at: now_millis(),
-                updated_at: 0,
-                tool_kind: None,
-                exit_code: None,
-                is_error: false,
-                content_type: ContentType::Plain,
-                task_status: TaskStatus::default(),
-            };
-            // tick = None — legacy.
-            let block = BlockContent::with_content(header, text, store.principal_id, key.to_string(), None);
-            store.blocks.insert(id, block);
-        }
-
-        store.normalize_timeline();
-
-        // Visual order preserved, every block now ticked 0..3, next_tick seeded.
-        let ordered = store.blocks_ordered();
-        let texts: Vec<String> = ordered.iter().map(|b| b.content.clone()).collect();
-        assert_eq!(texts, vec!["first", "second", "third"]);
-        let ticks: Vec<i64> = ordered.iter().map(|b| b.tick.unwrap().get()).collect();
-        assert_eq!(ticks, vec![0, 1, 2]);
-        assert_eq!(store.next_tick, 3);
-        // Legacy "V"/"VV"/"VVV" keys are gone — all bounded tick keys now.
-        assert!(ordered.iter().all(|b| b.order_key.as_ref().unwrap().starts_with("V0")));
-    }
-
-    /// A text edit reaches a document that already holds the block through
-    /// `apply_ops` when it travels as an explicit `TextEdit` — the shape
-    /// every real journal entry takes (kernel `edit_text_as`/
-    /// `append_text_as` build exactly this; see `block_store.rs`, kernel
-    /// crate, "Durable state and the wire").
-    #[test]
-    fn test_incremental_text_sync_after_merge() {
-        let ctx = ContextId::new();
-        let mut store1 = BlockDocument::new(ctx, PrincipalId::new());
-        let mut store2 = BlockDocument::new(ctx, PrincipalId::new());
-
-        let id = store1
-            .insert_block(None, None, Role::Model, BlockKind::Text, "", Status::Done, ContentType::Plain)
-            .unwrap();
-
-        // Seed store2 with the same block store1 holds — a direct insert,
-        // not a diff, since this test exercises the TextEdit replay path.
-        store2
-            .insert_from_snapshot(store1.get_block_snapshot(&id).unwrap(), None)
-            .unwrap();
-        assert_eq!(store2.block_count(), 1);
-
-        // Store1 appends text locally...
-        store1.append_text(&id, "Hello").unwrap();
-
-        // ...and the same edit, expressed as an explicit TextEdit, reaches
-        // store2 through apply_ops.
-        let payload = SyncPayload::from_text_edit(
-            id,
-            TextEdit { pos: None, insert: "Hello".to_string(), delete: 0 },
-        );
-        let result = store2.apply_ops(payload);
-
-        assert!(result.is_ok(), "incremental text sync failed: {:?}", result);
-        let snap = store2.get_block_snapshot(&id).unwrap();
-        assert_eq!(snap.content, "Hello");
-    }
-
-    #[test]
-    fn test_snapshot_cbor_roundtrip() {
-        let mut store = test_store();
-        store
-            .insert_block(
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "Hello",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let snapshot = store.snapshot();
-        let bytes = kaijutsu_types::codec::encode(&snapshot).expect("serialize");
-        let restored: StoreSnapshot = kaijutsu_types::codec::decode(&bytes).expect("deserialize");
-
-        assert_eq!(restored.blocks.len(), 1);
-        assert_eq!(restored.blocks[0].content, "Hello");
-    }
-
-    /// The reasoning-continuity signature set on a Thinking block survives the
-    /// snapshot → cbor → snapshot round-trip (the path persistence and
-    /// fork-copy take). Without this, a rehydrated thinking block would lose
-    /// its verifier and the next Anthropic turn would 400.
-    #[test]
-    fn signature_survives_snapshot_cbor_roundtrip() {
-        let mut store = test_store();
-        let id = store
-            .insert_block(
-                None,
-                None,
-                Role::Model,
-                BlockKind::Thinking,
-                "reasoning",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        store.set_signature(&id, Some("sig_xyz".into())).unwrap();
-        // Visible on the live snapshot…
-        let snap = store.snapshot();
-        assert_eq!(snap.blocks[0].signature.as_deref(), Some("sig_xyz"));
-
-        // …and after a persistence round-trip.
-        let bytes = kaijutsu_types::codec::encode(&snap).expect("serialize");
-        let restored: StoreSnapshot = kaijutsu_types::codec::decode(&bytes).expect("deserialize");
-        assert_eq!(restored.blocks[0].signature.as_deref(), Some("sig_xyz"));
-    }
-
-    /// Verify that BlockDocument → snapshot → BlockDocument (round-trip) preserves
-    /// block ordering.
-    ///
-    /// This is the exact path used by the rendering pipeline:
-    /// sync_main_cell_to_conversation takes a store snapshot and rebuilds the
-    /// editor's BlockDocument via `from_snapshot`. If ordering diverges, blocks
-    /// appear out of order on screen.
-    #[test]
-    fn test_store_snapshot_roundtrip_ordering_consistency() {
-        let ctx = ContextId::new();
-        let agent = PrincipalId::new();
-        let mut store = BlockDocument::new(ctx, agent);
-
-        // Create a realistic conversation: user, model, tool call, tool result, model
-        let b1 = store
-            .insert_block(
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "Hello",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let b2 = store
-            .insert_block(
-                None,
-                Some(&b1),
-                Role::Model,
-                BlockKind::Text,
-                "Let me check...",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let b3 = store
-            .insert_block(
-                Some(&b2),
-                Some(&b2),
-                Role::Model,
-                BlockKind::ToolCall,
-                "search",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let b4 = store
-            .insert_block(
-                Some(&b3),
-                Some(&b3),
-                Role::Model,
-                BlockKind::ToolResult,
-                "results here",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let b5 = store
-            .insert_block(
-                None,
-                Some(&b4),
-                Role::Model,
-                BlockKind::Text,
-                "Based on the results...",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        // Take snapshot (what sync_main_cell does)
-        let store_snap = store.snapshot();
-        let store_ids: Vec<BlockId> = store_snap.blocks.iter().map(|b| b.id).collect();
-
-        // Rebuild via from_snapshot — the exact rendering-path round-trip.
-        let restored = BlockDocument::from_snapshot(store_snap, agent).unwrap();
-        let restored_ids: Vec<BlockId> = restored.blocks_ordered().iter().map(|b| b.id).collect();
-
-        // Ordering must match
-        assert_eq!(
-            store_ids, restored_ids,
-            "Store ordering diverged across a snapshot round-trip"
-        );
-        assert_eq!(store_ids, vec![b1, b2, b3, b4, b5]);
     }
 
     // =====================================================================
@@ -3576,15 +2883,9 @@ mod tests {
             snap_for(ctx, p_hi, 1, 2),
             snap_for(ctx, p_lo, 1, 3),
         ];
-        store
-            .apply_ops(SyncPayload {
-                block_ops: vec![],
-                new_blocks,
-                updated_headers: vec![],
-                deleted_blocks: vec![],
-                updated_snapshots: vec![],
-            })
-            .unwrap();
+        for snapshot in new_blocks {
+            store.insert_from_snapshot(snapshot, None).unwrap();
+        }
         store
     }
 
@@ -3948,43 +3249,6 @@ mod tests {
     }
 
     // =====================================================================
-    // Text-only merge
-    // =====================================================================
-
-    /// A text-only edit — no header change, no new block — must still apply
-    /// through `apply_ops`. Builds the direct `TextEdit` payload a real
-    /// oplog entry actually is (see `test_incremental_text_sync_after_merge`).
-    #[test]
-    fn test_text_only_merge_applies() {
-        let ctx = ContextId::new();
-        let mut store1 = BlockDocument::new(ctx, PrincipalId::new());
-        let mut store2 = BlockDocument::new(ctx, PrincipalId::new());
-
-        let id = store1
-            .insert_block(None, None, Role::Model, BlockKind::Text, "", Status::Done, ContentType::Plain)
-            .unwrap();
-        store2
-            .insert_from_snapshot(store1.get_block_snapshot(&id).unwrap(), None)
-            .unwrap();
-        assert_eq!(store2.block_count(), 1);
-
-        store1.append_text(&id, "Hello world").unwrap();
-
-        // A text-only payload: no new blocks, no header updates.
-        let payload = SyncPayload::from_text_edit(
-            id,
-            TextEdit { pos: None, insert: "Hello world".to_string(), delete: 0 },
-        );
-        assert!(payload.new_blocks.is_empty(), "payload should have no new blocks");
-        assert!(payload.updated_headers.is_empty(), "payload should have no updated headers");
-
-        store2.apply_ops(payload).unwrap();
-
-        let snap = store2.get_block_snapshot(&id).unwrap();
-        assert_eq!(snap.content, "Hello world");
-    }
-
-    // =====================================================================
     // fork_filtered timestamp semantics
     // =====================================================================
 
@@ -4062,84 +3326,6 @@ mod tests {
         assert_eq!(snaps[0].content, "keep");
     }
 
-    /// A status change replays onto a document that already holds the block
-    /// through `apply_ops`'s header replay — the shape a real `set_status`
-    /// oplog entry takes (`SyncPayload::from_updated_header`).
-    #[test]
-    fn test_status_change_reaches_peer_through_apply_ops() {
-        let ctx = ContextId::new();
-        let agent_a = PrincipalId::new();
-        let agent_b = PrincipalId::new();
-
-        let mut store_a = BlockDocument::new(ctx, agent_a);
-        let block_id = store_a
-            .insert_block(
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "test",
-                Status::Running,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let mut store_b = BlockDocument::new(ctx, agent_b);
-        store_b
-            .insert_from_snapshot(store_a.get_block_snapshot(&block_id).unwrap(), None)
-            .unwrap();
-
-        store_a.set_status(&block_id, Status::Done).unwrap();
-        store_a.set_collapsed(&block_id, true).unwrap();
-
-        let header_a = *store_a.blocks.get(&block_id).unwrap().header();
-        store_b
-            .apply_ops(SyncPayload::from_updated_header(header_a))
-            .unwrap();
-
-        let header_b = store_b.blocks.get(&block_id).unwrap().header();
-        assert_eq!(header_b.status, Status::Done, "status must reach the peer");
-        assert!(header_b.collapsed, "collapsed must reach the peer");
-    }
-
-    /// `content_type` changes propagate through `apply_ops`'s header replay.
-    #[test]
-    fn test_content_type_reaches_peer_through_apply_ops() {
-        let ctx = ContextId::new();
-        let agent_a = PrincipalId::new();
-        let agent_b = PrincipalId::new();
-
-        let mut store_a = BlockDocument::new(ctx, agent_a);
-        let block_id = store_a
-            .insert_block(
-                None,
-                None,
-                Role::User,
-                BlockKind::Text,
-                "test",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let mut store_b = BlockDocument::new(ctx, agent_b);
-        store_b
-            .insert_from_snapshot(store_a.get_block_snapshot(&block_id).unwrap(), None)
-            .unwrap();
-
-        store_a
-            .set_content_type(&block_id, ContentType::Markdown)
-            .unwrap();
-
-        let header_a = *store_a.blocks.get(&block_id).unwrap().header();
-        store_b
-            .apply_ops(SyncPayload::from_updated_header(header_a))
-            .unwrap();
-
-        let header_b = store_b.blocks.get(&block_id).unwrap().header();
-        assert_eq!(header_b.content_type, ContentType::Markdown);
-    }
-
     /// `set_task_status` updates the field, independent of `status` — a
     /// separate register, not a repaint of it.
     #[test]
@@ -4175,45 +3361,6 @@ mod tests {
         assert_eq!(snap_after.status, Status::Done);
     }
 
-    /// `task_status` changes propagate through `apply_ops`'s header replay,
-    /// same path as `content_type` and `status`.
-    #[test]
-    fn test_task_status_reaches_peer_through_apply_ops() {
-        let ctx = ContextId::new();
-        let agent_a = PrincipalId::new();
-        let agent_b = PrincipalId::new();
-
-        let mut store_a = BlockDocument::new(ctx, agent_a);
-        let block_id = store_a
-            .insert_block(
-                None,
-                None,
-                Role::User,
-                BlockKind::Task,
-                "Buy milk",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-
-        let mut store_b = BlockDocument::new(ctx, agent_b);
-        store_b
-            .insert_from_snapshot(store_a.get_block_snapshot(&block_id).unwrap(), None)
-            .unwrap();
-
-        store_a
-            .set_task_status(&block_id, TaskStatus::Cancelled)
-            .unwrap();
-
-        let header_a = *store_a.blocks.get(&block_id).unwrap().header();
-        store_b
-            .apply_ops(SyncPayload::from_updated_header(header_a))
-            .unwrap();
-
-        let header_b = store_b.blocks.get(&block_id).unwrap().header();
-        assert_eq!(header_b.task_status, TaskStatus::Cancelled);
-    }
-
     // ── Order/tick decoupling + seq lanes (design §2, §3) ─────────────────
 
     /// Build a canonical-keyed, ticked snapshot under an explicit principal.
@@ -4229,104 +3376,6 @@ mod tests {
             .order_key(key)
             .content(format!("beat-{tick}"))
             .build()
-    }
-
-    #[test]
-    fn appends_after_apply_ops_sort_last() {
-        let ctx = ContextId::new();
-        let prin = PrincipalId::new();
-
-        // Store A: 10 blocks (ticks 0..9).
-        let mut store_a = BlockDocument::new(ctx, prin);
-        let mut last: Option<BlockId> = None;
-        for _ in 0..10 {
-            let id = store_a
-                .insert_block(
-                    last.as_ref(),
-                    last.as_ref(),
-                    Role::Model,
-                    BlockKind::Text,
-                    "line",
-                    Status::Done,
-                    ContentType::Plain,
-                )
-                .unwrap();
-            last = Some(id);
-        }
-
-        // Restore into B via the real snapshot path.
-        let snapshot = store_a.snapshot();
-        let mut store_b = BlockDocument::from_snapshot(snapshot, prin).unwrap();
-
-        // Merge 5 more blocks (ticks 10..14, canonical keys) under a foreign
-        // principal — exactly the oplog-replay restore shape.
-        let foreign = PrincipalId::new();
-        let new_blocks: Vec<BlockSnapshot> = (10..15)
-            .map(|t| snap_for(ctx, foreign, (t - 10) as u64, t))
-            .collect();
-        store_b
-            .apply_ops(SyncPayload {
-                block_ops: vec![],
-                new_blocks,
-                updated_headers: vec![],
-                deleted_blocks: vec![],
-                updated_snapshots: vec![],
-            })
-            .unwrap();
-
-        // A fresh local insert must sort LAST.
-        let fresh = store_b
-            .insert_block(
-                None,
-                None,
-                Role::Model,
-                BlockKind::Text,
-                "fresh",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let ordered = store_b.block_ids_ordered();
-        assert_eq!(
-            *ordered.last().unwrap(),
-            fresh,
-            "fresh append must sort last; order_key must not derive from a stale counter"
-        );
-    }
-
-    #[test]
-    fn apply_ops_restores_next_tick_high_water() {
-        let ctx = ContextId::new();
-        let prin = PrincipalId::new();
-        let mut store = BlockDocument::new(ctx, prin);
-
-        let foreign = PrincipalId::new();
-        let new_blocks: Vec<BlockSnapshot> =
-            (0..5).map(|t| snap_for(ctx, foreign, t as u64, t)).collect();
-        store
-            .apply_ops(SyncPayload {
-                block_ops: vec![],
-                new_blocks,
-                updated_headers: vec![],
-                deleted_blocks: vec![],
-                updated_snapshots: vec![],
-            })
-            .unwrap();
-
-        // Max merged tick is 4 → fresh insert stamps tick 5.
-        let fresh = store
-            .insert_block(
-                None,
-                None,
-                Role::Model,
-                BlockKind::Text,
-                "fresh",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let snap = store.get_block_snapshot(&fresh).unwrap();
-        assert_eq!(snap.tick, Some(Tick::new(5)), "tick high-water must advance past merged ticks");
     }
 
     #[test]
@@ -4432,56 +3481,6 @@ mod tests {
     }
 
     #[test]
-    fn keyless_merge_new_blocks_append_not_prepend() {
-        let ctx = ContextId::new();
-        let prin = PrincipalId::new();
-        let mut store = BlockDocument::new(ctx, prin);
-
-        // Existing canonical-keyed blocks.
-        let mut last: Option<BlockId> = None;
-        for _ in 0..3 {
-            let id = store
-                .insert_block(
-                    last.as_ref(),
-                    last.as_ref(),
-                    Role::Model,
-                    BlockKind::Text,
-                    "existing",
-                    Status::Done,
-                    ContentType::Plain,
-                )
-                .unwrap();
-            last = Some(id);
-        }
-
-        // Merge a new block WITHOUT a canonical order_key.
-        let foreign = PrincipalId::new();
-        let keyless = BlockSnapshotBuilder::new(
-            BlockId::new(ctx, foreign, 0),
-            BlockKind::Text,
-        )
-        .content("keyless")
-        .build();
-        let keyless_id = keyless.id;
-        store
-            .apply_ops(SyncPayload {
-                block_ops: vec![],
-                new_blocks: vec![keyless],
-                updated_headers: vec![],
-                deleted_blocks: vec![],
-                updated_snapshots: vec![],
-            })
-            .unwrap();
-
-        let ordered = store.block_ids_ordered();
-        assert_eq!(
-            *ordered.last().unwrap(),
-            keyless_id,
-            "key-less merged block must append after existing blocks, not prepend"
-        );
-    }
-
-    #[test]
     fn seq_lanes_cover_foreign_principals_after_restore() {
         let ctx = ContextId::new();
         let prin = PrincipalId::new();
@@ -4498,13 +3497,16 @@ mod tests {
             .unwrap();
         src.delete_block(&deleted_id).unwrap();
 
-        // (a) from_snapshot restores the foreign lane (tombstone included → max+1).
-        let snapshot = src.snapshot();
-        let restored = BlockDocument::from_snapshot(snapshot, prin).unwrap();
+        // (a) from_block_rows restores the foreign lane (tombstone included → max+1).
+        let tombstones = src.tombstone_snapshots().into_iter().map(|b| b.id).collect();
+        let restored = BlockDocument::from_block_rows(
+            ctx, prin, src.blocks_ordered(), tombstones, &src.seq_lanes(), src.version(),
+        )
+        .unwrap();
         assert_eq!(
             restored.next_seq_for(foreign),
             4,
-            "from_snapshot must seed the foreign lane past the tombstoned max seq"
+            "from_block_rows must seed the foreign lane past the tombstoned max seq"
         );
 
         // A subsequent insert of the reserved id does not DuplicateBlock.
@@ -4528,91 +3530,15 @@ mod tests {
             "own-principal minting advances only the own lane"
         );
 
-        // (b) apply_ops seeds a fresh foreign lane.
-        let mut merged = BlockDocument::new(ContextId::new(), prin);
-        let mctx = merged.context_id();
-        let merge_blocks: Vec<BlockSnapshot> =
-            (0..3).map(|t| snap_for(mctx, foreign, t as u64, t)).collect();
-        merged
-            .apply_ops(SyncPayload {
-                block_ops: vec![],
-                new_blocks: merge_blocks,
-                updated_headers: vec![],
-                deleted_blocks: vec![],
-                updated_snapshots: vec![],
-            })
-            .unwrap();
-        assert_eq!(merged.next_seq_for(foreign), 3, "apply_ops must seed the foreign lane");
-
-        // (c) fork seeds the foreign lane from the LIVE blocks it copies.
+        // (b) fork seeds the foreign lane from the LIVE blocks it copies.
         // Forks do not carry tombstones, so the deleted seq=3 does not travel —
         // the fork's lane is max-live-seq + 1 = 3, and seq 3 is free to re-mint
-        // in the fork. (from_snapshot above DOES carry the tombstone → lane 4.)
+        // in the fork. (from_block_rows above DOES carry the tombstone → lane 4.)
         let forked = src.fork(ContextId::new(), prin);
         assert_eq!(
             forked.next_seq_for(foreign),
             3,
             "fork seeds the foreign lane from copied live blocks (tombstones do not travel)"
-        );
-    }
-
-    #[test]
-    fn from_snapshot_mixed_keys_interleave_with_fresh_insert() {
-        let ctx = ContextId::new();
-        let prin = PrincipalId::new();
-
-        // Build a real store and snapshot it, then strip the order_key + tick from
-        // the LATER half only — a partial pre-tick migration: the head keeps its
-        // canonical 'V…' keys, the tail is key-less and must still sort after it.
-        let mut src = BlockDocument::new(ctx, prin);
-        let mut last: Option<BlockId> = None;
-        let mut ids = Vec::new();
-        for i in 0..4 {
-            let id = src
-                .insert_block(
-                    last.as_ref(),
-                    last.as_ref(),
-                    Role::Model,
-                    BlockKind::Text,
-                    format!("block-{i}"),
-                    Status::Done,
-                    ContentType::Plain,
-                )
-                .unwrap();
-            ids.push(id);
-            last = Some(id);
-        }
-        let mut snapshot = src.snapshot();
-        // Strip keys from the tail half: blocks 2 and 3 become key-less legacy.
-        for b in snapshot.blocks.iter_mut().skip(2) {
-            b.order_key = None;
-            b.tick = None;
-        }
-
-        let mut restored = BlockDocument::from_snapshot(snapshot, prin).unwrap();
-        let restored_order = restored.block_ids_ordered();
-        assert_eq!(
-            restored_order, ids,
-            "mixed-key restore keeps the key-less tail after the canonical head"
-        );
-
-        // A fresh local insert must sort AFTER every restored block.
-        let fresh = restored
-            .insert_block(
-                restored_order.last(),
-                restored_order.last(),
-                Role::Model,
-                BlockKind::Text,
-                "fresh",
-                Status::Done,
-                ContentType::Plain,
-            )
-            .unwrap();
-        let after = restored.block_ids_ordered();
-        assert_eq!(
-            *after.last().unwrap(),
-            fresh,
-            "a fresh insert after a mixed-key restore sorts last, not below the restored blocks"
         );
     }
 

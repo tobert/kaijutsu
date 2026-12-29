@@ -417,7 +417,7 @@ mod tests {
         let principal = PrincipalId::new();
         let context = register_context(&dispatcher, Some("archived-turn"), None, principal);
         let blocks = dispatcher.block_store();
-        blocks.create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, crate::DocKind::Conversation, None).unwrap();
         let anchor = blocks.insert_block_as(context, None, None, kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "seed", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
@@ -441,7 +441,7 @@ mod tests {
         let principal = PrincipalId::new();
         let context = register_context(&dispatcher, Some("bad-cwd"), None, principal);
         let blocks = dispatcher.block_store();
-        blocks.create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, crate::DocKind::Conversation, None).unwrap();
         let anchor = blocks.insert_block_as(context, None, None, kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "seed", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
@@ -472,7 +472,7 @@ mod tests {
         let principal = PrincipalId::new();
         let context = register_context(&dispatcher, Some("dropped-startup"), None, principal);
         let blocks = dispatcher.block_store();
-        blocks.create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, crate::DocKind::Conversation, None).unwrap();
         let input = blocks.insert_block_as(context, None, None, kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "submitted", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
@@ -509,7 +509,7 @@ mod tests {
         let principal = PrincipalId::new();
         let context = register_context(&dispatcher, Some("submit-rc-fault"), None, principal);
         let blocks = dispatcher.block_store();
-        blocks.create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, crate::DocKind::Conversation, None).unwrap();
         let input = blocks.insert_block_as(context, None, None, kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "submitted", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
@@ -559,7 +559,7 @@ mod tests {
             &dispatcher, Some("held-turn-permit"), Some(root), principal, &["model"],
         );
         let blocks = dispatcher.block_store();
-        blocks.create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, crate::DocKind::Conversation, None).unwrap();
         let input = blocks.insert_block_as(context, None, None, kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "hello", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();
@@ -631,7 +631,7 @@ mod tests {
             &dispatcher, Some("followup-at-cap"), Some(root), principal, &["model"],
         );
         let blocks = dispatcher.block_store();
-        blocks.create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, crate::DocKind::Conversation, None).unwrap();
         let preamble = blocks.insert_block_as(context, None, None, kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "preamble", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain, Some(principal)).unwrap();

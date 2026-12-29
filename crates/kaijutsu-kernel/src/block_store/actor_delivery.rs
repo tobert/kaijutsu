@@ -10,7 +10,7 @@ impl BlockStore {
     /// Atomically commit a dormant actor wake alongside every queued inbox
     /// assignment in one SQLite transaction.
     ///
-    /// Each queued letter receives its own monotonic oplog sequence number
+    /// Each queued letter receives its own monotonic sequence number
     /// (`base_seq + idx`), so multiple letters from distinct actors sharing the
     /// same performer never collide on `drift_deliveries(context_id, sender,
     /// delivery_seq)` and subsequent ordinary drifts strictly follow them.
@@ -71,7 +71,6 @@ impl BlockStore {
             events.append(&mut block_events);
         }
         let doc_version = entry.version();
-        let write_rows = self.block_rows_wanted();
         let doc_ref = &entry.doc;
         let prepared_ref = &prepared;
         let receipts_ref = &receipts;
@@ -80,9 +79,7 @@ impl BlockStore {
             &db_guard,
             Box::new(move |db| {
                 for (_, payload) in prepared_ref {
-                    if write_rows {
-                        db.apply_block_rows(next, payload, doc_ref, doc_version)?;
-                    }
+                    db.apply_block_rows(next, payload, doc_ref, doc_version)?;
                 }
                 after_ops(db, receipts_ref)
             }),

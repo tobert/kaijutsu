@@ -100,7 +100,7 @@ impl Rig {
             (owner, performer, console)
         };
         if !server.documents.contains(console) {
-            let _ = server.documents.create_document(console, kaijutsu_kernel::DocumentKind::Conversation, None);
+            let _ = server.documents.create_document(console, kaijutsu_kernel::DocKind::Conversation, None);
         }
         server.kernel.drift().write().register(console, Some("console"), None, owner).ok();
         Rig {

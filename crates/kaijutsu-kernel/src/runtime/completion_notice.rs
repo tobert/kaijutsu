@@ -381,7 +381,7 @@ mod tests {
         let actor = PrincipalId::new();
         let context = register_context(&dispatcher, Some("completion-live"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
         let receipt = super::super::tool_command::create_operation(kernel, &call, "never run", None).unwrap();
         let source = Source::Shell(receipt.operation_id);
@@ -408,7 +408,7 @@ mod tests {
         let actor = PrincipalId::new();
         let context = register_context(&d, Some("wake-busy"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
         let receipt = super::super::tool_command::create_background_operation(kernel, &call, "echo command-canary", true).unwrap();
         let source = Source::Shell(receipt.operation_id.clone());
@@ -443,7 +443,7 @@ mod tests {
         let actor = PrincipalId::new();
         let context = register_context(&dispatcher, Some("completion-backlog"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
         let mut keys = Vec::new();
         for _ in 0..6 {
@@ -470,7 +470,7 @@ mod tests {
         let context = register_context(&dispatcher, Some("changed-notice-recipient"), None, actor);
         // The notice names `actor`; the context is performed by someone else.
         kernel.kernel_db().lock().assign_test_review(context, Some(PrincipalId::new()), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
         let receipt = super::super::tool_command::create_operation(kernel, &call, "never run", None).unwrap();
         let source = Source::Shell(receipt.operation_id.clone());
@@ -492,7 +492,7 @@ mod tests {
         let actor = PrincipalId::new();
         let context = register_context(&dispatcher, Some("undelivered-completion"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let now = kaijutsu_types::now_millis() as i64;
         let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
         kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap();
@@ -527,7 +527,7 @@ mod tests {
         let actor = PrincipalId::new();
         let context = register_context(&dispatcher, Some("interrupted-continuation"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let now = kaijutsu_types::now_millis() as i64;
         let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
         kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap();
@@ -559,7 +559,7 @@ mod tests {
             let actor = PrincipalId::new();
             let context = register_context(&dispatcher, Some("notice-recovery"), None, actor);
             kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let now = kaijutsu_types::now_millis() as i64;
             let epoch = kernel.kernel_db().lock().begin_continuation(context, now).unwrap().epoch;
             kernel.kernel_db().lock().record_continuation_request(context, epoch, now).unwrap();
@@ -608,7 +608,7 @@ mod tests {
         let actor = PrincipalId::new();
         let context = register_context(&dispatcher, Some("interrupted-notice"), None, actor);
         kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-        kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+        kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
         let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
         let receipt = super::super::tool_command::create_operation(kernel, &call, "never execute after restart", None).unwrap();
         let source = Source::Shell(receipt.operation_id.clone());
@@ -642,7 +642,7 @@ mod tests {
             let actor = PrincipalId::new();
             let context = register_context(&dispatcher, Some("wake-recovery"), None, actor);
             kernel.kernel_db().lock().assign_test_review(context, Some(actor), Some(PrincipalId::new())).unwrap();
-            kernel.blocks().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
+            kernel.blocks().create_document(context, crate::DocKind::Conversation, None).unwrap();
             let call = crate::mcp::CallContext::new(actor, context, kaijutsu_types::SessionId::new(), kernel.id());
             let receipt = super::super::tool_command::create_background_operation_with(
                 kernel, &call, "echo recovery-canary", wake).unwrap();

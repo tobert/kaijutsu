@@ -1280,7 +1280,7 @@ mod tests {
         use crate::vfs::VfsOps;
         let d = test_dispatcher_rc().await;
         let ctx = register_context(&d, Some("guardian-no-rules"), None, PrincipalId::new());
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
         d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
         d.kernel().vfs().write_all(std::path::Path::new("/work/AGENTS.md"), b"WORKSPACE-RULE\n").await.unwrap();
         d.kernel().kernel_db().lock()
@@ -1346,7 +1346,7 @@ mod tests {
             db.set_character_root_ctx(owner, Some(console)).unwrap();
         }
         let blocks = d.block_store();
-        blocks.create_document(console, crate::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(console, crate::DocKind::Conversation, None).unwrap();
         blocks.insert_block_as(console, None, None, Role::User, BlockKind::Text, ORDINARY, Status::Done, ContentType::Plain, Some(owner)).unwrap();
         let sender = PrincipalId::new();
         let held = |text: &str| blocks.insert_held_drift_block_as(
@@ -1583,7 +1583,7 @@ mod tests {
         use crate::vfs::VfsOps;
         let d = test_dispatcher_rc().await;
         let ctx = register_context(&d, Some("profile-override"), None, PrincipalId::new());
-        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
 
         let shared_path = kaijutsu_types::paths::config_path(&profile_path("coder"));
         let named_path = kaijutsu_types::paths::config_path(&profile_path("gemini-coder"));
@@ -1640,7 +1640,7 @@ mod tests {
             db.set_context_env(old, "ROTATED_FROM", &oldest.to_hex()).unwrap();
             db.set_context_env(oldest, "ROTATED_FROM", &theirs.to_hex()).unwrap();
         }
-        d.block_store().create_document(worker, crate::DocumentKind::Conversation, None).unwrap();
+        d.block_store().create_document(worker, crate::DocKind::Conversation, None).unwrap();
         for (source, text) in [(oldest, "from-first"), (old, "from-second"), (sibling, "from-side"), (theirs, "from-theirs")] {
             d.block_store()
                 .insert_drift_block_as(worker, None, None, text, source, None, DriftKind::Push, Some(lead))

@@ -281,7 +281,7 @@ mod tests {
         let context_id = ContextId::new();
         assert!(read_system_prompt_sections(&documents, context_id).is_err(),
             "a failed read must not become an empty instruction set");
-        documents.create_document(context_id, crate::DocumentKind::Conversation, None).unwrap();
+        documents.create_document(context_id, crate::DocKind::Conversation, None).unwrap();
         assert!(read_system_prompt_sections(&documents, context_id).unwrap().is_empty(),
             "an existing context can deliberately have no instruction sections");
     }
@@ -290,7 +290,7 @@ mod tests {
     fn system_prompt_read_observes_instruction_edits_and_exclusions() {
         let documents = crate::block_store::BlockStore::new(PrincipalId::new());
         let context_id = ContextId::new();
-        documents.create_document(context_id, crate::DocumentKind::Conversation, None).unwrap();
+        documents.create_document(context_id, crate::DocKind::Conversation, None).unwrap();
         let id = documents.insert_block(context_id, None, None, Role::System,
             BlockKind::Text, "first", Status::Done, kaijutsu_types::ContentType::Plain).unwrap();
         assert_eq!(read_system_prompt_sections(&documents, context_id).unwrap(), vec!["first"]);

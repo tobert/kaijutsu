@@ -181,7 +181,7 @@ mod tests {
         let kernel = Arc::new(crate::Kernel::new_ephemeral("result-review").await);
         let context = ContextId::new();
         let blocks = kernel.blocks();
-        blocks.create_document(context, crate::block_store::DocumentKind::Conversation, None).unwrap();
+        blocks.create_document(context, crate::DocKind::Conversation, None).unwrap();
         let actor = PrincipalId::system();
         let operation = if authored {
             let command = blocks.insert_tool_call(context, None, None, "shell_write", serde_json::json!({}), None).unwrap();
