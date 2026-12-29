@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -157,7 +158,7 @@ def prepare(stage, data, rc, context, console, clients, migrate_as=None, previou
                   context=context, console=probe(stage, context, console, None, before), before_client=before,
                   hold='deploy-' + secrets.token_hex(16))
     if migrate_as:
-        record.update(migrate_as=migrate_as, schemas_after=migrated_schemas(stage, data, migrate_as, record['schemas']))
+        record.update(migrate_as=migrate_as, schemas_after=migrated_schemas(stage, data, rc, migrate_as, record['schemas']))
     require(image == running_image(), 'service restarted during preparation')
     manifest = stage / 'deployment.json'
     with manifest.open('x') as out:
@@ -170,7 +171,7 @@ def prepare(stage, data, rc, context, console, clients, migrate_as=None, previou
 ISOLATE = ('unshare', '-rn')
 
 
-def migrated_schemas(stage, data, root, expected, *, isolate=None):
+def migrated_schemas(stage, data, rc, root, expected, *, isolate=None):
     if isolate is None:
         isolate = ISOLATE
     # A candidate that migrates changes the schema the after and release
@@ -184,6 +185,12 @@ def migrated_schemas(stage, data, root, expected, *, isolate=None):
         copy = home / 'data/kaijutsu'
         for path in (copy / 'kernel', home / 'config', home / 'config-root', home / 'state', home / 'cache', home / 'run'):
             path.mkdir(parents=True, mode=0o700)
+        # The kj verb needs the root's grants. No other config is copied, so
+        # the probe starts no MCP servers.
+        grants = home / 'config-root/rc' / root / 'authority.toml'
+        grants.parent.mkdir(parents=True, mode=0o700)
+        if (rc / root / 'authority.toml').is_file():
+            shutil.copyfile(rc / root / 'authority.toml', grants)
         for source, target in ((data / 'kernel/kernel.db', copy / 'kernel/kernel.db'), (data / 'auth.db', copy / 'auth.db')):
             with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as live, \
                     closing(sqlite3.connect(target)) as out:

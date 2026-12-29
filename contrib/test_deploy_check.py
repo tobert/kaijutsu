@@ -47,7 +47,7 @@ migrate() {{
 if [ "$1" = --config-root ]; then
   # The migration probe: an isolated environment and a copy of the databases.
   test "$3 $4 $5 $6 $7 $8" = "kj --as console -- system status"
-  test -z "$(ls -A "$2")"
+  test "$(cd "$2" && find . ! -type d)" = ./rc/console/authority.toml
   isolated
   migrate kernel/kernel.db kernel_migrations applied
   exit 0
@@ -66,6 +66,8 @@ echo new > "$4/new"
 """)
         self.server.chmod(0o755)
         (self.rc / 'stance').write_text('local')
+        (self.rc / 'console').mkdir()
+        (self.rc / 'console/authority.toml').write_text('version = 1')
         (self.stage / 'COMMIT').write_text('b' * 40 + '\n')
         (self.stage / 'kjc').write_text(f"""#!{sys.executable}
 import json, pathlib, sys
@@ -415,7 +417,7 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
 
     def test_platform_isolation_wraps_both_probes(self):
         with patch.object(check.subprocess, 'run') as run:
-            check.migrated_schemas(self.stage, self.data, 'console', check.schemas(self.data), isolate=('sandbox', '-n'))
+            check.migrated_schemas(self.stage, self.data, self.rc, 'console', check.schemas(self.data), isolate=('sandbox', '-n'))
         self.assertEqual([call.args[0][:2] for call in run.call_args_list], [['sandbox', '-n']] * 2)
 
     def test_the_probe_runs_in_a_private_network_namespace(self):
@@ -443,7 +445,7 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         recorded = check.schemas(self.data)
         self.migrate_live()
         with self.assertRaisesRegex(RuntimeError, 'copying'):
-            check.migrated_schemas(self.stage, self.data, 'console', recorded)
+            check.migrated_schemas(self.stage, self.data, self.rc, 'console', recorded)
 
     def test_a_failed_migration_probe_fails_prepare(self):
         self.enterContext(patch.object(check, 'ISOLATE', ()))

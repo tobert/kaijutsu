@@ -127,7 +127,7 @@ def cutover(stage, home, context, console, migrate_as, deploy):
     check.authority_check(server, data / 'kernel', rc)
     live = identity(None)
     changes = check.rc_changes(server, rc)
-    expected = check.migrated_schemas(stage, data, migrate_as, before, isolate=SANDBOX) if migrate_as else before
+    expected = check.migrated_schemas(stage, data, rc, migrate_as, before, isolate=SANDBOX) if migrate_as else before
     plan = dict(revision=(stage / 'COMMIT').read_text().strip(), files=files, previous=previous,
                 schemas=before, schemas_after=expected, rc=changes)
     print(json.dumps(plan, indent=2))
