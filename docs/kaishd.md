@@ -87,6 +87,14 @@ see [rings.md](rings.md)):
   `auth.db`, `host_key`, `config-writes.toml`, `mcp.toml`, and
   `rc/*/authority.toml`). Startup also probes workspace writability for
   `--profile exec`.
+- A daemon may share the kernel's account when its operator accepts that
+  commands can then read and write kernel state. Run it as a user unit with
+  `Delegate=cpu io memory pids` and `--confinement required`, and omit the
+  guarded-path options: the UID and readability checks run only for the paths
+  they name.
+- Commands get the workspace root as `HOME`. A toolchain kept in the account's
+  real home needs its location in the context's variables, for example
+  `--env RUSTUP_HOME='<path>' --env CARGO_HOME='<path>'` on `kj context create`.
 - Once `CgroupV2` is active, any per-command `cgroup.procs` write failure fails
   that launch loudly rather than running unconfined.
 - `service/` vs. `exec/` stats and PSI stall percentages surface in
