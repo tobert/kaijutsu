@@ -59,8 +59,38 @@ may open no other subsystem:
     (CAS on `attach_id`) and old in-flight ops become `Unknown` (`StreamClosed`);
     live old peer refuses the newcomer loudly (no split-brain).
 - **Fail fast:** Fixed `max_concurrent_ops` returns `Rejected(Busy)`. File
-  operations use typed anchored RPCs over Linux `openat2`
-  (`ResolveFlags::BENEATH | NO_SYMLINKS | NO_XDEV`).
+  operations use typed anchored RPCs over the mount table below.
+
+## Mounts
+
+The daemon shows a context a table of host directories, each at its own path
+with links resolved:
+
+| Option | Access |
+|---|---|
+| `--root '<dir>'` | Read-write. Commands start here and `cd` stays here |
+| `--rw '<dir>'` | Read-write |
+| `--ro '<dir>'` | Read-only |
+| `--hide '<path>'` | Refused, for a file or directory inside a mount |
+
+- The longest mount covering a path decides. A path no mount covers does not
+  exist. A hidden path keeps its name in listings. With `--root` alone, only the workspace is visible.
+- Shell commands and the typed file calls share the table (`mounts.rs`, on
+  kaish's `VfsRouter`). `--profile read-only` and read-only calls make every
+  mount read-only.
+- Each mount opens files with Linux `openat2`
+  (`BENEATH | NO_SYMLINKS | NO_XDEV`). A read follows a symlink by looking its
+  target up in the table again. A write through a symlink is refused.
+- A mount covers one filesystem. `--ro /` shows neither `/proc` nor a separately
+  mounted `/home`. Mount the parts of a home that a context needs instead of
+  the whole home with a list of secrets to hide.
+- A directory that holds a mount cannot be moved or deleted. There is no trash:
+  it would move files by host path, around the table.
+- Startup refuses a mount that shows a guarded path unless `--hide` covers it.
+- **Mounts govern kaish, not the programs it starts.** `cargo` or `python` under
+  `--profile exec` sees what the daemon's account can see. The built-in
+  read-only `git` reads a repository directly, so `--hide` does not cover a
+  file committed to, or tracked in, a visible repository.
 
 ## Process confinement (`kaijutsu-confinement`)
 

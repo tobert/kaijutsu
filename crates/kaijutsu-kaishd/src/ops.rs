@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::audit::Audit;
 use crate::backend::execute_kaish;
-use crate::workspace::Workspace;
+use crate::mounts::Workspace;
 
 const MAX_FINISHED_CACHE: usize = 64;
 
@@ -176,17 +176,17 @@ impl OpTable {
         StartOutcome::Running(done_rx)
     }
 
-    pub(crate) fn file_read(&self, req: &FileReadRequest) -> FileReadReply {
+    pub(crate) async fn file_read(&self, req: &FileReadRequest) -> FileReadReply {
         if req.workspace != self.workspace_label || req.generation != self.generation {
             return FileReadReply::Rejected(Reject {
                 reason: RejectReason::WorkspaceMismatch,
                 message: "workspace or generation mismatch".into(),
             });
         }
-        self.workspace.file_read_hashline(req)
+        self.workspace.file_read_hashline(req).await
     }
 
-    pub(crate) fn file_edit(&self, req: &FileEditRequest) -> FileEditReply {
+    pub(crate) async fn file_edit(&self, req: &FileEditRequest) -> FileEditReply {
         if req.workspace != self.workspace_label || req.generation != self.generation {
             return FileEditReply::Rejected(Reject {
                 reason: RejectReason::WorkspaceMismatch,
@@ -199,10 +199,10 @@ impl OpTable {
                 message: "file_edit is refused on a read-only workspace provider".into(),
             });
         }
-        self.workspace.file_edit_confined(req)
+        self.workspace.file_edit_confined(req).await
     }
 
-    pub(crate) fn file_write(&self, req: &FileWriteRequest) -> FileWriteReply {
+    pub(crate) async fn file_write(&self, req: &FileWriteRequest) -> FileWriteReply {
         if req.workspace != self.workspace_label || req.generation != self.generation {
             return FileWriteReply::Rejected(Reject {
                 reason: RejectReason::WorkspaceMismatch,
@@ -215,17 +215,17 @@ impl OpTable {
                 message: "file_write is refused on a read-only workspace provider".into(),
             });
         }
-        self.workspace.file_write_confined(req)
+        self.workspace.file_write_confined(req).await
     }
 
-    pub(crate) fn read_artifact(&self, req: &ReadArtifactRequest) -> ReadArtifactReply {
+    pub(crate) async fn read_artifact(&self, req: &ReadArtifactRequest) -> ReadArtifactReply {
         if req.workspace != self.workspace_label || req.generation != self.generation {
             return ReadArtifactReply::Rejected(Reject {
                 reason: RejectReason::WorkspaceMismatch,
                 message: "workspace or generation mismatch".into(),
             });
         }
-        self.workspace.read_artifact_chunk(req)
+        self.workspace.read_artifact_chunk(req).await
     }
 
     fn finish(

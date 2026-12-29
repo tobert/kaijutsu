@@ -146,9 +146,11 @@ impl kaishd_provider::Server for KaishdProviderImpl {
             Ok(r) => r,
             Err(e) => return Promise::err(e),
         };
-        let reply = self.ops.file_read(&req);
-        write_file_read_reply(results.get().init_res(), &reply);
-        Promise::ok(())
+        Promise::from_future(async move {
+            let reply = self.ops.file_read(&req).await;
+            write_file_read_reply(results.get().init_res(), &reply);
+            Ok(())
+        })
     }
 
     fn file_edit(
@@ -164,9 +166,11 @@ impl kaishd_provider::Server for KaishdProviderImpl {
             Ok(r) => r,
             Err(e) => return Promise::err(e),
         };
-        let reply = self.ops.file_edit(&req);
-        write_file_edit_reply(results.get().init_res(), &reply);
-        Promise::ok(())
+        Promise::from_future(async move {
+            let reply = self.ops.file_edit(&req).await;
+            write_file_edit_reply(results.get().init_res(), &reply);
+            Ok(())
+        })
     }
 
     fn file_write(
@@ -182,9 +186,11 @@ impl kaishd_provider::Server for KaishdProviderImpl {
             Ok(r) => r,
             Err(e) => return Promise::err(e),
         };
-        let reply = self.ops.file_write(&req);
-        write_file_write_reply(results.get().init_res(), &reply);
-        Promise::ok(())
+        Promise::from_future(async move {
+            let reply = self.ops.file_write(&req).await;
+            write_file_write_reply(results.get().init_res(), &reply);
+            Ok(())
+        })
     }
 
     fn read_artifact(
@@ -200,9 +206,11 @@ impl kaishd_provider::Server for KaishdProviderImpl {
             Ok(r) => r,
             Err(e) => return Promise::err(e),
         };
-        let reply = self.ops.read_artifact(&req);
-        write_read_artifact_reply(results.get().init_res(), &reply);
-        Promise::ok(())
+        Promise::from_future(async move {
+            let reply = self.ops.read_artifact(&req).await;
+            write_read_artifact_reply(results.get().init_res(), &reply);
+            Ok(())
+        })
     }
 }
 

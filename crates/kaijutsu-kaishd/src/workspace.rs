@@ -1,120 +1,47 @@
-//! Linux `openat2(BENEATH | NO_SYMLINKS | NO_XDEV)` workspace confinement.
-//!
-//! All filesystem reads, stats, listings, writes, and typed anchored file edits
-//! resolve strictly beneath the opened workspace root dirfd so symlink swaps,
-//! `..` escapes, and mount crossings fail closed at the OS boundary.
+//! `Tree`: one directory confined with Linux `openat2(BENEATH | NO_SYMLINKS |
+//! NO_XDEV)`, so symlink swaps, `..` escapes and mount crossings fail closed at
+//! the OS boundary. Also the kernel's typed file calls, which reach the trees
+//! through the mount table (`mounts.rs`).
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Result, bail, ensure};
 use kaish_kernel::vfs::DirEntry;
+use kaish_kernel::{BackendError, KernelBackend, WriteMode};
 use kaijutsu_types::kaishd::{
     FileEditMode, FileEditOutcome, FileEditReply, FileEditRequest, FileReadOutcome, FileReadReply,
     FileReadRequest, FileWriteOutcome, FileWriteReply, FileWriteRequest, MAX_ARTIFACT_CHUNK_BYTES,
     ReadArtifactOutcome, ReadArtifactReply, ReadArtifactRequest, Reject, RejectReason,
-    fnv1a_line_hash, normalize_rel_cwd,
+    fnv1a_line_hash,
 };
+
+use crate::mounts::Workspace;
 
 pub(crate) const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_READ_LINES: usize = 2000;
 
-pub(crate) struct Workspace {
+/// One directory opened as a dirfd. Every operation resolves strictly beneath
+/// it, on its own filesystem, without following a symlink.
+pub(crate) struct Tree {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     root: File,
     path: PathBuf,
-    pub(crate) deny_git: bool,
+    /// A file with a second link is refused where writes are allowed: the
+    /// other name may lie outside the tree.
+    single_link: bool,
 }
 
-impl Workspace {
-    pub(crate) fn open(path: &Path, deny_git: bool) -> Result<Self> {
-        let path = path.canonicalize()?;
-        let root = Self::directory(&path)?;
-        Ok(Self {
-            root,
-            path,
-            deny_git,
-        })
+impl Tree {
+    /// `path` must be canonical.
+    pub(crate) fn open(path: &Path, single_link: bool) -> io::Result<Self> {
+        Ok(Self { root: Self::directory(path)?, path: path.to_path_buf(), single_link })
     }
 
-    pub(crate) fn root_path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
-    }
-
-    /// Map a kaish VFS path onto a normalized workspace-relative path (`""` for root).
-    /// Returns `Err` if the path escapes the workspace root.
-    pub(crate) fn resolve_to_rel(&self, path: &Path) -> Result<String, String> {
-        let mut stack: Vec<String> = Vec::new();
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.path.join(path)
-        };
-        for comp in abs.components() {
-            match comp {
-                Component::RootDir => stack.clear(),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    stack.pop();
-                }
-                Component::Normal(s) => {
-                    let text = s
-                        .to_str()
-                        .ok_or_else(|| "non-UTF-8 path component".to_string())?;
-                    if text.contains('\0') {
-                        return Err("NUL byte in path".into());
-                    }
-                    stack.push(text.to_string());
-                }
-                Component::Prefix(_) => return Err("unsupported path prefix".into()),
-            }
-        }
-
-        let root_parts: Vec<String> = self
-            .path
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => s.to_str().map(|t| t.to_string()),
-                _ => None,
-            })
-            .collect();
-
-        if stack.len() < root_parts.len() || stack[..root_parts.len()] != root_parts[..] {
-            return Err(format!(
-                "path '{}' is outside workspace root '{}'",
-                path.display(),
-                self.path.display()
-            ));
-        }
-
-        Ok(stack[root_parts.len()..].join("/"))
-    }
-
-    /// Resolve a user-supplied path (relative to workspace-relative `cwd`, or
-    /// workspace-absolute) to a normalized workspace-relative path.
-    pub(crate) fn resolve_user_path(&self, rel_cwd: &str, raw_path: &str) -> Result<String, String> {
-        let base_rel = normalize_rel_cwd(rel_cwd)?;
-        let candidate = Path::new(raw_path);
-        let joined = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else if base_rel.is_empty() {
-            self.path.join(candidate)
-        } else {
-            self.path.join(&base_rel).join(candidate)
-        };
-        self.resolve_to_rel(&joined)
-    }
-
-    /// Join a validated workspace-relative path onto `self.path` for display / kaish cwd.
-    pub(crate) fn rel_to_abs(&self, rel: &str) -> Result<PathBuf, String> {
-        let norm = normalize_rel_cwd(rel)?;
-        if norm.is_empty() {
-            Ok(self.path.clone())
-        } else {
-            Ok(self.path.join(norm))
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -155,7 +82,7 @@ impl Workspace {
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )?);
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 {
+        if !meta.is_file() || (self.single_link && meta.nlink() != 1) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "expected a regular file with one link",
@@ -169,18 +96,40 @@ impl Workspace {
         Err(io::Error::other("workspace confinement unavailable"))
     }
 
-    pub(crate) fn read_bytes(&self, rel: &str, limit: usize) -> io::Result<Vec<u8>> {
-        let cap = limit.min(MAX_READ_BYTES);
+    /// Read `len` bytes from `offset`, or to the end. At most `MAX_READ_BYTES`.
+    pub(crate) fn read_span(&self, rel: &str, offset: u64, len: Option<u64>) -> io::Result<Vec<u8>> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = self.open_file_ro(rel)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let cap = MAX_READ_BYTES as u64;
         let mut buf = Vec::new();
-        self.open_file_ro(rel)?
-            .take((cap as u64) + 1)
-            .read_to_end(&mut buf)?;
-        if buf.len() > cap {
-            return Err(io::Error::other(format!(
-                "file exceeds read limit ({cap} bytes)"
-            )));
+        file.take(len.unwrap_or(cap + 1).min(cap + 1)).read_to_end(&mut buf)?;
+        if buf.len() > MAX_READ_BYTES {
+            return Err(io::Error::other(format!("read exceeds the limit of {MAX_READ_BYTES} bytes")));
         }
         Ok(buf)
+    }
+
+    pub(crate) fn set_modified(&self, rel: &str, mtime: std::time::SystemTime) -> io::Result<()> {
+        let file = match self.stat_rel(rel)? {
+            entry if entry.is_dir() => self.open_dir_ro(rel)?,
+            _ => self.open_file_ro(rel)?,
+        };
+        file.set_modified(mtime)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_link_rel(&self, rel: &str) -> io::Result<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let (parent, name) = split_parent(rel)?;
+        let dir = self.open_dir_ro(&parent)?;
+        let target = rustix::fs::readlinkat(&dir, name, Vec::new())?;
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(target.into_bytes())))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn read_link_rel(&self, _: &str) -> io::Result<PathBuf> {
+        Err(io::Error::other("workspace confinement unavailable"))
     }
 
     /// Confined write strictly beneath `self.root` via `openat2(BENEATH | NO_SYMLINKS | NO_XDEV)`.
@@ -208,9 +157,10 @@ impl Workspace {
         {
             self.mkdir_all_confined(&parent.to_string_lossy())?;
         }
+        // `NONBLOCK`, or opening a FIFO waits for a reader.
         // Omit `OFlags::TRUNC` at open time so we can verify `is_file() && nlink() == 1`
         // on the opened descriptor before destroying existing bytes.
-        let mut flags = OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::CREATE;
+        let mut flags = OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::CREATE | OFlags::NONBLOCK;
         if create_new {
             flags |= OFlags::EXCL;
         } else if append {
@@ -280,7 +230,7 @@ impl Workspace {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn remove_confined(&self, rel: &str, recursive: bool) -> io::Result<()> {
+    pub(crate) fn remove_confined(&self, rel: &str) -> io::Result<()> {
         use rustix::fs::{AtFlags, unlinkat};
 
         if rel.is_empty() {
@@ -293,12 +243,6 @@ impl Workspace {
         let (parent_rel, name) = split_parent(rel)?;
         let parent_dir = self.open_dir_ro(&parent_rel)?;
         if entry.is_dir() {
-            if recursive {
-                for child in self.list_rel(rel)? {
-                    let child_rel = format!("{rel}/{}", child.name);
-                    self.remove_confined(&child_rel, true)?;
-                }
-            }
             unlinkat(&parent_dir, name, AtFlags::REMOVEDIR)?;
         } else {
             unlinkat(&parent_dir, name, AtFlags::empty())?;
@@ -307,7 +251,7 @@ impl Workspace {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn remove_confined(&self, _: &str, _: bool) -> io::Result<()> {
+    pub(crate) fn remove_confined(&self, _: &str) -> io::Result<()> {
         Err(io::Error::other("workspace confinement unavailable"))
     }
 
@@ -438,13 +382,24 @@ impl Workspace {
     pub(crate) fn list_rel(&self, _: &str) -> io::Result<Vec<DirEntry>> {
         Err(io::Error::other("workspace confinement unavailable"))
     }
+}
+
+impl Workspace {
+    async fn read_text(&self, abs: &Path) -> Result<String, BackendError> {
+        let bytes = self.backend(false).read(abs, None).await?;
+        String::from_utf8(bytes).map_err(|_| BackendError::InvalidOperation("non-UTF-8".into()))
+    }
+
+    async fn write_file(&self, abs: &Path, content: &[u8]) -> Result<(), BackendError> {
+        self.backend(false).write(abs, content, WriteMode::Overwrite).await
+    }
 
     // ── Typed host-local file operations ────────────────────────────
 
     /// Read a confined UTF-8 file with `N:hash→ line` anchors matching `FileToolsServer::read`.
-    pub(crate) fn file_read_hashline(&self, req: &FileReadRequest) -> FileReadReply {
-        let rel = match self.resolve_user_path(&req.cwd, &req.path) {
-            Ok(r) if !r.is_empty() => r,
+    pub(crate) async fn file_read_hashline(&self, req: &FileReadRequest) -> FileReadReply {
+        let abs = match self.resolve_user_path(&req.cwd, &req.path) {
+            Ok(p) if p != self.root_path() => p,
             Ok(_) => {
                 return FileReadReply::Rejected(Reject {
                     reason: RejectReason::InvalidCwd,
@@ -458,7 +413,8 @@ impl Workspace {
                 });
             }
         };
-        let bytes = match self.read_bytes(&rel, MAX_READ_BYTES) {
+        let rel = self.shown(&abs);
+        let bytes = match self.backend(false).read(&abs, None).await {
             Ok(b) => b,
             Err(e) => {
                 return FileReadReply::Rejected(Reject {
@@ -516,11 +472,11 @@ impl Workspace {
         })
     }
 
-    /// Anchored or substring edit strictly confined beneath `self.root`.
+    /// Anchored or substring edit of a file in a writable mount.
     /// Rejects stale hashline anchors with `RejectReason::StaleAnchor`.
-    pub(crate) fn file_edit_confined(&self, req: &FileEditRequest) -> FileEditReply {
-        let rel = match self.resolve_user_path(&req.cwd, &req.path) {
-            Ok(r) if !r.is_empty() => r,
+    pub(crate) async fn file_edit_confined(&self, req: &FileEditRequest) -> FileEditReply {
+        let abs = match self.resolve_user_path(&req.cwd, &req.path) {
+            Ok(p) if p != self.root_path() => p,
             Ok(_) => {
                 return FileEditReply::Rejected(Reject {
                     reason: RejectReason::InvalidCwd,
@@ -534,6 +490,7 @@ impl Workspace {
                 });
             }
         };
+        let rel = self.shown(&abs);
 
         match &req.mode {
             FileEditMode::OldString {
@@ -542,7 +499,7 @@ impl Workspace {
             } => {
                 if old_string.is_empty() {
                     // Create new or populate empty file.
-                    if let Ok(existing) = self.read_bytes(&rel, MAX_READ_BYTES)
+                    if let Ok(existing) = self.backend(false).read(&abs, None).await
                         && !existing.is_empty()
                     {
                         return FileEditReply::Rejected(Reject {
@@ -551,7 +508,7 @@ impl Workspace {
                         });
                     }
                     if let Err(e) =
-                        self.write_bytes_confined(&rel, req.new_string.as_bytes(), false, false)
+                        self.write_file(&abs, req.new_string.as_bytes()).await
                     {
                         return FileEditReply::Rejected(Reject {
                             reason: RejectReason::PolicyDenied,
@@ -564,9 +521,7 @@ impl Workspace {
                         lines_changed: req.new_string.lines().count() as u32,
                     });
                 }
-                let text = match self
-                    .read_bytes(&rel, MAX_READ_BYTES)
-                    .and_then(|b| String::from_utf8(b).map_err(|_| io::Error::other("non-UTF-8")))
+                let text = match self.read_text(&abs).await
                 {
                     Ok(s) => s,
                     Err(e) => {
@@ -596,7 +551,7 @@ impl Workspace {
                 } else {
                     text.replacen(old_string.as_str(), &req.new_string, 1)
                 };
-                if let Err(e) = self.write_bytes_confined(&rel, updated.as_bytes(), false, false) {
+                if let Err(e) = self.write_file(&abs, updated.as_bytes()).await {
                     return FileEditReply::Rejected(Reject {
                         reason: RejectReason::PolicyDenied,
                         message: format!("write '{rel}': {e}"),
@@ -609,9 +564,7 @@ impl Workspace {
                 })
             }
             FileEditMode::Anchor { anchor } => {
-                let text = match self
-                    .read_bytes(&rel, MAX_READ_BYTES)
-                    .and_then(|b| String::from_utf8(b).map_err(|_| io::Error::other("non-UTF-8")))
+                let text = match self.read_text(&abs).await
                 {
                     Ok(s) => s,
                     Err(e) => {
@@ -670,7 +623,7 @@ impl Workspace {
                 if trailing_newline && !updated.is_empty() {
                     updated.push('\n');
                 }
-                if let Err(e) = self.write_bytes_confined(&rel, updated.as_bytes(), false, false) {
+                if let Err(e) = self.write_file(&abs, updated.as_bytes()).await {
                     return FileEditReply::Rejected(Reject {
                         reason: RejectReason::PolicyDenied,
                         message: format!("write '{rel}': {e}"),
@@ -686,9 +639,9 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn file_write_confined(&self, req: &FileWriteRequest) -> FileWriteReply {
-        let rel = match self.resolve_user_path(&req.cwd, &req.path) {
-            Ok(r) if !r.is_empty() => r,
+    pub(crate) async fn file_write_confined(&self, req: &FileWriteRequest) -> FileWriteReply {
+        let abs = match self.resolve_user_path(&req.cwd, &req.path) {
+            Ok(p) if p != self.root_path() => p,
             Ok(_) => {
                 return FileWriteReply::Rejected(Reject {
                     reason: RejectReason::InvalidCwd,
@@ -702,7 +655,8 @@ impl Workspace {
                 });
             }
         };
-        if let Err(e) = self.write_bytes_confined(&rel, &req.content, false, false) {
+        let rel = self.shown(&abs);
+        if let Err(e) = self.write_file(&abs, &req.content).await {
             return FileWriteReply::Rejected(Reject {
                 reason: RejectReason::PolicyDenied,
                 message: format!("write '{rel}': {e}"),
@@ -714,13 +668,10 @@ impl Workspace {
         })
     }
 
-    /// Bounded chunked read of a regular single-link workspace file for CAS
-    /// artifact staging (strictly confined via `openat2`).
-    pub(crate) fn read_artifact_chunk(&self, req: &ReadArtifactRequest) -> ReadArtifactReply {
-        use std::io::{Seek, SeekFrom};
-
-        let rel = match self.resolve_user_path(&req.cwd, &req.path) {
-            Ok(r) if !r.is_empty() => r,
+    /// Bounded chunked read of a regular file, for CAS artifact staging.
+    pub(crate) async fn read_artifact_chunk(&self, req: &ReadArtifactRequest) -> ReadArtifactReply {
+        let abs = match self.resolve_user_path(&req.cwd, &req.path) {
+            Ok(p) if p != self.root_path() => p,
             Ok(_) => {
                 return ReadArtifactReply::Rejected(Reject {
                     reason: RejectReason::InvalidCwd,
@@ -734,17 +685,10 @@ impl Workspace {
                 });
             }
         };
-        let mut file = match self.open_file_ro(&rel) {
-            Ok(f) => f,
-            Err(e) => {
-                return ReadArtifactReply::Rejected(Reject {
-                    reason: RejectReason::PolicyDenied,
-                    message: format!("open artifact '{rel}': {e}"),
-                });
-            }
-        };
-        let total_bytes = match file.metadata() {
-            Ok(m) => m.len(),
+        let rel = self.shown(&abs);
+        let backend = self.backend(false);
+        let total_bytes = match backend.stat(&abs).await {
+            Ok(entry) => entry.size,
             Err(e) => {
                 return ReadArtifactReply::Rejected(Reject {
                     reason: RejectReason::PolicyDenied,
@@ -761,24 +705,21 @@ impl Workspace {
                 ),
             });
         }
-        if let Err(e) = file.seek(SeekFrom::Start(req.offset)) {
-            return ReadArtifactReply::Rejected(Reject {
-                reason: RejectReason::PolicyDenied,
-                message: format!("seek artifact '{rel}': {e}"),
-            });
-        }
         let max_bytes = if req.max_bytes == 0 {
             MAX_ARTIFACT_CHUNK_BYTES
         } else {
             req.max_bytes.min(MAX_ARTIFACT_CHUNK_BYTES)
         };
-        let mut data = Vec::new();
-        if let Err(e) = file.take(max_bytes as u64).read_to_end(&mut data) {
-            return ReadArtifactReply::Rejected(Reject {
-                reason: RejectReason::PolicyDenied,
-                message: format!("read artifact '{rel}': {e}"),
-            });
-        }
+        let range = kaish_kernel::ReadRange::bytes(req.offset, max_bytes as u64);
+        let data = match backend.read(&abs, Some(range)).await {
+            Ok(data) => data,
+            Err(e) => {
+                return ReadArtifactReply::Rejected(Reject {
+                    reason: RejectReason::PolicyDenied,
+                    message: format!("read artifact '{rel}': {e}"),
+                });
+            }
+        };
         let eof = req.offset.saturating_add(data.len() as u64) >= total_bytes;
         ReadArtifactReply::Ok(ReadArtifactOutcome {
             data,
@@ -789,20 +730,15 @@ impl Workspace {
     }
 
     /// Best-effort confined `.git/HEAD` reader for `RunOutcome.source_head`.
-    pub(crate) fn head_oid(&self) -> Option<String> {
+    pub(crate) async fn head_oid(&self) -> Option<String> {
         if self.deny_git {
             return None;
         }
-        self.read_head_inner().ok()
+        self.read_head_inner().await.ok()
     }
 
-    fn read_utf8(&self, rel: &str, limit: usize) -> Result<String> {
-        let bytes = self.read_bytes(rel, limit)?;
-        Ok(String::from_utf8(bytes)?)
-    }
-
-    fn read_head_inner(&self) -> Result<String> {
-        let head = self.read_utf8(".git/HEAD", 4096)?;
+    async fn read_head_inner(&self) -> Result<String> {
+        let head = self.read_text(&self.absolute(".git/HEAD".as_ref())).await?;
         let Some(name) = head.trim_end().strip_prefix("ref: ") else {
             return oid(head.trim_end());
         };
@@ -817,14 +753,12 @@ impl Workspace {
                 }),
             "unsupported HEAD reference"
         );
-        match self.read_utf8(&format!(".git/{name}"), 128) {
+        match self.read_text(&self.absolute(format!(".git/{name}").as_ref())).await {
             Ok(value) => return oid(value.trim_end()),
-            Err(e)
-                if e.downcast_ref::<io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound) => {}
-            Err(e) => return Err(e),
+            Err(BackendError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
         }
-        let packed = self.read_utf8(".git/packed-refs", 1024 * 1024)?;
+        let packed = self.read_text(&self.absolute(".git/packed-refs".as_ref())).await?;
         for line in packed.lines() {
             if let Some((value, reference)) = line.split_once(' ')
                 && reference == name
@@ -887,8 +821,8 @@ mod write_tests {
         std::fs::write(&target, b"keep-me").unwrap();
         std::fs::hard_link(&target, &link).unwrap();
 
-        let ws = Workspace::open(dir.path(), false).unwrap();
-        let err = ws.write_bytes_confined("link.txt", b"clobbered", false, false).unwrap_err();
+        let tree = Tree::open(&dir.path().canonicalize().unwrap(), true).unwrap();
+        let err = tree.write_bytes_confined("link.txt", b"clobbered", false, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
     }

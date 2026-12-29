@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::execute_kaish;
 use crate::ops::{OpTable, StartOutcome, wait_watch};
-use crate::workspace::Workspace;
+use crate::mounts::{MountSpec, Workspace};
 
 fn make_req(op_id: &str, cwd: &str, program: &str) -> RunKaishRequest {
     RunKaishRequest {
@@ -362,7 +362,7 @@ async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_
         path: "src/hello.rs".into(),
         offset: 1,
         limit: 100,
-    }) else {
+    }).await else {
         panic!("expected file_read Ok");
     };
     let line2_anchor = read1
@@ -391,7 +391,7 @@ async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_
             anchor: line2_anchor,
         },
         new_string: "    println!(\"stale\");".into(),
-    });
+    }).await;
     match stale {
         FileEditReply::Rejected(rej) => assert_eq!(rej.reason, RejectReason::StaleAnchor),
         other => panic!("expected StaleAnchor refusal, got {other:?}"),
@@ -405,7 +405,7 @@ async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_
         path: "src/hello.rs".into(),
         offset: 1,
         limit: 100,
-    }) else {
+    }).await else {
         panic!("expected file_read Ok");
     };
     let fresh_anchor = read2
@@ -426,7 +426,7 @@ async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_
             anchor: fresh_anchor,
         },
         new_string: "    println!(\"updated\");".into(),
-    }) else {
+    }).await else {
         panic!("expected fresh anchored edit to succeed");
     };
     assert!(
@@ -442,7 +442,7 @@ async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_
         cwd: "src".into(),
         path: "new_mod.rs".into(),
         content: b"pub const X: u32 = 7;\n".to_vec(),
-    }) else {
+    }).await else {
         panic!("expected file_write Ok");
     };
     assert_eq!(w.path, "src/new_mod.rs");
@@ -453,13 +453,13 @@ async fn exec_profile_runs_confined_external_commands_refuses_in_place_exec_and_
             cwd: String::new(),
             path: "../escape.rs".into(),
             content: b"nope".to_vec(),
-        }),
+        }).await,
         FileWriteReply::Rejected(_)
     ));
 }
 
-#[test]
-fn read_artifact_chunks_regular_files_and_rejects_escapes() {
+#[tokio::test]
+async fn read_artifact_chunks_regular_files_and_rejects_escapes() {
     use kaijutsu_types::kaishd::{ReadArtifactReply, ReadArtifactRequest};
 
     let (dir, ws) = setup_repo();
@@ -484,7 +484,7 @@ fn read_artifact_chunks_regular_files_and_rejects_escapes() {
             path: "build.bin".into(),
             offset,
             max_bytes: 300,
-        }) else {
+        }).await else {
             panic!("expected read_artifact Ok at offset {offset}");
         };
         assert_eq!(chunk.path, "build.bin");
@@ -508,7 +508,7 @@ fn read_artifact_chunks_regular_files_and_rejects_escapes() {
                     path: bad.into(),
                     offset: 0,
                     max_bytes: 64,
-                }),
+                }).await,
                 ReadArtifactReply::Rejected(_)
             ),
             "expected rejection for {bad:?}"
@@ -524,7 +524,7 @@ fn read_artifact_chunks_regular_files_and_rejects_escapes() {
             path: "build.bin".into(),
             offset: (payload.len() as u64) + 1,
             max_bytes: 64,
-        }),
+        }).await,
         ReadArtifactReply::Rejected(_)
     ));
 
@@ -536,7 +536,7 @@ fn read_artifact_chunks_regular_files_and_rejects_escapes() {
         path: "build.bin".into(),
         offset: 0,
         max_bytes: 0,
-    }) else {
+    }).await else {
         panic!("expected max_bytes == 0 Ok");
     };
     assert_eq!(all.data, payload);
@@ -551,7 +551,7 @@ fn read_artifact_chunks_regular_files_and_rejects_escapes() {
         path: "empty.bin".into(),
         offset: 0,
         max_bytes: 64,
-    }) else {
+    }).await else {
         panic!("expected 0-byte file Ok");
     };
     assert!(empty.data.is_empty());
@@ -570,7 +570,7 @@ fn read_artifact_chunks_regular_files_and_rejects_escapes() {
             path: "pipe.fifo".into(),
             offset: 0,
             max_bytes: 64,
-        }),
+        }).await,
         ReadArtifactReply::Rejected(_)
     ));
 
@@ -584,7 +584,7 @@ fn read_artifact_chunks_regular_files_and_rejects_escapes() {
                 path: "build.bin".into(),
                 offset: 0,
                 max_bytes: 64,
-            }),
+            }).await,
             ReadArtifactReply::Rejected(r) if r.reason == RejectReason::WorkspaceMismatch
         ));
     }
@@ -668,4 +668,360 @@ fn verify_kernel_isolation_rejects_overlap_and_readable_ring0_files() {
     // Workspace writability check succeeds on temp dir and fails loudly on missing/non-dir path.
     crate::check_workspace_writable(ws.path()).unwrap();
     assert!(crate::check_workspace_writable(&ws.path().join("missing")).is_err());
+}
+
+/// A readable tree holding a writable root, a hidden directory and a hidden file.
+struct Mounted {
+    _dir: tempfile::TempDir,
+    base: std::path::PathBuf,
+    ws: Arc<Workspace>,
+}
+
+fn mounted() -> Mounted {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    for sub in ["work/src", "keys", "docs", "scratch"] {
+        fs::create_dir_all(base.join(sub)).unwrap();
+    }
+    fs::write(base.join("work/src/a.txt"), "in root\n").unwrap();
+    fs::write(base.join("docs/guide.txt"), "readable\n").unwrap();
+    fs::write(base.join("keys/id"), "SECRET\n").unwrap();
+    fs::write(base.join("token"), "SECRET\n").unwrap();
+    symlink(base.join("keys/id"), base.join("work/to-secret")).unwrap();
+    symlink(base.join("keys"), base.join("docs/to-keys")).unwrap();
+    symlink("guide.txt", base.join("docs/to-guide")).unwrap();
+    symlink(base.join("docs/guide.txt"), base.join("work/to-guide")).unwrap();
+    let ws = Workspace::with_mounts(
+        &base.join("work"),
+        &MountSpec {
+            read_only: vec![base.clone()],
+            read_write: vec![base.join("scratch")],
+            hidden: vec![base.join("keys"), base.join("token")],
+        },
+        false,
+    )
+    .unwrap();
+    Mounted { _dir: dir, base, ws: Arc::new(ws) }
+}
+
+async fn sh(ws: &Arc<Workspace>, read_only: bool, program: &str) -> (i64, String) {
+    let mut req = make_req("m", "", program);
+    req.read_only = read_only;
+    match execute_kaish(
+        Arc::clone(ws),
+        ConfinementHandle::noop_for_tests(),
+        Profile::Exec,
+        req,
+        CancellationToken::new(),
+    )
+    .await
+    {
+        RunKaishReply::Completed(o) => (
+            o.exit_code.into(),
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        ),
+        other => panic!("expected Completed for {program}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn read_only_mounts_are_read_and_not_written() {
+    let m = mounted();
+    let b = m.base.display();
+    for (program, want) in [
+        (format!("cat {b}/docs/guide.txt"), "readable"),
+        (format!("cat {b}/docs/to-guide"), "readable"),
+        ("cat to-guide".to_string(), "readable"),
+        ("cat ../docs/guide.txt".to_string(), "readable"),
+        (format!("ls {b}/docs"), "guide.txt"),
+        (format!("grep -r readable {b}/docs"), "readable"),
+    ] {
+        let (code, out) = sh(&m.ws, false, &program).await;
+        assert!(code == 0 && out.contains(want), "{program}: {code} {out}");
+    }
+    for program in [
+        format!("echo x > {b}/docs/new.txt"),
+        format!("echo x > {b}/docs/guide.txt"),
+        format!("echo x >> {b}/docs/guide.txt"),
+        format!("rm {b}/docs/guide.txt"),
+        format!("mkdir {b}/docs/sub"),
+        format!("mv {b}/docs/guide.txt {b}/work/stolen.txt"),
+        format!("touch {b}/docs/guide.txt"),
+        "echo x > to-guide".to_string(),
+    ] {
+        let (code, out) = sh(&m.ws, false, &program).await;
+        assert_ne!(code, 0, "{program} must be refused: {out}");
+    }
+    assert_eq!(fs::read_to_string(m.base.join("docs/guide.txt")).unwrap(), "readable\n");
+    assert!(!m.base.join("docs/new.txt").exists() && !m.base.join("docs/sub").exists());
+}
+
+#[tokio::test]
+async fn the_longest_mount_decides_where_writes_land() {
+    let m = mounted();
+    let b = m.base.display();
+    for program in ["echo x > src/b.txt".to_string(), format!("echo x > {b}/scratch/c.txt")] {
+        let (code, out) = sh(&m.ws, false, &program).await;
+        assert_eq!(code, 0, "{program}: {out}");
+    }
+    assert!(m.base.join("work/src/b.txt").exists() && m.base.join("scratch/c.txt").exists());
+    for program in ["echo x > src/d.txt".to_string(), format!("echo x > {b}/scratch/d.txt")] {
+        let (code, _) = sh(&m.ws, true, &program).await;
+        assert_ne!(code, 0, "{program} must be refused on a read-only call");
+    }
+    let (code, _) = sh(&m.ws, false, &format!("cd {b}/docs")).await;
+    assert_ne!(code, 0, "cd stays inside the root");
+}
+
+#[tokio::test]
+async fn hidden_paths_refuse_every_route_to_them() {
+    let m = mounted();
+    let b = m.base.display();
+    for program in [
+        format!("cat {b}/keys/id"),
+        format!("ls {b}/keys"),
+        format!("cat {b}/token"),
+        format!("cat {b}/docs/../keys/id"),
+        "cat to-secret".to_string(),
+        format!("cat {b}/docs/to-keys/id"),
+        format!("ls {b}/docs/to-keys/"),
+        format!("cp {b}/keys/id src/copy"),
+        "cp to-secret src/copy".to_string(),
+        format!("grep -r --cross-mounts SECRET {b}"),
+        format!("echo x > {b}/keys/new"),
+        format!("rm -r {b}/keys"),
+        format!("[[ -r {b}/token ]]"),
+    ] {
+        let (code, out) = sh(&m.ws, false, &program).await;
+        assert_ne!(code, 0, "{program} must be refused: {out}");
+        assert!(!out.contains("SECRET\n"), "{program} leaked: {out}");
+    }
+    assert!(!m.base.join("work/src/copy").exists());
+    assert_eq!(fs::read_to_string(m.base.join("keys/id")).unwrap(), "SECRET\n");
+}
+
+#[tokio::test]
+async fn a_directory_that_holds_a_mount_is_not_moved_or_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("app/secrets")).unwrap();
+    fs::write(root.join("app/secrets/key"), "SECRET").unwrap();
+    fs::write(root.join("app/main.rs"), "x").unwrap();
+    let spec = MountSpec { hidden: vec![root.join("app/secrets"), root.join("later")], ..Default::default() };
+    let ws = Arc::new(Workspace::with_mounts(&root, &spec, false).unwrap());
+    for program in ["mv app moved", "rm -r app", "echo x > later", "mkdir later"] {
+        let (code, out) = sh(&ws, false, program).await;
+        assert_ne!(code, 0, "{program} must be refused: {out}");
+    }
+    assert!(root.join("app/main.rs").exists() && root.join("app/secrets/key").exists());
+    assert!(!root.join("later").exists());
+}
+
+#[tokio::test]
+async fn typed_file_calls_follow_the_mounts() {
+    use kaijutsu_types::kaishd::{ReadArtifactReply, ReadArtifactRequest};
+    let m = mounted();
+    let at = |p: &str| m.base.join(p).display().to_string();
+    let read = |path: String| FileReadRequest {
+        workspace: "w".into(),
+        generation: "g".into(),
+        cwd: String::new(),
+        path,
+        offset: 1,
+        limit: 10,
+    };
+    let write = |path: String| FileWriteRequest {
+        workspace: "w".into(),
+        generation: "g".into(),
+        cwd: String::new(),
+        path,
+        content: b"x".to_vec(),
+    };
+
+    let FileReadReply::Ok(ok) = m.ws.file_read_hashline(&read(at("docs/guide.txt"))).await else {
+        panic!("a read-only mount must be readable");
+    };
+    assert!(ok.content.contains("readable"));
+    assert_eq!(ok.path, at("docs/guide.txt"), "outside the root a reply names the absolute path");
+    for path in [at("keys/id"), at("token"), "to-secret".into(), at("docs/to-keys/id")] {
+        assert!(matches!(m.ws.file_read_hashline(&read(path.clone())).await, FileReadReply::Rejected(_)), "{path}");
+        let artifact = ReadArtifactRequest {
+            workspace: "w".into(),
+            generation: "g".into(),
+            cwd: String::new(),
+            path: path.clone(),
+            offset: 0,
+            max_bytes: 64,
+        };
+        assert!(matches!(m.ws.read_artifact_chunk(&artifact).await, ReadArtifactReply::Rejected(_)), "{path}");
+    }
+    assert!(matches!(m.ws.file_write_confined(&write(at("scratch/t"))).await, FileWriteReply::Ok(_)));
+    for path in [at("docs/t"), at("keys/t"), "to-guide".into()] {
+        assert!(matches!(m.ws.file_write_confined(&write(path.clone())).await, FileWriteReply::Rejected(_)), "{path}");
+    }
+    let edit = FileEditRequest {
+        workspace: "w".into(),
+        generation: "g".into(),
+        cwd: String::new(),
+        path: at("docs/guide.txt"),
+        mode: FileEditMode::OldString { old_string: "readable".into(), replace_all: false },
+        new_string: "changed".into(),
+    };
+    assert!(matches!(m.ws.file_edit_confined(&edit).await, FileEditReply::Rejected(_)));
+    assert_eq!(fs::read_to_string(m.base.join("docs/guide.txt")).unwrap(), "readable\n");
+}
+
+#[test]
+fn mount_options_refuse_mistakes_and_guarded_paths() {
+    let m = mounted();
+    let open = |spec: MountSpec| Workspace::with_mounts(&m.base.join("work"), &spec, false);
+    assert!(open(MountSpec { read_only: vec!["docs".into()], ..Default::default() }).is_err(), "relative");
+    assert!(open(MountSpec { read_only: vec![m.base.join("nope")], ..Default::default() }).is_err(), "missing");
+    assert!(open(MountSpec { hidden: vec![m.base.join("work")], ..Default::default() }).is_err(), "hides the root");
+
+    let keys = m.base.join("keys");
+    let targets = crate::IsolationTargets {
+        kernel_data_dir: Some(&keys),
+        kernel_config_dir: None,
+        auth_db: None,
+        host_key: None,
+        forbid_paths: &[],
+    };
+    targets.check_not_mounted(&m.ws).unwrap();
+    let shown = open(MountSpec { read_only: vec![m.base.clone()], ..Default::default() }).unwrap();
+    let err = targets.check_not_mounted(&shown).unwrap_err().to_string();
+    assert!(err.contains("--hide"), "{err}");
+}
+
+#[tokio::test]
+async fn a_path_a_mount_refuses_has_no_real_path() {
+    use kaish_kernel::KernelBackend;
+    let m = mounted();
+    let backend = m.ws.backend(true);
+    assert_eq!(backend.resolve_real_path(&m.base.join("docs")), Some(m.base.join("docs")));
+    for path in ["keys", "docs/to-keys", "docs/to-keys/id", "work/to-secret"] {
+        assert_eq!(backend.resolve_real_path(&m.base.join(path)), None, "{path}");
+    }
+    let spec = MountSpec { read_only: vec!["/".into()], ..Default::default() };
+    let ws = Workspace::with_mounts(&m.base.join("work"), &spec, false).unwrap();
+    assert!(ws.backend(true).stat("/etc".as_ref()).await.is_ok());
+    assert!(ws.backend(true).list("/proc/self".as_ref()).await.is_err(), "another filesystem");
+    assert_eq!(ws.backend(true).resolve_real_path("/proc/self".as_ref()), None);
+}
+
+/// `rm` and `kaish-trash` work on host paths no mount rule sees. The check is on
+/// the trash being absent, because kaish trashes nothing under the temp
+/// directory these fixtures use.
+#[tokio::test]
+async fn there_is_no_trash_to_reach_around_the_mounts() {
+    let m = mounted();
+    for read_only in [false, true] {
+        let (code, out) = sh(&m.ws, read_only, "kaish-trash list").await;
+        assert!(code != 0 && out.contains("not available"), "{code} {out}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_moved_across_into_a_protected_mount() {
+    let m = mounted();
+    let b = m.base.display();
+    for program in [
+        format!("mv src/a.txt {b}/keys/x"),
+        format!("mv src/a.txt {b}/docs/x"),
+        format!("cp src/a.txt {b}/docs/x"),
+        format!("touch {b}/keys/id"),
+    ] {
+        let (code, out) = sh(&m.ws, false, &program).await;
+        assert_ne!(code, 0, "{program}: {out}");
+    }
+    assert!(m.base.join("work/src/a.txt").exists());
+    assert!(!m.base.join("keys/x").exists() && !m.base.join("docs/x").exists());
+    let (code, out) = sh(&m.ws, false, &format!("mv src/a.txt {b}/scratch/moved")).await;
+    assert!(code == 0 && m.base.join("scratch/moved").exists(), "{code} {out}");
+}
+
+#[tokio::test]
+async fn hiding_inside_the_root_covers_reads_cd_and_the_source_head() {
+    let (dir, _) = setup_repo();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("private")).unwrap();
+    fs::write(root.join("private/key"), "SECRET\n").unwrap();
+    symlink("src/hello.rs", root.join("hello")).unwrap();
+    let spec = MountSpec { hidden: vec![root.join(".git"), root.join("private")], ..Default::default() };
+    let ws = Arc::new(Workspace::with_mounts(&root, &spec, false).unwrap());
+    for program in ["cat private/key", "cd private", "[[ -e private/key ]]", "grep -r SECRET ."] {
+        let (code, out) = sh(&ws, false, program).await;
+        assert!(code != 0 && !out.contains("SECRET\n"), "{program}: {code} {out}");
+    }
+    let (code, out) = sh(&ws, false, "cat hello").await;
+    assert!(code == 0 && out.contains("println"), "a link inside the root is followed: {code} {out}");
+
+    let run = |cwd: &'static str| {
+        execute_kaish(
+            Arc::clone(&ws),
+            ConfinementHandle::noop_for_tests(),
+            Profile::ReadOnly,
+            make_req("h", cwd, "pwd"),
+            CancellationToken::new(),
+        )
+    };
+    let RunKaishReply::Completed(o) = run("").await else { panic!("expected Completed") };
+    assert_eq!(o.source_head, None, "a hidden .git names no revision");
+    assert!(matches!(run("private").await, RunKaishReply::Rejected(r) if r.reason == RejectReason::InvalidCwd));
+}
+
+#[tokio::test]
+async fn hiding_a_path_that_does_not_exist_yet_follows_links_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    fs::create_dir(base.join("real")).unwrap();
+    symlink(base.join("real"), base.join("alias")).unwrap();
+    symlink("real/dangling-target", base.join("dangling")).unwrap();
+    let spec = MountSpec { hidden: vec![base.join("alias/new"), base.join("dangling")], ..Default::default() };
+    let ws = Arc::new(Workspace::with_mounts(&base, &spec, false).unwrap());
+    for program in ["echo x > real/new", "echo x > real/dangling-target"] {
+        let (code, out) = sh(&ws, false, program).await;
+        assert_ne!(code, 0, "{program}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn create_new_is_exclusive_and_a_fifo_does_not_hang_a_write() {
+    use kaish_kernel::{BackendError, KernelBackend, WriteMode};
+    let (dir, ws) = setup_repo();
+    let backend = ws.backend(false);
+    // The loser of a race must be told so, never overwrite the winner.
+    for round in 0..300 {
+        let new = ws.root_path().join(format!("new-{round}"));
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let wins: usize = [b"a", b"b"]
+            .map(|body| {
+                let (ws, new, start) = (Arc::clone(&ws), new.clone(), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                    let backend = ws.backend(false);
+                    start.wait();
+                    usize::from(rt.block_on(backend.write(&new, body, WriteMode::CreateNew)).is_ok())
+                })
+            })
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .sum();
+        assert_eq!(wins, 1, "round {round}");
+    }
+    // A dangling link makes a check-then-write say "absent" where O_EXCL refuses.
+    symlink("nowhere", dir.path().join("dangling")).unwrap();
+    let link = ws.root_path().join("dangling");
+    let refused = backend.write(&link, b"x", WriteMode::CreateNew).await;
+    assert!(matches!(refused, Err(BackendError::AlreadyExists(_))), "{refused:?}");
+
+    let fifo = dir.path().join("pipe");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = ws.root_path().join("pipe");
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let _ = tx.send(rt.block_on(ws.backend(false).write(&path, b"x", WriteMode::Overwrite)).is_err());
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "a write to a FIFO must be refused at once");
 }

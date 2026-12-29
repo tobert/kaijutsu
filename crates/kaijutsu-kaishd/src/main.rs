@@ -23,6 +23,7 @@ pub mod kaishd_capnp {
 
 mod audit;
 mod backend;
+mod mounts;
 mod ops;
 mod rpc;
 mod workspace;
@@ -31,9 +32,9 @@ mod workspace;
 mod tests;
 
 use audit::Audit;
+use mounts::{MountSpec, Workspace};
 use ops::OpTable;
 use rpc::{KaishdProviderImpl, kaishd_reader_options, write_hello};
-use workspace::Workspace;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,9 +58,22 @@ struct Args {
     workspace: String,
     #[arg(long)]
     generation: String,
-    /// Local checkout exposed to the kernel.
+    /// Directory commands start in and stay in, mounted read-write.
     #[arg(long)]
     root: PathBuf,
+    /// Also mount this directory read-only, at its own path. Repeatable. The
+    /// longest mount that covers a path decides. A mount covers one
+    /// filesystem, so `/` shows neither `/proc` nor a separate `/home`.
+    #[arg(long = "ro", value_name = "DIR")]
+    read_only_mounts: Vec<PathBuf>,
+    /// Also mount this directory read-write, at its own path. Repeatable.
+    #[arg(long = "rw", value_name = "DIR")]
+    read_write_mounts: Vec<PathBuf>,
+    /// Refuse this file or directory inside a mount. Repeatable. Mounts govern
+    /// kaish and the typed file calls. A program started under `--profile exec`
+    /// sees what this account can see.
+    #[arg(long = "hide", value_name = "PATH")]
+    hidden_paths: Vec<PathBuf>,
     /// Optional operator-friendly provider label (e.g. `build/linux`).
     #[arg(long)]
     label: Option<String>,
@@ -183,9 +197,16 @@ fn main() -> Result<()> {
     let confinement = ConfinementHandle::init(confinement_mode, limits)?;
     let confinement_backend = format!("{:?}", confinement.backend_status().kind).to_lowercase();
 
-    let workspace = Arc::new(Workspace::open(&args.root, args.deny_git)?);
+    let mounts = MountSpec {
+        read_only: args.read_only_mounts.clone(),
+        read_write: args.read_write_mounts.clone(),
+        hidden: args.hidden_paths.clone(),
+    };
+    let workspace = Arc::new(Workspace::with_mounts(&args.root, &mounts, args.deny_git)?);
     if profile == Profile::Exec && !args.allow_unconfined_exec {
-        check_workspace_writable(workspace.root_path())?;
+        for path in workspace.writable_paths() {
+            check_workspace_writable(path)?;
+        }
     }
     let targets = IsolationTargets {
         kernel_data_dir: args.kernel_data_dir.as_deref(),
@@ -202,6 +223,9 @@ fn main() -> Result<()> {
             args.allow_unconfined_exec,
             args.allow_same_uid,
         )?;
+        if !args.allow_unconfined_exec {
+            targets.check_not_mounted(&workspace)?;
+        }
     }
     let key = Arc::new(load_secret_key(&args.key_file, None)?);
     let provider_fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
@@ -255,6 +279,18 @@ impl IsolationTargets<'_> {
             || self.auth_db.is_some()
             || self.host_key.is_some()
             || !self.forbid_paths.is_empty()
+    }
+
+    /// Refuse a mount that shows a guarded path. `--hide` it to mount around it.
+    pub(crate) fn check_not_mounted(&self, workspace: &Workspace) -> Result<()> {
+        let named = [self.kernel_data_dir, self.kernel_config_dir, self.auth_db, self.host_key];
+        for guarded in named.into_iter().flatten().chain(self.forbid_paths.iter().map(PathBuf::as_path)) {
+            let real = guarded.canonicalize().unwrap_or_else(|_| guarded.to_path_buf());
+            if let Some(mount) = workspace.exposes(&real) {
+                anyhow::bail!("mount '{}' shows guarded path '{}'; add --hide '{}'", mount.display(), guarded.display(), real.display());
+            }
+        }
+        Ok(())
     }
 }
 

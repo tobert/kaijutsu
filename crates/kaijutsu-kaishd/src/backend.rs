@@ -1,7 +1,6 @@
 //! Confined `kaish-kernel` backend and execution runner for `kaijutsu-kaishd`.
 //!
-//! - Implements `KernelBackend` directly over `Workspace`'s Linux `openat2` dirfd
-//!   (never `kaish_vfs::LocalFs`), enforcing `BENEATH | NO_SYMLINKS | NO_XDEV`.
+//! - Runs kaish over the workspace's mount table (`mounts.rs`).
 //! - Replaces writable `/v/blobs` and `/v/jobs` with `ReadOnlyEmptyFs`.
 //! - Pins `HOME` to the workspace root and overrides `cd` with `ConfinedCdBuiltin`
 //!   so `cd /`, `cd /v`, `cd /dev`, and `cd ..` out of root fail closed.
@@ -13,17 +12,14 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kaish_kernel::ast::Value;
 use kaish_kernel::interpreter::ExecResult;
 use kaish_kernel::tools::{ExecContext, Tool, ToolArgs, ToolCtx, ToolSchema};
-use kaish_kernel::vfs::{DirEntry, DirEntryKind, Filesystem, MountInfo};
-use kaish_kernel::{
-    BackendError, BackendResult, Kernel as KaishKernel, KernelBackend, KernelConfig,
-    OutputLimitConfig, PatchOp, ReadRange, ToolInfo, ToolResult, WriteMode,
-};
+use kaish_kernel::vfs::{DirEntry, DirEntryKind, Filesystem};
+use kaish_kernel::{BackendResult, Kernel as KaishKernel, KernelBackend, KernelConfig, OutputLimitConfig};
 use kaijutsu_confinement::ConfinementHandle;
 use kaijutsu_types::kaishd::{
     DEFAULT_OUTPUT_LIMIT_BYTES, MAX_OUTCOME_PAYLOAD_BYTES, Profile, Reject, RejectReason,
@@ -31,7 +27,7 @@ use kaijutsu_types::kaishd::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::workspace::Workspace;
+use crate::mounts::Workspace;
 
 /// Read-only empty `Filesystem` mounted over `/v/blobs` and `/v/jobs` so a
 /// kaishd session cannot mutate virtual scratch mounts.
@@ -100,232 +96,18 @@ impl Filesystem for ReadOnlyEmptyFs {
     }
 }
 
-/// `KernelBackend` backed directly by `Workspace`'s Linux `openat2` dirfd.
-pub(crate) struct ConfinedWorkspaceBackend {
-    workspace: Arc<Workspace>,
-    read_only: bool,
+/// Whether `abs` is a directory a command may work in.
+async fn directory(workspace: &Workspace, abs: &Path) -> BackendResult<bool> {
+    let backend = workspace.backend(true);
+    let entry = backend.lstat(abs).await?;
+    // A hidden mount stats as a directory; its access says it is refused.
+    backend.path_access(abs).await?;
+    Ok(entry.kind == DirEntryKind::Directory)
 }
 
-impl ConfinedWorkspaceBackend {
-    pub(crate) fn new(workspace: Arc<Workspace>, read_only: bool) -> Self {
-        Self {
-            workspace,
-            read_only,
-        }
-    }
-
-    fn map_io_err(path: &Path, err: io::Error) -> BackendError {
-        match err.kind() {
-            io::ErrorKind::NotFound => BackendError::NotFound(path.display().to_string()),
-            io::ErrorKind::AlreadyExists => BackendError::AlreadyExists(path.display().to_string()),
-            io::ErrorKind::PermissionDenied => {
-                BackendError::PermissionDenied(format!("{}: {err}", path.display()))
-            }
-            io::ErrorKind::IsADirectory => {
-                BackendError::IsDirectory(path.display().to_string())
-            }
-            io::ErrorKind::NotADirectory => {
-                BackendError::NotDirectory(path.display().to_string())
-            }
-            _ => BackendError::Io(format!("{}: {err}", path.display())),
-        }
-    }
-
-    fn check_writable(&self, op: &str, path: &Path) -> BackendResult<()> {
-        if self.read_only {
-            return Err(BackendError::PermissionDenied(format!(
-                "{op} {}: read-only workspace provider (no writes)",
-                path.display()
-            )));
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl KernelBackend for ConfinedWorkspaceBackend {
-    async fn read(&self, path: &Path, range: Option<ReadRange>) -> BackendResult<Vec<u8>> {
-        let rel = self
-            .workspace
-            .resolve_to_rel(path)
-            .map_err(BackendError::PermissionDenied)?;
-        let bytes = self
-            .workspace
-            .read_bytes(&rel, crate::workspace::MAX_READ_BYTES)
-            .map_err(|e| Self::map_io_err(path, e))?;
-        Ok(match range {
-            None => bytes,
-            Some(r) => {
-                let start = (r.offset.unwrap_or(0) as usize).min(bytes.len());
-                let end = match r.limit {
-                    Some(len) => start.saturating_add(len as usize).min(bytes.len()),
-                    None => bytes.len(),
-                };
-                bytes[start..end].to_vec()
-            }
-        })
-    }
-
-    async fn write(&self, path: &Path, content: &[u8], mode: WriteMode) -> BackendResult<()> {
-        self.check_writable("write", path)?;
-        let rel = self
-            .workspace
-            .resolve_to_rel(path)
-            .map_err(BackendError::PermissionDenied)?;
-        let create_new = matches!(mode, WriteMode::CreateNew);
-        self.workspace
-            .write_bytes_confined(&rel, content, create_new, false)
-            .map_err(|e| Self::map_io_err(path, e))
-    }
-
-    async fn append(&self, path: &Path, content: &[u8]) -> BackendResult<()> {
-        self.check_writable("append", path)?;
-        let rel = self
-            .workspace
-            .resolve_to_rel(path)
-            .map_err(BackendError::PermissionDenied)?;
-        self.workspace
-            .write_bytes_confined(&rel, content, false, true)
-            .map_err(|e| Self::map_io_err(path, e))
-    }
-
-    async fn patch(&self, path: &Path, _ops: &[PatchOp]) -> BackendResult<()> {
-        self.check_writable("patch", path)?;
-        Err(BackendError::PermissionDenied(format!(
-            "patch {}: use typed `file_edit` for anchored edits",
-            path.display()
-        )))
-    }
-
-    async fn list(&self, path: &Path) -> BackendResult<Vec<DirEntry>> {
-        let rel = self
-            .workspace
-            .resolve_to_rel(path)
-            .map_err(BackendError::PermissionDenied)?;
-        self.workspace
-            .list_rel(&rel)
-            .map_err(|e| Self::map_io_err(path, e))
-    }
-
-    async fn stat(&self, path: &Path) -> BackendResult<DirEntry> {
-        let rel = self
-            .workspace
-            .resolve_to_rel(path)
-            .map_err(BackendError::PermissionDenied)?;
-        self.workspace
-            .stat_rel(&rel)
-            .map_err(|e| Self::map_io_err(path, e))
-    }
-
-    async fn lstat(&self, path: &Path) -> BackendResult<DirEntry> {
-        self.stat(path).await
-    }
-
-    async fn mkdir(&self, path: &Path) -> BackendResult<()> {
-        self.check_writable("mkdir", path)?;
-        let rel = self
-            .workspace
-            .resolve_to_rel(path)
-            .map_err(BackendError::PermissionDenied)?;
-        self.workspace
-            .mkdir_all_confined(&rel)
-            .map_err(|e| Self::map_io_err(path, e))
-    }
-
-    async fn set_mtime(&self, path: &Path, _mtime: SystemTime) -> BackendResult<()> {
-        self.check_writable("set_mtime", path)?;
-        Ok(())
-    }
-
-    async fn remove(&self, path: &Path, recursive: bool) -> BackendResult<()> {
-        self.check_writable("remove", path)?;
-        let rel = self
-            .workspace
-            .resolve_to_rel(path)
-            .map_err(BackendError::PermissionDenied)?;
-        self.workspace
-            .remove_confined(&rel, recursive)
-            .map_err(|e| Self::map_io_err(path, e))
-    }
-
-    async fn exists(&self, path: &Path) -> bool {
-        self.stat(path).await.is_ok()
-    }
-
-    async fn rename(&self, from: &Path, to: &Path) -> BackendResult<()> {
-        self.check_writable("rename", from)?;
-        let from_rel = self
-            .workspace
-            .resolve_to_rel(from)
-            .map_err(BackendError::PermissionDenied)?;
-        let to_rel = self
-            .workspace
-            .resolve_to_rel(to)
-            .map_err(BackendError::PermissionDenied)?;
-        self.workspace
-            .rename_confined(&from_rel, &to_rel)
-            .map_err(|e| Self::map_io_err(from, e))
-    }
-
-    async fn read_link(&self, path: &Path) -> BackendResult<PathBuf> {
-        Err(BackendError::PermissionDenied(format!(
-            "readlink {}: symlinks are refused by workspace confinement",
-            path.display()
-        )))
-    }
-
-    async fn symlink(&self, _target: &Path, link: &Path) -> BackendResult<()> {
-        Err(BackendError::PermissionDenied(format!(
-            "symlink {}: symlinks are refused by workspace confinement",
-            link.display()
-        )))
-    }
-
-    async fn call_tool(
-        &self,
-        name: &str,
-        _args: ToolArgs,
-        _ctx: &mut dyn ToolCtx,
-    ) -> BackendResult<ToolResult> {
-        Err(BackendError::ToolNotFound(name.to_string()))
-    }
-
-    async fn list_tools(&self) -> BackendResult<Vec<ToolInfo>> {
-        Ok(Vec::new())
-    }
-
-    async fn get_tool(&self, _name: &str) -> BackendResult<Option<ToolInfo>> {
-        Ok(None)
-    }
-
-    fn read_only(&self) -> bool {
-        self.read_only
-    }
-
-    fn backend_type(&self) -> &str {
-        "kaishd-confined"
-    }
-
-    fn mounts(&self) -> Vec<MountInfo> {
-        vec![MountInfo {
-            path: self.workspace.root_path().to_path_buf(),
-            read_only: self.read_only,
-            resident_bytes: None,
-        }]
-    }
-
-    fn walk_boundaries(&self) -> Vec<PathBuf> {
-        Vec::new()
-    }
-
-    fn resolve_real_path(&self, path: &Path) -> Option<PathBuf> {
-        let rel = self.workspace.resolve_to_rel(path).ok()?;
-        self.workspace.rel_to_abs(&rel).ok()
-    }
-}
-
-/// Confined `cd` override: rejects `cd /`, `cd /v`, `cd /dev`, `cd ..` past root,
-/// symlinks, and non-directories by validating directly against `Workspace`.
+/// Confined `cd` override. A context's working directory is stored relative to
+/// the workspace root, so `cd` stays inside it even when other mounts are
+/// readable. Refuses symlinks, non-directories and hidden paths.
 struct ConfinedCdBuiltin {
     workspace: Arc<Workspace>,
 }
@@ -337,7 +119,7 @@ impl Tool for ConfinedCdBuiltin {
     }
 
     fn schema(&self) -> ToolSchema {
-        ToolSchema::new("cd", "Change working directory within the confined workspace.")
+        ToolSchema::new("cd", "Change working directory within the workspace root. Read other mounts by absolute path.")
     }
 
     async fn execute(&self, args: ToolArgs, ctx: &mut dyn ToolCtx) -> ExecResult {
@@ -371,18 +153,18 @@ impl Tool for ConfinedCdBuiltin {
             Ok(rel) => rel,
             Err(reason) => return ExecResult::failure(1, format!("cd: {reason}")),
         };
-        match self.workspace.stat_rel(&rel) {
-            Ok(entry) if entry.kind == DirEntryKind::Directory => {
-                let abs = match self.workspace.rel_to_abs(&rel) {
-                    Ok(a) => a,
-                    Err(e) => return ExecResult::failure(1, format!("cd: {e}")),
-                };
+        let abs = match self.workspace.rel_to_abs(&rel) {
+            Ok(a) => a,
+            Err(e) => return ExecResult::failure(1, format!("cd: {e}")),
+        };
+        match directory(&self.workspace, &abs).await {
+            Ok(true) => {
                 let old = exec_ctx.cwd.display().to_string();
                 exec_ctx.scope.set("OLDPWD", Value::String(old));
                 exec_ctx.set_cwd(abs);
                 ExecResult::success("")
             }
-            Ok(_) => ExecResult::failure(1, format!("cd: '{}': not a directory", raw_target.display())),
+            Ok(false) => ExecResult::failure(1, format!("cd: '{}': not a directory", raw_target.display())),
             Err(e) => ExecResult::failure(1, format!("cd: '{}': {e}", raw_target.display())),
         }
     }
@@ -455,9 +237,18 @@ pub(crate) async fn execute_kaish(
             });
         }
     };
-    match workspace.stat_rel(&initial_rel) {
-        Ok(entry) if entry.kind == DirEntryKind::Directory => {}
-        Ok(_) => {
+    let initial_abs = match workspace.rel_to_abs(&initial_rel) {
+        Ok(p) => p,
+        Err(msg) => {
+            return RunKaishReply::Rejected(Reject {
+                reason: RejectReason::InvalidCwd,
+                message: msg,
+            });
+        }
+    };
+    match directory(&workspace, &initial_abs).await {
+        Ok(true) => {}
+        Ok(false) => {
             return RunKaishReply::Rejected(Reject {
                 reason: RejectReason::InvalidCwd,
                 message: format!("cwd '{}' is not a directory", initial_rel),
@@ -470,15 +261,6 @@ pub(crate) async fn execute_kaish(
             });
         }
     }
-    let initial_abs = match workspace.rel_to_abs(&initial_rel) {
-        Ok(p) => p,
-        Err(msg) => {
-            return RunKaishReply::Rejected(Reject {
-                reason: RejectReason::InvalidCwd,
-                message: msg,
-            });
-        }
-    };
 
     // Pre-parse to catch syntax errors cleanly as Rejected(InvalidProgram).
     if let Err(errors) = kaish_kernel::plan_program(&req.program) {
@@ -547,10 +329,7 @@ pub(crate) async fn execute_kaish(
         }
     }
 
-    let backend = Arc::new(ConfinedWorkspaceBackend::new(
-        Arc::clone(&workspace),
-        !is_exec,
-    ));
+    let backend = Arc::new(workspace.backend(!is_exec));
     let ws_for_cd = Arc::clone(&workspace);
     let deny_git = workspace.deny_git;
 
@@ -596,6 +375,10 @@ pub(crate) async fn execute_kaish(
         }
     };
 
+    // The trash moves files by host path, around every mount rule.
+    let mut kernel = kernel;
+    kernel.set_trash_backend(None);
+
     let mut exec_opts = kaish_kernel::ExecuteOptions::new().with_timeout(timeout_dur);
     if let Some(stdin) = req.stdin {
         exec_opts = exec_opts.with_stdin(stdin);
@@ -616,7 +399,7 @@ pub(crate) async fn execute_kaish(
                 cwd: initial_rel,
                 truncated: false,
                 duration_us: start.elapsed().as_micros() as u64,
-                source_head: workspace.head_oid(),
+                source_head: workspace.head_oid().await,
             });
         }
         res = tokio::time::timeout(timeout_dur + Duration::from_millis(250), exec_fut) => res,
@@ -643,7 +426,7 @@ pub(crate) async fn execute_kaish(
             cwd: initial_rel,
             truncated: false,
             duration_us: start.elapsed().as_micros() as u64,
-            source_head: workspace.head_oid(),
+            source_head: workspace.head_oid().await,
         }),
         Ok(Err(kernel_err)) => {
             let msg = kernel_err.to_string();
@@ -658,7 +441,7 @@ pub(crate) async fn execute_kaish(
                     cwd: initial_rel,
                     truncated: false,
                     duration_us: start.elapsed().as_micros() as u64,
-                    source_head: workspace.head_oid(),
+                    source_head: workspace.head_oid().await,
                 })
             } else {
                 RunKaishReply::Rejected(Reject {
@@ -706,7 +489,7 @@ pub(crate) async fn execute_kaish(
                 cwd: final_cwd,
                 truncated,
                 duration_us: start.elapsed().as_micros() as u64,
-                source_head: workspace.head_oid(),
+                source_head: workspace.head_oid().await,
             })
         }
     }

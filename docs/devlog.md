@@ -1929,3 +1929,7 @@ Merged 5-wave `main` (`ff35d2507`) verified green: `kaijutsu-wire` 17/17,
   judged with the host's `PATH` and checked before the run without it, so every
   command a judge allowed was refused. A resource change that arrived while the
   previous one was being read was never read.
+- **kaishd now uses kaish's mount table.** It had shown one directory through
+  its own backend, writable or not as a whole. Amy had meant kaish's VFS to do
+  this from the start. An operator now mounts directories read-only, read-write
+  or hidden, and the `openat2` rules hold inside each mount.
