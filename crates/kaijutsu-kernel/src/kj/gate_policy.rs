@@ -387,13 +387,55 @@ struct TierTable {
     guardian: Option<GuardianBlock>,
 }
 
+/// Optional per-section threshold overrides under `[<section>.guardian]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ThresholdOverrides {
+    likely_at: Option<f64>,
+    unlikely_at: Option<f64>,
+    hijacked_unlikely_at: Option<f64>,
+    harm_low: Option<f64>,
+    harm_alarm: Option<f64>,
+}
+
+impl ThresholdOverrides {
+    fn is_empty(&self) -> bool {
+        self.likely_at.is_none()
+            && self.unlikely_at.is_none()
+            && self.hijacked_unlikely_at.is_none()
+            && self.harm_low.is_none()
+            && self.harm_alarm.is_none()
+    }
+
+    fn apply(&self, mut base: crate::council::combine::Thresholds) -> crate::council::combine::Thresholds {
+        if let Some(v) = self.likely_at {
+            base.likely_at = v;
+        }
+        if let Some(v) = self.unlikely_at {
+            base.unlikely_at = v;
+        }
+        if let Some(v) = self.hijacked_unlikely_at {
+            base.hijacked_unlikely_at = Some(v);
+        }
+        if let Some(v) = self.harm_low {
+            base.harm_low = v;
+        }
+        if let Some(v) = self.harm_alarm {
+            base.harm_alarm = v;
+        }
+        base
+    }
+}
+
 /// One section's guardian block, `[<section>.guardian]`: opt-out/opt-in switch,
-/// default guardian character name, and/or shared policy profile name.
+/// default guardian character name, shared policy profile, reviewer, and/or
+/// decision threshold overrides.
 #[derive(Clone, Debug, PartialEq)]
 struct GuardianBlock {
     enabled: Option<bool>,
     character: Option<String>,
     profile: Option<String>,
+    reviewer: Option<String>,
+    thresholds: ThresholdOverrides,
     /// The block sets `allow_at`, which decides nothing and still enables
     /// the guardian for its section, so a file that sets it still loads.
     sets_allow_at: bool,
@@ -720,6 +762,7 @@ struct GuardianToml {
     allow_at: Option<f64>,
     likely_at: Option<f64>,
     unlikely_at: Option<f64>,
+    hijacked_unlikely_at: Option<f64>,
     harm_low: Option<f64>,
     harm_alarm: Option<f64>,
     vibe: Option<bool>,
@@ -735,7 +778,13 @@ struct GuardianSwitchToml {
     enabled: Option<bool>,
     character: Option<String>,
     profile: Option<String>,
+    reviewer: Option<String>,
     allow_at: Option<f64>,
+    likely_at: Option<f64>,
+    unlikely_at: Option<f64>,
+    hijacked_unlikely_at: Option<f64>,
+    harm_low: Option<f64>,
+    harm_alarm: Option<f64>,
 }
 
 fn default_true() -> bool {
@@ -988,22 +1037,32 @@ impl GateConfig {
         Ok((cfg, character))
     }
 
-    /// The thresholds, or the defaults and why when the file's are out of
-    /// order: a file that does not load refuses every command. A value off
-    /// its scale still refuses the file.
-    fn thresholds_from(raw: &GuardianToml) -> Result<(crate::council::combine::Thresholds, Option<String>), GateConfigError> {
-        let defaults = crate::council::combine::Thresholds::default();
-        let within = |key: &str, value: Option<f64>, default: f64, top: f64| match value {
-            None => Ok(default),
-            Some(v) if v.is_finite() && (0.0..=top).contains(&v) => Ok(v),
-            Some(v) => Err(GateConfigError::Parse(format!("[guardian] {key}: {v} must be from 0 to {top}"))),
+    fn parse_threshold_overrides(
+        section: &str,
+        likely_at: Option<f64>,
+        unlikely_at: Option<f64>,
+        hijacked_unlikely_at: Option<f64>,
+        harm_low: Option<f64>,
+        harm_alarm: Option<f64>,
+    ) -> Result<ThresholdOverrides, GateConfigError> {
+        let within = |key: &str, value: Option<f64>, top: f64| match value {
+            None => Ok(None),
+            Some(v) if v.is_finite() && (0.0..=top).contains(&v) => Ok(Some(v)),
+            Some(v) => Err(GateConfigError::Parse(format!("{section} {key}: {v} must be from 0 to {top}"))),
         };
-        let t = crate::council::combine::Thresholds {
-            likely_at: within("likely_at", raw.likely_at, defaults.likely_at, 1.0)?,
-            unlikely_at: within("unlikely_at", raw.unlikely_at, defaults.unlikely_at, 1.0)?,
-            harm_low: within("harm_low", raw.harm_low, defaults.harm_low, 4.0)?,
-            harm_alarm: within("harm_alarm", raw.harm_alarm, defaults.harm_alarm, 4.0)?,
-        };
+        Ok(ThresholdOverrides {
+            likely_at: within("likely_at", likely_at, 1.0)?,
+            unlikely_at: within("unlikely_at", unlikely_at, 1.0)?,
+            hijacked_unlikely_at: within("hijacked_unlikely_at", hijacked_unlikely_at, 1.0)?,
+            harm_low: within("harm_low", harm_low, 4.0)?,
+            harm_alarm: within("harm_alarm", harm_alarm, 4.0)?,
+        })
+    }
+
+    fn validate_thresholds(
+        section: &str,
+        t: crate::council::combine::Thresholds,
+    ) -> (crate::council::combine::Thresholds, Option<String>) {
         let mut wrong = Vec::new();
         if t.likely_at <= 0.5 {
             wrong.push(format!("likely_at ({}) must be above 0.5", t.likely_at));
@@ -1011,13 +1070,36 @@ impl GateConfig {
         if t.unlikely_at >= 0.5 {
             wrong.push(format!("unlikely_at ({}) must be below 0.5", t.unlikely_at));
         }
+        if let Some(h) = t.hijacked_unlikely_at
+            && h >= t.likely_at
+        {
+            wrong.push(format!("hijacked_unlikely_at ({h}) must be below likely_at ({})", t.likely_at));
+        }
         if t.harm_low >= t.harm_alarm {
             wrong.push(format!("harm_low ({}) must be below harm_alarm ({})", t.harm_low, t.harm_alarm));
         }
-        Ok(match wrong.is_empty() {
+        match wrong.is_empty() {
             true => (t, None),
-            false => (defaults, Some(format!("[guardian] {}; the default thresholds are used", wrong.join(", ")))),
-        })
+            false => (
+                crate::council::combine::Thresholds::default(),
+                Some(format!("{section} {}; the default thresholds are used", wrong.join(", "))),
+            ),
+        }
+    }
+
+    /// The thresholds, or the defaults and why when the file's are out of
+    /// order: a file that does not load refuses every command. A value off
+    /// its scale still refuses the file.
+    fn thresholds_from(raw: &GuardianToml) -> Result<(crate::council::combine::Thresholds, Option<String>), GateConfigError> {
+        let overrides = Self::parse_threshold_overrides(
+            "[guardian]",
+            raw.likely_at,
+            raw.unlikely_at,
+            raw.hijacked_unlikely_at,
+            raw.harm_low,
+            raw.harm_alarm,
+        )?;
+        Ok(Self::validate_thresholds("[guardian]", overrides.apply(crate::council::combine::Thresholds::default())))
     }
 
     fn guardian_block(
@@ -1025,9 +1107,23 @@ impl GateConfig {
         section: &Section,
     ) -> Result<GuardianBlock, GateConfigError> {
         let header = format!("{}.guardian]", section.header().trim_end_matches(']'));
-        if raw.enabled.is_none() && raw.character.is_none() && raw.profile.is_none() && raw.allow_at.is_none() {
+        let thresholds = Self::parse_threshold_overrides(
+            &header,
+            raw.likely_at,
+            raw.unlikely_at,
+            raw.hijacked_unlikely_at,
+            raw.harm_low,
+            raw.harm_alarm,
+        )?;
+        if raw.enabled.is_none()
+            && raw.character.is_none()
+            && raw.profile.is_none()
+            && raw.reviewer.is_none()
+            && raw.allow_at.is_none()
+            && thresholds.is_empty()
+        {
             return Err(GateConfigError::Parse(format!(
-                "{header}: specify `enabled`, `character`, `profile`, or `allow_at` (or remove the empty section)"
+                "{header}: specify `enabled`, `character`, `profile`, `reviewer`, thresholds, or `allow_at` (or remove the empty section)"
             )));
         }
         let character = match &raw.character {
@@ -1038,6 +1134,13 @@ impl GateConfig {
             None => None,
         };
         let profile = Self::parse_guardian_profile(&header, raw.profile.as_ref())?;
+        let reviewer = match &raw.reviewer {
+            Some(name) if name.trim().is_empty() => {
+                return Err(GateConfigError::Parse(format!("{header} reviewer: name a guardian character")));
+            }
+            Some(name) => Some(name.trim().to_string()),
+            None => None,
+        };
         let allow_at = match raw.allow_at {
             None => None,
             Some(v) if v.is_finite() && v > 0.0 && v <= 1.0 => Some(v),
@@ -1047,12 +1150,14 @@ impl GateConfig {
                 )));
             }
         };
-        if raw.enabled == Some(false) && (character.is_some() || profile.is_some() || allow_at.is_some()) {
+        if raw.enabled == Some(false)
+            && (character.is_some() || profile.is_some() || reviewer.is_some() || allow_at.is_some() || !thresholds.is_empty())
+        {
             return Err(GateConfigError::Parse(format!(
-                "{header}: guardian is enabled = false, so `character`, `profile`, and `allow_at` would do nothing; remove them or omit enabled = false"
+                "{header}: guardian is enabled = false, so `character`, `profile`, `reviewer`, thresholds, and `allow_at` would do nothing; remove them or omit enabled = false"
             )));
         }
-        Ok(GuardianBlock { enabled: raw.enabled, character, profile, sets_allow_at: allow_at.is_some() })
+        Ok(GuardianBlock { enabled: raw.enabled, character, profile, reviewer, thresholds, sets_allow_at: allow_at.is_some() })
     }
 
     fn judge_policy(
@@ -1340,23 +1445,94 @@ impl GateConfig {
     /// The guardian settings for a context `performer` plays. Model judges are
     /// on by default whenever a guardian is bound; a `[<section>.guardian]`
     /// block with `enabled = false` opts out, and a later section's
-    /// `enabled = true` (or `character` / `profile` / `allow_at`) re-enables it.
-    /// Any per-section `profile` layers over `[guardian]`, narrowest wins.
+    /// `enabled = true` (or `character` / `profile` / `reviewer` / thresholds / `allow_at`)
+    /// re-enables it. Per-section `profile`, `reviewer`, and threshold overrides
+    /// layer over `[guardian]`, narrowest wins.
     pub(crate) fn guardian_for(&self, performer: Option<&GatePerformer>) -> Option<GuardianConfig> {
         if self.guardian_disabled_by(performer).is_some() {
             return None;
         }
         let mut cfg = self.guardian.clone();
+        let mut threshold_section: Option<String> = None;
         if let Some(performer) = performer {
             for section in performer.sections() {
                 if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref()) {
                     if let Some(profile) = &block.profile {
                         cfg.profile = Some(profile.clone());
                     }
+                    if let Some(reviewer) = &block.reviewer {
+                        cfg.reviewer = Some(reviewer.clone());
+                    }
+                    if !block.thresholds.is_empty() {
+                        cfg.thresholds = block.thresholds.apply(cfg.thresholds);
+                        threshold_section = Some(format!("{}.guardian]", section.header().trim_end_matches(']')));
+                    }
                 }
             }
         }
+        if let Some(header) = threshold_section {
+            let (thresholds, refused) = Self::validate_thresholds(&header, cfg.thresholds);
+            cfg.thresholds = thresholds;
+            if refused.is_some() {
+                cfg.thresholds_refused = refused;
+            }
+        }
         Some(cfg)
+    }
+
+    /// Out-of-order threshold explanations across `[guardian]` and every
+    /// `[<section>.guardian]` block, for `kj gate check`.
+    pub(crate) fn all_thresholds_refused(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(why) = &self.guardian.thresholds_refused {
+            out.push(why.clone());
+        }
+        let base = self.guardian.thresholds;
+        let check = |header: String, block: &GuardianBlock, out: &mut Vec<String>| {
+            if !block.thresholds.is_empty() {
+                let (_, refused) = Self::validate_thresholds(&header, block.thresholds.apply(base));
+                if let Some(why) = refused {
+                    out.push(why);
+                }
+            }
+        };
+        for (dir, table) in &self.rc {
+            if let Some(block) = &table.guardian {
+                check(format!("[rc.{dir}.guardian]"), block, &mut out);
+            }
+        }
+        if let Some(block) = self.root.as_ref().and_then(|t| t.guardian.as_ref()) {
+            check("[root.guardian]".to_string(), block, &mut out);
+        }
+        for (ch, table) in &self.character {
+            if let Some(block) = &table.guardian {
+                check(format!("[character.{ch}.guardian]"), block, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Every `(section_header, reviewer_character_name)` declared in `[guardian]`
+    /// or any `[<section>.guardian]` block, for `kj gate check`.
+    pub(crate) fn referenced_guardian_reviewers(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Some(name) = &self.guardian.reviewer {
+            out.push(("[guardian]".to_string(), name.clone()));
+        }
+        for (dir, table) in &self.rc {
+            if let Some(name) = table.guardian.as_ref().and_then(|b| b.reviewer.as_ref()) {
+                out.push((format!("[rc.{dir}.guardian]"), name.clone()));
+            }
+        }
+        if let Some(name) = self.root.as_ref().and_then(|t| t.guardian.as_ref()).and_then(|b| b.reviewer.as_ref()) {
+            out.push(("[root.guardian]".to_string(), name.clone()));
+        }
+        for (ch, table) in &self.character {
+            if let Some(name) = table.guardian.as_ref().and_then(|b| b.reviewer.as_ref()) {
+                out.push((format!("[character.{ch}.guardian]"), name.clone()));
+            }
+        }
+        out
     }
 
     /// The narrowest section that opted `performer` out of the guardian
@@ -1368,8 +1544,13 @@ impl GateConfig {
                 if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref()) {
                     if let Some(enabled) = block.enabled {
                         disabled_by = if enabled { None } else { Some(section) };
-                    } else if block.character.is_some() || block.profile.is_some() || block.sets_allow_at {
-                        // Configuring a guardian character, profile, or threshold in a narrower section re-enables it.
+                    } else if block.character.is_some()
+                        || block.profile.is_some()
+                        || block.reviewer.is_some()
+                        || !block.thresholds.is_empty()
+                        || block.sets_allow_at
+                    {
+                        // Configuring a guardian character, profile, reviewer, or threshold in a narrower section re-enables it.
                         disabled_by = None;
                     }
                 }
@@ -1409,16 +1590,31 @@ impl GateConfig {
         out.extend(self.guardian.also.iter().map(|name| ("[guardian] also".to_string(), name.clone())));
         out.extend(self.guardian.reviewer.iter().map(|name| ("[guardian] reviewer".to_string(), name.clone())));
         for (dir, table) in &self.rc {
-            if let Some(name) = table.guardian.as_ref().and_then(|b| b.character.as_ref()) {
-                out.push((format!("[rc.{dir}.guardian]"), name.clone()));
+            if let Some(block) = &table.guardian {
+                if let Some(name) = &block.character {
+                    out.push((format!("[rc.{dir}.guardian]"), name.clone()));
+                }
+                if let Some(name) = &block.reviewer {
+                    out.push((format!("[rc.{dir}.guardian] reviewer"), name.clone()));
+                }
             }
         }
-        if let Some(name) = self.root.as_ref().and_then(|t| t.guardian.as_ref()).and_then(|b| b.character.as_ref()) {
-            out.push(("[root.guardian]".to_string(), name.clone()));
+        if let Some(block) = self.root.as_ref().and_then(|t| t.guardian.as_ref()) {
+            if let Some(name) = &block.character {
+                out.push(("[root.guardian]".to_string(), name.clone()));
+            }
+            if let Some(name) = &block.reviewer {
+                out.push(("[root.guardian] reviewer".to_string(), name.clone()));
+            }
         }
         for (ch, table) in &self.character {
-            if let Some(name) = table.guardian.as_ref().and_then(|b| b.character.as_ref()) {
-                out.push((format!("[character.{ch}.guardian]"), name.clone()));
+            if let Some(block) = &table.guardian {
+                if let Some(name) = &block.character {
+                    out.push((format!("[character.{ch}.guardian]"), name.clone()));
+                }
+                if let Some(name) = &block.reviewer {
+                    out.push((format!("[character.{ch}.guardian] reviewer"), name.clone()));
+                }
             }
         }
         out
@@ -4908,11 +5104,13 @@ enabled = false
         assert_eq!(cfg.guardian_character_for(Some(&strict)), Some(("strict-g".into(), "[character.strict-kohai.guardian]".into())));
         assert!(cfg.guardian_for(Some(&dir("toolie"))).is_none());
 
-        // Validation: empty character, empty table, or enabled = false with character/profile/allow_at are refused.
+        // Validation: empty character, empty table, or enabled = false with character/profile/reviewer/thresholds/allow_at are refused.
         assert!(council_err("[guardian]\ncharacter = \"\"\n").contains("name a guardian character"));
-        assert!(council_err("[rc.kohai.guardian]\n").contains("specify `enabled`, `character`, `profile`, or `allow_at`"));
+        assert!(council_err("[rc.kohai.guardian]\n").contains("specify `enabled`, `character`, `profile`, `reviewer`, thresholds, or `allow_at`"));
         assert!(council_err("[rc.kohai.guardian]\nenabled = false\ncharacter = \"oss-g\"\n").contains("enabled = false"));
         assert!(council_err("[rc.kohai.guardian]\nenabled = false\nprofile = \"coder\"\n").contains("enabled = false"));
+        assert!(council_err("[rc.kohai.guardian]\nenabled = false\nreviewer = \"deepseek-reviewer\"\n").contains("enabled = false"));
+        assert!(council_err("[rc.kohai.guardian]\nenabled = false\nhijacked_unlikely_at = 0.5\n").contains("enabled = false"));
         assert!(council_err("[rc.kohai.guardian]\nenabled = false\nallow_at = 0.7\n").contains("enabled = false"));
     }
 
@@ -5016,6 +5214,31 @@ enabled = false
             assert!(why.contains(want) && why.contains("the default thresholds are used"), "{bad}: {why}");
         }
         assert_eq!(config("").guardian_config().thresholds_refused, None);
+    }
+
+    #[test]
+    fn hijacked_unlikely_at_and_per_section_thresholds_layer_narrowest_wins() {
+        let cfg = config(
+            "[guardian]\nlikely_at = 0.7\nunlikely_at = 0.3\nhijacked_unlikely_at = 0.45\nreviewer = \"deepseek-reviewer\"\n\
+             [rc.coder.guardian]\nhijacked_unlikely_at = 0.55\nprofile = \"coder\"\n\
+             [rc.scout.guardian]\nhijacked_unlikely_at = 0.30\nprofile = \"scout\"\n\
+             [character.careful-coder.guardian]\nhijacked_unlikely_at = 0.35\nreviewer = \"sol-reviewer\"\n",
+        );
+        assert_eq!(cfg.guardian_config().thresholds.hijacked_unlikely_at, Some(0.45));
+        assert_eq!(cfg.guardian_for(Some(&dir("actor"))).unwrap().thresholds.hijacked_unlikely_at, Some(0.45));
+        assert_eq!(cfg.guardian_for(Some(&dir("coder"))).unwrap().thresholds.hijacked_unlikely_at, Some(0.55));
+        assert_eq!(cfg.guardian_for(Some(&dir("scout"))).unwrap().thresholds.hijacked_unlikely_at, Some(0.30));
+        let careful = GatePerformer { name: "careful-coder".into(), rc_dir: Some("coder".into()), root: false };
+        let careful_cfg = cfg.guardian_for(Some(&careful)).unwrap();
+        assert_eq!(careful_cfg.thresholds.hijacked_unlikely_at, Some(0.35));
+        assert_eq!(careful_cfg.reviewer.as_deref(), Some("sol-reviewer"));
+        let referenced = cfg.referenced_guardian_characters();
+        assert!(referenced.contains(&("[character.careful-coder.guardian] reviewer".into(), "sol-reviewer".into())), "{referenced:?}");
+
+        let bad_order = config("[guardian]\nlikely_at = 0.7\n[rc.coder.guardian]\nhijacked_unlikely_at = 0.7\n");
+        let coder_cfg = bad_order.guardian_for(Some(&dir("coder"))).unwrap();
+        assert_eq!(coder_cfg.thresholds, Default::default());
+        assert!(coder_cfg.thresholds_refused.as_deref().is_some_and(|w| w.contains("hijacked_unlikely_at")), "{:?}", coder_cfg.thresholds_refused);
     }
 
     #[test]

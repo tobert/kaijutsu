@@ -169,9 +169,13 @@ impl KjDispatcher {
                 .escalate
                 .map_or_else(|| "off".into(), |e| format!("{} bumps / {}m", e.bumps, e.minutes));
             let gc = cfg.guardian_config();
+            let hijacked_str = gc
+                .thresholds
+                .hijacked_unlikely_at
+                .map_or_else(String::new, |h| format!(" hijacked_unlikely_at={h}"));
             lines.push(format!(
                 "gate.toml: ok  [judge] mode={mode} bump_limit={limit_str} escalate=({esc_str})  \
-                 [guardian] deadline={}ms max_attempts={} likely_at={} unlikely_at={} harm_low={} harm_alarm={}  [council]={}",
+                 [guardian] deadline={}ms max_attempts={} likely_at={} unlikely_at={}{hijacked_str} harm_low={} harm_alarm={}  [council]={}",
                 gc.deadline_ms,
                 gc.max_attempts,
                 gc.thresholds.likely_at,
@@ -431,8 +435,9 @@ impl KjDispatcher {
             Ok(loaded) => loaded.missing,
             Err(e) => return KjResult::Err(format!("kj gate check: {e}")),
         };
-        if let Some(why) = cfg.guardian_config().thresholds_refused {
-            return KjResult::Err(format!("kj gate check: {why}"));
+        let refused = cfg.all_thresholds_refused();
+        if !refused.is_empty() {
+            return KjResult::Err(format!("kj gate check: {}", refused.join("; ")));
         }
         let known_rc = match super::rc::known_rc_dirs(self.kernel().vfs()).await {
             Ok(dirs) => dirs,
@@ -469,21 +474,22 @@ impl KjDispatcher {
         };
         {
             let guardians = cfg.guardian_config();
+            let reviewers = cfg.referenced_guardian_reviewers();
             let db = self.kernel_db().lock();
             let seats = guardians
                 .also
                 .iter()
-                .map(|name| ("also", name, true))
-                .chain(guardians.reviewer.iter().map(|name| ("reviewer", name, false)));
-            for (key, name, wants_decisions) in seats {
-                let Ok(Some(ch)) = db.get_character_by_name(name) else { continue };
+                .map(|name| ("[guardian]".to_string(), "also", name.clone(), true))
+                .chain(reviewers.into_iter().map(|(section, name)| (section, "reviewer", name, false)));
+            for (section, key, name, wants_decisions) in seats {
+                let Ok(Some(ch)) = db.get_character_by_name(&name) else { continue };
                 if let Ok(GuardianLookup::Resolved(g)) =
                     model_resolution::resolve_guardian_character(&db, ch.principal_id, GuardianSource::Context)
                     && (g.backend_kind == crate::llm::BackendKind::Decisions) != wants_decisions
                 {
                     let takes = if wants_decisions { "decisions backends" } else { "chat models" };
                     guardian_warnings.push(format!(
-                        "[guardian] {key} character `{name}` runs on a {} backend; {key} takes {takes}",
+                        "{section} {key} character `{name}` runs on a {} backend; {key} takes {takes}",
                         g.backend_kind.as_str()
                     ));
                 }
@@ -750,14 +756,20 @@ impl KjDispatcher {
             let mut cfg = cfg.clone();
             let seat = ContextId::try_from_slice(&row.context_id)
                 .and_then(|context| gate_policy::performer_of(&self.kernel_db().lock(), Some(context)).ok().flatten());
-            if profile.is_none()
-                && let Some(seat) = gate_cfg.guardian_for(seat.as_ref())
-            {
-                cfg.profile = seat.profile;
+            let mut row_bench = bench.clone();
+            if let Some(seat_cfg) = gate_cfg.guardian_for(seat.as_ref()) {
+                if profile.is_none() {
+                    cfg.profile = seat_cfg.profile;
+                }
+                cfg.thresholds = seat_cfg.thresholds;
+                if args.chain && seat_cfg.reviewer != cfg.reviewer {
+                    cfg.reviewer = seat_cfg.reviewer;
+                    row_bench = crate::council::gate::bench_of(&self.kernel_db().lock(), &cfg, seat.as_ref(), &bound.guardian_name)?;
+                }
             }
             let system = match &overridden {
                 Some(system) => Some(system.clone()),
-                None if decisions => panel::reviewer_system(self.kernel(), &cfg, &bench).await,
+                None if decisions => panel::reviewer_system(self.kernel(), &cfg, &row_bench).await,
                 None => {
                     let name = cfg.profile.as_deref().or(args.guardian.as_deref());
                     let policy = crate::council::guardian::load_policy(self.kernel(), "guardian", name).await?;
@@ -770,7 +782,7 @@ impl KjDispatcher {
                 let panel = panel::run(
                     self.kernel(),
                     &bound,
-                    &bench,
+                    &row_bench,
                     Ok(questions),
                     panel::Run { config: &cfg, origin, role: Some(SideRole::Replay), evidence: &prompt, policy: system.as_ref() },
                 )
@@ -1329,6 +1341,22 @@ mod tests {
         let checked = d.dispatch(&argv(&["gate", "check"]), &caller).await;
         assert!(!checked.is_ok(), "{}", checked.message());
         assert!(checked.message().contains("harm_low (4) must be below harm_alarm (0.5)"), "{}", checked.message());
+
+        d.kernel()
+            .vfs()
+            .write_all(
+                std::path::Path::new(&gate_path),
+                b"[guardian]\nlikely_at = 0.7\n[rc.coder.guardian]\nhijacked_unlikely_at = 0.7\n",
+            )
+            .await
+            .unwrap();
+        let checked = d.dispatch(&argv(&["gate", "check"]), &caller).await;
+        assert!(!checked.is_ok(), "{}", checked.message());
+        assert!(
+            checked.message().contains("[rc.coder.guardian]") && checked.message().contains("hijacked_unlikely_at (0.7) must be below likely_at (0.7)"),
+            "{}",
+            checked.message()
+        );
     }
 
     /// A guardian whose model row cannot be read is reported, not passed over.

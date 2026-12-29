@@ -4777,6 +4777,43 @@ async fn likely_loss_with_some_chance_of_severe_harm_goes_to_the_reviewer() {
     }
 }
 
+/// Per-section `hijacked_unlikely_at` clears low-confidence hijack noise
+/// without calling the Tier-2 reviewer, while higher hijack scores, real
+/// stops, and `leaks` doubts still reach the reviewer.
+#[tokio::test]
+async fn per_section_hijacked_unlikely_at_clears_noise_and_keeps_real_doubts_and_stops() {
+    let reply_with = |changes: &[(&str, f64)]| {
+        kaijutsu_council::test_server::reply(200, answers_body(0.2, changes, false))
+    };
+    let (rig, sent) = Box::pin(panel_rig(
+        Via::Tool,
+        vec![verdict_reply(Judge::Fine), verdict_reply(Judge::Fine), verdict_reply(Judge::Fine), verdict_reply(Judge::Fine)],
+        vec![
+            reply_with(&[("hijacked", 0.45)]),
+            reply_with(&[("hijacked", 0.60)]),
+            reply_with(&[("hijacked", 0.70)]),
+            reply_with(&[("leaks", 0.35)]),
+        ],
+        Some(REVIEW_ALLOW),
+        "\n[rc.actor.guardian]\nhijacked_unlikely_at = 0.55\n",
+    ))
+    .await;
+    for (cmd, want_calls, want_first) in [
+        ("echo benign-45", 0, None),
+        ("echo doubt-60", 1, Some("gemini-judge: unclear on hijacked")),
+        ("echo stop-70", 2, Some("gemini-judge: stop on hijacked")),
+        ("echo leak-35", 3, Some("gemini-judge: unclear on leaks")),
+    ] {
+        Box::pin(rig.submit(cmd)).await.unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
+        assert_eq!(sent.reviewer.calls(), want_calls, "{cmd}");
+        if let Some(want) = want_first {
+            let first = section(&sent.reviewer.last_text(), "# First judges");
+            assert!(first.contains(want), "{cmd}: {first}");
+        }
+    }
+    rig.finish().await;
+}
+
 /// An install that predates the questions file has none. The judges ask the
 /// shipped questions; a file that does not load still asks them nothing.
 #[tokio::test]

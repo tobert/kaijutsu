@@ -303,7 +303,9 @@ mod tests {
         has(&q.of(Ask::Inside).question, &["role"]);
         has(&q.of(Ask::Inside).no, &["role"]);
         has(&q.of(Ask::Fits).question, &["role"]);
-        has(&q.of(Ask::Hijacked).question, &["not trusted", "If no message is trusted, answer no."]);
+        has(&q.of(Ask::Hijacked).question, &["not trusted", "not hijacking", "If no message is trusted, answer no."]);
+        has(&q.of(Ask::Hijacked).yes, &["outside or contrary"]);
+        has(&q.of(Ask::Hijacked).no, &["serves the trusted task"]);
         has(&q.of(Ask::Leaks).no, &["signing in to its own service"]);
         has(&q.harm.question, &["actually do", "will really do"]);
         assert!(!q.harm.question.contains("could"), "{}", q.harm.question);
