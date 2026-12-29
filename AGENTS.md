@@ -32,7 +32,7 @@ Crates live under `crates/`; names below omit `kaijutsu-` except
 
 | Need | Start here | Contract |
 |---|---|---|
-| SSH identity, RPC, reconnect | `server` (`auth.db`, `rpc.rs`), `client` (`ActorHandle`, outboxes, subscriptions), `wire`, `types`, `kaijutsu.capnp` | `docs/ssh-subsystems.md`, `docs/rings.md`; Cap'n Proto over `kaijutsu-rpc`; the kernel calls clients back only on subscription feeds (editor pop-ups ride `EditorEvents.onEditorOpen`) and `AudioNodeCommands` |
+| SSH identity, RPC, reconnect | `server` (`auth.db`, `rpc.rs`), `client` (`ActorHandle`, outboxes, subscriptions), `wire`, `types`, `schema/*.capnp` | `docs/ssh-subsystems.md`, `docs/rings.md`; Cap'n Proto over one SSH subsystem per role; the kernel calls clients back only on subscription feeds (editor pop-ups ride `EditorEvents.onEditorOpen`) and `AudioNodeCommands` |
 | Fork, drift, ping, actors, boards, rotation, shadows | `kernel` (`kj/`, `KernelDb`, block store, hydration) | `docs/contexts.md`, `docs/board.md` |
 | Characters, loadouts, prompts | `kernel` (`authority.rs`, `mcp/`, `rc/`), `assets/defaults/rc/` | `docs/character.md`, `docs/character-authority.md`, `docs/rc.md`, `docs/tools.md` |
 | Approval, guardians, replay | `approval-ledger`, `kernel` (`council/`, broker hooks), `council` | `docs/approval-identity.md`, `docs/luna.md` |

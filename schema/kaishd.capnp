@@ -2,7 +2,7 @@
 
 # Kaijutsu Kaishd Provider RPC Schema
 # Standalone Cap'n Proto interface carried exclusively on the `kaijutsu-kaishd`
-# SSH subsystem. Never folded into `kaijutsu.capnp` or `kaijutsu-rpc`.
+# SSH subsystem.
 
 enum Profile {
   readOnly @0;

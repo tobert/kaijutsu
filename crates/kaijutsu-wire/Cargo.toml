@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Generated Cap'n Proto code for kaijutsu.capnp and the conversions both ends of the wire share"
+description = "Generated Cap'n Proto code for the schemas in schema/ and the conversions both ends of the wire share"
 
 [lints]
 workspace = true

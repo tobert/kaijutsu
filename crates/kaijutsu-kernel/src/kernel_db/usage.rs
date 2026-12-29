@@ -123,7 +123,7 @@ pub struct TurnTotals {
 ///
 /// This is the ONE percentage-math site: `kj context info --json`
 /// (`kj/context.rs`) and the wire's `contextUsedPct`
-/// (`ContextHandleInfo` in `kaijutsu.capnp`, populated in
+/// (`ContextHandleInfo` in `ui.capnp`, populated in
 /// `kaijutsu-server/src/rpc.rs::list_contexts`) both call through here so
 /// the two surfaces can never disagree.
 ///

@@ -2,7 +2,6 @@
 //!
 //! Runs a `!Send` `capnp-rpc` `twoparty::VatNetwork` on a `LocalSet` thread and
 //! bridges it to `kaijutsu-kernel::execution::Registry`'s `Send` command channel.
-//! Never exposes `kaijutsu.capnp` or `kaijutsu-rpc`.
 
 use std::cell::Cell;
 use std::rc::Rc;

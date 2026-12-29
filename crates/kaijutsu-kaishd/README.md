@@ -22,7 +22,7 @@ kaijutsu-kaishd --host kernel.example --port 2222 \
 
 ## Protocol and lifecycle
 
-- Connects strictly over the `kaijutsu-kaishd` SSH subsystem using standalone `kaishd.capnp` (never `kaijutsu-rpc` or `kaijutsu.capnp`).
+- Connects strictly over the `kaijutsu-kaishd` SSH subsystem using standalone `kaishd.capnp`.
 - Mints a random 16-byte `boot_id` at startup and increments `conn_seq` on each reconnect. Reconnects automatically on transport drops while exiting cleanly (status 0) when its key is revoked or registration is explicitly refused.
 - Runs bidirectional 5 s / 15 s `ping` keepalives and executes admitted operations on detached 16 MiB worker threads bounded by `--max-concurrent-ops` (returning `Rejected(Busy)` immediately when full), with a bounded in-memory recently-finished cache for bounce recovery (`queryStatus` / `awaitOp`).
 - Workspace and generation labels each match `[A-Za-z0-9_-]{1,128}`. Optional `--label` matches `[A-Za-z0-9_/-]{1,128}` (resolved at context creation time to the provider's stable SSH key fingerprint).

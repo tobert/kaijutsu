@@ -6589,7 +6589,7 @@ fn resolve_cache_health_wire_fields(usage: Option<&ContextUsageRow>) -> (u64, u6
 }
 
 /// Resolve the cost wire triple (`ContextHandleInfo.costMicros`/
-/// `costPricedCalls`/`costUnpricedCalls`, `kaijutsu.capnp` @36-@38) from a
+/// `costPricedCalls`/`costUnpricedCalls`, `ui.capnp` @34-@36) from a
 /// context's cost. A context with no recorded calls is `(0, 0, 0)`; one whose
 /// calls all lack a price is `(0, 0, n)`, which the client reads as an
 /// unknown cost, not a free one.

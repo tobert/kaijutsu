@@ -9,11 +9,11 @@
 //! operation helper (`FacadeReq` has no `None` variant), so a caller cannot
 //! drop a facade check by passing an empty requirement.
 //!
-//! ## Active RPC inventory (74 methods = 2 World + 67 Kernel + 5 Vfs)
+//! ## Active RPC inventory
 //!
 //! See [`RPC_INVENTORY`] for the machine-checked table covering every active
-//! ordinal in `kaijutsu.capnp`, its target tier, returned capability, and
-//! accepted callback interface.
+//! ordinal in the subsystem schemas under `schema/`, its target tier, returned
+//! capability, and accepted callback interface.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -52,7 +52,7 @@ pub enum RpcTier {
     T5,
 }
 
-/// One active RPC method in `kaijutsu.capnp`.
+/// One active RPC method in a subsystem schema under `schema/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RpcInventoryEntry {
     pub interface: &'static str,
@@ -2686,12 +2686,12 @@ mod tests {
         // Parse every `interface <Name> { <method> @<ordinal>(...); }` from the
         // actual workspace `.capnp` schema files so any schema drift fails loudly.
         let schemas: &[(&str, &str)] = &[
-            ("ui.capnp", include_str!("../../../ui.capnp")),
-            ("console.capnp", include_str!("../../../console.capnp")),
-            ("control.capnp", include_str!("../../../control.capnp")),
-            ("audio.capnp", include_str!("../../../audio.capnp")),
-            ("video.capnp", include_str!("../../../video.capnp")),
-            ("xr.capnp", include_str!("../../../xr.capnp")),
+            ("ui.capnp", include_str!("../../../schema/ui.capnp")),
+            ("console.capnp", include_str!("../../../schema/console.capnp")),
+            ("control.capnp", include_str!("../../../schema/control.capnp")),
+            ("audio.capnp", include_str!("../../../schema/audio.capnp")),
+            ("video.capnp", include_str!("../../../schema/video.capnp")),
+            ("xr.capnp", include_str!("../../../schema/xr.capnp")),
         ];
 
         let mut schema_methods: HashSet<(String, u16, String)> = HashSet::new();

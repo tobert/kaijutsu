@@ -1,8 +1,8 @@
 fn main() {
-    println!("cargo::rerun-if-changed=../../kaishd.capnp");
+    println!("cargo::rerun-if-changed=../../schema/kaishd.capnp");
     capnpc::CompilerCommand::new()
-        .src_prefix("../../")
-        .file("../../kaishd.capnp")
+        .src_prefix("../../schema")
+        .file("../../schema/kaishd.capnp")
         .run()
         .expect("Failed to compile kaishd.capnp");
 }

@@ -2,7 +2,7 @@ fn main() {
     // The schemas live outside this package, so cargo's default rerun rule
     // never sees them. Without these lines the generated code keeps old
     // ordinals after a schema edit.
-    for schema in [
+    let schemas = [
         "common.capnp",
         "ui.capnp",
         "console.capnp",
@@ -11,20 +11,14 @@ fn main() {
         "video.capnp",
         "xr.capnp",
         "kaishd.capnp",
-    ] {
-        println!("cargo::rerun-if-changed=../../{schema}");
+    ];
+    let mut command = capnpc::CompilerCommand::new();
+    command
+        .src_prefix("../../schema")
+        .import_path("../../schema");
+    for schema in schemas {
+        println!("cargo::rerun-if-changed=../../schema/{schema}");
+        command.file(format!("../../schema/{schema}"));
     }
-    capnpc::CompilerCommand::new()
-        .src_prefix("../../")
-        .import_path("../../")
-        .file("../../common.capnp")
-        .file("../../ui.capnp")
-        .file("../../console.capnp")
-        .file("../../control.capnp")
-        .file("../../audio.capnp")
-        .file("../../video.capnp")
-        .file("../../xr.capnp")
-        .file("../../kaishd.capnp")
-        .run()
-        .expect("Failed to compile Cap'n Proto schemas");
+    command.run().expect("Failed to compile Cap'n Proto schemas");
 }

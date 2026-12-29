@@ -66,7 +66,6 @@ pub mod gate {
 }
 
 /// Kernel-wide timeout policy for kaish, LLM, and MCP execution paths.
-/// Wire/persisted form uses milliseconds (`kaijutsu.capnp`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutPolicy {
     /// Default per-request watchdog for `EmbeddedKaish`.
