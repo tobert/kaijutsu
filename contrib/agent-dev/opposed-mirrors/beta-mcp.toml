@@ -1,0 +1,17 @@
+# Kernel beta -> Kernel alpha pinned MCP peer link.
+# Copy into beta's /config/kernel/mcp.toml and replace the placeholder
+# SHA256 fingerprint with alpha's real host key fingerprint.
+
+[servers.peer_alpha]
+command = "/usr/local/bin/kaijutsu-mcp"
+args = [
+  "--connect",
+  "--host", "alpha.example.ts.net",
+  "--port", "2222",
+  "--peer", "alpha",
+  "--pin-host-key", "SHA256:REPLACE_WITH_ALPHA_HOST_KEY_FINGERPRINT_BASE64",
+  "--key-file", "/work/keys/beta-to-alpha-ed25519",
+  "--character", "peer-actor",
+]
+env = { KAIJUTSU_ORIGIN_KERNEL = "beta" }
+call_timeout_ms = 120000

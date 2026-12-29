@@ -30,8 +30,8 @@ use agent_client_protocol::{Agent, ByteStreams, Client};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use kaijutsu_client::{
-    ActorHandle, ConnectionStatus, KeyArgs, PeerConfig, ServerEvent, SessionAttach, SshConfig,
-    choose_parent,
+    ActorHandle, ConnectionStatus, HostKeyArgs, KeyArgs, PeerConfig, ServerEvent, SessionAttach,
+    SshConfig, choose_parent,
 };
 use kaijutsu_types::{BlockId, BlockQuery, ContextId, PrincipalId};
 use parking_lot::Mutex;
@@ -70,9 +70,8 @@ pub struct SidecarArgs {
     #[arg(long)]
     pub user: Option<String>,
 
-    /// Skip known_hosts verification (testing only).
-    #[arg(long)]
-    pub insecure: bool,
+    #[command(flatten)]
+    pub host_key: HostKeyArgs,
 
     #[command(flatten)]
     pub key: KeyArgs,
@@ -169,8 +168,16 @@ pub fn build_mcp_server_decl(
         "--session".to_string(),
         session_id.to_string(),
     ];
-    if args.insecure {
+    if args.host_key.insecure {
         mcp_args.push("--insecure".to_string());
+    }
+    if let Some(pin) = &args.host_key.pin_host_key {
+        mcp_args.push("--pin-host-key".to_string());
+        mcp_args.push(pin.clone());
+    }
+    if let Some(kh) = &args.host_key.known_hosts {
+        mcp_args.push("--known-hosts".to_string());
+        mcp_args.push(kh.display().to_string());
     }
     if let Some(character) = &args.character {
         mcp_args.push("--character".to_string());
@@ -263,12 +270,13 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
     let agent_cmd = backend.resolve_command(&args.agent_cmd, &add_dirs)?;
 
     let key_source = args.key.key_source()?;
+    let host_key_policy = args.host_key.host_key_policy()?;
     let ssh_config = SshConfig {
         host: args.host.clone(),
         port: args.port,
         username: args.user.clone().unwrap_or_else(whoami::username),
         key_source,
-        host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(args.insecure),
+        host_key_policy,
     };
 
     let kernel = KernelBridge::connect(
@@ -583,7 +591,7 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
             None => shared_for_loop.config.lock().current_effort(),
         };
 
-        let mut mirror = TurnMirror::new(context_id, session_principal);
+        let mut mirror = TurnMirror::new(context_id, session_principal).with_kernel_id(kernel.kernel_id());
         let mut mirror_rx = mirror_rx;
         let mut events_rx = actor_for_loop.subscribe_events();
         let mut status_rx = actor_for_loop.watch_status();
@@ -969,5 +977,48 @@ async fn wait_for_termination_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: SidecarArgs,
+    }
+
+    #[test]
+    fn build_mcp_server_decl_forwards_pin_host_key_and_known_hosts() {
+        const VALID_PIN: &str = "SHA256:36I3B8xOMk3u4OY0+2bdYqwm420ECJ54esl4ZN79f/I";
+        let pinned = Wrapper::try_parse_from([
+            "sidecar",
+            "--connect",
+            "--host",
+            "beta.example.ts.net",
+            "--port",
+            "2222",
+            "--pin-host-key",
+            VALID_PIN,
+        ])
+        .unwrap()
+        .args;
+        let decl = build_mcp_server_decl(&pinned, "custom-acp", "sess-1");
+        assert!(decl.args.windows(2).any(|w| w == ["--pin-host-key", VALID_PIN]));
+        assert!(!decl.args.contains(&"--insecure".to_string()));
+
+        let kh = Wrapper::try_parse_from([
+            "sidecar",
+            "--connect",
+            "--known-hosts",
+            "/work/known_hosts",
+        ])
+        .unwrap()
+        .args;
+        let decl_kh = build_mcp_server_decl(&kh, "custom-acp", "sess-2");
+        assert!(decl_kh.args.windows(2).any(|w| w == ["--known-hosts", "/work/known_hosts"]));
     }
 }

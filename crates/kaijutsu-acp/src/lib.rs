@@ -424,7 +424,12 @@ async fn declare_mcp_servers(
             error.message = refusal.message;
             Err(error)
         }
-        Err(e) => Err(internal(e)),
+        Err(e) => {
+            let reason = format!("{e:#}");
+            let mut error = Error::internal_error().data(serde_json::json!({ "reason": reason }));
+            error.message = reason;
+            Err(error)
+        }
     }
 }
 
@@ -507,7 +512,7 @@ async fn start_session(
     let session = Session::new(
         context_id,
         label,
-        UpdateMapper::new(session_id.clone()),
+        UpdateMapper::new(session_id.clone()).with_kernel_id(bridge.kernel.kernel_id()),
         commands,
     );
     let Some(session) = bridge.sessions.bind(session_id.clone(), session) else {

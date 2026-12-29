@@ -1011,6 +1011,18 @@ impl ExternalMcpServer {
                 }),
             );
         }
+        let local_kernel_hex = ctx.kernel_id.to_hex();
+        obj.insert(
+            format!("{META_NAMESPACE}.kernel_id"),
+            serde_json::Value::String(local_kernel_hex.clone()),
+        );
+        let mut claim = ctx.inv.to_peer_claim();
+        if claim.origin_kernel_id.is_none() {
+            claim.origin_kernel_id = Some(local_kernel_hex);
+        }
+        if let Ok(causal) = serde_json::to_value(&claim) {
+            obj.insert(format!("{META_NAMESPACE}.causal"), causal);
+        }
         let mut meta = RequestMetaObject::from(obj);
         // A server only reports progress against a token the *client* supplied,
         // so without this a 15-minute consult is silent by construction —
@@ -1560,6 +1572,33 @@ impl McpServerLike for ExternalMcpServer {
         cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
         let context = ctx.require_context()?;
+        let local_kernel = ctx.kernel_id.to_hex();
+        let target_peer = ctx
+            .inv
+            .peer_kernel_id
+            .as_deref()
+            .unwrap_or(self.instance_id.as_str());
+        let wait_key = match ctx.inv.turn {
+            Some(turn) => format!("{local_kernel}:{}:{}", context.to_hex(), turn.to_hex()),
+            None => format!("{local_kernel}:{}", context.to_hex()),
+        };
+        let mut next_inv = ctx
+            .inv
+            .check_peer_crossing(
+                &local_kernel,
+                target_peer,
+                kaijutsu_types::now_millis(),
+                None,
+                Some(&wait_key),
+            )
+            .map_err(McpError::Refused)?;
+        if ctx.inv.peer_kernel_id.is_none() {
+            // Do not stamp a local instance alias as a remote kernel UUID.
+            next_inv.peer_kernel_id = None;
+        }
+        let mut next_ctx = ctx.clone();
+        next_ctx.inv = next_inv;
+
         if self.down.load(Ordering::SeqCst) {
             let reason = self
                 .down_reason
@@ -1584,7 +1623,7 @@ impl McpServerLike for ExternalMcpServer {
                 ))));
             }
         }
-        let meta = self.build_meta(ctx);
+        let meta = self.build_meta(&next_ctx);
         let progress_token = meta
             .get_progress_token()
             .map(|t| match t.0 {
@@ -2558,6 +2597,135 @@ mod tests {
             !meta.0.contains_key("io.kaijutsu.v1.trace"),
             "empty trace context should not be emitted"
         );
+    }
+
+    #[tokio::test]
+    async fn call_tool_enforces_causal_budgets_and_self_peering_before_transport() {
+        let server = fake_server("external.peer_b");
+
+        // Exhausted hop budget refuses loudly with RefusalKind::Denied even without peer_kernel_id.
+        let mut zero_hops = CallContext::test();
+        zero_hops.inv.hop_budget = 0;
+        let err = server
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new("external.peer_b"),
+                    tool: "shell".into(),
+                    arguments: serde_json::json!({}),
+                },
+                &zero_hops,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("hop_budget=0 must refuse");
+        assert!(err.is_refusal(kaijutsu_types::RefusalKind::Denied), "{err:?}");
+
+        // Self-peering refuses at 0 hops before touching the server.
+        let mut self_peer = CallContext::test();
+        self_peer.inv.peer_kernel_id = Some(self_peer.kernel_id.to_hex());
+        let err = server
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new("external.peer_b"),
+                    tool: "shell".into(),
+                    arguments: serde_json::json!({}),
+                },
+                &self_peer,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("self-peering must refuse");
+        assert!(err.is_refusal(kaijutsu_types::RefusalKind::Denied), "{err:?}");
+
+        // Expired deadline refuses loudly.
+        let mut expired = CallContext::test();
+        expired.inv.deadline_epoch_ms = Some(1);
+        let err = server
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new("external.peer_b"),
+                    tool: "shell".into(),
+                    arguments: serde_json::json!({}),
+                },
+                &expired,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("expired deadline must refuse");
+        assert!(err.is_refusal(kaijutsu_types::RefusalKind::Denied), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn call_tool_decrements_hop_budget_and_records_waiting_key_in_outbound_meta() {
+        #[derive(Clone, Default)]
+        struct MetaCapture {
+            seen: Arc<PlRwLock<Vec<RequestMetaObject>>>,
+        }
+        impl rmcp::ServerHandler for MetaCapture {
+            fn get_info(&self) -> rmcp::model::ServerConfig {
+                let mut info = rmcp::model::ServerConfig::default();
+                info.protocol_version = ProtocolVersion::V_2026_07_28;
+                info.capabilities = rmcp::model::ServerCapabilities::builder().enable_tools().build();
+                info
+            }
+            async fn list_tools(
+                &self,
+                _request: Option<rmcp::model::PaginatedRequestParams>,
+                _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+            ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+                let schema = serde_json::json!({"type": "object"});
+                let tool = rmcp::model::Tool::new("shell", "peer shell", schema.as_object().cloned().unwrap());
+                Ok(rmcp::model::ListToolsResult::with_all_items(vec![tool]))
+            }
+            async fn call_tool(
+                &self,
+                _request: CallToolRequestParams,
+                context: rmcp::service::RequestContext<rmcp::RoleServer>,
+            ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+                self.seen.write().push(context.meta);
+                Ok(rmcp::model::CallToolResponse::Complete(
+                    rmcp::model::CallToolResult::success(vec![ContentBlock::text("ok")]),
+                ))
+            }
+        }
+
+        let capture = MetaCapture::default();
+        let (server, server_task) =
+            ExternalMcpServer::connect_in_memory(InstanceId::new("external.peer_b"), capture.clone()).await;
+
+        let ctx = CallContext::test();
+        assert_eq!(ctx.inv.hop_budget, crate::invocation::DEFAULT_HOP_BUDGET);
+        server
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new("external.peer_b"),
+                    tool: "shell".into(),
+                    arguments: serde_json::json!({}),
+                },
+                &ctx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("bounded hop should succeed");
+
+        let captured = capture.seen.read();
+        let meta = captured
+            .first()
+            .expect("call_tool must reach handler with _meta");
+        let causal: crate::invocation::PeerCausalClaim =
+            serde_json::from_value(meta.0.get("io.kaijutsu.v1.causal").unwrap().clone())
+                .expect("parse outbound causal claim");
+        assert_eq!(
+            causal.hop_budget,
+            Some(crate::invocation::DEFAULT_HOP_BUDGET - 1),
+            "outbound _meta must carry decremented hop_budget (4 -> 3)"
+        );
+        let expected_wait = format!("{}:{}", ctx.kernel_id.to_hex(), ctx.inv.context_id.unwrap().to_hex());
+        assert!(
+            causal.visited_waiting_turns.contains(&expected_wait),
+            "outbound _meta must record local waiting key {expected_wait}: {causal:?}"
+        );
+        server_task.abort();
     }
 
     #[tokio::test]

@@ -382,6 +382,17 @@ impl SidecarRegistry {
         claimed
     }
 
+    /// Active front turn id currently claimed or queued on `context_id`, if any.
+    pub fn active_turn_id(&self, context_id: ContextId) -> Option<TurnId> {
+        self.inner
+            .lock()
+            .drivers
+            .get(&context_id)?
+            .turns
+            .front()
+            .map(|t| t.lease.id())
+    }
+
     /// Fetch the interrupt state and settled token for an active or queued turn.
     pub(crate) fn active_turn_for_wait(
         &self,

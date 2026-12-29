@@ -1496,20 +1496,22 @@ impl ContextActGuard {
             })
     }
 
-    pub(crate) async fn execute_shell(
+    pub(crate) async fn execute_shell_with_causal(
         self,
         code: String,
         user_initiated: bool,
+        causal: Option<kaijutsu_kernel::invocation::PeerCausalClaim>,
     ) -> Result<kaijutsu_kernel::runtime::interactive::ShellSubmission, capnp::Error> {
         let policy = self
             .shell_policy
             .ok_or_else(|| capnp::Error::failed("execute_shell: missing shell facade admission".into()))?;
-        crate::rpc::execute_shell_command(
+        crate::rpc::execute_shell_command_with_causal(
             ShellSource::Code(code),
             self.ctx,
             self.principal,
             policy,
             user_initiated,
+            causal,
             &self.kernel,
             &self.connection,
         )
@@ -1639,7 +1641,12 @@ impl ContextActGuard {
         if self.principal == PrincipalId::system() {
             return Err(capnp::Error::failed("skills require an authenticated principal".into()));
         }
-        if !self.kernel.documents.contains(self.ctx) {
+        let loaded = self
+            .kernel
+            .documents
+            .ensure_loaded(self.ctx)
+            .map_err(|e| capnp::Error::failed(format!("skills: failed to load context {}: {e}", self.ctx.short())))?;
+        if !loaded {
             return Err(capnp::Error::failed(format!(
                 "skills require an active context: {} is not materialized",
                 self.ctx.short()

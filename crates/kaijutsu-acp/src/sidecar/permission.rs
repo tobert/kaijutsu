@@ -63,7 +63,7 @@ pub async fn handle_permission_request(
         .unwrap_or_else(|| json!({}));
     let args_json = serde_json::to_string(&args_value).unwrap_or_else(|_| "{}".to_string());
 
-    let argv = vec![
+    let mut argv = vec![
         "session".to_string(),
         "gate-tool".to_string(),
         "--instance".to_string(),
@@ -75,6 +75,7 @@ pub async fn handle_permission_request(
         "--description".to_string(),
         description.to_string(),
     ];
+    append_cycle_flags(&mut argv, req.meta.as_ref());
 
     let result = match actor.execute_kj_quiet(context_id, argv.clone()).await {
         Ok(res) if res.exit_code == 0 => res,
@@ -225,6 +226,38 @@ async fn check_ask_status(
     }
 }
 
+/// Extract upstream ask-chain and waiting-turn markers from ACP
+/// `session/request_permission` `_meta` and append them as `--ask-chain` /
+/// `--visited-turn` flags for `kj session gate-tool`.
+pub fn append_cycle_flags(
+    argv: &mut Vec<String>,
+    meta: Option<&agent_client_protocol::v1::schema::Meta>,
+) {
+    let Some(meta) = meta else { return };
+    fn push_list(argv: &mut Vec<String>, flag: &str, val: Option<&Value>) {
+        let Some(items) = val.and_then(Value::as_array) else { return };
+        for item in items.iter().filter_map(Value::as_str) {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                argv.push(flag.to_string());
+                argv.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(kj) = meta.get("kaijutsu").and_then(Value::as_object) {
+        if let Some(ask_id) = kj.get("askId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push("--ask-chain".to_string());
+            argv.push(ask_id.to_string());
+        }
+        push_list(argv, "--ask-chain", kj.get("pendingAskChain"));
+        push_list(argv, "--visited-turn", kj.get("visitedWaitingTurns"));
+    }
+    if let Some(causal) = meta.get("io.kaijutsu.v1.causal").and_then(Value::as_object) {
+        push_list(argv, "--ask-chain", causal.get("pending_ask_chain"));
+        push_list(argv, "--visited-turn", causal.get("visited_waiting_turns"));
+    }
+}
+
 async fn abandon_ask(actor: &ActorHandle, context_id: ContextId, ask_id: &str) {
     let argv = vec![
         "session".to_string(),
@@ -265,5 +298,41 @@ mod tests {
             select_permission_outcome(&[], true),
             RequestPermissionOutcome::Cancelled
         ));
+    }
+
+    #[test]
+    fn append_cycle_flags_forwards_kaijutsu_and_causal_meta() {
+        let mut argv = vec!["session".into(), "gate-tool".into()];
+        let meta = json!({
+            "kaijutsu": {
+                "askId": "ask-1",
+                "pendingAskChain": ["ask-0"],
+                "visitedWaitingTurns": ["kernel-a:ctx-1"]
+            },
+            "io.kaijutsu.v1.causal": {
+                "pending_ask_chain": ["ask-2"],
+                "visited_waiting_turns": ["kernel-b:ctx-2"]
+            }
+        })
+        .as_object()
+        .cloned();
+        append_cycle_flags(&mut argv, meta.as_ref());
+        assert_eq!(
+            argv,
+            vec![
+                "session",
+                "gate-tool",
+                "--ask-chain",
+                "ask-1",
+                "--ask-chain",
+                "ask-0",
+                "--visited-turn",
+                "kernel-a:ctx-1",
+                "--ask-chain",
+                "ask-2",
+                "--visited-turn",
+                "kernel-b:ctx-2",
+            ]
+        );
     }
 }

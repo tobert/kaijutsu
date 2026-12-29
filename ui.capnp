@@ -1235,7 +1235,7 @@ interface UiKernel {
   ping @0 (trace :Common.TraceContext) -> (kernelId :Data, serverTimeMs :UInt64, serverTimeNs :UInt64);
 
   # Shell (T2 FacadeReq::Shell) & durable context cwd
-  shellExecute @1 (code :Text, contextId :Data, trace :Common.TraceContext, userInitiated :Bool) -> (outcome :ShellExecuteOutcome);
+  shellExecute @1 (code :Text, contextId :Data, trace :Common.TraceContext, userInitiated :Bool, causalJson :Text) -> (outcome :ShellExecuteOutcome);
   getContextCwd @2 (contextId :Data, trace :Common.TraceContext) -> (path :Text, found :Bool);
   setContextCwd @3 (contextId :Data, path :Text, trace :Common.TraceContext) -> (success :Bool, error :Text);
 

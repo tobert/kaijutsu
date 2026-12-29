@@ -99,12 +99,13 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 use kaijutsu_client::{
-    ActorHandle, CallError, KeySource, ServerEvent,
+    ActorHandle, CallError, HostKeyPolicy, KeySource, ServerEvent,
     SshConfig, TurnCompletedStopReason, spawn_actor,
 };
 use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContextId, ConversationDAG, PrincipalId};
 use kaijutsu_types::shell_envelope::{ShellEnvelope, ShellStatus};
 use kaijutsu_kernel::{SharedBlockStore, shared_block_store};
+use tracing::Instrument as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{broadcast, watch};
@@ -584,6 +585,9 @@ pub struct KaijutsuMcp {
     /// `None` until the outgoing skills bridge is wired; tests inject a
     /// synthetic client through `with_test_skills`.
     skills: Option<Arc<dyn skills::SkillsClient>>,
+    /// Optional peer label (`--peer '<label>'`) giving peer-kernel MCP
+    /// instances a distinct server identity (`kaijutsu-mcp-peer-<label>`).
+    peer_label: Option<String>,
 }
 
 /// Removes an in-flight `RequestId` entry when a tool call finishes.
@@ -628,6 +632,7 @@ impl KaijutsuMcp {
             subscriptions: SubscriptionHub::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             skills: None,
+            peer_label: None,
         }
     }
 
@@ -635,6 +640,18 @@ impl KaijutsuMcp {
     pub fn new() -> Self {
         let principal = PrincipalId::new();
         Self::with_store(shared_block_store(principal))
+    }
+
+    /// Tag this MCP server as a peer-kernel bridge with a distinct label.
+    pub fn with_peer_label(mut self, label: impl Into<String>) -> Self {
+        let trimmed = label.into().trim().to_string();
+        self.peer_label = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// The configured peer label, if this instance was launched with `--peer`.
+    pub fn peer_label(&self) -> Option<&str> {
+        self.peer_label.as_deref()
     }
 
     /// Serve `shell` results as text alone (`false`, for an agent host such
@@ -673,12 +690,33 @@ impl KaijutsuMcp {
         key_source: KeySource,
         insecure: bool,
     ) -> Self {
+        Self::connect_with_policy(
+            host,
+            port,
+            session_id,
+            agent_name,
+            key_source,
+            HostKeyPolicy::from_insecure(insecure),
+        )
+    }
+
+    /// Build an MCP server backed by a kaijutsu-server reached over SSH with an
+    /// explicit [`HostKeyPolicy`] (pinned fingerprint, custom `known_hosts`,
+    /// default TOFU, or `--insecure`).
+    pub fn connect_with_policy(
+        host: &str,
+        port: u16,
+        session_id: Option<&str>,
+        agent_name: Option<&str>,
+        key_source: KeySource,
+        host_key_policy: HostKeyPolicy,
+    ) -> Self {
         let config = SshConfig {
             host: host.to_string(),
             port,
             username: whoami::username(),
             key_source,
-            host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(insecure),
+            host_key_policy,
             ..SshConfig::default()
         };
         let mut server = Self::connect_with_config(config, session_id);
@@ -735,6 +773,7 @@ impl KaijutsuMcp {
             subscriptions,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             skills: Some(skills),
+            peer_label: None,
         }
     }
 
@@ -1101,6 +1140,18 @@ impl KaijutsuMcp {
         req: ShellRequest,
         progress: Option<(Peer<RoleServer>, ProgressToken)>,
     ) -> CallToolResult {
+        self.shell_impl_with_meta(req, progress, None).await
+    }
+
+    /// Like [`Self::shell_impl`], also enforcing incoming peer loop-safety
+    /// checks from `_meta` (`io.kaijutsu.v1.kernel_id` / `io.kaijutsu.v1.causal`)
+    /// without trusting remote metadata for authorization or budget expansion.
+    pub async fn shell_impl_with_meta(
+        &self,
+        req: ShellRequest,
+        progress: Option<(Peer<RoleServer>, ProgressToken)>,
+        meta: Option<&RequestMetaObject>,
+    ) -> CallToolResult {
         // These three are *pre-execution* failures: the tool never ran. They
         // now carry `isError: true` instead of returning an error string as a
         // successful result, which is what "Error: ..." text used to do — a
@@ -1115,11 +1166,44 @@ impl KaijutsuMcp {
                 )]);
             }
         };
+        let actor = &remote.actor;
+
+        // Enforce incoming peer loop-safety checks BEFORE binding/attaching any
+        // session so a refused self-call or exhausted hop never creates or joins
+        // a context.
+        let causal_json = if let Some(meta) = meta {
+            let needs_peer_check = self.peer_label.is_some()
+                || meta.get("io.kaijutsu.v1.kernel_id").is_some()
+                || meta.get("io.kaijutsu.v1.causal").is_some();
+            if needs_peer_check && actor.bound_kernel_id().is_none() {
+                // Read-only handshake probe: resolves bound_kernel_id without
+                // creating or attaching a session context.
+                let _ = actor.whoami().await;
+            }
+            let connected_kernel = actor.bound_kernel_id().map(|id| id.to_hex());
+            match check_incoming_peer_meta(
+                meta,
+                connected_kernel.as_deref(),
+                self.peer_label.is_some(),
+                kaijutsu_types::now_millis(),
+            ) {
+                Ok(Some(tightened)) => serde_json::to_string(&tightened.to_peer_claim()).ok(),
+                Ok(None) => None,
+                Err(refusal) => {
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Refused ({}): {refusal}",
+                        refusal.kind
+                    ))]);
+                }
+            }
+        } else {
+            None
+        };
+
         let ctx_id = match self.bind_own_session().await {
             Ok(bound) => bound.context_id,
             Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
         };
-        let actor = &remote.actor;
 
         // Live progress narration, only when the caller opted in by sending
         // a progressToken (MCP's own opt-in, not a `shell` parameter — the
@@ -1145,7 +1229,10 @@ impl KaijutsuMcp {
         // Execute command — creates ToolCall + ToolResult blocks in the document.
         // The output block starts as Status::Running and transitions to Done/Error
         // when execution completes.
-        let submission = match actor.shell_submit(&req.command, ctx_id, false).await {
+        let submission = match actor
+            .shell_submit_with_causal(&req.command, ctx_id, false, causal_json)
+            .await
+        {
             Ok(submission) => submission,
             Err(e) => {
                 return CallToolResult::error(vec![ContentBlock::text(format!(
@@ -1650,7 +1737,14 @@ impl KaijutsuMcp {
         // cannot construct. `shell_impl` carries the entire behavior and
         // takes the resolved `(peer, token)` pair directly.
         let progress = meta.get_progress_token().map(|token| (peer, token));
-        self.shell_impl(req, progress).await
+        if let Some((traceparent, tracestate)) = extract_passive_trace(&meta) {
+            let span = kaijutsu_telemetry::extract_trace_context(&traceparent, &tracestate);
+            self.shell_impl_with_meta(req, progress, Some(&meta))
+                .instrument(span)
+                .await
+        } else {
+            self.shell_impl_with_meta(req, progress, Some(&meta)).await
+        }
     }
 }
 
@@ -2007,7 +2101,7 @@ impl ServerHandler for KaijutsuMcp {
             capabilities
         }
         .build();
-        ServerConfig::new(capabilities)
+        let mut config = ServerConfig::new(capabilities)
         // Advertise the newest protocol this rmcp knows, not `ProtocolVersion::
         // default()` (= `LATEST` = `V_2025_11_25`, which is NOT the newest known
         // version — `KNOWN_VERSIONS` tops out at `V_2026_07_28` in rmcp 3.4).
@@ -2016,7 +2110,17 @@ impl ServerHandler for KaijutsuMcp {
         // a client two steps, past a version we fully support. Bump deliberately
         // when rmcp learns a newer version.
         .with_protocol_version(ProtocolVersion::V_2026_07_28)
-        .with_instructions("Kaijutsu kernel MCP server. Your session's context binds itself; use `shell` to run kaish and `kj` commands (`kj help` lists them).")
+        .with_instructions(match &self.peer_label {
+            Some(label) => format!(
+                "Kaijutsu peer-kernel MCP bridge ({label}). Your peer session binds automatically; use `shell` to run bounded kaish and `kj` commands on the target kernel."
+            ),
+            None => "Kaijutsu kernel MCP server. Your session's context binds itself; use `shell` to run kaish and `kj` commands (`kj help` lists them).".to_string(),
+        });
+        if let Some(label) = &self.peer_label {
+            config.server_info.name = format!("kaijutsu-mcp-peer-{label}");
+            config.server_info.version = env!("CARGO_PKG_VERSION").to_string();
+        }
+        config
     }
 
     /// SEP-2640 `skills/list`: curated kernel skills only.
@@ -3385,4 +3489,227 @@ mod tests {
             "the second relay's widen must reach the actor after the first relay's narrow"
         );
     }
+
+    #[test]
+    fn extract_passive_trace_reads_w3c_fields_and_ignores_malformed_or_empty() {
+        let mut obj = serde_json::Map::new();
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        obj.insert(
+            "io.kaijutsu.v1.trace".to_string(),
+            serde_json::json!({ "traceparent": tp, "tracestate": "congo=t61rcWkgMzE" }),
+        );
+        let meta = RequestMetaObject::from(obj);
+        assert_eq!(
+            extract_passive_trace(&meta),
+            Some((tp.to_string(), "congo=t61rcWkgMzE".to_string()))
+        );
+
+        let empty = RequestMetaObject::from(serde_json::Map::new());
+        assert_eq!(extract_passive_trace(&empty), None);
+
+        let mut blank_tp = serde_json::Map::new();
+        blank_tp.insert(
+            "io.kaijutsu.v1.trace".to_string(),
+            serde_json::json!({ "traceparent": "   ", "tracestate": "foo=bar" }),
+        );
+        assert_eq!(extract_passive_trace(&RequestMetaObject::from(blank_tp)), None);
+    }
+
+    #[test]
+    fn check_incoming_peer_meta_refuses_self_peering_malformed_and_exhausted_budgets() {
+        // 0-hop self-peering refusal (case-insensitive)
+        let mut self_obj = serde_json::Map::new();
+        self_obj.insert("io.kaijutsu.v1.kernel_id".into(), serde_json::json!("KERNEL-A"));
+        let err = check_incoming_peer_meta(&RequestMetaObject::from(self_obj), Some("kernel-a"), true, 1_000)
+            .expect_err("self-peering must be refused");
+        assert_eq!(err.kind, kaijutsu_types::RefusalKind::Denied);
+        assert!(err.reason.contains("0-hop self-peering"), "{err}");
+
+        // Malformed causal metadata fails closed.
+        let mut malformed = serde_json::Map::new();
+        malformed.insert("io.kaijutsu.v1.kernel_id".into(), serde_json::json!("kernel-a"));
+        malformed.insert("io.kaijutsu.v1.causal".into(), serde_json::json!("not-an-object"));
+        let err = check_incoming_peer_meta(&RequestMetaObject::from(malformed), Some("kernel-b"), true, 1_000)
+            .expect_err("malformed causal metadata must fail closed");
+        assert_eq!(err.kind, kaijutsu_types::RefusalKind::Denied);
+        assert!(err.reason.contains("malformed"), "{err}");
+
+        // Peer mode without bound target kernel fails closed.
+        let mut no_target = serde_json::Map::new();
+        no_target.insert("io.kaijutsu.v1.kernel_id".into(), serde_json::json!("kernel-a"));
+        let err = check_incoming_peer_meta(&RequestMetaObject::from(no_target), None, true, 1_000)
+            .expect_err("peer mode requires bound target kernel id");
+        assert_eq!(err.kind, kaijutsu_types::RefusalKind::Denied);
+
+        // Peer mode refuses peer_kernel_id mismatch.
+        let mut wrong_peer = serde_json::Map::new();
+        wrong_peer.insert("io.kaijutsu.v1.kernel_id".into(), serde_json::json!("kernel-a"));
+        wrong_peer.insert(
+            "io.kaijutsu.v1.causal".into(),
+            serde_json::json!({ "hop_budget": 3, "peer_kernel_id": "kernel-c" }),
+        );
+        let err = check_incoming_peer_meta(&RequestMetaObject::from(wrong_peer), Some("kernel-b"), true, 1_000)
+            .expect_err("mismatched peer_kernel_id must fail closed");
+        assert_eq!(err.kind, kaijutsu_types::RefusalKind::Denied);
+        assert!(err.reason.contains("peer_kernel_id"), "{err}");
+
+        // Exhausted hop budget refuses loudly.
+        let mut zero_hops = serde_json::Map::new();
+        zero_hops.insert("io.kaijutsu.v1.kernel_id".into(), serde_json::json!("kernel-a"));
+        zero_hops.insert("io.kaijutsu.v1.causal".into(), serde_json::json!({ "hop_budget": 0 }));
+        let err = check_incoming_peer_meta(&RequestMetaObject::from(zero_hops), Some("kernel-b"), true, 1_000)
+            .expect_err("hop_budget=0 must be refused");
+        assert_eq!(err.kind, kaijutsu_types::RefusalKind::Denied);
+        assert!(err.reason.contains("hop_budget=0"), "{err}");
+
+        // Expired deadline refuses loudly.
+        let mut expired = serde_json::Map::new();
+        expired.insert("io.kaijutsu.v1.kernel_id".into(), serde_json::json!("kernel-a"));
+        expired.insert(
+            "io.kaijutsu.v1.causal".into(),
+            serde_json::json!({ "hop_budget": 3, "deadline_epoch_ms": 500 }),
+        );
+        let err = check_incoming_peer_meta(&RequestMetaObject::from(expired), Some("kernel-b"), true, 1_000)
+            .expect_err("expired deadline must be refused");
+        assert_eq!(err.kind, kaijutsu_types::RefusalKind::Denied);
+        assert!(err.reason.contains("deadline expired"), "{err}");
+
+        // Valid peer hop returns tightened Invocation; inflated hop_budget is clamped to DEFAULT_HOP_BUDGET.
+        let mut ok_obj = serde_json::Map::new();
+        ok_obj.insert("io.kaijutsu.v1.kernel_id".into(), serde_json::json!("kernel-a"));
+        ok_obj.insert(
+            "io.kaijutsu.v1.causal".into(),
+            serde_json::json!({ "hop_budget": 999, "deadline_epoch_ms": 5_000, "peer_kernel_id": "kernel-b" }),
+        );
+        let tightened = check_incoming_peer_meta(&RequestMetaObject::from(ok_obj), Some("kernel-b"), true, 1_000)
+            .expect("valid peer hop should pass")
+            .expect("should return tightened invocation");
+        assert_eq!(
+            tightened.hop_budget,
+            kaijutsu_kernel::invocation::DEFAULT_HOP_BUDGET,
+            "incoming claim must never raise hop_budget past local ceiling"
+        );
+        assert_eq!(tightened.deadline_epoch_ms, Some(5_000));
+    }
+
+    #[test]
+    fn peer_label_sets_distinct_server_identity() {
+        let server = KaijutsuMcp::new().with_peer_label("beta");
+        assert_eq!(server.peer_label(), Some("beta"));
+        let info = server.get_info();
+        assert_eq!(info.server_info.name, "kaijutsu-mcp-peer-beta");
+    }
+}
+
+/// Extract passive W3C trace context from `_meta["io.kaijutsu.v1.trace"]`.
+///
+/// Strictly for observability and span correlation — never trusted for
+/// authorization, identity, or budget expansion.
+pub fn extract_passive_trace(meta: &RequestMetaObject) -> Option<(String, String)> {
+    let trace = meta.get("io.kaijutsu.v1.trace")?.as_object()?;
+    let traceparent = trace.get("traceparent")?.as_str()?.trim();
+    if traceparent.is_empty() {
+        return None;
+    }
+    let tracestate = trace
+        .get("tracestate")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    Some((traceparent.to_string(), tracestate))
+}
+
+/// Validate incoming peer-kernel `_meta` claims (`io.kaijutsu.v1.kernel_id` and
+/// `io.kaijutsu.v1.causal`) against a local ceiling before binding a session or
+/// forwarding to the target kernel. Incoming claims may tighten local budgets,
+/// never raise them; malformed claims fail closed with `RefusalKind::Denied`.
+///
+/// Returns the tightened [`Invocation`] to propagate downstream when peer
+/// causal metadata was supplied.
+pub fn check_incoming_peer_meta(
+    meta: &RequestMetaObject,
+    target_kernel_id: Option<&str>,
+    is_peer_mode: bool,
+    now_epoch_ms: u64,
+) -> Result<Option<kaijutsu_kernel::invocation::Invocation>, kaijutsu_types::Refusal> {
+    let caller_kernel_id = meta
+        .get("io.kaijutsu.v1.kernel_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_kernel_id = target_kernel_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let parsed_claim = match meta.get("io.kaijutsu.v1.causal") {
+        Some(causal_val) => {
+            let claim = serde_json::from_value::<kaijutsu_kernel::invocation::PeerCausalClaim>(
+                causal_val.clone(),
+            )
+            .map_err(|e| kaijutsu_types::Refusal {
+                kind: kaijutsu_types::RefusalKind::Denied,
+                reason: format!("malformed io.kaijutsu.v1.causal metadata: {e}"),
+                subject: "io.kaijutsu.v1.causal".into(),
+                ask: None,
+                remedy: Some("send a valid PeerCausalClaim object".into()),
+            })?;
+            Some(claim)
+        }
+        None => None,
+    };
+
+    if is_peer_mode && target_kernel_id.is_none() {
+        return Err(kaijutsu_types::Refusal {
+            kind: kaijutsu_types::RefusalKind::Denied,
+            reason: "peer bridge target kernel id is not yet bound; refusing before peer crossing".into(),
+            subject: "peer".into(),
+            ask: None,
+            remedy: Some("verify SSH connectivity to the target kernel and retry".into()),
+        });
+    }
+
+    if let (Some(target_k), Some(claim)) = (target_kernel_id, parsed_claim.as_ref())
+        && let Some(expected_peer) = claim
+            .peer_kernel_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && !expected_peer.eq_ignore_ascii_case(target_k)
+    {
+        return Err(kaijutsu_types::Refusal {
+            kind: kaijutsu_types::RefusalKind::Denied,
+            reason: format!(
+                "peer_kernel_id mismatch: claim targeted '{expected_peer}' but bridge is bound to '{target_k}'"
+            ),
+            subject: format!("peer:{target_k}"),
+            ask: None,
+            remedy: Some("route the request through the peer bridge bound to the intended kernel".into()),
+        });
+    }
+
+    let mut local_inv = kaijutsu_kernel::invocation::Invocation::new(
+        PrincipalId::system(),
+        None,
+        kaijutsu_types::SessionId::new(),
+    );
+    if let Some(claim) = &parsed_claim {
+        local_inv.tighten_from_peer_claim(claim)?;
+    }
+
+    if let (Some(caller_k), Some(target_k)) = (caller_kernel_id, target_kernel_id) {
+        // Validate self-peering, deadline, token_budget, and hop_budget > 0.
+        // ExternalMcpServer already spent the hop for this crossing; do not
+        // double-spend here, just verify the tightened state is admissible.
+        local_inv.check_peer_crossing(caller_k, target_k, now_epoch_ms, None, None)?;
+        if local_inv.origin_kernel_id.is_none() {
+            local_inv.origin_kernel_id = Some(caller_k.to_string());
+        }
+        return Ok(Some(local_inv));
+    }
+
+    if parsed_claim.is_some() {
+        local_inv.check_peer_crossing("caller", "peer", now_epoch_ms, None, None)?;
+        return Ok(Some(local_inv));
+    }
+
+    Ok(None)
 }
