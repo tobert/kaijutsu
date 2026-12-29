@@ -783,7 +783,7 @@ impl ledger_events::Server for LedgerEventsForwarder {
 impl BlockEventsForwarder {
     /// Assert continuity on the ordered lane.
     ///
-    /// `0` means the peer predates the rework and is not reporting; a restart
+    /// `0` means the peer is not reporting; a restart
     /// back to 1 is a fresh subscription. Anything else that skips is a kernel
     /// bug — the bus terminates a subscriber it cannot serve rather than
     /// dropping an event, so there is no legitimate hole here.

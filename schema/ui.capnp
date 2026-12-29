@@ -2,7 +2,7 @@
 
 using Common = import "/common.capnp";
 
-# Kaijutsu UI RPC Schema (Protocol v2)
+# Kaijutsu UI RPC Schema
 # Standalone Cap'n Proto interface carried exclusively on the `kaijutsu-ui`
 # SSH subsystem. Admits authenticated user, agent, device, and unknown keys,
 # bounded by `Reader::may_read` and `RpcGate` admission tiers (T0-T3).
@@ -366,40 +366,6 @@ struct SubmitInputOutcome {
   union {
     ok @0 :Common.BlockId;         # commandBlockId
     refused @1 :Common.Refusal;
-  }
-}
-
-struct ExecuteKjOutcome {
-  union {
-    ok :group {
-      exitCode @0 :Int32;
-      stdout @1 :Text;
-      stderr @2 :Text;
-      commandBlockId @3 :Common.BlockId;
-      latchCommand @4 :Text;
-      latchTarget @5 :Text;
-      latchMessage @6 :Text;
-      hasLatch @7 :Bool;
-      # `KjResult`'s structured data, JSON-encoded — empty when the verb
-      # produced none. Always wired when available: there is no `--json`
-      # flag and no opt-in parameter, so the RPC does not grow the `kj`
-      # surface while keeping the typing intact across the wire, and a
-      # client can `jq` it the same way kaish can.
-      #
-      # The value is also persisted onto the OUTPUT block
-      # (`block_output_data` → `set_output`), reachable only by following
-      # the change feed and correlating — and `commandBlockId`, not the
-      # output block's id, is what this method returns. This field is the
-      # return path for a value the call already produced.
-      #
-      # Some `kj` verbs do not populate `.data` yet.
-      data @8 :Text;
-      # True iff `commandBlockId` names a real block. False for a quiet
-      # run, which authors no blocks — `commandBlockId` carries no meaning
-      # in that case.
-      hasCommandBlockId @10 :Bool;
-    }
-    refused @9 :Common.Refusal;
   }
 }
 
@@ -1225,9 +1191,9 @@ interface UiWorld {
   # Next free ordinal: 2.
   whoami @0 () -> (identity :Common.Identity);
 
-  # Exact UI_WIRE_VERSION match required; mismatch returns both versions.
-  bindUi @1 (trace :Common.TraceContext, wireVersion :UInt32)
-      -> (kernel :UiKernel, kernelId :Data, wireVersion :UInt32);
+  # Refuses a different protocol major (schema/README.md).
+  bindUi @1 (trace :Common.TraceContext, protocolMajor :UInt32)
+      -> (kernel :UiKernel, kernelId :Data);
 }
 
 interface UiKernel {
@@ -1239,7 +1205,7 @@ interface UiKernel {
   # Audio/MIDI rig operations live on `audio.capnp`.
 
   # Liveness & clock sample
-  ping @0 (trace :Common.TraceContext) -> (kernelId :Data, serverTimeMs :UInt64, serverTimeNs :UInt64);
+  ping @0 (trace :Common.TraceContext) -> (kernelId :Data, serverTimeNs :UInt64);
 
   # Shell (T2 FacadeReq::Shell) & durable context cwd
   shellExecute @1 (code :Text, contextId :Data, trace :Common.TraceContext, userInitiated :Bool, causalJson :Text) -> (outcome :ShellExecuteOutcome);
@@ -1340,7 +1306,7 @@ interface UiKernel {
 
   # Scoped `kj` execution (refuses root-only `kj.person`/admin verbs; those
   # require `kaijutsu-console`) and loadout-aware command catalog
-  executeKj @43 (contextId :Data, argv :List(Text), trace :Common.TraceContext, quiet :Bool) -> (outcome :ExecuteKjOutcome);
+  executeKj @43 (contextId :Data, argv :List(Text), trace :Common.TraceContext, quiet :Bool) -> (outcome :Common.ExecuteKjOutcome);
   getKjCommandCatalog @44 (contextId :Data, trace :Common.TraceContext) -> (commands :List(KjCommand));
 
   # Kernel skills catalog

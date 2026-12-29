@@ -175,7 +175,7 @@ mod tests {
         assert!(covers::<wire::DriftKind, t::DriftKind>() > 0);
         for ordinal in 0u16.. {
             let Ok(value) = wire::BlockFlowKind::try_from(ordinal) else { break };
-            let kind = parse_block_flow_kind(value).expect("no retired ordinals in protocol v2");
+            let kind = parse_block_flow_kind(value).expect("no retired ordinals");
             assert_eq!(wire::BlockFlowKind::from(kind), value);
         }
         assert!(covers::<wire::ErrorCategory, t::ErrorCategory>() > 0);

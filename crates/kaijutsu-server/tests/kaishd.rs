@@ -1,4 +1,4 @@
-//! Wave 2 wire and loopback tests for `kaijutsu-kaishd` (`kaishd.capnp` over `SSH_KAISHD_SUBSYSTEM`).
+//! Wire and loopback tests for `kaijutsu-kaishd` (`kaishd.capnp` over `SSH_KAISHD_SUBSYSTEM`).
 //!
 //! Default tests run mock `KaishdProvider` peers over real SSH + `capnp-rpc` against
 //! shipped `assets/defaults/gate.toml` (no `[global].allow` expansion).
@@ -25,7 +25,7 @@ use kaijutsu_kernel::mcp::{
 use kaijutsu_server::kaishd_capnp::{self, kaishd_host, kaishd_provider};
 use kaijutsu_server::{AuthDb, KeyRole, SharedKernel, SshServer, SshServerConfig, kaishd_reader_options};
 use kaijutsu_types::kaishd::{
-    Hello, OpStatus, OpStatusState, PROTOCOL_VERSION, Profile, Reject, RejectReason,
+    Hello, OpStatus, OpStatusState, Profile, Reject, RejectReason,
     RunKaishReply, RunKaishRequest, RunOutcome, Termination,
 };
 use kaijutsu_types::{
@@ -419,7 +419,7 @@ fn hello_v2(
     conn_seq: u64,
 ) -> Hello {
     Hello {
-        protocol_version: PROTOCOL_VERSION,
+        protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
         provider: provider.into(),
         workspace: "checkout".into(),
         workspace_root: workspace_root.into(),
@@ -1558,7 +1558,7 @@ fn real_daemon_exec_and_file_tools_loopback() {
 // ── Test wire helpers ────────────────────────────────────────────────────────
 
 fn write_hello(mut builder: kaishd_capnp::hello::Builder<'_>, h: &Hello) {
-    builder.set_protocol_version(h.protocol_version);
+    builder.set_protocol_major(h.protocol_major);
     builder.set_provider(&h.provider);
     builder.set_workspace(&h.workspace);
     builder.set_workspace_root(&h.workspace_root);

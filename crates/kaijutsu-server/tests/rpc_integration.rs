@@ -123,20 +123,9 @@ fn test_bind_kernel_creates_kernel() {
     });
 }
 
-/// Drives the raw `bindKernel` capnp method with an explicit wire version,
-/// bypassing `kaijutsu_client::RpcClient::bind_kernel` (which always sends
-/// the crate's own `WIRE_VERSION`, so it can never exercise a mismatch), and
-/// returns the refusal's error text. Panics if the kernel does not refuse.
-async fn bind_kernel_raw_expect_refused(addr: SocketAddr, client_wire_version: u32) -> String {
-    bind_kernel_at_ordinal_expect_refused(addr, client_wire_version, None).await
-}
-
-/// As [`bind_kernel_raw_expect_refused`], calling method `ordinal` of `World`
-/// by number when one is given, the way a client built from another schema
-/// does.
-async fn bind_kernel_at_ordinal_expect_refused(
-    addr: SocketAddr, client_wire_version: u32, ordinal: Option<u16>,
-) -> String {
+/// Bind the UI world with an explicit protocol major, which
+/// `RpcClient::bind_kernel` never lets a caller choose.
+async fn bind_ui_with_major(addr: SocketAddr, major: u32) -> Result<(), capnp::Error> {
     let config = kaijutsu_client::SshConfig {
         host: addr.ip().to_string(),
         port: addr.port(),
@@ -148,7 +137,7 @@ async fn bind_kernel_at_ordinal_expect_refused(
     let channel = ssh.connect().await.expect("SSH connect failed");
 
     // Mirrors `RpcClient::from_stream`, but keeps the raw `world::Client`
-    // so the caller can set an explicitly wrong wire version.
+    // so the caller can choose the protocol major.
     let compat_stream = tokio_util::compat::TokioAsyncReadCompatExt::compat(channel.into_stream());
     let (reader, writer) = futures::AsyncReadExt::split(compat_stream);
     let rpc_network = Box::new(capnp_rpc::twoparty::VatNetwork::new(
@@ -162,113 +151,22 @@ async fn bind_kernel_at_ordinal_expect_refused(
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
     tokio::task::spawn_local(rpc_system);
 
-    let mut request = match ordinal {
-        None => world.bind_ui_request(),
-        Some(ordinal) => world.client.new_call(
-            <kaijutsu_client::ui_capnp::ui_world::Client as capnp::traits::HasTypeId>::TYPE_ID,
-            ordinal,
-            None,
-        ),
-    };
-    request.get().set_wire_version(client_wire_version);
-    match request.send().promise.await {
-        Ok(_) => panic!("mismatched wire version must be refused, not tolerated"),
-        Err(e) => e.to_string(),
-    }
+    let mut request = world.bind_ui_request();
+    request.get().set_protocol_major(major);
+    request.send().promise.await.map(|_| ())
 }
 
-/// A client older than the kernel (sends a version below
-/// `kaijutsu_types::WIRE_VERSION`) is refused, and the client — the stale
-/// side — gets the rebuild advice. Regression guard for the defect where
-/// the remedy named the wrong side regardless of which one was actually
-/// stale.
+/// The kernel refuses another protocol major, naming both, and binds its own.
 #[test]
-fn test_bind_kernel_rejects_stale_client() {
+fn bind_refuses_another_protocol_major() {
     run_local(|| async {
+        use kaijutsu_types::PROTOCOL_MAJOR;
         let addr = start_server().await;
-        // 0 is the reserved "predates this field" sentinel — always below
-        // any real version, so this is always the client-stale direction.
-        const STALE_CLIENT_VERSION: u32 = 0;
-        let msg = bind_kernel_raw_expect_refused(addr, STALE_CLIENT_VERSION).await;
-
-        assert!(
-            msg.contains(&STALE_CLIENT_VERSION.to_string()),
-            "error must name the client's wire version: {msg}"
-        );
-        assert!(
-            msg.contains(&kaijutsu_types::WIRE_VERSION.to_string()),
-            "error must name the kernel's wire version: {msg}"
-        );
-        assert!(msg.contains("client is stale"), "error must blame the client: {msg}");
-        assert!(
-            !msg.contains("kernel is stale"),
-            "error must not also blame the kernel, which is correct: {msg}"
-        );
-    });
-}
-
-/// A client newer than the kernel (sends a version above
-/// `kaijutsu_types::WIRE_VERSION`) is refused too, and this time the
-/// *kernel* — the stale side — gets the rebuild-and-restart advice, not the
-/// client that is actually correct.
-#[test]
-fn test_bind_kernel_rejects_stale_kernel() {
-    run_local(|| async {
-        let addr = start_server().await;
-        const NEWER_CLIENT_VERSION: u32 = 999_999;
-        assert!(
-            NEWER_CLIENT_VERSION > kaijutsu_types::WIRE_VERSION,
-            "test constant must actually be newer than the real version"
-        );
-        let msg = bind_kernel_raw_expect_refused(addr, NEWER_CLIENT_VERSION).await;
-
-        assert!(
-            msg.contains(&NEWER_CLIENT_VERSION.to_string()),
-            "error must name the client's wire version: {msg}"
-        );
-        assert!(
-            msg.contains(&kaijutsu_types::WIRE_VERSION.to_string()),
-            "error must name the kernel's wire version: {msg}"
-        );
-        assert!(msg.contains("kernel is stale"), "error must blame the kernel: {msg}");
-        assert!(
-            !msg.contains("client is stale"),
-            "error must not also blame the client, which is correct: {msg}"
-        );
-    });
-}
-
-/// A client one version behind is refused with the rebuild-the-client advice,
-/// a client one version ahead with the stale-kernel advice, and a
-/// pre-versioned client (0) as stale. The current version binds.
-#[test]
-fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
-    run_local(|| async {
-        let addr = start_server().await;
-        assert_eq!(kaijutsu_types::UI_WIRE_VERSION, 1);
-
-        let msg = bind_kernel_raw_expect_refused(addr, 0).await;
-        assert!(msg.contains("client wire version 0") && msg.contains("kernel wire version 1"), "{msg}");
-        assert!(msg.contains("client is stale"), "{msg}");
-
-        let msg = bind_kernel_raw_expect_refused(addr, 2).await;
-        assert!(msg.contains("client wire version 2") && msg.contains("kernel wire version 1"), "{msg}");
-        assert!(msg.contains("kernel is stale"), "{msg}");
-
-        let client = connect_client(addr).await;
-        client.bind_kernel().await.expect("the current version binds");
-    });
-}
-
-/// A client built from an older schema calls `bindKernel` by the ordinal it
-/// was built with. That ordinal is 2 in every schema, so the client reads the
-/// version refusal and not an unimplemented or misread call.
-#[test]
-fn an_old_clients_bind_kernel_ordinal_still_reaches_the_version_check() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let msg = bind_kernel_at_ordinal_expect_refused(addr, 0, Some(1)).await;
-        assert!(msg.contains("client wire version 0") && msg.contains("client is stale"), "{msg}");
+        let other = PROTOCOL_MAJOR + 1;
+        let refusal = bind_ui_with_major(addr, other).await.expect_err("another major is refused").to_string();
+        assert!(refusal.contains(&format!("peer speaks {other}")), "{refusal}");
+        assert!(refusal.contains(&format!("kernel speaks {PROTOCOL_MAJOR}")), "{refusal}");
+        bind_ui_with_major(addr, PROTOCOL_MAJOR).await.expect("the same major binds");
     });
 }
 

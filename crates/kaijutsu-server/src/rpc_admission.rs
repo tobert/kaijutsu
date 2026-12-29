@@ -1,4 +1,5 @@
-//! Wire admission boundary (`RpcGate`, tiers T0–T5) for `kaijutsu-rpc`.
+//! Wire admission boundary (`RpcGate`, tiers T0–T5) for the Cap'n Proto
+//! subsystems.
 //!
 //! `KernelImpl` holds only an [`RpcGate`] and has no direct access to
 //! `&Kernel`, `&SharedBlockStore`, `&KernelDb`, or `&ConnectionState`. Every
@@ -64,13 +65,13 @@ pub struct RpcInventoryEntry {
     pub notes: &'static str,
 }
 
-/// Complete inventory of all active Protocol v2 RPC methods across every
+/// Complete inventory of all active RPC methods across every
 /// standalone subsystem schema (`ui.capnp`, `console.capnp`, `control.capnp`,
 /// `audio.capnp`, `video.capnp`, `xr.capnp`).
 pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     // UiWorld (2 active)
     RpcInventoryEntry { interface: "UiWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
-    RpcInventoryEntry { interface: "UiWorld", ordinal: 1, method: "bindUi", tier: RpcTier::T0, returns_capability: Some("UiKernel"), callback: None, notes: "enforces exact UI_WIRE_VERSION" },
+    RpcInventoryEntry { interface: "UiWorld", ordinal: 1, method: "bindUi", tier: RpcTier::T0, returns_capability: Some("UiKernel"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
     // Vfs (5 active, on kaijutsu-ui)
     RpcInventoryEntry { interface: "Vfs", ordinal: 0, method: "read", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "admit_cas_read on /v/cas" },
     RpcInventoryEntry { interface: "Vfs", ordinal: 1, method: "write", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "live ConfigReach + OwnerUserKey (#21)" },
@@ -128,7 +129,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "UiKernel", ordinal: 47, method: "readText", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "admit_context_read before & after waitMs + held/isolated redaction (gen=0)" },
     // ConsoleWorld (2 active, kaijutsu-console — live root KeyRole::User only)
     RpcInventoryEntry { interface: "ConsoleWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
-    RpcInventoryEntry { interface: "ConsoleWorld", ordinal: 1, method: "bindConsole", tier: RpcTier::T3, returns_capability: Some("Console"), callback: None, notes: "enforces exact CONSOLE_WIRE_VERSION" },
+    RpcInventoryEntry { interface: "ConsoleWorld", ordinal: 1, method: "bindConsole", tier: RpcTier::T3, returns_capability: Some("Console"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
     // Console (11 active: @0..@10)
     RpcInventoryEntry { interface: "Console", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
     RpcInventoryEntry { interface: "Console", ordinal: 1, method: "executeKj", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "root-console kj execution including kj::person & admin verbs" },
@@ -143,7 +144,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "Console", ordinal: 10, method: "assistStop", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
     // ControlWorld (2 active, kaijutsu-control)
     RpcInventoryEntry { interface: "ControlWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
-    RpcInventoryEntry { interface: "ControlWorld", ordinal: 1, method: "bindControl", tier: RpcTier::T0, returns_capability: Some("Control"), callback: None, notes: "enforces exact CONTROL_WIRE_VERSION" },
+    RpcInventoryEntry { interface: "ControlWorld", ordinal: 1, method: "bindControl", tier: RpcTier::T0, returns_capability: Some("Control"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
     // Control (7 active: @0..@6)
     RpcInventoryEntry { interface: "Control", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
     RpcInventoryEntry { interface: "Control", ordinal: 1, method: "listAsks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "conceal_asks" },
@@ -154,7 +155,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "Control", ordinal: 6, method: "bindSession", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "live root owner + live non-root enrolled agent; mcp-<owner> placement" },
     // AudioWorld (2 active, kaijutsu-audio — verified live audio/<host> rigs)
     RpcInventoryEntry { interface: "AudioWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
-    RpcInventoryEntry { interface: "AudioWorld", ordinal: 1, method: "bindAudio", tier: RpcTier::T5, returns_capability: Some("Audio"), callback: None, notes: "enforces exact AUDIO_WIRE_VERSION" },
+    RpcInventoryEntry { interface: "AudioWorld", ordinal: 1, method: "bindAudio", tier: RpcTier::T5, returns_capability: Some("Audio"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
     // Audio (10 active: @0..@9)
     RpcInventoryEntry { interface: "Audio", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
     RpcInventoryEntry { interface: "Audio", ordinal: 1, method: "listTracks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "live beat tracks" },
@@ -168,7 +169,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "Audio", ordinal: 9, method: "listMidiProfiles", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig_or_owner + /config/midi/devices snapshot" },
     // VideoWorld & Video (3 active, kaijutsu-video reserved)
     RpcInventoryEntry { interface: "VideoWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
-    RpcInventoryEntry { interface: "VideoWorld", ordinal: 1, method: "bindVideo", tier: RpcTier::T0, returns_capability: Some("Video"), callback: None, notes: "enforces exact VIDEO_WIRE_VERSION" },
+    RpcInventoryEntry { interface: "VideoWorld", ordinal: 1, method: "bindVideo", tier: RpcTier::T0, returns_capability: Some("Video"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
     RpcInventoryEntry { interface: "Video", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
     // XrHost & XrSession (4 active, kaijutsu-xr)
     RpcInventoryEntry { interface: "XrHost", ordinal: 0, method: "probe", tier: RpcTier::T0, returns_capability: None, callback: Some("Headset"), notes: "one-shot XR SceneState inspection" },
@@ -642,7 +643,7 @@ impl RpcGate {
         DriftCancelGuard { gate: self, staged_id }
     }
 
-    /// T2 editor guard (wave1-1a adds pre-edit `Capability::Editor` + `ConfigReach`).
+    /// T2 editor guard (`Capability::Editor` and `ConfigReach` before the edit).
     pub(crate) fn admit_editor(&self) -> EditorGuard {
         EditorGuard {
             kernel: self.kernel.clone(),
@@ -781,7 +782,7 @@ impl RpcGate {
 
     /// Admission for `declareContextMcpServers`. Host-side stdio MCP launches
     /// run on the server host, so only the verified `user` key of the person
-    /// who owns `ctx` is admitted (`docs/rings.md`, "1B. Out-of-kernel host exec").
+    /// who owns `ctx` is admitted (`docs/rings.md`, "Out-of-kernel host exec").
     pub(crate) async fn admit_context_mcp_declare(
         &self,
         ctx: ContextId,
@@ -2682,7 +2683,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rpc_inventory_covers_all_wave2_subsystem_methods_with_unique_ordinals() {
+    fn rpc_inventory_covers_every_subsystem_method_with_unique_ordinals() {
         // Parse every `interface <Name> { <method> @<ordinal>(...); }` from the
         // actual workspace `.capnp` schema files so any schema drift fails loudly.
         let schemas: &[(&str, &str)] = &[

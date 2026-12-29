@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kaijutsu_audio::{CaptureLimits, CaptureRing, Tracker, MIDI_CAPTURE_MIME};
-use kaijutsu_client::{ActorHandle, ConnectionStatus, SshConfig};
+use kaijutsu_client::{AudioActorHandle, ConnectionStatus, SshConfig};
 use kaijutsu_types::ContextId;
 use tokio::sync::watch;
 
@@ -95,7 +95,7 @@ pub struct Engine {
 impl Engine {
     /// Start local I/O. With no context, capture and external clock reports
     /// are disabled; playback and device presence remain active.
-    pub fn start(actor: ActorHandle, ssh: SshConfig, context: Option<ContextId>, options: Options) -> Result<Self, String> {
+    pub fn start(actor: AudioActorHandle, ssh: SshConfig, context: Option<ContextId>, options: Options) -> Result<Self, String> {
         if !options.audio && !options.midi && !options.pcm_inputs {
             return Err("enable audio, MIDI or music inputs".into());
         }
@@ -231,7 +231,7 @@ impl EarState {
     }
 }
 
-async fn fetch_profiles(actor: &ActorHandle) -> Result<Vec<DeviceMatch>, String> {
+async fn fetch_profiles(actor: &AudioActorHandle) -> Result<Vec<DeviceMatch>, String> {
     let entries = actor.list_midi_profiles().await.map_err(|e| e.to_string())?;
     let mut profiles = Vec::new();
     for (name, body) in entries.into_iter().take(MAX_PROFILES as usize) {
@@ -256,7 +256,7 @@ fn policy_paths(options: &Options) -> Vec<String> {
 /// Read the device policy. Only a layer the VFS says does not exist is
 /// skipped; any other failure keeps the policy in force (or keeps it pending),
 /// so a kernel hiccup never swaps a configured rig for the defaults.
-async fn refresh_policy(actor: &ActorHandle, options: &Options, slot: &crate::device_supervisor::PolicySlot) -> Result<(), String> {
+async fn refresh_policy(actor: &AudioActorHandle, options: &Options, slot: &crate::device_supervisor::PolicySlot) -> Result<(), String> {
     use crate::device_supervisor::PolicySource;
     for path in policy_paths(options) {
         let body = match actor.read_audio_config(path.clone()).await {
@@ -290,7 +290,7 @@ async fn refresh_policy(actor: &ActorHandle, options: &Options, slot: &crate::de
     Ok(())
 }
 
-async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Observer>, dj: &mut DjHandle, mut stop: watch::Receiver<bool>, options: &Options, policy: &crate::device_supervisor::PolicySlot) -> Result<(), String> {
+async fn serve(actor: &AudioActorHandle, context: Option<ContextId>, ear: Option<Observer>, dj: &mut DjHandle, mut stop: watch::Receiver<bool>, options: &Options, policy: &crate::device_supervisor::PolicySlot) -> Result<(), String> {
     let midi = options.midi;
     let routes = Arc::new(RwLock::new(BTreeMap::new()));
     let _exchange = if midi {
@@ -633,7 +633,7 @@ mod tests {
     fn a_terminal_connection_stops_the_daemon_with_its_reason() {
         let options = Options { audio: false, midi: false, pcm_inputs: false, ..Options::default() };
         let mut dj = DjHandle::start(&options, crate::audio_sched::OutputControl::new()).unwrap();
-        let (actor, _commands, status) = ActorHandle::with_status_for_test();
+        let (actor, _commands, status) = AudioActorHandle::with_status_for_test();
         let (_stop, stop_rx) = watch::channel(false);
         let policy = crate::device_supervisor::PolicySlot::new();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

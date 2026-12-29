@@ -59,7 +59,7 @@ fn arm_proposal<A: ConsoleAdapter>(session: &mut ConsoleSession<A>, width: u16, 
 }
 
 /// Falsifying test:
-/// 1. Unassisted / old-kernel / missing-model console compose MUST NOT submit
+/// 1. Unassisted / not-configured / missing-model console compose MUST NOT submit
 ///    text as shell; it displays safe guidance instead.
 /// 2. `Ctrl+Z` opens the explicit human shell and returning preserves the
 ///    compose draft (both unassisted and during a one-shot hold).
@@ -69,7 +69,7 @@ fn arm_proposal<A: ConsoleAdapter>(session: &mut ConsoleSession<A>, width: u16, 
 ///    authorizes execution, and never switches context.
 #[test]
 fn falsifying_unassisted_never_runs_shell_draft_preserved_and_one_shot_only() {
-    let mut fixture = ScriptedConsoleFixture::new(FixtureScenario::OldKernel);
+    let mut fixture = ScriptedConsoleFixture::new(FixtureScenario::NotConfigured);
     let snap = fixture.welcome_snapshot();
     let WelcomeResult::Connected(auth) = fixture.apply_welcome(super::contract::WelcomeRequest {
         action: WelcomeAction::Connect,
@@ -78,29 +78,29 @@ fn falsifying_unassisted_never_runs_shell_draft_preserved_and_one_shot_only() {
         host: snap.connect_host.clone(),
         port: snap.connect_port,
     }) else {
-        panic!("expected connected unassisted on old kernel");
+        panic!("expected connected unassisted without assistance configured");
     };
     let mut session = ConsoleSession::from_authenticated(fixture, auth);
     assert_eq!(session.phase, ConsolePhase::ConnectedUnassisted);
     assert!(matches!(
         session.capability,
-        AssistCapability::Unavailable(GuidanceReason::OldKernel { .. })
+        AssistCapability::Unavailable(GuidanceReason::NotConfigured)
     ));
 
     type_text(&mut session, "rm -rf /tmp/never-run");
     session.handle_key(key(KeyCode::Enter));
     assert!(
         session.adapter.shell_commands.is_empty(),
-        "ordinary compose on old kernel must never run as shell"
+        "ordinary compose without assistance must never run as shell"
     );
     assert!(
         session.adapter.assisted_submits.is_empty(),
-        "old kernel must not submit assisted turn"
+        "an unconfigured kernel must not submit assisted turn"
     );
-    let old_screen = render_text(&session, 90, 24);
+    let screen = render_text(&session, 90, 24);
     assert!(
-        old_screen.contains("OLD KERNEL") && old_screen.contains("Ctrl-Z"),
-        "expected old-kernel safe guidance, got:\n{old_screen}"
+        screen.contains("NOT CONFIGURED") && screen.contains("Ctrl-Z"),
+        "expected safe guidance, got:\n{screen}"
     );
 
     let saved_draft = session.draft.clone();

@@ -18,7 +18,7 @@ use kaijutsu_client::{HostKeyPolicy, KeySource, SshClient, SshConfig};
 use kaijutsu_server::kaishd_capnp::{self, kaishd_host, kaishd_provider};
 use kaijutsu_server::{AuthDb, KeyRole, kaishd_reader_options};
 use kaijutsu_types::kaishd::{
-    Hello, PROTOCOL_VERSION, Profile, RejectReason, Termination, normalize_rel_cwd,
+    Hello, Profile, RejectReason, Termination, normalize_rel_cwd,
 };
 use kaijutsu_types::{PrincipalId, SSH_KAISHD_SUBSYSTEM};
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
@@ -87,7 +87,7 @@ impl LoopbackKaishd {
             generation: generation.to_string(),
         });
         let hello = Hello {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: fingerprint.clone(),
             workspace: workspace.to_string(),
             workspace_root: canonical_root.display().to_string(),
@@ -466,7 +466,7 @@ impl kaishd_provider::Server for LoopbackProvider {
 }
 
 fn write_hello(mut builder: kaishd_capnp::hello::Builder<'_>, h: &Hello) {
-    builder.set_protocol_version(h.protocol_version);
+    builder.set_protocol_major(h.protocol_major);
     builder.set_provider(&h.provider);
     builder.set_workspace(&h.workspace);
     builder.set_workspace_root(&h.workspace_root);

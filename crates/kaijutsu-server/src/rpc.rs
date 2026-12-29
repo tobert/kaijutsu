@@ -1770,7 +1770,7 @@ pub async fn create_shared_kernel_with_confinement(
     Ok(Arc::new(shared))
 }
 
-// --- Per-Subsystem World Implementations (Protocol v2) ---
+// --- One world per subsystem ---
 
 fn fill_identity(
     registry: &ServerRegistry,
@@ -1784,169 +1784,167 @@ fn fill_identity(
     identity.set_principal_id(conn.principal.as_bytes());
 }
 
-fn check_version(subsystem: &str, client_version: u32, server_version: u32) -> Result<(), capnp::Error> {
-    if client_version != server_version {
-        let msg = kaijutsu_types::wire_version_mismatch_message(client_version, server_version);
-        log::error!("bind {subsystem} refused: {msg}");
-        return Err(capnp::Error::failed(msg));
-    }
-    Ok(())
+/// This host's wallclock in ns since the epoch.
+fn epoch_ns_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
 }
 
+/// Fill a track listing. A `hidden` context is left out of the attachments,
+/// and a hidden score context reads as the nil id.
+fn set_tracks(
+    mut list: capnp::struct_list::Builder<'_, track_info::Owned>,
+    tracks: &[kaijutsu_kernel::hyoushigi::TrackSnapshot],
+    hidden: &HashSet<ContextId>,
+) {
+    for (i, t) in tracks.iter().enumerate() {
+        let mut b = list.reborrow().get(i as u32);
+        b.set_id(t.id.as_str());
+        if hidden.contains(&t.score_context) {
+            b.set_score_context_id(&[0u8; 16]);
+        } else {
+            b.set_score_context_id(t.score_context.as_bytes());
+        }
+        b.set_playing(t.playing);
+        b.set_playhead_tick(t.playhead);
+        b.set_period_us(t.period.as_micros() as u64);
+        b.set_beats_per_phrase(t.beats_per_phrase);
+        b.set_beat_count(t.beat_count);
+        b.set_last_epoch_ns(t.last_epoch_ns);
+        b.set_clock_kind(&t.clock_kind);
+        let visible_attached: Vec<_> =
+            t.attached.iter().filter(|ctx| !hidden.contains(*ctx)).collect();
+        let mut att = b.init_attached(visible_attached.len() as u32);
+        for (j, ctx) in visible_attached.iter().enumerate() {
+            att.set(j as u32, ctx.as_bytes());
+        }
+    }
+}
+
+/// `executeKj`'s argv, bounded.
+fn read_kj_argv(argv: capnp::text_list::Reader<'_>) -> Result<Vec<String>, capnp::Error> {
+    let argv = argv.iter().map(|arg| Ok(arg?.to_str()?.to_owned())).collect::<Result<Vec<_>, capnp::Error>>()?;
+    if argv.len() > 64 || argv.iter().any(|arg| arg.len() > 16 * 1024) {
+        return Err(capnp::Error::failed("kj argv exceeds wire limits".into()));
+    }
+    Ok(argv)
+}
+
+fn set_execute_kj_outcome(
+    out: execute_kj_outcome::Builder<'_>,
+    outcome: Result<kaijutsu_kernel::runtime::structured::ExecutedKj, kaijutsu_types::Refusal>,
+) {
+    match outcome {
+        Ok(executed) => {
+            let mut ok = out.init_ok();
+            ok.set_exit_code(executed.exit_code);
+            ok.set_stdout(&executed.stdout);
+            ok.set_stderr(&executed.stderr);
+            if let Some(command_block_id) = &executed.command_block_id {
+                set_block_id(&mut ok.reborrow().init_command_block_id(), command_block_id);
+                ok.set_has_command_block_id(true);
+            } else {
+                ok.set_has_command_block_id(false);
+            }
+            if let Some(latch) = executed.latch {
+                ok.set_latch_command(&latch.command);
+                ok.set_latch_target(&latch.target);
+                ok.set_latch_message(&latch.hint);
+                ok.set_has_latch(true);
+            } else {
+                ok.set_latch_command("");
+                ok.set_latch_target("");
+                ok.set_latch_message("");
+                ok.set_has_latch(false);
+            }
+            // Empty string when no structured data (serde_json::Value never serializes to "").
+            let data_json = executed.data.as_ref().map(|v| {
+                serde_json::to_string(v).expect("serde_json::Value always serializes")
+            }).unwrap_or_default();
+            ok.set_data(&data_json);
+        }
+        Err(refusal) => {
+            let mut b = out.init_refused();
+            set_refusal(&mut b, &refusal);
+        }
+    }
+}
+
+/// One subsystem's bootstrap: `whoami` and the bind that checks the protocol
+/// major and hands out the capability `$make` builds.
 macro_rules! world_impl {
-    ($name:ident) => {
+    ($name:ident, $subsystem:expr, $world:path, $bind:ident($params:ty, $results:ty),
+     whoami($whoami_params:ty, $whoami_results:ty), $set:ident, $make:expr) => {
         pub struct $name {
             registry: Arc<ServerRegistry>,
             connection: Rc<RefCell<ConnectionState>>,
         }
+
         impl $name {
             pub fn new(registry: Arc<ServerRegistry>, connection: Rc<RefCell<ConnectionState>>) -> Self {
                 Self { registry, connection }
             }
         }
+
+        impl $world for $name {
+            fn whoami(
+                self: Rc<Self>,
+                _params: $whoami_params,
+                mut results: $whoami_results,
+            ) -> Promise<(), capnp::Error> {
+                fill_identity(&self.registry, &self.connection, results.get().init_identity());
+                Promise::ok(())
+            }
+
+            fn $bind(self: Rc<Self>, params: $params, mut results: $results) -> Promise<(), capnp::Error> {
+                let p = pry!(params.get());
+                let _span = extract_rpc_trace(p.get_trace(), stringify!($bind)).entered();
+                if let Err(mismatch) = kaijutsu_types::check_protocol_major(p.get_protocol_major()) {
+                    log::error!("bind {} refused: {mismatch}", $subsystem);
+                    return Promise::err(capnp::Error::failed(mismatch));
+                }
+                let kernel = self.registry.kernel.clone();
+                let mut r = results.get();
+                r.set_kernel_id(kernel.id.as_bytes());
+                r.$set(capnp_rpc::new_client($make(kernel, self.connection.clone())));
+                Promise::ok(())
+            }
+        }
     };
 }
 
-world_impl!(UiWorldImpl);
-world_impl!(ConsoleWorldImpl);
-world_impl!(ControlWorldImpl);
-world_impl!(AudioWorldImpl);
-world_impl!(VideoWorldImpl);
-
-impl ui_world::Server for UiWorldImpl {
-    fn whoami(
-        self: Rc<Self>,
-        _params: ui_world::WhoamiParams,
-        mut results: ui_world::WhoamiResults,
-    ) -> Promise<(), capnp::Error> {
-        fill_identity(&self.registry, &self.connection, results.get().init_identity());
-        Promise::ok(())
-    }
-
-    fn bind_ui(
-        self: Rc<Self>,
-        params: ui_world::BindUiParams,
-        mut results: ui_world::BindUiResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = tracing::info_span!("rpc", method = "bind_ui").entered();
-        pry!(check_version("kaijutsu-ui", p.get_wire_version(), kaijutsu_types::UI_WIRE_VERSION));
-        let kernel = self.registry.kernel.clone();
-        let impl_ = KernelImpl::new(kernel.clone(), self.connection.clone());
-        results.get().set_kernel(capnp_rpc::new_client(impl_));
-        results.get().set_kernel_id(kernel.id.as_bytes());
-        results.get().set_wire_version(kaijutsu_types::UI_WIRE_VERSION);
-        Promise::ok(())
-    }
-}
-
-impl console_capnp::console_world::Server for ConsoleWorldImpl {
-    fn whoami(
-        self: Rc<Self>,
-        _params: console_capnp::console_world::WhoamiParams,
-        mut results: console_capnp::console_world::WhoamiResults,
-    ) -> Promise<(), capnp::Error> {
-        fill_identity(&self.registry, &self.connection, results.get().init_identity());
-        Promise::ok(())
-    }
-
-    fn bind_console(
-        self: Rc<Self>,
-        params: console_capnp::console_world::BindConsoleParams,
-        mut results: console_capnp::console_world::BindConsoleResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = tracing::info_span!("rpc", method = "bind_console").entered();
-        pry!(check_version("kaijutsu-console", p.get_wire_version(), kaijutsu_types::CONSOLE_WIRE_VERSION));
-        let kernel = self.registry.kernel.clone();
-        let impl_ = ConsoleImpl { gate: crate::rpc_admission::RpcGate::new(kernel.clone(), self.connection.clone()) };
-        results.get().set_console(capnp_rpc::new_client(impl_));
-        results.get().set_kernel_id(kernel.id.as_bytes());
-        results.get().set_wire_version(kaijutsu_types::CONSOLE_WIRE_VERSION);
-        Promise::ok(())
-    }
-}
-
-impl control_capnp::control_world::Server for ControlWorldImpl {
-    fn whoami(
-        self: Rc<Self>,
-        _params: control_capnp::control_world::WhoamiParams,
-        mut results: control_capnp::control_world::WhoamiResults,
-    ) -> Promise<(), capnp::Error> {
-        fill_identity(&self.registry, &self.connection, results.get().init_identity());
-        Promise::ok(())
-    }
-
-    fn bind_control(
-        self: Rc<Self>,
-        params: control_capnp::control_world::BindControlParams,
-        mut results: control_capnp::control_world::BindControlResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = tracing::info_span!("rpc", method = "bind_control").entered();
-        pry!(check_version("kaijutsu-control", p.get_wire_version(), kaijutsu_types::CONTROL_WIRE_VERSION));
-        let kernel = self.registry.kernel.clone();
-        let impl_ = ControlImpl { gate: crate::rpc_admission::RpcGate::new(kernel.clone(), self.connection.clone()) };
-        results.get().set_control(capnp_rpc::new_client(impl_));
-        results.get().set_kernel_id(kernel.id.as_bytes());
-        results.get().set_wire_version(kaijutsu_types::CONTROL_WIRE_VERSION);
-        Promise::ok(())
-    }
-}
-
-impl audio_capnp::audio_world::Server for AudioWorldImpl {
-    fn whoami(
-        self: Rc<Self>,
-        _params: audio_capnp::audio_world::WhoamiParams,
-        mut results: audio_capnp::audio_world::WhoamiResults,
-    ) -> Promise<(), capnp::Error> {
-        fill_identity(&self.registry, &self.connection, results.get().init_identity());
-        Promise::ok(())
-    }
-
-    fn bind_audio(
-        self: Rc<Self>,
-        params: audio_capnp::audio_world::BindAudioParams,
-        mut results: audio_capnp::audio_world::BindAudioResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = tracing::info_span!("rpc", method = "bind_audio").entered();
-        pry!(check_version("kaijutsu-audio", p.get_wire_version(), kaijutsu_types::AUDIO_WIRE_VERSION));
-        let kernel = self.registry.kernel.clone();
-        let impl_ = AudioImpl { gate: crate::rpc_admission::RpcGate::new(kernel.clone(), self.connection.clone()) };
-        results.get().set_audio(capnp_rpc::new_client(impl_));
-        results.get().set_kernel_id(kernel.id.as_bytes());
-        results.get().set_wire_version(kaijutsu_types::AUDIO_WIRE_VERSION);
-        Promise::ok(())
-    }
-}
-
-impl video_capnp::video_world::Server for VideoWorldImpl {
-    fn whoami(
-        self: Rc<Self>,
-        _params: video_capnp::video_world::WhoamiParams,
-        mut results: video_capnp::video_world::WhoamiResults,
-    ) -> Promise<(), capnp::Error> {
-        fill_identity(&self.registry, &self.connection, results.get().init_identity());
-        Promise::ok(())
-    }
-
-    fn bind_video(
-        self: Rc<Self>,
-        params: video_capnp::video_world::BindVideoParams,
-        mut results: video_capnp::video_world::BindVideoResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _span = tracing::info_span!("rpc", method = "bind_video").entered();
-        pry!(check_version("kaijutsu-video", p.get_wire_version(), kaijutsu_types::VIDEO_WIRE_VERSION));
-        let kernel = self.registry.kernel.clone();
-        let impl_ = VideoImpl { gate: crate::rpc_admission::RpcGate::new(kernel.clone(), self.connection.clone()) };
-        results.get().set_video(capnp_rpc::new_client(impl_));
-        results.get().set_kernel_id(kernel.id.as_bytes());
-        results.get().set_wire_version(kaijutsu_types::VIDEO_WIRE_VERSION);
-        Promise::ok(())
-    }
-}
+world_impl!(
+    UiWorldImpl, kaijutsu_types::SSH_UI_SUBSYSTEM, ui_world::Server,
+    bind_ui(ui_world::BindUiParams, ui_world::BindUiResults),
+    whoami(ui_world::WhoamiParams, ui_world::WhoamiResults),
+    set_kernel, KernelImpl::new
+);
+world_impl!(
+    ConsoleWorldImpl, kaijutsu_types::SSH_CONSOLE_SUBSYSTEM, console_capnp::console_world::Server,
+    bind_console(console_capnp::console_world::BindConsoleParams, console_capnp::console_world::BindConsoleResults),
+    whoami(console_capnp::console_world::WhoamiParams, console_capnp::console_world::WhoamiResults),
+    set_console, |kernel, connection| ConsoleImpl { gate: crate::rpc_admission::RpcGate::new(kernel, connection) }
+);
+world_impl!(
+    ControlWorldImpl, kaijutsu_types::SSH_CONTROL_SUBSYSTEM, control_capnp::control_world::Server,
+    bind_control(control_capnp::control_world::BindControlParams, control_capnp::control_world::BindControlResults),
+    whoami(control_capnp::control_world::WhoamiParams, control_capnp::control_world::WhoamiResults),
+    set_control, |kernel, connection| ControlImpl { gate: crate::rpc_admission::RpcGate::new(kernel, connection) }
+);
+world_impl!(
+    AudioWorldImpl, kaijutsu_types::SSH_AUDIO_SUBSYSTEM, audio_capnp::audio_world::Server,
+    bind_audio(audio_capnp::audio_world::BindAudioParams, audio_capnp::audio_world::BindAudioResults),
+    whoami(audio_capnp::audio_world::WhoamiParams, audio_capnp::audio_world::WhoamiResults),
+    set_audio, |kernel, connection| AudioImpl { gate: crate::rpc_admission::RpcGate::new(kernel, connection) }
+);
+world_impl!(
+    VideoWorldImpl, kaijutsu_types::SSH_VIDEO_SUBSYSTEM, video_capnp::video_world::Server,
+    bind_video(video_capnp::video_world::BindVideoParams, video_capnp::video_world::BindVideoResults),
+    whoami(video_capnp::video_world::WhoamiParams, video_capnp::video_world::WhoamiResults),
+    set_video, |kernel, connection| VideoImpl { gate: crate::rpc_admission::RpcGate::new(kernel, connection) }
+);
 
 struct ConsoleImpl {
     gate: crate::rpc_admission::RpcGate,
@@ -2389,7 +2387,7 @@ impl ui_kernel::Server for KernelImpl {
 
             tokio::task::spawn_local(async move {
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
-                // An older client answers `onEditorOpen` as unimplemented: it cannot pop editors.
+                // A client that answers `onEditorOpen` as unimplemented cannot pop editors.
                 let mut cannot_pop_editors = false;
                 let mut cannot_take_register_writes = false;
                 const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2445,7 +2443,7 @@ impl ui_kernel::Server for KernelImpl {
                                 EditorFlow::OpenRequested { session_id, ref state, .. } => {
                                     let mut req = callback.on_editor_open_request();
                                     set_editor_state(req.get().init_state(), session_id, state);
-                                    await_newer_editor_callback(
+                                    await_optional_editor_callback(
                                         req.send().promise, CALLBACK_TIMEOUT, kernel_id,
                                         "onEditorOpen", &mut cannot_pop_editors,
                                     ).await
@@ -2462,7 +2460,7 @@ impl ui_kernel::Server for KernelImpl {
                                     let mut req = callback.on_register_write_request();
                                     req.get().set_seq(seq);
                                     set_register_write(req.get().init_write(), write);
-                                    await_newer_editor_callback(
+                                    await_optional_editor_callback(
                                         req.send().promise, CALLBACK_TIMEOUT, kernel_id,
                                         "onRegisterWrite", &mut cannot_take_register_writes,
                                     ).await
@@ -3143,14 +3141,7 @@ impl ui_kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "execute_kj");
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-        let argv_reader = pry!(p.get_argv());
-        let mut argv = Vec::with_capacity(argv_reader.len() as usize);
-        for item in argv_reader.iter() {
-            argv.push(pry!(pry!(item).to_str()).to_owned());
-        }
-        if argv.len() > 64 || argv.iter().any(|arg| arg.len() > 16 * 1024) {
-            return Promise::err(capnp::Error::failed("kj argv exceeds wire limits".into()));
-        }
+        let argv = pry!(read_kj_argv(pry!(p.get_argv())));
         let quiet = p.get_quiet();
         let principal = self.gate.admit_liveness().principal();
         trace_span.record("principal.id", principal.to_string());
@@ -3166,40 +3157,7 @@ impl ui_kernel::Server for KernelImpl {
                 Err(crate::rpc_admission::WireAdmissionError::Refused(r)) => Err(r),
                 Err(crate::rpc_admission::WireAdmissionError::Rpc(e)) => return Err(e),
             };
-            match outcome {
-                Ok(executed) => {
-                    let mut out = results.get().init_outcome().init_ok();
-                    out.set_exit_code(executed.exit_code);
-                    out.set_stdout(&executed.stdout);
-                    out.set_stderr(&executed.stderr);
-                    if let Some(command_block_id) = &executed.command_block_id {
-                        set_block_id(&mut out.reborrow().init_command_block_id(), command_block_id);
-                        out.set_has_command_block_id(true);
-                    } else {
-                        out.set_has_command_block_id(false);
-                    }
-                    if let Some(latch) = executed.latch {
-                        out.set_latch_command(&latch.command);
-                        out.set_latch_target(&latch.target);
-                        out.set_latch_message(&latch.hint);
-                        out.set_has_latch(true);
-                    } else {
-                        out.set_latch_command("");
-                        out.set_latch_target("");
-                        out.set_latch_message("");
-                        out.set_has_latch(false);
-                    }
-                    // Empty string when no structured data (serde_json::Value never serializes to "").
-                    let data_json = executed.data.as_ref().map(|v| {
-                        serde_json::to_string(v).expect("serde_json::Value always serializes")
-                    }).unwrap_or_default();
-                    out.set_data(&data_json);
-                }
-                Err(refusal) => {
-                    let mut b = results.get().init_outcome().init_refused();
-                    set_refusal(&mut b, &refusal);
-                }
-            }
+            set_execute_kj_outcome(results.get().init_outcome(), outcome);
             Ok(())
         }.instrument(trace_span))
     }
@@ -3592,29 +3550,7 @@ impl ui_kernel::Server for KernelImpl {
                     let tracks = guard.list_tracks_snapshot().await?;
                     (hidden, tracks)
                 };
-                let mut list = results.get().init_tracks(tracks.len() as u32);
-                for (i, t) in tracks.iter().enumerate() {
-                    let mut b = list.reborrow().get(i as u32);
-                    b.set_id(t.id.as_str());
-                    if hidden.contains(&t.score_context) {
-                        b.set_score_context_id(&[0u8; 16]);
-                    } else {
-                        b.set_score_context_id(t.score_context.as_bytes());
-                    }
-                    b.set_playing(t.playing);
-                    b.set_playhead_tick(t.playhead);
-                    b.set_period_us(t.period.as_micros() as u64);
-                    b.set_beats_per_phrase(t.beats_per_phrase);
-                    b.set_beat_count(t.beat_count);
-                    b.set_last_epoch_ns(t.last_epoch_ns);
-                    b.set_clock_kind(&t.clock_kind);
-                    let visible_attached: Vec<_> =
-                        t.attached.iter().filter(|ctx| !hidden.contains(*ctx)).collect();
-                    let mut att = b.init_attached(visible_attached.len() as u32);
-                    for (j, ctx) in visible_attached.iter().enumerate() {
-                        att.set(j as u32, ctx.as_bytes());
-                    }
-                }
+                set_tracks(results.get().init_tracks(tracks.len() as u32), &tracks, &hidden);
                 Ok(())
             }
             .instrument(span),
@@ -4087,13 +4023,9 @@ impl ui_kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "ping").entered();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
         let mut r = results.get();
         r.set_kernel_id(self.gate.admit_liveness().kernel_id().as_bytes());
-        r.set_server_time_ms(now.as_millis() as u64);
-        r.set_server_time_ns(now.as_nanos() as u64);
+        r.set_server_time_ns(epoch_ns_now());
         Promise::ok(())
     }
 
@@ -4108,13 +4040,9 @@ impl console_capnp::console::Server for ConsoleImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "ping").entered();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
         let mut r = results.get();
         r.set_kernel_id(self.gate.admit_liveness().kernel_id().as_bytes());
-        r.set_server_time_ms(now.as_millis() as u64);
-        r.set_server_time_ns(now.as_nanos() as u64);
+        r.set_server_time_ns(epoch_ns_now());
         Promise::ok(())
     }
 
@@ -4126,14 +4054,7 @@ impl console_capnp::console::Server for ConsoleImpl {
         let p = pry!(params.get());
         let trace_span = extract_rpc_trace(p.get_trace(), "execute_kj");
         let context_id = pry!(context_id_param(pry!(p.get_context_id())));
-        let argv_reader = pry!(p.get_argv());
-        let mut argv = Vec::with_capacity(argv_reader.len() as usize);
-        for item in argv_reader.iter() {
-            argv.push(pry!(pry!(item).to_str()).to_owned());
-        }
-        if argv.len() > 64 || argv.iter().any(|arg| arg.len() > 16 * 1024) {
-            return Promise::err(capnp::Error::failed("kj argv exceeds wire limits".into()));
-        }
+        let argv = pry!(read_kj_argv(pry!(p.get_argv())));
         let quiet = p.get_quiet();
         let principal = self.gate.admit_liveness().principal();
         trace_span.record("principal.id", principal.to_string());
@@ -4153,40 +4074,7 @@ impl console_capnp::console::Server for ConsoleImpl {
                     Err(crate::rpc_admission::WireAdmissionError::Rpc(e)) => return Err(e),
                 },
             };
-            match outcome {
-                Ok(executed) => {
-                    let mut out = results.get().init_outcome().init_ok();
-                    out.set_exit_code(executed.exit_code);
-                    out.set_stdout(&executed.stdout);
-                    out.set_stderr(&executed.stderr);
-                    if let Some(command_block_id) = &executed.command_block_id {
-                        set_block_id(&mut out.reborrow().init_command_block_id(), command_block_id);
-                        out.set_has_command_block_id(true);
-                    } else {
-                        out.set_has_command_block_id(false);
-                    }
-                    if let Some(latch) = executed.latch {
-                        out.set_latch_command(&latch.command);
-                        out.set_latch_target(&latch.target);
-                        out.set_latch_message(&latch.hint);
-                        out.set_has_latch(true);
-                    } else {
-                        out.set_latch_command("");
-                        out.set_latch_target("");
-                        out.set_latch_message("");
-                        out.set_has_latch(false);
-                    }
-                    // Empty string when no structured data (serde_json::Value never serializes to "").
-                    let data_json = executed.data.as_ref().map(|v| {
-                        serde_json::to_string(v).expect("serde_json::Value always serializes")
-                    }).unwrap_or_default();
-                    out.set_data(&data_json);
-                }
-                Err(refusal) => {
-                    let mut b = results.get().init_outcome().init_refused();
-                    set_refusal(&mut b, &refusal);
-                }
-            }
+            set_execute_kj_outcome(results.get().init_outcome(), outcome);
             Ok(())
         }.instrument(trace_span))
     }
@@ -4497,13 +4385,9 @@ impl control_capnp::control::Server for ControlImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "ping").entered();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
         let mut r = results.get();
         r.set_kernel_id(self.gate.admit_liveness().kernel_id().as_bytes());
-        r.set_server_time_ms(now.as_millis() as u64);
-        r.set_server_time_ns(now.as_nanos() as u64);
+        r.set_server_time_ns(epoch_ns_now());
         Promise::ok(())
     }
 
@@ -4780,13 +4664,9 @@ impl audio_capnp::audio::Server for AudioImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "ping").entered();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
         let mut r = results.get();
         r.set_kernel_id(self.gate.admit_liveness().kernel_id().as_bytes());
-        r.set_server_time_ms(now.as_millis() as u64);
-        r.set_server_time_ns(now.as_nanos() as u64);
+        r.set_server_time_ns(epoch_ns_now());
         Promise::ok(())
     }
 
@@ -4806,29 +4686,7 @@ impl audio_capnp::audio::Server for AudioImpl {
                     let tracks = guard.list_tracks_snapshot().await?;
                     (hidden, tracks)
                 };
-                let mut list = results.get().init_tracks(tracks.len() as u32);
-                for (i, t) in tracks.iter().enumerate() {
-                    let mut b = list.reborrow().get(i as u32);
-                    b.set_id(t.id.as_str());
-                    if hidden.contains(&t.score_context) {
-                        b.set_score_context_id(&[0u8; 16]);
-                    } else {
-                        b.set_score_context_id(t.score_context.as_bytes());
-                    }
-                    b.set_playing(t.playing);
-                    b.set_playhead_tick(t.playhead);
-                    b.set_period_us(t.period.as_micros() as u64);
-                    b.set_beats_per_phrase(t.beats_per_phrase);
-                    b.set_beat_count(t.beat_count);
-                    b.set_last_epoch_ns(t.last_epoch_ns);
-                    b.set_clock_kind(&t.clock_kind);
-                    let visible_attached: Vec<_> =
-                        t.attached.iter().filter(|ctx| !hidden.contains(*ctx)).collect();
-                    let mut att = b.init_attached(visible_attached.len() as u32);
-                    for (j, ctx) in visible_attached.iter().enumerate() {
-                        att.set(j as u32, ctx.as_bytes());
-                    }
-                }
+                set_tracks(results.get().init_tracks(tracks.len() as u32), &tracks, &hidden);
                 Ok(())
             }
             .instrument(span),
@@ -5229,13 +5087,9 @@ impl video_capnp::video::Server for VideoImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let _span = extract_rpc_trace(p.get_trace(), "ping").entered();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
         let mut r = results.get();
         r.set_kernel_id(self.gate.admit_liveness().kernel_id().as_bytes());
-        r.set_server_time_ms(now.as_millis() as u64);
-        r.set_server_time_ns(now.as_nanos() as u64);
+        r.set_server_time_ns(epoch_ns_now());
         Promise::ok(())
     }
 
@@ -6168,7 +6022,7 @@ async fn send_block_event(
                 params.set_sub_seq(sub_seq);
                 set_render_cue(params.reborrow().init_cue(), cue);
             }
-            await_newer_editor_callback(
+            await_optional_editor_callback(
                 req.send().promise,
                 BLOCK_CALLBACK_TIMEOUT,
                 kernel_id,
@@ -6188,7 +6042,7 @@ async fn send_block_event(
                 params.set_sub_seq(sub_seq);
                 set_beat_ref(params.reborrow().init_beat_ref(), beat_ref);
             }
-            await_newer_editor_callback(
+            await_optional_editor_callback(
                 req.send().promise,
                 BLOCK_CALLBACK_TIMEOUT,
                 kernel_id,
@@ -6434,12 +6288,10 @@ async fn await_editor_callback<T>(
     }
 }
 
-/// Delivery of an `EditorEvents` method added after the first release
-/// (`onRegisterWrite`, `onEditorOpen`). A client that predates it answers
-/// `unimplemented`; that is not a failure of the subscription, only a note
-/// that this client lacks the method, so the subscription stays alive, the
-/// latch makes later sends skip it, and the log says so once.
-async fn await_newer_editor_callback<T>(
+/// Delivery of an optional `EditorEvents` method (`onRegisterWrite`,
+/// `onEditorOpen`). A client that answers `Unimplemented` keeps its
+/// subscription: the latch skips later sends, and the log says so once.
+async fn await_optional_editor_callback<T>(
     promise: impl std::future::Future<Output = Result<T, capnp::Error>>,
     timeout: std::time::Duration,
     kernel_id: impl std::fmt::Display,

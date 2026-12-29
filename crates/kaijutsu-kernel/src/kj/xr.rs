@@ -1,8 +1,7 @@
 //! `kj xr` subcommand — typed control surface for `kaijutsu-xr`.
 //!
 //! Dispatches typed [`XrCommand`] payloads over the kernel's [`XrRegistry`] to
-//! a connected headset on the dedicated `kaijutsu-xr` SSH subsystem (`xr.capnp`,
-//! `XR_WIRE_VERSION = 2`) without stuffing `xr-cmd/1` JSON into block logs.
+//! a connected headset on the dedicated `kaijutsu-xr` SSH subsystem (`xr.capnp`).
 //!
 //! Headset safety stays enforced locally on the headset:
 //! - 2 s `AgentGate` coalesces automated commands (`GatedLocal`).
@@ -23,9 +22,6 @@ use crate::xr_registry::XrCommandRequest;
 
 use super::effect::{Classify, Effect};
 use super::{KjCaller, KjDispatcher, KjResult};
-
-/// Wire version matching `kaijutsu_types::XR_WIRE_VERSION` (`xr.capnp`).
-pub const XR_WIRE_VERSION: u32 = kaijutsu_types::XR_WIRE_VERSION;
 
 /// Maximum time `kj xr` waits for a headset `applyCommand` round-trip.
 const XR_DISPATCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -290,7 +286,6 @@ impl KjDispatcher {
 
         let payload_data = json!({
             "transport": kaijutsu_types::SSH_XR_SUBSYSTEM,
-            "wire_version": XR_WIRE_VERSION,
             "cue_id": cue_id,
             "instance": session.instance,
             "outcome": reply.outcome.as_str(),

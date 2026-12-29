@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::CgroupStats;
 
-/// Controllers managed by Wave 1 flat confinement.
+/// Controllers managed by flat confinement.
 pub(crate) const SUPPORTED_CONTROLLERS: &[&str] = &["cpu", "memory", "io", "pids"];
 
 /// One `cgroup2` entry extracted from `/proc/self/mountinfo`.
@@ -130,7 +130,7 @@ fn strip_mount_root<'a>(cg_path: &'a str, mount_root: &str) -> Option<&'a str> {
         .and_then(|rest| rest.strip_prefix('/'))
 }
 
-/// Parse `cgroup.controllers` and return the available Wave 1 controllers in deterministic order.
+/// Parse `cgroup.controllers` and return the available managed controllers in deterministic order.
 pub(crate) fn parse_available_controllers(content: &str) -> Vec<String> {
     let present: Vec<&str> = content.split_whitespace().collect();
     SUPPORTED_CONTROLLERS

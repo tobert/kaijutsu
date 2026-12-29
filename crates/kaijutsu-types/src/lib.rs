@@ -92,7 +92,7 @@ pub const SSH_AUDIO_SUBSYSTEM: &str = "kaijutsu-audio";
 /// Reserved SSH subsystem name for video capture/display rigs (`video.capnp`).
 pub const SSH_VIDEO_SUBSYSTEM: &str = "kaijutsu-video";
 
-/// Legacy monolithic RPC subsystem retired in protocol v2. Kept only so tests
+/// Retired subsystem name. Kept only so tests
 /// can verify the server rejects it with no privilege-restoring alias.
 pub const SSH_RPC_SUBSYSTEM: &str = "kaijutsu-rpc";
 
@@ -110,42 +110,20 @@ pub const SSH_SHARE_SUBSYSTEM: &str = "kaijutsu-share";
 /// Typed headset scene-control and inspection channel (`xr.capnp`).
 pub const SSH_XR_SUBSYSTEM: &str = "kaijutsu-xr";
 
-/// Protocol v2 wire versions — one independent version per subsystem schema.
-/// `0` is always reserved for pre-versioned clients.
-pub const UI_WIRE_VERSION: u32 = 1;
-pub const CONSOLE_WIRE_VERSION: u32 = 1;
-pub const CONTROL_WIRE_VERSION: u32 = 1;
-pub const AUDIO_WIRE_VERSION: u32 = 1;
-pub const VIDEO_WIRE_VERSION: u32 = 1;
+/// Protocol major for every SSH subsystem schema. A client sends it when it
+/// binds; the server refuses a different one. `0` means the schemas may still
+/// change shape, and schema changes do not raise it (`schema/README.md`).
+pub const PROTOCOL_MAJOR: u32 = 0;
 
-/// XR wire version (bumped to 2 when typed scene commands replaced the
-/// read-only rehearsal probe).
-pub const XR_WIRE_VERSION: u32 = 2;
-
-/// Primary interactive wire version alias ([`UI_WIRE_VERSION`]).
-pub const WIRE_VERSION: u32 = UI_WIRE_VERSION;
-
-/// Human-facing diagnosis for a `bindKernel` [`WIRE_VERSION`] mismatch
-/// (caller must ensure `client_version != kernel_version`).
-pub fn wire_version_mismatch_message(client_version: u32, kernel_version: u32) -> String {
-    debug_assert_ne!(
-        client_version, kernel_version,
-        "wire_version_mismatch_message called on matching versions — nothing to diagnose"
-    );
-    if client_version < kernel_version {
-        format!(
-            "client wire version {client_version}, kernel wire version {kernel_version} — the \
-             client is stale: rebuild it. A build artifact (e.g. `target/debug/kaijutsu-acp`) \
-             can silently outlive a wire change without a rebuild to catch it."
-        )
-    } else {
-        format!(
-            "client wire version {client_version}, kernel wire version {kernel_version} — this \
-             kernel is stale: deploy a kernel built from the client's revision. A build in \
-             the checkout does not change the running service until it is installed \
-             (docs/operating.md, \"Deploy workflow\")."
-        )
+/// Refuse a peer that speaks another [`PROTOCOL_MAJOR`], naming both.
+pub fn check_protocol_major(peer: u32) -> Result<(), String> {
+    if peer == PROTOCOL_MAJOR {
+        return Ok(());
     }
+    Err(format!(
+        "protocol major mismatch: the peer speaks {peer}, this kernel speaks {PROTOCOL_MAJOR}; \
+         deploy both from the same revision (docs/operating.md, \"Deploy workflow\")"
+    ))
 }
 
 // Re-export primary types at crate root for convenience.
@@ -206,50 +184,18 @@ pub fn now_millis() -> u64 {
 mod tests {
     use super::*;
 
-    /// 0 is the "old client that predates the `wireVersion` field" sentinel
-    /// (capnp's UInt32 struct default) — it must never collide with a real
-    /// version, or the mismatch check in `bind_kernel` loses its footing.
     #[test]
-    fn wire_version_is_non_zero() {
-        assert_ne!(WIRE_VERSION, 0);
+    fn another_protocol_major_is_refused_naming_both() {
+        assert!(check_protocol_major(PROTOCOL_MAJOR).is_ok());
+        let refused = check_protocol_major(PROTOCOL_MAJOR + 7).unwrap_err();
+        assert!(refused.contains(&format!("peer speaks {}", PROTOCOL_MAJOR + 7)), "{refused}");
+        assert!(refused.contains(&format!("kernel speaks {PROTOCOL_MAJOR}")), "{refused}");
     }
 
-    /// A stale client (lower version) must be told to rebuild ITSELF —
-    /// never advised to touch the kernel, which is already correct.
+    /// Cap'n Proto reads an unset field as zero, so a peer that never sets
+    /// the major binds while the major is 0.
     #[test]
-    fn wire_version_mismatch_message_blames_stale_client() {
-        let msg = wire_version_mismatch_message(0, 1);
-        assert!(msg.contains('0'), "must name the client's version: {msg}");
-        assert!(msg.contains('1'), "must name the kernel's version: {msg}");
-        assert!(
-            msg.contains("client is stale"),
-            "must diagnose the client as stale: {msg}"
-        );
-        assert!(
-            !msg.contains("kernel is stale"),
-            "must not also blame the kernel, which is correct: {msg}"
-        );
-        assert!(
-            !msg.contains("systemctl"),
-            "must not tell the operator to restart a kernel that isn't the problem: {msg}"
-        );
-    }
-
-    /// A stale kernel (lower version) must be told to rebuild+restart
-    /// ITSELF — never advised that the client (already correct) needs
-    /// rebuilding.
-    #[test]
-    fn wire_version_mismatch_message_blames_stale_kernel() {
-        let msg = wire_version_mismatch_message(2, 1);
-        assert!(msg.contains('2'), "must name the client's version: {msg}");
-        assert!(msg.contains('1'), "must name the kernel's version: {msg}");
-        assert!(
-            msg.contains("kernel is stale"),
-            "must diagnose the kernel as stale: {msg}"
-        );
-        assert!(
-            !msg.contains("client is stale"),
-            "must not also blame the client, which is correct: {msg}"
-        );
+    fn an_unset_protocol_major_matches_while_the_schemas_are_unstable() {
+        assert_eq!(PROTOCOL_MAJOR, u32::default());
     }
 }

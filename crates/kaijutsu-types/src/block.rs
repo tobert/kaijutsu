@@ -2623,8 +2623,7 @@ pub struct TextReadResponse {
 /// Discriminant for BlockFlow variants (no payload).
 ///
 /// Used in [`BlockEventFilter`] to specify which event types a subscription
-/// should receive. Maps 1:1 to wire `BlockFlowKind` (ordinal 11,
-/// `TextAppended`, is retired in wire version 7 in favor of `readText`).
+/// should receive. Maps 1:1 to wire `BlockFlowKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockFlowKind {
     Inserted,

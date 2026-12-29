@@ -7,7 +7,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, warn};
 
 use kaijutsu_audio::{Slew, StampAge, stamp_age, RENDER_FLUSH_MIME};
-use kaijutsu_client::{ActorHandle, ConnectionStatus, KernelClockHandle, ServerEvent, SshConfig};
+use kaijutsu_client::{AudioActorHandle, ConnectionStatus, KernelClockHandle, ServerEvent, SshConfig};
 
 use crate::audio_sched::AudioSchedulerHandle;
 
@@ -53,10 +53,10 @@ pub(crate) struct DjSinks {
     pub(crate) audio: Option<AudioSchedulerHandle>,
 }
 
-// ── ActorSource — the testable seam around `ActorHandle` ───────────────────
+// ── ActorSource — the testable seam around `AudioActorHandle` ───────────────────
 
-/// Independent `ActorHandle` subscription seam for [`DjCtl::ActorReady`]
-/// (production impl on `ActorHandle`; test doubles inject broadcast/watch pairs).
+/// Independent `AudioActorHandle` subscription seam for [`DjCtl::ActorReady`]
+/// (production impl on `AudioActorHandle`; test doubles inject broadcast/watch pairs).
 pub(crate) trait ActorSource: Send + 'static {
     fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent>;
     fn watch_status(&self) -> watch::Receiver<ConnectionStatus>;
@@ -67,25 +67,25 @@ pub(crate) trait ActorSource: Send + 'static {
     fn clock_handle(&self) -> KernelClockHandle;
 }
 
-impl ActorSource for ActorHandle {
+impl ActorSource for AudioActorHandle {
     fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent> {
-        ActorHandle::subscribe_events(self)
+        AudioActorHandle::subscribe_events(self)
     }
     fn watch_status(&self) -> watch::Receiver<ConnectionStatus> {
-        ActorHandle::watch_status(self)
+        AudioActorHandle::watch_status(self)
     }
     fn current_status(&self) -> ConnectionStatus {
-        ActorHandle::current_status(self)
+        AudioActorHandle::current_status(self)
     }
     fn clock_handle(&self) -> KernelClockHandle {
-        ActorHandle::clock_handle(self)
+        AudioActorHandle::clock_handle(self)
     }
 }
 
 // ── DjCtl — Bevy → DJ-thread control channel ────────────────────────────────
 
-/// Control messages sent to the DJ thread (`H = ActorHandle` in production).
-pub enum DjCtl<H = ActorHandle> {
+/// Control messages sent to the DJ thread (`H = AudioActorHandle` in production).
+pub enum DjCtl<H = AudioActorHandle> {
     ActorReady { handle: H, ssh_config: SshConfig, generation: u64 },
     MetronomeConfig(MetronomeConfig),
     /// Full replacement of device→port routes from [`crate::midi_presence`].
@@ -285,7 +285,7 @@ fn handle_due_clicks(
 /// outcomes}. Generic over `H` (the [`ActorSource`] carried by `ActorReady`),
 /// `F` (where effects go), and `M` (the [`MidiDispatch`] sink) so this same
 /// function drives both the real thread ([`thread_main`], with a real
-/// [`ActorHandle`], telemetry, and a real ALSA-backed [`MidiSink`]) and the
+/// [`AudioActorHandle`], telemetry, and a real ALSA-backed [`MidiSink`]) and the
 /// thread-level tests (hand-built doubles for all three).
 ///
 /// `midi` is owned loop-local (see `dj::midi`'s module doc for why it isn't a
@@ -1175,7 +1175,7 @@ mod tests {
     // ── The real thread: subscription swap + shutdown ──────────────────
 
     /// A hand-built [`ActorSource`] double: a `broadcast`/`watch` pair the
-    /// test drives directly, standing in for a live `ActorHandle`.
+    /// test drives directly, standing in for a live `AudioActorHandle`.
     struct TestSource {
         events: broadcast::Sender<ServerEvent>,
         status: watch::Sender<ConnectionStatus>,
@@ -1190,7 +1190,7 @@ mod tests {
             self.status.subscribe()
         }
         fn current_status(&self) -> ConnectionStatus {
-            // The level, exactly as `ActorHandle::current_status` reads its
+            // The level, exactly as `AudioActorHandle::current_status` reads its
             // own watch — so the seed path behaves identically under test.
             self.status.borrow().clone()
         }

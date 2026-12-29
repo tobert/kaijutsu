@@ -1,4 +1,4 @@
-//! Protocol v2 Cap'n Proto wire modules shared by client and server.
+//! Cap'n Proto wire modules shared by client and server.
 //!
 //! Each SSH subsystem has its own standalone schema (`ui.capnp`, `console.capnp`,
 //! `control.capnp`, `audio.capnp`, `video.capnp`, `xr.capnp`, `kaishd.capnp`).

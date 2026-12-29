@@ -113,12 +113,9 @@ pub fn classify_refusal(refusal: Refusal) -> RefusalClass {
 }
 
 /// The guidance for an assist this client cannot use at all. Fail closed.
-pub fn guidance_for_unavailable(unavailable: Unavailable) -> GuidanceReason {
-    match unavailable {
-        Unavailable::OldKernel => GuidanceReason::OldKernel { detected: None },
-        Unavailable::Unknown => GuidanceReason::UnknownProtocol {
-            detail: "the kernel's console-assist answer did not decode".to_string(),
-        },
+pub fn guidance_for_unavailable(_: Unavailable) -> GuidanceReason {
+    GuidanceReason::UnknownProtocol {
+        detail: "this kernel gave no usable console-assist answer".to_string(),
     }
 }
 
@@ -925,8 +922,7 @@ mod tests {
 
     #[test]
     fn an_unavailable_assist_is_guidance_never_a_shell() {
-        assert_eq!(guidance_for_unavailable(Unavailable::OldKernel), GuidanceReason::OldKernel { detected: None });
-        assert!(matches!(guidance_for_unavailable(Unavailable::Unknown), GuidanceReason::UnknownProtocol { .. }));
+        assert!(matches!(guidance_for_unavailable(Unavailable), GuidanceReason::UnknownProtocol { .. }));
     }
 
     fn block(seq: u64, kind: BlockKind, role: Role) -> kaijutsu_types::BlockSnapshotBuilder {

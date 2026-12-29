@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build localhost/kaijutsu-agent-dev from the host's release binaries.
-# The kernel and kaijutsu-mcp must come from the same commit: their wire versions must match.
+# The kernel and kaijutsu-mcp must come from the same commit, so they agree on the schema.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"

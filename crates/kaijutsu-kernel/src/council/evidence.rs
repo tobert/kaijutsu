@@ -885,7 +885,7 @@ mod remote_tests {
     use super::*;
     use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
     use crate::vfs::VfsOps;
-    use kaijutsu_types::kaishd::{Hello, Profile, PROTOCOL_VERSION};
+    use kaijutsu_types::kaishd::{Hello, Profile};
 
     /// A bound context's evidence says where its programs run, and reads no
     /// script from the kernel's host, which holds other files.
@@ -897,7 +897,7 @@ mod remote_tests {
         d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
         d.kernel().vfs().write_all(std::path::Path::new("/work/fix.py"), b"KERNEL-HOST-TEXT\n").await.unwrap();
         let (info, jobs) = d.kernel().execution().register("key".into(), Hello {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: "key".into(),
             workspace: "project".into(),
             workspace_root: "/srv/project".into(),

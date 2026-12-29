@@ -285,7 +285,7 @@ async fn boot() -> Scenario {
 impl Scenario {
     /// Run a `kj` command from ann's own context and return its output —
     /// routes through `execute_kj` (so root admin verbs ride
-    /// `kaijutsu-console` as Wave 2 requires).
+    /// `kaijutsu-console`).
     async fn kj(&self, code: &str) -> String {
         let argv: Vec<String> = code
             .split_whitespace()

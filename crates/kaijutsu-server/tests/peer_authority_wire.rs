@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use capnp::capability::Promise;
 use kaijutsu_client::{
-    EditorState, KernelHandle, PeerConfig, RpcClient, ServerEvent, editor_events_channel,
+    AudioClient, AudioHandle, EditorState, KernelHandle, PeerConfig, RpcClient, ServerEvent, editor_events_channel,
 };
 use russh::keys::{Algorithm, PrivateKey};
 use tokio::sync::broadcast::Receiver;
@@ -124,7 +124,7 @@ impl World {
 
     /// A reconnecting audio-rig actor for `who`, connecting directly on
     /// `kaijutsu-audio` without opening `kaijutsu-ui`.
-    pub(crate) fn audio_actor(&self, addr: SocketAddr, who: &str, instance: &str) -> kaijutsu_client::ActorHandle {
+    pub(crate) fn audio_actor(&self, addr: SocketAddr, who: &str, instance: &str) -> kaijutsu_client::AudioActorHandle {
         let config = kaijutsu_client::SshConfig {
             host: addr.ip().to_string(),
             port: addr.port(),
@@ -142,11 +142,11 @@ impl World {
     }
 
     /// Connect an audio rig over `kaijutsu-audio` directly (never opening
-    /// `kaijutsu-ui`) and return `(RpcClient, KernelHandle)`.
+    /// `kaijutsu-ui`) and return its client and handle.
     pub(crate) async fn try_audio_rig_handle(
         &self,
         who: &str,
-    ) -> Result<(RpcClient, KernelHandle), kaijutsu_client::ConnectError> {
+    ) -> Result<(AudioClient, AudioHandle), kaijutsu_client::ConnectError> {
         let config = kaijutsu_client::SshConfig {
             host: self.addr.ip().to_string(),
             port: self.addr.port(),
@@ -159,7 +159,7 @@ impl World {
         Ok((client, handle))
     }
 
-    pub(crate) async fn audio_rig_handle(&self, who: &str) -> (RpcClient, KernelHandle) {
+    pub(crate) async fn audio_rig_handle(&self, who: &str) -> (AudioClient, AudioHandle) {
         self.try_audio_rig_handle(who).await.unwrap()
     }
 
@@ -187,7 +187,7 @@ impl World {
             rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
         let task = tokio::task::spawn_local(rpc_system);
         let mut req = world.bind_audio_request();
-        req.get().set_wire_version(kaijutsu_types::AUDIO_WIRE_VERSION);
+        req.get().set_protocol_major(kaijutsu_types::PROTOCOL_MAJOR);
         let resp = req.send().promise.await.unwrap();
         let audio = resp.get().unwrap().get_audio().unwrap();
         (audio, ssh, task)
@@ -218,7 +218,7 @@ impl World {
             system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
         tokio::task::spawn_local(system);
         let mut request = world.bind_ui_request();
-        request.get().set_wire_version(kaijutsu_types::WIRE_VERSION);
+        request.get().set_protocol_major(kaijutsu_types::PROTOCOL_MAJOR);
         let response = request.send().promise.await.unwrap();
         (response.get().unwrap().get_kernel().unwrap(), ssh)
     }
@@ -363,13 +363,13 @@ fn an_editor_open_with_no_subscriber_of_the_opener_signals_nobody() {
     });
 }
 
-/// A client that predates `onEditorOpen` answers it as unimplemented.
-struct OldEditorClient {
+/// A client that does not implement `onEditorOpen`.
+struct PartialEditorClient {
     states: tokio::sync::mpsc::UnboundedSender<u64>,
 }
 
 #[allow(refining_impl_trait)]
-impl kaijutsu_client::ui_capnp::editor_events::Server for OldEditorClient {
+impl kaijutsu_client::ui_capnp::editor_events::Server for PartialEditorClient {
     fn on_editor_state(
         self: Rc<Self>,
         params: kaijutsu_client::ui_capnp::editor_events::OnEditorStateParams,
@@ -392,13 +392,13 @@ fn a_client_without_on_editor_open_keeps_its_subscription() {
         let w = world(&[]).await;
         let (client, handle) = w.handle("root").await;
         let identity = client.whoami().await.unwrap();
-        let (old_kernel, _ssh) = w.raw_kernel("root").await;
+        let (partial, _ssh) = w.raw_kernel("root").await;
         let (states_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
         let callback: kaijutsu_client::ui_capnp::editor_events::Client =
-            capnp_rpc::new_client(OldEditorClient { states: states_tx });
-        let mut subscribe = old_kernel.subscribe_editor_request();
+            capnp_rpc::new_client(PartialEditorClient { states: states_tx });
+        let mut subscribe = partial.subscribe_editor_request();
         subscribe.get().set_callback(callback);
-        subscribe.send().promise.await.expect("subscribe as an old client");
+        subscribe.send().promise.await.expect("subscribe as a partial client");
 
         let ctx = create_context(&handle, "skew").await.unwrap();
         let opener = kaijutsu_kernel::editor::EditorOpener {
@@ -412,11 +412,11 @@ fn a_client_without_on_editor_open_keeps_its_subscription() {
         let (session, _) = w.kernel.kernel.editor_open_signaled(&[RC_PATH.to_string()], Some(opener.clone())).await.unwrap();
         w.kernel.kernel.editor_open_signaled(&[RC_PATH.to_string()], Some(opener)).await.unwrap();
 
-        // The subscription lives: state pushes still reach the old client.
+        // The subscription lives: state pushes still reach the partial client.
         handle.editor_keys(session.as_u64(), "ix<Esc>").await.unwrap();
         let pushed = tokio::time::timeout(Duration::from_secs(5), states.recv())
             .await
-            .expect("an old client's subscription must survive an unimplemented onEditorOpen")
+            .expect("the subscription must survive an unimplemented onEditorOpen")
             .expect("state channel");
         assert_eq!(pushed, session.as_u64());
         handle.editor_quit(session.as_u64()).await.unwrap();
@@ -447,29 +447,12 @@ fn an_audio_node_name_must_have_the_audio_host_shape() {
             ("dot", "audio/."),
             ("spaced", "audio/a b"),
         ] {
-            if who == "bare" {
-                let (_c, handle) = w.handle(who).await;
-                let err = handle
-                    .attach_audio_node(&peer(node, "i1"), audio_node_channel())
-                    .await
-                    .expect_err(&format!("'{node}' is not an audio node name"));
-                let text = err.to_string();
-                assert!(
-                    text.contains("not an audio node name") || text.contains("kaijutsu-audio refused"),
-                    "{node}: {text}"
-                );
-            } else {
-                let err = w
-                    .try_audio_rig_handle(who)
-                    .await
-                    .err()
-                    .expect(&format!("'{node}' must be refused on kaijutsu-audio"));
-                let text = err.to_string();
-                assert!(
-                    text.contains("refused") || text.contains("not an audio node name"),
-                    "{node}: {text}"
-                );
-            }
+            let err = w
+                .try_audio_rig_handle(who)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("'{node}' must be refused on kaijutsu-audio"));
+            assert!(err.to_string().contains("refused"), "{node}: {err}");
         }
         assert_eq!(w.kernel.kernel.audio_nodes().read().count(), 0);
     });
@@ -490,16 +473,9 @@ fn only_the_character_named_the_node_may_attach_it() {
                 .expect_err(&format!("{who} must not attach {node}"));
             assert!(err.to_string().contains("not the character"), "{who} as {node}: {err}");
         }
-        for (who, node) in [("root", "audio/ember"), ("other", "audio/ember")] {
-            let (_c, handle) = w.handle(who).await;
-            let err = handle
-                .attach_audio_node(&peer(node, "i1"), audio_node_channel())
-                .await
-                .expect_err(&format!("{who} must not attach {node}"));
-            assert!(
-                err.to_string().contains("refused") || err.to_string().contains("not the character"),
-                "{who} as {node}: {err}"
-            );
+        for who in ["root", "other"] {
+            let err = w.try_audio_rig_handle(who).await.err().unwrap_or_else(|| panic!("{who} is no audio rig"));
+            assert!(err.to_string().contains("refused"), "{who}: {err}");
         }
         assert_eq!(w.kernel.kernel.audio_nodes().read().count(), 0, "no refused attach registers a node");
         assert!(w.kernel.kernel.list_peers().await.is_empty(), "nor a roster entry");
@@ -685,15 +661,6 @@ fn an_audio_inventory_report_needs_the_nodes_own_identity() {
             let text = err.to_string();
             assert!(text.contains("not the character") || text.contains("not an audio node name"), "ember/{node}: {text}");
         }
-        for who in ["root", "other"] {
-            let (_c, handle) = w.handle(who).await;
-            let err = handle
-                .report_audio_inventory("audio/ember", 1, 1, report)
-                .await
-                .expect_err(&format!("{who} must not report for audio/ember"));
-            let text = err.to_string();
-            assert!(text.contains("refused") || text.contains("not the character"), "{who}: {text}");
-        }
         assert!(
             w.try_audio_rig_handle("gone").await.is_err(),
             "a retired audio character is refused at kaijutsu-audio handshake"
@@ -720,14 +687,14 @@ fn a_retired_audio_character_is_told_it_is_retired() {
 
 /// A client that implements neither `onEditorOpen` nor `onRegisterWrite`,
 /// answering each as unimplemented while counting the calls it was sent.
-struct CountingOldClient {
+struct CountingPartialClient {
     opens: Rc<std::cell::Cell<u32>>,
     register_writes: Rc<std::cell::Cell<u32>>,
     states: tokio::sync::mpsc::UnboundedSender<u64>,
 }
 
 #[allow(refining_impl_trait)]
-impl kaijutsu_client::ui_capnp::editor_events::Server for CountingOldClient {
+impl kaijutsu_client::ui_capnp::editor_events::Server for CountingPartialClient {
     fn on_editor_state(
         self: Rc<Self>,
         params: kaijutsu_client::ui_capnp::editor_events::OnEditorStateParams,
@@ -761,22 +728,22 @@ impl kaijutsu_client::ui_capnp::editor_events::Server for CountingOldClient {
 /// Unimplemented answers latch: the method is not sent again, and the
 /// subscription is not reaped as failing however many more would have come.
 #[test]
-fn an_unimplemented_newer_callback_is_latched_not_resent_and_never_reaps() {
+fn an_unimplemented_callback_is_latched_not_resent_and_never_reaps() {
     run_local(|| async {
         let w = world(&[]).await;
         let (client, handle) = w.handle("root").await;
         let (_second_client, second) = w.handle("root").await;
         let identity = client.whoami().await.unwrap();
-        let (old_kernel, _ssh) = w.raw_kernel("root").await;
+        let (partial, _ssh) = w.raw_kernel("root").await;
         let (states_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
         let opens = Rc::new(std::cell::Cell::new(0));
         let register_writes = Rc::new(std::cell::Cell::new(0));
-        let callback: kaijutsu_client::ui_capnp::editor_events::Client = capnp_rpc::new_client(CountingOldClient {
+        let callback: kaijutsu_client::ui_capnp::editor_events::Client = capnp_rpc::new_client(CountingPartialClient {
             opens: opens.clone(),
             register_writes: register_writes.clone(),
             states: states_tx,
         });
-        let mut subscribe = old_kernel.subscribe_editor_request();
+        let mut subscribe = partial.subscribe_editor_request();
         subscribe.get().set_callback(callback);
         subscribe.send().promise.await.unwrap();
 

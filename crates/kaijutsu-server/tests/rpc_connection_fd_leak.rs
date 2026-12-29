@@ -209,9 +209,9 @@ fn peer_attach_connect_disconnect_does_not_leak_eventpoll_fds() {
     });
 }
 
-/// Drives the raw `bindKernel` capnp method with a stale client wire version,
+/// Drives the raw `bindKernel` capnp method with a client that speaks another protocol major,
 /// bypassing `RpcClient::bind_kernel` (which always sends the crate's own
-/// `WIRE_VERSION`, so it can never exercise a mismatch). Mirrors
+/// protocol major, so it can never exercise a mismatch). Mirrors
 /// `rpc_integration.rs`'s `bind_kernel_raw_expect_refused`. This is the
 /// exact shape of the live kernel's "stale remote client" reconnect loop:
 /// connect, open a channel, get refused at `bind_kernel`, disconnect.
@@ -246,10 +246,9 @@ async fn bind_kernel_raw_expect_refused(addr: std::net::SocketAddr) {
     let task = tokio::task::spawn_local(rpc_system);
 
     let mut request = world.bind_ui_request();
-    // 0 is the reserved "predates this field" sentinel — always a mismatch.
-    request.get().set_wire_version(0);
+    request.get().set_protocol_major(kaijutsu_types::PROTOCOL_MAJOR + 1);
     match request.send().promise.await {
-        Ok(_) => panic!("mismatched wire version must be refused, not tolerated"),
+        Ok(_) => panic!("another protocol major must be refused, not tolerated"),
         Err(_) => {}
     }
     task.abort();
@@ -259,7 +258,7 @@ async fn bind_kernel_raw_expect_refused(addr: std::net::SocketAddr) {
 }
 
 /// A stale client refused at `bind_kernel`, looped. This is the *other* half
-/// of the live-kernel evidence: a version-mismatched reconnect loop that does
+/// of the live-kernel evidence: a refused reconnect loop that does
 /// very little (no kernel capability is ever handed out) before the
 /// connection closes. If this alone leaks at the same rate as the plain
 /// variant, the leak is in the generic `run_rpc`/`spawn_rpc_thread` setup
@@ -302,39 +301,69 @@ fn bind_kernel_refusal_does_not_leak_eventpoll_fds() {
     });
 }
 
-/// The full `kaijutsu-audiod` shape: attach as a peer, report MIDI presence,
-/// report audio inventory, then disconnect. `attach_peer` alone (the variant
-/// above) only exercises `ConnectionState::midi_exchange`/`peer_attachments`;
-/// this also exercises `midi_presence` and `audio_inventory`, the other two
-/// `Drop`-reaped fields on `ConnectionState` (`rpc.rs` "midi_presence"/
-/// "audio_inventory" doc comments).
+/// A server that knows the audio character `audio/fd-leak`, and its key.
+async fn start_server_with_audio_rig() -> (std::net::SocketAddr, std::sync::Arc<russh::keys::PrivateKey>) {
+    use russh::keys::{Algorithm, PrivateKey};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = kaijutsu_server::SshServerConfig::ephemeral(addr.port());
+    let principal = kaijutsu_types::PrincipalId::new();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    kaijutsu_server::AuthDb::open(config.auth_db_path.as_ref().unwrap())
+        .unwrap()
+        .add_key_with_role(principal, key.public_key(), Some("rig"), kaijutsu_server::KeyRole::Audio)
+        .unwrap();
+    kaijutsu_kernel::kernel_db::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db"))
+        .unwrap()
+        .insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
+            rc_dir: None,
+            console_ctx: None,
+            mcp_hub_ctx: None,
+            principal_id: principal,
+            name: "audio/fd-leak".into(),
+            created_at: kaijutsu_types::now_millis() as i64,
+            retired_at: None,
+            handoff_ctx: None,
+            root_ctx: None,
+            root: false,
+        })
+        .unwrap();
+    tokio::task::spawn_local(async move {
+        kaijutsu_server::SshServer::new(config).run_on_listener(listener).await.unwrap();
+    });
+    (addr, std::sync::Arc::new(key))
+}
+
+/// The full `kaijutsu-audiod` shape: attach as an audio node, report MIDI
+/// presence and inventory, then disconnect. Beyond the peer attachment of the
+/// variant above, this covers the fields of `ConnectionState` that `Drop`
+/// reaps for a rig.
 #[test]
 fn full_audiod_shape_connect_disconnect_does_not_leak_eventpoll_fds() {
     let _serial = serial();
     run_local(|| async {
-        let addr = start_server().await;
+        let (addr, key) = start_server_with_audio_rig().await;
 
-        async fn one_cycle(addr: std::net::SocketAddr, i: usize) {
-            let client = connect_client(addr).await;
-            let (handle, _) = client.bind_kernel().await.expect("bind_kernel");
-            handle
-                .attach_peer(
-                    &kaijutsu_client::PeerConfig {
-                        nick: "fd-leak-audiod".to_string(),
-                        instance: format!("cycle-{i}"),
-                    }
-                )
-                .await
-                .expect("attach_peer");
-            let _ = handle
+        let one_cycle = async |addr: std::net::SocketAddr, i: usize| {
+            let client = kaijutsu_client::connect_ssh_audio(kaijutsu_client::SshConfig {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                username: "rig".to_string(),
+                key_source: kaijutsu_client::KeySource::InMemory(key.clone()),
+                host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+            })
+            .await
+            .expect("connect on kaijutsu-audio");
+            let (audio, _) = client.bind_audio().await.expect("bind_audio");
+            let node = "audio/fd-leak";
+            let config = kaijutsu_client::PeerConfig { nick: node.into(), instance: format!("cycle-{i}") };
+            audio.attach_audio_node(&config, std::sync::mpsc::channel().0).await.expect("attach_audio_node");
+            audio
                 .report_midi_presence("fd-leak-test-device", true, "alsa", &[], 1, "test-host")
-                .await;
-            let _ = handle
-                .report_audio_inventory("fd-leak-test-node", 1, 1, b"{}")
-                .await;
-            drop(handle);
-            drop(client);
-        }
+                .await
+                .expect("report_midi_presence");
+            audio.report_audio_inventory(node, 1, 1, br#"{"endpoints":[]}"#).await.expect("report_audio_inventory");
+        };
 
         for i in 0..2 {
             one_cycle(addr, i).await;

@@ -30,7 +30,7 @@ struct EnvVar {
 }
 
 struct Hello {
-  protocolVersion @0 :UInt32;     # Must be 2
+  protocolMajor @0 :UInt32;       # Another major is refused (schema/README.md)
   provider @1 :Text;              # Enrolled SSH key fingerprint (checked against SSH auth)
   workspace @2 :Text;             # Workspace label [A-Za-z0-9_-]{1,128}
   workspaceRoot @3 :Text;         # Canonical display root for pwd / context info consistency
@@ -95,7 +95,7 @@ struct OpStatus {
   }
 }
 
-# ── Typed host-local file operations (Wave 3) ────────────────────────────────
+# ── Typed host-local file operations ────────────────────────────────
 
 struct FileReadRequest {
   workspace @0 :Text;
@@ -176,10 +176,10 @@ struct FileWriteReply {
   }
 }
 
-# ── Shareable-fixture CAS artifact staging (Wave 1D) ─────────────────────────
+# ── Shareable-fixture CAS artifact staging ─────────────────────────
 # Chunked read strictly beneath the provider workspace via Linux openat2
-# (BENEATH | NO_SYMLINKS | NO_XDEV). Private revision authorization lands in
-# Wave 4 (docs/artifacts.md).
+# (BENEATH | NO_SYMLINKS | NO_XDEV). docs/artifacts.md covers who may read a
+# private revision.
 
 struct ReadArtifactRequest {
   workspace @0 :Text;

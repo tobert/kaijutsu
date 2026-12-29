@@ -2,7 +2,7 @@
 
 using Common = import "/common.capnp";
 
-# Kaijutsu Control RPC Schema (Protocol v2)
+# Kaijutsu Control RPC Schema
 # Carried exclusively on the `kaijutsu-control` SSH subsystem. Admits live
 # `KeyRole::User`, enrolled `KeyRole::Agent`, and enrolled control-surface
 # `KeyRole::Device` keys.
@@ -180,16 +180,16 @@ struct BindSessionOutcome {
 interface ControlWorld {
   whoami @0 () -> (identity :Common.Identity);
 
-  # Exact CONTROL_WIRE_VERSION match required; mismatch returns both versions.
-  bindControl @1 (trace :Common.TraceContext, wireVersion :UInt32)
-      -> (control :Control, kernelId :Data, wireVersion :UInt32);
+  # Refuses a different protocol major (schema/README.md).
+  bindControl @1 (trace :Common.TraceContext, protocolMajor :UInt32)
+      -> (control :Control, kernelId :Data);
 }
 
 interface Control {
   # Next free ordinal: 7.
 
   ping @0 (trace :Common.TraceContext)
-      -> (kernelId :Data, serverTimeMs :UInt64, serverTimeNs :UInt64);
+      -> (kernelId :Data, serverTimeNs :UInt64);
 
   # Approval ledger (T1 concealed reads + T4 reviewer/owner decisions).
   listAsks @1 (filter :AskFilter, trace :Common.TraceContext)

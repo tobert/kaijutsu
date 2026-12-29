@@ -55,7 +55,7 @@ impl KeyRole {
         }
     }
 
-    /// Parses the stored Wave 2 role spelling. Legacy `specialized_mcp` is
+    /// Parses the stored role spelling. Legacy `specialized_mcp` is
     /// migrated in place by [`AuthDb::open`] and rejected here.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
@@ -213,14 +213,14 @@ impl AuthDb {
         )))
     }
 
-    /// Migrate a pre-Wave-2 `auth.db` in place: `specialized_mcp` -> `agent`
-    /// and expand `credentials.role` CHECK to Wave 2 roles.
+    /// Migrate an `auth.db` from before the subsystem roles in place: `specialized_mcp` -> `agent`
+    /// and expand `credentials.role` CHECK to the current roles.
     ///
     /// `PRAGMA foreign_keys = OFF` MUST run outside a transaction in SQLite;
     /// otherwise `DROP TABLE credentials` triggers `ON DELETE CASCADE` and
     /// wipes `agent_enrollments`. After commit we re-enable foreign keys and
     /// assert `PRAGMA foreign_key_check` is clean.
-    fn migrate_wave2_if_needed(conn: &Connection, path: &Path) -> Result<(), OpenError> {
+    fn migrate_roles_if_needed(conn: &Connection, path: &Path) -> Result<(), OpenError> {
         let Some(sql) = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'credentials'",
@@ -246,7 +246,7 @@ impl AuthDb {
         let fk_state: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
         if fk_state != 0 {
             return Err(OpenError::OldShape(format!(
-                "refusing Wave 2 auth.db migration on {}: could not disable foreign_keys outside transaction",
+                "refusing auth.db role migration on {}: could not disable foreign_keys outside transaction",
                 path.display()
             )));
         }
@@ -292,7 +292,7 @@ impl AuthDb {
                 )?;
                 if fk_violations != 0 {
                     return Err(OpenError::OldShape(format!(
-                        "Wave 2 auth.db migration on {} found {fk_violations} foreign key violation(s); rolled back",
+                        "auth.db role migration on {} found {fk_violations} foreign key violation(s); rolled back",
                         path.display()
                     )));
                 }
@@ -329,7 +329,7 @@ impl AuthDb {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         Self::refuse_old_shape(&conn, path)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
-        Self::migrate_wave2_if_needed(&conn, path)?;
+        Self::migrate_roles_if_needed(&conn, path)?;
         Self::init_connection(&conn)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
@@ -1302,14 +1302,14 @@ mod tests {
         assert_eq!(mode.to_lowercase(), "wal");
     }
 
-    /// Gate 1 (Wave 2): a pre-Wave-2 SQLite `auth.db` must migrate in place so
+    /// A SQLite `auth.db` must migrate in place so
     /// `specialized_mcp` becomes `agent`, new roles (`device`, `audio`, `video`)
     /// are allowed by `credentials`'s CHECK constraint, and existing
     /// `agent_enrollments` rows survive intact instead of being wiped by
     /// `ON DELETE CASCADE` during the table rebuild.
     #[test]
-    fn pre_wave2_auth_db_migrates_specialized_mcp_to_agent_without_wiping_enrollments() {
-        let pre_wave2_schema = r#"
+    fn an_old_auth_db_migrates_specialized_mcp_to_agent_without_wiping_enrollments() {
+        let old_schema = r#"
 CREATE TABLE principals (
     id BLOB NOT NULL PRIMARY KEY,
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -1345,7 +1345,7 @@ CREATE TABLE agent_enrollments (
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;").unwrap();
-            conn.execute_batch(pre_wave2_schema).unwrap();
+            conn.execute_batch(old_schema).unwrap();
             for p in [owner, mcp_agent, plain_agent, host] {
                 conn.execute("INSERT INTO principals (id) VALUES (?1)", params![p.as_bytes().as_slice()]).unwrap();
             }
@@ -1376,7 +1376,7 @@ CREATE TABLE agent_enrollments (
             .unwrap();
         }
 
-        let db = AuthDb::open(&path).expect("pre-Wave-2 auth.db must migrate in place");
+        let db = AuthDb::open(&path).expect("an old auth.db must migrate in place");
 
         let migrated_role: String = db
             .conn
@@ -1402,7 +1402,7 @@ CREATE TABLE agent_enrollments (
             .unwrap();
         assert_eq!(unknown_enrolled_role, "unknown");
 
-        // CHECK constraint must allow the new Wave 2 roles and reject legacy specialized_mcp.
+        // CHECK constraint must allow the current roles and reject legacy specialized_mcp.
         for new_role in ["agent", "device", "audio", "video"] {
             let probe_key = make_test_key();
             db.conn
@@ -1411,7 +1411,7 @@ CREATE TABLE agent_enrollments (
                      VALUES (?1, ?2, 'ssh_key', ?3, ?4, ?5)",
                     params![fp(&probe_key), host.as_bytes().as_slice(), probe_key.algorithm().to_string(), probe_key.to_bytes().unwrap(), new_role],
                 )
-                .unwrap_or_else(|e| panic!("CHECK constraint rejected Wave 2 role '{new_role}': {e}"));
+                .unwrap_or_else(|e| panic!("CHECK constraint rejected role '{new_role}': {e}"));
         }
         let legacy_key = make_test_key();
         assert!(
@@ -1422,7 +1422,7 @@ CREATE TABLE agent_enrollments (
                     params![fp(&legacy_key), host.as_bytes().as_slice(), legacy_key.algorithm().to_string(), legacy_key.to_bytes().unwrap()],
                 )
                 .is_err(),
-            "legacy 'specialized_mcp' must be rejected after Wave 2 migration"
+            "legacy 'specialized_mcp' must be rejected after the role migration"
         );
 
         let fk_violations: i64 = db

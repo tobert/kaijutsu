@@ -496,7 +496,7 @@ pub async fn shell_exec_wait(
 
 /// The `KeySource` that authenticates against a server `start_server*`
 /// started at `addr`. For a test that needs to drive the SSH/RPC connection
-/// itself (a raw wire version, an unbound subsystem, an SFTP subsystem)
+/// itself (a chosen protocol major, an unbound subsystem, an SFTP subsystem)
 /// rather than going through `connect_client`, but still wants to connect AS
 /// the real root character rather than an unknown, rejected key.
 #[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.

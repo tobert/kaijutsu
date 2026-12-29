@@ -10,7 +10,7 @@
 //!    `RefusalKind::Denied` without parking an infinite mutual approval ask.
 //! 4. `--pin-host-key` exact match succeeding and mismatched fingerprint
 //!    refusing loudly over a real SSH handshake.
-//! 5. `WIRE_VERSION` mismatch refusal across peer kernels.
+//! 5. Protocol-major mismatch refusal across peer kernels.
 
 use std::net::SocketAddr;
 
@@ -22,7 +22,7 @@ use kaijutsu_client::{
 };
 use kaijutsu_kernel::invocation::{Invocation, PeerCausalClaim};
 use kaijutsu_server::{SshServer, SshServerConfig};
-use kaijutsu_types::{ContextId, KernelId, PrincipalId, RefusalKind, SessionId, WIRE_VERSION};
+use kaijutsu_types::{ContextId, KernelId, PrincipalId, RefusalKind, SessionId, PROTOCOL_MAJOR};
 
 use crate::common::{register_root_key, root_key_source, run_local};
 
@@ -131,9 +131,8 @@ async fn start_pinned_kernel(name: &str) -> (PeerKernel, tempfile::TempDir) {
     )
 }
 
-/// Bind a raw Cap'n Proto `ui_world` channel with an explicit `wire_version`
-/// to verify peer `WIRE_VERSION` mismatch refusals.
-async fn bind_raw_wire_version(addr: SocketAddr, policy: HostKeyPolicy, version: u32) -> String {
+/// Bind a raw `UiWorld` with an explicit protocol major and return the refusal.
+async fn bind_raw_protocol_major(addr: SocketAddr, policy: HostKeyPolicy, major: u32) -> String {
     let config = SshConfig {
         host: addr.ip().to_string(),
         port: addr.port(),
@@ -157,9 +156,9 @@ async fn bind_raw_wire_version(addr: SocketAddr, policy: HostKeyPolicy, version:
     tokio::task::spawn_local(rpc);
 
     let mut req = world.bind_ui_request();
-    req.get().set_wire_version(version);
+    req.get().set_protocol_major(major);
     match req.send().promise.await {
-        Ok(_) => panic!("mismatched wire version must be refused"),
+        Ok(_) => panic!("another protocol major must be refused"),
         Err(e) => e.to_string(),
     }
 }
@@ -505,21 +504,14 @@ fn pin_host_key_accepts_exact_match_and_refuses_mismatch_over_ssh() {
 }
 
 #[test]
-fn wire_version_mismatch_refused_across_pinned_peer_kernels() {
+fn another_protocol_major_is_refused_across_pinned_peer_kernels() {
     run_local(|| async {
         let (beta, _dir_b) = start_pinned_kernel("beta").await;
         let policy = HostKeyPolicy::PinnedFingerprint(beta.host_fingerprint.clone());
 
-        // Stale peer (version 0 < WIRE_VERSION) is refused naming client stale.
-        let stale_msg = bind_raw_wire_version(beta.addr, policy.clone(), 0).await;
-        assert!(stale_msg.contains(&WIRE_VERSION.to_string()), "{stale_msg}");
-        assert!(stale_msg.contains("client is stale"), "{stale_msg}");
-
-        // Newer peer (version WIRE_VERSION + 99) is refused naming kernel stale.
-        let newer = WIRE_VERSION + 99;
-        let newer_msg = bind_raw_wire_version(beta.addr, policy, newer).await;
-        assert!(newer_msg.contains(&newer.to_string()), "{newer_msg}");
-        assert!(newer_msg.contains("kernel is stale"), "{newer_msg}");
+        let other = PROTOCOL_MAJOR + 1;
+        let refusal = bind_raw_protocol_major(beta.addr, policy, other).await;
+        assert!(refusal.contains(&format!("peer speaks {other}")), "{refusal}");
 
         // Sanity: PeerCausalClaim JSON round-trips cleanly.
         let claim = PeerCausalClaim {

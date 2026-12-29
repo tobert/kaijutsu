@@ -525,7 +525,7 @@ fn read_hello(reader: kaishd_capnp::hello::Reader<'_>) -> capnp::Result<Hello> {
     };
     let label_str = reader.get_label()?.to_str()?;
     Ok(Hello {
-        protocol_version: reader.get_protocol_version(),
+        protocol_major: reader.get_protocol_major(),
         provider: reader.get_provider()?.to_str()?.to_string(),
         workspace: reader.get_workspace()?.to_str()?.to_string(),
         workspace_root: reader.get_workspace_root()?.to_str()?.to_string(),

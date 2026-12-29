@@ -1,6 +1,6 @@
 //! Process confinement and resource telemetry for Kaijutsu child execution.
 //!
-//! Implements the flat Wave 1 cgroup v2 layout (`<anchor>/service/` + `<anchor>/exec/`)
+//! Implements the flat cgroup v2 layout (`<anchor>/service/` + `<anchor>/exec/`)
 //! on Linux when an exclusive delegated anchor is available, with a best-effort Unix
 //! `nice` fallback (`ProcessPriority`) elsewhere. Same-UID cgroups provide resource
 //! control for cooperative workloads, not an adversarial security sandbox.

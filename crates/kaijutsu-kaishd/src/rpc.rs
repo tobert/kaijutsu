@@ -207,7 +207,7 @@ impl kaishd_provider::Server for KaishdProviderImpl {
 }
 
 pub(crate) fn write_hello(mut builder: kaishd_capnp::hello::Builder<'_>, hello: &Hello) {
-    builder.set_protocol_version(hello.protocol_version);
+    builder.set_protocol_major(hello.protocol_major);
     builder.set_provider(&hello.provider);
     builder.set_workspace(&hello.workspace);
     builder.set_workspace_root(&hello.workspace_root);

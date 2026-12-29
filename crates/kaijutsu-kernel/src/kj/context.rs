@@ -6854,7 +6854,7 @@ pub(crate) mod tests {
         crate::kj::test_helpers::give_character(&d, &c);
         set_cwd(&d, parent, "/work/missing");
         let (info, jobs) = d.kernel().execution().register(s("key"), kaijutsu_types::kaishd::Hello {
-            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: s("key"),
             workspace: s("repo"),
             workspace_root: s("/work/repo"),

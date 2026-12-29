@@ -4,7 +4,7 @@ use capnp_rpc::{RpcSystem, rpc_twoparty_capnp::Side, twoparty};
 use futures::AsyncReadExt;
 use kaijutsu_client::{HostKeyPolicy, KeySource, SshClient, SshConfig};
 use kaijutsu_kernel::kernel_db::KernelDb;
-use kaijutsu_types::{PrincipalId, SSH_XR_SUBSYSTEM, XR_WIRE_VERSION};
+use kaijutsu_types::{PrincipalId, PROTOCOL_MAJOR, SSH_XR_SUBSYSTEM};
 use kaijutsu_wire::{xr_capnp::{headset, xr_host}, xr_reader_options};
 use russh::ChannelMsg;
 use russh::keys::{Algorithm, PrivateKey};
@@ -89,14 +89,14 @@ struct Connection {
 }
 
 impl Connection {
-    async fn probe(&self, version: u32, distance: impl Fn() -> Option<u8> + 'static) -> capnp::Result<u32> {
+    async fn probe(&self, version: u32, distance: impl Fn() -> Option<u8> + 'static) -> capnp::Result<()> {
         let mut request = self.host.probe_request();
-        request.get().set_wire_version(version);
+        request.get().set_protocol_major(version);
         request.get().set_headset(capnp_rpc::new_client(Display {
             calls: self.inspections.clone(), distance: Box::new(distance),
         }));
-        let response = timeout(WAIT, request.send().promise).await.expect("probe timed out")?;
-        Ok(response.get()?.get_wire_version())
+        timeout(WAIT, request.send().promise).await.expect("probe timed out")?;
+        Ok(())
     }
 }
 
@@ -108,11 +108,10 @@ struct Display {
 impl headset::Server for Display {
     async fn inspect(
         self: Rc<Self>,
-        params: headset::InspectParams,
+        _params: headset::InspectParams,
         mut results: headset::InspectResults,
     ) -> capnp::Result<()> {
         self.calls.set(self.calls.get() + 1);
-        assert_eq!(params.get()?.get_wire_version(), XR_WIRE_VERSION);
         let Some(distance) = (self.distance)() else { return std::future::pending().await; };
         let mut scene = results.get().init_scene();
         scene.set_calm(true);
@@ -122,13 +121,9 @@ impl headset::Server for Display {
 
     async fn apply_command(
         self: Rc<Self>,
-        params: headset::ApplyCommandParams,
+        _params: headset::ApplyCommandParams,
         mut results: headset::ApplyCommandResults,
     ) -> capnp::Result<()> {
-        let p = params.get()?;
-        if p.get_wire_version() != XR_WIRE_VERSION {
-            return Err(capnp::Error::failed(format!("expected XR wire version {XR_WIRE_VERSION}")));
-        }
         let mut out = results.get().init_outcome();
         out.set_kind(kaijutsu_wire::xr_capnp::XrCommandOutcomeKind::HeldLocal);
         Ok(())
@@ -153,11 +148,11 @@ fn explicit_fixture_opens_xr() {
     run_local(|| async {
         let fixture = Fixture::start().await;
         let connection = fixture.connect().await;
-        assert_eq!(connection.probe(XR_WIRE_VERSION, || Some(5)).await.unwrap(), XR_WIRE_VERSION);
+        connection.probe(PROTOCOL_MAJOR, || Some(5)).await.unwrap();
         assert_eq!(timeout(WAIT, fixture.report).await.unwrap().unwrap(), Scene {
             calm: true, distance_step: 5,
         });
-        assert!(connection.probe(XR_WIRE_VERSION, || Some(9)).await.is_err());
+        assert!(connection.probe(PROTOCOL_MAJOR, || Some(9)).await.is_err());
         assert_eq!(connection.inspections.get(), 1);
         refused(fixture.headset).await;
     });
@@ -192,7 +187,7 @@ fn no_existing_role_or_sibling_key_can_claim_the_fixture() {
         ));
         let connection = fixture.connect().await;
         assert!(fixture.auth.remove_key(&fixture.fingerprint).unwrap());
-        assert!(connection.probe(XR_WIRE_VERSION, || Some(1)).await.is_err());
+        assert!(connection.probe(PROTOCOL_MAJOR, || Some(1)).await.is_err());
         assert_eq!(connection.inspections.get(), 0, "revoked before inspect");
         assert!(timeout(WAIT, fixture.report).await.unwrap().is_err());
     });
@@ -244,7 +239,7 @@ fn revoke_during_inspection_discards_the_reply() {
     run_local(|| async {
         let fixture = Fixture::start().await;
         let connection = fixture.connect().await;
-        let error = connection.probe(XR_WIRE_VERSION, move || {
+        let error = connection.probe(PROTOCOL_MAJOR, move || {
             assert!(fixture.auth.remove_key(&fixture.fingerprint).unwrap());
             Some(5)
         }).await.unwrap_err();
@@ -280,14 +275,14 @@ fn oversized_message_is_refused_before_reading_its_body() {
 }
 
 #[test]
-fn incompatible_versions_fail_before_inspection() {
+fn another_protocol_major_fails_before_inspection() {
     run_local(|| async {
-        for version in [0, XR_WIRE_VERSION + 1] {
+        for major in [PROTOCOL_MAJOR + 1, PROTOCOL_MAJOR + 7] {
             let fixture = Fixture::start().await;
             let connection = fixture.connect().await;
-            let error = connection.probe(version, || Some(1)).await.unwrap_err();
-            assert!(error.to_string().contains("version"), "{error}");
-            assert!(connection.probe(XR_WIRE_VERSION, || Some(1)).await.is_err());
+            let error = connection.probe(major, || Some(1)).await.unwrap_err();
+            assert!(error.to_string().contains("protocol major"), "{error}");
+            assert!(connection.probe(PROTOCOL_MAJOR, || Some(1)).await.is_err());
             assert_eq!(connection.inspections.get(), 0);
             assert!(timeout(WAIT, fixture.report).await.unwrap().is_err());
         }
@@ -300,7 +295,7 @@ fn no_snapshot_for_out_of_range_or_unresponsive_display() {
         for distance in [Some(0), Some(10), None] {
             let fixture = Fixture::start().await;
             let connection = fixture.connect().await;
-            let error = connection.probe(XR_WIRE_VERSION, move || distance).await.unwrap_err();
+            let error = connection.probe(PROTOCOL_MAJOR, move || distance).await.unwrap_err();
             let reason = if distance.is_some() { "distance step" } else { "timed out" };
             assert!(error.to_string().contains(reason), "{error}");
             assert_eq!(connection.inspections.get(), 1);
@@ -317,14 +312,9 @@ struct LiveHeadsetMock {
 impl headset::Server for LiveHeadsetMock {
     async fn inspect(
         self: Rc<Self>,
-        params: headset::InspectParams,
+        _params: headset::InspectParams,
         mut results: headset::InspectResults,
     ) -> capnp::Result<()> {
-        if params.get()?.get_wire_version() != XR_WIRE_VERSION {
-            return Err(capnp::Error::failed(format!(
-                "expected XR wire version {XR_WIRE_VERSION}"
-            )));
-        }
         kaijutsu_wire::set_xr_scene_state(
             results.get().init_scene(),
             &kaijutsu_types::XrSceneState::default(),
@@ -338,11 +328,6 @@ impl headset::Server for LiveHeadsetMock {
         mut results: headset::ApplyCommandResults,
     ) -> capnp::Result<()> {
         let p = params.get()?;
-        if p.get_wire_version() != XR_WIRE_VERSION {
-            return Err(capnp::Error::failed(format!(
-                "expected XR wire version {XR_WIRE_VERSION}"
-            )));
-        }
         let cmd = kaijutsu_wire::parse_xr_command(p.get_command()?)?;
         self.seen.borrow_mut().push(cmd);
         let reply = self.next_outcome.borrow().clone();
@@ -479,7 +464,7 @@ fn production_xr_admits_enrolled_device_and_user_delivers_kj_xr_and_refuses_othe
         let mut attach_req = host.attach_headset_request();
         {
             let mut p = attach_req.get();
-            p.set_wire_version(XR_WIRE_VERSION);
+            p.set_protocol_major(PROTOCOL_MAJOR);
             p.set_instance("bsb2-unit");
             p.set_headset(capnp_rpc::new_client(LiveHeadsetMock {
                 seen: seen.clone(),
@@ -490,7 +475,6 @@ fn production_xr_admits_enrolled_device_and_user_delivers_kj_xr_and_refuses_othe
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(attach_resp.get().unwrap().get_wire_version(), XR_WIRE_VERSION);
         let xr_session = attach_resp.get().unwrap().get_session().unwrap();
         assert_eq!(shared.kernel.xr_registry().read().count(), 1);
 
@@ -575,7 +559,7 @@ fn production_xr_admits_enrolled_device_and_user_delivers_kj_xr_and_refuses_othe
         let mut req = user_host.attach_headset_request();
         {
             let mut p = req.get();
-            p.set_wire_version(XR_WIRE_VERSION);
+            p.set_protocol_major(PROTOCOL_MAJOR);
             p.set_instance("user-headset");
             p.set_headset(capnp_rpc::new_client(LiveHeadsetMock {
                 seen: Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -595,7 +579,7 @@ fn production_xr_admits_enrolled_device_and_user_delivers_kj_xr_and_refuses_othe
         let mut second_attach = user_host.attach_headset_request();
         {
             let mut p = second_attach.get();
-            p.set_wire_version(XR_WIRE_VERSION);
+            p.set_protocol_major(PROTOCOL_MAJOR);
             p.set_instance("second-headset");
             p.set_headset(capnp_rpc::new_client(LiveHeadsetMock {
                 seen: Rc::new(std::cell::RefCell::new(Vec::new())),

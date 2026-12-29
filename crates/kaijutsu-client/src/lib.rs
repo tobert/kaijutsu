@@ -5,6 +5,7 @@
 
 pub mod actor;
 pub mod ask_arming;
+pub mod audio_rpc;
 pub mod colon;
 pub mod console_assist;
 pub mod constants;
@@ -37,10 +38,11 @@ pub use kaijutsu_wire::{
 };
 
 pub use actor::{
-    ActorHandle, AudioNodeInvocation, CallError, NotReadyReason, PeerAttachResult, PeerConfig,
+    ActorHandle, AudioActorHandle, AudioNodeInvocation, CallError, NotReadyReason, PeerAttachResult, PeerConfig,
     UnansweredCommands, spawn_actor, spawn_actor_thread, spawn_audio_actor,
     spawn_audio_actor_thread,
 };
+pub use audio_rpc::{AudioClient, AudioHandle};
 pub use rpc::{
     AskAnswer, AskListing, AuthorBlock, ContextCost, ContextHud, ContextInfo, ContextMcpRefusal,
     ContextMcpServerDecl, ContextMembership,
@@ -107,16 +109,12 @@ pub async fn connect_ssh(config: SshConfig) -> Result<RpcClient, ConnectError> {
     Ok(client)
 }
 
-/// Connect to a server via SSH (`kaijutsu-audio` subsystem only) and return an
-/// audio-rig RPC client. Never opens `kaijutsu-ui`.
+/// Connect an audio daemon over `kaijutsu-audio`, its only RPC subsystem.
 /// Must be called within a `tokio::task::LocalSet` context.
-pub async fn connect_ssh_audio(config: SshConfig) -> Result<RpcClient, ConnectError> {
+pub async fn connect_ssh_audio(config: SshConfig) -> Result<AudioClient, ConnectError> {
     let mut ssh = SshClient::new(config);
-    let rpc_channel = ssh.connect_audio().await?;
-    let rpc_stream = rpc_channel.into_stream();
-    let mut client = RpcClient::new_audio(rpc_stream).await?;
-    client.retain_ssh_session(ssh);
-    Ok(client)
+    let channel = ssh.connect_audio().await?;
+    Ok(AudioClient::new(channel.into_stream(), ssh))
 }
 
 /// Connect to a server via Unix socket (for testing)

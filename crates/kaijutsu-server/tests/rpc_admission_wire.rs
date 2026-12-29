@@ -1,9 +1,7 @@
-//! Regression tests for Wave 1B RPC admission (`RpcGate` T0-T5) and SSH
-//! subsystem deviations S4 (`kaijutsu-share`).
+//! Regression tests for RPC admission (`RpcGate` T0-T5) and SSH subsystem
+//! admission.
 //!
 //! Each test exercises the real SSH/Cap'n Proto wire with host exec disabled.
-//! Deviations owned by Wave 1A (S2, S3, #19 editor pre-edit, #21 raw VFS
-//! writes) are covered on `wave1-1a`.
 
 use crate::common;
 
@@ -142,6 +140,22 @@ impl Rig {
             root: false,
         }).unwrap();
         id
+    }
+
+    /// Connect `key` on `kaijutsu-audio`.
+    async fn try_audio(
+        &self, key: Arc<PrivateKey>,
+    ) -> Result<(kaijutsu_client::AudioClient, kaijutsu_client::AudioHandle), kaijutsu_client::ConnectError> {
+        let client = kaijutsu_client::connect_ssh_audio(SshConfig {
+            host: self.addr.ip().to_string(),
+            port: self.addr.port(),
+            username: "fixture".into(),
+            key_source: KeySource::InMemory(key),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        })
+        .await?;
+        let (audio, _) = client.bind_audio().await?;
+        Ok((client, audio))
     }
 
     async fn session(&self, key: Arc<PrivateKey>) -> KernelHandle {
@@ -487,32 +501,6 @@ fn t2_block_and_cwd_mutations_refuse_unauthorized_callers() {
     });
 }
 
-/// Deviation #16: `commitCapture` requires owning/performing the target context
-/// in addition to `commit_capture` facade.
-#[test]
-fn t2_commit_capture_refuses_unauthorized_caller() {
-    run_local(|| async {
-        let rig = Rig::new().await;
-        let ctx = rig.seed_ctx("capture-ctx").await;
-        let mut binding = ContextToolBinding::default();
-        binding.grant(Capability::Facade("commit_capture".into()));
-        rig.set_binding(ctx, binding).await;
-
-        let other = rig.character("spoofer");
-        let (other_key, _) = rig.key(other, KeyRole::Unknown);
-        let other_handle = rig.session(other_key).await;
-
-        let res = other_handle
-            .commit_capture(ctx, kaijutsu_audio::MIDI_CAPTURE_MIME, &[])
-            .await;
-        let err = res.expect_err("#16: unauthorized caller passed commitCapture gate").to_string();
-        assert!(
-            !err.contains("beat scheduler"),
-            "#16: request reached the beat scheduler instead of being refused at admission: {err}"
-        );
-    });
-}
-
 /// Deviation #17: `prompt` must check `submit_input` facade before submitting.
 #[test]
 fn t3_prompt_checks_submit_input_facade() {
@@ -549,33 +537,24 @@ fn t3_repl_exec_checks_shell_facade() {
     });
 }
 
-/// Deviation #20: `reportClockEstimate` and `reportMidiPresence` must refuse
-/// non-owner, non-audio-node principals.
+/// `kaijutsu-audio` opens to an audio key of a live `audio/<host>` character
+/// and to no other role, so clock estimates, MIDI presence and captures come
+/// only from a rig.
 #[test]
-fn t5_clock_and_midi_presence_refuse_unprivileged_keys() {
+fn t5_only_an_audio_key_opens_the_audio_subsystem() {
     run_local(|| async {
         let rig = Rig::new().await;
-        let ctx = rig.seed_ctx("rig-target").await;
-        let other = rig.character("random-agent");
-        let (other_key, _) = rig.key(other, KeyRole::Unknown);
-        let other_handle = rig.session(other_key).await;
-
-        let clock = other_handle
-            .report_clock_estimate(ctx, 1.0, 2.0, 1, "spoof")
-            .await;
-        let clock_err = clock.expect_err("#20: unprivileged caller passed reportClockEstimate").to_string();
-        assert!(
-            !clock_err.contains("beat scheduler"),
-            "#20: clock estimate reached beat scheduler instead of failing admission: {clock_err}"
-        );
-
-        let midi = other_handle
-            .report_midi_presence("spoof-device", true, "alsa", &[], 1, "spoof-host")
-            .await;
-        assert!(
-            midi.is_err(),
-            "#20: unprivileged caller spoofed reportMidiPresence"
-        );
+        let host = rig.character("audio/studio");
+        for role in [KeyRole::Unknown, KeyRole::User, KeyRole::Device, KeyRole::Agent] {
+            let (key, _) = rig.key(host, role);
+            match rig.try_audio(key).await {
+                Err(kaijutsu_client::ConnectError::Ssh(kaijutsu_client::SshError::SubsystemRefused { .. })) => {}
+                Err(other) => panic!("{role:?}: expected SubsystemRefused, got {other}"),
+                Ok(_) => panic!("{role:?} opened kaijutsu-audio"),
+            }
+        }
+        let (key, _) = rig.key(host, KeyRole::Audio);
+        rig.try_audio(key).await.map(|_| ()).expect("the rig's own key opens it");
     });
 }
 
@@ -621,7 +600,8 @@ fn t5_clock_estimate_rejects_invalid_beats_and_future_epochs() {
     run_local(|| async {
         let rig = Rig::new().await;
         let ctx = rig.seed_ctx("clock-bounds").await;
-        let owner_handle = rig.session(rig.root.clone()).await;
+        let (audio_key, _) = rig.key(rig.character("audio/studio"), KeyRole::Audio);
+        let (_client, audio) = rig.try_audio(audio_key).await.unwrap();
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -635,14 +615,14 @@ fn t5_clock_estimate_rejects_invalid_beats_and_future_epochs() {
             (1.0, f64::INFINITY, now_ns),
             (1.0, 2.0, now_ns.saturating_add(60_000_000_000)),
         ] {
-            let err = owner_handle
+            let err = audio
                 .report_clock_estimate(ctx, beat, tempo, epoch, "test")
                 .await
                 .expect_err("invalid clock estimate must be refused")
                 .to_string();
             assert!(
-                !err.contains("beat scheduler"),
-                "invalid ({beat}, {tempo}, {epoch}) reached beat scheduler: {err}"
+                err.contains("reportClockEstimate: "),
+                "invalid ({beat}, {tempo}, {epoch}) got past the bounds: {err}"
             );
         }
     });
@@ -653,16 +633,18 @@ fn t5_clock_estimate_rejects_invalid_beats_and_future_epochs() {
 fn t5_midi_presence_rejects_future_epoch_ns() {
     run_local(|| async {
         let rig = Rig::new().await;
-        let owner_handle = rig.session(rig.root.clone()).await;
+        let (audio_key, _) = rig.key(rig.character("audio/studio"), KeyRole::Audio);
+        let (_client, audio) = rig.try_audio(audio_key).await.unwrap();
         let far_future = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos() as u64
             + 60_000_000_000;
-        let res = owner_handle
+        let res = audio
             .report_midi_presence("future-dev", true, "alsa", &[], far_future, "test-host")
             .await;
-        assert!(res.is_err(), "future epoch_ns must be rejected in reportMidiPresence");
+        let err = res.expect_err("future epoch_ns must be rejected").to_string();
+        assert!(err.contains("too far in the future"), "{err}");
     });
 }
 
@@ -967,7 +949,7 @@ fn t2_enrolled_seat_bootstrap_works_without_shell_facade() {
     });
 }
 
-/// Wave 2 B2 + B3: `KeyRole::Audio` is barred from `kaijutsu-ui`, connects
+/// `KeyRole::Audio` is barred from `kaijutsu-ui`, connects
 /// directly over `kaijutsu-audio`, reads audio-allowed config (refusing
 /// `/config/rc/**`), and reaches `Audio.commitCapture` on a readable context
 /// with `facade:commit_capture` without being that context's model performer.
@@ -1055,7 +1037,7 @@ fn w2_audio_rig_reads_config_without_ui_and_commits_capture() {
     });
 }
 
-/// Wave 2 B4: `UiKernel.executeKj` refuses `kj::person` and root-console admin
+/// `UiKernel.executeKj` refuses `kj::person` and root-console admin
 /// verbs with `RefusalKind::Denied` naming `kaijutsu-console`, while
 /// `Console.executeKj` admits them for the root `User` key.
 #[test]
@@ -1084,7 +1066,7 @@ fn w2_ui_execute_kj_refuses_person_and_console_admin_verbs() {
             rpc.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
         let _rpc_task = tokio::task::spawn_local(rpc);
         let mut bind = world.bind_ui_request();
-        bind.get().set_wire_version(kaijutsu_types::UI_WIRE_VERSION);
+        bind.get().set_protocol_major(kaijutsu_types::PROTOCOL_MAJOR);
         let ui_kernel = bind.send().promise.await.unwrap().get().unwrap().get_kernel().unwrap();
 
         for argv in [
@@ -1107,7 +1089,7 @@ fn w2_ui_execute_kj_refuses_person_and_console_admin_verbs() {
             }
             let resp = req.send().promise.await.unwrap();
             match resp.get().unwrap().get_outcome().unwrap().which().unwrap() {
-                kaijutsu_client::ui_capnp::execute_kj_outcome::Refused(r) => {
+                kaijutsu_client::common_capnp::execute_kj_outcome::Refused(r) => {
                     let r = r.unwrap();
                     assert_eq!(
                         r.get_kind().unwrap(),
@@ -1120,7 +1102,7 @@ fn w2_ui_execute_kj_refuses_person_and_console_admin_verbs() {
                         "refusal for {argv:?} must name kaijutsu-console: {reason}"
                     );
                 }
-                kaijutsu_client::ui_capnp::execute_kj_outcome::Ok(_) => {
+                kaijutsu_client::common_capnp::execute_kj_outcome::Ok(_) => {
                     panic!("UiKernel.executeKj must refuse {argv:?}");
                 }
             }
@@ -1137,7 +1119,7 @@ fn w2_ui_execute_kj_refuses_person_and_console_admin_verbs() {
     });
 }
 
-/// Wave 2 H1: `Control.bindSession` passes `--type` (not `--subagent-type`),
+/// `Control.bindSession` passes `--type` (not `--subagent-type`),
 /// rejects flag-leading strings, enforces live non-root agent + live root owner,
 /// and propagates real `created` boolean.
 #[test]
@@ -1174,7 +1156,7 @@ fn w2_control_bind_session_validates_flags_and_reports_created() {
             rpc.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
         let _rpc_task = tokio::task::spawn_local(rpc);
         let mut bind = world.bind_control_request();
-        bind.get().set_wire_version(kaijutsu_types::CONTROL_WIRE_VERSION);
+        bind.get().set_protocol_major(kaijutsu_types::PROTOCOL_MAJOR);
         let control = bind.send().promise.await.unwrap().get().unwrap().get_control().unwrap();
 
         // Flag-leading string must be refused before reaching `kj session attach`.
@@ -1255,7 +1237,7 @@ fn w2_control_bind_session_validates_flags_and_reports_created() {
             root_rpc.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
         let _root_rpc_task = tokio::task::spawn_local(root_rpc);
         let mut bind_root = root_world.bind_control_request();
-        bind_root.get().set_wire_version(kaijutsu_types::CONTROL_WIRE_VERSION);
+        bind_root.get().set_protocol_major(kaijutsu_types::PROTOCOL_MAJOR);
         let root_control = bind_root
             .send()
             .promise

@@ -6345,7 +6345,7 @@ async fn bind_remote(rig: &Rig) -> Jobs {
         .kernel()
         .execution()
         .register("key".into(), kaijutsu_types::kaishd::Hello {
-            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: "key".into(),
             workspace: "project".into(),
             workspace_root: "/srv/project".into(),

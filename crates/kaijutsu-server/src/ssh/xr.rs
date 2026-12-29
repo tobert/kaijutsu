@@ -1,4 +1,4 @@
-//! `kaijutsu-xr` SSH subsystem (`xr.capnp`, Protocol v2).
+//! `kaijutsu-xr` SSH subsystem (`xr.capnp`).
 //!
 //! Admits verified live `KeyRole::User` keys and enrolled `KeyRole::Device`
 //! keys (plus disposable `KeyRole::Unknown` loopback rehearsal fixtures under
@@ -15,7 +15,7 @@ use capnp_rpc::{RpcSystem, rpc_twoparty_capnp::Side, twoparty};
 use futures::AsyncReadExt;
 use kaijutsu_kernel::xr_registry::{XrAttachGuard, XrCommandRequest};
 use kaijutsu_types::{
-    BlockKind, ContentType, ContextId, PrincipalId, Role, SessionId, Status, XR_WIRE_VERSION,
+    BlockKind, ContentType, ContextId, PrincipalId, Role, SessionId, Status,
     XrCommandReply,
 };
 use kaijutsu_wire::{
@@ -251,7 +251,7 @@ impl xr_host::Server for Host {
     async fn probe(
         self: Rc<Self>,
         params: xr_host::ProbeParams,
-        mut results: xr_host::ProbeResults,
+        _results: xr_host::ProbeResults,
     ) -> capnp::Result<()> {
         #[cfg(test)]
         let report = if self.registry.is_none() {
@@ -264,15 +264,10 @@ impl xr_host::Server for Host {
             None
         };
         let request = params.get()?;
-        if request.get_wire_version() != XR_WIRE_VERSION {
-            return Err(capnp::Error::failed(format!(
-                "expected XR wire version {XR_WIRE_VERSION}"
-            )));
-        }
+        kaijutsu_types::check_protocol_major(request.get_protocol_major()).map_err(capnp::Error::failed)?;
         let headset = request.get_headset()?;
         self.verify().await?;
-        let mut inspect = headset.inspect_request();
-        inspect.get().set_wire_version(XR_WIRE_VERSION);
+        let inspect = headset.inspect_request();
         let response = timeout(INSPECT_LIMIT, inspect.send().promise)
             .await
             .map_err(|_| capnp::Error::failed("XR inspection timed out".into()))??;
@@ -291,7 +286,6 @@ impl xr_host::Server for Host {
                 })
                 .map_err(|_| capnp::Error::disconnected("XR observer disconnected".into()))?;
         }
-        results.get().set_wire_version(XR_WIRE_VERSION);
         Ok(())
     }
 
@@ -301,11 +295,7 @@ impl xr_host::Server for Host {
         mut results: xr_host::AttachHeadsetResults,
     ) -> capnp::Result<()> {
         let request = params.get()?;
-        if request.get_wire_version() != XR_WIRE_VERSION {
-            return Err(capnp::Error::failed(format!(
-                "expected XR wire version {XR_WIRE_VERSION}"
-            )));
-        }
+        kaijutsu_types::check_protocol_major(request.get_protocol_major()).map_err(capnp::Error::failed)?;
         if self.attached.get() {
             return Err(capnp::Error::failed(
                 "an XR headset is already attached on this channel".into(),
@@ -380,8 +370,7 @@ impl xr_host::Server for Host {
                                 let _ = reply.send(Err(e.to_string()));
                                 break;
                             }
-                            let mut inspect = headset.inspect_request();
-                            inspect.get().set_wire_version(XR_WIRE_VERSION);
+                            let inspect = headset.inspect_request();
                             let out = match timeout(INSPECT_LIMIT, inspect.send().promise).await {
                                 Ok(Ok(resp)) => match resp
                                     .get()
@@ -452,7 +441,6 @@ impl xr_host::Server for Host {
                             let mut rpc_req = headset.apply_command_request();
                             {
                                 let mut p = rpc_req.get();
-                                p.set_wire_version(XR_WIRE_VERSION);
                                 p.set_cue_id(&cue_id);
                                 set_xr_command(p.init_command(), &command);
                             }
@@ -529,7 +517,6 @@ impl xr_host::Server for Host {
                 issued_choices,
             });
         results.get().set_session(session);
-        results.get().set_wire_version(XR_WIRE_VERSION);
         Ok(())
     }
 }

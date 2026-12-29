@@ -10,7 +10,7 @@ use kaijutsu_client::ssh::{HostKeyPolicy, KeySource, SshClient, SshConfig};
 use kaijutsu_confinement::{ConfinementHandle, ConfinementMode, ExecLimits};
 use kaijutsu_types::SSH_KAISHD_SUBSYSTEM;
 use kaijutsu_types::kaishd::{
-    Hello, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS, PROTOCOL_VERSION, Profile, valid_label,
+    Hello, KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS, Profile, valid_label,
     valid_provider_label,
 };
 use russh::keys::{HashAlg, PrivateKey, load_secret_key};
@@ -150,7 +150,7 @@ fn main() -> Result<()> {
         other => anyhow::bail!("invalid --profile '{other}' (expected 'read-only' or 'exec')"),
     };
 
-    // Wave 3 contract: admitting builds (`--profile exec`) requires operator-configured
+    // Admitting builds (`--profile exec`) requires operator-configured
     // cgroup v2 confinement unless explicitly opted out via `--allow-unconfined-exec`.
     let confinement_mode = match args.confinement.as_str() {
         "required" => ConfinementMode::Required,
@@ -533,7 +533,7 @@ async fn run_loop(
     loop {
         conn_seq += 1;
         let hello = Hello {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: provider_fp.clone(),
             workspace: args.workspace.clone(),
             workspace_root: workspace.root_path().display().to_string(),

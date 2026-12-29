@@ -1,4 +1,4 @@
-//! Typed XR headset command and scene-state domain types (Protocol v2).
+//! Typed XR headset command and scene-state domain types.
 //!
 //! Shared between `kaijutsu-kernel` (dispatching `kj xr` over `XrRegistry`),
 //! `kaijutsu-wire` (marshalling `xr.capnp`), `kaijutsu-server` (bridging

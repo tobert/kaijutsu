@@ -2930,7 +2930,7 @@ mod tests {
         let local = list().await;
         assert_eq!(local.input_schema["properties"]["wake_on_completion"]["type"], "boolean");
         let (info, _jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
-            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: "key".into(),
             workspace: "project".into(),
             workspace_root: "/work/project".into(),
@@ -2960,7 +2960,7 @@ mod tests {
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("bound-wake"), principal);
         let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
         let (info, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
-            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: "key".into(),
             workspace: "project".into(),
             workspace_root: "/work/provider".into(),
@@ -3047,7 +3047,7 @@ mod tests {
             action: HookAction::Invoke(HookBody::KaishPath("/config/rc/lib/hooks/shell-guard.kai".into())),
         });
         let (info, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
-            protocol_version: kaijutsu_types::kaishd::PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: "key".into(),
             workspace: "project".into(),
             workspace_root: "/work/provider".into(),

@@ -10,7 +10,7 @@ use common::*;
 
 use std::time::Duration;
 
-use kaijutsu_client::{ActorHandle, AudioNodeInvocation, CallError, ConnectionStatus, NotReadyReason, PeerConfig};
+use kaijutsu_client::{AudioNodeInvocation, CallError, ConnectionStatus, NotReadyReason, PeerConfig};
 use tokio::sync::broadcast::Receiver;
 
 use crate::peer_authority_wire::{Extra, World, world};
@@ -38,8 +38,7 @@ fn settled(s: &ConnectionStatus) -> bool {
     connected(s) || matches!(s, ConnectionStatus::Terminal { .. })
 }
 
-async fn wait_connected(actor: &ActorHandle) {
-    let mut status = actor.watch_status();
+async fn wait_connected(mut status: tokio::sync::watch::Receiver<ConnectionStatus>) {
     let seen = tokio::time::timeout(WAIT, status.wait_for(settled)).await.expect("settles").unwrap().clone();
     assert!(connected(&seen), "{seen:?}");
 }
@@ -68,11 +67,11 @@ async fn until_cooldown(rx: &mut Receiver<ConnectionStatus>) {
 
 /// Cut the transport and wait until the actor is cooling down. An idle actor
 /// learns of a cut at its next ping, up to 30 s away, so calls find it sooner.
-async fn outage(proxy: &CuttableProxy, actor: &ActorHandle, rx: &mut Receiver<ConnectionStatus>) {
+async fn outage(proxy: &CuttableProxy, call: impl AsyncFn(), rx: &mut Receiver<ConnectionStatus>) {
     proxy.cut();
     tokio::time::timeout(Duration::from_secs(45), async {
-        while matches!(actor.current_status(), ConnectionStatus::Connected { .. }) {
-            let _ = tokio::time::timeout(Duration::from_secs(3), actor.whoami()).await;
+        while rx.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), call()).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -84,11 +83,7 @@ async fn outage(proxy: &CuttableProxy, actor: &ActorHandle, rx: &mut Receiver<Co
 fn assert_refused(status: &ConnectionStatus, why: &str) {
     match status {
         ConnectionStatus::Terminal { reason } => {
-            assert!(
-                (reason.contains("refused audio node") || reason.contains("kaijutsu-audio refused"))
-                    && (reason.contains(why) || reason.contains("refused")),
-                "{reason}"
-            )
+            assert!(reason.contains("refused") && reason.contains(why), "{reason}")
         }
         other => panic!("a refused audio node must end the actor, got {other:?}"),
     }
@@ -115,12 +110,12 @@ fn a_node_refused_on_reconnect_ends_the_actor() {
         let w = world(&[NODE]).await;
         let proxy = CuttableProxy::start(w.addr).await;
         let actor = w.audio_actor(proxy.addr, "node", "audiod");
-        wait_connected(&actor).await;
+        wait_connected(actor.watch_status()).await;
         let (tx, _requests) = requests();
         actor.attach_audio_node(peer("audio/example"), tx).await.expect("the live character attaches");
 
         let mut statuses = actor.subscribe_status();
-        outage(&proxy, &actor, &mut statuses).await;
+        outage(&proxy, async || drop(actor.whoami().await), &mut statuses).await;
         {
             let db = w.kernel.kernel_db.lock();
             let node = db.get_character_by_name("audio/example").unwrap().expect("the node's character");
@@ -140,12 +135,12 @@ fn a_lost_connection_brings_the_node_back() {
         let w = world(&[NODE]).await;
         let proxy = CuttableProxy::start(w.addr).await;
         let actor = w.audio_actor(proxy.addr, "node", "audiod");
-        wait_connected(&actor).await;
+        wait_connected(actor.watch_status()).await;
         let (tx, _requests) = requests();
         actor.attach_audio_node(peer("audio/example"), tx).await.unwrap();
 
         let mut statuses = actor.subscribe_status();
-        outage(&proxy, &actor, &mut statuses).await;
+        outage(&proxy, async || drop(actor.whoami().await), &mut statuses).await;
         wait_unregistered(&w).await;
         proxy.restore();
 
@@ -174,11 +169,11 @@ fn a_node_declared_while_connecting_is_registered_before_connected() {
 #[test]
 fn a_node_declared_while_connecting_and_refused_never_reads_connected() {
     run_local(|| async {
-        let w = world(&[OTHER]).await;
-        let actor = w.actor(w.addr, "other", "audiod");
+        let w = world(&[NODE]).await;
+        let actor = w.audio_actor(w.addr, "node", "audiod");
         let mut statuses = actor.subscribe_status();
         let (tx, _requests) = requests();
-        let early = actor.attach_audio_node(peer("audio/example"), tx).await;
+        let early = actor.attach_audio_node(peer("audio/elsewhere"), tx).await;
         assert!(matches!(early, Err(CallError::NotReady(NotReadyReason::Connecting { .. }))), "{early:?}");
 
         assert_refused(&until_settled(&mut statuses).await, "not the character");
@@ -188,14 +183,14 @@ fn a_node_declared_while_connecting_and_refused_never_reads_connected() {
 #[test]
 fn a_node_declared_in_cooldown_and_refused_never_reads_connected() {
     run_local(|| async {
-        let w = world(&[OTHER]).await;
+        let w = world(&[NODE]).await;
         let proxy = CuttableProxy::start(w.addr).await;
         proxy.cut();
-        let actor = w.actor(proxy.addr, "other", "audiod");
+        let actor = w.audio_actor(proxy.addr, "node", "audiod");
         let mut statuses = actor.subscribe_status();
         until_cooldown(&mut statuses).await;
         let (tx, _requests) = requests();
-        let early = actor.attach_audio_node(peer("audio/example"), tx).await;
+        let early = actor.attach_audio_node(peer("audio/elsewhere"), tx).await;
         assert!(matches!(early, Err(CallError::NotReady(NotReadyReason::Cooldown { .. }))), "{early:?}");
         proxy.restore();
 
@@ -209,11 +204,11 @@ fn an_ordinary_peer_refused_on_reconnect_stays_connected() {
         let w = world(&[OTHER]).await;
         let proxy = CuttableProxy::start(w.addr).await;
         let actor = w.actor(proxy.addr, "other", "window");
-        wait_connected(&actor).await;
+        wait_connected(actor.watch_status()).await;
         actor.attach_peer(peer("example-app")).await.unwrap();
 
         let mut statuses = actor.subscribe_status();
-        outage(&proxy, &actor, &mut statuses).await;
+        outage(&proxy, async || drop(actor.whoami().await), &mut statuses).await;
         wait_unregistered(&w).await;
         // Someone else takes the nick during the outage, so the kernel
         // refuses the re-attach.

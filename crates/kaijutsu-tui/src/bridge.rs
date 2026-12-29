@@ -71,17 +71,9 @@ impl KernelBridge {
             .await
             .map_err(|e| {
                 let msg = e.to_string();
-                // A wire-version mismatch needs one unambiguous line before
-                // raw mode is ever entered. `msg` already names both wire
-                // versions and which side is stale; only add the rebuild
-                // command when THIS binary is the stale side.
-                if msg.contains("client is stale") {
-                    eprintln!(
-                        "kaijutsu-tui: wire version mismatch — {msg} Rebuild this binary: \
-                         cargo build -p kaijutsu-tui"
-                    );
-                } else if msg.contains("kernel is stale") {
-                    eprintln!("kaijutsu-tui: wire version mismatch — {msg}");
+                // Say this in one line before raw mode is ever entered.
+                if msg.contains("protocol major mismatch") {
+                    eprintln!("kaijutsu-tui: {msg}");
                 }
                 anyhow::Error::from(e)
             })

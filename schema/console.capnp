@@ -2,30 +2,10 @@
 
 using Common = import "/common.capnp";
 
-# Kaijutsu Console RPC Schema (Protocol v2)
+# Kaijutsu Console RPC Schema
 # Standalone Cap'n Proto interface carried exclusively on the `kaijutsu-console`
 # SSH subsystem. Handshake-gated strictly to verified live `KeyRole::User`
 # keys belonging to a live root person (`characters.root = true`, not retired).
-
-# ── Root-console kj execution ──────────────────────────────────────────────
-
-struct ExecuteKjOutcome {
-  union {
-    ok :group {
-      exitCode @0 :Int32;
-      stdout @1 :Text;
-      stderr @2 :Text;
-      commandBlockId @3 :Common.BlockId;
-      latchCommand @4 :Text;
-      latchTarget @5 :Text;
-      latchMessage @6 :Text;
-      hasLatch @7 :Bool;
-      data @8 :Text;
-      hasCommandBlockId @10 :Bool;
-    }
-    refused @9 :Common.Refusal;
-  }
-}
 
 # ── Host-side stdio MCP server declaration (Ring 0, OwnerUserKey only) ─────
 
@@ -197,21 +177,21 @@ struct ConsoleAssistStopResult {
 interface ConsoleWorld {
   whoami @0 () -> (identity :Common.Identity);
 
-  # Exact CONSOLE_WIRE_VERSION match required; mismatch returns both versions.
-  bindConsole @1 (trace :Common.TraceContext, wireVersion :UInt32)
-      -> (console :Console, kernelId :Data, wireVersion :UInt32);
+  # Refuses a different protocol major (schema/README.md).
+  bindConsole @1 (trace :Common.TraceContext, protocolMajor :UInt32)
+      -> (console :Console, kernelId :Data);
 }
 
 interface Console {
   # Next free ordinal: 11.
 
   ping @0 (trace :Common.TraceContext)
-      -> (kernelId :Data, serverTimeMs :UInt64, serverTimeNs :UInt64);
+      -> (kernelId :Data, serverTimeNs :UInt64);
 
   # Root-person `kj` execution (includes `kj.person` asks, quiesce/status,
   # and privileged administration verbs unavailable on `kaijutsu-ui`).
   executeKj @1 (contextId :Data, argv :List(Text), trace :Common.TraceContext, quiet :Bool)
-      -> (outcome :ExecuteKjOutcome);
+      -> (outcome :Common.ExecuteKjOutcome);
 
   # Replace this connection's host-side stdio MCP servers for `contextId`.
   declareContextMcpServers @2 (contextId :Data, servers :List(ContextMcpServer), trace :Common.TraceContext)

@@ -1,6 +1,6 @@
 @0xde3fefced2144acf;
 
-# Kaijutsu XR Headset RPC Schema (Protocol v2)
+# Kaijutsu XR Headset RPC Schema
 # Standalone Cap'n Proto interface carried exclusively on the `kaijutsu-xr`
 # SSH subsystem. Handshake admits enrolled `KeyRole::Device` and `KeyRole::User`
 # keys only.
@@ -16,15 +16,16 @@
 #   opens the mic locally. `SceneState.micOpen` is strictly read-only.
 
 interface XrHost {
-  # Next free ordinal: 2. Version mismatch fails before any capability use.
+  # Next free ordinal: 2. Both methods refuse a different protocol major
+  # (schema/README.md) before any capability use.
 
   # One-shot read-only round-trip check (carried over from rehearsal fixture).
-  probe @0 (wireVersion :UInt32, headset :Headset) -> (wireVersion :UInt32);
+  probe @0 (protocolMajor :UInt32, headset :Headset) -> ();
 
   # Live typed headset attachment for delivering scene commands and reading
   # `SceneState`. Returns an `XrSession` handle scoped to this SSH channel.
-  attachHeadset @1 (wireVersion :UInt32, headset :Headset, instance :Text)
-      -> (session :XrSession, wireVersion :UInt32);
+  attachHeadset @1 (protocolMajor :UInt32, headset :Headset, instance :Text)
+      -> (session :XrSession);
 }
 
 interface XrSession {
@@ -40,13 +41,12 @@ interface XrSession {
 interface Headset {
   # Next free ordinal: 2.
 
-  # Check the host version before disclosing a snapshot.
-  inspect @0 (wireVersion :UInt32) -> (scene :SceneState);
+  inspect @0 () -> (scene :SceneState);
 
   # Deliver one typed scene command from the kernel/agent to the headset.
   # Headset enforces local 2 s `AgentGate` and `B`/`Esc` calm hold and reports
   # the exact outcome rather than silently dropping.
-  applyCommand @1 (wireVersion :UInt32, cueId :Text, command :XrCommand)
+  applyCommand @1 (cueId :Text, command :XrCommand)
       -> (outcome :XrCommandOutcome);
 }
 

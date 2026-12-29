@@ -77,7 +77,7 @@ impl ContextShellInputs {
     pub async fn load(kernel: &crate::Kernel, context: ContextId, read_only: bool, cwd: ShellCwd) -> Result<Self> {
         // In-kernel EmbeddedKaish never spawns arbitrary host subprocesses;
         // `Capability::Exec` authorizes remote `Profile::Exec` kaijutsu-kaishd
-        // dispatch (`docs/rings.md`, "1B. Out-of-kernel host exec").
+        // dispatch (`docs/rings.md`, "Out-of-kernel host exec").
         let external_exec = if read_only {
             super::embedded_kaish::ExternalExec::LookupOnly { path: kernel.host_path().map(str::to_string) }
         } else {

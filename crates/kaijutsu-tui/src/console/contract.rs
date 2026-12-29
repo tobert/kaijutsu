@@ -366,8 +366,6 @@ pub struct WelcomeRequest {
 /// falling back to shell execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuidanceReason {
-    /// `consoleAssistStatus` returned unimplemented on an older kernel (fail closed).
-    OldKernel { detected: Option<String> },
     /// No model configured or selected (`unavailable(no_model)`).
     MissingModel,
     /// Authenticated key is `SpecializedMcp` or `Unknown` rather than a `User`-role key (`not_user_key`).
@@ -376,7 +374,7 @@ pub enum GuidanceReason {
     NotOwner,
     /// Console assistance is not configured on this kernel (`not_configured`).
     NotConfigured,
-    /// Client could not decode a future/unknown console-assist union or enum variant (`unavailable(unknown)`).
+    /// The kernel does not implement console assist, or its answer did not decode.
     UnknownProtocol { detail: String },
     /// Selected backend or provider is not supported for assisted mode.
     UnsupportedBackend { backend: String },
@@ -391,7 +389,6 @@ pub enum GuidanceReason {
 impl GuidanceReason {
     pub fn badge(&self) -> &'static str {
         match self {
-            Self::OldKernel { .. } => "OLD KERNEL",
             Self::MissingModel => "NO MODEL",
             Self::NotUserKey { .. } => "NOT USER KEY",
             Self::NotOwner => "NOT OWNER",
@@ -406,12 +403,6 @@ impl GuidanceReason {
 
     pub fn guidance_line(&self) -> String {
         match self {
-            Self::OldKernel { detected } => {
-                let ver = detected.as_deref().unwrap_or("consoleAssistStatus unimplemented");
-                format!(
-                    "Connected kernel ({ver}) cannot enforce assisted mode. Assisted compose stays off; press Ctrl-Z for the explicit human shell."
-                )
-            }
             Self::MissingModel => {
                 "No model selected. Ordinary compose will not run shell commands; press Ctrl-Z for the explicit human shell or return to setup to pick a model.".to_string()
             }
@@ -447,7 +438,7 @@ impl GuidanceReason {
 /// Authenticated kernel-side console assistance capability.
 ///
 /// Only the authenticated kernel answer from `consoleAssistStatus` can supply
-/// [`AssistCapability::Ready`]; never infer support from wire version, labels,
+/// [`AssistCapability::Ready`]; never infer support from the protocol major, labels,
 /// context names, local bootstrap steps, or model text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssistCapability {

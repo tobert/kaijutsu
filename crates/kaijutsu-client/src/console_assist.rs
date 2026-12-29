@@ -3,28 +3,23 @@
 //!
 //! The kernel owns every decision here. The client reads state and sends the
 //! person's intent; it never derives a proposal's effect or whether a
-//! decision is allowed. A kernel that lacks the methods is
-//! [`Unavailable::OldKernel`]; a result this client cannot decode (a newer
-//! kernel's variant, a malformed value) is [`Unavailable::Unknown`]. Neither
-//! is a reason to fall back to another path: the caller reports the assist
-//! as unavailable.
+//! decision is allowed. A kernel that
+//! answers `Unimplemented`, or answers with something this client cannot
+//! decode, makes the assist [`Unavailable`]. That is no reason to fall back
+//! to another path: the caller reports the assist as unavailable.
 
 use crate::console_capnp as wire;
 use crate::rpc::RpcError;
 
-/// Why the assist cannot be used on this connection, from the client's side.
+/// This client and kernel do not share a usable console assist: the method is
+/// unimplemented, or its answer did not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unavailable {
-    /// The kernel answered `Unimplemented`: it predates console assist.
-    OldKernel,
-    /// The kernel's answer did not decode.
-    Unknown,
-}
+pub struct Unavailable;
 
 /// A failed assist call: the assist is unavailable, or the transport failed.
 #[derive(Debug, thiserror::Error)]
 pub enum AssistCallError {
-    #[error("console assist is unavailable: {0:?}")]
+    #[error("console assist is unavailable")]
     Unavailable(Unavailable),
     #[error(transparent)]
     Rpc(RpcError),
@@ -120,10 +115,10 @@ pub enum Answer<T> {
     Refused(Refusal),
 }
 
-/// Map a transport error from `send()`: `Unimplemented` is an old kernel.
+/// Map an error from `send()`: `Unimplemented` is an assist this kernel lacks.
 pub(crate) fn send_error(error: capnp::Error) -> AssistCallError {
     if error.kind == capnp::ErrorKind::Unimplemented {
-        AssistCallError::Unavailable(Unavailable::OldKernel)
+        AssistCallError::Unavailable(Unavailable)
     } else {
         AssistCallError::Rpc(error.into())
     }
@@ -131,7 +126,7 @@ pub(crate) fn send_error(error: capnp::Error) -> AssistCallError {
 
 /// Any failure to decode a result is an assist this client cannot trust.
 pub(crate) fn decode_error(_error: RpcError) -> AssistCallError {
-    AssistCallError::Unavailable(Unavailable::Unknown)
+    AssistCallError::Unavailable(Unavailable)
 }
 
 fn refusal(wire: wire::ConsoleAssistRefusal) -> Refusal {

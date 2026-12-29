@@ -876,7 +876,7 @@ impl ConnectionHandler {
     }
 }
 
-/// Protocol v2 Cap'n Proto SSH subsystems dispatched on dedicated `LocalSet` threads.
+/// Cap'n Proto SSH subsystems dispatched on dedicated `LocalSet` threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RpcSubsystem {
     Ui,
@@ -1011,19 +1011,6 @@ impl Drop for ForgetSessionKey {
     fn drop(&mut self) {
         self.kernel.forget_session_user_key(self.session);
     }
-}
-
-/// Explicit Cap'n Proto `ReaderOptions` traversal limit (in 8-byte words) for
-/// `kaijutsu-rpc` (16 MiB), matching `kaijutsu-kaishd`.
-pub const RPC_READER_TRAVERSAL_LIMIT_WORDS: usize =
-    kaijutsu_types::kaishd::READER_TRAVERSAL_LIMIT_WORDS as usize;
-/// Explicit Cap'n Proto `ReaderOptions` nesting limit for `kaijutsu-rpc`,
-/// matching `kaijutsu-kaishd`.
-pub const RPC_READER_NESTING_LIMIT: i32 = kaijutsu_types::kaishd::READER_NESTING_LIMIT;
-
-/// Explicit Cap'n Proto `ReaderOptions` used by `kaijutsu-ui`.
-pub fn rpc_reader_options() -> capnp::message::ReaderOptions {
-    kaijutsu_wire::ui_reader_options()
 }
 
 async fn run_subsystem(
@@ -1325,7 +1312,7 @@ async fn verify_live_subsystem_access(
             false
         }
         SSH_AUDIO_SUBSYSTEM => {
-            if !matches!(role, KeyRole::Audio | KeyRole::User) {
+            if role != KeyRole::Audio {
                 return false;
             }
             let db = kernel_db.clone();
@@ -1443,12 +1430,7 @@ impl server::Handler for ConnectionHandler {
         // Every exit path must ack with channel_success or channel_failure:
         // the client requests with want_reply, so a silent return hangs it.
         let (principal, role, fingerprint) = match (self.identity, self.key_fingerprint.clone()) {
-            (Some((id, role)), Some(fp))
-                if admits_subsystem(role, name)
-                    || (name == SSH_AUDIO_SUBSYSTEM && role == KeyRole::User) =>
-            {
-                (id, role, fp)
-            }
+            (Some((id, role)), Some(fp)) if admits_subsystem(role, name) => (id, role, fp),
             #[cfg(test)]
             (Some((id, role)), Some(fp)) if name == SSH_XR_SUBSYSTEM
                 && self.xr.as_ref().is_some_and(|xr| xr.matches(id, role, &fp)) => (id, role, fp),
@@ -1754,9 +1736,9 @@ mod tests {
         }
     }
 
-    /// Wave 2 SSH handshake subsystem gating contract across all 7 roles.
+    /// Which of the 7 key roles each subsystem admits.
     #[test]
-    fn wave2_subsystem_handshake_gating() {
+    fn subsystem_handshake_gating() {
         for role in [
             KeyRole::User,
             KeyRole::Agent,
@@ -1779,7 +1761,7 @@ mod tests {
             assert_eq!(
                 admits_subsystem(role, SSH_AUDIO_SUBSYSTEM),
                 role == KeyRole::Audio,
-                "kaijutsu-audio pure role for {role:?}"
+                "kaijutsu-audio for {role:?}"
             );
             assert_eq!(
                 admits_subsystem(role, SSH_VIDEO_SUBSYSTEM),
@@ -1803,9 +1785,9 @@ mod tests {
         }
     }
 
-    /// Wave 2 live handshake checks reading real `auth.db` and `kernel.db`.
+    /// Live handshake checks reading real `auth.db` and `kernel.db`.
     #[tokio::test]
-    async fn wave2_live_subsystem_handshake_reads_auth_and_kernel_db() {
+    async fn live_subsystem_handshake_reads_auth_and_kernel_db() {
         let dir = tempfile::tempdir().unwrap();
         let auth = Arc::new(Mutex::new(AuthDb::temporary().unwrap()));
         let kdb = Arc::new(Mutex::new(
@@ -1890,7 +1872,7 @@ mod tests {
             .unwrap();
         assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_audio), audio_rig, KeyRole::Audio, SSH_AUDIO_SUBSYSTEM).await);
         assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_bad_audio), non_audio_rig, KeyRole::Audio, SSH_AUDIO_SUBSYSTEM).await);
-        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_audio_user), audio_user_host, KeyRole::User, SSH_AUDIO_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_audio_user), audio_user_host, KeyRole::User, SSH_AUDIO_SUBSYSTEM).await);
         assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_person), person, KeyRole::User, SSH_AUDIO_SUBSYSTEM).await);
 
         // kaijutsu-video: Video or User.
@@ -2127,17 +2109,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rpc_reader_options_sets_explicit_bounds() {
-        let opts = rpc_reader_options();
-        assert_eq!(
-            opts.traversal_limit_in_words,
-            Some(kaijutsu_types::kaishd::READER_TRAVERSAL_LIMIT_WORDS as usize)
-        );
-        assert_eq!(opts.nesting_limit, kaijutsu_types::kaishd::READER_NESTING_LIMIT);
-        assert!(opts.traversal_limit_in_words.unwrap() < 8 * 1024 * 1024);
-        assert!(opts.nesting_limit > 0 && opts.nesting_limit < 64);
-    }
 
     #[test]
     fn a_trailing_slash_is_trimmed_and_repeats_collapse() {

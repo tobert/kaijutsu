@@ -67,7 +67,7 @@ pub(crate) fn validate_limits(limits: &ExecLimits) -> Result<()> {
 ///
 /// Order of operations enforces Linux cgroup v2's no-internal-processes rule:
 /// 1. Check anchor is a writable directory with writable `cgroup.subtree_control`.
-/// 2. Check `<anchor>/cgroup.controllers` exposes at least one Wave 1 controller.
+/// 2. Check `<anchor>/cgroup.controllers` exposes at least one controller we manage.
 /// 3. Check `<anchor>/cgroup.procs` contains only `self_pid` (no peer processes).
 /// 4. Prune empty stale subdirectories other than `service` and `exec`.
 /// 5. Create `service/` and `exec/` (tolerating `EEXIST` on restart).
@@ -104,7 +104,7 @@ where
     let available = parse_available_controllers(&controllers_raw);
     if available.is_empty() {
         bail!(
-            "no delegatable Wave 1 controllers (cpu, memory, io, pids) in {}",
+            "no delegatable controllers (cpu, memory, io, pids) in {}",
             controllers_path.display()
         );
     }
@@ -442,7 +442,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let anchor = make_fake_anchor(&tmp, "cpuset rdma\n", "42\n");
         let err = setup_at_anchor(&anchor, 42, &ExecLimits::default()).unwrap_err();
-        assert!(err.to_string().contains("no delegatable Wave 1 controllers"), "got: {err}");
+        assert!(err.to_string().contains("no delegatable controllers"), "got: {err}");
     }
 
     #[test]

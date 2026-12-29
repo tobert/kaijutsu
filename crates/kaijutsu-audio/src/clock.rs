@@ -102,8 +102,7 @@ impl KernelClock {
     /// Fold one round trip into the model. Returns whether the sample was
     /// accepted.
     ///
-    /// Rejected: a reply with no kernel stamp (`kernel_epoch_ns == 0` — an
-    /// old kernel that carries neither the ns nor the ms field), a local
+    /// Rejected: a reply with no kernel stamp (`kernel_epoch_ns == 0`), a local
     /// wallclock of zero at either end, and a `received` that precedes
     /// `sent`. A rejected sample leaves the model exactly as it was.
     pub fn observe(&mut self, sample: ClockSample) -> bool {
@@ -310,7 +309,7 @@ mod tests {
 
     #[test]
     fn a_reply_with_no_kernel_stamp_is_rejected() {
-        // An old kernel returns 0 for both time fields; the caller passes
+        // A reply without a wallclock is 0; the caller passes
         // that through as kernel_epoch_ns == 0 and the model must not learn
         // an offset of "minus fifty-six years".
         let base = Instant::now();

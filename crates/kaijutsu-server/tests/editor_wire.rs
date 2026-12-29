@@ -898,14 +898,14 @@ impl editor_events::Server for FailingEditorEvents {
     }
 }
 
-/// A client from before `onEditorOpen` and `onRegisterWrite`: both are left to
+/// A client without `onEditorOpen` and `onRegisterWrite`: both are left to
 /// the generated default, which answers `Unimplemented`. Counts state pushes.
-struct OlderEditorEvents {
+struct PartialEditorEvents {
     states: Rc<Cell<usize>>,
 }
 
 #[allow(refining_impl_trait)]
-impl editor_events::Server for OlderEditorEvents {
+impl editor_events::Server for PartialEditorEvents {
     fn on_editor_state(self: Rc<Self>, _: editor_events::OnEditorStateParams, _: editor_events::OnEditorStateResults) -> Promise<(), capnp::Error> {
         self.states.set(self.states.get() + 1);
         Promise::ok(())
@@ -916,7 +916,7 @@ impl editor_events::Server for OlderEditorEvents {
 }
 
 /// A subscriber whose callbacks keep failing is disconnected, so it reconnects
-/// and subscribes again. One that only lacks the newer methods stays.
+/// and subscribes again. One that only lacks the optional methods stays.
 ///
 /// Waits in real time for the server's 15 s failure streak.
 #[test]
@@ -932,10 +932,10 @@ fn a_subscriber_whose_editor_callbacks_keep_failing_is_disconnected() {
         let (failing, _) = failing_client.bind_kernel().await.unwrap();
         failing.subscribe_editor(capnp_rpc::new_client(FailingEditorEvents)).await.unwrap();
 
-        let older_client = connect_client(addr).await;
-        let (older, _) = older_client.bind_kernel().await.unwrap();
+        let partial_client = connect_client(addr).await;
+        let (partial, _) = partial_client.bind_kernel().await.unwrap();
         let states = Rc::new(Cell::new(0));
-        older.subscribe_editor(capnp_rpc::new_client(OlderEditorEvents { states: states.clone() })).await.unwrap();
+        partial.subscribe_editor(capnp_rpc::new_client(PartialEditorEvents { states: states.clone() })).await.unwrap();
 
         // One `onEditorOpen`, one `onRegisterWrite`, then state pushes.
         let (session, _) = owner.kernel.editor_open_signaled(&[RC_PATH.to_string()], Some(kaijutsu_kernel::editor::EditorOpener {
@@ -965,10 +965,10 @@ fn a_subscriber_whose_editor_callbacks_keep_failing_is_disconnected() {
         driver.editor_keys(session, "iC<Esc>").await.unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while states.get() == seen {
-            assert!(std::time::Instant::now() < deadline, "the older client stopped getting pushes");
+            assert!(std::time::Instant::now() < deadline, "the partial client stopped getting pushes");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(older.list_contexts().await.is_ok(), "lacking a newer method is not a failure");
+        assert!(partial.list_contexts().await.is_ok(), "lacking an optional method is not a failure");
         owner.kernel.shutdown_runtime_worker().await.unwrap();
     });
 }

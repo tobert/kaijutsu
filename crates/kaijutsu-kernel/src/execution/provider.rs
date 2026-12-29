@@ -15,7 +15,7 @@ use std::time::Duration;
 use kaijutsu_types::kaishd::{
     FileEditReply, FileEditRequest, FileReadReply, FileReadRequest, FileWriteReply,
     FileWriteRequest, Hello, MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_STAGE_BYTES,
-    MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, PROTOCOL_VERSION, Profile, ReadArtifactReply,
+    MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, Profile, ReadArtifactReply,
     ReadArtifactRequest, RunKaishReply, RunKaishRequest, valid_label, valid_provider_label,
 };
 use parking_lot::Mutex;
@@ -1102,12 +1102,7 @@ impl Drop for CancelOnDrop<'_> {
 }
 
 fn validate_hello(fingerprint: &str, hello: &Hello) -> Result<(), String> {
-    if hello.protocol_version != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (expected {})",
-            hello.protocol_version, PROTOCOL_VERSION
-        ));
-    }
+    kaijutsu_types::check_protocol_major(hello.protocol_major)?;
     if fingerprint.is_empty() || hello.provider != fingerprint {
         return Err("provider identity does not match authenticated SSH key".into());
     }
@@ -1199,7 +1194,7 @@ mod tests {
 
     fn test_hello(provider: &str, generation: &str, boot_id: [u8; 16], conn_seq: u64) -> Hello {
         Hello {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
             provider: provider.into(),
             workspace: "repo".into(),
             workspace_root: "/work/repo".into(),

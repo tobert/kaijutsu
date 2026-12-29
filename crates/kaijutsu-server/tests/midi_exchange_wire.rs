@@ -10,7 +10,7 @@ use crate::peer_authority_wire::{Extra, world};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kaijutsu_client::{KernelHandle, MidiExchangeSlot, audio_events_client};
+use kaijutsu_client::{AudioHandle, KernelHandle, MidiExchangeSlot, audio_events_client};
 use kaijutsu_types::{BlockKind, BlockQuery, ContextId, Status};
 
 const AUDIO_SINK: Extra = Extra {
@@ -61,7 +61,7 @@ async fn shell_exec_wait(
 /// Seat a stand-in audio rig sink on `kaijutsu-audio` (`subscribeAudioEvents`
 /// + `reportMidiPresence`) answering `answer` to every exchange.
 async fn seat_a_sink(
-    audio_handle: &KernelHandle,
+    audio_handle: &AudioHandle,
     answer: Result<Vec<u8>, String>,
 ) -> Arc<MidiExchangeSlot> {
     let slot = MidiExchangeSlot::new();

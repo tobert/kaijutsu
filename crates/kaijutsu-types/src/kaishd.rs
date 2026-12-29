@@ -6,9 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Protocol version spoken by Wave 2+ `kaishd.capnp`.
-pub const PROTOCOL_VERSION: u32 = 2;
-
 /// Default per-command output budget requested when a caller does not narrow it.
 pub const DEFAULT_OUTPUT_LIMIT_BYTES: u32 = 256 * 1024;
 
@@ -139,7 +136,7 @@ pub struct EnvVar {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
-    pub protocol_version: u32,
+    pub protocol_major: u32,
     pub provider: String,
     pub workspace: String,
     pub workspace_root: String,
@@ -208,7 +205,7 @@ pub struct OpStatus {
     pub state: OpStatusState,
 }
 
-// ── Typed host-local file operation DTOs (Wave 3) ────────────────────────────
+// ── Typed host-local file operation DTOs ────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileReadRequest {
@@ -286,7 +283,7 @@ pub enum FileWriteReply {
     Rejected(Reject),
 }
 
-// ── Shareable-fixture CAS artifact staging DTOs (Wave 1D) ────────────────────
+// ── Shareable-fixture CAS artifact staging DTOs ────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadArtifactRequest {

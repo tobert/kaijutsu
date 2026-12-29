@@ -153,8 +153,7 @@ async fn run(cli: Cli) -> Result<()> {
     }).await.context("kernel connection timed out")??;
 
     // The kernel admits this node only when the key we authenticated with is
-    // bound to the character named exactly `node`; an older kernel lacks the
-    // method and the attach says so. Neither falls back.
+    // bound to the character named exactly `node`. A refusal ends the daemon.
     let (peer_tx, peer_rx) = std::sync::mpsc::channel();
     actor.attach_audio_node(PeerConfig { nick: node.clone(), instance: instance.clone() }, peer_tx)
         .await.with_context(|| format!("register audio node '{node}' (the SSH key must be bound to the character '{node}')"))?;

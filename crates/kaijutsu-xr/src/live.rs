@@ -24,7 +24,7 @@ use kaijutsu_client::{
     rpc::{ContextInfo, TrackInfo}, spawn_actor_thread,
 };
 use kaijutsu_types::{
-    BlockQuery, ContentType, ContextId, SSH_XR_SUBSYSTEM, Status, XR_WIRE_VERSION,
+    BlockQuery, ContentType, ContextId, SSH_XR_SUBSYSTEM, Status,
     XrCommand as WireXrCommand,
 };
 use kaijutsu_wire::{
@@ -213,14 +213,9 @@ const RENDER_LOOP_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 impl headset::Server for LiveHeadsetServer {
     async fn inspect(
         self: Rc<Self>,
-        params: headset::InspectParams,
+        _params: headset::InspectParams,
         mut results: headset::InspectResults,
     ) -> capnp::Result<()> {
-        if params.get()?.get_wire_version() != XR_WIRE_VERSION {
-            return Err(capnp::Error::failed(format!(
-                "expected XR wire version {XR_WIRE_VERSION}"
-            )));
-        }
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(LiveEvent::Inspect { reply: reply_tx })
@@ -239,11 +234,6 @@ impl headset::Server for LiveHeadsetServer {
         mut results: headset::ApplyCommandResults,
     ) -> capnp::Result<()> {
         let p = params.get()?;
-        if p.get_wire_version() != XR_WIRE_VERSION {
-            return Err(capnp::Error::failed(format!(
-                "expected XR wire version {XR_WIRE_VERSION}"
-            )));
-        }
         let cue_id = p.get_cue_id()?.to_str()?.to_owned();
         let command = parse_xr_command(p.get_command()?)?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -310,7 +300,7 @@ async fn run_xr_control_channel(ssh_cfg: SshConfig, tx: mpsc::Sender<LiveEvent>)
     let mut attach = host.attach_headset_request();
     {
         let mut p = attach.get();
-        p.set_wire_version(XR_WIRE_VERSION);
+        p.set_protocol_major(kaijutsu_types::PROTOCOL_MAJOR);
         p.set_headset(headset_client);
         p.set_instance("kaijutsu-xr");
     }
@@ -318,7 +308,7 @@ async fn run_xr_control_channel(ssh_cfg: SshConfig, tx: mpsc::Sender<LiveEvent>)
         Ok(resp) => {
             let _session = resp.get().ok().and_then(|r| r.get_session().ok());
             let _ = tx.send(LiveEvent::Status(
-                "attached typed kaijutsu-xr control channel (v2)".into(),
+                "attached typed kaijutsu-xr control channel".into(),
             ));
             let _ = rpc_task.await;
         }
@@ -630,7 +620,6 @@ mod tests {
 
             // 1. Inspect sees local hold active.
             let mut inspect_req = client.inspect_request();
-            inspect_req.get().set_wire_version(XR_WIRE_VERSION);
             let scene = parse_xr_scene_state(
                 inspect_req.send().promise.await.unwrap().get().unwrap().get_scene().unwrap(),
             )
@@ -639,7 +628,6 @@ mod tests {
 
             // 2. Remote Resume while local calm hold is active -> HeldLocal.
             let mut cmd1 = client.apply_command_request();
-            cmd1.get().set_wire_version(XR_WIRE_VERSION);
             cmd1.get().set_cue_id("c1");
             set_xr_command(cmd1.get().init_command(), &WireXrCommand::Resume);
             let rep1 = parse_xr_command_reply(
@@ -650,7 +638,6 @@ mod tests {
 
             // 3. After render loop releases local hold -> Applied with dist=7.
             let mut cmd2 = client.apply_command_request();
-            cmd2.get().set_wire_version(XR_WIRE_VERSION);
             cmd2.get().set_cue_id("c2");
             set_xr_command(cmd2.get().init_command(), &WireXrCommand::Dist { step: 7 });
             let rep2 = parse_xr_command_reply(
@@ -662,7 +649,6 @@ mod tests {
 
             // 4. Rapid follow-up within 2s -> GatedLocal, dist stays 7.
             let mut cmd3 = client.apply_command_request();
-            cmd3.get().set_wire_version(XR_WIRE_VERSION);
             cmd3.get().set_cue_id("c3");
             set_xr_command(cmd3.get().init_command(), &WireXrCommand::Dist { step: 3 });
             let rep3 = parse_xr_command_reply(

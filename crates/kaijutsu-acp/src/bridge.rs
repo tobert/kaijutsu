@@ -89,24 +89,10 @@ impl KernelBridge {
             .context("ssh connect to kaijutsu-server")?;
         let (_kernel, kernel_id) = client.bind_kernel().await.map_err(|e| {
             let msg = e.to_string();
-            // A wire-version mismatch is the one connect failure where the
-            // human needs a single unambiguous line on stderr rather than
-            // an anyhow chain: an ACP client's only diagnostic channel
-            // before a session exists is stderr, and a rebuild is the fix.
-            // `msg` already names both wire versions and, via
-            // `wire_version_mismatch_message`, which side is stale — only
-            // append the ACP-specific rebuild command when THIS binary is
-            // the stale side; the kernel-stale case's message already tells
-            // the operator to rebuild and restart the server, and appending
-            // ACP-rebuild advice there would blame the side that's actually
-            // correct.
-            if msg.contains("client is stale") {
-                eprintln!(
-                    "kaijutsu-acp: wire version mismatch — {msg} Rebuild this binary: \
-                     cargo build -p kaijutsu-acp"
-                );
-            } else if msg.contains("kernel is stale") {
-                eprintln!("kaijutsu-acp: wire version mismatch — {msg}");
+            // An ACP client's only diagnostic channel before a session exists
+            // is stderr, so say this in one line there.
+            if msg.contains("protocol major mismatch") {
+                eprintln!("kaijutsu-acp: {msg}");
             }
             anyhow::Error::from(e)
         }).context("bind kernel")?;
@@ -157,7 +143,7 @@ impl KernelBridge {
                 bail!(
                     "kernel did not reach Connected within {:?} (status: {other:?}). \
                      A handshake that keeps failing transiently usually means the \
-                     running kaijutsu-server predates a wire method this client \
+                     running kaijutsu-server lacks a wire method this client \
                      requires — check its log for 'Method not implemented' and \
                      rebuild/restart it.",
                     connect_timeout

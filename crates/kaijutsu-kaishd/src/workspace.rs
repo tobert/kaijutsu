@@ -439,7 +439,7 @@ impl Workspace {
         Err(io::Error::other("workspace confinement unavailable"))
     }
 
-    // ── Typed host-local file operations (Wave 3) ────────────────────────────
+    // ── Typed host-local file operations ────────────────────────────
 
     /// Read a confined UTF-8 file with `N:hash→ line` anchors matching `FileToolsServer::read`.
     pub(crate) fn file_read_hashline(&self, req: &FileReadRequest) -> FileReadReply {

@@ -2,7 +2,7 @@
 
 using Common = import "/common.capnp";
 
-# Kaijutsu Audio Rig RPC Schema (Protocol v2)
+# Kaijutsu Audio Rig RPC Schema
 # Carried exclusively on the `kaijutsu-audio` SSH subsystem. Handshake
 # requires `KeyRole::Audio` or `KeyRole::User` matching a verified live
 # `audio/<host>` rig daemon identity — never passive `listen` or context join.
@@ -50,16 +50,16 @@ interface AudioEvents {
 interface AudioWorld {
   whoami @0 () -> (identity :Common.Identity);
 
-  # Exact AUDIO_WIRE_VERSION match required; mismatch returns both versions.
-  bindAudio @1 (trace :Common.TraceContext, wireVersion :UInt32)
-      -> (audio :Audio, kernelId :Data, wireVersion :UInt32);
+  # Refuses a different protocol major (schema/README.md).
+  bindAudio @1 (trace :Common.TraceContext, protocolMajor :UInt32)
+      -> (audio :Audio, kernelId :Data);
 }
 
 interface Audio {
   # Next free ordinal: 10.
 
   ping @0 (trace :Common.TraceContext)
-      -> (kernelId :Data, serverTimeMs :UInt64, serverTimeNs :UInt64);
+      -> (kernelId :Data, serverTimeNs :UInt64);
 
   listTracks @1 (trace :Common.TraceContext) -> (tracks :List(Common.TrackInfo));
 

@@ -3,7 +3,7 @@
 //! State machine: `Idle` (transient) -> `Connecting` -> `Connected` -> `Closing` -> `Cooldown` | `Terminal`.
 //!
 //! Invariants:
-//! - `ConnectionState` exists only in `Connected`; all state transitions happen in `RpcActor::run`.
+//! - A live `Link` exists only in `Connected`; all state transitions happen in `RpcActor::run`.
 //! - Connect handshakes run in an owned `JoinHandle` (abortable cleanly without leaking state)
 //!   with per-phase deadlines inside `CONNECT_TOTAL_BUDGET`.
 //! - A liveness ping task during `Connected` catches RPC-layer wedges SSH keepalive misses.
@@ -37,14 +37,14 @@ const CONTEXT_FEED_QUEUE: usize = 256;
 
 use crate::rpc::{
     ContextInfo, EditorKeysReply, EditorState, Identity, InputState,
-    PeerInfo,
+    PeerInfo, PingReply,
     StagedDriftInfo, SubmitResult, ToolSchema,
 };
 use crate::subscriptions::{
     BlockEventsForwarder, ConnectionStatus, EditorEventsForwarder, LedgerEventsForwarder,
     ServerEvent, TurnEventsForwarder,
 };
-use crate::{ConnectError, KernelHandle, RpcClient, SshConfig, connect_ssh};
+use crate::{AudioClient, AudioHandle, ConnectError, KernelHandle, RpcClient, SshConfig, connect_ssh};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Capacities
@@ -236,19 +236,84 @@ enum ConnectOutcome {
 /// The handshake task returns this; the actor's run loop moves it into
 /// `RpcActor::connection` only on the `Ok` arm.
 struct BuiltConnection {
-    client: RpcClient,
-    kernel: KernelHandle,
+    link: Link,
     kernel_id: KernelId,
     joined_context: Option<ContextId>,
 }
 
-/// Wraps the live connection while the actor is in `Connected`.
-///
-/// The bound kernel ID lives on `RpcActor::bound_kernel_id` so the ping task
-/// can capture it without holding a reference to this struct.
-struct ConnectionState {
-    client: RpcClient,
-    kernel: KernelHandle,
+/// A live connection and the capability it bound: a UI client's or an audio
+/// daemon's. The server grants a key one or the other.
+#[derive(Clone)]
+enum Link {
+    Ui { client: RpcClient, kernel: KernelHandle },
+    Audio { client: AudioClient, audio: AudioHandle },
+}
+
+impl Link {
+    fn abort(&self) {
+        match self {
+            Self::Ui { client, .. } => client.abort(),
+            Self::Audio { client, .. } => client.abort(),
+        }
+    }
+
+    /// The UI kernel, for the state only a UI connection has: context feeds
+    /// and block events.
+    fn ui_kernel(&self) -> Option<&KernelHandle> {
+        match self {
+            Self::Ui { kernel, .. } => Some(kernel),
+            Self::Audio { .. } => None,
+        }
+    }
+
+    async fn whoami(&self) -> Result<Identity, crate::RpcError> {
+        match self {
+            Self::Ui { client, .. } => client.whoami().await,
+            Self::Audio { client, .. } => client.whoami().await,
+        }
+    }
+
+    async fn ping(&self) -> Result<PingReply, crate::RpcError> {
+        match self {
+            Self::Ui { kernel, .. } => kernel.ping().await,
+            Self::Audio { audio, .. } => audio.ping().await,
+        }
+    }
+
+    async fn attach(&self, registration: &Registration) -> Result<PeerAttachResult, crate::RpcError> {
+        match (self, registration) {
+            (Self::Ui { kernel, .. }, Registration::Peer(config)) => kernel.attach_peer(config).await,
+            (Self::Audio { audio, .. }, Registration::AudioNode(config, requests)) => {
+                audio.attach_audio_node(config, requests.clone()).await
+            }
+            // The public handles cannot build either pair.
+            _ => Err(crate::RpcError::Other("internal: registration for another kind of connection".into())),
+        }
+    }
+}
+
+/// Which connection an actor dials.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subsystem {
+    Ui,
+    Audio,
+}
+
+/// Who this client is on the kernel, attached again on every reconnect.
+#[derive(Clone)]
+enum Registration {
+    /// Roster presence.
+    Peer(PeerConfig),
+    /// An audio node, whose kernel requests arrive on the channel.
+    AudioNode(PeerConfig, std::sync::mpsc::Sender<AudioNodeInvocation>),
+}
+
+impl Registration {
+    fn config(&self) -> &PeerConfig {
+        match self {
+            Self::Peer(config) | Self::AudioNode(config, _) => config,
+        }
+    }
 }
 
 /// Internal messages spawned child tasks send back to the actor loop.
@@ -268,22 +333,24 @@ enum InternalMsg {
 /// The task a forwarded call runs as.
 type RunningCall = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
 
-/// A call that needs only the kernel capability. Given a connection it returns
-/// the work to spawn. Given a refusal it replies at once and returns nothing.
-/// It waits in the `Send` command channel; its future holds `!Send` Cap'n Proto
-/// state and exists only on the actor's thread.
-type KernelCall = Box<
-    dyn FnOnce(Result<(KernelHandle, mpsc::Sender<CloseCause>), CallError>) -> Option<RunningCall>
-        + Send,
+/// A call that needs only the bound capability `C`. Given a connection it
+/// returns the work to spawn. Given a refusal it replies at once and returns
+/// nothing. It waits in the `Send` command channel; its future holds `!Send`
+/// Cap'n Proto state and exists only on the actor's thread.
+type BoundCall<C> = Box<
+    dyn FnOnce(Result<(C, mpsc::Sender<CloseCause>), CallError>) -> Option<RunningCall> + Send,
 >;
 
 /// Internal command sent from `ActorHandle` → `RpcActor` via mpsc.
 ///
 /// A named variant is for a call that reads or changes actor state, or that
-/// uses the World capability. Every other RPC is a [`RpcCommand::Call`].
+/// uses the World capability. Every other RPC is a [`RpcCommand::Call`] or
+/// [`RpcCommand::AudioCall`].
 enum RpcCommand {
-    /// A call that needs only the kernel capability (see [`KernelCall`]).
-    Call(KernelCall),
+    /// A call that needs only the UI kernel (see [`BoundCall`]).
+    Call(BoundCall<KernelHandle>),
+    /// A call that needs only the audio capability.
+    AudioCall(BoundCall<AudioHandle>),
 
     // ── Blocks / Change Feed ─────────────────────────────────────────────
     /// Follow one context's change feed; actor retains sender and re-subscribes across reconnects.
@@ -327,11 +394,9 @@ enum RpcCommand {
     },
 
     // ── Peers ────────────────────────────────────────────────────────────
-    /// Roster presence; with `audio_tx`, an audio node registration
-    /// (`attachAudioNode`) whose kernel requests arrive on that channel.
-    AttachPeer {
-        config: PeerConfig,
-        audio_tx: Option<std::sync::mpsc::Sender<AudioNodeInvocation>>,
+    /// Attach this client, now and on every reconnect.
+    Attach {
+        registration: Registration,
         reply: oneshot::Sender<Result<PeerAttachResult, CallError>>,
     },
 
@@ -382,13 +447,16 @@ impl RpcCommand {
                 // A refused call has replied already and returns no work.
                 let _ = call(Err(err));
             }
+            Self::AudioCall(call) => {
+                let _ = call(Err(err));
+            }
             Self::SubscribeContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::UnsubscribeContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Whoami { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::JoinContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ResubscribeBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::WatchContexts { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::AttachPeer { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::Attach { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::Suspend { reply } => { let _ = reply.send(Err(err)); }
             Self::Resume { reply } => { let _ = reply.send(Err(err)); }
             Self::ReconnectNow { reply } => { let _ = reply.send(Err(err)); }
@@ -508,24 +576,8 @@ impl ActorHandle {
         T: Send + 'static,
         F: AsyncFnOnce(KernelHandle) -> Result<T, crate::RpcError> + Send + 'static,
     {
-        use tracing::Instrument as _;
-        let caller_span = tracing::Span::current();
-        self.send(|reply| {
-            RpcCommand::Call(Box::new(move |connection| match connection {
-                Ok((kernel, close_tx)) => Some(Box::pin(
-                    async move {
-                        let result = run_rpc_call_with_deadline(f(kernel), &close_tx, deadline).await;
-                        let _ = reply.send(result);
-                    }
-                    .instrument(caller_span),
-                ) as RunningCall),
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                    None
-                }
-            }))
-        })
-        .await
+        let span = tracing::Span::current();
+        self.send(|reply| RpcCommand::Call(bound_call(f, deadline, span, reply))).await
     }
 
     /// The bound kernel id while connected, or `None` before the first
@@ -538,11 +590,6 @@ impl ActorHandle {
     }
 
     // ── Subscriptions ────────────────────────────────────────────────────
-
-    /// MIDI exchange worker slot; left empty by non-MIDI clients.
-    pub fn midi_exchange(&self) -> Arc<crate::midi_exchange::MidiExchangeSlot> {
-        self.midi_exchange.clone()
-    }
 
     // ── Kernel clock (`docs/time.md`) ────────────────────────────────────
 
@@ -1036,7 +1083,7 @@ impl ActorHandle {
     }
 
     /// The owner's console assist state. The inner `Err` is the assist being
-    /// unavailable (an old kernel, or an answer this client cannot decode);
+    /// unavailable (unimplemented, or an answer this client cannot decode);
     /// report it as unavailable and never fall back to another path. On
     /// demand only: nothing here runs on connect or reconnect.
     #[tracing::instrument(skip(self))]
@@ -1170,85 +1217,11 @@ impl ActorHandle {
         self.call(async move |k| k.submit_input_with_edge(context_id, is_shell, edge).await).await
     }
 
-    /// Commit a captured-MIDI batch onto the capture context's track; returns the score block id.
-    #[tracing::instrument(skip(self, payload))]
-    pub async fn commit_capture(
-        &self,
-        context_id: ContextId,
-        mime: impl Into<String> + std::fmt::Debug,
-        payload: Vec<u8>,
-    ) -> Result<BlockId, CallError> {
-        let mime = mime.into();
-        self.call(async move |k| k.commit_capture(context_id, &mime, &payload).await).await
-    }
-
-    /// Report a profile-matched MIDI device's presence (`present = false` on unplug). Kernel-global.
-    #[tracing::instrument(skip(self, ports))]
-    pub async fn report_midi_presence(
-        &self,
-        device: impl Into<String> + std::fmt::Debug,
-        present: bool,
-        backend: impl Into<String> + std::fmt::Debug,
-        ports: Vec<(String, String)>,
-        epoch_ns: u64,
-        sink_host: impl Into<String> + std::fmt::Debug,
-    ) -> Result<(), CallError> {
-        let device = device.into();
-        let backend = backend.into();
-        let sink_host = sink_host.into();
-        self.call(async move |k| k.report_midi_presence(&device, present, &backend, &ports, epoch_ns, &sink_host).await).await
-    }
-
-    /// Report an audio daemon's inventory (kernel-global; `revision` orders reports per connection).
-    #[tracing::instrument(skip(self, report))]
-    pub async fn report_audio_inventory(
-        &self,
-        node: impl Into<String> + std::fmt::Debug,
-        revision: u64,
-        observed_epoch_ns: u64,
-        report: Vec<u8>,
-    ) -> Result<(), CallError> {
-        let node = node.into();
-        self.call(async move |k| k.report_audio_inventory(&node, revision, observed_epoch_ns, &report).await).await
-    }
-
-    /// Read an audio-allowed config or CAS file over `kaijutsu-audio`
-    /// (`Audio.readAudioConfig`) without opening `kaijutsu-ui`.
-    #[tracing::instrument(skip(self))]
-    pub async fn read_audio_config(
-        &self,
-        path: impl Into<String> + std::fmt::Debug,
-    ) -> Result<Vec<u8>, CallError> {
-        let path = path.into();
-        self.call(async move |k| k.read_audio_config(&path).await).await
-    }
-
-    /// List and read MIDI device profiles over `kaijutsu-audio`
-    /// (`Audio.listMidiProfiles`) without opening `kaijutsu-ui`.
-    #[tracing::instrument(skip(self))]
-    pub async fn list_midi_profiles(&self) -> Result<Vec<(String, String)>, CallError> {
-        self.call(async move |k| k.list_midi_profiles().await).await
-    }
-
     /// Read a whole VFS file through the kernel's `Vfs` capability.
     #[tracing::instrument(skip(self))]
     pub async fn vfs_read_all(&self, path: impl Into<String> + std::fmt::Debug) -> Result<Vec<u8>, CallError> {
         let path = path.into();
         self.call(async move |k| k.vfs_read_all(&path).await).await
-    }
-
-    /// Ship one observer clock reference (~2 Hz stream).
-    #[tracing::instrument(skip(self))]
-    pub async fn report_clock_estimate(
-        &self,
-        context_id: ContextId,
-        beat: f64,
-        tempo_bps: f64,
-        epoch_ns: u64,
-        source: impl Into<String> + std::fmt::Debug,
-    ) -> Result<(), CallError> {
-        let source = source.into();
-        self.call(async move |k| k.report_clock_estimate(context_id, beat, tempo_bps, epoch_ns, &source).await).await
     }
 
     // ── Editor (vi) ──────────────────────────────────────────────────────
@@ -1410,38 +1383,195 @@ impl ActorHandle {
     /// principal's attach under it is refused. Re-attached on every reconnect.
     #[tracing::instrument(skip(self, config))]
     pub async fn attach_peer(&self, config: PeerConfig) -> Result<PeerAttachResult, CallError> {
-        self.send(|reply| RpcCommand::AttachPeer {
-            config,
-            audio_tx: None,
-            reply,
-        })
-        .await
-    }
-
-    /// Register as the audio daemon for node `config.nick` (`audio/<host>`)
-    /// and serve the kernel's `kj audio` requests on `audio_tx`. Refused unless
-    /// this connection authenticated as the character of that name, and by a
-    /// kernel too old to know the method. Re-attached on every reconnect, and
-    /// a kernel that refuses it then ends the actor in `Terminal`: a daemon
-    /// must not read `Connected` while the kernel holds no node for it.
-    #[tracing::instrument(skip(self, config, audio_tx))]
-    pub async fn attach_audio_node(
-        &self,
-        config: PeerConfig,
-        audio_tx: std::sync::mpsc::Sender<AudioNodeInvocation>,
-    ) -> Result<PeerAttachResult, CallError> {
-        self.send(|reply| RpcCommand::AttachPeer {
-            config,
-            audio_tx: Some(audio_tx),
-            reply,
-        })
-        .await
+        self.send(|reply| RpcCommand::Attach { registration: Registration::Peer(config), reply }).await
     }
 
     /// List all peers currently attached to the kernel.
     #[tracing::instrument(skip(self))]
     pub async fn list_peers(&self) -> Result<Vec<PeerInfo>, CallError> {
         self.call(async move |k| k.list_peers().await).await
+    }
+}
+
+/// Package `f` as a [`BoundCall`] that runs within `deadline` and answers `reply`.
+fn bound_call<C, T, F>(
+    f: F,
+    deadline: Duration,
+    span: tracing::Span,
+    reply: oneshot::Sender<Result<T, CallError>>,
+) -> BoundCall<C>
+where
+    C: 'static,
+    T: Send + 'static,
+    F: AsyncFnOnce(C) -> Result<T, crate::RpcError> + Send + 'static,
+{
+    use tracing::Instrument as _;
+    Box::new(move |connection| match connection {
+        Ok((capability, close_tx)) => Some(Box::pin(
+            async move {
+                let result = run_rpc_call_with_deadline(f(capability), &close_tx, deadline).await;
+                let _ = reply.send(result);
+            }
+            .instrument(span),
+        ) as RunningCall),
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            None
+        }
+    })
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// AudioActorHandle
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Send+Sync handle to an audio daemon's actor ([`spawn_audio_actor`]). It
+/// reconnects as [`ActorHandle`] does and offers what `kaijutsu-audio` serves.
+#[derive(Clone)]
+pub struct AudioActorHandle(ActorHandle);
+
+impl AudioActorHandle {
+    /// See [`ActorHandle::with_status_for_test`].
+    #[doc(hidden)]
+    pub fn with_status_for_test() -> (Self, UnansweredCommands, watch::Sender<ConnectionStatus>) {
+        let (handle, commands, status) = ActorHandle::with_status_for_test();
+        (Self(handle), commands, status)
+    }
+
+    async fn call<T, F>(&self, f: F) -> Result<T, CallError>
+    where
+        T: Send + 'static,
+        F: AsyncFnOnce(AudioHandle) -> Result<T, crate::RpcError> + Send + 'static,
+    {
+        let span = tracing::Span::current();
+        self.0.send(|reply| RpcCommand::AudioCall(bound_call(f, RPC_CALL_TIMEOUT, span, reply))).await
+    }
+
+    /// See [`ActorHandle::subscribe_events`].
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent> {
+        self.0.subscribe_events()
+    }
+
+    /// See [`ActorHandle::subscribe_status`].
+    pub fn subscribe_status(&self) -> broadcast::Receiver<ConnectionStatus> {
+        self.0.subscribe_status()
+    }
+
+    /// See [`ActorHandle::watch_status`].
+    pub fn watch_status(&self) -> watch::Receiver<ConnectionStatus> {
+        self.0.watch_status()
+    }
+
+    /// See [`ActorHandle::current_status`].
+    pub fn current_status(&self) -> ConnectionStatus {
+        self.0.current_status()
+    }
+
+    /// See [`ActorHandle::clock_handle`].
+    pub fn clock_handle(&self) -> crate::KernelClockHandle {
+        self.0.clock_handle()
+    }
+
+    /// See [`ActorHandle::whoami`].
+    pub async fn whoami(&self) -> Result<Identity, CallError> {
+        self.0.whoami().await
+    }
+
+    /// The slot where the daemon installs its MIDI exchange worker.
+    pub fn midi_exchange(&self) -> Arc<crate::midi_exchange::MidiExchangeSlot> {
+        self.0.midi_exchange.clone()
+    }
+
+    /// Register as the audio daemon for node `config.nick` (`audio/<host>`)
+    /// and serve the kernel's `kj audio` requests on `requests`. Refused
+    /// unless this connection authenticated as the character of that name.
+    /// Re-attached on every reconnect, and a kernel that refuses it then ends
+    /// the actor in `Terminal`: a daemon must not read `Connected` while the
+    /// kernel holds no node for it.
+    #[tracing::instrument(skip(self, config, requests))]
+    pub async fn attach_audio_node(
+        &self,
+        config: PeerConfig,
+        requests: std::sync::mpsc::Sender<AudioNodeInvocation>,
+    ) -> Result<PeerAttachResult, CallError> {
+        self.0
+            .send(|reply| RpcCommand::Attach {
+                registration: Registration::AudioNode(config, requests),
+                reply,
+            })
+            .await
+    }
+
+    /// Commit a captured-MIDI batch onto the capture context's track; returns the score block id.
+    #[tracing::instrument(skip(self, payload))]
+    pub async fn commit_capture(
+        &self,
+        context_id: ContextId,
+        mime: impl Into<String> + std::fmt::Debug,
+        payload: Vec<u8>,
+    ) -> Result<BlockId, CallError> {
+        let mime = mime.into();
+        self.call(async move |a| a.commit_capture(context_id, &mime, &payload).await).await
+    }
+
+    /// Report a profile-matched MIDI device's presence (`present = false` on unplug). Kernel-global.
+    #[tracing::instrument(skip(self, ports))]
+    pub async fn report_midi_presence(
+        &self,
+        device: impl Into<String> + std::fmt::Debug,
+        present: bool,
+        backend: impl Into<String> + std::fmt::Debug,
+        ports: Vec<(String, String)>,
+        epoch_ns: u64,
+        sink_host: impl Into<String> + std::fmt::Debug,
+    ) -> Result<(), CallError> {
+        let device = device.into();
+        let backend = backend.into();
+        let sink_host = sink_host.into();
+        self.call(async move |a| a.report_midi_presence(&device, present, &backend, &ports, epoch_ns, &sink_host).await).await
+    }
+
+    /// Report an audio daemon's inventory (kernel-global; `revision` orders reports per connection).
+    #[tracing::instrument(skip(self, report))]
+    pub async fn report_audio_inventory(
+        &self,
+        node: impl Into<String> + std::fmt::Debug,
+        revision: u64,
+        observed_epoch_ns: u64,
+        report: Vec<u8>,
+    ) -> Result<(), CallError> {
+        let node = node.into();
+        self.call(async move |a| a.report_audio_inventory(&node, revision, observed_epoch_ns, &report).await).await
+    }
+
+    /// Read an audio-allowed config or CAS file (`Audio.readAudioConfig`).
+    #[tracing::instrument(skip(self))]
+    pub async fn read_audio_config(
+        &self,
+        path: impl Into<String> + std::fmt::Debug,
+    ) -> Result<Vec<u8>, CallError> {
+        let path = path.into();
+        self.call(async move |a| a.read_audio_config(&path).await).await
+    }
+
+    /// List and read MIDI device profiles (`Audio.listMidiProfiles`).
+    #[tracing::instrument(skip(self))]
+    pub async fn list_midi_profiles(&self) -> Result<Vec<(String, String)>, CallError> {
+        self.call(async move |a| a.list_midi_profiles().await).await
+    }
+
+    /// Ship one observer clock reference (~2 Hz stream).
+    #[tracing::instrument(skip(self))]
+    pub async fn report_clock_estimate(
+        &self,
+        context_id: ContextId,
+        beat: f64,
+        tempo_bps: f64,
+        epoch_ns: u64,
+        source: impl Into<String> + std::fmt::Debug,
+    ) -> Result<(), CallError> {
+        let source = source.into();
+        self.call(async move |a| a.report_clock_estimate(context_id, beat, tempo_bps, epoch_ns, &source).await).await
     }
 }
 
@@ -1521,9 +1651,8 @@ struct RpcActor {
     /// Set once at construction; the server keys subscriptions on
     /// `(principal, instance)`.
     instance: String,
-    /// When true, connect directly on `kaijutsu-audio` without ever opening
-    /// `kaijutsu-ui` (required for `KeyRole::Audio` daemon rigs).
-    audio_rig: bool,
+    /// The subsystem this actor dials.
+    subsystem: Subsystem,
 
     // ── state (updated only inside `run`) ──
     state: ActorState,
@@ -1553,7 +1682,7 @@ struct RpcActor {
     /// Context returned by the most recent `join_context`.
     joined_context_id: Option<ContextId>,
     /// Peer registration re-established on every reconnect (kernel PeerRegistry resets on restart).
-    peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
+    peer_registration: Option<Registration>,
     /// True if peer intent changed after the current handshake snapshot; replayed on Connected.
     peer_attach_pending: bool,
     /// Shared with `ActorHandle` and block-events forwarders so sink survives reconnects.
@@ -1568,7 +1697,7 @@ struct RpcActor {
     context_feeds: HashMap<ContextId, mpsc::Sender<crate::context_feed::FeedEvent>>,
 
     /// Owned during `Connected`. Replaced atomically on successful handshake.
-    connection: Option<ConnectionState>,
+    connection: Option<Link>,
     /// Spawned during `Connected` to issue periodic pings; aborted on Closing.
     ping_task: Option<JoinHandle<()>>,
     /// Handshake task spawned during `Connecting`; the actor selects on it.
@@ -1657,7 +1786,7 @@ impl RpcActor {
     /// `peer_attach_pending` again and is replayed on the Connected edge.
     fn peer_registration_for_handshake(
         &mut self,
-    ) -> Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)> {
+    ) -> Option<Registration> {
         self.peer_attach_pending = false;
         self.peer_registration.clone()
     }
@@ -1666,7 +1795,7 @@ impl RpcActor {
     /// makes replay edge-triggered: one declaration produces one attach.
     fn take_pending_peer_registration(
         &mut self,
-    ) -> Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)> {
+    ) -> Option<Registration> {
         if !self.peer_attach_pending {
             return None;
         }
@@ -1676,7 +1805,7 @@ impl RpcActor {
 
     /// Whether the declaration waiting for this connection is an audio node's.
     fn audio_attach_is_pending(&self) -> bool {
-        self.peer_attach_pending && matches!(self.peer_registration, Some((_, Some(_))))
+        self.peer_attach_pending && matches!(self.peer_registration, Some(Registration::AudioNode(..)))
     }
 
     // One argument per independent piece of actor construction state
@@ -1689,7 +1818,7 @@ impl RpcActor {
         context_id: Option<ContextId>,
         instance: String,
         scope_blocks_to_context: bool,
-        audio_rig: bool,
+        subsystem: Subsystem,
         rx: mpsc::Receiver<ChannelCmd>,
         event_tx: broadcast::Sender<ServerEvent>,
         status_tx: broadcast::Sender<ConnectionStatus>,
@@ -1704,7 +1833,7 @@ impl RpcActor {
         Self {
             config,
             instance,
-            audio_rig,
+            subsystem,
             state: ActorState::Idle,
             bound_kernel_id: None,
             context_id,
@@ -1803,7 +1932,7 @@ impl RpcActor {
             self.context_id,
             self.instance.clone(),
             watched,
-            self.audio_rig,
+            self.subsystem,
             self.event_tx.clone(),
             peer_registration,
             self.midi_exchange.clone(),
@@ -1830,10 +1959,7 @@ impl RpcActor {
 
         self.bound_kernel_id = Some(built.kernel_id);
         self.joined_context_id = built.joined_context;
-        self.connection = Some(ConnectionState {
-            client: built.client,
-            kernel: built.kernel.clone(),
-        });
+        self.connection = Some(built.link.clone());
         self.state = ActorState::Connected {
             since: Instant::now(),
         };
@@ -1842,21 +1968,16 @@ impl RpcActor {
         // Re-issue context feeds and emit Resubscribed so consumers refetch snapshots.
         self.resubscribe_context_feeds();
 
-        // Replay an ordinary peer's AttachPeer that arrived while this
+        // Replay an ordinary peer's attach that arrived while this
         // handshake was in flight. An audio node's was attached before this
         // point (`on_connect_outcome`).
-        if let Some((config, audio_tx)) = self.take_pending_peer_registration() {
-            let kernel = built.kernel.clone();
+        if let Some(registration) = self.take_pending_peer_registration() {
+            let link = built.link.clone();
             tokio::task::spawn_local(async move {
-                match tokio::time::timeout(
-                    RPC_CALL_TIMEOUT,
-                    kernel.attach_registration(&config, audio_tx),
-                )
-                .await
-                {
+                match tokio::time::timeout(RPC_CALL_TIMEOUT, link.attach(&registration)).await {
                     Ok(Ok(_)) => log::info!(
                         "Attached peer '{}' after connect-time declaration",
-                        config.nick
+                        registration.config().nick
                     ),
                     Ok(Err(e)) => log::warn!("peer attach replay failed (non-fatal): {e}"),
                     Err(_) => log::warn!("peer attach replay timed out (non-fatal)"),
@@ -1867,10 +1988,10 @@ impl RpcActor {
         // Spawn the liveness pinger. It runs until aborted on Closing.
         let close_tx = self.close_tx.clone();
         let expected_kernel_id = built.kernel_id;
-        let kernel = built.kernel;
+        let link = built.link;
         let clock = self.clock.clone();
         self.ping_task = Some(tokio::task::spawn_local(async move {
-            run_ping_loop(kernel, expected_kernel_id, close_tx, clock).await;
+            run_ping_loop(link, expected_kernel_id, close_tx, clock).await;
         }));
 
         log::info!(
@@ -1909,9 +2030,9 @@ impl RpcActor {
             attempt,
         };
         // Abort and drop the live connection immediately so in-flight command
-        // tasks holding `RpcClient` clones cannot pin the SSH socket open.
-        if let Some(conn) = self.connection.take() {
-            conn.client.abort();
+        // tasks holding client clones cannot pin the SSH socket open.
+        if let Some(link) = self.connection.take() {
+            link.abort();
         }
         // Abort the ping task; if it was about to fire a duplicate close,
         // that signal is now redundant.
@@ -1985,40 +2106,9 @@ impl RpcActor {
                 let midi_exchange = self.midi_exchange.clone();
                 self.connecting_task = Some(tokio::task::spawn_local(async move {
                     if let Err(outcome) =
-                        reattach_registration(&built.kernel, registration.as_ref()).await
+                        attach_on_connect(&built.link, registration.as_ref(), event_tx, midi_exchange).await
                     {
                         return outcome;
-                    }
-                    if let Some((cfg, Some(_))) = registration.as_ref() {
-                        let audio_cb = crate::subscriptions::audio_events_client(
-                            event_tx,
-                            midi_exchange,
-                        );
-                        match tokio::time::timeout(
-                            SUBSCRIBE_TIMEOUT,
-                            built.kernel.subscribe_audio_events(audio_cb, &cfg.instance),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                log::info!(
-                                    "Subscribed AudioEvents on kaijutsu-audio for {}",
-                                    cfg.nick
-                                );
-                            }
-                            Ok(Err(e)) => {
-                                return ConnectOutcome::Permanent(format!(
-                                    "subscribeAudioEvents failed for audio node {}: {e}",
-                                    cfg.nick
-                                ));
-                            }
-                            Err(_) => {
-                                return ConnectOutcome::Transient(format!(
-                                    "subscribeAudioEvents timed out for audio node {}",
-                                    cfg.nick
-                                ));
-                            }
-                        }
                     }
                     ConnectOutcome::Ok(built)
                 }));
@@ -2069,12 +2159,8 @@ impl RpcActor {
                 let _ = reply.send(Ok(()));
                 return;
             }
-            RpcCommand::AttachPeer {
-                ref config,
-                ref audio_tx,
-                ..
-            } => {
-                self.peer_registration = Some((config.clone(), audio_tx.clone()));
+            RpcCommand::Attach { ref registration, .. } => {
+                self.peer_registration = Some(registration.clone());
                 self.peer_attach_pending = true;
             }
             _ => {}
@@ -2129,14 +2215,17 @@ impl RpcActor {
         close_tx: mpsc::Sender<CloseCause>,
         span: tracing::Span,
     ) {
-        let conn = self
+        let link = self
             .connection
-            .as_ref()
+            .clone()
             .expect("dispatch called without Connected connection");
 
         match cmd {
             RpcCommand::JoinContext { context_id, reply } => {
-                let kernel = conn.kernel.clone();
+                let Some(kernel) = link.ui_kernel().cloned() else {
+                    let _ = reply.send(Err(wrong_subsystem()));
+                    return;
+                };
                 let instance = self.instance.clone();
                 let internal_tx = self.internal_tx.clone();
                 tokio::task::spawn_local(
@@ -2200,64 +2289,59 @@ impl RpcActor {
                 self.resubscribe_blocks();
                 let _ = reply.send(Ok(watched));
             }
-            RpcCommand::AttachPeer {
-                config,
-                audio_tx,
-                reply,
-            } => {
-                // Remember the registration so the actor re-attaches on every
-                // reconnect (mirrors how `context_id` drives re-join). Clone for
-                // storage, then dispatch the attach itself as usual. Clones of
-                // `conn` are taken before the `self` mutation so the immutable
-                // borrow is released first.
-                let kernel = conn.kernel.clone();
+            RpcCommand::Attach { registration, reply } => {
+                // Remembered first, so the actor re-attaches on every reconnect.
+                self.peer_registration = Some(registration.clone());
+                self.peer_attach_pending = false;
                 let event_tx = self.event_tx.clone();
                 let midi_exchange = self.midi_exchange.clone();
-                let is_audio = audio_tx.is_some();
-                self.peer_registration = Some((config.clone(), audio_tx.clone()));
-                self.peer_attach_pending = false;
                 tokio::task::spawn_local(
                     async move {
-                        let result = match tokio::time::timeout(
-                            RPC_CALL_TIMEOUT,
-                            kernel.attach_registration(&config, audio_tx),
-                        )
-                        .await
-                        {
-                            Ok(Ok(r)) => {
-                                if is_audio {
-                                    let audio_cb = crate::subscriptions::audio_events_client(
-                                        event_tx,
-                                        midi_exchange,
-                                    );
-                                    match tokio::time::timeout(
-                                        SUBSCRIBE_TIMEOUT,
-                                        kernel.subscribe_audio_events(audio_cb, &config.instance),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(())) => Ok(r),
-                                        Ok(Err(e)) => Err(classify_rpc_error(e, &close_tx)),
-                                        Err(_) => Err(CallError::Timeout(SUBSCRIBE_TIMEOUT)),
-                                    }
-                                } else {
-                                    Ok(r)
-                                }
+                        let result = async {
+                            let attached = run_rpc_call(link.attach(&registration), &close_tx).await?;
+                            if let Link::Audio { audio, .. } = &link {
+                                run_rpc_call_with_deadline(
+                                    subscribe_audio(audio, &registration.config().instance, event_tx, midi_exchange),
+                                    &close_tx,
+                                    SUBSCRIBE_TIMEOUT,
+                                )
+                                .await?;
                             }
-                            Ok(Err(e)) => Err(classify_rpc_error(e, &close_tx)),
-                            Err(_) => Err(CallError::Timeout(RPC_CALL_TIMEOUT)),
-                        };
+                            Ok(attached)
+                        }
+                        .await;
                         let _ = reply.send(result);
                     }
                     .instrument(span),
                 );
             }
-            other => {
-                let client = conn.client.clone();
-                let kernel = conn.kernel.clone();
+            RpcCommand::Whoami { reply } => {
                 tokio::task::spawn_local(
-                    dispatch_kernel_command(other, client, kernel, close_tx).instrument(span),
+                    async move {
+                        let _ = reply.send(run_rpc_call(link.whoami(), &close_tx).await);
+                    }
+                    .instrument(span),
                 );
+            }
+            RpcCommand::Call(call) => {
+                let running = call(match link {
+                    Link::Ui { kernel, .. } => Ok((kernel, close_tx)),
+                    Link::Audio { .. } => Err(wrong_subsystem()),
+                });
+                running.map(tokio::task::spawn_local);
+            }
+            RpcCommand::AudioCall(call) => {
+                let running = call(match link {
+                    Link::Audio { audio, .. } => Ok((audio, close_tx)),
+                    Link::Ui { .. } => Err(wrong_subsystem()),
+                });
+                running.map(tokio::task::spawn_local);
+            }
+            // Handled before dispatch by `handle_lifecycle_command`.
+            cmd @ (RpcCommand::Suspend { .. }
+            | RpcCommand::Resume { .. }
+            | RpcCommand::ReconnectNow { .. }) => {
+                cmd.reply_err(CallError::Rpc("internal: lifecycle command reached dispatch".into()));
             }
         }
     }
@@ -2293,7 +2377,7 @@ impl RpcActor {
     /// `FeedEvent::Terminated` so the consumer recovers instead of sitting on a
     /// frozen receiver.
     ///
-    /// No-op when not Connected — the intent stays in `context_feeds` and is
+    /// No-op without a UI connection — the intent stays in `context_feeds` and is
     /// replayed on the Connected edge.
     fn issue_context_feed(
         &self,
@@ -2301,10 +2385,9 @@ impl RpcActor {
         sender: mpsc::Sender<crate::context_feed::FeedEvent>,
         announce_resubscribe: bool,
     ) {
-        let Some(conn) = self.connection.as_ref() else {
+        let Some(kernel) = self.connection.as_ref().and_then(Link::ui_kernel).cloned() else {
             return;
         };
-        let kernel = conn.kernel.clone();
         tokio::task::spawn_local(async move {
             let (observer, rx) = crate::context_feed::context_feed_channel(CONTEXT_FEED_QUEUE);
             let sub_result = tokio::time::timeout(
@@ -2344,13 +2427,9 @@ impl RpcActor {
     /// (Re)issue the block-events subscription scoped to `watched_filter_contexts`,
     /// replacing any prior subscription on `(principal, instance)`. Best-effort.
     fn resubscribe_blocks(&self) {
-        if self.audio_rig {
-            return;
-        }
-        let Some(conn) = self.connection.as_ref() else {
+        let Some(kernel) = self.connection.as_ref().and_then(Link::ui_kernel).cloned() else {
             return;
         };
-        let kernel = conn.kernel.clone();
         let event_tx = self.event_tx.clone();
         let instance = self.instance.clone();
         let contexts = watched_filter_contexts(
@@ -2381,8 +2460,8 @@ impl RpcActor {
 
     /// Tear down any live transport/handshake and park cleanly in `Suspended`.
     fn enter_suspended(&mut self) {
-        if let Some(conn) = self.connection.take() {
-            conn.client.abort();
+        if let Some(link) = self.connection.take() {
+            link.abort();
         }
         self.abort_background_tasks();
         let (close_tx, close_rx) = mpsc::channel(1);
@@ -2417,8 +2496,8 @@ impl RpcActor {
                 None
             }
             RpcCommand::ReconnectNow { reply } => {
-                if let Some(conn) = self.connection.take() {
-                    conn.client.abort();
+                if let Some(link) = self.connection.take() {
+                    link.abort();
                 }
                 self.abort_background_tasks();
                 self.start_connecting(1);
@@ -2658,9 +2737,9 @@ fn spawn_handshake(
     context_id: Option<ContextId>,
     instance: String,
     watched: Vec<ContextId>,
-    audio_rig: bool,
+    subsystem: Subsystem,
     event_tx: broadcast::Sender<ServerEvent>,
-    peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
+    peer_registration: Option<Registration>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
 ) -> JoinHandle<ConnectOutcome> {
@@ -2670,7 +2749,7 @@ fn spawn_handshake(
             context_id,
             instance,
             watched,
-            audio_rig,
+            subsystem,
             event_tx,
             peer_registration,
             midi_exchange,
@@ -2719,7 +2798,6 @@ fn is_attach_refusal(e: &crate::RpcError) -> bool {
             matches!(e.kind, capnp::ErrorKind::Failed | capnp::ErrorKind::Unimplemented)
                 && e.extra().starts_with("remote exception: ")
         }
-        // `attach_audio_node` reports a kernel without the method as `Other`.
         crate::RpcError::Other(_)
         | crate::RpcError::ServerError(_)
         | crate::RpcError::Refused(_)
@@ -2732,37 +2810,67 @@ fn is_attach_refusal(e: &crate::RpcError) -> bool {
     }
 }
 
+/// An internal command that does not fit this actor's connection. The public
+/// handles offer only the calls their own subsystem serves.
+fn wrong_subsystem() -> CallError {
+    CallError::Rpc("internal: call for a subsystem this actor does not dial".into())
+}
+
+/// Subscribe to the audio events that reach a daemon as [`ServerEvent`]s, and
+/// to the MIDI exchange its worker serves.
+async fn subscribe_audio(
+    audio: &AudioHandle,
+    instance: &str,
+    event_tx: broadcast::Sender<ServerEvent>,
+    midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
+) -> Result<(), crate::RpcError> {
+    let callback = crate::subscriptions::audio_events_client(event_tx, midi_exchange);
+    audio.subscribe_audio_events(callback, instance).await
+}
+
 /// Attach the remembered registration on a connection being built.
 ///
 /// An audio node is the daemon's whole purpose, so the connection counts only
-/// with the node on it: a refusal is `Permanent`, and a lost or unanswered
-/// attach is `Transient` and dials again. Ordinary presence is best-effort.
-async fn reattach_registration(
-    kernel: &KernelHandle,
-    registration: Option<&(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
+/// with the node on it and its events subscribed: a refusal is `Permanent`,
+/// and a lost or unanswered call is `Transient` and dials again. Ordinary
+/// presence is best-effort.
+async fn attach_on_connect(
+    link: &Link,
+    registration: Option<&Registration>,
+    event_tx: broadcast::Sender<ServerEvent>,
+    midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
 ) -> Result<(), ConnectOutcome> {
-    let Some((cfg, audio_tx)) = registration else {
+    let Some(registration) = registration else {
         return Ok(());
     };
-    let result =
-        tokio::time::timeout(RPC_CALL_TIMEOUT, kernel.attach_registration(cfg, audio_tx.clone())).await;
-    let (error, refused) = match result {
-        Ok(Ok(_)) => {
-            log::info!("Attached '{}' on connect", cfg.nick);
+    let nick = &registration.config().nick;
+    let attach = async {
+        link.attach(registration).await?;
+        if let Link::Audio { audio, .. } = link {
+            subscribe_audio(audio, &registration.config().instance, event_tx, midi_exchange).await?;
+        }
+        Ok(())
+    };
+    let (error, refused) = match tokio::time::timeout(RPC_CALL_TIMEOUT, attach).await {
+        Ok(Ok(())) => {
+            log::info!("Attached '{nick}' on connect");
             return Ok(());
         }
-        Ok(Err(e)) => (e.to_string(), is_attach_refusal(&e)),
+        Ok(Err(e)) => (crate::RpcError::to_string(&e), is_attach_refusal(&e)),
         Err(_) => (format!("no answer within {RPC_CALL_TIMEOUT:?}"), false),
     };
-    if audio_tx.is_none() {
-        log::warn!("peer re-attach failed (non-fatal): {error}");
-        return Ok(());
+    match registration {
+        Registration::Peer(_) => {
+            log::warn!("peer re-attach failed (non-fatal): {error}");
+            Ok(())
+        }
+        Registration::AudioNode(..) if refused => Err(ConnectOutcome::Permanent(format!(
+            "the kernel refused audio node '{nick}': {error}"
+        ))),
+        Registration::AudioNode(..) => {
+            Err(ConnectOutcome::Transient(format!("attach audio node '{nick}': {error}")))
+        }
     }
-    Err(if refused {
-        ConnectOutcome::Permanent(format!("the kernel refused audio node '{}': {error}", cfg.nick))
-    } else {
-        ConnectOutcome::Transient(format!("attach audio node '{}': {error}", cfg.nick))
-    })
 }
 
 /// Make the subscriptions a connection cannot do without. `Err` is how the
@@ -2808,14 +2916,43 @@ async fn mandatory_subscription(
     call.await.map_err(|error| match &error {
         crate::RpcError::Capnp(e) if e.kind == capnp::ErrorKind::Unimplemented => {
             ConnectOutcome::Permanent(format!(
-                "the kernel does not implement {method}, which this client requires: the two \
-                 are from different versions although both report wire version {}. Run a \
-                 kernel and a client built from the same source",
-                kaijutsu_types::WIRE_VERSION,
+                "the kernel does not implement {method}, which this client requires; \
+                 deploy both from the same revision"
             ))
         }
         _ => ConnectOutcome::Transient(format!("{method}: {error}")),
     })
+}
+
+/// Open the SSH channel and bind its world, each phase under its own deadline.
+async fn dial_and_bind<C, B>(
+    dial: impl std::future::Future<Output = Result<C, ConnectError>>,
+    bind: impl AsyncFnOnce(&C) -> Result<B, crate::RpcError>,
+) -> Result<(C, B), ConnectOutcome> {
+    let client = match tokio::time::timeout(SSH_DIAL_TIMEOUT, dial).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(ConnectError::Ssh(e))) if e.is_permanent() => {
+            return Err(ConnectOutcome::Permanent(format!("ssh: {e}")));
+        }
+        Ok(Err(e)) => return Err(ConnectOutcome::Transient(format!("ssh: {e}"))),
+        Err(_) => {
+            return Err(ConnectOutcome::Transient(format!("ssh dial exceeded {SSH_DIAL_TIMEOUT:?}")));
+        }
+    };
+    match tokio::time::timeout(RPC_BIND_KERNEL_TIMEOUT, bind(&client)).await {
+        Ok(Ok(bound)) => Ok((client, bound)),
+        Ok(Err(e)) => {
+            // The kernel's own refusal (another protocol major, corrupt state)
+            // will not change by dialing again.
+            let msg = format!("bind: {e}");
+            Err(if is_disconnect_error(&msg) {
+                ConnectOutcome::Transient(msg)
+            } else {
+                ConnectOutcome::Permanent(msg)
+            })
+        }
+        Err(_) => Err(ConnectOutcome::Transient(format!("bind exceeded {RPC_BIND_KERNEL_TIMEOUT:?}"))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // mirrors spawn_handshake's parameter list exactly
@@ -2824,123 +2961,39 @@ async fn connect_handshake(
     context_id: Option<ContextId>,
     instance: String,
     watched: Vec<ContextId>,
-    audio_rig: bool,
+    subsystem: Subsystem,
     event_tx: broadcast::Sender<ServerEvent>,
-    peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
+    peer_registration: Option<Registration>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
 ) -> ConnectOutcome {
-    if audio_rig {
-        let client = match tokio::time::timeout(SSH_DIAL_TIMEOUT, crate::connect_ssh_audio(config)).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(ConnectError::Ssh(e))) if e.is_permanent() => {
-                return ConnectOutcome::Permanent(format!("ssh: {e}"));
-            }
-            Ok(Err(e)) => return ConnectOutcome::Transient(format!("ssh: {e}")),
-            Err(_) => {
-                return ConnectOutcome::Transient(format!(
-                    "ssh dial exceeded {:?}",
-                    SSH_DIAL_TIMEOUT
-                ));
-            }
-        };
-        let (kernel, kernel_id) = match tokio::time::timeout(
-            RPC_BIND_KERNEL_TIMEOUT,
-            client.bind_audio(),
+    if subsystem == Subsystem::Audio {
+        let (client, (audio, kernel_id)) = match dial_and_bind(
+            crate::connect_ssh_audio(config),
+            async |client: &AudioClient| client.bind_audio().await,
         )
         .await
         {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => {
-                let msg = format!("bind_audio: {e}");
-                return if is_disconnect_error(&msg) {
-                    ConnectOutcome::Transient(msg)
-                } else {
-                    ConnectOutcome::Permanent(msg)
-                };
-            }
-            Err(_) => {
-                return ConnectOutcome::Transient(format!(
-                    "bind_audio exceeded {:?}",
-                    RPC_BIND_KERNEL_TIMEOUT
-                ));
-            }
+            Ok(bound) => bound,
+            Err(outcome) => return outcome,
         };
-        if let Err(outcome) = reattach_registration(&kernel, peer_registration.as_ref()).await {
+        let link = Link::Audio { client, audio };
+        // Without a node the daemon has nothing to serve yet; its attach
+        // subscribes to the events.
+        if let Err(outcome) =
+            attach_on_connect(&link, peer_registration.as_ref(), event_tx, midi_exchange).await
+        {
             return outcome;
         }
-        let audio_instance = peer_registration
-            .as_ref()
-            .map(|(cfg, _)| cfg.instance.as_str())
-            .unwrap_or(instance.as_str());
-        let audio_cb =
-            crate::subscriptions::audio_events_client(event_tx.clone(), midi_exchange.clone());
-        match tokio::time::timeout(
-            SUBSCRIBE_TIMEOUT,
-            kernel.subscribe_audio_events(audio_cb, audio_instance),
-        )
-        .await
-        {
-            Ok(Ok(())) => log::info!("Subscribed AudioEvents on kaijutsu-audio ({audio_instance})"),
-            Ok(Err(e)) => {
-                return ConnectOutcome::Permanent(format!(
-                    "subscribeAudioEvents failed: {e}"
-                ));
-            }
-            Err(_) => {
-                return ConnectOutcome::Transient(
-                    "subscribeAudioEvents timed out".to_string(),
-                );
-            }
-        }
-        return ConnectOutcome::Ok(BuiltConnection {
-            client,
-            kernel,
-            kernel_id,
-            joined_context: None,
-        });
+        return ConnectOutcome::Ok(BuiltConnection { link, kernel_id, joined_context: None });
     }
 
-    // 1. SSH dial + auth + channel open (with per-phase deadline).
-    let client = match tokio::time::timeout(SSH_DIAL_TIMEOUT, connect_ssh(config)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(ConnectError::Ssh(e))) if e.is_permanent() => {
-            return ConnectOutcome::Permanent(format!("ssh: {e}"));
-        }
-        Ok(Err(e)) => return ConnectOutcome::Transient(format!("ssh: {e}")),
-        Err(_) => {
-            return ConnectOutcome::Transient(format!(
-                "ssh dial exceeded {:?}",
-                SSH_DIAL_TIMEOUT
-            ));
-        }
-    };
-
-    // 2. bind_kernel — capability handout. Should be ~1ms.
-    let (kernel, kernel_id) = match tokio::time::timeout(
-        RPC_BIND_KERNEL_TIMEOUT,
-        client.bind_kernel(),
-    )
-    .await
-    {
-        Ok(Ok(p)) => p,
-        Ok(Err(e)) => {
-            // Non-disconnect bind_kernel errors are server-side logic
-            // failures (e.g., kernel state corrupt) — retrying won't help.
-            let msg = format!("bind_kernel: {e}");
-            return if is_disconnect_error(&msg) {
-                ConnectOutcome::Transient(msg)
-            } else {
-                ConnectOutcome::Permanent(msg)
-            };
-        }
-        Err(_) => {
-            return ConnectOutcome::Transient(format!(
-                "bind_kernel exceeded {:?}",
-                RPC_BIND_KERNEL_TIMEOUT
-            ));
-        }
-    };
+    // 1. SSH dial, auth and channel open. 2. bind_kernel, the capability handout.
+    let (client, (kernel, kernel_id)) =
+        match dial_and_bind(connect_ssh(config), async |client: &RpcClient| client.bind_kernel().await).await {
+            Ok(bound) => bound,
+            Err(outcome) => return outcome,
+        };
 
     // 3. join_context if a context was specified. Optional.
     let joined_context = if let Some(ctx) = context_id {
@@ -2975,34 +3028,13 @@ async fn connect_handshake(
         None
     };
 
-    // 3.5. Re-attach the remembered registration (the kernel's registries
-    //      reset on restart). Audio nodes also subscribe to `AudioEvents`
-    //      (`onRenderCue`, `onBeatSync`, `exchange`) on `kaijutsu-audio`.
-    if let Err(outcome) = reattach_registration(&kernel, peer_registration.as_ref()).await {
+    // 3.5. Re-attach the remembered registration (the kernel's roster resets
+    //      on restart).
+    let link = Link::Ui { client, kernel: kernel.clone() };
+    if let Err(outcome) =
+        attach_on_connect(&link, peer_registration.as_ref(), event_tx.clone(), midi_exchange).await
+    {
         return outcome;
-    }
-    if let Some((cfg, Some(_))) = peer_registration.as_ref() {
-        let audio_cb = crate::subscriptions::audio_events_client(event_tx.clone(), midi_exchange.clone());
-        match tokio::time::timeout(
-            SUBSCRIBE_TIMEOUT,
-            kernel.subscribe_audio_events(audio_cb, &cfg.instance),
-        )
-        .await
-        {
-            Ok(Ok(())) => log::info!("Subscribed AudioEvents on kaijutsu-audio for {}", cfg.nick),
-            Ok(Err(e)) => {
-                return ConnectOutcome::Permanent(format!(
-                    "subscribeAudioEvents failed for audio node {}: {e}",
-                    cfg.nick
-                ));
-            }
-            Err(_) => {
-                return ConnectOutcome::Transient(format!(
-                    "subscribeAudioEvents timed out for audio node {}",
-                    cfg.nick
-                ));
-            }
-        }
     }
 
     // 3.6. Reseed the open asks and subscribe to the ledger push from the
@@ -3071,8 +3103,7 @@ async fn connect_handshake(
     }
 
     ConnectOutcome::Ok(BuiltConnection {
-        client,
-        kernel: kernel.clone(),
+        link,
         kernel_id,
         joined_context,
     })
@@ -3095,7 +3126,7 @@ const CLOCK_BURST_GAP: Duration = Duration::from_millis(250);
 /// Run ping forever until aborted or ping fails (signals `close_tx`).
 /// Each round trip also samples the kernel's clock (`docs/time.md`).
 async fn run_ping_loop(
-    kernel: KernelHandle,
+    link: Link,
     expected_kernel_id: KernelId,
     close_tx: mpsc::Sender<CloseCause>,
     clock: crate::KernelClockHandle,
@@ -3104,7 +3135,7 @@ async fn run_ping_loop(
         if n > 0 {
             tokio::time::sleep(CLOCK_BURST_GAP).await;
         }
-        if !ping_once(&kernel, expected_kernel_id, &close_tx, &clock).await {
+        if !ping_once(&link, expected_kernel_id, &close_tx, &clock).await {
             return;
         }
     }
@@ -3115,7 +3146,7 @@ async fn run_ping_loop(
 
     loop {
         ticker.tick().await;
-        if !ping_once(&kernel, expected_kernel_id, &close_tx, &clock).await {
+        if !ping_once(&link, expected_kernel_id, &close_tx, &clock).await {
             return;
         }
     }
@@ -3124,7 +3155,7 @@ async fn run_ping_loop(
 /// One liveness round trip, which is also one clock sample. Returns `false`
 /// when the loop should stop — a close cause has already been signalled.
 async fn ping_once(
-    kernel: &KernelHandle,
+    link: &Link,
     expected_kernel_id: KernelId,
     close_tx: &mpsc::Sender<CloseCause>,
     clock: &crate::KernelClockHandle,
@@ -3133,7 +3164,7 @@ async fn ping_once(
     // measured on the monotonic clock, the wallclock pair brackets it.
     let sent = Instant::now();
     let sent_epoch_ns = crate::local_epoch_ns();
-    match tokio::time::timeout(PING_TIMEOUT, kernel.ping()).await {
+    match tokio::time::timeout(PING_TIMEOUT, link.ping()).await {
         Ok(Ok(reply)) => {
             let received = Instant::now();
             let received_epoch_ns = crate::local_epoch_ns();
@@ -3153,7 +3184,7 @@ async fn ping_once(
                 kaijutsu_audio::ClockSample {
                     sent,
                     sent_epoch_ns,
-                    kernel_epoch_ns: reply.server_epoch_ns(),
+                    kernel_epoch_ns: reply.server_time_ns,
                     received,
                     received_epoch_ns,
                 },
@@ -3178,9 +3209,7 @@ async fn ping_once(
 }
 
 /// Fold one round trip into the clock model and publish the result. A sample
-/// the model refuses (a kernel too old to carry a wallclock at all) leaves
-/// the node stamping with its own clock, which is what it did before the
-/// model existed.
+/// the model refuses leaves the node stamping with its own clock.
 fn observe_clock_sample(clock: &crate::KernelClockHandle, sample: kaijutsu_audio::ClockSample) {
     if !clock.observe(sample) {
         return;
@@ -3193,93 +3222,6 @@ fn observe_clock_sample(clock: &crate::KernelClockHandle, sample: kaijutsu_audio
             offset_ns as f64 / 1_000_000.0,
             uncertainty_ns as f64 / 1_000_000.0,
         );
-    }
-}
-
-// ────────────────────────────────────────────────────────────────────────────
-// Kernel-level command dispatch (concurrent child tasks)
-// ────────────────────────────────────────────────────────────────────────────
-
-async fn dispatch_kernel_command(
-    cmd: RpcCommand,
-    client: RpcClient,
-    kernel: KernelHandle,
-    close_tx: mpsc::Sender<CloseCause>,
-) {
-    match cmd {
-        RpcCommand::Call(call) => {
-            if let Some(running) = call(Ok((kernel, close_tx))) {
-                running.await;
-            }
-        }
-
-
-        // ── World-level (use client, not kernel) ──
-        RpcCommand::Whoami { reply } => {
-            let result = run_rpc_call(client.whoami(), &close_tx).await;
-            let _ = reply.send(result);
-        }
-        // ── JoinContext handled inline by RpcActor::dispatch ──
-        RpcCommand::JoinContext { reply, .. } => {
-            let _ = reply.send(Err(CallError::Rpc(
-                "join_context leaked into kernel dispatch (bug)".into(),
-            )));
-        }
-
-        // ── SubscribeContext handled inline by RpcActor::dispatch ──
-        // It has to be: the actor owns the feed registry that survives
-        // reconnects, and this dispatcher only sees one live connection.
-        RpcCommand::SubscribeContext { reply, .. } => {
-            let _ = reply.send(Err(CallError::Rpc(
-                "subscribe_context leaked into kernel dispatch (bug)".into(),
-            )));
-        }
-
-        // ── UnsubscribeContext handled inline by RpcActor::dispatch (mutates
-        //    context_feeds, which this dispatcher never sees) ──
-        RpcCommand::UnsubscribeContext { reply, .. } => {
-            let _ = reply.send(Err(CallError::Rpc(
-                "unsubscribe_context leaked into kernel dispatch (bug)".into(),
-            )));
-        }
-
-        // ── ResubscribeBlocks handled inline by RpcActor::dispatch ──
-        RpcCommand::ResubscribeBlocks { reply } => {
-            let _ = reply.send(Err(CallError::Rpc(
-                "resubscribe_blocks leaked into kernel dispatch (bug)".into(),
-            )));
-        }
-
-        // ── WatchContexts handled inline by RpcActor::dispatch (mutates
-        //    extra_watched_contexts, which this dispatcher never sees) ──
-        RpcCommand::WatchContexts { reply, .. } => {
-            let _ = reply.send(Err(CallError::Rpc(
-                "watch_contexts leaked into kernel dispatch (bug)".into(),
-            )));
-        }
-
-        // ── Peers ──
-        RpcCommand::AttachPeer {
-            config, audio_tx, reply,
-        } => {
-            // If the attach errors we still want to surface disconnect to the actor.
-            let result = match tokio::time::timeout(
-                RPC_CALL_TIMEOUT,
-                kernel.attach_registration(&config, audio_tx),
-            )
-            .await
-            {
-                Ok(Ok(r)) => Ok(r),
-                Ok(Err(e)) => Err(classify_rpc_error(e, &close_tx)),
-                Err(_) => Err(CallError::Timeout(RPC_CALL_TIMEOUT)),
-            };
-            let _ = reply.send(result);
-        }
-        RpcCommand::Suspend { .. }
-        | RpcCommand::Resume { .. }
-        | RpcCommand::ReconnectNow { .. } => {
-            unreachable!("lifecycle commands are handled inline in RpcActor::run")
-        }
     }
 }
 
@@ -3380,7 +3322,7 @@ fn build_actor(
     context_id: Option<ContextId>,
     instance: String,
     scope_blocks_to_context: bool,
-    audio_rig: bool,
+    subsystem: Subsystem,
 ) -> (ActorHandle, impl std::future::Future<Output = ()>) {
     let (tx, rx) = mpsc::channel::<ChannelCmd>(CHANNEL_CAPACITY);
     let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
@@ -3413,7 +3355,7 @@ fn build_actor(
         context_id,
         instance,
         scope_blocks_to_context,
-        audio_rig,
+        subsystem,
         rx,
         event_tx.clone(),
         status_tx.clone(),
@@ -3443,20 +3385,18 @@ pub fn spawn_actor(
     instance: String,
     scope_blocks_to_context: bool,
 ) -> ActorHandle {
-    let (handle, fut) = build_actor(config, context_id, instance, scope_blocks_to_context, false);
+    let (handle, fut) = build_actor(config, context_id, instance, scope_blocks_to_context, Subsystem::Ui);
     tokio::task::spawn_local(fut);
     handle
 }
 
 /// Spawn an audio-rig RPC actor in the current `LocalSet` context.
 ///
-/// Connects directly on `kaijutsu-audio` (`AudioWorld` -> `Audio`) and never
-/// opens `kaijutsu-ui`, allowing `KeyRole::Audio` daemon keys to operate
-/// while staying strictly barred from the interactive UI subsystem.
-pub fn spawn_audio_actor(config: SshConfig, instance: String) -> ActorHandle {
-    let (handle, fut) = build_actor(config, None, instance, false, true);
+/// It dials `kaijutsu-audio`, the one RPC subsystem a `KeyRole::Audio` key opens.
+pub fn spawn_audio_actor(config: SshConfig, instance: String) -> AudioActorHandle {
+    let (handle, fut) = build_actor(config, None, instance, false, Subsystem::Audio);
     tokio::task::spawn_local(fut);
-    handle
+    AudioActorHandle(handle)
 }
 
 /// Spawn the RPC actor on its own dedicated OS thread with a single-threaded
@@ -3472,7 +3412,7 @@ pub fn spawn_actor_thread(
     instance: String,
     scope_blocks_to_context: bool,
 ) -> std::io::Result<ActorHandle> {
-    spawn_actor_thread_inner(config, context_id, instance, scope_blocks_to_context, false)
+    spawn_actor_thread_inner(config, context_id, instance, scope_blocks_to_context, Subsystem::Ui)
 }
 
 /// Spawn an audio-rig RPC actor on its own dedicated OS thread (`kaijutsu-audio`
@@ -3480,8 +3420,8 @@ pub fn spawn_actor_thread(
 pub fn spawn_audio_actor_thread(
     config: SshConfig,
     instance: String,
-) -> std::io::Result<ActorHandle> {
-    spawn_actor_thread_inner(config, None, instance, false, true)
+) -> std::io::Result<AudioActorHandle> {
+    spawn_actor_thread_inner(config, None, instance, false, Subsystem::Audio).map(AudioActorHandle)
 }
 
 fn spawn_actor_thread_inner(
@@ -3489,11 +3429,11 @@ fn spawn_actor_thread_inner(
     context_id: Option<ContextId>,
     instance: String,
     scope_blocks_to_context: bool,
-    audio_rig: bool,
+    subsystem: Subsystem,
 ) -> std::io::Result<ActorHandle> {
     let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
-        .name("kaijutsu-rpc-actor".into())
+        .name("kaijutsu-actor".into())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -3501,7 +3441,7 @@ fn spawn_actor_thread_inner(
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    log::error!("kaijutsu-rpc-actor: failed to build runtime: {e}");
+                    log::error!("kaijutsu-actor: failed to build runtime: {e}");
                     return;
                 }
             };
@@ -3512,7 +3452,7 @@ fn spawn_actor_thread_inner(
                     context_id,
                     instance,
                     scope_blocks_to_context,
-                    audio_rig,
+                    subsystem,
                 );
                 if handle_tx.send(handle).is_err() {
                     return;
@@ -3523,7 +3463,7 @@ fn spawn_actor_thread_inner(
             });
         })?;
     handle_rx.recv().map_err(|_| {
-        std::io::Error::other("kaijutsu-rpc-actor thread exited before initializing")
+        std::io::Error::other("kaijutsu-actor thread exited before initializing")
     })
 }
 
@@ -3948,7 +3888,7 @@ mod tests {
     async fn settled_after_subscribing(
         kernel: impl crate::ui_capnp::ui_kernel::Server + 'static,
     ) -> ActorState {
-        let kernel = KernelHandle::for_test(capnp_rpc::new_client(kernel));
+        let kernel = KernelHandle::for_test(capnp_rpc::new_client(kernel), None);
         let (event_tx, _) = broadcast::channel(8);
         let (block_client, filter) = block_events_client_and_filter(&event_tx, Vec::new());
         let outcome = subscribe_mandatory(
@@ -3973,7 +3913,7 @@ mod tests {
                 match settled_after_subscribing(NoTurnsKernel).await {
                     ActorState::Terminal { reason } => {
                         assert!(reason.contains("subscribeTurnEvents"), "{reason}");
-                        assert!(reason.contains("version"), "{reason}");
+                        assert!(reason.contains("same revision"), "{reason}");
                     }
                     other => panic!("expected Terminal, got {other:?}"),
                 }
@@ -4029,9 +3969,9 @@ mod tests {
         use tokio_util::compat::TokioAsyncReadCompatExt;
         let (near, far) = tokio::io::duplex(64 * 1024);
         let client = RpcClient::from_stream(near.compat()).await.unwrap();
-        let kernel = KernelHandle::for_test_with_console(kernel, capnp_rpc::new_client(StubConsole));
+        let kernel = KernelHandle::for_test(kernel, Some(capnp_rpc::new_client(StubConsole)));
         let mut actor = test_actor();
-        actor.connection = Some(ConnectionState { client, kernel });
+        actor.connection = Some(Link::Ui { client, kernel });
         (actor, far)
     }
 
@@ -4231,8 +4171,8 @@ mod tests {
         );
     }
 
-    /// A kernel too old to carry a wallclock leaves the model unsampled
-    /// rather than teaching it an offset of minus fifty-six years.
+    /// A reply without a wallclock leaves the model unsampled rather than
+    /// teaching it an offset of minus fifty-six years.
     #[test]
     fn a_stampless_reply_teaches_the_clock_nothing() {
         let (handle, _cmds) = ActorHandle::never_answers_for_test();
@@ -4240,7 +4180,6 @@ mod tests {
         let sent = Instant::now();
         let reply = crate::rpc::PingReply {
             kernel_id: KernelId::new(),
-            server_time_ms: 0,
             server_time_ns: 0,
         };
         observe_clock_sample(
@@ -4248,7 +4187,7 @@ mod tests {
             kaijutsu_audio::ClockSample {
                 sent,
                 sent_epoch_ns: local,
-                kernel_epoch_ns: reply.server_epoch_ns(),
+                kernel_epoch_ns: reply.server_time_ns,
                 received: sent + Duration::from_millis(2),
                 received_epoch_ns: local + 2_000_000,
             },
@@ -4259,24 +4198,6 @@ mod tests {
                 < Duration::from_secs(1).as_nanos() as u64,
             "the node keeps stamping with its own clock"
         );
-    }
-
-    /// An old kernel that carries only the millisecond field still gives a
-    /// usable sample — the ns field falls back to it.
-    #[test]
-    fn ping_reply_falls_back_to_the_millisecond_field() {
-        let ms_only = crate::rpc::PingReply {
-            kernel_id: KernelId::new(),
-            server_time_ms: 1_700_000_000_000,
-            server_time_ns: 0,
-        };
-        assert_eq!(ms_only.server_epoch_ns(), 1_700_000_000_000_000_000);
-        let both = crate::rpc::PingReply {
-            kernel_id: KernelId::new(),
-            server_time_ms: 1_700_000_000_000,
-            server_time_ns: 1_700_000_000_123_456_789,
-        };
-        assert_eq!(both.server_epoch_ns(), 1_700_000_000_123_456_789, "ns wins when present");
     }
 
     /// Build a bare `RpcActor` for state-machine unit tests. No network I/O:
@@ -4295,7 +4216,7 @@ mod tests {
             None,
             "test-actor".to_string(),
             false,
-            false,
+            Subsystem::Ui,
             rx,
             event_tx,
             status_tx,
@@ -4619,12 +4540,12 @@ mod tests {
     fn reconnect_state_survives_a_full_close_cooldown_cycle() {
         let mut actor = test_actor();
         let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
-        actor.peer_registration = Some((
+        actor.peer_registration = Some(Registration::AudioNode(
             PeerConfig {
                 nick: "ann".into(),
                 instance: "inst-1".into(),
             },
-            Some(peer_tx),
+            peer_tx,
         ));
         actor.context_id = Some(ContextId::new());
         actor.state = ActorState::Connected {
@@ -4643,7 +4564,7 @@ mod tests {
             actor.peer_registration.is_some(),
             "peer registration must survive close→cooldown so connect_handshake re-attaches"
         );
-        assert_eq!(actor.peer_registration.as_ref().unwrap().0.nick, "ann");
+        assert_eq!(actor.peer_registration.as_ref().unwrap().config().nick, "ann");
         assert!(
             actor.context_id.is_some(),
             "context_id must survive close→cooldown so connect_handshake re-joins it"
@@ -4664,12 +4585,11 @@ mod tests {
 
         let (peer_tx, peer_rx) = std::sync::mpsc::channel();
         let (reply_tx, reply_rx) = oneshot::channel();
-        actor.reject_not_ready(RpcCommand::AttachPeer {
-            config: PeerConfig {
+        actor.reject_not_ready(RpcCommand::Attach {
+            registration: Registration::AudioNode(PeerConfig {
                 nick: "acp/toad".into(),
                 instance: "toad-1".into(),
-            },
-            audio_tx: Some(peer_tx),
+            }, peer_tx),
             reply: reply_tx,
         });
 
@@ -4677,9 +4597,9 @@ mod tests {
             reply_rx.blocking_recv(),
             Ok(Err(CallError::NotReady(NotReadyReason::Connecting { attempt: 2 })))
         ));
-        let (config, replay_tx) = actor
-            .take_pending_peer_registration()
-            .expect("connect-time declaration should replay on Connected");
+        let Some(Registration::AudioNode(config, replay_tx)) = actor.take_pending_peer_registration() else {
+            panic!("a connect-time audio node declaration replays on Connected with its request channel");
+        };
         assert_eq!(config.nick, "acp/toad");
         assert!(
             actor.take_pending_peer_registration().is_none(),
@@ -4688,7 +4608,6 @@ mod tests {
 
         let (invocation_reply, _invocation_result) = oneshot::channel();
         replay_tx
-            .expect("an audio node registration keeps its request channel")
             .send(AudioNodeInvocation {
                 action: "ping".into(),
                 params: vec![],
@@ -4708,12 +4627,11 @@ mod tests {
         };
         let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
         let (reply_tx, reply_rx) = oneshot::channel();
-        actor.reject_not_ready(RpcCommand::AttachPeer {
-            config: PeerConfig {
+        actor.reject_not_ready(RpcCommand::Attach {
+            registration: Registration::AudioNode(PeerConfig {
                 nick: "mcp".into(),
                 instance: "mcp-1".into(),
-            },
-            audio_tx: Some(peer_tx),
+            }, peer_tx),
             reply: reply_tx,
         });
 
@@ -4724,10 +4642,10 @@ mod tests {
                 ..
             }))) if last_error == "kernel restarting"
         ));
-        let (config, _) = actor
+        let registration = actor
             .peer_registration_for_handshake()
             .expect("next handshake should own cooldown declaration");
-        assert_eq!(config.nick, "mcp");
+        assert_eq!(registration.config().nick, "mcp");
         assert!(actor.take_pending_peer_registration().is_none());
     }
 
@@ -4740,7 +4658,7 @@ mod tests {
         for refusal in [
             RpcError::Capnp(remote(capnp::ErrorKind::Failed)),
             RpcError::Capnp(remote(capnp::ErrorKind::Unimplemented)),
-            RpcError::Other("this kernel is too old".into()),
+            RpcError::SubsystemRefused { subsystem: "kaijutsu-audio".into() },
         ] {
             assert!(is_attach_refusal(&refusal), "{refusal}");
         }
@@ -4762,11 +4680,11 @@ mod tests {
     fn an_ordinary_peer_declaration_does_not_hold_back_connected() {
         let mut actor = test_actor();
         let config = PeerConfig { nick: "audio/example".into(), instance: "one".into() };
-        actor.peer_registration = Some((config.clone(), None));
+        actor.peer_registration = Some(Registration::Peer(config.clone()));
         actor.peer_attach_pending = true;
         assert!(!actor.audio_attach_is_pending());
 
-        actor.peer_registration = Some((config, Some(std::sync::mpsc::channel().0)));
+        actor.peer_registration = Some(Registration::AudioNode(config, std::sync::mpsc::channel().0));
         assert!(actor.audio_attach_is_pending());
         assert!(actor.peer_registration_for_handshake().is_some());
         assert!(!actor.audio_attach_is_pending(), "one declaration attaches once");
@@ -4780,12 +4698,11 @@ mod tests {
         };
         let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
         let (reply_tx, reply_rx) = oneshot::channel();
-        actor.reject_terminal(RpcCommand::AttachPeer {
-            config: PeerConfig {
+        actor.reject_terminal(RpcCommand::Attach {
+            registration: Registration::AudioNode(PeerConfig {
                 nick: "acp/toad".into(),
                 instance: "toad-1".into(),
-            },
-            audio_tx: Some(peer_tx),
+            }, peer_tx),
             reply: reply_tx,
         });
 
@@ -4797,19 +4714,17 @@ mod tests {
         assert!(!actor.peer_attach_pending);
     }
 
-    /// A `bindKernel` wire-version mismatch settles in `Terminal` rather than retrying.
+    /// A bind refused for another protocol major settles in `Terminal` rather than retrying.
     #[test]
-    fn wire_version_mismatch_reaches_terminal_not_a_retry_loop() {
-        let msg = "bind_kernel: client wire version 1, kernel wire version 2 — rebuild the \
-                    client (target/debug/kaijutsu-acp is a build artifact and can outlive a \
-                    wire change)"
-            .to_string();
+    fn a_protocol_major_mismatch_reaches_terminal_not_a_retry_loop() {
+        let refusal = kaijutsu_types::check_protocol_major(kaijutsu_types::PROTOCOL_MAJOR + 1).unwrap_err();
+        let msg = format!("bind: {refusal}");
 
         // 1. Must classify as non-disconnect, or connect_handshake would
         //    treat it as Transient and retry forever.
         assert!(
             !is_disconnect_error(&msg),
-            "a wire-version mismatch must not be misclassified as a disconnect: {msg}"
+            "a protocol mismatch must not be misclassified as a disconnect: {msg}"
         );
 
         // 2. Feeding it through the real outcome handler must land in
@@ -4823,29 +4738,27 @@ mod tests {
         match &actor.state {
             ActorState::Terminal { reason } => assert_eq!(reason, &msg),
             other => panic!(
-                "wire-version mismatch must reach Terminal (no retry), got {other:?}"
+                "protocol mismatch must reach Terminal (no retry), got {other:?}"
             ),
         }
 
         // 3. A caller's command against that Terminal actor gets
-        //    PermanentlyFailed, naming both versions — not NotReady/Cooldown,
+        //    PermanentlyFailed with that reason — not NotReady/Cooldown,
         //    which a caller might reasonably wait out.
         let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
         let (reply_tx, reply_rx) = oneshot::channel();
-        actor.reject_terminal(RpcCommand::AttachPeer {
-            config: PeerConfig {
+        actor.reject_terminal(RpcCommand::Attach {
+            registration: Registration::AudioNode(PeerConfig {
                 nick: "acp/toad".into(),
                 instance: "toad-1".into(),
-            },
-            audio_tx: Some(peer_tx),
+            }, peer_tx),
             reply: reply_tx,
         });
         match reply_rx.blocking_recv() {
             Ok(Err(CallError::PermanentlyFailed(reason))) => {
-                assert!(reason.contains('1'), "should name the client version: {reason}");
-                assert!(reason.contains('2'), "should name the kernel version: {reason}");
+                assert!(reason.contains(&refusal), "should carry the kernel's refusal: {reason}");
             }
-            other => panic!("expected PermanentlyFailed naming both versions, got {other:?}"),
+            other => panic!("expected PermanentlyFailed, got {other:?}"),
         }
     }
 

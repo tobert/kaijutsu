@@ -27,8 +27,6 @@ pub enum FixtureScenario {
     LocalStepRehearsal,
     /// Saved local state ready to resume on restart.
     ResumableRestart,
-    /// Connected kernel lacks `consoleAssistStatus` (wire-5 unimplemented -> fail closed).
-    OldKernel,
     /// Connection uses a `SpecializedMcp` key rather than a `User`-role key (`not_user_key`).
     NotUserKey,
     /// Kernel console assistance is not configured (`not_configured`).
@@ -337,27 +335,6 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 warnings: Vec::new(),
                 bootstrap: None,
             },
-            FixtureScenario::OldKernel => WelcomeSnapshot {
-                home_state: HomeBootstrapState::Resumable {
-                    saved_label: "legacy-kernel".to_string(),
-                    last_context_label: "console".to_string(),
-                },
-                default_action: WelcomeAction::Connect,
-                can_resume: true,
-                connect_host: "legacy.example".to_string(),
-                connect_port: 2222,
-                identities: default_identities,
-                key_guidance: KeyGuidance::default(),
-                kernel_pin: KernelPinStatus::Pinned {
-                    host: "legacy.example:2222".to_string(),
-                    fingerprint_short: "SHA256:oldkern001".to_string(),
-                },
-                models: default_models,
-                warnings: vec![
-                    "Target kernel may not implement consoleAssistStatus; assisted mode will stay off.".to_string(),
-                ],
-                bootstrap: None,
-            },
             FixtureScenario::NotUserKey => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Resumable {
                     saved_label: "mcp-key-session".to_string(),
@@ -603,20 +580,10 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
 
         let pin = KernelPinStatus::Pinned {
             host: format!("{}:{}", request.host, request.port),
-            fingerprint_short: match self.scenario {
-                FixtureScenario::OldKernel => "SHA256:oldkern001".to_string(),
-                _ => "SHA256:localpin01".to_string(),
-            },
+            fingerprint_short: "SHA256:localpin01".to_string(),
         };
 
         let (capability, phase, greeting) = match self.scenario {
-            FixtureScenario::OldKernel => (
-                AssistCapability::Unavailable(GuidanceReason::OldKernel {
-                    detected: Some("consoleAssistStatus unimplemented".to_string()),
-                }),
-                ConsolePhase::ConnectedUnassisted,
-                Some("Connected to console (unassisted: older kernel). Press Ctrl-Z for human shell.".to_string()),
-            ),
             FixtureScenario::NotUserKey => (
                 AssistCapability::Unavailable(GuidanceReason::NotUserKey {
                     key_role: "Agent".to_string(),
