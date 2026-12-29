@@ -572,11 +572,26 @@ impl KjDispatcher {
         // Send and AWAIT the scheduler's verdict so the report reflects what
         // actually happened — not a blind "playing" after a fire-and-forget send
         // that the scheduler silently dropped on an un-attached context.
-        let Some(ack_rx) = self.kernel().send_beat_request(cmd) else {
-            return KjResult::Err(
-                "kj transport: no beat scheduler is active; the command was not applied"
-                    .to_string(),
-            );
+        let ack_rx = match self.kernel().send_beat_request(cmd) {
+            Ok(rx) => rx,
+            Err(crate::hyoushigi::BeatSendError::NotWired) => {
+                return KjResult::Err(
+                    "kj transport: no beat scheduler is active; the command was not applied"
+                        .to_string(),
+                );
+            }
+            Err(crate::hyoushigi::BeatSendError::Full) => {
+                return KjResult::Err(
+                    "kj transport: beat scheduler ingress queue is full; the command was not applied"
+                        .to_string(),
+                );
+            }
+            Err(crate::hyoushigi::BeatSendError::Closed) => {
+                return KjResult::Err(
+                    "kj transport: beat scheduler is closed; the command was not applied"
+                        .to_string(),
+                );
+            }
         };
         match ack_rx.await {
             // The context is detached, but the track's row was not written.
@@ -669,7 +684,7 @@ impl KjDispatcher {
         // design. Same posture as the command path's `ack_rx.await` match
         // above.
         let live = match self.kernel().request_track_snapshot() {
-            Some(rx) => match rx.await {
+            Ok(rx) => match rx.await {
                 Ok(v) => v,
                 Err(_) => {
                     return KjResult::Err(
@@ -679,7 +694,20 @@ impl KjDispatcher {
                     );
                 }
             },
-            None => Vec::new(),
+            Err(crate::hyoushigi::BeatSendError::NotWired) => Vec::new(),
+            Err(crate::hyoushigi::BeatSendError::Full) => {
+                return KjResult::Err(
+                    "kj transport list: beat scheduler ingress queue is full; live track state \
+                     is unavailable"
+                        .to_string(),
+                );
+            }
+            Err(crate::hyoushigi::BeatSendError::Closed) => {
+                return KjResult::Err(
+                    "kj transport list: beat scheduler is closed; live track state is unavailable"
+                        .to_string(),
+                );
+            }
         };
         let live_by_id: HashMap<&str, &crate::hyoushigi::TrackSnapshot> =
             live.iter().map(|s| (s.id.as_str(), s)).collect();
@@ -1042,7 +1070,7 @@ mod tests {
     /// passing an `Err`). The command is forwarded before the ack is sent, so it
     /// is already present by the time `dispatch` returns.
     fn spawn_beat_stub(
-        mut ingress: tokio::sync::mpsc::UnboundedReceiver<BeatRequest>,
+        mut ingress: tokio::sync::mpsc::Receiver<BeatRequest>,
         ack: BeatAck,
     ) -> tokio::sync::mpsc::UnboundedReceiver<BeatCommand> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1112,7 +1140,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         assert!(d.kernel().set_beat_ingress(tx), "ingress installs once");
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1138,7 +1166,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, principal);
         seed_track_and_attachment(&d, ctx, "bass", None);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1164,7 +1192,7 @@ mod tests {
         let ctx = register_context(&d, Some("c"), None, principal);
         // No attachment seeded.
         let c = performer_caller(&d, ctx);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
 
         let result = d.dispatch(&[s("transport"), s("play")], &c).await;
@@ -1185,7 +1213,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(
             rx,
@@ -1217,7 +1245,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         assert!(d.kernel().set_beat_ingress(tx), "ingress installs once");
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1257,7 +1285,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1313,7 +1341,7 @@ mod tests {
             .unwrap();
 
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1351,7 +1379,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("Lead Synth"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1385,7 +1413,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, None, None, principal); // no label → no lane
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1410,7 +1438,7 @@ mod tests {
         // Context has no attachment yet; with --track the label isn't consulted.
         let ctx = register_context(&d, None, None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1435,7 +1463,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("bass"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1501,7 +1529,7 @@ mod tests {
             .unwrap();
 
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1530,7 +1558,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("bass"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1557,7 +1585,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, principal);
         seed_track_and_attachment(&d, ctx, "bass", None);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1582,7 +1610,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1612,7 +1640,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, principal);
         seed_track_and_attachment(&d, ctx, "bass", None);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1636,7 +1664,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1670,7 +1698,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1696,7 +1724,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("c"), None, PrincipalId::new());
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1727,7 +1755,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
 
         let result = d.dispatch(&[s("transport"), s("rotate")], &c).await;
@@ -1745,7 +1773,7 @@ mod tests {
     /// [`TrackSnapshot`]s (the running scheduler's truth). Commands are still
     /// forwarded + acked, same as [`spawn_beat_stub`].
     fn spawn_beat_stub_snap(
-        mut ingress: tokio::sync::mpsc::UnboundedReceiver<BeatRequest>,
+        mut ingress: tokio::sync::mpsc::Receiver<BeatRequest>,
         ack: BeatAck,
         snapshots: Vec<crate::hyoushigi::TrackSnapshot>,
     ) -> tokio::sync::mpsc::UnboundedReceiver<BeatCommand> {
@@ -1797,7 +1825,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None); // 500 ms → 120 BPM, phrase 16, 1 attach
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(None)); // Snapshot → empty
 
@@ -1822,7 +1850,7 @@ mod tests {
         let d = test_dispatcher().await;
         let ctx = register_context(&d, Some("lead"), None, PrincipalId::new());
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let snap = TrackSnapshot {
             id: TrackId::new("lead").unwrap(),
@@ -1866,7 +1894,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1889,7 +1917,7 @@ mod tests {
     /// the reply. Distinct from `None` (no ingress at all), which
     /// legitimately means "everything dormant."
     fn spawn_beat_stub_snapshot_drops_reply(
-        mut ingress: tokio::sync::mpsc::UnboundedReceiver<BeatRequest>,
+        mut ingress: tokio::sync::mpsc::Receiver<BeatRequest>,
     ) -> tokio::sync::mpsc::UnboundedReceiver<BeatCommand> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -1925,7 +1953,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub_snapshot_drops_reply(rx);
 
@@ -1951,7 +1979,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None);
         let c = performer_caller(&d, ctx); // non-privileged, no cap
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -1974,7 +2002,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, PrincipalId::new());
         seed_track_and_attachment(&d, ctx, "bass", None);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -2109,7 +2137,7 @@ mod tests {
         let ctx = register_context(&d, Some("bass"), None, principal);
         seed_track_and_attachment(&d, ctx, "bass", None);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -2131,7 +2159,7 @@ mod tests {
         // consults the caller's own attachment, only the explicit --track.
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(Some("bass~tombstone-1234".to_string())));
 
@@ -2156,7 +2184,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(rx, Ok(Some("bass~tombstone-1752607200000".to_string())));
 
@@ -2188,7 +2216,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let _cmds = spawn_beat_stub(
             rx,
@@ -2219,7 +2247,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let mut cmds = spawn_beat_stub(rx, Ok(None));
 
@@ -2262,7 +2290,7 @@ mod tests {
         let ctx = register_context(&d, Some("c"), None, principal);
         let c = performer_caller(&d, ctx);
         d.kernel()
-            .set_beat_ingress(tokio::sync::mpsc::unbounded_channel().0);
+            .set_beat_ingress(crate::hyoushigi::BeatIngress::with_capacity(64).0);
 
         let result = d
             .dispatch(
@@ -2310,5 +2338,45 @@ mod tests {
         assert!(off.is_ok(), "{}", off.message());
         assert_eq!(d.kernel_db().lock().track_autostart("banto-watch").unwrap(), Some(false));
         assert!(d.kernel_db().lock().list_autostart_tracks().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn transport_list_and_play_report_full_and_closed_ingress_loudly() {
+        let d = test_dispatcher_persistent().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("musician"), None, principal);
+        let c = performer_caller(&d, ctx);
+        let (tx, rx) = crate::hyoushigi::BeatIngress::with_capacity(1);
+        assert!(d.kernel().set_beat_ingress(tx));
+        assert!(d.kernel().send_beat_command(crate::hyoushigi::BeatCommand::Play(
+            kaijutsu_types::TrackId::solo()
+        )));
+
+        let list_full = d.dispatch(&[s("transport"), s("list")], &c).await;
+        assert!(!list_full.is_ok(), "full ingress must not pretend live tracks are dormant");
+        assert!(
+            list_full.message().contains("ingress queue is full"),
+            "unexpected message: {}",
+            list_full.message()
+        );
+
+        let play_full = d
+            .dispatch(&[s("transport"), s("play"), s("--track"), s("solo")], &c)
+            .await;
+        assert!(!play_full.is_ok());
+        assert!(
+            play_full.message().contains("ingress queue is full"),
+            "unexpected message: {}",
+            play_full.message()
+        );
+
+        drop(rx);
+        let list_closed = d.dispatch(&[s("transport"), s("list")], &c).await;
+        assert!(!list_closed.is_ok());
+        assert!(
+            list_closed.message().contains("is closed"),
+            "unexpected message: {}",
+            list_closed.message()
+        );
     }
 }

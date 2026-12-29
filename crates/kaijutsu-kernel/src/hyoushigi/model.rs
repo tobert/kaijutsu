@@ -53,14 +53,18 @@ impl Resolver for ModelOutput {
     fn source_block(&self) -> Option<BlockId> { Some(self.seed) }
 
     fn compute_basis(&self, _: &serde_json::Value, ctx: &dyn ResolverCtx) -> ContextHash {
-        // This is an in-memory read. Missing/unreadable input is a distinct
-        // invalid basis, never an empty seed that could pass validation.
-        let seed = match self.documents.get_block_snapshot(self.context, &self.seed) {
-            Ok(Some(block)) => serde_json::json!({
+        // Must observe live mutations (content edits, `set_excluded`, status changes)
+        // between admission and commitment so stale phrases squash; a static admission-time
+        // cache cannot be used. Uses `get_block_snapshot_if_loaded` to avoid `ensure_loaded`
+        // SQLite I/O on the beat thread (missing/evicted doc fails closed as unavailable).
+        // Follow-up: decouple even the DashMap shard read from BlockStore writes that hold
+        // a shard lock across `KernelDb` (e.g. via an atomic per-block basis-version map).
+        let seed = match self.documents.get_block_snapshot_if_loaded(self.context, &self.seed) {
+            Some(block) => serde_json::json!({
                 "content": block.content, "excluded": block.excluded,
                 "ephemeral": block.ephemeral, "status": block.status,
             }),
-            other => serde_json::json!({ "unavailable": format!("{other:?}") }),
+            None => serde_json::json!({ "unavailable": "not_loaded_or_missing" }),
         };
         ContextHash::of(&serde_json::to_vec(&serde_json::json!({
             "seed": seed, "score": ctx.content_by(self.performer, ctx.now()),

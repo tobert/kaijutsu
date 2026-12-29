@@ -1051,7 +1051,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
 
         let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
         let anchor = now_ns - 250_000_000;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::hyoushigi::BeatIngress::with_capacity(64);
         assert!(d.kernel().set_beat_ingress(tx), "the test owns the beat ingress");
         let snapshot = TrackSnapshot {
             id: kaijutsu_types::TrackId::new("jam").unwrap(), score_context: kaijutsu_types::ContextId::new(), playing: true,
@@ -2960,7 +2960,7 @@ esac
     /// A stand-in beat scheduler: it records each command and acknowledges it.
     fn beat_stand_in(d: &KjDispatcher) -> tokio::sync::mpsc::UnboundedReceiver<crate::hyoushigi::BeatCommand> {
         use crate::hyoushigi::{BeatCommand, BeatRequest};
-        let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut ingress) = crate::hyoushigi::BeatIngress::with_capacity(64);
         d.kernel().set_beat_ingress(tx);
         let (cmd_tx, commands) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
         tokio::spawn(async move {
@@ -3692,7 +3692,7 @@ esac
     /// Assert that nothing waits in the beat ingress: a refused rotation must
     /// not send a command.
     fn assert_no_beat_request(
-        ingress: &mut tokio::sync::mpsc::UnboundedReceiver<crate::hyoushigi::BeatRequest>,
+        ingress: &mut tokio::sync::mpsc::Receiver<crate::hyoushigi::BeatRequest>,
         what: &str,
     ) {
         match ingress.try_recv() {
@@ -3724,7 +3724,7 @@ esac
         // is inside `detach_from_scheduler`, before the successor's `create`
         // lifecycle and before the signoff is recorded.
         seat_on_track(&d, rot);
-        let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut ingress) = crate::hyoushigi::BeatIngress::with_capacity(64);
         assert!(d.kernel().set_beat_ingress(tx), "the test owns the beat ingress");
         let script = vec![
             vec![

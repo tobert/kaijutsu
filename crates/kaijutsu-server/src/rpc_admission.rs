@@ -867,8 +867,12 @@ impl GlobalReadGuard<'_> {
 
     pub(crate) async fn list_tracks_snapshot(&self) -> Vec<kaijutsu_kernel::hyoushigi::TrackSnapshot> {
         match self.gate.kernel.kernel.request_track_snapshot() {
-            Some(rx) => rx.await.unwrap_or_default(),
-            None => Vec::new(),
+            Ok(rx) => rx.await.unwrap_or_default(),
+            Err(kaijutsu_kernel::hyoushigi::BeatSendError::NotWired) => Vec::new(),
+            Err(err) => {
+                log::warn!("list_tracks_snapshot: beat scheduler unavailable ({err})");
+                Vec::new()
+            }
         }
     }
 
@@ -1390,7 +1394,17 @@ impl ContextActGuard {
             .kernel
             .kernel
             .send_capture_commit(self.ctx, payload, self.principal)
-            .ok_or_else(|| capnp::Error::failed("no beat scheduler is running".into()))?;
+            .map_err(|e| match e {
+                kaijutsu_kernel::hyoushigi::BeatSendError::NotWired => {
+                    capnp::Error::failed("no beat scheduler is running".into())
+                }
+                kaijutsu_kernel::hyoushigi::BeatSendError::Full => {
+                    capnp::Error::failed("beat scheduler ingress queue is full".into())
+                }
+                kaijutsu_kernel::hyoushigi::BeatSendError::Closed => {
+                    capnp::Error::failed("beat scheduler is closed".into())
+                }
+            })?;
         rx.await
             .map_err(|_| capnp::Error::failed("beat scheduler dropped the capture commit".into()))?
             .map_err(capnp::Error::failed)

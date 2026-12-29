@@ -207,6 +207,15 @@ pub struct BeatMetrics {
     /// `reason` (`stale`|`flush`|`disconnect`|`free_run_cap`). `count` is the
     /// number of cues dropped in that fallback.
     dj_cue_dropped: Counter<u64>,
+    /// `kaijutsu.beat.ingress_drops` — `BeatRequest`s shed when the bounded
+    /// beat ingress queue was full.
+    beat_ingress_drops: Counter<u64>,
+    /// `kaijutsu.beat.materializer_drops` — worker jobs shed when the bounded
+    /// beat-materializer queue was full, by `track`.
+    beat_materializer_drops: Counter<u64>,
+    /// `kaijutsu.beat.render_cue_ring_drops` — unsent pre-staged `RenderCue`s
+    /// evicted when a track's warm cue ring reached capacity, by `track`.
+    render_cue_ring_drops: Counter<u64>,
 }
 
 impl BeatMetrics {
@@ -269,6 +278,25 @@ impl BeatMetrics {
                  beat arrived, by reason",
             )
             .build();
+        let beat_ingress_drops = meter
+            .u64_counter("kaijutsu.beat.ingress_drops")
+            .with_unit("{request}")
+            .with_description("BeatRequests shed because the bounded beat ingress queue was full")
+            .build();
+        let beat_materializer_drops = meter
+            .u64_counter("kaijutsu.beat.materializer_drops")
+            .with_unit("{job}")
+            .with_description(
+                "Beat-materializer jobs shed because the bounded worker queue was full, by track",
+            )
+            .build();
+        let render_cue_ring_drops = meter
+            .u64_counter("kaijutsu.beat.render_cue_ring_drops")
+            .with_unit("{cue}")
+            .with_description(
+                "Unsent pre-staged render cues evicted when a track's warm cue ring was full, by track",
+            )
+            .build();
         Self {
             beats_fired,
             grid_reseeds,
@@ -279,6 +307,9 @@ impl BeatMetrics {
             stale_cues_dropped,
             dj_clock_transitions,
             dj_cue_dropped,
+            beat_ingress_drops,
+            beat_materializer_drops,
+            render_cue_ring_drops,
         }
     }
 
@@ -349,6 +380,23 @@ impl BeatMetrics {
     pub fn record_dj_cue_dropped(&self, reason: &str, count: usize) {
         self.dj_cue_dropped.add(count as u64, &[KeyValue::new("reason", reason.to_owned())]);
     }
+
+    /// Record `count` `BeatRequest`s shed due to a full beat ingress queue.
+    pub fn record_beat_ingress_drops(&self, count: u64) {
+        if count > 0 {
+            self.beat_ingress_drops.add(count, &[]);
+        }
+    }
+
+    /// Record one beat-materializer job shed due to a full worker queue for `track`.
+    pub fn record_beat_materializer_drop(&self, track: &str) {
+        self.beat_materializer_drops.add(1, &[KeyValue::new("track", track.to_owned())]);
+    }
+
+    /// Record one unsent render cue evicted from a track's warm cue ring.
+    pub fn record_render_cue_ring_drop(&self, track: &str) {
+        self.render_cue_ring_drops.add(1, &[KeyValue::new("track", track.to_owned())]);
+    }
 }
 
 static BEAT_METRICS: LazyLock<BeatMetrics> =
@@ -402,6 +450,21 @@ pub fn record_dj_clock_transition(to: &str, reason: &str) {
 /// the global meter provider — see [`BeatMetrics::record_dj_cue_dropped`].
 pub fn record_dj_cue_dropped(reason: &str, count: usize) {
     BEAT_METRICS.record_dj_cue_dropped(reason, count);
+}
+
+/// Record `count` `BeatRequest`s dropped due to beat ingress backpressure.
+pub fn record_beat_ingress_drops(count: u64) {
+    BEAT_METRICS.record_beat_ingress_drops(count);
+}
+
+/// Record one beat-materializer job dropped due to a full worker queue for `track`.
+pub fn record_beat_materializer_drop(track: &str) {
+    BEAT_METRICS.record_beat_materializer_drop(track);
+}
+
+/// Record one unsent render cue evicted from `track`'s warm cue ring.
+pub fn record_render_cue_ring_drop(track: &str) {
+    BEAT_METRICS.record_render_cue_ring_drop(track);
 }
 
 /// A node's model of the kernel clock and exposed skew (`docs/time.md`).

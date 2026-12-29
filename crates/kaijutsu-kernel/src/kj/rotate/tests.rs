@@ -1249,7 +1249,7 @@ async fn check_rotation_attachment(playing: bool) {
     use crate::kernel_db::{PersistedAttachment, PersistedTrack};
 
     let f = rotation_fixture().await;
-    let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<BeatRequest>();
+    let (tx, mut ingress) = crate::hyoushigi::BeatIngress::with_capacity(64);
     assert!(f.d.kernel().set_beat_ingress(tx), "test owns the ingress");
     let (cmd_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
     tokio::spawn(async move {
@@ -1348,7 +1348,7 @@ async fn check_rotation_attachment(playing: bool) {
 /// stuck scheduler would.
 fn wire_beat_stub(f: &RotationFixture, answer: bool) -> tokio::sync::mpsc::UnboundedReceiver<crate::hyoushigi::BeatCommand> {
     use crate::hyoushigi::{BeatCommand, BeatRequest};
-    let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<BeatRequest>();
+    let (tx, mut ingress) = crate::hyoushigi::BeatIngress::with_capacity(64);
     assert!(f.d.kernel().set_beat_ingress(tx), "test owns the ingress");
     let (cmd_tx, rx) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
     tokio::spawn(async move {
@@ -1552,7 +1552,7 @@ async fn an_abandoned_rotation_attaches_the_predecessor_only_to_the_tracks_it_le
     use crate::hyoushigi::{BeatCommand, BeatRequest};
     use crate::kernel_db::{PersistedAttachment, PersistedTrack};
     let f = rotation_fixture().await;
-    let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<BeatRequest>();
+    let (tx, mut ingress) = crate::hyoushigi::BeatIngress::with_capacity(64);
     assert!(f.d.kernel().set_beat_ingress(tx), "test owns the ingress");
     let (cmd_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
     tokio::spawn(async move {
@@ -2683,4 +2683,69 @@ async fn rotate_rolls_back_on_execution_copy_failure_body() {
 #[test]
 fn rotate_rolls_back_on_execution_copy_failure() {
     crate::on_rc_thread(rotate_rolls_back_on_execution_copy_failure_body);
+}
+
+/// A full beat ingress queue must fail rotation loudly instead of treating the
+/// scheduler as unwired and proceeding without detaching the predecessor.
+async fn rotate_refuses_when_beat_ingress_is_full_body() {
+    use crate::hyoushigi::{BeatCommand, BeatIngress};
+    use crate::kernel_db::{PersistedAttachment, PersistedTrack};
+
+    let f = rotation_fixture().await;
+    seed_story(&f, 1);
+    let (tx, _rx) = BeatIngress::with_capacity(1);
+    assert!(f.d.kernel().set_beat_ingress(tx));
+    // Fill the capacity-1 ingress queue so the detach request cannot be queued.
+    assert!(f.d.kernel().send_beat_command(BeatCommand::Play(kaijutsu_types::TrackId::solo())));
+    {
+        let db = f.d.kernel_db().lock();
+        db.upsert_track(&PersistedTrack {
+            track_id: s("kaiten"),
+            period_ms: 1000,
+            beats_per_phrase: 32,
+            playhead_tick: None,
+            playing: true,
+            score_context_id: None,
+            clock_kind: s("system"),
+        })
+        .unwrap();
+        db.upsert_attachment(&PersistedAttachment {
+            track_id: s("kaiten"),
+            context_id: f.seat,
+            wakeup_every: 32,
+            rotate_every_phrases: Some(1),
+            ooda_armed: true,
+        })
+        .unwrap();
+    }
+
+    let before_count = f.d.kernel_db().lock().list_all_contexts().unwrap().len();
+    let rotated = f
+        .d
+        .dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto))
+        .await;
+    assert!(
+        !rotated.is_ok(),
+        "rotation must refuse when beat ingress is full instead of skipping detach"
+    );
+    assert!(
+        rotated.message().contains("ingress queue is full") && rotated.message().contains("stays live"),
+        "expected full-queue refusal keeping predecessor live, got: {}",
+        rotated.message()
+    );
+    let db = f.d.kernel_db().lock();
+    assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived(), "predecessor stays live");
+    assert_eq!(db.resolve_context("banto").unwrap(), f.seat, "predecessor keeps its label");
+    let live_count = db
+        .list_all_contexts()
+        .unwrap()
+        .into_iter()
+        .filter(|c| !c.is_archived())
+        .count();
+    assert_eq!(live_count, before_count, "abandoned successor must be archived, not live");
+}
+
+#[test]
+fn rotate_refuses_when_beat_ingress_is_full() {
+    crate::on_rc_thread(rotate_refuses_when_beat_ingress_is_full_body);
 }
