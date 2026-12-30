@@ -231,7 +231,11 @@ async fn run_bound_shell(
         }
         let now = crate::runtime::remote_run::RemoteSubmission::capture(&dispatcher.kernel_db().lock(), context)
             .map_err(McpError::Protocol)?;
-        if now.as_ref() != Some(&pinned) {
+        let still_matches = match (now.as_ref(), kaish_kernel::plan_program(&parsed.command)) {
+            (Some(now), Ok(planned)) => pinned.matches_for(now, &planned),
+            _ => now.as_ref() == Some(&pinned),
+        };
+        if !still_matches {
             return Ok(rejected(
                 "the execution binding, directory or variables changed since this was judged, so nothing ran. \
                  Send the command again to have it judged.",
@@ -429,15 +433,23 @@ async fn run_bound_shell(
                 return Ok(envelope_result(running_env));
             }
 
+            let op_id = uuid::Uuid::now_v7().to_string();
             let req = pinned.request(
-                uuid::Uuid::now_v7().to_string(),
+                op_id.clone(),
                 parsed.command,
                 parsed.stdin,
                 server.read_only || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
                 mode,
             );
 
-            let reply = kernel.execution().run_kaish(&binding, req).await;
+            let reply = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = kernel.execution().cancel(&binding, &op_id).await;
+                    Err(crate::execution::RunError::StreamClosed("canceled by caller".into()))
+                }
+                res = kernel.execution().run_kaish(&binding, req) => res,
+            };
             let new_cwd = match &reply {
                 Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(outcome)) => Some(outcome.cwd.clone()),
                 _ => None,
@@ -3048,6 +3060,52 @@ mod tests {
         assert!(run(call_write("pwd")).await.unwrap().is_error);
         assert!(d.kernel().shell_operations().list_for_context(context).unwrap().is_empty());
         assert!(approval_ledger::ask::list_pending(d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bound_foreground_workspace_cancel_cancels_remote_op_and_returns_stream_closed() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("bound-cancel"), principal);
+        let cc = CallContext::new(principal, context, SessionId::new(), d.kernel_id()).with_actor(principal, None);
+        let (info, mut jobs) = d.kernel().execution().register("key".into(), kaijutsu_types::kaishd::Hello {
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
+            provider: "key".into(),
+            workspace: "project".into(),
+            workspace_root: "/work/provider".into(),
+            generation: "one".into(),
+            boot_id: [4u8; 16],
+            conn_seq: 1,
+            profile: kaijutsu_types::kaishd::Profile::ReadOnly,
+            max_concurrent_ops: 4,
+            confinement_backend: "none".into(),
+            label: None,
+        }).await.unwrap();
+        d.kernel_db().lock().insert_execution_binding(context, &info.binding).unwrap();
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        broker.set_binding(context, binding).await.unwrap();
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let call_fut = broker.call_tool(call_write("pwd"), &cc, cancel);
+        let provider_fut = async {
+            let Some(crate::execution::ProviderCommand::RunKaish { request, reply: run_reply }) = jobs.recv().await else {
+                panic!("expected RunKaish");
+            };
+            assert_eq!(request.program, "pwd");
+            cancel_trigger.cancel();
+            let Some(crate::execution::ProviderCommand::Cancel { op_id, reply }) = jobs.recv().await else {
+                panic!("expected Cancel after caller cancellation");
+            };
+            assert_eq!(op_id, request.op_id);
+            let _ = reply.send(Ok(true));
+            run_reply
+        };
+        let (result, _keep_run_reply) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(call_fut, provider_fut)
+        }).await.expect("bound foreground cancel stalled");
+        assert!(matches!(result, Err(crate::mcp::McpError::Cancelled)), "expected McpError::Cancelled, got {result:?}");
     }
 
     #[tokio::test]

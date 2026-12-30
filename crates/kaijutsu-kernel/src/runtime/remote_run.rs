@@ -92,6 +92,16 @@ impl RemoteSubmission {
         Ok(rows)
     }
 
+    /// Whether `other` matches what an ask for `planned` pins: the same
+    /// execution binding, relative cwd, and values for variables `planned` names.
+    pub(crate) fn matches_for(&self, other: &Self, planned: &[PlannedStatement]) -> bool {
+        self.binding == other.binding
+            && self.rel_cwd == other.rel_cwd
+            && crate::council::evidence::named(planned)
+                .into_iter()
+                .all(|name| self.env.get(name) == other.env.get(name))
+    }
+
     /// What the approved run sends: `now`, moved to the recorded directory,
     /// with the recorded variables. `None` when the ask recorded no remote
     /// run. Refuses duplicate bindings, missing/duplicate cwd, or a changed
@@ -434,5 +444,73 @@ mod tests {
         assert_eq!(captured.env.get("USER_VAR").map(String::as_str), Some("keep"));
         assert!(!captured.env.contains_key("KJ_TURN"));
         assert!(!captured.env.contains_key("KJ_RC_DEPTH"));
+    }
+
+    fn sample_submission() -> RemoteSubmission {
+        RemoteSubmission {
+            binding: Binding {
+                provider: "SHA256:p".into(),
+                workspace: "repo".into(),
+                generation: "g1".into(),
+                fingerprint: "SHA256:p".into(),
+            },
+            rel_cwd: "sub".into(),
+            env: BTreeMap::from([
+                ("PATH".into(), "/usr/bin".into()),
+                ("TARGET".into(), "release".into()),
+                ("UNRELATED".into(), "one".into()),
+            ]),
+        }
+    }
+
+    #[test]
+    fn matches_for_ignores_unrelated_exports() {
+        let planned = kaish_kernel::plan_program("echo $TARGET").unwrap();
+        let baseline = sample_submission();
+
+        let mut added = baseline.clone();
+        added.env.insert("EXTRA".into(), "two".into());
+        assert!(baseline.matches_for(&added, &planned));
+
+        let mut changed = baseline.clone();
+        changed.env.insert("UNRELATED".into(), "two".into());
+        assert!(baseline.matches_for(&changed, &planned));
+
+        let mut removed = baseline.clone();
+        removed.env.remove("UNRELATED");
+        assert!(baseline.matches_for(&removed, &planned));
+    }
+
+    #[test]
+    fn matches_for_rejects_changed_named_variable_including_set_vs_unset() {
+        let planned = kaish_kernel::plan_program("echo $TARGET").unwrap();
+        let baseline = sample_submission();
+
+        let mut changed = baseline.clone();
+        changed.env.insert("TARGET".into(), "debug".into());
+        assert!(!baseline.matches_for(&changed, &planned));
+
+        let mut unset = baseline.clone();
+        unset.env.remove("TARGET");
+        assert!(!baseline.matches_for(&unset, &planned));
+        assert!(!unset.matches_for(&baseline, &planned));
+
+        let mut changed_path = baseline.clone();
+        changed_path.env.insert("PATH".into(), "/bin".into());
+        assert!(!baseline.matches_for(&changed_path, &planned));
+    }
+
+    #[test]
+    fn matches_for_rejects_changed_rel_cwd_or_binding() {
+        let planned = kaish_kernel::plan_program("echo $TARGET").unwrap();
+        let baseline = sample_submission();
+
+        let mut moved = baseline.clone();
+        moved.rel_cwd = "other".into();
+        assert!(!baseline.matches_for(&moved, &planned));
+
+        let mut rebound = baseline.clone();
+        rebound.binding.generation = "g2".into();
+        assert!(!baseline.matches_for(&rebound, &planned));
     }
 }

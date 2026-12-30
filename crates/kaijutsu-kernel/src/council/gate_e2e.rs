@@ -6584,7 +6584,7 @@ async fn a_bound_command_is_refused_when_what_is_sent_moved_under_the_judge() {
     let (rig, seen) = judged_rig(Judge::Fine).await;
     let mut jobs = bind_remote(&rig).await;
     rig.set_env("TARGET", "judged");
-    let submit = rig.run_text("make deploy");
+    let submit = rig.run_text("make deploy TARGET=$TARGET");
     let changed = async {
         while seen.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
