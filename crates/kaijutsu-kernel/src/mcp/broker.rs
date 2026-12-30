@@ -2017,26 +2017,25 @@ impl Broker {
                             tool: params.tool,
                         });
                     }
-                    // Validate ShellParams shape (e.g. wake_on_completion without background)
-                    // before hooks run.
-                    super::servers::shell::validate_shell_params(&params)?;
-                    // Only `Profile::Exec` writable workspace calls spend `Capability::Exec`;
-                    // `Profile::ReadOnly` (kaibo-style, ExternalExec::Deny) requires no `exec`.
-                    if params.tool == "shell"
-                        && let Some(dispatcher) = self.kj_dispatcher().await
-                        && let Some(info) = dispatcher.kernel().execution().info_for_binding(&binding)
-                        && info.profile == kaijutsu_types::kaishd::Profile::Exec
-                        && !effective.allows(&Capability::Exec)
-                        && let Some(cmd) = params.arguments.get("command").and_then(|v| v.as_str())
-                        && matches!(
-                            crate::execution::classify_bound_program(cmd),
-                            crate::execution::ProgramTarget::Workspace
-                        )
-                    {
-                        return Err(McpError::CapabilityDenied {
-                            instance: params.instance,
-                            tool: params.tool,
-                        });
+                    // Reject invalid arguments and workspace budgets before hooks can ask.
+                    let parsed = super::servers::shell::validate_shell_params(&params)?;
+                    if matches!(crate::execution::classify_bound_program(&parsed.command), crate::execution::ProgramTarget::Workspace) {
+                        let dispatcher = self.kj_dispatcher().await
+                            .ok_or_else(|| McpError::Protocol("cannot validate the remote shell without a kj dispatcher".into()))?;
+                        // Only `Profile::Exec` writable workspace calls spend `Capability::Exec`.
+                        if params.tool == "shell"
+                            && dispatcher.kernel().execution().info_for_binding(&binding)
+                                .is_some_and(|info| info.profile == kaijutsu_types::kaishd::Profile::Exec)
+                            && !effective.allows(&Capability::Exec)
+                        {
+                            return Err(McpError::CapabilityDenied {
+                                instance: params.instance,
+                                tool: params.tool,
+                            });
+                        }
+                        if let Err(reason) = parsed.remote_request_mode(dispatcher.kernel().timeouts()) {
+                            return Ok(super::servers::shell::rejected(&reason));
+                        }
                     }
                 }
                 _ => {
@@ -2775,8 +2774,12 @@ impl Broker {
         }
         // The approval worker runs an allowed shell command from the ask alone,
         // so the shell never checks this call. Check it here.
-        let metadata_wake = phase == McpHookPhase::PreCall
-            && super::servers::shell::check_before_ask(params)?;
+        let shell = if phase == McpHookPhase::PreCall {
+            super::servers::shell::check_before_ask(params)?
+        } else {
+            None
+        };
+        let metadata_wake = shell.as_ref().is_some_and(|parsed| parsed.wake_on_completion);
         let description = spec
             .description
             .clone()
@@ -2799,6 +2802,16 @@ impl Broker {
             });
         };
 
+        let remote_mode = if let Some(parsed) = shell
+            && let Some(context) = ctx.inv.context_id
+            && matches!(crate::execution::classify_bound_program(&parsed.command), crate::execution::ProgramTarget::Workspace)
+            && self.execution_binding(context).await?.is_some()
+        {
+            Some(parsed.remote_request_mode(dispatcher.kernel().timeouts())
+                .map_err(|reason| McpError::InvalidParams(serde::de::Error::custom(reason)))?)
+        } else {
+            None
+        };
         let caller = crate::kj::KjCaller {
             cancel: cancel.child_token(),
             ..crate::kj::KjCaller::new(
@@ -2853,7 +2866,7 @@ impl Broker {
         } else {
             None
         };
-        let outcome = crate::kj::gate::run_gate_recorded_ex(
+        let outcome = crate::kj::gate::run_gate_recorded_with_remote_mode(
             dispatcher.kernel(),
             &caller,
             gate_spec,
@@ -2861,6 +2874,7 @@ impl Broker {
             &gate_config,
             council,
             force_human,
+            remote_mode,
             &|conn, request| match review {
                 Some(review) => review.record_ask(conn, request),
                 None => Ok(()),
@@ -12276,6 +12290,16 @@ mod tests {
         ctx: &CallContext,
         label: &str,
     ) -> tempfile::TempDir {
+        grant_shell_authority_with_exec_for_test(kernel, broker, ctx, label, false).await
+    }
+
+    async fn grant_shell_authority_with_exec_for_test(
+        kernel: &Arc<crate::Kernel>,
+        broker: &Arc<Broker>,
+        ctx: &CallContext,
+        label: &str,
+        exec: bool,
+    ) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let performer = ctx.inv.principal_id;
         let context = ctx.inv.context_id.unwrap();
@@ -12306,16 +12330,18 @@ mod tests {
         };
         let char_dir = dir.path().join(&char_name);
         std::fs::create_dir_all(&char_dir).unwrap();
+        let exec_grant = if exec { ", \"exec\"" } else { "" };
         std::fs::write(
             char_dir.join(crate::authority::AUTHORITY_FILE),
-            "version = 1\n[native]\ngrants = [\"builtin.shell\", \"builtin.shell_readonly\", \"svc\"]\n",
+            format!("version = 1\n[native]\ngrants = [\"builtin.shell\", \"builtin.shell_readonly\", \"svc\"{exec_grant}]\n"),
         )
         .unwrap();
-        let binding = ContextToolBinding::with_instances(vec![
+        let mut binding = ContextToolBinding::with_instances(vec![
             InstanceId::new("builtin.shell"),
             InstanceId::new("builtin.shell_readonly"),
             InstanceId::new("svc"),
         ]);
+        if exec { binding.grant(Capability::Exec); }
         broker.set_binding(context, binding).await.unwrap();
         dir
     }
@@ -12340,6 +12366,433 @@ mod tests {
         let answer = tokio::time::timeout(Duration::from_secs(5), broker.call_tool(call, &ctx, CancellationToken::new()))
             .await.expect("a call that no turn holds must not wait for its reviewer");
         (broker, kernel, kj, ctx, answer, auth_dir)
+    }
+
+    async fn respond_to_remote_shell(
+        jobs: &mut tokio::sync::mpsc::Receiver<crate::execution::ProviderCommand>,
+    ) -> kaijutsu_types::kaishd::RunKaishRequest {
+        use kaijutsu_types::kaishd::{RunKaishReply, RunOutcome, Termination};
+        let Some(crate::execution::ProviderCommand::RunKaish { request, reply }) =
+            tokio::time::timeout(Duration::from_secs(5), jobs.recv()).await.expect("no remote launch")
+        else {
+            panic!("expected one RunKaish request");
+        };
+        reply.send(Ok(RunKaishReply::Completed(RunOutcome {
+            exit_code: 0,
+            termination: Termination::Normal,
+            stdout: b"fixture output\n".to_vec(),
+            stderr: Vec::new(),
+            data_json: None,
+            content_type: None,
+            cwd: request.cwd.clone(),
+            truncated: false,
+            duration_us: 10,
+            source_head: None,
+        }))).unwrap();
+        request
+    }
+
+    #[derive(Clone, Copy)]
+    enum RemoteModeEvidence {
+        Intact,
+        Missing,
+        Malformed,
+    }
+
+    async fn assert_approved_remote_request_mode(
+        origin: approval_ledger::types::Origin,
+        evidence: &[RemoteModeEvidence],
+    ) {
+        use approval_ledger::types::Origin;
+        use kaijutsu_types::kaishd::{Hello, Profile};
+        let name = if origin == Origin::Hook { "remote-hook-mode" } else { "remote-shell-mode" };
+        let (broker, kernel, kj, _gate_dir) = wired_kaish_broker_with_gate_toml(
+            name, "[global]\nallow = [\"pwd\"]\n",
+        ).await;
+        kernel.register_builtin_mcp_servers(kernel.blocks().clone(), kernel.file_cache().clone(), None, kernel.kernel_db().clone())
+            .await.unwrap();
+        let ctx = approval_call_context(&kj, name);
+        let context = ctx.inv.context_id.unwrap();
+        let _auth_dir = grant_shell_authority_with_exec_for_test(&kernel, &broker, &ctx, name, true).await;
+        match kernel.blocks().create_document(context, DocKind::Conversation, None) {
+            Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
+            Err(e) => panic!("create document for provider test: {e}"),
+        }
+        let (info, mut jobs) = kernel.execution().register("fixture-key".into(), Hello {
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
+            provider: "fixture-key".into(),
+            workspace: "project".into(),
+            workspace_root: "/work/provider".into(),
+            generation: "one".into(),
+            boot_id: [1; 16],
+            conn_seq: 1,
+            profile: Profile::Exec,
+            max_concurrent_ops: 4,
+            confinement_backend: "fixture".into(),
+            label: None,
+        }).await.unwrap();
+        {
+            let db = kernel.kernel_db().lock();
+            db.insert_execution_binding(context, &info.binding).unwrap();
+            db.set_execution_rel_cwd(context, "checkout").unwrap();
+        }
+        if origin == Origin::Hook {
+            push_shell_write_hook(&broker, "review-shell", HookAction::Ask(AskSpec { description: None })).await;
+        }
+        kernel.start_approval_delivery().unwrap();
+
+        let cases = [
+            ("echo background", true, None, 0),
+            ("echo timed", false, Some(1_234u64), 1_234),
+            ("echo default", false, None, kernel.timeouts().shell_command_default.as_millis() as u64),
+        ];
+        let make_call = |program, background, timeout_ms| {
+            let mut call = kernel_shell_call(program);
+            call.arguments["run_in_background"] = json!(background);
+            if let Some(ms) = timeout_ms { call.arguments["timeout_ms"] = json!(ms); }
+            call
+        };
+        let mut observed = Vec::new();
+        for ((program, background, timeout_ms, expected_ms), evidence) in
+            cases.into_iter().zip(evidence.iter().copied())
+        {
+            let (direct_result, direct) = tokio::join!(
+                broker.call_tool(make_call("pwd", background, timeout_ms), &ctx, CancellationToken::new()),
+                respond_to_remote_shell(&mut jobs),
+            );
+            assert!(!direct_result.unwrap().is_error);
+            assert_eq!(direct.program, "pwd");
+            assert_eq!((direct.background, direct.timeout_ms), (background, expected_ms), "direct control");
+
+            let pending = broker.call_tool(make_call(program, background, timeout_ms), &ctx, CancellationToken::new()).await;
+            assert!(matches!(jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)), "launched before approval");
+            let request_id = {
+                let db = kernel.kernel_db().lock();
+                let asks = approval_ledger::ask::list_pending(db.conn_for_ledger()).unwrap();
+                assert_eq!(asks.len(), 1, "expected one pending ask; call returned {pending:?}");
+                assert_eq!(asks[0].origin, origin);
+                asks[0].request_id.clone()
+            };
+            assert!(kernel.held_asks().holder(&request_id).is_none(), "exercise pickup without a live holder");
+            if !matches!(evidence, RemoteModeEvidence::Intact) {
+                let db = kernel.kernel_db().lock();
+                let conn = db.conn_for_ledger();
+                conn.execute("DELETE FROM approval_env WHERE request_id = ?1 AND name = 'kj.remote:mode'", [&request_id]).unwrap();
+                if matches!(evidence, RemoteModeEvidence::Malformed) {
+                    conn.execute(
+                        "INSERT INTO approval_env (request_id, seq, name, value)
+                         SELECT ?1, coalesce(max(seq), 0) + 1, 'kj.remote:mode', '{'
+                         FROM approval_env WHERE request_id = ?1",
+                        [&request_id],
+                    ).unwrap();
+                }
+            }
+            assert_eq!(answer_pending_ask(kernel.kernel_db().clone(), true), request_id);
+            crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+
+            let settled = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(state) = kernel.shell_operations().get_by_ask(&request_id, context).unwrap()
+                        && state.completed_at.is_some()
+                    {
+                        break state;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            });
+            if !matches!(evidence, RemoteModeEvidence::Intact) {
+                let state = tokio::select! {
+                    launch = jobs.recv() => {
+                        assert!(launch.is_some(), "provider disconnected");
+                        panic!("approved operation launched without readable remote mode evidence");
+                    }
+                    state = settled => state.expect("unrunnable approval did not settle"),
+                };
+                let envelope = state.envelope.expect("not-run envelope");
+                assert!(envelope.is_error());
+                assert!(envelope.exit_code.is_none());
+                let message = format!("{} {}", envelope.stderr, envelope.error.unwrap_or_default());
+                assert!(message.contains("Send the command again"), "missing resubmit instruction: {message}");
+                assert!(kernel.kernel_db().lock().ask_redeemed(&request_id).unwrap());
+                assert!(matches!(jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+                continue;
+            }
+            let approved = respond_to_remote_shell(&mut jobs).await;
+            assert_eq!(approved.program, program);
+            assert_eq!(approved.cwd, direct.cwd);
+            assert_eq!(approved.generation, direct.generation);
+            assert!(approved.stdin.is_none());
+            let state = settled.await.expect("approved operation did not settle");
+            assert_eq!(state.receipt.operation_id, approved.op_id);
+            let envelope = state.envelope.expect("completion envelope");
+            assert_eq!(envelope.exit_code, Some(0));
+            assert_eq!(envelope.stdout, "fixture output\n");
+            assert!(kernel.kernel_db().lock().ask_redeemed(&request_id).unwrap());
+            assert!(matches!(jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)), "duplicate remote launch");
+            observed.push((program, approved.background, approved.timeout_ms));
+        }
+        let expected: Vec<_> = cases.into_iter().zip(evidence.iter())
+            .filter_map(|((program, background, _, ms), evidence)| {
+                matches!(evidence, RemoteModeEvidence::Intact).then_some((program, background, ms))
+            }).collect();
+        kernel.shutdown_runtime_worker().await.unwrap();
+        assert_eq!(observed, expected, "approved requests must match the direct request modes");
+    }
+
+    #[tokio::test]
+    async fn approved_remote_shell_gate_preserves_provider_request_mode() {
+        assert_approved_remote_request_mode(approval_ledger::types::Origin::ShellGate, &[RemoteModeEvidence::Intact; 3]).await;
+    }
+
+    #[tokio::test]
+    async fn approved_remote_precall_hook_preserves_provider_request_mode() {
+        assert_approved_remote_request_mode(approval_ledger::types::Origin::Hook, &[RemoteModeEvidence::Intact; 3]).await;
+    }
+
+    #[tokio::test]
+    async fn approved_remote_shell_without_readable_mode_does_not_launch() {
+        assert_approved_remote_request_mode(
+            approval_ledger::types::Origin::ShellGate,
+            &[RemoteModeEvidence::Missing, RemoteModeEvidence::Malformed],
+        ).await;
+    }
+
+    async fn respond_to_remote_shell_with(
+        jobs: &mut tokio::sync::mpsc::Receiver<crate::execution::ProviderCommand>,
+        make_outcome: impl FnOnce(&kaijutsu_types::kaishd::RunKaishRequest) -> kaijutsu_types::kaishd::RunOutcome,
+    ) -> kaijutsu_types::kaishd::RunKaishRequest {
+        use kaijutsu_types::kaishd::RunKaishReply;
+        let Some(crate::execution::ProviderCommand::RunKaish { request, reply }) =
+            tokio::time::timeout(Duration::from_secs(5), jobs.recv()).await.expect("no remote launch")
+        else {
+            panic!("expected one RunKaish request");
+        };
+        reply.send(Ok(RunKaishReply::Completed(make_outcome(&request)))).unwrap();
+        request
+    }
+
+    async fn setup_remote_shell_test(
+        name: &str,
+        gate_toml: &str,
+    ) -> (
+        Arc<Broker>,
+        Arc<crate::Kernel>,
+        Arc<crate::kj::KjDispatcher>,
+        CallContext,
+        ContextId,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        crate::execution::ProviderInfo,
+        tokio::sync::mpsc::Receiver<crate::execution::ProviderCommand>,
+    ) {
+        use kaijutsu_types::kaishd::{Hello, Profile};
+        let (broker, kernel, kj, gate_dir) = wired_kaish_broker_with_gate_toml(name, gate_toml).await;
+        kernel.register_builtin_mcp_servers(kernel.blocks().clone(), kernel.file_cache().clone(), None, kernel.kernel_db().clone())
+            .await.unwrap();
+        let ctx = approval_call_context(&kj, name);
+        let context = ctx.inv.context_id.unwrap();
+        let auth_dir = grant_shell_authority_with_exec_for_test(&kernel, &broker, &ctx, name, true).await;
+        match kernel.blocks().create_document(context, DocKind::Conversation, None) {
+            Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
+            Err(e) => panic!("create document for provider test: {e}"),
+        }
+        let (info, jobs) = kernel.execution().register("fixture-key".into(), Hello {
+            protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
+            provider: "fixture-key".into(),
+            workspace: "project".into(),
+            workspace_root: "/work/provider".into(),
+            generation: "one".into(),
+            boot_id: [1; 16],
+            conn_seq: 1,
+            profile: Profile::Exec,
+            max_concurrent_ops: 4,
+            confinement_backend: "fixture".into(),
+            label: None,
+        }).await.unwrap();
+        {
+            let db = kernel.kernel_db().lock();
+            db.insert_execution_binding(context, &info.binding).unwrap();
+            db.set_execution_rel_cwd(context, "checkout").unwrap();
+        }
+        kernel.start_approval_delivery().unwrap();
+        (broker, kernel, kj, ctx, context, gate_dir, auth_dir, info, jobs)
+    }
+
+    async fn approve_single_pending_ask(kernel: &Arc<crate::Kernel>) -> String {
+        let request_id = {
+            let db = kernel.kernel_db().lock();
+            let asks = approval_ledger::ask::list_pending(db.conn_for_ledger()).unwrap();
+            assert_eq!(asks.len(), 1, "expected one pending ask");
+            asks[0].request_id.clone()
+        };
+        assert_eq!(answer_pending_ask(kernel.kernel_db().clone(), true), request_id);
+        crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+        request_id
+    }
+
+    async fn wait_for_settled_ask(
+        kernel: &Arc<crate::Kernel>,
+        request_id: &str,
+        context: ContextId,
+    ) -> crate::shell_operations::ShellOperationState {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(state) = kernel.shell_operations().get_by_ask(request_id, context).unwrap()
+                    && state.completed_at.is_some()
+                {
+                    break state;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("approved operation did not settle")
+    }
+
+    #[tokio::test]
+    async fn approved_remote_shell_preserves_reply_metadata_and_timeout_status() {
+        use kaijutsu_types::kaishd::{RunOutcome, Termination};
+        use kaijutsu_types::shell_envelope::{ShellEnvelope, ShellStatus};
+        let (broker, kernel, _kj, ctx, context, _gate_dir, _auth_dir, _info, mut jobs) =
+            setup_remote_shell_test("remote-reply-parity", "[global]\nallow = [\"pwd\"]\n").await;
+        let rich_outcome = |req: &kaijutsu_types::kaishd::RunKaishRequest| RunOutcome {
+            exit_code: 124,
+            termination: Termination::TimedOut,
+            stdout: b"partial\n".to_vec(),
+            stderr: b"timed out\n".to_vec(),
+            data_json: Some(r#"{"ok":true,"n":42}"#.into()),
+            content_type: Some("application/json".into()),
+            cwd: req.cwd.clone(),
+            truncated: true,
+            duration_us: 45_000,
+            source_head: None,
+        };
+
+        let (direct_res, _direct_req) = tokio::join!(
+            broker.call_tool(kernel_shell_call("pwd"), &ctx, CancellationToken::new()),
+            respond_to_remote_shell_with(&mut jobs, rich_outcome),
+        );
+        let direct_env: ShellEnvelope = serde_json::from_value(
+            direct_res.unwrap().structured.expect("direct structured envelope"),
+        ).unwrap();
+
+        let _pending = broker.call_tool(kernel_shell_call("echo timed-rich"), &ctx, CancellationToken::new()).await;
+        let request_id = approve_single_pending_ask(&kernel).await;
+        let _approved_req = respond_to_remote_shell_with(&mut jobs, rich_outcome).await;
+        let state = wait_for_settled_ask(&kernel, &request_id, context).await;
+        let approved_env = state.envelope.expect("approved completion envelope");
+
+        kernel.shutdown_runtime_worker().await.unwrap();
+
+        assert_eq!(direct_env.status, ShellStatus::Timeout);
+        assert_eq!(approved_env.status, direct_env.status, "timeout status lost on approved pickup");
+        assert_eq!(approved_env.exit_code, direct_env.exit_code);
+        assert_eq!(approved_env.stdout, direct_env.stdout);
+        assert_eq!(approved_env.stderr, direct_env.stderr);
+        assert_eq!(approved_env.data, direct_env.data, "JSON data lost on approved pickup");
+        assert_eq!(approved_env.content_type, direct_env.content_type, "content_type lost on approved pickup");
+        assert_eq!(approved_env.did_spill, direct_env.did_spill, "truncated/did_spill lost on approved pickup");
+        assert_eq!(approved_env.elapsed_ms, direct_env.elapsed_ms, "provider duration lost on approved pickup");
+    }
+
+    #[tokio::test]
+    async fn approved_remote_shell_updates_cwd_only_for_current_writable_foreground_requests() {
+        use kaijutsu_types::kaishd::{RunOutcome, Termination};
+        let (broker, kernel, _kj, ctx, context, _gate_dir, _auth_dir, _info, mut jobs) =
+            setup_remote_shell_test("remote-cwd-update", "[global]\nallow = [\"pwd\"]\n").await;
+        let make_outcome = |cwd: &str| RunOutcome {
+            exit_code: 0,
+            termination: Termination::Normal,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            data_json: None,
+            content_type: None,
+            cwd: cwd.into(),
+            truncated: false,
+            duration_us: 5_000,
+            source_head: None,
+        };
+
+        // 1. Writable foreground request updates cwd when binding and rel_cwd are still current.
+        let _pending = broker.call_tool(kernel_shell_call("cd sub && echo moved"), &ctx, CancellationToken::new()).await;
+        let req_id = approve_single_pending_ask(&kernel).await;
+        let _ = respond_to_remote_shell_with(&mut jobs, |_| make_outcome("checkout/sub")).await;
+        let state = wait_for_settled_ask(&kernel, &req_id, context).await;
+        assert_eq!(kernel.kernel_db().lock().execution_rel_cwd(context).unwrap().as_deref(), Some("checkout/sub"));
+        assert_eq!(state.envelope.unwrap().cwd.as_deref(), Some("/work/provider/checkout/sub"));
+
+        // 2. Background request never updates cwd.
+        let mut bg_call = kernel_shell_call("cd bg && echo moved");
+        bg_call.arguments["run_in_background"] = json!(true);
+        let _pending = broker.call_tool(bg_call, &ctx, CancellationToken::new()).await;
+        let req_id = approve_single_pending_ask(&kernel).await;
+        let _ = respond_to_remote_shell_with(&mut jobs, |_| make_outcome("checkout/bg")).await;
+        let state = wait_for_settled_ask(&kernel, &req_id, context).await;
+        assert_eq!(kernel.kernel_db().lock().execution_rel_cwd(context).unwrap().as_deref(), Some("checkout/sub"));
+        assert_eq!(state.envelope.unwrap().cwd, None);
+
+        // 3. Stale foreground request (rel_cwd moved before completion) never updates cwd.
+        let _pending = broker.call_tool(kernel_shell_call("cd stale && echo moved"), &ctx, CancellationToken::new()).await;
+        let req_id = approve_single_pending_ask(&kernel).await;
+        let Some(crate::execution::ProviderCommand::RunKaish { request, reply }) =
+            tokio::time::timeout(Duration::from_secs(5), jobs.recv()).await.expect("no stale launch")
+        else {
+            panic!("expected RunKaish request");
+        };
+        kernel.kernel_db().lock().set_execution_rel_cwd(context, "moved").unwrap();
+        reply.send(Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(make_outcome("checkout/stale")))).unwrap();
+        assert_eq!(request.cwd, "checkout/sub");
+        let state = wait_for_settled_ask(&kernel, &req_id, context).await;
+        assert_eq!(kernel.kernel_db().lock().execution_rel_cwd(context).unwrap().as_deref(), Some("moved"));
+        assert_eq!(state.envelope.unwrap().cwd, None);
+
+        // 4. Direct read-only request never updates cwd (read-only bound calls bypass PreCall hooks).
+        let ro_call = KernelCallParams {
+            instance: InstanceId::new("builtin.shell_readonly"),
+            tool: "shell_readonly".into(),
+            arguments: json!({"command": "cd ro && echo moved"}),
+        };
+        let (ro_res, _ro_req) = tokio::join!(
+            broker.call_tool(ro_call, &ctx, CancellationToken::new()),
+            respond_to_remote_shell_with(&mut jobs, |_| make_outcome("moved/ro")),
+        );
+        let ro_env: kaijutsu_types::shell_envelope::ShellEnvelope = serde_json::from_value(
+            ro_res.unwrap().structured.expect("readonly structured envelope"),
+        ).unwrap();
+        assert_eq!(kernel.kernel_db().lock().execution_rel_cwd(context).unwrap().as_deref(), Some("moved"));
+        assert_eq!(ro_env.cwd, None);
+
+        // 5. Approved read-only request never updates cwd either.
+        let ro_receipt = kernel.blocks().start_shell_operation(crate::shell_operations::ShellOperationStart {
+            notify: false,
+            issuing_epoch: None,
+            context,
+            principal: ctx.inv.principal_id,
+            actor: ctx.inv.actor_id,
+            source: "cd ro-approved",
+            tool: "shell_readonly",
+            input: json!({"command": "cd ro-approved"}),
+            kind: kaijutsu_types::ToolKind::Shell,
+            role: kaijutsu_types::Role::Model,
+            excluded: false,
+            status: kaijutsu_types::Status::Running,
+            ask: None,
+        }).unwrap();
+        let submission = crate::runtime::remote_run::RemoteSubmission::capture(&kernel.kernel_db().lock(), context)
+            .unwrap()
+            .unwrap();
+        let mode = crate::runtime::remote_run::RemoteRequestMode::Foreground {
+            timeout_ms: std::num::NonZeroU64::new(1_000).unwrap(),
+        };
+        let (ro_approved, _ro_approved_req) = tokio::join!(
+            crate::runtime::remote_run::run_approved(
+                &kernel, &ro_receipt, &submission, "cd ro-approved", None, true, mode, CancellationToken::new(),
+            ),
+            respond_to_remote_shell_with(&mut jobs, |_| make_outcome("moved/ro-approved")),
+        );
+        let ro_approved_env = ro_approved.unwrap().envelope();
+        assert_eq!(kernel.kernel_db().lock().execution_rel_cwd(context).unwrap().as_deref(), Some("moved"));
+        assert_eq!(ro_approved_env.cwd, None);
+
+        kernel.shutdown_runtime_worker().await.unwrap();
     }
 
     /// Allow the one pending ask, let the approval worker run its command, and

@@ -1,14 +1,15 @@
 //! A program of a context bound to a remote workspace: what the kernel sends
 //! to its provider, what an ask records of it, and running an approved one
-//! there (`docs/approval-identity.md`, "A context bound to a remote
-//! workspace").
+//! there (`docs/shell-envelope.md`).
 //!
 //! The kernel can hold what it sends: the provider binding, the directory
 //! under the workspace root, and the variables. It cannot hold what is on the
 //! provider's host, so no script there is pinned.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kaijutsu_types::ContextId;
 use kaijutsu_types::kaishd::{
@@ -26,7 +27,33 @@ use crate::kj::env_snapshot::AskEnvEntry;
 /// shell variable name.
 const BINDING_ROW: &str = "kj.remote:binding";
 const CWD_ROW: &str = "kj.remote:cwd";
+const MODE_ROW: &str = "kj.remote:mode";
 const ENV_ROW: &str = "kj.remote.env:";
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RemoteRequestMode {
+    Background {}, // Reject any timeout field on stored background requests.
+    Foreground { timeout_ms: NonZeroU64 },
+}
+
+impl RemoteRequestMode {
+    pub(crate) fn recorded(
+        rows: &[approval_ledger::types::AskEnvRow],
+        max_timeout: Duration,
+    ) -> Result<Self, String> {
+        let invalid = || "this ask has no valid remote execution mode, so nothing ran. Send the command again.".to_string();
+        let mut modes = rows.iter().filter(|row| row.name == MODE_ROW);
+        let value = modes.next().and_then(|row| row.value.as_deref()).ok_or_else(invalid)?;
+        if modes.next().is_some() {
+            return Err(invalid());
+        }
+        match serde_json::from_str(value).map_err(|_| invalid())? {
+            Self::Foreground { timeout_ms } if Duration::from_millis(timeout_ms.get()) > max_timeout => Err(invalid()),
+            mode => Ok(mode),
+        }
+    }
+}
 
 /// What goes to the provider with a program, apart from its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,11 +78,13 @@ impl RemoteSubmission {
 
     /// The rows an ask keeps: where it runs, and each variable `planned`
     /// names, unset ones included.
-    pub(crate) fn rows(&self, planned: &[PlannedStatement]) -> Result<Vec<AskEnvEntry>, String> {
+    pub(crate) fn rows(&self, planned: &[PlannedStatement], mode: RemoteRequestMode) -> Result<Vec<AskEnvEntry>, String> {
         let binding = serde_json::to_string(&self.binding).map_err(|e| e.to_string())?;
+        let mode = serde_json::to_string(&mode).map_err(|e| e.to_string())?;
         let mut rows = vec![
             AskEnvEntry { name: BINDING_ROW.into(), value: Some(binding) },
             AskEnvEntry { name: CWD_ROW.into(), value: Some(self.rel_cwd.clone()) },
+            AskEnvEntry { name: MODE_ROW.into(), value: Some(mode) },
         ];
         for name in crate::council::evidence::named(planned) {
             rows.push(AskEnvEntry { name: format!("{ENV_ROW}{name}"), value: self.env.get(name).cloned() });
@@ -65,21 +94,33 @@ impl RemoteSubmission {
 
     /// What the approved run sends: `now`, moved to the recorded directory,
     /// with the recorded variables. `None` when the ask recorded no remote
-    /// run. An ask recorded against another binding is refused.
+    /// run. Refuses duplicate bindings, missing/duplicate cwd, or a changed
+    /// binding.
     pub(crate) fn approved(
         now: Option<Self>,
         rows: &[approval_ledger::types::AskEnvRow],
     ) -> Result<Option<Self>, String> {
-        let Some(row) = rows.iter().find(|row| row.name == BINDING_ROW) else { return Ok(None) };
+        let mut bindings = rows.iter().filter(|row| row.name == BINDING_ROW);
+        let Some(row) = bindings.next() else { return Ok(None) };
+        if bindings.next().is_some() {
+            return Err("this ask recorded duplicate execution bindings, so nothing ran. Send the command again.".into());
+        }
         let recorded: Binding = serde_json::from_str(row.value.as_deref().unwrap_or(""))
             .map_err(|e| format!("the recorded execution binding does not read, so nothing ran: {e}"))?;
         let mut now = now
             .filter(|now| now.binding == recorded)
             .ok_or("the context's execution provider changed since this was approved, so nothing ran. Send the command again.")?;
+        let mut cwds = rows.iter().filter(|row| row.name == CWD_ROW);
+        let rel_cwd = cwds
+            .next()
+            .and_then(|row| row.value.as_deref())
+            .ok_or("this ask recorded no valid execution directory, so nothing ran. Send the command again.")?;
+        if cwds.next().is_some() {
+            return Err("this ask recorded duplicate execution directories, so nothing ran. Send the command again.".into());
+        }
+        now.rel_cwd = rel_cwd.to_string();
         for row in rows {
-            if row.name == CWD_ROW {
-                now.rel_cwd = row.value.clone().unwrap_or_default();
-            } else if let Some(name) = row.name.strip_prefix(ENV_ROW) {
+            if let Some(name) = row.name.strip_prefix(ENV_ROW) {
                 match &row.value {
                     Some(value) => now.env.insert(name.to_string(), value.clone()),
                     None => now.env.remove(name),
@@ -100,19 +141,21 @@ impl RemoteSubmission {
 
     /// Whether an ask's `env` row belongs to a remote run.
     pub(crate) fn is_row(name: &str) -> bool {
-        name == BINDING_ROW || name == CWD_ROW || name.starts_with(ENV_ROW)
+        name == BINDING_ROW || name == CWD_ROW || name == MODE_ROW || name.starts_with(ENV_ROW)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn request(
         &self,
         op_id: String,
         program: String,
         stdin: Option<String>,
         read_only: bool,
-        timeout_ms: u64,
-        background: bool,
+        mode: RemoteRequestMode,
     ) -> RunKaishRequest {
+        let (timeout_ms, background) = match mode {
+            RemoteRequestMode::Background {} => (0, true),
+            RemoteRequestMode::Foreground { timeout_ms } => (timeout_ms.get(), false),
+        };
         RunKaishRequest {
             op_id,
             workspace: self.binding.workspace.clone(),
@@ -129,8 +172,77 @@ impl RemoteSubmission {
     }
 }
 
+/// Map a provider reply into the public shell envelope. Shared by direct
+/// foreground, direct background, and approved remote runs.
+pub(crate) fn reply_to_envelope(
+    reply: Result<RunKaishReply, RunError>,
+) -> kaijutsu_types::shell_envelope::ShellEnvelope {
+    use kaijutsu_types::shell_envelope::{ShellEnvelope, ShellStatus};
+    match reply {
+        Err(RunError::Unavailable(msg)) => {
+            let mut e = ShellEnvelope::new(ShellStatus::Rejected);
+            e.error = Some(msg);
+            e
+        }
+        Err(RunError::StreamClosed(msg)) => {
+            let mut e = ShellEnvelope::new(ShellStatus::StreamClosed);
+            e.error = Some(msg);
+            e
+        }
+        Ok(RunKaishReply::Rejected(rej)) => {
+            let mut e = ShellEnvelope::new(ShellStatus::Rejected);
+            e.error = Some(rej.message);
+            e
+        }
+        Ok(RunKaishReply::Completed(outcome)) => {
+            let status = match outcome.termination {
+                Termination::Normal => ShellEnvelope::status_for_exit(outcome.exit_code as i64),
+                Termination::TimedOut => ShellStatus::Timeout,
+                Termination::Canceled => ShellStatus::Error,
+            };
+            let mut e = ShellEnvelope::new(status);
+            e.exit_code = Some(outcome.exit_code as i64);
+            e.stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+            e.stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+            e.data = outcome.data_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
+            e.content_type = outcome.content_type;
+            e.did_spill = Some(outcome.truncated);
+            e.elapsed_ms = Some(outcome.duration_us / 1000);
+            e
+        }
+    }
+}
+
+/// Persist a remote foreground `cd` only when the context's execution binding
+/// and relative cwd are still what the request started from.
+pub(crate) fn update_cwd_if_current(
+    db: &KernelDb,
+    context: ContextId,
+    pinned: &RemoteSubmission,
+    workspace_root: &str,
+    new_rel_cwd: &str,
+) -> Option<String> {
+    if new_rel_cwd == pinned.rel_cwd {
+        return None;
+    }
+    let current_binding = db.execution_binding(context).ok().flatten();
+    let current_rel_cwd = db.execution_rel_cwd(context).ok().flatten().unwrap_or_default();
+    if current_binding.as_ref() != Some(&pinned.binding) || current_rel_cwd != pinned.rel_cwd {
+        return None;
+    }
+    if db.set_execution_rel_cwd(context, new_rel_cwd).is_err() {
+        return None;
+    }
+    Some(if new_rel_cwd.is_empty() {
+        workspace_root.to_string()
+    } else {
+        format!("{}/{}", workspace_root.trim_end_matches('/'), new_rel_cwd)
+    })
+}
+
 /// Run an approved program on its provider and settle `receipt` with what it
 /// did. Nothing runs on the kernel's host.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_approved(
     kernel: &Arc<crate::Kernel>,
     receipt: &crate::shell_operations::ShellOperationReceipt,
@@ -138,50 +250,115 @@ pub(crate) async fn run_approved(
     program: &str,
     stdin: Option<String>,
     read_only: bool,
+    mode: RemoteRequestMode,
     cancel: CancellationToken,
 ) -> Result<CommandOutcome, String> {
     let started = std::time::Instant::now();
-    let execution = match kernel.execution().info_for_binding(&submission.binding) {
-        None => CommandExecution::Rejected(
-            "the execution provider is offline, so nothing ran. Send the command again when it is back.".into(),
+    let (execution, remote_envelope, cwd) = match kernel.execution().info_for_binding(&submission.binding) {
+        None => (
+            CommandExecution::Rejected(
+                "the execution provider is offline, so nothing ran. Send the command again when it is back.".into(),
+            ),
+            None,
+            None,
         ),
         Some(info) => {
+            let effective_read_only = read_only || info.profile == Profile::ReadOnly;
+            let op_id = receipt.operation_id.clone();
             let request = submission.request(
-                receipt.operation_id.clone(),
+                op_id.clone(),
                 program.to_string(),
                 stdin,
-                read_only || info.profile == Profile::ReadOnly,
-                0,
-                false,
+                effective_read_only,
+                mode,
             );
+            let cancel_trigger = cancel.clone();
+            let exec_for_cancel = kernel.execution_arc();
+            let binding_for_cancel = submission.binding.clone();
+            let op_id_for_cancel = op_id.clone();
+            kernel.shell_operations().attach_remote_cancel(
+                &op_id,
+                Box::new(move || {
+                    cancel_trigger.cancel();
+                    tokio::spawn(async move {
+                        let _ = exec_for_cancel
+                            .cancel(&binding_for_cancel, &op_id_for_cancel)
+                            .await;
+                    });
+                }),
+            );
+            let kernel_deadline = match mode {
+                RemoteRequestMode::Background {} => Duration::from_secs(1800 + 60),
+                RemoteRequestMode::Foreground { timeout_ms } => {
+                    Duration::from_millis(timeout_ms.get()).saturating_add(Duration::from_secs(60))
+                }
+            };
             let reply = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    let _ = kernel.execution().cancel(&submission.binding, &receipt.operation_id).await;
+                    let _ = kernel.execution().cancel(&submission.binding, &op_id).await;
                     Err(RunError::StreamClosed("canceled by caller".into()))
                 }
-                reply = kernel.execution().run_kaish(&submission.binding, request) => reply,
+                timed = tokio::time::timeout(
+                    kernel_deadline,
+                    kernel.execution().run_kaish(&submission.binding, request),
+                ) => match timed {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        let _ = kernel.execution().cancel(&submission.binding, &op_id).await;
+                        Err(RunError::StreamClosed("timed out waiting for execution provider reply".into()))
+                    }
+                },
             };
-            match reply {
-                Err(RunError::Unavailable(why)) => CommandExecution::Rejected(why),
-                Err(RunError::StreamClosed(why)) => CommandExecution::Fault(why),
-                Ok(RunKaishReply::Rejected(rejected)) => CommandExecution::Rejected(rejected.message),
+            kernel.shell_operations().detach_remote_cancel(&op_id);
+            let new_cwd = match &reply {
+                Ok(RunKaishReply::Completed(ran)) => Some(ran.cwd.clone()),
+                _ => None,
+            };
+            let execution = match &reply {
+                Err(RunError::Unavailable(why)) => CommandExecution::Rejected(why.clone()),
+                Err(RunError::StreamClosed(why)) => CommandExecution::Fault(why.clone()),
+                Ok(RunKaishReply::Rejected(rejected)) => CommandExecution::Rejected(rejected.message.clone()),
                 Ok(RunKaishReply::Completed(ran)) => {
-                    let code = match ran.termination {
-                        Termination::Normal => ran.exit_code as i64,
-                        Termination::TimedOut => 124,
-                        Termination::Canceled => 130,
-                    };
-                    CommandExecution::Completed(kaish_kernel::interpreter::ExecResult::from_output(
-                        code,
+                    let mut exec = kaish_kernel::interpreter::ExecResult::from_output(
+                        ran.exit_code as i64,
                         String::from_utf8_lossy(&ran.stdout).into_owned(),
                         String::from_utf8_lossy(&ran.stderr).into_owned(),
-                    ))
+                    );
+                    exec.data = ran
+                        .data_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .map(kaish_kernel::ast::Value::Json);
+                    exec.content_type = ran.content_type.clone();
+                    exec.did_spill = ran.truncated;
+                    CommandExecution::Completed(exec)
                 }
-            }
+            };
+            let mut env = reply_to_envelope(reply);
+            let can_update_cwd = matches!(mode, RemoteRequestMode::Foreground { .. }) && !effective_read_only;
+            let cwd = if can_update_cwd && let Some(new_cwd) = new_cwd.as_deref() {
+                update_cwd_if_current(
+                    &kernel.kernel_db().lock(),
+                    receipt.context_id,
+                    submission,
+                    &info.workspace_root,
+                    new_cwd,
+                )
+            } else {
+                None
+            };
+            env.cwd = cwd.clone();
+            (execution, Some(env), cwd)
         }
     };
-    let outcome = CommandOutcome::new(execution, started.elapsed().as_millis() as u64);
+    let elapsed_ms = remote_envelope
+        .as_ref()
+        .and_then(|e| e.elapsed_ms)
+        .unwrap_or_else(|| started.elapsed().as_millis() as u64);
+    let mut outcome = CommandOutcome::new(execution, elapsed_ms);
+    outcome.cwd = cwd;
+    outcome.remote_envelope = remote_envelope;
     super::command::settle_operation(kernel, receipt, &outcome, None)?;
     Ok(outcome)
 }

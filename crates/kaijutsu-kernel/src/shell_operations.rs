@@ -342,6 +342,11 @@ impl ShellOperationRegistry {
         self.remote_cancels.lock().insert(id.to_owned(), cancel);
     }
 
+    /// Remove a remote cancellation callback once the operation has finished.
+    pub fn detach_remote_cancel(&self, id: &str) {
+        self.remote_cancels.lock().remove(id);
+    }
+
     /// Settle a remote `kaijutsu-kaishd` background operation with its final envelope.
     pub fn complete_remote(&self, id: &str, envelope: ShellEnvelope) -> OperationResult<bool> {
         self.remote_cancels.lock().remove(id);

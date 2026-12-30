@@ -48,11 +48,16 @@ pub struct CommandOutcome {
     /// A condition the caller should correct, such as a shell left at `/`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Exact envelope projected from a remote `kaijutsu-kaishd` reply so
+    /// approved runs preserve timeout, stream-closed, JSON, content type,
+    /// truncation and duration parity with direct calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_envelope: Option<ShellEnvelope>,
 }
 
 impl CommandOutcome {
     pub fn new(execution: CommandExecution, elapsed_ms: u64) -> Self {
-        Self { execution, hook: None, settlement_error: None, elapsed_ms, cwd: None, warning: None }
+        Self { execution, hook: None, settlement_error: None, elapsed_ms, cwd: None, warning: None, remote_envelope: None }
     }
 
     pub fn from_execution(result: Result<ExecResult, kaish_kernel::KernelError>, elapsed_ms: u64) -> Self {
@@ -103,14 +108,15 @@ impl CommandOutcome {
                 envelope.ask_id = ask_id.clone();
                 envelope
             }
-            None => match &self.execution {
-                CommandExecution::Completed(result) => shell_result_to_envelope(result.clone(), self.elapsed_ms),
-                CommandExecution::NotRun => {
+            None => match (&self.remote_envelope, &self.execution) {
+                (Some(env), _) => env.clone(),
+                (None, CommandExecution::Completed(result)) => shell_result_to_envelope(result.clone(), self.elapsed_ms),
+                (None, CommandExecution::NotRun) => {
                     let mut envelope = ShellEnvelope::new(ShellStatus::Error);
                     envelope.error = Some("command was not run".into());
                     envelope
                 }
-                CommandExecution::Rejected(reason) | CommandExecution::Fault(reason) => {
+                (None, CommandExecution::Rejected(reason) | CommandExecution::Fault(reason)) => {
                     let mut envelope = ShellEnvelope::new(if matches!(&self.execution, CommandExecution::Rejected(_)) {
                         ShellStatus::Rejected
                     } else { ShellStatus::Error });
@@ -119,8 +125,12 @@ impl CommandOutcome {
                 }
             },
         };
-        envelope.elapsed_ms = Some(self.elapsed_ms);
-        envelope.cwd = self.cwd.clone();
+        if self.remote_envelope.is_none() || self.hook.is_some() || envelope.elapsed_ms.is_none() {
+            envelope.elapsed_ms = Some(self.elapsed_ms);
+        }
+        if self.cwd.is_some() {
+            envelope.cwd = self.cwd.clone();
+        }
         envelope.warning = self.warning.clone();
         if let Some(error) = &self.settlement_error {
             envelope.status = ShellStatus::Error;
@@ -146,8 +156,9 @@ impl CommandOutcome {
             Some(CommandHookEffect::Replacement(result)) => result.structured.clone()
                 .map(|data| OutputData::new().with_rich_json(data)),
             Some(CommandHookEffect::Refused { .. }) => None,
-            None => match &self.execution {
-                CommandExecution::Completed(result) => block_output_data(result),
+            None => match (&self.remote_envelope, &self.execution) {
+                (Some(env), _) => env.data.clone().map(|data| OutputData::new().with_rich_json(data)),
+                (None, CommandExecution::Completed(result)) => block_output_data(result),
                 _ => None,
             },
         }

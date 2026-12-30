@@ -72,6 +72,21 @@ impl ShellParams {
         Ok(parsed)
     }
 
+    pub(crate) fn remote_request_mode(
+        &self,
+        policy: &kaijutsu_types::TimeoutPolicy,
+    ) -> Result<crate::runtime::remote_run::RemoteRequestMode, String> {
+        use crate::runtime::remote_run::RemoteRequestMode;
+        let timeout = resolve_command_timeout(self.timeout_ms, policy)?;
+        if self.run_in_background {
+            return Ok(RemoteRequestMode::Background {});
+        }
+        let timeout_ms = std::num::NonZeroU64::new(timeout.as_millis() as u64)
+            .filter(|_| timeout <= policy.shell_command_max)
+            .ok_or("the foreground shell timeout is outside the configured limits")?;
+        Ok(RemoteRequestMode::Foreground { timeout_ms })
+    }
+
     /// A waiting call has no completion to wake for. Refuse the flag before
     /// anything is dispatched.
     fn check_wake(&self) -> McpResult<()> {
@@ -103,19 +118,16 @@ impl KernelShell {
     }
 }
 
-/// Check a call before a hook opens an ask about it, and say whether it wants
-/// a metadata-only wake. A call to one of the kernel's own shells is an error
-/// when its arguments or its program could not run, since the approval worker
-/// needs both. Any other tool answers `false`: its arguments are its own
-/// server's to check.
-pub(crate) fn check_before_ask(params: &KernelCallParams) -> McpResult<bool> {
+/// Check a kernel shell call before a hook opens an ask: the approval worker
+/// needs valid arguments and a valid program. Other tools validate their own inputs.
+pub(crate) fn check_before_ask(params: &KernelCallParams) -> McpResult<Option<ShellParams>> {
     if KernelShell::named(params.instance.as_str(), &params.tool).is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let parsed = ShellParams::decode(&params.arguments)?;
     crate::kj::shell_gate::build_shell_gate_spec_with_stdin(&parsed.command, None).map_err(|error|
         McpError::InvalidParams(serde::de::Error::custom(format!("{error}\nNo ask was opened and nothing was run."))))?;
-    Ok(parsed.wake_on_completion)
+    Ok(Some(parsed))
 }
 
 const YIELD_NOT_SOLE_CALL: &str = "kj yield requires a sole foreground model shell call; nothing was run";
@@ -127,9 +139,8 @@ pub(crate) fn rejected(reason: &str) -> KernelToolResult {
 }
 
 /// Validate `ShellParams` JSON arguments before hooks run.
-pub(crate) fn validate_shell_params(params: &KernelCallParams) -> McpResult<()> {
-    let _ = ShellParams::decode(&params.arguments)?;
-    Ok(())
+pub(crate) fn validate_shell_params(params: &KernelCallParams) -> McpResult<ShellParams> {
+    ShellParams::decode(&params.arguments)
 }
 
 /// Execute a shell call on a context bound to a remote `kaijutsu-kaishd` provider.
@@ -203,10 +214,18 @@ async fn run_bound_shell(
         .map_err(McpError::Protocol)?
         .ok_or_else(|| McpError::Protocol("the context's execution binding was removed".into()))?;
     let target = crate::execution::classify_bound_program(&parsed.command);
+    let remote_mode = if matches!(target, crate::execution::ProgramTarget::Workspace) {
+        match parsed.remote_request_mode(kernel.timeouts()) {
+            Ok(mode) => Some(mode),
+            Err(reason) => return Ok(rejected(&reason)),
+        }
+    } else {
+        None
+    };
     if !server.read_only && ShellServer::bound_needs_gate(dispatcher, &binding, &target) {
         let mut origin = server.model_shell_origin(&parsed, &ctx.inv);
         if let Err(answered) =
-            server.gate_writable(dispatcher, params, &parsed, ctx, &cancel, context, &mut origin).await?
+            server.gate_writable(dispatcher, params, &parsed, ctx, &cancel, context, &mut origin, remote_mode).await?
         {
             return Ok(answered);
         }
@@ -296,13 +315,11 @@ async fn run_bound_shell(
                     "execution environment unavailable or generation mismatch",
                 ));
             };
-            let timeout = match resolve_command_timeout(parsed.timeout_ms, kernel.timeouts()) {
-                Ok(t) => t,
-                Err(msg) => return Ok(rejected(&msg)),
-            };
-            let prev_rel_cwd = pinned.rel_cwd.clone();
+            let mode = remote_mode.expect("the workspace branch validated its remote request mode");
+            let effective_read_only =
+                server.read_only || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly;
 
-            if parsed.run_in_background {
+            if matches!(mode, crate::runtime::remote_run::RemoteRequestMode::Background {}) {
                 let wake = crate::runtime::completion_notice::wake_on_completion_from_arguments(
                     &params.arguments,
                 );
@@ -322,8 +339,7 @@ async fn run_bound_shell(
                     parsed.command,
                     parsed.stdin,
                     server.read_only || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
-                    0,
-                    true,
+                    mode,
                 );
 
                 let task_cancel = CancellationToken::new();
@@ -356,46 +372,7 @@ async fn run_bound_shell(
                         res = bg_kernel.execution().run_kaish(&bg_binding, req) => res,
                     };
 
-                    let mut env = match result {
-                        Err(crate::execution::RunError::Unavailable(msg)) => {
-                            let mut e = ShellEnvelope::new(ShellStatus::Rejected);
-                            e.error = Some(msg);
-                            e
-                        }
-                        Err(crate::execution::RunError::StreamClosed(msg)) => {
-                            let mut e = ShellEnvelope::new(ShellStatus::StreamClosed);
-                            e.error = Some(msg);
-                            e
-                        }
-                        Ok(kaijutsu_types::kaishd::RunKaishReply::Rejected(rej)) => {
-                            let mut e = ShellEnvelope::new(ShellStatus::Rejected);
-                            e.error = Some(rej.message);
-                            e
-                        }
-                        Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(outcome)) => {
-                            let status = match outcome.termination {
-                                kaijutsu_types::kaishd::Termination::Normal => {
-                                    ShellEnvelope::status_for_exit(outcome.exit_code as i64)
-                                }
-                                kaijutsu_types::kaishd::Termination::TimedOut => {
-                                    ShellStatus::Timeout
-                                }
-                                kaijutsu_types::kaishd::Termination::Canceled => ShellStatus::Error,
-                            };
-                            let mut e = ShellEnvelope::new(status);
-                            e.exit_code = Some(outcome.exit_code as i64);
-                            e.stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
-                            e.stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
-                            e.data = outcome
-                                .data_json
-                                .as_deref()
-                                .and_then(|s| serde_json::from_str(s).ok());
-                            e.content_type = outcome.content_type;
-                            e.did_spill = Some(outcome.truncated);
-                            e.elapsed_ms = Some(outcome.duration_us / 1000);
-                            e
-                        }
-                    };
+                    let mut env = crate::runtime::remote_run::reply_to_envelope(result);
                     env.operation_id = Some(bg_receipt.operation_id.clone());
                     env.block_id = Some(bg_receipt.output_block_id.to_key());
 
@@ -457,61 +434,25 @@ async fn run_bound_shell(
                 parsed.command,
                 parsed.stdin,
                 server.read_only || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly,
-                timeout.as_millis() as u64,
-                false,
+                mode,
             );
 
-            match kernel.execution().run_kaish(&binding, req).await {
-                Err(crate::execution::RunError::Unavailable(msg)) => Ok(rejected(&msg)),
-                Err(crate::execution::RunError::StreamClosed(msg)) => {
-                    let mut env = ShellEnvelope::new(ShellStatus::StreamClosed);
-                    env.error = Some(msg);
-                    Ok(envelope_result(env))
-                }
-                Ok(kaijutsu_types::kaishd::RunKaishReply::Rejected(rej)) => {
-                    Ok(rejected(&rej.message))
-                }
-                Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(outcome)) => {
-                    let cwd_changed = if !server.read_only && outcome.cwd != prev_rel_cwd {
-                        let _ = dispatcher
-                            .kernel_db()
-                            .lock()
-                            .set_execution_rel_cwd(context, &outcome.cwd);
-                        let display = if outcome.cwd.is_empty() {
-                            info.workspace_root.clone()
-                        } else {
-                            format!(
-                                "{}/{}",
-                                info.workspace_root.trim_end_matches('/'),
-                                outcome.cwd
-                            )
-                        };
-                        Some(display)
-                    } else {
-                        None
-                    };
-                    let status = match outcome.termination {
-                        kaijutsu_types::kaishd::Termination::Normal => {
-                            ShellEnvelope::status_for_exit(outcome.exit_code as i64)
-                        }
-                        kaijutsu_types::kaishd::Termination::TimedOut => ShellStatus::Timeout,
-                        kaijutsu_types::kaishd::Termination::Canceled => ShellStatus::Error,
-                    };
-                    let mut env = ShellEnvelope::new(status);
-                    env.exit_code = Some(outcome.exit_code as i64);
-                    env.stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
-                    env.stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
-                    env.data = outcome
-                        .data_json
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok());
-                    env.content_type = outcome.content_type;
-                    env.did_spill = Some(outcome.truncated);
-                    env.elapsed_ms = Some(outcome.duration_us / 1000);
-                    env.cwd = cwd_changed;
-                    Ok(envelope_result(env))
-                }
+            let reply = kernel.execution().run_kaish(&binding, req).await;
+            let new_cwd = match &reply {
+                Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(outcome)) => Some(outcome.cwd.clone()),
+                _ => None,
+            };
+            let mut env = crate::runtime::remote_run::reply_to_envelope(reply);
+            if !effective_read_only && let Some(new_cwd) = new_cwd.as_deref() {
+                env.cwd = crate::runtime::remote_run::update_cwd_if_current(
+                    &dispatcher.kernel_db().lock(),
+                    context,
+                    &pinned,
+                    &info.workspace_root,
+                    new_cwd,
+                );
             }
+            Ok(envelope_result(env))
         }
     }
 }
@@ -661,6 +602,7 @@ impl ShellServer {
         cancel: &CancellationToken,
         context: kaijutsu_types::ContextId,
         shell_origin: &mut Option<crate::invocation::ShellOrigin>,
+        remote_mode: Option<crate::runtime::remote_run::RemoteRequestMode>,
     ) -> McpResult<Result<crate::kj::gate::GateOutcome, KernelToolResult>> {
             // A submission that does not parse is refused here, before the
             // gate — a human is never asked to approve text that cannot be
@@ -707,12 +649,13 @@ impl ShellServer {
                     }
                 }
             }
-            let outcome = crate::kj::gate::run_gate(
+            let outcome = crate::kj::gate::run_gate_with_remote_mode(
                 dispatcher.kernel(),
                 &caller,
                 spec,
                 dispatcher.kernel().ledger_flows(),
                 &gate_config,
+                remote_mode,
             )
             .await;
             if !outcome.allowed() {
@@ -935,7 +878,7 @@ impl McpServerLike for ShellServer {
         let mut check = crate::council::programs::RunCheck::default();
         let mut shell_origin = self.model_shell_origin(&parsed, &ctx.inv);
         if !self.read_only {
-            let outcome = match self.gate_writable(&dispatcher, &params, &parsed, ctx, &cancel, context, &mut shell_origin).await? {
+            let outcome = match self.gate_writable(&dispatcher, &params, &parsed, ctx, &cancel, context, &mut shell_origin, None).await? {
                 Ok(outcome) => outcome,
                 Err(answered) => return Ok(answered),
             };

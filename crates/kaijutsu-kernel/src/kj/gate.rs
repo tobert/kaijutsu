@@ -235,6 +235,7 @@ async fn build_ask(
     kernel: &crate::Kernel,
     caller: &KjCaller,
     spec: &GateSpec,
+    remote_mode: Option<crate::runtime::remote_run::RemoteRequestMode>,
 ) -> Result<NewAsk, String> {
     // A bound context's workspace program runs on its provider: the ask keeps
     // what is sent there, and nothing of the kernel's own shell or files.
@@ -246,6 +247,9 @@ async fn build_ask(
         }
         _ => None,
     };
+    if remote_mode.is_some() && remote.is_none() {
+        return Err("the workspace execution binding was lost; no ask was opened and nothing ran".into());
+    }
     let (cwd, mut env, path) = match caller.inv.context_id.filter(|_| remote.is_none()) {
         Some(context) => {
             let inputs = crate::runtime::context_shell::ContextShellInputs::load(
@@ -262,18 +266,29 @@ async fn build_ask(
         None => (remote.as_ref().map(|remote| remote.rel_cwd.clone()), Vec::new(), None),
     };
     if let Some(remote) = &remote {
-        env = remote.rows(&spec.planned)?;
+        let mode = remote_mode.ok_or("the remote execution mode was not validated; no ask was opened and nothing ran")?;
+        env = remote.rows(&spec.planned, mode)?;
     }
     let description = if let Some(remote) = &remote {
+        let mode_note = match remote_mode {
+            Some(crate::runtime::remote_run::RemoteRequestMode::Background {}) => {
+                " Mode: background (provider default limit 1800s).".to_string()
+            }
+            Some(crate::runtime::remote_run::RemoteRequestMode::Foreground { timeout_ms }) => {
+                format!(" Mode: foreground (timeout {timeout_ms} ms).")
+            }
+            None => String::new(),
+        };
         let sent: Vec<String> = env
             .iter()
             .filter_map(|row| crate::runtime::remote_run::RemoteSubmission::variable(row))
             .collect();
         format!(
-            "{}\n\nNOTE: this runs on execution provider {}, workspace {}, not on the kernel's host.{}",
+            "{}\n\nNOTE: this runs on execution provider {}, workspace {}, not on the kernel's host.{}{}",
             spec.description,
             remote.binding.provider,
             remote.binding.workspace,
+            mode_note,
             if sent.is_empty() { String::new() } else { format!(" Sent with it: {}.", sent.join(", ")) },
         )
     } else if env.is_empty() {
@@ -402,9 +417,20 @@ pub(crate) async fn run_gate(
     ledger_flows: &SharedLedgerFlowBus,
     config: &super::gate_policy::GateConfigLoad,
 ) -> GateOutcome {
+    run_gate_with_remote_mode(kernel, caller, spec, ledger_flows, config, None).await
+}
+
+pub(crate) async fn run_gate_with_remote_mode(
+    kernel: &Arc<crate::Kernel>,
+    caller: &KjCaller,
+    spec: GateSpec,
+    ledger_flows: &SharedLedgerFlowBus,
+    config: &super::gate_policy::GateConfigLoad,
+    remote_mode: Option<crate::runtime::remote_run::RemoteRequestMode>,
+) -> GateOutcome {
     // Policy alone decides a yield, so no judge is consulted about one.
     if spec.origin != Origin::ShellGate || super::yield_intent::in_program(&spec.planned) {
-        return run_gate_recorded(kernel, caller, spec, ledger_flows, config, None, &|_, _| Ok(())).await;
+        return run_gate_recorded_with_remote_mode(kernel, caller, spec, ledger_flows, config, None, false, remote_mode, &|_, _| Ok(())).await;
     }
     let shadow = crate::council::shadow::record_call(kernel, caller.inv.context_id, &spec, config).await;
     let (outcome, bump_flavor) = match crate::council::gate::consult(kernel, caller, &spec, config).await {
@@ -413,7 +439,7 @@ pub(crate) async fn run_gate(
                 council.set_judge(judge);
             }
             let bump_flavor = council.as_ref().and_then(|c| c.submission_bump()).map(|b| b.flavor);
-            let outcome = run_gate_recorded(kernel, caller, spec, ledger_flows, config, council, &|_, _| Ok(())).await;
+            let outcome = run_gate_recorded_with_remote_mode(kernel, caller, spec, ledger_flows, config, council, false, remote_mode, &|_, _| Ok(())).await;
             (outcome, bump_flavor)
         }
         Err(reason) => (GateOutcome::unavailable_without_row(reason), None),
@@ -547,20 +573,8 @@ fn require_live_context_for_gate(db: &KernelDb, context_id: ContextId) -> Kernel
         .map_err(KernelDbError::Validation)
 }
 
-/// Run the gate and record caller/judge state atomically in the ask transaction.
-pub(crate) async fn run_gate_recorded(
-    kernel: &Arc<crate::Kernel>,
-    caller: &KjCaller,
-    spec: GateSpec,
-    ledger_flows: &SharedLedgerFlowBus,
-    config: &super::gate_policy::GateConfigLoad,
-    judge: Option<crate::council::gate::JudgeVerdict>,
-    record: &(dyn Fn(&rusqlite::Connection, &str) -> crate::kernel_db::KernelDbResult<()> + Send + Sync),
-) -> GateOutcome {
-    run_gate_recorded_ex(kernel, caller, spec, ledger_flows, config, judge, false, record).await
-}
-
-/// [`run_gate_recorded`] with an explicit `force_human` flag (used when
+/// Record caller/judge state atomically in the ask transaction.
+/// With `force_human` (used when
 /// `gate.toml` explicitly marks a tool call `ask`): standing `Allow` rules
 /// cannot short-circuit it and the opened ask routes strictly to the live
 /// lineage person.
@@ -573,6 +587,21 @@ pub(crate) async fn run_gate_recorded_ex(
     config: &super::gate_policy::GateConfigLoad,
     judge: Option<crate::council::gate::JudgeVerdict>,
     force_human: bool,
+    record: &(dyn Fn(&rusqlite::Connection, &str) -> crate::kernel_db::KernelDbResult<()> + Send + Sync),
+) -> GateOutcome {
+    run_gate_recorded_with_remote_mode(kernel, caller, spec, ledger_flows, config, judge, force_human, None, record).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_gate_recorded_with_remote_mode(
+    kernel: &Arc<crate::Kernel>,
+    caller: &KjCaller,
+    spec: GateSpec,
+    ledger_flows: &SharedLedgerFlowBus,
+    config: &super::gate_policy::GateConfigLoad,
+    judge: Option<crate::council::gate::JudgeVerdict>,
+    force_human: bool,
+    remote_mode: Option<crate::runtime::remote_run::RemoteRequestMode>,
     record: &(dyn Fn(&rusqlite::Connection, &str) -> crate::kernel_db::KernelDbResult<()> + Send + Sync),
 ) -> GateOutcome {
     let mut judge = judge.filter(|_| !super::yield_intent::in_program(&spec.planned));
@@ -609,7 +638,7 @@ pub(crate) async fn run_gate_recorded_ex(
         return refused;
     }
     let recorded = std::sync::OnceLock::new();
-    let mut outcome = run_gate_once(kernel, caller, spec, ledger_flows, config, judge.as_ref(), force_human, &recorded, record).await;
+    let mut outcome = run_gate_once(kernel, caller, spec, ledger_flows, config, judge.as_ref(), force_human, remote_mode, &recorded, record).await;
     let Some(mut judge) = judge else { return outcome };
     if let Some(context_id) = caller.inv.context_id {
         kernel.hud().record_vibe(context_id, judge.vibe.as_deref());
@@ -815,6 +844,7 @@ async fn run_gate_once(
     config: &super::gate_policy::GateConfigLoad,
     judge: Option<&crate::council::gate::JudgeVerdict>,
     force_human: bool,
+    remote_mode: Option<crate::runtime::remote_run::RemoteRequestMode>,
     judge_recorded: &std::sync::OnceLock<Vec<u8>>,
     record: &(dyn Fn(&rusqlite::Connection, &str) -> crate::kernel_db::KernelDbResult<()> + Send + Sync),
 ) -> GateOutcome {
@@ -1078,7 +1108,7 @@ async fn run_gate_once(
 
     // Read before the row commits, so the directory recorded is the one the
     // ask was raised in rather than one a later `cd` moved to.
-    let mut ask = match build_ask(kernel, caller, &spec).await {
+    let mut ask = match build_ask(kernel, caller, &spec, remote_mode).await {
         Ok(ask) => ask,
         Err(error) => return GateOutcome::unavailable_without_row(format!(
             "approval gate could not capture command inputs: {error}")),

@@ -929,7 +929,11 @@ async fn act_on_executable_answer(
                 });
             match pinned {
                 None if elsewhere => Err("this ask recorded no execution provider, so nothing ran. Send the command again.".into()),
-                pinned => Ok(pinned),
+                None => Ok(None),
+                Some(submission) => {
+                    let mode = super::remote_run::RemoteRequestMode::recorded(&rows, kernel.timeouts().shell_command_max)?;
+                    Ok(Some((submission, mode)))
+                }
             }
         })
     };
@@ -1102,12 +1106,12 @@ async fn act_on_executable_answer(
         });
     }
     let outcome = match (&remote, &kaish) {
-        (Ok(Some(submission)), _) => {
+        (Ok(Some((submission, mode))), _) => {
             if let Some(ready) = job_ready {
                 let _ = ready.send(());
             }
             super::remote_run::run_approved(
-                kernel, &receipt, submission, source, ask.stdin.clone(), read_only, run_cancel.clone(),
+                kernel, &receipt, submission, source, ask.stdin.clone(), read_only, *mode, run_cancel.clone(),
             )
             .await
         }
