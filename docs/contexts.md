@@ -119,6 +119,30 @@ Without a baseline, returns current rows immediately. Default `--min-change` is
 `fill:N`, or `any`. Pass `--since '<cursor>'` (in-memory, scoped to caller and
 targets; take a fresh baseline after restart). Use `--json | jq` to select fields.
 
+## Control lists
+
+A context's control list names the control vectors it sends with each turn on a
+`council` backend:
+
+`kj context control add 'blake3:<64 hex digits>' --op 'add' --strength 1`
+
+Each item is a vector's full content id, an op (`add`, `ablate`, or `clamp`), a
+finite strength, and optionally one `--layer '<layer>=<weight>'` flag per layer.
+The weight multiplies the strength. An item without `--layer` acts on every
+layer of the vector. Items are sent in list order. `list` shows each position,
+counted from 0; `rm '<position>'` removes one item and `clear` removes them all.
+`add`, `rm`, and `clear` require the Operator capability. A change applies at the
+next turn. `kj context info` also shows the list.
+
+Forks, rotations, and a managed actor's next context copy the list.
+
+A turn with a non-empty list fails unless its backend is a `council` backend
+whose served model declares `control_vectors`. It also fails if the list cannot
+be read. It is never sent without the list.
+
+Kaijutsu stores the content id, not the vector. The vector must already be on
+the council server, and `add` does not check that it is there.
+
 ## Orchestration and peers
 
 ```sh
