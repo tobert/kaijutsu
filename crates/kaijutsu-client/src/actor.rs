@@ -35,6 +35,7 @@ use crate::constants::{
 /// cannot keep up rather than dropping events behind its back.
 const CONTEXT_FEED_QUEUE: usize = 256;
 
+use crate::context_feed::{ContextMirror, FeedEvent, HydrateError};
 use crate::rpc::{
     ContextInfo, EditorKeysReply, EditorState, Identity, InputState,
     PeerInfo, PingReply,
@@ -324,6 +325,24 @@ impl Registration {
 enum InternalMsg {
     /// A `join_context` call returned successfully — update cached context.
     JoinedContext(ContextId),
+    ContextHydrated {
+        context_id: ContextId,
+        sender: mpsc::Sender<FeedEvent>,
+        result: Result<(ContextMirror, mpsc::Receiver<FeedEvent>), HydrateError>,
+    },
+}
+
+struct ContextBootstrap {
+    sender: mpsc::Sender<FeedEvent>,
+    reply: oneshot::Sender<Result<ContextMirror, HydrateError>>,
+    _cancel_on_drop: oneshot::Sender<()>,
+}
+
+impl ContextBootstrap {
+    fn cancel(self) {
+        let error = CallError::Rpc("context subscription canceled before hydration completed".into());
+        let _ = self.reply.send(Err(HydrateError::Subscribe(error)));
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -362,6 +381,11 @@ enum RpcCommand {
     UnsubscribeContext {
         context_id: ContextId,
         reply: oneshot::Sender<Result<(), CallError>>,
+    },
+    HydrateContext {
+        context_id: ContextId,
+        sender: mpsc::Sender<FeedEvent>,
+        reply: oneshot::Sender<Result<ContextMirror, HydrateError>>,
     },
 
     // ── World-level (handled inline) ─────────────────────────────────────
@@ -452,6 +476,7 @@ impl RpcCommand {
             }
             Self::SubscribeContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::UnsubscribeContext { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::HydrateContext { reply, .. } => { let _ = reply.send(Err(HydrateError::Subscribe(err))); }
             Self::Whoami { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::JoinContext { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ResubscribeBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -827,39 +852,22 @@ impl ActorHandle {
     }
 
     /// Subscribe to a context's change feed and hydrate a fresh
-    /// [`crate::ContextMirror`] over it: subscribe first, fetch a versioned
-    /// snapshot (`BlockQuery::All`), then apply the snapshot.
-    ///
-    /// If fetching or applying the snapshot fails after subscribing, this
-    /// calls [`Self::unsubscribe_context`] so no orphaned feed intent stays in
-    /// the actor's reconnect table.
+    /// [`crate::ContextMirror`] over it. Unlike recording subscription intent,
+    /// this waits for the server to acknowledge the subscription before fetching
+    /// a versioned snapshot on the same connection.
     pub async fn hydrate_context(
         &self,
         context_id: ContextId,
-    ) -> Result<
-        (
-            crate::context_feed::ContextMirror,
-            mpsc::Receiver<crate::context_feed::FeedEvent>,
-        ),
-        crate::context_feed::HydrateError,
-    > {
-        let rx = self
-            .subscribe_context(context_id)
-            .await
-            .map_err(crate::context_feed::HydrateError::Subscribe)?;
-        let (blocks, version) = match self.fetch_context_snapshot(context_id).await {
-            Ok(snap) => snap,
-            Err(e) => {
-                self.unsubscribe_context(context_id);
-                return Err(crate::context_feed::HydrateError::Snapshot(e));
-            }
+    ) -> Result<(ContextMirror, mpsc::Receiver<FeedEvent>), HydrateError> {
+        let (sender, receiver) = mpsc::channel(CONTEXT_FEED_QUEUE);
+        let (reply, answer) = oneshot::channel();
+        let cmd = ChannelCmd {
+            command: RpcCommand::HydrateContext { context_id, sender, reply },
+            span: tracing::Span::current(),
         };
-        let mut mirror = crate::context_feed::ContextMirror::new(context_id);
-        if let Err(e) = mirror.apply_snapshot(blocks, version) {
-            self.unsubscribe_context(context_id);
-            return Err(crate::context_feed::HydrateError::Mirror(e));
-        }
-        Ok((mirror, rx))
+        self.tx.send(cmd).await.map_err(|_| HydrateError::Subscribe(CallError::Shutdown))?;
+        let mirror = answer.await.map_err(|_| HydrateError::Subscribe(CallError::Shutdown))??;
+        Ok((mirror, receiver))
     }
 
     /// Fetch a versioned full snapshot for `context_id` (used for initial
@@ -1695,6 +1703,8 @@ struct RpcActor {
     /// Context change feeds by context. Intent persists across reconnects so
     /// consumers keep their receiver while wire observers are rebuilt.
     context_feeds: HashMap<ContextId, mpsc::Sender<crate::context_feed::FeedEvent>>,
+    /// Bootstraps do not replay: until the snapshot lands, they belong to one link.
+    context_bootstraps: HashMap<ContextId, ContextBootstrap>,
 
     /// Owned during `Connected`. Replaced atomically on successful handshake.
     connection: Option<Link>,
@@ -1737,7 +1747,7 @@ async fn pump_context_feed(
     sender: mpsc::Sender<crate::context_feed::FeedEvent>,
     announce_resubscribe: bool,
     sub_result: Result<Result<(), crate::RpcError>, tokio::time::error::Elapsed>,
-    mut rx: mpsc::Receiver<crate::context_feed::FeedEvent>,
+    rx: mpsc::Receiver<crate::context_feed::FeedEvent>,
 ) {
     match sub_result {
         Ok(Ok(())) => log::debug!("Subscribed to the change feed for {context_id}"),
@@ -1774,7 +1784,14 @@ async fn pump_context_feed(
     // than one because the observer is rebuilt on every reconnect while the
     // consumer's receiver has to survive; the pump ends when either side
     // goes away.
-    while let Some(event) = rx.recv().await {
+    forward_context_feed(sender, rx).await;
+}
+
+async fn forward_context_feed(sender: mpsc::Sender<FeedEvent>, mut rx: mpsc::Receiver<FeedEvent>) {
+    while let Some(event) = tokio::select! {
+        _ = sender.closed() => None,
+        event = rx.recv() => event,
+    } {
         if sender.send(event).await.is_err() {
             break;
         }
@@ -1846,6 +1863,7 @@ impl RpcActor {
             ledger_tx,
             clock,
             context_feeds: HashMap::new(),
+            context_bootstraps: HashMap::new(),
             connection: None,
             ping_task: None,
             connecting_task: None,
@@ -2029,6 +2047,7 @@ impl RpcActor {
             cause: cause.clone(),
             attempt,
         };
+        self.cancel_context_bootstraps();
         // Abort and drop the live connection immediately so in-flight command
         // tasks holding client clones cannot pin the SSH socket open.
         if let Some(link) = self.connection.take() {
@@ -2150,6 +2169,7 @@ impl RpcActor {
                 sender,
                 reply,
             } => {
+                self.cancel_context_bootstrap(context_id);
                 self.context_feeds.insert(context_id, sender);
                 let _ = reply.send(Ok(()));
                 return;
@@ -2254,9 +2274,13 @@ impl RpcActor {
                 // starts at the next Connected edge. Re-subscribing an already
                 // followed context replaces its sender rather than stacking a
                 // second pump onto the same feed.
+                self.cancel_context_bootstrap(context_id);
                 self.context_feeds.insert(context_id, sender.clone());
                 self.issue_context_feed(context_id, sender, false);
                 let _ = reply.send(Ok(()));
+            }
+            RpcCommand::HydrateContext { context_id, sender, reply } => {
+                self.start_context_bootstrap(context_id, sender, reply, &link, close_tx, span);
             }
             RpcCommand::UnsubscribeContext { context_id, reply } => {
                 self.unsubscribe_context_feed(context_id);
@@ -2365,6 +2389,76 @@ impl RpcActor {
                 }
                 self.broadcast_state();
             }
+            InternalMsg::ContextHydrated { context_id, sender, result } => {
+                if !self.context_bootstraps.get(&context_id).is_some_and(|pending| pending.sender.same_channel(&sender)) {
+                    return;
+                }
+                let pending = self.context_bootstraps.remove(&context_id).expect("matching bootstrap");
+                match result {
+                    Ok((mirror, observer_rx)) => {
+                        if pending.reply.send(Ok(mirror)).is_ok() && !sender.is_closed() {
+                            self.context_feeds.insert(context_id, sender.clone());
+                            tokio::task::spawn_local(forward_context_feed(sender, observer_rx));
+                        }
+                    }
+                    Err(error) => { let _ = pending.reply.send(Err(error)); }
+                }
+            }
+        }
+    }
+
+    fn start_context_bootstrap(
+        &mut self,
+        context_id: ContextId,
+        sender: mpsc::Sender<FeedEvent>,
+        reply: oneshot::Sender<Result<ContextMirror, HydrateError>>,
+        link: &Link,
+        close_tx: mpsc::Sender<CloseCause>,
+        span: tracing::Span,
+    ) {
+        let Some(kernel) = link.ui_kernel().cloned() else {
+            let _ = reply.send(Err(HydrateError::Subscribe(wrong_subsystem())));
+            return;
+        };
+        if sender.is_closed() {
+            return;
+        }
+        self.cancel_context_bootstrap(context_id);
+        let (cancel, canceled) = oneshot::channel();
+        self.context_bootstraps.insert(context_id, ContextBootstrap {
+            sender: sender.clone(), reply, _cancel_on_drop: cancel,
+        });
+        let internal_tx = self.internal_tx.clone();
+        tokio::task::spawn_local(async move {
+            let bootstrap = async {
+                let (observer, observer_rx) = crate::context_feed::context_feed_channel(CONTEXT_FEED_QUEUE);
+                run_rpc_call_with_deadline(kernel.subscribe_context(context_id, observer), &close_tx, SUBSCRIBE_TIMEOUT)
+                    .await.map_err(HydrateError::Subscribe)?;
+                let (blocks, version) = run_rpc_call(kernel.get_blocks_versioned(context_id, &BlockQuery::All), &close_tx)
+                    .await.map_err(HydrateError::Snapshot)?;
+                let mut mirror = ContextMirror::new(context_id);
+                mirror.apply_snapshot(blocks, version)?;
+                Ok((mirror, observer_rx))
+            };
+            let result = tokio::select! {
+                biased;
+                _ = canceled => return,
+                _ = sender.closed() => Err(HydrateError::Subscribe(CallError::Shutdown)),
+                result = bootstrap => result,
+            };
+            let _ = internal_tx.send(InternalMsg::ContextHydrated { context_id, sender, result });
+        }.instrument(span));
+    }
+
+    fn cancel_context_bootstrap(&mut self, context_id: ContextId) {
+        if let Some(pending) = self.context_bootstraps.remove(&context_id) {
+            pending.cancel();
+        }
+    }
+
+    fn cancel_context_bootstraps(&mut self) {
+        for (_, pending) in self.context_bootstraps.drain() {
+            pending.cancel();
         }
     }
 
@@ -2411,16 +2505,10 @@ impl RpcActor {
 
     /// Drop one context's feed intent (`RpcCommand::UnsubscribeContext`).
     ///
-    /// This is the only place `context_feeds` loses an entry. Nothing else
-    /// writes the map after this runs for `context_id`: `issue_context_feed`
-    /// never touches `context_feeds` (it only holds the `Sender` its caller
-    /// handed it), and `resubscribe_context_feeds` only reads it — so a task
-    /// that `issue_context_feed` spawned before this call cannot race the
-    /// removal back open. Such a task keeps pumping its own clone of the
-    /// sender until the consumer drops the matching receiver, at which point
-    /// its `sender.send` fails and it exits on its own, dropping the
-    /// observer capability the way any released feed does.
+    /// Remove an in-flight bootstrap too, so a late result cannot install
+    /// it again. An existing pump stops when its consumer drops the receiver.
     fn unsubscribe_context_feed(&mut self, context_id: ContextId) {
+        self.cancel_context_bootstrap(context_id);
         self.context_feeds.remove(&context_id);
     }
 
@@ -2508,8 +2596,9 @@ impl RpcActor {
         }
     }
 
-    /// Cancel any running ping/handshake tasks. Used during shutdown.
+    /// Cancel work bound to a transport being discarded.
     fn abort_background_tasks(&mut self) {
+        self.cancel_context_bootstraps();
         if let Some(t) = self.ping_task.take() {
             t.abort();
         }
@@ -3973,6 +4062,91 @@ mod tests {
         let mut actor = test_actor();
         actor.connection = Some(Link::Ui { client, kernel });
         (actor, far)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hydrate_waits_for_the_server_subscription_before_fetching_a_snapshot() {
+        use crate::context_feed::HydrateError;
+        use crate::ui_capnp::ui_kernel;
+        use std::{cell::Cell, rc::Rc};
+
+        #[derive(Default)]
+        struct BootstrapState {
+            acknowledged: Cell<bool>,
+            snapshots: Cell<usize>,
+            snapshots_before_ack: Cell<usize>,
+        }
+
+        struct BootstrapKernel {
+            state: Rc<BootstrapState>,
+            refuse_subscribe: bool,
+        }
+
+        impl ui_kernel::Server for BootstrapKernel {
+            async fn subscribe_context(
+                self: Rc<Self>, _: ui_kernel::SubscribeContextParams, _: ui_kernel::SubscribeContextResults,
+            ) -> capnp::Result<()> {
+                // Paused time advances only when the actor and its runnable
+                // tasks are idle, so an early snapshot can reach the kernel.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if self.refuse_subscribe {
+                    return Err(capnp::Error::failed("test subscription refused".into()));
+                }
+                self.state.acknowledged.set(true);
+                Ok(())
+            }
+
+            async fn get_blocks(
+                self: Rc<Self>, _: ui_kernel::GetBlocksParams, mut results: ui_kernel::GetBlocksResults,
+            ) -> capnp::Result<()> {
+                let state = &self.state;
+                state.snapshots.set(state.snapshots.get() + 1);
+                if !state.acknowledged.get() {
+                    state.snapshots_before_ack.set(state.snapshots_before_ack.get() + 1);
+                }
+                results.get().set_version(7);
+                results.get().init_blocks(0);
+                Ok(())
+            }
+        }
+
+        tokio::task::LocalSet::new().run_until(async {
+            for refuse_subscribe in [false, true] {
+                let state = Rc::new(BootstrapState::default());
+                let kernel = BootstrapKernel { state: state.clone(), refuse_subscribe };
+                let (mut actor, _far) = connected_actor(capnp_rpc::new_client(kernel)).await;
+                let (handle, mut commands) = ActorHandle::never_answers_for_test();
+                let (close_tx, _close_rx) = mpsc::channel(1);
+                let context = ContextId::new();
+                let hydration = handle.hydrate_context(context);
+                tokio::pin!(hydration);
+                let result = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        tokio::select! {
+                            result = &mut hydration => break result,
+                            update = actor.internal_rx.recv() => {
+                                actor.apply_internal(update.expect("actor owns its internal sender"));
+                            }
+                            command = commands.0.recv() => {
+                                let ChannelCmd { command, span } = command.expect("handle still owns its command channel");
+                                actor.dispatch(command, close_tx.clone(), span);
+                            }
+                        }
+                    }
+                }).await.expect("hydration answers after the subscription RPC");
+
+                assert_eq!(state.snapshots_before_ack.get(), 0, "getBlocks ran before subscribeContext acknowledged");
+                if refuse_subscribe {
+                    assert!(matches!(result, Err(HydrateError::Subscribe(_))), "refused subscribe must fail hydration");
+                    assert_eq!(state.snapshots.get(), 0, "a refused subscription must not fetch a snapshot");
+                } else {
+                    let (mirror, _feed) = result.expect("hydration succeeds after subscribe ACK");
+                    assert_eq!(mirror.context_id(), context);
+                    assert_eq!(mirror.version(), 7);
+                    assert_eq!(state.snapshots.get(), 1);
+                }
+            }
+        }).await;
     }
 
     /// Issue one call through the handle and the actor's connected dispatch,

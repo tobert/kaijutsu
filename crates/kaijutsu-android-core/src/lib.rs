@@ -21,6 +21,7 @@ pub mod notify;
 pub mod projection;
 pub mod session;
 pub mod surface;
+mod transcript_mirror;
 
 pub use audio::{
     AudioOutputEvent, DecodedAudio, FRAME_ERROR, FRAME_FLUSH, FRAME_PLAY_PCM,

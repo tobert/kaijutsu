@@ -33,6 +33,7 @@ use crate::projection::{
     MobileTranscriptProjector, project_ask_detail, project_ask_summary, project_contexts,
 };
 use crate::surface::{IncomingSurfaceCommand, MobileSurfaceController, spawn_surface_thread};
+use crate::transcript_mirror::{MirrorPoll, TranscriptMirror};
 
 fn default_ssh_port() -> u16 {
     2222
@@ -239,7 +240,25 @@ struct TranscriptStamp {
     token: String,
     context: ContextId,
     epoch: u64,
-    version: u64,
+    unknown_media: Vec<String>,
+}
+
+struct ActiveTranscript {
+    context: ContextId,
+    epoch: u64,
+    source: TranscriptSource,
+}
+
+enum TranscriptSource {
+    Mirror(TranscriptMirror),
+    // Held-drift visibility can change without a document version bump.
+    Direct,
+}
+
+#[derive(Clone, Copy)]
+enum TranscriptRead<'a> {
+    Forced { reset_speech_baseline: bool },
+    Periodic { applied_token: Option<&'a str> },
 }
 
 struct CachedTranscript {
@@ -255,6 +274,8 @@ struct SessionInner {
     reply_trackers: HashMap<ContextId, (u64, FreshReplyTracker)>,
     cached_transcripts: HashMap<ContextId, CachedTranscript>,
     transcript_stamp: Option<TranscriptStamp>,
+    active_transcript: Option<ActiveTranscript>,
+    transcript_generation: u64,
     pending: HashMap<String, PendingSubmission>,
 }
 
@@ -266,12 +287,20 @@ impl Default for SessionInner {
             reply_trackers: HashMap::new(),
             cached_transcripts: HashMap::new(),
             transcript_stamp: None,
+            active_transcript: None,
+            transcript_generation: 0,
             pending: HashMap::new(),
         }
     }
 }
 
 impl SessionInner {
+    fn invalidate_transcript(&mut self) {
+        self.transcript_generation += 1;
+        self.transcript_stamp = None;
+        self.active_transcript = None;
+    }
+
     fn transcript_revision(&self, context: ContextId) -> u64 {
         self.cached_transcripts.get(&context).map_or(0, |cached| cached.revision)
     }
@@ -305,6 +334,8 @@ pub struct MobileSession {
     rt: tokio::runtime::Runtime,
     actor: ActorHandle,
     inner: Arc<Mutex<SessionInner>>,
+    // Serialize display operations without holding SessionInner across RPCs.
+    transcript_call: Mutex<()>,
     audio: Arc<MobileAudioController>,
     audio_task: tokio::task::JoinHandle<()>,
     surface: Arc<MobileSurfaceController>,
@@ -313,6 +344,7 @@ pub struct MobileSession {
 
 impl Drop for MobileSession {
     fn drop(&mut self) {
+        self.inner.lock().invalidate_transcript();
         self.surface.shutdown();
         self.audio.shutdown();
         self.audio_task.abort();
@@ -362,6 +394,7 @@ impl MobileSession {
             rt,
             actor,
             inner: Arc::new(Mutex::new(SessionInner::default())),
+            transcript_call: Mutex::new(()),
             audio,
             audio_task,
             surface,
@@ -387,8 +420,17 @@ impl MobileSession {
 
     /// Current connection status snapshot (non-blocking).
     pub fn connection_state(&self) -> MobileConnectionState {
-        let principal_name = self.inner.lock().me.as_ref().map(|(_, n)| n.clone());
-        match self.actor.current_status() {
+        let status = self.actor.current_status();
+        let principal_name = {
+            let mut inner = self.inner.lock();
+            if !matches!(&status, ConnectionStatus::Connected { .. })
+                || inner.active_transcript.as_ref().is_some_and(|active| active.epoch != self.actor.connection_epoch())
+            {
+                inner.invalidate_transcript();
+            }
+            inner.me.as_ref().map(|(_, n)| n.clone())
+        };
+        match status {
             ConnectionStatus::Idle => MobileConnectionState::Idle,
             ConnectionStatus::Connecting { attempt } => {
                 MobileConnectionState::Connecting { attempt }
@@ -451,11 +493,12 @@ impl MobileSession {
 
     /// Park the SSH connection cleanly when Android backgrounds the app.
     pub fn suspend(&self) -> Result<(), String> {
+        self.inner.lock().invalidate_transcript();
         self.surface.set_suspended(true);
         self.audio.push_flush();
-        self.rt
-            .block_on(self.actor.suspend())
-            .map_err(|e| e.to_string())
+        let result = self.rt.block_on(self.actor.suspend()).map_err(|e| e.to_string());
+        self.inner.lock().invalidate_transcript();
+        result
     }
 
     /// Arm or disarm live kernel audio cue monitoring (defaults to off).
@@ -932,10 +975,9 @@ impl MobileSession {
 
     /// Drop any live/wedged socket and redial immediately (network handoff).
     pub fn reconnect_now(&self) -> Result<(), String> {
+        self.inner.lock().invalidate_transcript();
         self.surface.wake_reconnect();
-        self.rt
-            .block_on(self.actor.reconnect_now())
-            .map_err(|e| e.to_string())
+        self.rt.block_on(self.actor.reconnect_now()).map_err(|e| e.to_string())
     }
 
     /// List all contexts projected for the Contexts tab and quick switcher.
@@ -964,33 +1006,18 @@ impl MobileSession {
         context_id_str: &str,
         reset_speech_baseline: bool,
     ) -> Result<MobileTranscriptSnapshot, String> {
-        self.fetch_transcript(parse_context_id(context_id_str)?, reset_speech_baseline)
+        self.read_transcript(parse_context_id(context_id_str)?, TranscriptRead::Forced { reset_speech_baseline })?
+            .ok_or_else(|| "forced refresh did not return a transcript".into())
     }
 
-    /// Poll only the applied snapshot. `None` means a live read confirmed
-    /// it is unchanged; a missing or mismatched token needs a full snapshot.
+    /// Apply the active feed and preview open text. `None` means a live read
+    /// confirmed the applied view is unchanged.
     pub fn poll_transcript(
         &self,
         context_id_str: &str,
         applied_token: Option<&str>,
     ) -> Result<Option<MobileTranscriptSnapshot>, String> {
-        let context = parse_context_id(context_id_str)?;
-        let stamp = self.inner.lock().transcript_stamp.as_ref().filter(|stamp| {
-            stamp.context == context && applied_token == Some(stamp.token.as_str())
-                && self.is_connected_at(stamp.epoch)
-        }).cloned();
-        if let Some(stamp) = stamp {
-            let version = self.rt.block_on(self.actor.get_context_version(context));
-            let mut inner = self.inner.lock();
-            if inner.transcript_stamp.as_ref() == Some(&stamp) {
-                if version.as_ref().ok() == Some(&stamp.version) && self.is_connected_at(stamp.epoch) {
-                    return Ok(None);
-                }
-                inner.transcript_stamp = None;
-            }
-            version.map_err(|e| e.to_string())?;
-        }
-        self.fetch_transcript(context, false).map(Some)
+        self.read_transcript(parse_context_id(context_id_str)?, TranscriptRead::Periodic { applied_token })
     }
 
     fn is_connected_at(&self, epoch: u64) -> bool {
@@ -998,26 +1025,81 @@ impl MobileSession {
             && self.actor.connection_epoch() == epoch
     }
 
-    fn fetch_transcript(
+    fn read_transcript(
         &self,
         context: ContextId,
-        reset_speech_baseline: bool,
-    ) -> Result<MobileTranscriptSnapshot, String> {
-        let expected_revision = {
-            let mut inner = self.inner.lock();
-            inner.transcript_stamp = None;
-            inner.transcript_revision(context)
-        };
+        read: TranscriptRead<'_>,
+    ) -> Result<Option<MobileTranscriptSnapshot>, String> {
+        let _call = self.transcript_call.try_lock()
+            .ok_or_else(|| "another transcript refresh is in flight".to_string())?;
         let epoch = self.actor.connection_epoch();
-        let (blocks, version) = self.rt
-            .block_on(self.actor.get_blocks_versioned(context, BlockQuery::All))
-            .map_err(|e| e.to_string())?;
+        let (generation, expected_revision, active, stamp) = {
+            let mut inner = self.inner.lock();
+            let active = inner.active_transcript.take().filter(|active| {
+                active.context == context && active.epoch == epoch && self.is_connected_at(epoch)
+            });
+            (inner.transcript_generation, inner.transcript_revision(context), active, inner.transcript_stamp.take())
+        };
+        // Dropping a mirror closes its receiver. Avoid unsubscribe-by-ID: a
+        // delayed teardown must not remove a replacement on the same context.
+        if !self.is_connected_at(epoch) {
+            return Err("not connected for transcript refresh".into());
+        }
+        let mut reset_speech_baseline = matches!(read, TranscriptRead::Forced { reset_speech_baseline: true });
+        let (blocks, version, source) = match (active.map(|active| active.source), read) {
+            (None, _) => {
+                reset_speech_baseline = true;
+                self.attach_transcript(context)?
+            }
+            (Some(TranscriptSource::Direct), _) => {
+                let (blocks, version) = self.fetch_transcript_blocks(context)?;
+                (blocks, version, Some(TranscriptSource::Direct))
+            }
+            (Some(TranscriptSource::Mirror(mut mirror)), TranscriptRead::Forced { .. }) => {
+                let (blocks, version) = self.fetch_transcript_blocks(context)?;
+                let source = if blocks.iter().any(held_drift_candidate) {
+                    Some(TranscriptSource::Direct)
+                } else if mirror.rebase(blocks.clone(), version).is_ok() {
+                    Some(TranscriptSource::Mirror(mirror))
+                } else {
+                    // A rollback or broken receiver cannot rebase onto old
+                    // queued events. The keyframe is still valid for this call.
+                    None
+                };
+                (blocks, version, source)
+            }
+            (Some(TranscriptSource::Mirror(mut mirror)), TranscriptRead::Periodic { applied_token }) => {
+                let result = self.rt.block_on(mirror.poll(&self.actor))?;
+                if mirror.requires_authorized_snapshot() {
+                    let (blocks, version) = self.fetch_transcript_blocks(context)?;
+                    (blocks, version, Some(TranscriptSource::Direct))
+                } else if result == MirrorPoll::Rehydrate {
+                    drop(mirror);
+                    reset_speech_baseline = true;
+                    self.attach_transcript(context)?
+                } else {
+                    if result == MirrorPoll::Unchanged
+                        && let Some(stamp) = stamp
+                        && stamp.context == context && stamp.epoch == epoch
+                        && applied_token == Some(stamp.token.as_str())
+                        && !stamp.unknown_media.iter().any(|hash| self.audio.is_known_audio_hash(hash))
+                    {
+                        let mut inner = self.inner.lock();
+                        self.check_transcript_read(&inner, context, generation, expected_revision, epoch)?;
+                        inner.transcript_stamp = Some(stamp);
+                        inner.active_transcript = Some(ActiveTranscript { context, epoch, source: TranscriptSource::Mirror(mirror) });
+                        return Ok(None);
+                    }
+                    (mirror.blocks().to_vec(), mirror.version(), Some(TranscriptSource::Mirror(mirror)))
+                }
+            }
+        };
 
         let mut inner = self.inner.lock();
-        if !self.is_connected_at(epoch) {
-            return Err("connection changed during transcript refresh".into());
-        }
+        self.check_transcript_read(&inner, context, generation, expected_revision, epoch)?;
+        let mirrored = matches!(&source, Some(TranscriptSource::Mirror(_)));
         let recovered = inner.commit_transcript(context, expected_revision, epoch, version, blocks)?;
+        inner.active_transcript = source.map(|source| ActiveTranscript { context, epoch, source });
         let SessionInner { cached_transcripts, reply_trackers, projectors, transcript_stamp, .. } = &mut *inner;
         let blocks = &cached_transcripts[&context].blocks;
         let (reply_epoch, tracker) = reply_trackers.entry(context).or_default();
@@ -1032,22 +1114,49 @@ impl MobileSession {
         };
 
         let is_audio_hash = |hash: &str| self.audio.is_known_audio_hash(hash);
-        // Check before projection: an unknown media hash could become known
-        // while rendering. A known audio hash stays known for this session.
-        let stable = transcript_version_covers_view(blocks, is_audio_hash);
+        // Capture unknown hashes before projection. If local CAS fills during
+        // projection, checking them on the next poll is still safe.
+        let unknown_media = if mirrored { unknown_media_hashes(blocks, is_audio_hash) } else { Vec::new() };
         let projected = projectors.entry(context).or_default()
             .project_with_audio_classifier(context, blocks, is_audio_hash);
-        let refresh_token = stable.then(|| Uuid::now_v7().to_string());
+        let refresh_token = mirrored.then(|| Uuid::now_v7().to_string());
         *transcript_stamp = refresh_token.as_ref().map(|token| TranscriptStamp {
-            token: token.clone(), context, epoch, version,
+            token: token.clone(), context, epoch, unknown_media,
         });
 
-        Ok(MobileTranscriptSnapshot {
+        Ok(Some(MobileTranscriptSnapshot {
             context_id: context.to_string(),
             blocks: projected,
             fresh_public_replies,
             refresh_token,
-        })
+        }))
+    }
+
+    fn check_transcript_read(
+        &self, inner: &SessionInner, context: ContextId, generation: u64,
+        expected_revision: u64, epoch: u64,
+    ) -> Result<(), String> {
+        if generation != inner.transcript_generation || !self.is_connected_at(epoch) {
+            return Err("connection changed during transcript refresh".into());
+        }
+        if inner.transcript_revision(context) != expected_revision {
+            return Err("another transcript snapshot already arrived".into());
+        }
+        Ok(())
+    }
+
+    fn fetch_transcript_blocks(&self, context: ContextId) -> Result<(Vec<BlockSnapshot>, u64), String> {
+        self.rt.block_on(self.actor.get_blocks_versioned(context, BlockQuery::All)).map_err(|e| e.to_string())
+    }
+
+    fn attach_transcript(&self, context: ContextId) -> Result<(Vec<BlockSnapshot>, u64, Option<TranscriptSource>), String> {
+        let mirror = self.rt.block_on(TranscriptMirror::attach(&self.actor, context))?;
+        let blocks = mirror.blocks().to_vec();
+        let version = mirror.version();
+        // Attach has just fetched an authorized keyframe, even when we must
+        // avoid using this receiver for subsequent held-drift contents.
+        let source = if mirror.requires_authorized_snapshot() { TranscriptSource::Direct } else { TranscriptSource::Mirror(mirror) };
+        Ok((blocks, version, Some(source)))
     }
 
     /// Toggle local fold state on one block and return the re-projected transcript.
@@ -1457,17 +1566,18 @@ impl MobileSession {
     }
 }
 
-fn transcript_version_covers_view(blocks: &[BlockSnapshot], is_audio_hash: impl Fn(&str) -> bool) -> bool {
-    !blocks.iter().any(|block| {
-        // Running model text can grow without a document version bump.
-        (block.role == Role::Model && matches!(block.status, Status::Running | Status::Waiting))
-            // The server rechecks held-drift body visibility on every snapshot.
-            || (block.kind == BlockKind::Drift && (block.is_held_drift() || block.excluded))
-            // Visible raw media can change classification as local CAS fills.
-            || (block.status != Status::Draft && !block.excluded && block.content_type == ContentType::Media
-                && kaijutsu_cas::ContentHash::from_str_checked(block.content.trim()).is_ok()
-                && !is_audio_hash(block.content.trim()))
-    })
+fn held_drift_candidate(block: &BlockSnapshot) -> bool {
+    block.kind == BlockKind::Drift && (block.is_held_drift() || block.excluded)
+}
+
+fn unknown_media_hashes(blocks: &[BlockSnapshot], is_audio_hash: impl Fn(&str) -> bool) -> Vec<String> {
+    blocks.iter().filter(|block| {
+        block.status != Status::Draft && !block.excluded && block.content_type == ContentType::Media
+    }).filter_map(|block| {
+        let hash = block.content.trim();
+        (kaijutsu_cas::ContentHash::from_str_checked(hash).is_ok() && !is_audio_hash(hash))
+            .then(|| hash.to_string())
+    }).collect()
 }
 
 fn parse_context_id(s: &str) -> Result<ContextId, String> {
@@ -1542,7 +1652,7 @@ mod tests {
             // commit guard used by pre-send reads of the shared cache.
             let recovered = inner.commit_transcript(context, observed, 1, accepted, blocks("Accepted.")).unwrap();
             assert_eq!(recovered, accepted < 10);
-            let stamp = TranscriptStamp { token: "accepted".into(), context, epoch: 1, version: accepted };
+            let stamp = TranscriptStamp { token: "accepted".into(), context, epoch: 1, unknown_media: Vec::new() };
             inner.transcript_stamp = Some(stamp.clone());
             assert!(inner.commit_transcript(context, observed, 1, delayed, blocks("Delayed.")).is_err());
             let cached = &inner.cached_transcripts[&context];
@@ -1553,7 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_and_ordinary_drift_do_not_prevent_a_version_check() {
+    fn only_held_or_excluded_drifts_need_direct_authorized_reads() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
         let drift = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Drift)
             .status(Status::Done).build();
@@ -1561,25 +1671,25 @@ mod tests {
             .status(Status::Draft).build();
         let chart = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
             .content_type(ContentType::Abc).build();
-        assert!(transcript_version_covers_view(&[drift.clone(), draft, chart], |_| false));
+        assert!(![drift.clone(), draft, chart].iter().any(held_drift_candidate));
 
         let mut held = drift.clone();
         held.status = Status::Pending;
-        assert!(!transcript_version_covers_view(&[held], |_| false));
+        assert!(held_drift_candidate(&held));
         let mut excluded = drift;
         excluded.excluded = true;
-        assert!(!transcript_version_covers_view(&[excluded], |_| false));
+        assert!(held_drift_candidate(&excluded));
     }
 
     #[test]
-    fn raw_media_needs_a_snapshot_until_its_audio_classification_is_stable() {
+    fn unknown_media_is_tracked_until_local_audio_classification_is_known() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
         let media = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
             .content_type(ContentType::Media)
             .content(kaijutsu_cas::ContentHash::from_data(b"fixture").to_string())
             .build();
-        assert!(!transcript_version_covers_view(std::slice::from_ref(&media), |_| false));
-        assert!(transcript_version_covers_view(&[media], |_| true));
+        assert_eq!(unknown_media_hashes(std::slice::from_ref(&media), |_| false), vec![media.content.clone()]);
+        assert!(unknown_media_hashes(&[media], |_| true).is_empty());
     }
 
     #[test]
