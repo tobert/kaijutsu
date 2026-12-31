@@ -52,3 +52,9 @@ kaijutsu-kernel.workspace = true
 kaijutsu-server.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+# RPC handlers run on their own threads. Isolate the process-wide method
+# counter so it cannot observe or interfere with other integration tests.
+[[test]]
+name = "mobile_idle_rpc"
+path = "tests/mobile_idle_rpc.rs"

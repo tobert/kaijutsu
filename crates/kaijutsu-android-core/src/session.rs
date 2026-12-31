@@ -14,8 +14,8 @@ use kaijutsu_client::{
     spawn_actor_thread,
 };
 use kaijutsu_types::{
-    AskFilter, AskVerdict, BlockId, BlockKind, BlockQuery, BlockSnapshot, ContextId, PrincipalId,
-    Remember, RememberScope, Role, SurfaceCommandReply, SurfaceState,
+    AskFilter, AskVerdict, BlockId, BlockKind, BlockQuery, BlockSnapshot, ContentType, ContextId,
+    PrincipalId, Remember, RememberScope, Role, Status, SurfaceCommandReply, SurfaceState,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,9 @@ pub struct MobileTranscriptSnapshot {
     /// Fresh settled public assistant replies (`(block_id, text)`) that arrived
     /// since the previous snapshot and have never been spoken.
     pub fresh_public_replies: Vec<FreshReply>,
+    /// Echo only after applying this snapshot to the current view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,12 +234,27 @@ struct PendingSubmission {
     author: Option<PrincipalId>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TranscriptStamp {
+    token: String,
+    context: ContextId,
+    epoch: u64,
+    version: u64,
+}
+
+struct CachedTranscript {
+    epoch: u64,
+    version: u64,
+    revision: u64,
+    blocks: Vec<BlockSnapshot>,
+}
+
 struct SessionInner {
     me: Option<(PrincipalId, String)>,
     projectors: HashMap<ContextId, MobileTranscriptProjector>,
-    reply_trackers: HashMap<ContextId, FreshReplyTracker>,
-    cached_blocks: HashMap<ContextId, Vec<BlockSnapshot>>,
-    cached_versions: HashMap<ContextId, u64>,
+    reply_trackers: HashMap<ContextId, (u64, FreshReplyTracker)>,
+    cached_transcripts: HashMap<ContextId, CachedTranscript>,
+    transcript_stamp: Option<TranscriptStamp>,
     pending: HashMap<String, PendingSubmission>,
 }
 
@@ -246,10 +264,39 @@ impl Default for SessionInner {
             me: None,
             projectors: HashMap::new(),
             reply_trackers: HashMap::new(),
-            cached_blocks: HashMap::new(),
-            cached_versions: HashMap::new(),
+            cached_transcripts: HashMap::new(),
+            transcript_stamp: None,
             pending: HashMap::new(),
         }
+    }
+}
+
+impl SessionInner {
+    fn transcript_revision(&self, context: ContextId) -> u64 {
+        self.cached_transcripts.get(&context).map_or(0, |cached| cached.revision)
+    }
+
+    /// Commit against the cache revision observed before the RPC. A server
+    /// version can go backwards; it cannot order competing client reads.
+    fn commit_transcript(
+        &mut self,
+        context: ContextId,
+        expected_revision: u64,
+        epoch: u64,
+        version: u64,
+        blocks: Vec<BlockSnapshot>,
+    ) -> Result<bool, String> {
+        if self.transcript_revision(context) != expected_revision {
+            return Err("another transcript snapshot already arrived".into());
+        }
+        let recovered = self.cached_transcripts.get(&context).is_some_and(|cached| {
+            cached.epoch == epoch && version < cached.version
+        });
+        self.cached_transcripts.insert(context, CachedTranscript {
+            epoch, version, revision: expected_revision + 1, blocks,
+        });
+        self.transcript_stamp = None;
+        Ok(recovered)
     }
 }
 
@@ -917,58 +964,89 @@ impl MobileSession {
         context_id_str: &str,
         reset_speech_baseline: bool,
     ) -> Result<MobileTranscriptSnapshot, String> {
-        let context_id = parse_context_id(context_id_str)?;
-        let (blocks, version) = self
-            .rt
-            .block_on(self.actor.get_blocks_versioned(context_id, BlockQuery::All))
+        self.fetch_transcript(parse_context_id(context_id_str)?, reset_speech_baseline)
+    }
+
+    /// Poll only the applied snapshot. `None` means a live read confirmed
+    /// it is unchanged; a missing or mismatched token needs a full snapshot.
+    pub fn poll_transcript(
+        &self,
+        context_id_str: &str,
+        applied_token: Option<&str>,
+    ) -> Result<Option<MobileTranscriptSnapshot>, String> {
+        let context = parse_context_id(context_id_str)?;
+        let stamp = self.inner.lock().transcript_stamp.as_ref().filter(|stamp| {
+            stamp.context == context && applied_token == Some(stamp.token.as_str())
+                && self.is_connected_at(stamp.epoch)
+        }).cloned();
+        if let Some(stamp) = stamp {
+            let version = self.rt.block_on(self.actor.get_context_version(context));
+            let mut inner = self.inner.lock();
+            if inner.transcript_stamp.as_ref() == Some(&stamp) {
+                if version.as_ref().ok() == Some(&stamp.version) && self.is_connected_at(stamp.epoch) {
+                    return Ok(None);
+                }
+                inner.transcript_stamp = None;
+            }
+            version.map_err(|e| e.to_string())?;
+        }
+        self.fetch_transcript(context, false).map(Some)
+    }
+
+    fn is_connected_at(&self, epoch: u64) -> bool {
+        matches!(self.actor.current_status(), ConnectionStatus::Connected { .. })
+            && self.actor.connection_epoch() == epoch
+    }
+
+    fn fetch_transcript(
+        &self,
+        context: ContextId,
+        reset_speech_baseline: bool,
+    ) -> Result<MobileTranscriptSnapshot, String> {
+        let expected_revision = {
+            let mut inner = self.inner.lock();
+            inner.transcript_stamp = None;
+            inner.transcript_revision(context)
+        };
+        let epoch = self.actor.connection_epoch();
+        let (blocks, version) = self.rt
+            .block_on(self.actor.get_blocks_versioned(context, BlockQuery::All))
             .map_err(|e| e.to_string())?;
 
-        let audio_ctrl = &self.audio;
         let mut inner = self.inner.lock();
-        if let Some(&prev_ver) = inner.cached_versions.get(&context_id)
-            && version < prev_ver
-            && let Some(newer_blocks) = inner.cached_blocks.get(&context_id).cloned()
-        {
-            let projected = inner
-                .projectors
-                .entry(context_id)
-                .or_default()
-                .project_with_audio_classifier(context_id, &newer_blocks, |h| {
-                    audio_ctrl.is_known_audio_hash(h)
-                });
-            return Ok(MobileTranscriptSnapshot {
-                context_id: context_id.to_string(),
-                blocks: projected,
-                fresh_public_replies: Vec::new(),
-            });
+        if !self.is_connected_at(epoch) {
+            return Err("connection changed during transcript refresh".into());
         }
-        inner.cached_versions.insert(context_id, version);
-
-        let tracker = inner.reply_trackers.entry(context_id).or_default();
-        let fresh_public_replies = if reset_speech_baseline || !tracker.is_hydrated() {
-            tracker.seed_baseline(&blocks);
+        let recovered = inner.commit_transcript(context, expected_revision, epoch, version, blocks)?;
+        let SessionInner { cached_transcripts, reply_trackers, projectors, transcript_stamp, .. } = &mut *inner;
+        let blocks = &cached_transcripts[&context].blocks;
+        let (reply_epoch, tracker) = reply_trackers.entry(context).or_default();
+        let fresh_public_replies = if recovered || reset_speech_baseline || *reply_epoch != epoch || !tracker.is_hydrated() {
+            tracker.seed_baseline(blocks);
+            *reply_epoch = epoch;
             Vec::new()
         } else {
-            tracker
-                .drain_fresh_replies(&blocks)
-                .into_iter()
+            tracker.drain_fresh_replies(blocks).into_iter()
                 .map(|(block_id, text)| FreshReply { block_id, text })
                 .collect()
         };
 
-        let projected = inner
-            .projectors
-            .entry(context_id)
-            .or_default()
-            .project_with_audio_classifier(context_id, &blocks, |h| {
-                audio_ctrl.is_known_audio_hash(h)
-            });
-        inner.cached_blocks.insert(context_id, blocks);
+        let is_audio_hash = |hash: &str| self.audio.is_known_audio_hash(hash);
+        // Check before projection: an unknown media hash could become known
+        // while rendering. A known audio hash stays known for this session.
+        let stable = transcript_version_covers_view(blocks, is_audio_hash);
+        let projected = projectors.entry(context).or_default()
+            .project_with_audio_classifier(context, blocks, is_audio_hash);
+        let refresh_token = stable.then(|| Uuid::now_v7().to_string());
+        *transcript_stamp = refresh_token.as_ref().map(|token| TranscriptStamp {
+            token: token.clone(), context, epoch, version,
+        });
 
         Ok(MobileTranscriptSnapshot {
-            context_id: context_id.to_string(),
+            context_id: context.to_string(),
             blocks: projected,
             fresh_public_replies,
+            refresh_token,
         })
     }
 
@@ -982,11 +1060,10 @@ impl MobileSession {
         let block_id = BlockId::from_key(block_key)
             .ok_or_else(|| format!("invalid block id: {block_key}"))?;
         let mut inner = self.inner.lock();
-        let blocks = inner
-            .cached_blocks
-            .get(&context_id)
-            .cloned()
-            .ok_or_else(|| "transcript not loaded for context".to_string())?;
+        let blocks = inner.cached_transcripts.get(&context_id)
+            .filter(|cached| cached.epoch == self.actor.connection_epoch())
+            .map(|cached| cached.blocks.clone())
+            .ok_or_else(|| "transcript not loaded on the current connection".to_string())?;
         let projector = inner.projectors.entry(context_id).or_default();
         projector.toggle_fold(block_id, &blocks);
         Ok(projector.project_with_audio_classifier(context_id, &blocks, |h| {
@@ -1035,6 +1112,12 @@ impl MobileSession {
         // Capture a fresh baseline right before sending so reconciliation does
         // not falsely match an earlier identical message (e.g. "ok").
         let my_principal = self.ensure_principal();
+        let expected_revision = {
+            let mut inner = self.inner.lock();
+            inner.transcript_stamp = None;
+            inner.transcript_revision(context_id)
+        };
+        let epoch = self.actor.connection_epoch();
         let (baseline_block_ids, baseline_known) = match self
             .rt
             .block_on(self.actor.get_blocks_versioned(context_id, BlockQuery::All))
@@ -1042,20 +1125,21 @@ impl MobileSession {
             Ok((bs, version)) => {
                 let ids = bs.iter().map(|b| b.id).collect();
                 let mut inner = self.inner.lock();
-                if inner
-                    .cached_versions
-                    .get(&context_id)
-                    .is_none_or(|&prev| version >= prev)
+                if self.is_connected_at(epoch)
+                    && inner.cached_transcripts.get(&context_id).is_none_or(|cached| {
+                        cached.epoch != epoch || version >= cached.version
+                    })
                 {
-                    inner.cached_versions.insert(context_id, version);
-                    inner.cached_blocks.insert(context_id, bs);
+                    // The IDs are still this send's baseline even when another
+                    // read has already committed and owns the shared cache.
+                    let _ = inner.commit_transcript(context_id, expected_revision, epoch, version, bs);
                 }
                 (ids, true)
             }
             Err(_) => {
                 let inner = self.inner.lock();
-                match inner.cached_blocks.get(&context_id) {
-                    Some(bs) => (bs.iter().map(|b| b.id).collect(), true),
+                match inner.cached_transcripts.get(&context_id) {
+                    Some(cached) => (cached.blocks.iter().map(|b| b.id).collect(), true),
                     None => (HashSet::new(), false),
                 }
             }
@@ -1165,6 +1249,9 @@ impl MobileSession {
 
     /// List open asks from the live ledger watch, or full history via RPC.
     pub fn list_asks(&self, include_history: bool) -> Result<Vec<MobileAskRow>, String> {
+        if !include_history && self.actor.ledger().borrow().open.is_empty() {
+            return Ok(Vec::new());
+        }
         let me = self.ensure_principal();
         let contexts = self
             .rt
@@ -1370,6 +1457,19 @@ impl MobileSession {
     }
 }
 
+fn transcript_version_covers_view(blocks: &[BlockSnapshot], is_audio_hash: impl Fn(&str) -> bool) -> bool {
+    !blocks.iter().any(|block| {
+        // Running model text can grow without a document version bump.
+        (block.role == Role::Model && matches!(block.status, Status::Running | Status::Waiting))
+            // The server rechecks held-drift body visibility on every snapshot.
+            || (block.kind == BlockKind::Drift && (block.is_held_drift() || block.excluded))
+            // Visible raw media can change classification as local CAS fills.
+            || (block.status != Status::Draft && !block.excluded && block.content_type == ContentType::Media
+                && kaijutsu_cas::ContentHash::from_str_checked(block.content.trim()).is_ok()
+                && !is_audio_hash(block.content.trim()))
+    })
+}
+
 fn parse_context_id(s: &str) -> Result<ContextId, String> {
     ContextId::parse(s).map_err(|e| format!("invalid context id '{s}': {e}"))
 }
@@ -1427,6 +1527,60 @@ fn find_reconciled_block<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_transcript_cannot_replace_an_accepted_snapshot_or_recovery() {
+        let context = ContextId::new();
+        let id = BlockId::new(context, PrincipalId::new(), 1);
+        let blocks = |text| vec![BlockSnapshot::text(id, None, Role::User, text)];
+        for (accepted, delayed) in [(11, 9), (3, 12)] {
+            let mut inner = SessionInner::default();
+            inner.commit_transcript(context, 0, 1, 10, blocks("Initial.")).unwrap();
+            let observed = inner.transcript_revision(context);
+
+            // Both reads started from revision 1. This also exercises the
+            // commit guard used by pre-send reads of the shared cache.
+            let recovered = inner.commit_transcript(context, observed, 1, accepted, blocks("Accepted.")).unwrap();
+            assert_eq!(recovered, accepted < 10);
+            let stamp = TranscriptStamp { token: "accepted".into(), context, epoch: 1, version: accepted };
+            inner.transcript_stamp = Some(stamp.clone());
+            assert!(inner.commit_transcript(context, observed, 1, delayed, blocks("Delayed.")).is_err());
+            let cached = &inner.cached_transcripts[&context];
+            assert_eq!(cached.version, accepted);
+            assert_eq!(cached.blocks[0].content, "Accepted.");
+            assert!(inner.transcript_stamp.as_ref() == Some(&stamp));
+        }
+    }
+
+    #[test]
+    fn draft_and_ordinary_drift_do_not_prevent_a_version_check() {
+        let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
+        let drift = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Drift)
+            .status(Status::Done).build();
+        let draft = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .status(Status::Draft).build();
+        let chart = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .content_type(ContentType::Abc).build();
+        assert!(transcript_version_covers_view(&[drift.clone(), draft, chart], |_| false));
+
+        let mut held = drift.clone();
+        held.status = Status::Pending;
+        assert!(!transcript_version_covers_view(&[held], |_| false));
+        let mut excluded = drift;
+        excluded.excluded = true;
+        assert!(!transcript_version_covers_view(&[excluded], |_| false));
+    }
+
+    #[test]
+    fn raw_media_needs_a_snapshot_until_its_audio_classification_is_stable() {
+        let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
+        let media = kaijutsu_types::BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .content_type(ContentType::Media)
+            .content(kaijutsu_cas::ContentHash::from_data(b"fixture").to_string())
+            .build();
+        assert!(!transcript_version_covers_view(std::slice::from_ref(&media), |_| false));
+        assert!(transcript_version_covers_view(&[media], |_| true));
+    }
 
     #[test]
     fn reconcile_matches_new_user_block_by_author_and_text_ignoring_baseline() {

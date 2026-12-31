@@ -33,6 +33,7 @@ object NativeBridge {
     external fun reconnectNow(handle: Long): String
     external fun listContexts(handle: Long): String
     external fun refreshTranscript(handle: Long, contextId: String, resetBaseline: Boolean): String
+    external fun pollTranscript(handle: Long, contextId: String, appliedToken: String?): String
     external fun toggleBlockFold(handle: Long, contextId: String, blockKey: String): String
     external fun sendMessage(handle: Long, contextId: String, text: String, inputSource: String): String
     external fun reconcilePending(handle: Long, pendingId: String): String

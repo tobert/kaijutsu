@@ -216,6 +216,21 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_refreshTransc
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_pollTranscript(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    context_id: JString,
+    applied_token: JString,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let ctx = read_str(env, context_id)?;
+        let token = if applied_token.is_null() { None } else { Some(read_str(env, applied_token)?) };
+        session_arc(handle)?.poll_transcript(&ctx, token.as_deref())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_toggleBlockFold(
     mut env: JNIEnv,
     _class: JClass,

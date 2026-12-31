@@ -3,6 +3,8 @@ package dev.kaijutsu.android
 import dev.kaijutsu.android.core.DeviceIdentity
 import dev.kaijutsu.android.core.NotifyPayload
 import dev.kaijutsu.android.core.PairUriParser
+import dev.kaijutsu.android.core.TranscriptReply
+import dev.kaijutsu.android.core.decodeTranscriptReply
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -11,6 +13,30 @@ import org.junit.Test
 
 class ModelsTest {
     private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun onlyExplicitSuccessfulNullIsUnchanged() {
+        assertEquals(TranscriptReply.Unchanged, json.decodeTranscriptReply("""{"ok":"true","data":null}"""))
+        assertNull(json.decodeTranscriptReply("""{"ok":"true"}"""))
+        assertNull(json.decodeTranscriptReply("""{"ok":"false","data":null}"""))
+        assertNull(json.decodeTranscriptReply("""{"ok":"true","data":{"context_id":"context-a"}}"""))
+        assertNull(json.decodeTranscriptReply("not json"))
+    }
+
+    @Test
+    fun decodesFullTranscriptWithOptionalRefreshToken() {
+        val withToken = json.decodeTranscriptReply(
+            """{"ok":"true","data":{"context_id":"context-a","blocks":[],"refresh_token":"stamp-a"}}""",
+        ) as TranscriptReply.Snapshot
+        assertEquals("context-a", withToken.value.contextId)
+        assertEquals("stamp-a", withToken.value.refreshToken)
+        assertEquals(0, withToken.value.blocks.size)
+
+        val withoutToken = json.decodeTranscriptReply(
+            """{"ok":"true","data":{"context_id":"context-a","blocks":[]}}""",
+        ) as TranscriptReply.Snapshot
+        assertNull(withoutToken.value.refreshToken)
+    }
 
     @Test
     fun parsesContentFreeDriftNotifyPayload() {

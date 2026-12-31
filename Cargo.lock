@@ -4013,6 +4013,9 @@ dependencies = [
 name = "kaijutsu-android-core"
 version = "0.1.0"
 dependencies = [
+ "capnp",
+ "capnp-rpc",
+ "futures",
  "jni 0.21.1",
  "kaijutsu-abc",
  "kaijutsu-audio",
@@ -4022,6 +4025,7 @@ dependencies = [
  "kaijutsu-present",
  "kaijutsu-server",
  "kaijutsu-types",
+ "kaijutsu-wire",
  "parking_lot",
  "png",
  "rand 0.10.4",
@@ -4034,6 +4038,7 @@ dependencies = [
  "tempfile",
  "tiny-skia",
  "tokio",
+ "tokio-util",
  "tracing",
  "usvg",
  "uuid",

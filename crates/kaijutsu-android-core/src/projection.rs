@@ -512,16 +512,15 @@ impl FreshReplyTracker {
         self.hydrated
     }
 
-    /// Seed the baseline on attach or reconnect: every settled/non-running block
-    /// is marked seen and will NEVER trigger automatic speech playback.
-    /// In-flight (`Status::Running`) public assistant replies are left unseen
-    /// so reconnecting mid-turn still speaks the reply once it settles to `Done`.
+    /// Seed the baseline on attach or reconnect. Running or waiting public
+    /// assistant replies can still speak once they settle to `Done`; do not
+    /// mark them seen until then.
     pub fn seed_baseline(&mut self, blocks: &[BlockSnapshot]) {
         for block in blocks {
             if block.role == Role::Model
                 && block.kind == BlockKind::Text
                 && !block.excluded
-                && block.status == Status::Running
+                && matches!(block.status, Status::Running | Status::Waiting)
             {
                 continue;
             }
@@ -819,6 +818,27 @@ mod tests {
         assert_eq!(out[0].1, "Done after reconnect.");
 
         assert!(tracker.drain_fresh_replies(&[old_reply, completed]).is_empty());
+    }
+
+    #[test]
+    fn fresh_reply_tracker_speaks_waiting_reply_once_after_reconnect() {
+        let ctx = ContextId::new();
+        let history = mk_block(ctx, 1, Role::Model, BlockKind::Text, Status::Done, "Earlier reply.");
+        let mut waiting = mk_block(ctx, 2, Role::Model, BlockKind::Text, Status::Waiting, "Partial reply.");
+        let mut tool = mk_block(ctx, 3, Role::Model, BlockKind::ToolCall, Status::Waiting, "Pending tool.");
+
+        let mut tracker = FreshReplyTracker::default();
+        tracker.seed_baseline(std::slice::from_ref(&history));
+        tracker.seed_baseline(&[history.clone(), waiting.clone(), tool.clone()]);
+        assert!(tracker.drain_fresh_replies(&[history.clone(), waiting.clone(), tool.clone()]).is_empty());
+
+        waiting.status = Status::Done;
+        waiting.content = "Finished after reconnect.".into();
+        tool.status = Status::Done;
+        let blocks = [history, waiting, tool];
+        assert_eq!(tracker.drain_fresh_replies(&blocks),
+            vec![(blocks[1].id.to_key(), "Finished after reconnect.".to_string())]);
+        assert!(tracker.drain_fresh_replies(&blocks).is_empty());
     }
 
     #[test]

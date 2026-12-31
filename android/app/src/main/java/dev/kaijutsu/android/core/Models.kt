@@ -2,6 +2,13 @@ package dev.kaijutsu.android.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 @Serializable
 data class KeypairMaterial(
@@ -152,7 +159,26 @@ data class MobileTranscriptSnapshot(
     @SerialName("context_id") val contextId: String,
     val blocks: List<MobileBlock> = emptyList(),
     @SerialName("fresh_public_replies") val freshPublicReplies: List<FreshReply> = emptyList(),
+    @SerialName("refresh_token") val refreshToken: String? = null,
 )
+
+internal sealed interface TranscriptReply {
+    data object Unchanged : TranscriptReply
+    data class Snapshot(val value: MobileTranscriptSnapshot) : TranscriptReply
+}
+
+internal fun Json.decodeTranscriptReply(raw: String): TranscriptReply? = runCatching {
+    val root = parseToJsonElement(raw).jsonObject
+    if (root["ok"]?.jsonPrimitive?.content != "true") return null
+    when (val data = root["data"]) {
+        JsonNull -> TranscriptReply.Unchanged
+        is JsonObject -> {
+            if (data["blocks"] !is JsonArray) return null
+            TranscriptReply.Snapshot(decodeFromJsonElement<MobileTranscriptSnapshot>(data))
+        }
+        else -> null
+    }
+}.getOrNull()
 
 @Serializable
 data class MobileContextSummary(

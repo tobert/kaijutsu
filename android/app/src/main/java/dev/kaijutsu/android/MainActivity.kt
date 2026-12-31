@@ -51,7 +51,6 @@ import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileConnectConfig
 import dev.kaijutsu.android.core.MobileContextSummary
 import dev.kaijutsu.android.core.MobileStandTelemetry
-import dev.kaijutsu.android.core.MobileTranscriptSnapshot
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.NativeBridge
 import dev.kaijutsu.android.core.PairUriParser
@@ -71,6 +70,8 @@ import dev.kaijutsu.android.core.SurfaceOutcomeWire
 import dev.kaijutsu.android.core.SurfaceStateWire
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
+import dev.kaijutsu.android.core.TranscriptReply
+import dev.kaijutsu.android.core.decodeTranscriptReply
 import dev.kaijutsu.android.core.loadAndDownscaleImage
 import dev.kaijutsu.android.midi.UsbMidiInputManager
 import dev.kaijutsu.android.notify.KaijutsuPushReceiver
@@ -134,6 +135,12 @@ class MainActivity : ComponentActivity() {
 
     private val sessionHandle = AtomicLong(0L)
     private val sessionMutex = Mutex()
+    // Serialize display application, including folds, across the JNI and disk suspensions.
+    private val transcriptMutex = Mutex()
+    private var transcriptGeneration = 0L
+    private var appliedTranscriptToken: String? = null
+    private var lastCachedTranscript: List<MobileBlock>? = null
+    private var resetTranscriptOnWake = false
     private val isForegrounded = AtomicBoolean(true)
 
     private var editRevision: Long = 0L
@@ -235,7 +242,10 @@ class MainActivity : ComponentActivity() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            runOnUiThread { tailscaleStatus = TailscaleDetector.detect(this@MainActivity) }
+            runOnUiThread {
+                tailscaleStatus = TailscaleDetector.detect(this@MainActivity)
+                if (isForegrounded.get()) invalidateTranscriptDisplay()
+            }
             if (!isForegrounded.get() || !NativeBridge.isLoaded) return
             lifecycleScope.launch(Dispatchers.IO) {
                 sessionMutex.withLock {
@@ -256,6 +266,7 @@ class MainActivity : ComponentActivity() {
     private val appLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onStop(owner: LifecycleOwner) {
             isForegrounded.set(false)
+            invalidateTranscriptDisplay()
             remoteMicArmed = false
             remoteRecordTimeoutJob?.cancel()
             pushSurfaceState()
@@ -281,6 +292,8 @@ class MainActivity : ComponentActivity() {
 
         override fun onStart(owner: LifecycleOwner) {
             isForegrounded.set(true)
+            invalidateTranscriptDisplay()
+            resetTranscriptOnWake = true
             // Invariant: mic NEVER opens on resume.
             if (NativeBridge.isLoaded) {
                 lifecycleScope.launch(Dispatchers.IO) {
@@ -819,6 +832,7 @@ class MainActivity : ComponentActivity() {
         audioClipRecorder.stop()
         activeContextId?.let { prev -> saveContextDraft(prev, draftText) }
 
+        invalidateTranscriptDisplay()
         activeContextId = newContextId
         activeContextLabel = newLabel
         val targetInfo = contexts.firstOrNull { it.contextId == newContextId }
@@ -878,6 +892,7 @@ class MainActivity : ComponentActivity() {
             draftsByContext.remove(it)
             dictatedByContext.remove(it)
         }
+        invalidateTranscriptDisplay()
         activeContextId = successorId
         activeContextLabel = resolvedLabel
         val targetInfo = contexts.firstOrNull { it.contextId == successorId }
@@ -1359,6 +1374,7 @@ class MainActivity : ComponentActivity() {
                     surfaceInstance = "${Build.MODEL}-$fpSuffix",
                     surfaceLabel = deviceDisplayNameCached,
                 )
+                invalidateTranscriptDisplay()
                 val prevHandle = sessionHandle.getAndSet(0L)
                 val raw = withContext(Dispatchers.IO) {
                     if (prevHandle != 0L) NativeBridge.disconnect(prevHandle)
@@ -1401,7 +1417,9 @@ class MainActivity : ComponentActivity() {
                 val root = runCatching { json.parseToJsonElement(stateRaw).jsonObject }.getOrNull()
                 if (root?.get("ok")?.jsonPrimitive?.content == "true") {
                     val data = root["data"]?.jsonObject
-                    when (val state = data?.get("state")?.jsonPrimitive?.content) {
+                    val state = data?.get("state")?.jsonPrimitive?.content
+                    if (state != "connected") appliedTranscriptToken = null
+                    when (state) {
                         "connected" -> {
                             isConnectedLive = true
                             val who = data["principal_name"]?.jsonPrimitive?.content
@@ -1420,7 +1438,9 @@ class MainActivity : ComponentActivity() {
                                 hydratedOnce = true
                                 ticksSinceContextRefresh = 0
                             } else {
-                                activeContextId?.let { refreshTranscriptSuspend(handle, it, resetBaseline = false) }
+                                activeContextId?.let {
+                                    refreshTranscriptSuspend(handle, it, resetBaseline = false, periodic = true)
+                                }
                                 refreshAsksSuspend(handle, false)
                                 refreshBeatStateSuspend(handle)
                                 ticksSinceContextRefresh += 1
@@ -1457,6 +1477,8 @@ class MainActivity : ComponentActivity() {
                             if (state != null) connectionSummary = state
                         }
                     }
+                } else {
+                    appliedTranscriptToken = null
                 }
                 delay(1500L)
             }
@@ -1546,32 +1568,61 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun refreshTranscriptSuspend(handle: Long, contextId: String, resetBaseline: Boolean) {
-        val raw = withContext(Dispatchers.IO) {
-            NativeBridge.refreshTranscript(handle, contextId, resetBaseline)
-        }
-        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
-        if (root["ok"]?.jsonPrimitive?.content == "true") {
-            val snap = runCatching {
-                json.decodeFromString<MobileTranscriptSnapshot>(root["data"].toString())
-            }.getOrNull() ?: return
-            if (activeContextId == snap.contextId) {
-                if (blocks != snap.blocks) {
-                    blocks = snap.blocks
-                }
+    private fun invalidateTranscriptDisplay() {
+        transcriptGeneration += 1
+        appliedTranscriptToken = null
+        lastCachedTranscript = null
+    }
+
+    private fun isTranscriptTarget(handle: Long, contextId: String, generation: Long): Boolean =
+        handle == sessionHandle.get() && contextId == activeContextId && generation == transcriptGeneration
+
+    private suspend fun refreshTranscriptSuspend(
+        handle: Long,
+        contextId: String,
+        resetBaseline: Boolean,
+        periodic: Boolean = false,
+    ) {
+        val generation = transcriptGeneration
+        transcriptMutex.withLock {
+            if (!isTranscriptTarget(handle, contextId, generation)) return@withLock
+            val reset = resetBaseline || (periodic && resetTranscriptOnWake)
+            val poll = periodic && !reset && isForegrounded.get()
+            val token = if (poll) appliedTranscriptToken else null
+            if (!poll) appliedTranscriptToken = null
+            val raw = withContext(Dispatchers.IO) {
+                if (poll) NativeBridge.pollTranscript(handle, contextId, token)
+                else NativeBridge.refreshTranscript(handle, contextId, reset)
+            }
+            if (!isTranscriptTarget(handle, contextId, generation)) return@withLock
+            val result = json.decodeTranscriptReply(raw)
+            if (result == TranscriptReply.Unchanged && token != null) return@withLock
+
+            appliedTranscriptToken = null
+            val snap = (result as? TranscriptReply.Snapshot)?.value ?: return@withLock
+            if (snap.contextId != contextId) return@withLock
+            if (blocks != snap.blocks) blocks = snap.blocks
+
+            // An equal offline snapshot does not count as a live cache write.
+            if (lastCachedTranscript != snap.blocks) {
                 withContext(Dispatchers.IO) {
-                    localStateStore.saveTranscript(snap.contextId, snap.blocks)
+                    localStateStore.saveTranscript(contextId, snap.blocks)
                 }
-                // Invariant: never start TTS while mic is open or app is backgrounded.
-                if (speakerEnabled &&
-                    !resetBaseline &&
-                    listenJob == null &&
-                    audioClipRecorder.state.value !is ClipCaptureState.Recording &&
-                    isForegrounded.get()
-                ) {
-                    snap.freshPublicReplies.forEach { reply ->
-                        speechPlayer.speak(reply.blockId, reply.text)
-                    }
+                if (!isTranscriptTarget(handle, contextId, generation)) return@withLock
+                lastCachedTranscript = snap.blocks
+            }
+            if (reset) resetTranscriptOnWake = false
+            if (isForegrounded.get()) appliedTranscriptToken = snap.refreshToken
+
+            // Invariant: never start TTS while mic is open or app is backgrounded.
+            if (speakerEnabled &&
+                !reset &&
+                listenJob == null &&
+                audioClipRecorder.state.value !is ClipCaptureState.Recording &&
+                isForegrounded.get()
+            ) {
+                snap.freshPublicReplies.forEach { reply ->
+                    speechPlayer.speak(reply.blockId, reply.text)
                 }
             }
         }
@@ -1580,8 +1631,11 @@ class MainActivity : ComponentActivity() {
     private fun refreshTranscript(contextId: String, resetBaseline: Boolean) {
         val handle = sessionHandle.get()
         if (handle == 0L || !NativeBridge.isLoaded) return
+        val generation = transcriptGeneration
         lifecycleScope.launch {
-            refreshTranscriptSuspend(handle, contextId, resetBaseline)
+            if (isTranscriptTarget(handle, contextId, generation)) {
+                refreshTranscriptSuspend(handle, contextId, resetBaseline)
+            }
         }
     }
 
@@ -1589,14 +1643,20 @@ class MainActivity : ComponentActivity() {
         val ctx = activeContextId ?: return
         val handle = sessionHandle.get()
         if (handle == 0L || !NativeBridge.isLoaded) return
+        val generation = transcriptGeneration
         lifecycleScope.launch {
-            val raw = withContext(Dispatchers.IO) {
-                NativeBridge.toggleBlockFold(handle, ctx, blockKey)
-            }
-            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@launch
-            if (root["ok"]?.jsonPrimitive?.content == "true" && activeContextId == ctx) {
-                runCatching { json.decodeFromString<List<MobileBlock>>(root["data"].toString()) }
-                    .onSuccess { blocks = it }
+            transcriptMutex.withLock {
+                if (!isTranscriptTarget(handle, ctx, generation)) return@withLock
+                appliedTranscriptToken = null
+                val raw = withContext(Dispatchers.IO) {
+                    NativeBridge.toggleBlockFold(handle, ctx, blockKey)
+                }
+                if (!isTranscriptTarget(handle, ctx, generation)) return@withLock
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@withLock
+                if (root["ok"]?.jsonPrimitive?.content == "true") {
+                    runCatching { json.decodeFromString<List<MobileBlock>>(root["data"].toString()) }
+                        .onSuccess { blocks = it }
+                }
             }
         }
     }
