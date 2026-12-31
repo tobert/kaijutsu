@@ -30,6 +30,8 @@ mod rpc;
 mod workspace;
 
 #[cfg(all(test, target_os = "linux"))]
+mod guarded_commit_e2e;
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use audit::Audit;

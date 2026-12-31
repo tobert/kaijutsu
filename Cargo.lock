@@ -4278,6 +4278,8 @@ dependencies = [
  "gix-ref",
  "kaijutsu-client",
  "kaijutsu-confinement",
+ "kaijutsu-kernel",
+ "kaijutsu-server",
  "kaijutsu-telemetry",
  "kaijutsu-types",
  "kaish-kernel",

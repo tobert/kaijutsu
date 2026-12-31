@@ -47,7 +47,11 @@ impl kaishd_provider::Server for KaishdProviderImpl {
     ) -> Promise<(), capnp::Error> {
         let req = match params.get().and_then(|p| p.get_req()).and_then(read_run_req) {
             Ok(r) => r,
-            Err(e) => return Promise::err(e),
+            Err(e) => {
+                #[cfg(test)]
+                self.ops.count_ordinary_start(None);
+                return Promise::err(e);
+            }
         };
         let started = self.ops.start(req);
         Promise::from_future(async move {

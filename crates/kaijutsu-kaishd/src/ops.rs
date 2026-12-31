@@ -65,6 +65,8 @@ pub(crate) struct OpTable {
     max_concurrent_ops: usize,
     audit: Option<Arc<Audit>>,
     inner: Mutex<TableInner>,
+    #[cfg(test)]
+    ordinary_starts: Option<Mutex<(usize, usize)>>,
 }
 
 // Hold capacity until the worker exits, even if the RPC is canceled while
@@ -93,9 +95,26 @@ impl OpTable {
         max_concurrent_ops: u32,
         audit: Option<Arc<Audit>>,
     ) -> Self {
+        Self::with_git_account(
+            workspace, confinement, workspace_label, generation, profile, max_concurrent_ops, audit,
+            guarded_commit::GitAccount::provider(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_git_account(
+        workspace: Arc<Workspace>,
+        confinement: ConfinementHandle,
+        workspace_label: String,
+        generation: String,
+        profile: Profile,
+        max_concurrent_ops: u32,
+        audit: Option<Arc<Audit>>,
+        git_account: guarded_commit::GitAccount,
+    ) -> Self {
         Self {
             workspace,
-            git_account: guarded_commit::GitAccount::provider(),
+            git_account,
             confinement,
             workspace_label,
             generation,
@@ -108,10 +127,58 @@ impl OpTable {
                 finished: HashMap::new(),
                 finished_order: VecDeque::new(),
             }),
+            #[cfg(test)]
+            ordinary_starts: None,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_guarded_e2e(
+        workspace: Arc<Workspace>,
+        workspace_label: String,
+        generation: String,
+        git_account: guarded_commit::GitAccount,
+    ) -> Self {
+        let mut table = Self::with_git_account(
+            workspace, ConfinementHandle::noop_for_tests(), workspace_label, generation,
+            Profile::Exec, 1, None, git_account,
+        );
+        table.ordinary_starts = Some(Mutex::new((0, 0)));
+        table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ordinary_start_count(&self) -> usize {
+        self.ordinary_starts.as_ref().expect("requires a guarded test table").lock().0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disallowed_ordinary_start_count(&self) -> usize {
+        self.ordinary_starts.as_ref().expect("requires a guarded test table").lock().1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_ordinary_start(&self, req: Option<&RunKaishRequest>) -> bool {
+        let Some(counts) = &self.ordinary_starts else { return true };
+        // Project setup probes cwd with precisely this read-only builtin. The
+        // backend validates cwd before evaluating it and cannot launch a child.
+        let allowed = req.is_some_and(|req| {
+            req.program == "pwd" && req.read_only && !req.background && req.stdin.is_none()
+                && req.env.is_empty() && self.check_workspace(req).is_ok()
+        });
+        let mut counts = counts.lock();
+        counts.0 += 1;
+        counts.1 += usize::from(!allowed);
+        allowed
+    }
+
     pub(crate) fn start(self: &Arc<Self>, req: RunKaishRequest) -> StartOutcome {
+        #[cfg(test)]
+        if !self.count_ordinary_start(Some(&req)) {
+            return StartOutcome::Immediate(RunKaishReply::Rejected(policy_denied(
+                "ordinary shell run refused by guarded commit test",
+            )));
+        }
         let start = Instant::now();
         if let Err(reject) = self.check_workspace(&req) {
             self.audit_request(start, &req.op_id, false, false);
@@ -485,7 +552,7 @@ mod tests {
     use crate::guarded_commit::fixtures::RepoFixture;
 
     fn table(fixture: &RepoFixture, req: &CommitRequest, profile: Profile) -> Arc<OpTable> {
-        let mut table = OpTable::new(
+        Arc::new(OpTable::with_git_account(
             Arc::clone(&fixture.workspace),
             ConfinementHandle::noop_for_tests(),
             req.run.workspace.clone(),
@@ -493,9 +560,8 @@ mod tests {
             profile,
             1,
             None,
-        );
-        table.git_account = fixture.account.clone();
-        Arc::new(table)
+            fixture.account.clone(),
+        ))
     }
 
     fn normal(req: &CommitRequest, op_id: &str, program: &str) -> RunKaishRequest {

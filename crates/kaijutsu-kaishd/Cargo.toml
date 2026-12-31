@@ -48,3 +48,7 @@ capnpc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+kaijutsu-kernel = { workspace = true, features = ["test-util"] }
+kaijutsu-server.workspace = true

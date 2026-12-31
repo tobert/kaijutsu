@@ -209,6 +209,51 @@ Upgrade the kernel and provider before updating the S46 hook body. An older
 provider cannot inspect the commit. An older hook can still refuse the call,
 and the new hook refuses calls if the kernel does not supply a plan.
 
+### Provider loopback test pattern
+
+Change one reviewed fact while an ask is pending, then submit a fresh request:
+check independently on disk that the refusal had no side effects, and use the
+fresh ask as the positive control. The slow worked example applies this to a
+guarded commit's provider account email. Paths below are relative to
+`crates/kaijutsu-kaishd/src`. The worked example and harness are in
+`guarded_commit_e2e.rs`; helpers are `run_one_session` in `main.rs`,
+`RepoFixture` and `GuardedCase` in `guarded_commit/fixtures.rs`, and the
+ordinary-path counters from `OpTable::new_guarded_e2e` in `ops.rs`. Run it from
+the workspace root on Linux:
+
+```sh
+cargo test --locked -p kaijutsu-kaishd --bin kaijutsu-kaishd guarded_commit_e2e::guarded_commit_rechecks_account_identity_through_ssh_approval -- --ignored --exact
+```
+
+Expect exactly 1 passed; zero tests is a selector miss, not success. The exact
+name does not run unrelated ignored live-daemon tests.
+
+1. Use disposable inputs: temporary repository and account files, ephemeral
+   keys, `AuthDb` principals, and a loopback `SshServer` with an in-process
+   kernel and real provider transport through `run_one_session`. Do not change
+   process environment or CWD; avoid real home paths and native programs.
+2. Drive the actual caller path: the worker calls the kernel shell broker
+   directly in process; the fixture links the waiting input/output pair so
+   approval pickup settles the original receipt. The provider and reviewer
+   authenticate as separate loopback SSH principals.
+3. Record the ordinary `runKaish` start count after setup (two setup `pwd`
+   probes here). The protected operation must not make ordinary calls or
+   increase the count.
+4. Snapshot repository and worktree state, open the first ask with the request,
+   change one reviewed fact after the ask (here the provider account email),
+   then call `approve` for the stale ask; it records the original receipt and
+   checks the settled receipt keeps the same operation and block ids. The
+   response alone does not prove no side effect: check the snapshot
+   independently on disk with `GuardedCase::assert_unchanged`.
+5. Submit a fresh ask with the same request after the change and call `approve`
+   for the positive control. On success, `GuardedCase::assert_published` reads
+   the published commit object on disk: message, parent, tree, and identity.
+6. Bound waits with timeouts, shut down the runtime worker, and join the server
+   task on normal completion.
+
+Limits: no external CLI daemon, host command, OS confinement, or systemd
+validation.
+
 ## Ownership and binding
 
 | Owner | Responsibilities |
