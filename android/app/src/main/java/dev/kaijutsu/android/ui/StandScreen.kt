@@ -40,6 +40,8 @@ import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AutoStories
+import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
@@ -95,6 +97,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -117,7 +122,12 @@ import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileStandTelemetry
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.ReadingPositionMath
+import dev.kaijutsu.android.core.StandBrightnessMode
 import dev.kaijutsu.android.core.StandChartItem
+import dev.kaijutsu.android.core.StandDisplayCapabilities
+import dev.kaijutsu.android.core.StandDisplayController
+import dev.kaijutsu.android.core.StandDisplayPolicy
+import dev.kaijutsu.android.core.StandReadingMode
 import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.midi.MidiMonitorState
@@ -176,9 +186,14 @@ fun StandScreen(
     initialStandState: StandReadingState = StandReadingState(),
     onStandStateChange: (String, StandReadingState) -> Unit = { _, _ -> },
     staffScalePct: Int = 105,
+    standReadingMode: StandReadingMode = StandReadingMode.Color,
+    standBrightnessMode: StandBrightnessMode = StandBrightnessMode.Auto,
+    standDisplayCapabilities: StandDisplayCapabilities = StandDisplayCapabilities(),
     pedalNextSignal: Long = 0L,
     pedalPrevSignal: Long = 0L,
     onStaffScaleChange: (Int) -> Unit = {},
+    onStandReadingModeChange: (StandReadingMode) -> Unit = {},
+    onStandBrightnessModeChange: (StandBrightnessMode) -> Unit = {},
     onManualNudgeChange: (Long) -> Unit = {},
     onCopyTelemetry: () -> Unit = {},
     onRefreshTelemetry: () -> Unit = {},
@@ -214,13 +229,48 @@ fun StandScreen(
     modifier: Modifier = Modifier,
 ) {
     val ctx = LocalContext.current
-    // Keep the screen awake ONLY while Stand Mode is active on screen.
+    val latestReadingMode by rememberUpdatedState(standReadingMode)
+    val latestBrightnessMode by rememberUpdatedState(standBrightnessMode)
+    // Keep the screen awake, apply optional brightness override, and manage
+    // Lenovo ZUI Reading Mode ONLY while Stand Mode is active in the foreground.
     DisposableEffect(ctx) {
-        val window = (ctx as? Activity)?.window
+        val activity = ctx as? Activity
+        val window = activity?.window
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val readingBaseline = StandDisplayController.captureReadingMode(ctx)
+        StandDisplayController.applyWindowBrightness(activity, latestBrightnessMode)
+        StandDisplayController.applyReadingMode(ctx, latestReadingMode, readingBaseline)
+
+        val lifecycleOwner = ctx as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    StandDisplayController.applyWindowBrightness(activity, latestBrightnessMode)
+                    StandDisplayController.applyReadingMode(ctx, latestReadingMode, readingBaseline)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    StandDisplayController.restoreReadingMode(ctx, readingBaseline)
+                }
+                else -> {}
+            }
         }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            StandDisplayController.clearWindowBrightness(activity)
+            StandDisplayController.restoreReadingMode(ctx, readingBaseline)
+        }
+    }
+    LaunchedEffect(standBrightnessMode) {
+        StandDisplayController.applyWindowBrightness(ctx as? Activity, standBrightnessMode)
+    }
+    LaunchedEffect(standReadingMode) {
+        val baseline = StandDisplayController.captureReadingMode(ctx)?.let { current ->
+            if (standReadingMode == StandReadingMode.Off) current.copy(switchOn = 0) else current
+        }
+        StandDisplayController.applyReadingMode(ctx, standReadingMode, baseline)
     }
 
     var subMode by remember(contextId) {
@@ -240,8 +290,6 @@ fun StandScreen(
     var currentPage by remember(contextId) { mutableIntStateOf(initialStandState.currentPage.coerceAtLeast(0)) }
     var totalPages by remember(contextId) { mutableIntStateOf(1) }
     var lastActiveChartKey by remember(contextId) { mutableStateOf<String?>(null) }
-    var feedOpen by remember { mutableStateOf(true) } // Default open on wide tablets.
-    var showTypeBar by remember { mutableStateOf(false) }
     var showSyncSheet by remember { mutableStateOf(false) }
     var fullscreenVisual by remember { mutableStateOf<MobileVisual?>(null) }
 
@@ -329,10 +377,8 @@ fun StandScreen(
         }
     }
 
-    val isListening = draftPhase is DraftPhaseUi.Listening || draftPhase is DraftPhaseUi.Transcribing
-    val draftVisible = showTypeBar || isListening || draftText.isNotBlank() || partialText.isNotBlank()
-    LaunchedEffect(draftVisible) {
-        onDraftInputActiveChange(draftVisible)
+    LaunchedEffect(Unit) {
+        onDraftInputActiveChange(false)
     }
 
     fullscreenVisual?.let { visual ->
@@ -349,6 +395,15 @@ fun StandScreen(
             .statusBarsPadding(),
     ) {
         val isWideTablet = maxWidth >= 840.dp
+        val isLandscape = maxWidth > maxHeight
+        var feedOpen by remember(isLandscape) {
+            mutableStateOf(
+                StandDisplayPolicy.defaultFeedOpen(
+                    widthDp = maxWidth.value.toInt(),
+                    heightDp = maxHeight.value.toInt(),
+                ),
+            )
+        }
 
         Column(modifier = Modifier.fillMaxSize()) {
             // 1. TOP EYE-LEVEL CANVAS (~82–86% of vertical pixels; zero top logo/app bar!)
@@ -478,49 +533,6 @@ fun StandScreen(
                 HorizontalDivider()
             }
 
-            // 2b. CONDITIONAL FLOATING DRAFT BAR (only shown while listening/typing/drafting!)
-            if (draftVisible) {
-                Surface(
-                    tonalElevation = 4.dp,
-                    shadowElevation = 2.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (isListening) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.primary,
-                                ),
-                        )
-                        OutlinedTextField(
-                            value = if (partialText.isNotBlank() && draftText.isBlank()) partialText else draftText,
-                            onValueChange = onDraftTextChange,
-                            placeholder = { Text("Dictate or type jam direction (silence never sends)…") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(
-                            onClick = {
-                                onDiscardDraft()
-                                showTypeBar = false
-                            },
-                        ) {
-                            Text("Discard")
-                        }
-                    }
-                }
-                HorizontalDivider()
-            }
-
             // 3. SINGLE-ROW BOTTOM CONTROL DECK (back + context name combined directly with
             // controls on one tight line above the Android nav bar & physical stand ledge).
             Surface(
@@ -597,34 +609,9 @@ fun StandScreen(
                             },
                         )
 
-                        // Primary voice Listen / Finish control (on-device STT -> text)
+                        // Explicit raw WAV Record Clip control
                         val isRecordingClip = clipState is ClipCaptureState.Recording
                         val clipSending = clipState is ClipCaptureState.Sending
-                        if (isListening) {
-                            Button(
-                                onClick = onFinishListening,
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                modifier = Modifier.height(40.dp),
-                            ) {
-                                Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Finish", maxLines = 1, softWrap = false)
-                            }
-                        } else {
-                            Button(
-                                onClick = onStartListening,
-                                enabled = !isRecordingClip && !clipSending,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                modifier = Modifier.height(40.dp),
-                            ) {
-                                Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Listen", maxLines = 1, softWrap = false)
-                            }
-                        }
-
-                        // Explicit raw WAV Record Clip control (separate from STT Listen)
                         if (isRecordingClip) {
                             Button(
                                 onClick = onStopClipRecording,
@@ -651,27 +638,6 @@ fun StandScreen(
                             }
                         }
 
-                        // Toggle keyboard draft drawer
-                        IconButton(
-                            onClick = { showTypeBar = !showTypeBar },
-                            modifier = Modifier.size(40.dp),
-                        ) {
-                            Icon(Icons.Default.Keyboard, contentDescription = "Type direction", modifier = Modifier.size(20.dp))
-                        }
-
-                        // Send draft
-                        val canSend = draftText.isNotBlank() && draftPhase !is DraftPhaseUi.Sending
-                        FilledIconButton(
-                            onClick = {
-                                onSendDraft()
-                                showTypeBar = false
-                            },
-                            enabled = canSend,
-                            modifier = Modifier.size(40.dp),
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send draft", modifier = Modifier.size(18.dp))
-                        }
-
                         // Quiet local audio/TTS (distinct from Interrupt turn)
                         if (isSpeaking || isAudioPlaying) {
                             FilledTonalButton(
@@ -682,18 +648,6 @@ fun StandScreen(
                                 Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Quiet", maxLines = 1, softWrap = false)
-                            }
-                        }
-
-                        // Interrupt remote model turn
-                        if (turnInFlight) {
-                            OutlinedButton(
-                                onClick = onInterruptModelTurn,
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                modifier = Modifier.height(40.dp),
-                            ) {
-                                Text("Stop turn", maxLines = 1, softWrap = false)
                             }
                         }
 
@@ -794,6 +748,32 @@ fun StandScreen(
                             }
                         }
 
+                        // Quick Lenovo Reading Mode cycle (Off -> Color -> B&W) when available & granted
+                        if (standDisplayCapabilities.supportsLenovoReadingMode && standDisplayCapabilities.hasWriteSecureSettings) {
+                            FilterChip(
+                                selected = standReadingMode != StandReadingMode.Off,
+                                onClick = { onStandReadingModeChange(standReadingMode.next()) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoStories,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = when (standReadingMode) {
+                                            StandReadingMode.Off -> "Paper off"
+                                            StandReadingMode.Color -> "Paper"
+                                            StandReadingMode.BlackWhite -> "B&W"
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                            )
+                        }
+
                         // Sub-mode toggle: Music Stand vs Agent Watch
                         FilterChip(
                             selected = subMode == StandSubMode.Watch,
@@ -832,6 +812,11 @@ fun StandScreen(
                 displayHz = displayHz,
                 manualNudgeMs = manualNudgeMs,
                 telemetry = standTelemetry,
+                standReadingMode = standReadingMode,
+                standBrightnessMode = standBrightnessMode,
+                standDisplayCapabilities = standDisplayCapabilities,
+                onStandReadingModeChange = onStandReadingModeChange,
+                onStandBrightnessModeChange = onStandBrightnessModeChange,
                 onManualNudgeChange = onManualNudgeChange,
                 onCopyTelemetry = onCopyTelemetry,
                 onRefreshTelemetry = onRefreshTelemetry,
@@ -1092,7 +1077,7 @@ private fun MusicStandCanvas(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "Tap Listen below to start a jam — any ABC chart the agent posts appears right here at eye level. Bluetooth page-turner pedals and 1-tap turns are armed.",
+                            text = "Any ABC chart posted in this context appears right here at eye level. Bluetooth page-turner pedals and 1-tap turns are armed.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = StandInk.copy(alpha = 0.7f),
                         )
@@ -1701,12 +1686,18 @@ private fun WatchAsksColumn(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AvSyncTelemetrySheet(
     hardwareMetrics: AudioHardwareMetrics,
     displayHz: Int,
     manualNudgeMs: Long,
     telemetry: MobileStandTelemetry?,
+    standReadingMode: StandReadingMode,
+    standBrightnessMode: StandBrightnessMode,
+    standDisplayCapabilities: StandDisplayCapabilities,
+    onStandReadingModeChange: (StandReadingMode) -> Unit,
+    onStandBrightnessModeChange: (StandBrightnessMode) -> Unit,
     onManualNudgeChange: (Long) -> Unit,
     onCopyTelemetry: () -> Unit,
     onRefreshTelemetry: () -> Unit,
@@ -1723,9 +1714,65 @@ private fun AvSyncTelemetrySheet(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("A/V Latency Sync & Telemetry", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("Stand Display & A/V Sync", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             IconButton(onClick = onClose) {
                 Icon(Icons.Default.Close, contentDescription = "Close")
+            }
+        }
+
+        // Stand Mode display controls: brightness override + Lenovo Reading Mode
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Default.Brightness6, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text("Stand brightness", style = MaterialTheme.typography.labelLarge)
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    StandBrightnessMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = standBrightnessMode == mode,
+                            onClick = { onStandBrightnessModeChange(mode) },
+                            label = { Text(mode.label) },
+                        )
+                    }
+                }
+                if (standDisplayCapabilities.supportsLenovoReadingMode) {
+                    HorizontalDivider()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(Icons.Default.AutoStories, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("Lenovo Reading Mode (30 Hz paper)", style = MaterialTheme.typography.labelLarge)
+                    }
+                    if (standDisplayCapabilities.hasWriteSecureSettings) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            StandReadingMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = standReadingMode == mode,
+                                    onClick = { onStandReadingModeChange(mode) },
+                                    label = { Text(mode.label) },
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Grant once via ADB to auto-toggle in Stand Mode: adb shell pm grant dev.kaijutsu.android android.permission.WRITE_SECURE_SETTINGS",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
 

@@ -5,9 +5,14 @@ import dev.kaijutsu.android.core.MobileBeatSnapshot
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.PedalAction
+import dev.kaijutsu.android.core.StandBrightnessMode
+import dev.kaijutsu.android.core.StandDisplayPolicy
+import dev.kaijutsu.android.core.StandReadingMode
 import dev.kaijutsu.android.core.StandState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StandStateTest {
@@ -105,5 +110,41 @@ class StandStateTest {
         assertEquals(PedalAction.PrevPage, StandState.mapHardwareKeyToPedal(92)) // KEYCODE_PAGE_UP
         assertEquals(PedalAction.PrevPage, StandState.mapHardwareKeyToPedal(21)) // KEYCODE_DPAD_LEFT
         assertNull(StandState.mapHardwareKeyToPedal(29)) // KEYCODE_A
+    }
+
+    @Test
+    fun standReadingModeMapsZuiTypeCodesAndCycles() {
+        assertEquals(StandReadingMode.Color, StandReadingMode.fromPref(null))
+        assertEquals(StandReadingMode.Color, StandReadingMode.fromPref("color"))
+        assertEquals(StandReadingMode.BlackWhite, StandReadingMode.fromPref("bw"))
+        assertEquals(StandReadingMode.Off, StandReadingMode.fromPref("off"))
+
+        assertEquals(1, StandReadingMode.Color.zuiType)
+        assertEquals(2, StandReadingMode.BlackWhite.zuiType)
+        assertNull(StandReadingMode.Off.zuiType)
+
+        assertEquals(StandReadingMode.Color, StandReadingMode.Off.next())
+        assertEquals(StandReadingMode.BlackWhite, StandReadingMode.Color.next())
+        assertEquals(StandReadingMode.Off, StandReadingMode.BlackWhite.next())
+    }
+
+    @Test
+    fun standBrightnessModeMapsWindowValues() {
+        assertEquals(StandBrightnessMode.Auto, StandBrightnessMode.fromPref(null))
+        assertEquals(-1f, StandBrightnessMode.Auto.windowValue, 0.001f)
+        assertEquals(0.90f, StandBrightnessMode.Bright.windowValue, 0.001f)
+        assertEquals(1.00f, StandBrightnessMode.Max.windowValue, 0.001f)
+    }
+
+    @Test
+    fun sideFeedDefaultsClosedOnPortraitTabletsAndOpenOnLandscapeTablets() {
+        // Lenovo TB390FU in portrait (2190x3504 @ 360dpi = 973x1557 dp): full-width score.
+        assertFalse(StandDisplayPolicy.defaultFeedOpen(widthDp = 973, heightDp = 1557))
+        // Lenovo TB390FU in landscape (1557x973 dp): side feed open by default.
+        assertTrue(StandDisplayPolicy.defaultFeedOpen(widthDp = 1557, heightDp = 973))
+        // Pixel Tablet landscape (1280x800 dp): side feed open by default.
+        assertTrue(StandDisplayPolicy.defaultFeedOpen(widthDp = 1280, heightDp = 800))
+        // Phone portrait: side feed closed.
+        assertFalse(StandDisplayPolicy.defaultFeedOpen(widthDp = 412, heightDp = 915))
     }
 }

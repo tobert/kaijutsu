@@ -58,6 +58,10 @@ import dev.kaijutsu.android.core.PedalAction
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.ServerProfileStore
+import dev.kaijutsu.android.core.StandBrightnessMode
+import dev.kaijutsu.android.core.StandDisplayCapabilities
+import dev.kaijutsu.android.core.StandDisplayController
+import dev.kaijutsu.android.core.StandReadingMode
 import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.core.TailscaleDetector
@@ -166,6 +170,9 @@ class MainActivity : ComponentActivity() {
     private var standTelemetry by mutableStateOf<MobileStandTelemetry?>(null)
     private var standPinnedChartKey by mutableStateOf<String?>(null)
     private var staffScalePct by mutableIntStateOf(105)
+    private var standReadingMode by mutableStateOf(StandReadingMode.Color)
+    private var standBrightnessMode by mutableStateOf(StandBrightnessMode.Auto)
+    private var standDisplayCapabilities by mutableStateOf(StandDisplayCapabilities())
     private var manualNudgeMs by mutableLongStateOf(0L)
     private var pedalNextSignal by mutableLongStateOf(0L)
     private var pedalPrevSignal by mutableLongStateOf(0L)
@@ -372,6 +379,9 @@ class MainActivity : ComponentActivity() {
         deviceDisplayNameCached = deviceName
         displayHzCached = runCatching { display?.refreshRate?.toInt()?.coerceIn(30, 240) ?: 60 }.getOrDefault(60)
         staffScalePct = prefs.getInt("stand_staff_scale_pct", 105).coerceIn(75, 150)
+        standDisplayCapabilities = StandDisplayController.detectCapabilities(this)
+        standReadingMode = StandReadingMode.fromPref(prefs.getString("stand_reading_mode", null))
+        standBrightnessMode = StandBrightnessMode.fromPref(prefs.getString("stand_brightness_mode", null))
         manualNudgeMs = loadRouteNudge(prefs, audioMonitorPlayer.hardwareMetrics.value.route)
 
         // Push live hardware route & AudioTrack.getTimestamp() latency into Rust core.
@@ -475,6 +485,9 @@ class MainActivity : ComponentActivity() {
                     standTelemetry = standTelemetry,
                     standPinnedChartKey = standPinnedChartKey,
                     staffScalePct = staffScalePct,
+                    standReadingMode = standReadingMode,
+                    standBrightnessMode = standBrightnessMode,
+                    standDisplayCapabilities = standDisplayCapabilities,
                     pedalNextSignal = pedalNextSignal,
                     pedalPrevSignal = pedalPrevSignal,
                     publicKeyOpenssh = publicKeyOpenssh,
@@ -597,6 +610,14 @@ class MainActivity : ComponentActivity() {
                         val clamped = nextScale.coerceIn(75, 150)
                         staffScalePct = clamped
                         prefs.edit().putInt("stand_staff_scale_pct", clamped).apply()
+                    },
+                    onStandReadingModeChange = { nextMode ->
+                        standReadingMode = nextMode
+                        prefs.edit().putString("stand_reading_mode", nextMode.prefValue).apply()
+                    },
+                    onStandBrightnessModeChange = { nextBrightness ->
+                        standBrightnessMode = nextBrightness
+                        prefs.edit().putString("stand_brightness_mode", nextBrightness.prefValue).apply()
                     },
                     onManualNudgeChange = { nextNudge ->
                         val clamped = nextNudge.coerceIn(-120L, 120L)

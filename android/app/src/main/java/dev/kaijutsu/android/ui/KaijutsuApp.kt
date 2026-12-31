@@ -65,6 +65,9 @@ import dev.kaijutsu.android.core.MobileStandTelemetry
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
+import dev.kaijutsu.android.core.StandBrightnessMode
+import dev.kaijutsu.android.core.StandDisplayCapabilities
+import dev.kaijutsu.android.core.StandReadingMode
 import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.midi.MidiMonitorState
@@ -131,6 +134,9 @@ fun KaijutsuApp(
     standTelemetry: MobileStandTelemetry? = null,
     standPinnedChartKey: String? = null,
     staffScalePct: Int = 105,
+    standReadingMode: StandReadingMode = StandReadingMode.Color,
+    standBrightnessMode: StandBrightnessMode = StandBrightnessMode.Auto,
+    standDisplayCapabilities: StandDisplayCapabilities = StandDisplayCapabilities(),
     pedalNextSignal: Long = 0L,
     pedalPrevSignal: Long = 0L,
     publicKeyOpenssh: String?,
@@ -180,6 +186,8 @@ fun KaijutsuApp(
     },
     onOpenChartInStand: (String) -> Unit = {},
     onStaffScaleChange: (Int) -> Unit = {},
+    onStandReadingModeChange: (StandReadingMode) -> Unit = {},
+    onStandBrightnessModeChange: (StandBrightnessMode) -> Unit = {},
     onManualNudgeChange: (Long) -> Unit = {},
     onCopyTelemetry: () -> Unit = {},
     onRefreshTelemetry: () -> Unit = {},
@@ -406,9 +414,14 @@ fun KaijutsuApp(
                         initialStandState = standReadingState,
                         onStandStateChange = onSaveStandReadingState,
                         staffScalePct = staffScalePct,
+                        standReadingMode = standReadingMode,
+                        standBrightnessMode = standBrightnessMode,
+                        standDisplayCapabilities = standDisplayCapabilities,
                         pedalNextSignal = pedalNextSignal,
                         pedalPrevSignal = pedalPrevSignal,
                         onStaffScaleChange = onStaffScaleChange,
+                        onStandReadingModeChange = onStandReadingModeChange,
+                        onStandBrightnessModeChange = onStandBrightnessModeChange,
                         onManualNudgeChange = onManualNudgeChange,
                         onCopyTelemetry = onCopyTelemetry,
                         onRefreshTelemetry = onRefreshTelemetry,
