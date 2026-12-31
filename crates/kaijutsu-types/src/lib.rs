@@ -63,6 +63,7 @@ pub mod session;
 pub mod shell_envelope;
 pub mod share;
 pub mod summary;
+pub mod surface;
 pub mod tick;
 pub mod timeout;
 pub mod track;
@@ -109,6 +110,9 @@ pub const SSH_SHARE_SUBSYSTEM: &str = "kaijutsu-share";
 
 /// Typed headset scene-control and inspection channel (`xr.capnp`).
 pub const SSH_XR_SUBSYSTEM: &str = "kaijutsu-xr";
+
+/// Typed interactive surface control and telemetry channel (`surface.capnp`).
+pub const SSH_SURFACE_SUBSYSTEM: &str = "kaijutsu-surface";
 
 /// Protocol major for every SSH subsystem schema. A client sends it when it
 /// binds; the server refuses a different one. `0` means the schemas may still
@@ -166,6 +170,11 @@ pub use session::Session;
 pub use tick::{Span, Tick, TickDelta};
 pub use timeout::TimeoutPolicy;
 pub use track::{TrackId, TrackIdError};
+pub use surface::{
+    SurfaceBrightnessMode, SurfaceCommand, SurfaceCommandOutcome, SurfaceCommandReply,
+    SurfaceDisplayUpdate, SurfaceHello, SurfaceKind, SurfaceMode, SurfacePageTarget,
+    SurfaceReadingMode, SurfaceRecordCommand, SurfaceRecordStopAction, SurfaceState,
+};
 pub use xr::{
     XrCommand, XrCommandOutcome, XrCommandReply, XrReactTone, XrRecenterMode, XrSceneState,
     XrStepDir,

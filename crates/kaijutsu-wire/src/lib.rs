@@ -37,6 +37,10 @@ pub mod xr_capnp {
     include!(concat!(env!("OUT_DIR"), "/xr_capnp.rs"));
 }
 
+pub mod surface_capnp {
+    include!(concat!(env!("OUT_DIR"), "/surface_capnp.rs"));
+}
+
 fn reader_options(traversal_limit_in_words: u64, nesting_limit: i32) -> capnp::message::ReaderOptions {
     let mut options = capnp::message::ReaderOptions::new();
     options.traversal_limit_in_words(Some(traversal_limit_in_words as usize));
@@ -74,9 +78,15 @@ pub fn xr_reader_options() -> capnp::message::ReaderOptions {
     reader_options(2048, 16)
 }
 
+/// `kaijutsu-surface` (`surface.capnp`): 32 KiB traversal, nesting 16.
+pub fn surface_reader_options() -> capnp::message::ReaderOptions {
+    reader_options(4096, 16)
+}
+
 mod block;
 mod enums;
 mod output;
+mod surface;
 mod xr;
 
 pub use block::{
@@ -85,6 +95,14 @@ pub use block::{
 };
 pub use enums::{parse_block_flow_kind, parse_vfs_error_kind, vfs_error_kind_to_wire};
 pub use output::{parse_output_data, set_output_data};
+pub use surface::{
+    parse_record_stop_action, parse_surface_brightness_mode, parse_surface_command,
+    parse_surface_command_reply, parse_surface_hello, parse_surface_kind, parse_surface_mode,
+    parse_surface_reading_mode, parse_surface_state, set_record_stop_action,
+    set_surface_brightness_mode, set_surface_command, set_surface_command_reply,
+    set_surface_hello, set_surface_kind, set_surface_mode, set_surface_reading_mode,
+    set_surface_state,
+};
 pub use xr::{
     parse_xr_command, parse_xr_command_reply, parse_xr_react_tone, parse_xr_recenter_mode,
     parse_xr_scene_state, parse_xr_step_dir, set_xr_command, set_xr_command_reply,

@@ -21,6 +21,7 @@ key's live standing, when the subsystem is opened.
 | `kaijutsu-audio` | `audio.capnp` | An `audio` key whose principal is a live `audio/<host>` rig | Clock reports, PCM and MIDI routing, `AudioNodeCommands` |
 | `kaijutsu-video` | `video.capnp` | `video` and `user` keys | Reserved namespace for capture and display |
 | `kaijutsu-xr` | `xr.capnp` | `user` keys and enrolled `device` keys | Typed scene commands to a headset and `SceneState` queries |
+| `kaijutsu-surface` | `surface.capnp` | `user` keys and enrolled `device` keys | Typed control & telemetry for interactive surfaces (music-stand tablets, displays) via `kj surface` |
 | `sftp`, `kaijutsu-share` | SFTP, share | `user`, `agent`, and `unknown` keys (a share from an `unknown` key needs an enrollment) | Session-scoped mounts and read-only `/r` reverse shares |
 
 Invariants: one `Kernel`, one `auth.db`, one `PrincipalId`; keep administration
@@ -40,9 +41,11 @@ different one. Schema changes follow [schema/README.md](../schema/README.md).
   live presence, round-trip `SceneState` inspection, and no transcript replay.
   Local safety rules (the 2 s `AgentGate`, local `B`/`Esc` wins, only the person
   opens the mic) stay on the headset ([xr.md](xr.md)).
-- **Surface commands proposal (`score.show/1`, unbuilt):** *The kernel can ask;
-  the surface decides.* Opted-in stands (for example Android tablets running
-  **Follow scores**) would accept an exact preloaded edition, part, and bar and
-  return `presented` (frame submitted), `declined` (pinned or private), or
-  `outcomeUnknown` (never silently retried on disconnect). The open choice is
-  which schema carries it ([issues.md](issues.md)).
+- **Interactive surfaces (`kaijutsu-surface`):** *The kernel can ask; the
+  surface decides.* `kj surface` inspects and drives attached surfaces (music
+  stand tablets, wall displays) with durable SSH key identity plus temporary
+  aliases (`kj surface alias`), battery/display telemetry, and local safety
+  gates enforced on the device: remote commands apply only while in Stand Mode
+  (`notInStandMode` otherwise), pinned charts return `heldLocal` unless
+  `--force`, and remote CAS clip capture (`kj surface record`) requires both
+  Stand Mode and the device's local "Allow remote mic" opt-in (`micNotArmed`).

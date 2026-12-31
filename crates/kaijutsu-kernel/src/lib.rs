@@ -14,6 +14,7 @@ pub mod ansi_ingest;
 pub mod artifacts;
 pub mod audio_inventory;
 pub mod audio_nodes;
+pub mod surface_registry;
 pub mod xr_registry;
 #[cfg(test)]
 mod performance;

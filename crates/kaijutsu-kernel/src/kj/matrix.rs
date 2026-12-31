@@ -784,6 +784,23 @@ pub(crate) const VERB_MATRIX: &[VerbSpec] = &[
     v!("workspace revoke", Write,   OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
     v!("workspace show",   Read,    OwnContext, OPEN,                             Open, GF::None),
 
+    // surface (interactive surfaces over kaijutsu-surface)
+    v!("surface alias add",   Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface alias clear", Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface alias rm",    Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface chart",       Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface context",     Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface cue",         Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface display",     Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface list",        Read,  OwnContext, OPEN, Open, GF::None),
+    v!("surface monitor",     Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface page",        Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface part",        Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface pin",         Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface record start", Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface record stop",  Write, OwnContext, OPEN, Open, GF::None),
+    v!("surface show",        Read,  OwnContext, OPEN, Open, GF::None),
+
     // xr (worker — do not edit kj/xr.rs)
     v!("xr bar",         Write, OwnContext, OPEN, Open, GF::None),
     v!("xr bpm",         Write, OwnContext, OPEN, Open, GF::None),

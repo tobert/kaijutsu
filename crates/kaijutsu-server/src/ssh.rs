@@ -28,7 +28,7 @@ use kaijutsu_kernel::KernelMode;
 use kaijutsu_types::{
     PrincipalId, SSH_AUDIO_SUBSYSTEM, SSH_CONSOLE_SUBSYSTEM, SSH_CONTROL_SUBSYSTEM,
     SSH_KAISHD_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM,
-    SSH_UI_SUBSYSTEM, SSH_VIDEO_SUBSYSTEM, SSH_XR_SUBSYSTEM,
+    SSH_SURFACE_SUBSYSTEM, SSH_UI_SUBSYSTEM, SSH_VIDEO_SUBSYSTEM, SSH_XR_SUBSYSTEM,
 };
 #[cfg(test)]
 use kaijutsu_types::SSH_RPC_SUBSYSTEM;
@@ -38,6 +38,7 @@ use crate::auth_db::{AuthDb, KeyRole};
 use crate::{audio_capnp, console_capnp, control_capnp, ui_capnp, video_capnp};
 use crate::rpc::{ConnectionState, ServerRegistry};
 
+mod surface;
 mod xr;
 
 /// Source for the SSH host key.
@@ -1257,7 +1258,7 @@ fn admits_subsystem(role: KeyRole, name: &str) -> bool {
         SSH_CONTROL_SUBSYSTEM => matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Device),
         SSH_AUDIO_SUBSYSTEM => role == KeyRole::Audio,
         SSH_VIDEO_SUBSYSTEM => matches!(role, KeyRole::Video | KeyRole::User),
-        SSH_XR_SUBSYSTEM => matches!(role, KeyRole::Device | KeyRole::User),
+        SSH_XR_SUBSYSTEM | SSH_SURFACE_SUBSYSTEM => matches!(role, KeyRole::Device | KeyRole::User),
         SSH_UI_SUBSYSTEM => matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Device | KeyRole::Unknown),
         SSH_SFTP_SUBSYSTEM | SSH_SHARE_SUBSYSTEM => matches!(role, KeyRole::User | KeyRole::Agent | KeyRole::Unknown),
         // Legacy `kaijutsu-rpc` and all unknown/exec names are refused outright.
@@ -1323,7 +1324,7 @@ async fn verify_live_subsystem_access(
             .unwrap_or(false)
         }
         SSH_VIDEO_SUBSYSTEM => matches!(role, KeyRole::Video | KeyRole::User),
-        SSH_XR_SUBSYSTEM => {
+        SSH_XR_SUBSYSTEM | SSH_SURFACE_SUBSYSTEM => {
             if role == KeyRole::User {
                 return true;
             }
@@ -1487,6 +1488,20 @@ impl server::Handler for ConnectionHandler {
         }
 
         match name {
+            SSH_SURFACE_SUBSYSTEM => {
+                if surface::spawn_surface_session_thread(
+                    chan,
+                    principal,
+                    role,
+                    fingerprint,
+                    self.registry.clone(),
+                ) {
+                    session.channel_success(channel)?;
+                } else {
+                    session.channel_failure(channel)?;
+                }
+                Ok(())
+            }
             SSH_XR_SUBSYSTEM => {
                 #[cfg(test)]
                 if xr_rehearsal_match {
@@ -1885,6 +1900,12 @@ mod tests {
         assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ud), unenrolled_device, KeyRole::Device, SSH_XR_SUBSYSTEM).await);
         assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_person), person, KeyRole::User, SSH_XR_SUBSYSTEM).await);
         assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ea), enrolled_agent, KeyRole::Agent, SSH_XR_SUBSYSTEM).await);
+
+        // kaijutsu-surface: enrolled Device or User (unenrolled Device and Agent refused).
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_ed), enrolled_device, KeyRole::Device, SSH_SURFACE_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ud), unenrolled_device, KeyRole::Device, SSH_SURFACE_SUBSYSTEM).await);
+        assert!(verify_live_subsystem_access(&auth, &kdb, &fp(&k_person), person, KeyRole::User, SSH_SURFACE_SUBSYSTEM).await);
+        assert!(!verify_live_subsystem_access(&auth, &kdb, &fp(&k_ea), enrolled_agent, KeyRole::Agent, SSH_SURFACE_SUBSYSTEM).await);
     }
 
     #[test]

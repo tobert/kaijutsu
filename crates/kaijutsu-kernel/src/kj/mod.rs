@@ -50,6 +50,7 @@ pub mod drive;
 pub mod ping;
 pub mod session;
 pub mod whoami;
+pub mod surface;
 pub mod xr;
 mod skill;
 pub mod env_snapshot;
@@ -1127,6 +1128,7 @@ impl KjDispatcher {
             "wait" => boxed(|| self.dispatch_wait(&argv[1..], caller)).await,
             "interrupt" => boxed(|| self.dispatch_interrupt(&argv[1..], caller)).await,
             "xr" => boxed(|| self.dispatch_xr(&argv[1..], caller)).await,
+            "surface" => boxed(|| self.dispatch_surface(&argv[1..], caller)).await,
             "stage" => boxed(|| self.dispatch_stage(&argv[1..], caller)).await,
             "drift" => boxed(|| self.dispatch_drift(&argv[1..], caller)).await,
             "cache" => self.dispatch_cache(&argv[1..], caller),
@@ -3461,7 +3463,7 @@ mod verb_help_table_tests {
     /// `kj <verb> --help` is refused in a shell that has joined no context.
     const HELP_NEEDS_CONTEXT: &[&str] = &[
         "cache", "council", "decide", "drift", "drive", "fork", "interrupt", "ping", "session",
-        "stage", "synth", "system", "wait", "watch", "xr",
+        "stage", "surface", "synth", "system", "wait", "watch", "xr",
     ];
     /// Not answered by `dispatch` for a privileged joined caller: `synth` runs
     /// in the shell builtin, and `decide` refuses a privileged caller.

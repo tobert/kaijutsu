@@ -10,6 +10,7 @@ fn main() {
         "audio.capnp",
         "video.capnp",
         "xr.capnp",
+        "surface.capnp",
         "kaishd.capnp",
     ];
     let mut command = capnpc::CompilerCommand::new();

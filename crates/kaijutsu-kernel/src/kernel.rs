@@ -16,6 +16,7 @@ use tokio::sync::RwLock;
 use kaijutsu_cas::FileStore;
 
 use crate::audio_nodes::AudioNodeRegistry;
+use crate::surface_registry::SurfaceRegistry;
 use crate::xr_registry::XrRegistry;
 use crate::peers::{PeerConfig, PeerError, PeerInfo, PeerRegistry, peer_key};
 use crate::drift::{SharedDriftRouter, shared_drift_router};
@@ -211,6 +212,8 @@ pub struct Kernel {
     audio_nodes: parking_lot::RwLock<AudioNodeRegistry>,
     /// Attached `kaijutsu-xr` headsets `kj xr` reaches. Sync lock: never await while held.
     xr_registry: parking_lot::RwLock<XrRegistry>,
+    /// Attached `kaijutsu-surface` devices `kj surface` reaches. Sync lock: never await while held.
+    surface_registry: parking_lot::RwLock<SurfaceRegistry>,
     /// FlowBus for block events.
     block_flows: SharedBlockFlowBus,
     /// FlowBus for autonomous turn requests; drained by the server.
@@ -552,6 +555,7 @@ impl Kernel {
             sidecars: Arc::new(crate::runtime::sidecar::SidecarRegistry::new()),
             audio_nodes: parking_lot::RwLock::new(AudioNodeRegistry::new()),
             xr_registry: parking_lot::RwLock::new(XrRegistry::new()),
+            surface_registry: parking_lot::RwLock::new(SurfaceRegistry::new()),
             block_flows,
             turn_flows: shared_turn_flow_bus(default_flow_capacity()),
             drift: shared_drift_router(),
@@ -3424,6 +3428,11 @@ impl Kernel {
     /// The attached XR headset registry. Sync lock: never await while held.
     pub fn xr_registry(&self) -> &parking_lot::RwLock<XrRegistry> {
         &self.xr_registry
+    }
+
+    /// The attached interactive surface registry. Sync lock: never await while held.
+    pub fn surface_registry(&self) -> &parking_lot::RwLock<SurfaceRegistry> {
+        &self.surface_registry
     }
 
     /// Detach an audio node synchronously if it still carries `attach_id`

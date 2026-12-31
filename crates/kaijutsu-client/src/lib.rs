@@ -34,7 +34,8 @@ pub mod subscriptions;
 pub mod turn_liveness;
 
 pub use kaijutsu_wire::{
-    audio_capnp, common_capnp, console_capnp, control_capnp, ui_capnp, video_capnp, xr_capnp,
+    audio_capnp, common_capnp, console_capnp, control_capnp, surface_capnp, ui_capnp, video_capnp,
+    xr_capnp,
 };
 
 pub use actor::{
