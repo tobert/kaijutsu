@@ -161,9 +161,10 @@ fn transcript_plan(app: &App) -> Vec<(usize, BlockPlan)> {
         return Vec::new();
     };
     let info = app.info(context_id);
-    let mut out = Vec::new();
+    let mut out: Vec<(usize, BlockPlan)> = Vec::new();
     let mut last_speaker: Option<(kaijutsu_types::Role, String)> = None;
     let mut last_block = None;
+    let mut last_visible_pair_author = None;
     let blocks = view.mirror.blocks();
     for (idx, block) in blocks.iter().enumerate() {
         if block.status == Status::Draft {
@@ -184,12 +185,28 @@ fn transcript_plan(app: &App) -> Vec<(usize, BlockPlan)> {
                 || last_speaker
                     .as_ref()
                     .is_none_or(|(role, prev)| *role != block.role || prev != &speaker));
-        let gap = !pair && speaker_gap(show_divider, last_speaker.as_ref().map(|(_, s)| s.as_str()));
+        // Decide the gap when the call becomes visible, so its result can
+        // appear later without moving the divider.
+        let continues_tool_run = block.kind == kaijutsu_types::BlockKind::ToolCall
+            && block.role == kaijutsu_types::Role::Model
+            && last_visible_pair_author == Some(block.author());
+        let gap = !pair && !continues_tool_run
+            && speaker_gap(show_divider, last_speaker.as_ref().map(|(_, s)| s.as_str()));
         last_speaker = Some((block.role, speaker.clone()));
-        last_block = Some((block.id, block.kind));
+        let previous = last_block.replace((block.id, block.kind));
         if crate::inflight::takes_from_stream(block) {
             continue;
         }
+        // A result continues the run only if its paired call was also drawn.
+        last_visible_pair_author = if pair {
+            out.last().and_then(|(call_at, _)| {
+                let call = &blocks[*call_at];
+                (previous == Some((call.id, call.kind)) && call.role == kaijutsu_types::Role::Model)
+                    .then(|| call.author())
+            })
+        } else {
+            None
+        };
         let meta = match block.kind {
             kaijutsu_types::BlockKind::ToolCall | kaijutsu_types::BlockKind::Text => {
                 block.summary.as_deref().filter(|s| !s.is_empty())
@@ -2321,6 +2338,99 @@ mod tests {
         snapshot(&mut app, id, blocks);
         let rows = transcript_text(&mut app, 80);
         assert!(rows.iter().any(|r| r == "line 20"), "a running result streams whole: {rows:?}");
+    }
+
+    fn shell_pair(
+        id: ContextId, seq: u64, author: PrincipalId, tool: PrincipalId, command: &str, output: &str,
+    ) -> [BlockSnapshot; 2] {
+        let call_id = BlockId::new(id, author, seq);
+        let input = format!(r#"{{"command":"{command}"}}"#);
+        [
+            BlockSnapshotBuilder::new(call_id, BlockKind::ToolCall)
+                .role(Role::Model).status(Status::Done).tool_name("builtin.shell.shell")
+                .tool_input(input.clone()).content(input).build(),
+            BlockSnapshotBuilder::new(BlockId::new(id, tool, seq + 1), BlockKind::ToolResult)
+                .role(Role::Tool).status(Status::Done).tool_call_id(call_id).content(output).build(),
+        ]
+    }
+
+    #[test]
+    fn adjacent_tool_pairs_from_one_model_author_share_a_compact_run() {
+        let (mut app, id) = fixture();
+        let (model, other, tool) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
+        let pair = |seq, author, command: &str, output: &str| shell_pair(id, seq, author, tool, command, output);
+        let mut blocks = vec![block(id, 1, BlockKind::Text, Role::Model, Status::Done,
+            "## Checks\n\nInspect the files.\n\n```text\nfirst\n\nsecond\n```")];
+        blocks.extend(pair(2, model, "cat one.txt", "short output"));
+        let long = (0..40).map(|i| format!("detail {i}\n")).collect::<String>();
+        let second = pair(4, model, "cat two.txt", &long);
+        let folded_id = second[1].id;
+        blocks.extend(second);
+        blocks.extend(pair(6, other, "cat three.txt", "other author's output"));
+        blocks.push(block(id, 8, BlockKind::Text, Role::User, Status::Done, "Check another file."));
+        blocks.extend(pair(9, other, "cat four.txt", "final output"));
+        blocks.push(block(id, 11, BlockKind::Text, Role::Model, Status::Done, "Checks done."));
+        snapshot(&mut app, id, blocks);
+
+        let width = 80;
+        let rows = text_of(&transcript_window(&mut app, width, u16::MAX));
+        let row = |text: &str| rows.iter().position(|r| r == text).unwrap_or_else(|| panic!("missing {text:?}: {rows:?}"));
+        let first_command = row("cat one.txt");
+        let second_command = row("cat two.txt");
+        let folded = row("▸ 40 lines · detail 39");
+        assert_eq!(&rows[row("Checks") + 1..=row("Inspect the files.")], &["", "Inspect the files."]);
+        assert_eq!(&rows[row("first")..=row("second")], &["first", "", "second"]);
+        assert_eq!(rows[first_command - 2], "", "prose and the tool run stay separated");
+        assert_eq!(rows[row("cat three.txt") - 2], "", "a different call author keeps the gap");
+        assert_eq!(rows[row("Checks done.") - 2], "", "resumed prose stays separated");
+        assert_eq!(rows[row("Check another file.") - 2], "", "the user keeps the gap");
+        assert_eq!(rows[row("cat four.txt") - 2], "", "the interrupted run does not continue");
+        assert!(rows[second_command - 1].starts_with("─ coder · shell ─"), "the second pair keeps its divider");
+        assert_eq!(folded, second_command + 1, "the result remains under its command");
+        assert_eq!(text_of(&transcript_all_lines(&mut app, width)), rows, "copy sees the same rows");
+        assert_eq!(row_index(&mut app, width).total(), rows.len());
+        let mut scrolled = crate::copy::Scrolled::entering(10);
+        scrolled.jump_to(folded);
+        assert!(app.set_scrolled(scrolled));
+        assert_eq!(fold_target(&mut app, width), Some(folded_id), "the reader still targets the folded result");
+        assert_eq!(second_command - 1, row("short output") + 1,
+            "only the divider separates consecutive pairs from the same model author: {rows:?}");
+    }
+
+    #[test]
+    fn a_visible_tool_call_does_not_shift_when_its_result_joins_the_transcript() {
+        use kaijutsu_client::ContextChange;
+        let (mut app, id) = fixture();
+        let (model, tool) = (PrincipalId::new(), PrincipalId::new());
+        let first = shell_pair(id, 1, model, tool, "cat one.txt", "first output");
+        let [mut call, mut result] = shell_pair(id, 3, model, tool, "cat two.txt", "second output");
+        let (call_id, result_id) = (call.id, result.id);
+        call.status = Status::Running;
+        result.status = Status::Waiting;
+        snapshot(&mut app, id, first.into_iter().chain([call, result]).collect());
+        let visible = |app: &mut App| text_of(&transcript_window(app, 80, u16::MAX));
+        let pending = visible(&mut app);
+        assert_eq!(pending.last().map(String::as_str), Some("first output"), "the next pair is still in the strip");
+
+        feed(&mut app, id, 2, ContextChange::StatusChanged { block_id: call_id, status: Status::Done });
+        let before = visible(&mut app);
+        assert_eq!(before.last().map(String::as_str), Some("cat two.txt"), "the call is visible while its result is still in the strip");
+        feed(&mut app, id, 3, ContextChange::StatusChanged { block_id: result_id, status: Status::Done });
+        let after = visible(&mut app);
+        let (output, prefix) = after.split_last().expect("the result joined the transcript");
+        assert_eq!(output, "second output");
+
+        let prose_id = BlockId::new(id, model, 5);
+        let prose = BlockSnapshotBuilder::new(prose_id, BlockKind::Text)
+            .role(Role::Model).status(Status::Done).content("One more check.").build();
+        feed(&mut app, id, 4, ContextChange::BlockInserted { block: Box::new(prose), after_id: Some(result_id) });
+        let [next, _] = shell_pair(id, 6, model, tool, "cat three.txt", "third output");
+        feed(&mut app, id, 5, ContextChange::BlockInserted { block: Box::new(next), after_id: Some(prose_id) });
+        let interrupted = visible(&mut app);
+        assert_eq!(interrupted[interrupted.len() - 3], "", "even same-author prose interrupts a tool run");
+
+        assert_eq!(before.as_slice(), prefix, "revealing the result appends output without moving the call's divider");
+        assert_eq!(before.len(), pending.len() + 2, "only the divider and command join the transcript");
     }
 
     /// `Ctrl+O` on the live tail opens the newest fold, and the delivery
